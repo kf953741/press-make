@@ -1,0 +1,1686 @@
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  AssetCandidateSchema,
+  PlaytestEvidenceSchema,
+  RevisionRecordSchema,
+  SessionSnapshotSchema,
+  TurnCommandSchema,
+  canonicalJson,
+  evaluatePromotionGate,
+  type AssetCandidate,
+  type AttemptRecord,
+  type CostLedgerEntry,
+  type EngineId,
+  type PlaytestEvidence,
+  type PlaytestProfile,
+  type ProjectMeta,
+  type ProjectPointers,
+  type RevisionRecord,
+  type ServingProfile,
+  type SessionSnapshot,
+  type TurnCommand,
+  type TurnStatus,
+} from "@pressmake/protocol";
+import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
+import { isProcessAlive } from "./lock.js";
+
+export class LedgerConflictError extends Error {
+  readonly code = "CAS_CONFLICT" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "LedgerConflictError";
+  }
+}
+
+export class PromotionGateError extends Error {
+  readonly code = "PROMOTION_GATE_FAILED" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "PromotionGateError";
+  }
+}
+
+export class DuplicateCommandError extends Error {
+  readonly code = "DUPLICATE_COMMAND" as const;
+  constructor(readonly commandId: string, readonly existingAttempt: AttemptRecord) {
+    super(`Command already processed or in flight: ${commandId}`);
+    this.name = "DuplicateCommandError";
+  }
+}
+
+export class CommandPayloadMismatchError extends Error {
+  readonly code = "COMMAND_PAYLOAD_MISMATCH" as const;
+  constructor(readonly commandId: string) {
+    super(`Command ID "${commandId}" was reused with a different payload fingerprint`);
+    this.name = "CommandPayloadMismatchError";
+  }
+}
+
+function stripUndefinedForJson<T>(val: T): unknown {
+  return JSON.parse(JSON.stringify(val));
+}
+
+export function fingerprintTurnCommand(command: TurnCommand): string {
+  const { createdAt: _c, expiresAt: _e, ...semantic } = command;
+  return computeCanonicalFingerprint(stripUndefinedForJson(semantic));
+}
+
+export interface ProjectSyncState {
+  projectId: string;
+  previewRev: number | null;
+  casVersion: number;
+  syncedCasVersion: number;
+  pendingSyncSourceRev: string | null;
+  activeAttemptId: string | null;
+  activeOwnerPid: number | null;
+  workerEpoch: number;
+  baselineSourceRev: string | null;
+  baselineSessionSnapshot: SessionSnapshot | null;
+}
+
+export interface ProjectPlaytestPolicy {
+  profile: PlaytestProfile;
+  expectedSuiteVersion: string;
+}
+
+export type BeginOrReplayResult =
+  | { replayed: false; attempt: AttemptRecord }
+  | { replayed: true; attempt: AttemptRecord; revision?: RevisionRecord };
+
+export type AssetCandidateClaimResult =
+  | { action: "reuse_ready"; candidate: AssetCandidate }
+  | { action: "in_progress"; candidate: AssetCandidate }
+  | { action: "fetch_remote"; candidate: AssetCandidate }
+  | { action: "poll_remote"; candidate: AssetCandidate }
+  | { action: "submit"; candidate: AssetCandidate };
+
+/**
+ * Single-file SQLite WAL ledger (`synchronous = FULL`) ensuring:
+ * - Exclusive DB-enforced project write lease (`active_attempt_id`) spanning edit, commit & workspace sync
+ * - Trusted DB-stored project PlaytestPolicy & attempt-bound candidate `(sourceRev, artifactDigestHex, seed, scene)`
+ * - Authoritative `evaluatePromotionGate` reading trusted policy directly from SQLite inside `commitVerifiedRevision`
+ * - Insert-only playtest evidence immutability
+ * - Crash-recoverable workspace sync generation (`synced_cas_version`, `pending_sync_source_rev`, baseline)
+ * - Exclusive atomic media submission & fetch lease claiming (`local_state='fetching'`)
+ */
+export class LocalLedger {
+  private readonly db: DatabaseSync;
+
+  constructor(readonly dbPath: string) {
+    if (dbPath !== ":memory:") {
+      mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+    `);
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS projects (
+        project_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        engine_id TEXT NOT NULL,
+        skeleton_id TEXT NOT NULL,
+        serving_profile TEXT NOT NULL,
+        preview_rev INTEGER,
+        cas_version INTEGER NOT NULL DEFAULT 0,
+        synced_cas_version INTEGER NOT NULL DEFAULT 0,
+        pending_sync_source_rev TEXT,
+        active_attempt_id TEXT,
+        active_owner_pid INTEGER,
+        baseline_source_rev TEXT,
+        baseline_session_json TEXT,
+        playtest_profile_json TEXT,
+        expected_suite_version TEXT,
+        published_rev INTEGER,
+        published_digest_label TEXT,
+        worker_epoch INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS attempts (
+        attempt_id TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL UNIQUE,
+        request_fingerprint TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        base_revision INTEGER NOT NULL,
+        base_cas_version INTEGER NOT NULL,
+        worker_epoch INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        candidate_source_rev TEXT,
+        candidate_digest_hex TEXT,
+        expected_seed INTEGER,
+        expected_scene_id TEXT,
+        evidence_id TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        committed_revision INTEGER,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS playtest_evidence (
+        evidence_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        attempt_id TEXT NOT NULL DEFAULT '',
+        artifact_digest_hex TEXT NOT NULL,
+        verification_level TEXT NOT NULL,
+        promotable INTEGER NOT NULL,
+        evidence_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS revisions (
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        revision INTEGER NOT NULL,
+        parent_revision INTEGER,
+        command_id TEXT NOT NULL,
+        source_rev TEXT NOT NULL,
+        artifact_digest_hex TEXT NOT NULL,
+        artifact_digest_label TEXT NOT NULL,
+        evidence_id TEXT NOT NULL REFERENCES playtest_evidence(evidence_id),
+        pi_active_leaf_id TEXT,
+        summary TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, revision)
+      );
+
+      CREATE TABLE IF NOT EXISTS session_snapshots (
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        revision INTEGER NOT NULL,
+        adapter_kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        active_leaf_id TEXT,
+        snapshot_json TEXT NOT NULL,
+        saved_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, revision),
+        FOREIGN KEY (project_id, revision) REFERENCES revisions(project_id, revision)
+      );
+
+      CREATE TABLE IF NOT EXISTS asset_candidates (
+        candidate_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        slot_id TEXT NOT NULL,
+        provider_account_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        request_fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL,
+        remote_status TEXT NOT NULL DEFAULT 'not_submitted',
+        local_state TEXT NOT NULL DEFAULT 'none',
+        fetch_owner_pid INTEGER,
+        version INTEGER NOT NULL DEFAULT 1,
+        content_hash TEXT,
+        local_path TEXT,
+        width INTEGER,
+        height INTEGER,
+        cost_usd REAL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        provider_job_id TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (project_id, provider_account_id, idempotency_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS cost_ledger (
+        entry_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+        category TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL,
+        succeeded INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_attempts_project ON attempts(project_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, revision DESC);
+      CREATE INDEX IF NOT EXISTS idx_cost_project ON cost_ledger(project_id, created_at DESC);
+    `);
+
+    const cols = this.db
+      .prepare(`PRAGMA table_info(asset_candidates)`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "fetch_owner_pid")) {
+      this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
+    }
+  }
+
+  private runTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    }
+  }
+
+  createProject(meta: ProjectMeta, initialPolicy?: ProjectPlaytestPolicy): ProjectPointers {
+    const now = meta.createdAt;
+    this.db
+      .prepare(
+        `INSERT INTO projects (
+          project_id, name, engine_id, skeleton_id, serving_profile,
+          preview_rev, cas_version, synced_cas_version, pending_sync_source_rev,
+          active_attempt_id, active_owner_pid, baseline_source_rev, baseline_session_json,
+          playtest_profile_json, expected_suite_version,
+          published_rev, published_digest_label, worker_epoch, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
+      )
+      .run(
+        meta.projectId,
+        meta.name,
+        meta.engineId,
+        meta.skeletonId,
+        meta.servingProfile,
+        initialPolicy ? JSON.stringify(initialPolicy.profile) : null,
+        initialPolicy ? initialPolicy.expectedSuiteVersion : null,
+        now,
+        now,
+      );
+    return {
+      projectId: meta.projectId,
+      previewRev: null,
+      casVersion: 0,
+      publishedRev: null,
+      publishedDigestLabel: null,
+      workerEpoch: 1,
+      updatedAt: now,
+    };
+  }
+
+  /**
+   * Write-once registration of the authoritative EngineAdapter `PlaytestProfile` and `expectedSuiteVersion`.
+   * P0-5: Once bound to a project, a different `TurnOrchestrator` or weaker adapter CANNOT overwrite it!
+   */
+  registerProjectPolicy(
+    projectId: string,
+    profile: PlaytestProfile,
+    expectedSuiteVersion: string,
+  ): void {
+    if (!expectedSuiteVersion.trim()) {
+      throw new Error("expectedSuiteVersion must be non-empty");
+    }
+    this.runTransaction(() => {
+      const existing = this.getProjectPolicy(projectId);
+      if (existing) {
+        const sameProfile =
+          canonicalJson(stripUndefinedForJson(existing.profile)) ===
+          canonicalJson(stripUndefinedForJson(profile));
+        const sameSuite = existing.expectedSuiteVersion === expectedSuiteVersion;
+        if (sameProfile && sameSuite) {
+          return;
+        }
+        throw new PromotionGateError(
+          `Refusing to overwrite immutable PlaytestPolicy on project "${projectId}" (existing suite=${existing.expectedSuiteVersion}, attempted suite=${expectedSuiteVersion})`,
+        );
+      }
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET playtest_profile_json = ?, expected_suite_version = ?, updated_at = ?
+           WHERE project_id = ? AND playtest_profile_json IS NULL AND expected_suite_version IS NULL`,
+        )
+        .run(JSON.stringify(profile), expectedSuiteVersion, now, projectId);
+      if (res.changes !== 1) {
+        throw new Error(`Project not found or policy concurrently set: ${projectId}`);
+      }
+    });
+  }
+
+  getProjectPolicy(projectId: string): ProjectPlaytestPolicy | null {
+    const row = this.db
+      .prepare(
+        `SELECT playtest_profile_json, expected_suite_version FROM projects WHERE project_id = ?`,
+      )
+      .get(projectId) as
+      | { playtest_profile_json: string | null; expected_suite_version: string | null }
+      | undefined;
+    if (!row || !row.playtest_profile_json || !row.expected_suite_version) {
+      return null;
+    }
+    return {
+      profile: JSON.parse(row.playtest_profile_json) as PlaytestProfile,
+      expectedSuiteVersion: row.expected_suite_version,
+    };
+  }
+
+  getProject(projectId: string): (ProjectMeta & { pointers: ProjectPointers }) | null {
+    const row = this.db
+      .prepare(`SELECT * FROM projects WHERE project_id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      projectId: String(row.project_id),
+      name: String(row.name),
+      engineId: String(row.engine_id) as EngineId,
+      skeletonId: String(row.skeleton_id),
+      servingProfile: String(row.serving_profile) as ServingProfile,
+      createdAt: String(row.created_at),
+      pointers: {
+        projectId: String(row.project_id),
+        previewRev: row.preview_rev === null ? null : Number(row.preview_rev),
+        casVersion: Number(row.cas_version),
+        publishedRev: row.published_rev === null ? null : Number(row.published_rev),
+        publishedDigestLabel:
+          row.published_digest_label === null ? null : String(row.published_digest_label),
+        workerEpoch: Number(row.worker_epoch),
+        updatedAt: String(row.updated_at),
+      },
+    };
+  }
+
+  setProjectBaseline(
+    projectId: string,
+    sourceRev: string,
+    sessionSnapshot: SessionSnapshot,
+  ): void {
+    const parsedSnap = SessionSnapshotSchema.parse(sessionSnapshot);
+    this.runTransaction(() => {
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET baseline_source_rev = COALESCE(baseline_source_rev, ?),
+               baseline_session_json = COALESCE(baseline_session_json, ?),
+               updated_at = ?
+           WHERE project_id = ?`,
+        )
+        .run(sourceRev, JSON.stringify(parsedSnap), now, projectId);
+    });
+  }
+
+  getProjectSyncState(projectId: string): ProjectSyncState | null {
+    const row = this.db
+      .prepare(`SELECT * FROM projects WHERE project_id = ?`)
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      projectId: String(row.project_id),
+      previewRev: row.preview_rev === null ? null : Number(row.preview_rev),
+      casVersion: Number(row.cas_version),
+      syncedCasVersion: Number(row.synced_cas_version),
+      pendingSyncSourceRev:
+        row.pending_sync_source_rev === null ? null : String(row.pending_sync_source_rev),
+      activeAttemptId: row.active_attempt_id === null ? null : String(row.active_attempt_id),
+      activeOwnerPid: row.active_owner_pid === null ? null : Number(row.active_owner_pid),
+      workerEpoch: Number(row.worker_epoch),
+      baselineSourceRev:
+        row.baseline_source_rev === null ? null : String(row.baseline_source_rev),
+      baselineSessionSnapshot:
+        row.baseline_session_json === null
+          ? null
+          : SessionSnapshotSchema.parse(JSON.parse(String(row.baseline_session_json))),
+    };
+  }
+
+  /**
+   * Verifies that `(projectId, attemptId, expectedWorkerEpoch)` still owns the exclusive DB lease.
+   * Called right before mutating live `workspaceDir` so fenced old workers NEVER touch live files!
+   */
+  assertActiveLease(projectId: string, attemptId: string, expectedWorkerEpoch: number): void {
+    const sync = this.getProjectSyncState(projectId);
+    if (!sync) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
+    if (sync.activeAttemptId !== attemptId || sync.workerEpoch !== expectedWorkerEpoch) {
+      throw new LedgerConflictError(
+        `Lost exclusive write lease for "${projectId}" (expected attempt=${attemptId}/epoch=${expectedWorkerEpoch}, actual attempt=${String(sync.activeAttemptId)}/epoch=${sync.workerEpoch})`,
+      );
+    }
+  }
+
+  /**
+   * Releases `active_attempt_id` / `active_owner_pid` after SQLite commit ALREADY succeeded
+   * but the subsequent live-workspace sync failed in a live process.
+   * Crucially preserves `pending_sync_source_rev` & `synced_cas_version < cas_version` so the
+   * next call reconciles the workspace cleanly instead of deadlocking on `active_attempt_id`.
+   */
+  releaseCommittedAttemptLease(params: {
+    projectId: string;
+    attemptId: string;
+    expectedWorkerEpoch: number;
+  }): boolean {
+    return this.runTransaction(() => {
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET active_attempt_id = NULL,
+               active_owner_pid = NULL,
+               updated_at = ?
+           WHERE project_id = ?
+             AND active_attempt_id = ?
+             AND worker_epoch = ?`,
+        )
+        .run(now, params.projectId, params.attemptId, params.expectedWorkerEpoch);
+      return res.changes === 1;
+    });
+  }
+
+  /**
+   * Releases the exclusive project write lease AFTER live workspace & session align to SQLite!
+   */
+  completeWorkspaceSync(params: {
+    projectId: string;
+    attemptId: string;
+    expectedWorkerEpoch: number;
+    expectedCasVersion: number;
+  }): void {
+    this.runTransaction(() => {
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET synced_cas_version = ?,
+               pending_sync_source_rev = NULL,
+               active_attempt_id = NULL,
+               active_owner_pid = NULL,
+               updated_at = ?
+           WHERE project_id = ?
+             AND active_attempt_id = ?
+             AND worker_epoch = ?
+             AND cas_version = ?`,
+        )
+        .run(
+          params.expectedCasVersion,
+          now,
+          params.projectId,
+          params.attemptId,
+          params.expectedWorkerEpoch,
+          params.expectedCasVersion,
+        );
+      if (res.changes !== 1) {
+        throw new LedgerConflictError(
+          `Failed to complete lease-protected workspace sync for "${params.projectId}" (attempt=${params.attemptId})`,
+        );
+      }
+    });
+  }
+
+  markWorkspaceSynced(projectId: string, expectedCasVersion: number): void {
+    this.runTransaction(() => {
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET synced_cas_version = ?, pending_sync_source_rev = NULL, updated_at = ?
+           WHERE project_id = ? AND cas_version = ? AND active_attempt_id IS NULL`,
+        )
+        .run(expectedCasVersion, now, projectId, expectedCasVersion);
+    });
+  }
+
+  /**
+   * Atomically increments `worker_epoch`, fences any orphaned in-flight `active_attempt_id`
+   * (preserving `'committed'` if it crashed post-commit before workspace sync!), and sets
+   * `pending_sync_source_rev` to the authoritative committed revision / baseline.
+   */
+  bumpWorkerEpoch(projectId: string): number {
+    return this.runTransaction(() => {
+      const sync = this.getProjectSyncState(projectId);
+      if (!sync) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      const now = new Date().toISOString();
+      let reconcileSourceRev: string | null = sync.pendingSyncSourceRev;
+      if (sync.activeAttemptId) {
+        this.db
+          .prepare(
+            `UPDATE attempts
+             SET status = 'failed', error_code = 'WORKER_EPOCH_FENCED',
+                 error_message = 'Fenced by newer worker epoch', finished_at = ?
+             WHERE attempt_id = ? AND project_id = ? AND status IN ('queued','running','building','playtesting')`,
+          )
+          .run(now, sync.activeAttemptId, projectId);
+
+        if (sync.previewRev !== null) {
+          const rev = this.getRevision(projectId, sync.previewRev);
+          reconcileSourceRev = rev?.sourceRev ?? reconcileSourceRev;
+        } else if (sync.baselineSourceRev) {
+          reconcileSourceRev = sync.baselineSourceRev;
+        }
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET worker_epoch = worker_epoch + 1,
+               active_attempt_id = NULL,
+               active_owner_pid = NULL,
+               pending_sync_source_rev = ?,
+               updated_at = ?
+           WHERE project_id = ?`,
+        )
+        .run(reconcileSourceRev, now, projectId);
+      if (res.changes !== 1) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      const row = this.db
+        .prepare(`SELECT worker_epoch FROM projects WHERE project_id = ?`)
+        .get(projectId) as { worker_epoch: number };
+      return Number(row.worker_epoch);
+    });
+  }
+
+  beginOrReplayAttempt(rawCommand: TurnCommand, attemptId: string): BeginOrReplayResult {
+    const command = TurnCommandSchema.parse(rawCommand);
+    const fingerprint = fingerprintTurnCommand(command);
+
+    return this.runTransaction(() => {
+      const existing = this.getAttemptByCommandId(command.commandId);
+      if (existing) {
+        if (existing.requestFingerprint !== fingerprint) {
+          throw new CommandPayloadMismatchError(command.commandId);
+        }
+        const revision =
+          existing.committedRevision !== undefined
+            ? (this.getRevision(existing.projectId, existing.committedRevision) ?? undefined)
+            : undefined;
+        return {
+          replayed: true,
+          attempt: existing,
+          ...(revision ? { revision } : {}),
+        };
+      }
+
+      if (Date.now() > Date.parse(command.expiresAt)) {
+        throw new LedgerConflictError(`Command ${command.commandId} expired at ${command.expiresAt}`);
+      }
+
+      const sync = this.getProjectSyncState(command.projectId);
+      if (!sync) {
+        throw new Error(`Project not found: ${command.projectId}`);
+      }
+      if (sync.activeAttemptId !== null) {
+        throw new LedgerConflictError(
+          `Project "${command.projectId}" already has active attempt "${sync.activeAttemptId}" holding write authority`,
+        );
+      }
+      if (sync.workerEpoch !== command.workerEpoch) {
+        throw new LedgerConflictError(
+          `Stale workerEpoch: expected ${sync.workerEpoch}, got ${command.workerEpoch}`,
+        );
+      }
+      const currentRev = sync.previewRev ?? 0;
+      if (currentRev !== command.expectedRevision) {
+        throw new LedgerConflictError(
+          `Revision CAS conflict: current preview_rev is ${currentRev}, command expected ${command.expectedRevision}`,
+        );
+      }
+      if (sync.casVersion !== command.expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Monotonic CAS conflict (ABA guard): current cas_version is ${sync.casVersion}, command expected ${command.expectedCasVersion}`,
+        );
+      }
+
+      const startedAt = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO attempts (
+            attempt_id, command_id, request_fingerprint, project_id,
+            base_revision, base_cas_version, worker_epoch, kind, status, started_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+        )
+        .run(
+          attemptId,
+          command.commandId,
+          fingerprint,
+          command.projectId,
+          command.expectedRevision,
+          command.expectedCasVersion,
+          command.workerEpoch,
+          command.kind,
+          startedAt,
+        );
+
+      const claim = this.db
+        .prepare(
+          `UPDATE projects
+           SET active_attempt_id = ?, active_owner_pid = ?, updated_at = ?
+           WHERE project_id = ? AND active_attempt_id IS NULL AND worker_epoch = ? AND cas_version = ?`,
+        )
+        .run(
+          attemptId,
+          process.pid,
+          startedAt,
+          command.projectId,
+          command.workerEpoch,
+          command.expectedCasVersion,
+        );
+      if (claim.changes !== 1) {
+        throw new LedgerConflictError(`Failed to acquire exclusive write lease for ${command.projectId}`);
+      }
+
+      return {
+        replayed: false,
+        attempt: {
+          attemptId,
+          commandId: command.commandId,
+          requestFingerprint: fingerprint,
+          projectId: command.projectId,
+          baseRevision: command.expectedRevision,
+          baseCasVersion: command.expectedCasVersion,
+          workerEpoch: command.workerEpoch,
+          kind: command.kind,
+          status: "running",
+          startedAt,
+        },
+      };
+    });
+  }
+
+  beginAttempt(rawCommand: TurnCommand, attemptId: string): AttemptRecord {
+    const res = this.beginOrReplayAttempt(rawCommand, attemptId);
+    if (res.replayed) {
+      throw new DuplicateCommandError(rawCommand.commandId, res.attempt);
+    }
+    return res.attempt;
+  }
+
+  /**
+   * Binds the sealed candidate `(sourceRev, artifactDigestHex, seed, startSceneId)` onto the
+   * active attempt BEFORE playtest so `commitVerifiedRevision` enforces exact source<->artifact binding!
+   */
+  recordAttemptBuildCandidate(params: {
+    projectId: string;
+    attemptId: string;
+    expectedWorkerEpoch: number;
+    sourceRev: string;
+    artifactDigestHex: string;
+    seed: number;
+    startSceneId: string;
+  }): void {
+    this.runTransaction(() => {
+      this.assertActiveLease(params.projectId, params.attemptId, params.expectedWorkerEpoch);
+      const upd = this.db
+        .prepare(
+          `UPDATE attempts
+           SET status = 'playtesting',
+               candidate_source_rev = ?,
+               candidate_digest_hex = ?,
+               expected_seed = ?,
+               expected_scene_id = ?
+           WHERE attempt_id = ?
+             AND project_id = ?
+             AND worker_epoch = ?
+             AND status IN ('queued','running','building','playtesting')`,
+        )
+        .run(
+          params.sourceRev,
+          params.artifactDigestHex,
+          params.seed,
+          params.startSceneId,
+          params.attemptId,
+          params.projectId,
+          params.expectedWorkerEpoch,
+        );
+      if (upd.changes !== 1) {
+        throw new LedgerConflictError(
+          `Failed to bind built candidate to attempt "${params.attemptId}"`,
+        );
+      }
+    });
+  }
+
+  getAttemptByCommandId(commandId: string): AttemptRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM attempts WHERE command_id = ?`)
+      .get(commandId) as Record<string, unknown> | undefined;
+    return row ? mapAttemptRow(row) : null;
+  }
+
+  listAttempts(projectId: string, limit = 50): AttemptRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM attempts WHERE project_id = ? ORDER BY started_at DESC LIMIT ?`)
+      .all(projectId, limit) as Record<string, unknown>[];
+    return rows.map(mapAttemptRow);
+  }
+
+  finishAttemptUnsuccessful(params: {
+    projectId: string;
+    attemptId: string;
+    commandId: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    expectedWorkerEpoch: number;
+    status: Extract<TurnStatus, "rejected" | "failed" | "cancelled">;
+    candidateDigestHex?: string;
+    evidence?: PlaytestEvidence;
+    pendingSyncSourceRev?: string | null;
+    errorCode: string;
+    errorMessage: string;
+  }): void {
+    this.runTransaction(() => {
+      const now = new Date().toISOString();
+      let evidenceId: string | null = null;
+      if (params.evidence) {
+        const parsedEv = PlaytestEvidenceSchema.parse(params.evidence);
+        evidenceId = parsedEv.evidenceId;
+        this.insertEvidenceImmutable(params.projectId, params.attemptId, parsedEv);
+      }
+
+      const upd = this.db
+        .prepare(
+          `UPDATE attempts
+           SET status = ?, candidate_digest_hex = COALESCE(?, candidate_digest_hex), evidence_id = ?,
+               error_code = ?, error_message = ?, finished_at = ?
+           WHERE attempt_id = ?
+             AND project_id = ?
+             AND command_id = ?
+             AND status IN ('queued','running','building','playtesting')
+             AND base_revision = ?
+             AND base_cas_version = ?
+             AND worker_epoch = ?`,
+        )
+        .run(
+          params.status,
+          params.candidateDigestHex ?? null,
+          evidenceId,
+          params.errorCode,
+          params.errorMessage,
+          now,
+          params.attemptId,
+          params.projectId,
+          params.commandId,
+          params.expectedRevision,
+          params.expectedCasVersion,
+          params.expectedWorkerEpoch,
+        );
+      if (upd.changes !== 1) {
+        throw new LedgerConflictError(
+          `Refused to transition attempt "${params.attemptId}" (already finalized, wrong project/command, or stale epoch/CAS)`,
+        );
+      }
+
+      const rel = this.db
+        .prepare(
+          `UPDATE projects
+           SET active_attempt_id = NULL,
+               active_owner_pid = NULL,
+               pending_sync_source_rev = COALESCE(?, pending_sync_source_rev),
+               updated_at = ?
+           WHERE project_id = ? AND active_attempt_id = ? AND worker_epoch = ?`,
+        )
+        .run(
+          params.pendingSyncSourceRev ?? null,
+          now,
+          params.projectId,
+          params.attemptId,
+          params.expectedWorkerEpoch,
+        );
+      if (rel.changes !== 1) {
+        throw new LedgerConflictError(
+          `Failed to release write lease for project "${params.projectId}" (attempt=${params.attemptId})`,
+        );
+      }
+    });
+  }
+
+  /**
+   * Single authoritative SQLite WAL (`synchronous=FULL`) commit entry:
+   * - Reads trusted `PlaytestProfile` & `expectedSuiteVersion` strictly from DB (`projects`)
+   * - Reads attempt-bound `(candidate_source_rev, candidate_digest_hex, expected_seed, expected_scene_id)` from `attempts`
+   * - Runs `evaluatePromotionGate` against DB-trusted policy (caller CANNOT weaken gate!)
+   * - Commits revision + evidence + session snapshot while RETAINING `active_attempt_id` & setting
+   *   `pending_sync_source_rev = sourceRev` until caller finishes lease-protected `completeWorkspaceSync`!
+   */
+  commitVerifiedRevision(params: {
+    projectId: string;
+    attemptId: string;
+    commandId: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    expectedWorkerEpoch: number;
+    sourceRev: string;
+    artifactDigestHex: string;
+    artifactDigestLabel: string;
+    evidence: PlaytestEvidence;
+    sessionSnapshot: SessionSnapshot;
+    summary: string;
+    /** Optional cross-check only; authoritative policy is ALWAYS loaded from DB! */
+    expectedTestSuiteVersion?: string;
+  }): { revision: RevisionRecord; nextCasVersion: number } {
+    const evidence = PlaytestEvidenceSchema.parse(params.evidence);
+    const snapshot = SessionSnapshotSchema.parse(params.sessionSnapshot);
+
+    return this.runTransaction(() => {
+      const policy = this.getProjectPolicy(params.projectId);
+      if (!policy) {
+        throw new PromotionGateError(
+          `Project "${params.projectId}" has no trusted DB PlaytestPolicy registered; refusing commit`,
+        );
+      }
+      if (
+        params.expectedTestSuiteVersion &&
+        params.expectedTestSuiteVersion !== policy.expectedSuiteVersion
+      ) {
+        throw new PromotionGateError(
+          `Caller testSuiteVersion (${params.expectedTestSuiteVersion}) conflicts with DB-trusted policy (${policy.expectedSuiteVersion})`,
+        );
+      }
+
+      const sync = this.getProjectSyncState(params.projectId);
+      if (!sync) throw new Error(`Project not found: ${params.projectId}`);
+      if (sync.activeAttemptId !== params.attemptId) {
+        throw new LedgerConflictError(
+          `Attempt "${params.attemptId}" does not hold write authority for project "${params.projectId}" (holder=${String(sync.activeAttemptId)})`,
+        );
+      }
+      if (sync.workerEpoch !== params.expectedWorkerEpoch) {
+        throw new LedgerConflictError(
+          `Stale workerEpoch on commit: current=${sync.workerEpoch}, expected=${params.expectedWorkerEpoch}`,
+        );
+      }
+      const currentPreview = sync.previewRev ?? 0;
+      if (currentPreview !== params.expectedRevision) {
+        throw new LedgerConflictError(
+          `Preview CAS conflict on commit: current=${currentPreview}, expected=${params.expectedRevision}`,
+        );
+      }
+      if (sync.casVersion !== params.expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Monotonic CAS conflict on commit: current=${sync.casVersion}, expected=${params.expectedCasVersion}`,
+        );
+      }
+
+      // Verify attempt-bound candidate sourceRev / artifactDigestHex / seed / sceneId from DB!
+      const attRow = this.db
+        .prepare(
+          `SELECT candidate_source_rev, candidate_digest_hex, expected_seed, expected_scene_id
+           FROM attempts
+           WHERE attempt_id = ? AND project_id = ? AND command_id = ? AND worker_epoch = ?`,
+        )
+        .get(
+          params.attemptId,
+          params.projectId,
+          params.commandId,
+          params.expectedWorkerEpoch,
+        ) as
+        | {
+            candidate_source_rev: string | null;
+            candidate_digest_hex: string | null;
+            expected_seed: number | null;
+            expected_scene_id: string | null;
+          }
+        | undefined;
+      if (
+        !attRow ||
+        !attRow.candidate_source_rev ||
+        !attRow.candidate_digest_hex ||
+        attRow.expected_seed === null ||
+        !attRow.expected_scene_id
+      ) {
+        throw new PromotionGateError(
+          `Attempt "${params.attemptId}" has no DB-bound build candidate; call recordAttemptBuildCandidate first`,
+        );
+      }
+      if (attRow.candidate_source_rev !== params.sourceRev) {
+        throw new PromotionGateError(
+          `sourceRev mismatch vs attempt build candidate: commit=${params.sourceRev}, built=${attRow.candidate_source_rev}`,
+        );
+      }
+      if (attRow.candidate_digest_hex !== params.artifactDigestHex) {
+        throw new PromotionGateError(
+          `artifactDigestHex mismatch vs attempt build candidate: commit=${params.artifactDigestHex}, built=${attRow.candidate_digest_hex}`,
+        );
+      }
+
+      const gate = evaluatePromotionGate(evidence, policy.profile, {
+        artifactDigestHex: attRow.candidate_digest_hex,
+        testSuiteVersion: policy.expectedSuiteVersion,
+        seed: Number(attRow.expected_seed),
+        startSceneId: attRow.expected_scene_id,
+      });
+      if (!gate.promotable) {
+        throw new PromotionGateError(
+          `Authoritative DB-policy promotion gate rejected commit: ${gate.reasons.join("; ")}`,
+        );
+      }
+
+      const maxRow = this.db
+        .prepare(`SELECT COALESCE(MAX(revision), 0) AS max_rev FROM revisions WHERE project_id = ?`)
+        .get(params.projectId) as { max_rev: number };
+      const nextRev = Number(maxRow.max_rev) + 1;
+      const parentRev = sync.previewRev;
+      const now = new Date().toISOString();
+
+      const candidateRecord: RevisionRecord = RevisionRecordSchema.parse({
+        revision: nextRev,
+        projectId: params.projectId,
+        parentRevision: parentRev,
+        commandId: params.commandId,
+        sourceRev: params.sourceRev,
+        artifactDigestHex: params.artifactDigestHex,
+        artifactDigestLabel: params.artifactDigestLabel,
+        evidenceId: evidence.evidenceId,
+        piActiveLeafId: snapshot.activeLeafId,
+        summary: params.summary,
+        createdAt: now,
+      });
+
+      this.insertEvidenceImmutable(params.projectId, params.attemptId, evidence);
+
+      this.db
+        .prepare(
+          `INSERT INTO revisions (
+            project_id, revision, parent_revision, command_id, source_rev,
+            artifact_digest_hex, artifact_digest_label, evidence_id, pi_active_leaf_id, summary, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          candidateRecord.projectId,
+          candidateRecord.revision,
+          candidateRecord.parentRevision,
+          candidateRecord.commandId,
+          candidateRecord.sourceRev,
+          candidateRecord.artifactDigestHex,
+          candidateRecord.artifactDigestLabel,
+          candidateRecord.evidenceId,
+          candidateRecord.piActiveLeafId,
+          candidateRecord.summary,
+          candidateRecord.createdAt,
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO session_snapshots (
+            project_id, revision, adapter_kind, provider, model_id,
+            active_leaf_id, snapshot_json, saved_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.projectId,
+          nextRev,
+          snapshot.adapterKind,
+          snapshot.provider,
+          snapshot.modelId,
+          snapshot.activeLeafId,
+          JSON.stringify(snapshot),
+          snapshot.savedAt,
+        );
+
+      const attUpd = this.db
+        .prepare(
+          `UPDATE attempts
+           SET status = 'committed', candidate_digest_hex = ?, evidence_id = ?,
+               committed_revision = ?, finished_at = ?
+           WHERE attempt_id = ?
+             AND project_id = ?
+             AND command_id = ?
+             AND status IN ('queued','running','building','playtesting')
+             AND base_revision = ?
+             AND base_cas_version = ?
+             AND worker_epoch = ?`,
+        )
+        .run(
+          params.artifactDigestHex,
+          evidence.evidenceId,
+          nextRev,
+          now,
+          params.attemptId,
+          params.projectId,
+          params.commandId,
+          params.expectedRevision,
+          params.expectedCasVersion,
+          params.expectedWorkerEpoch,
+        );
+      if (attUpd.changes !== 1) {
+        throw new LedgerConflictError(`Failed to commit attempt "${params.attemptId}" (state mismatch)`);
+      }
+
+      // Retain active_attempt_id & set pending_sync_source_rev until completeWorkspaceSync finishes!
+      const nextCas = sync.casVersion + 1;
+      const projUpd = this.db
+        .prepare(
+          `UPDATE projects
+           SET preview_rev = ?, cas_version = ?, pending_sync_source_rev = ?, updated_at = ?
+           WHERE project_id = ? AND active_attempt_id = ? AND worker_epoch = ? AND cas_version = ?`,
+        )
+        .run(
+          nextRev,
+          nextCas,
+          params.sourceRev,
+          now,
+          params.projectId,
+          params.attemptId,
+          params.expectedWorkerEpoch,
+          params.expectedCasVersion,
+        );
+      if (projUpd.changes !== 1) {
+        throw new LedgerConflictError(`Failed to advance project pointers for "${params.projectId}"`);
+      }
+
+      return { revision: candidateRecord, nextCasVersion: nextCas };
+    });
+  }
+
+  /**
+   * Atomic <100ms rollback of `preview_rev` pointer, incrementing monotonic `cas_version` (ABA guard)
+   * while RETAINING `active_attempt_id` & setting `pending_sync_source_rev = target.sourceRev`
+   * until `completeWorkspaceSync` finishes aligning live workspace & session!
+   */
+  rollbackPreviewPointer(params: {
+    projectId: string;
+    attemptId: string;
+    commandId: string;
+    targetRevision: number;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    expectedWorkerEpoch: number;
+  }): { pointers: ProjectPointers; target: RevisionRecord; snapshot: SessionSnapshot } {
+    return this.runTransaction(() => {
+      const proj = this.getProject(params.projectId);
+      const sync = this.getProjectSyncState(params.projectId);
+      if (!proj || !sync) throw new Error(`Project not found: ${params.projectId}`);
+      if (sync.activeAttemptId !== params.attemptId) {
+        throw new LedgerConflictError(`Attempt "${params.attemptId}" does not hold write authority`);
+      }
+      if (sync.workerEpoch !== params.expectedWorkerEpoch) {
+        throw new LedgerConflictError(`Stale workerEpoch on rollback`);
+      }
+      if ((sync.previewRev ?? 0) !== params.expectedRevision) {
+        throw new LedgerConflictError(`Revision CAS conflict on rollback`);
+      }
+      if (sync.casVersion !== params.expectedCasVersion) {
+        throw new LedgerConflictError(`Monotonic CAS conflict on rollback`);
+      }
+
+      const target = this.getRevision(params.projectId, params.targetRevision);
+      if (!target) {
+        throw new Error(`Target revision v${params.targetRevision} not found`);
+      }
+      const snapshot = this.getSessionSnapshot(params.projectId, params.targetRevision);
+      if (!snapshot) {
+        throw new Error(`Session snapshot missing for revision v${params.targetRevision}`);
+      }
+
+      const now = new Date().toISOString();
+      const nextCasVersion = sync.casVersion + 1;
+
+      const attUpd = this.db
+        .prepare(
+          `UPDATE attempts
+           SET status = 'committed', committed_revision = ?, finished_at = ?
+           WHERE attempt_id = ?
+             AND project_id = ?
+             AND command_id = ?
+             AND status IN ('queued','running','building','playtesting')
+             AND base_revision = ?
+             AND base_cas_version = ?
+             AND worker_epoch = ?`,
+        )
+        .run(
+          params.targetRevision,
+          now,
+          params.attemptId,
+          params.projectId,
+          params.commandId,
+          params.expectedRevision,
+          params.expectedCasVersion,
+          params.expectedWorkerEpoch,
+        );
+      if (attUpd.changes !== 1) {
+        throw new LedgerConflictError(`Failed to commit rollback attempt "${params.attemptId}"`);
+      }
+
+      // Retain active_attempt_id while workspace restores under lease!
+      const projUpd = this.db
+        .prepare(
+          `UPDATE projects
+           SET preview_rev = ?, cas_version = ?, pending_sync_source_rev = ?, updated_at = ?
+           WHERE project_id = ? AND active_attempt_id = ? AND worker_epoch = ? AND cas_version = ?`,
+        )
+        .run(
+          params.targetRevision,
+          nextCasVersion,
+          target.sourceRev,
+          now,
+          params.projectId,
+          params.attemptId,
+          params.expectedWorkerEpoch,
+          params.expectedCasVersion,
+        );
+      if (projUpd.changes !== 1) {
+        throw new LedgerConflictError(`Failed to flip preview_rev on rollback`);
+      }
+
+      return {
+        pointers: {
+          ...proj.pointers,
+          previewRev: params.targetRevision,
+          casVersion: nextCasVersion,
+          updatedAt: now,
+        },
+        target,
+        snapshot,
+      };
+    });
+  }
+
+  publishVerifiedRevision(projectId: string, revision: number): ProjectPointers {
+    return this.runTransaction(() => {
+      const proj = this.getProject(projectId);
+      if (!proj) throw new Error(`Project not found: ${projectId}`);
+      const rev = this.getRevision(projectId, revision);
+      if (!rev) throw new Error(`Revision v${revision} not found`);
+
+      const evRow = this.db
+        .prepare(`SELECT project_id, artifact_digest_hex, promotable, evidence_json FROM playtest_evidence WHERE evidence_id = ?`)
+        .get(rev.evidenceId) as
+        | { project_id: string; artifact_digest_hex: string; promotable: number; evidence_json: string }
+        | undefined;
+      if (!evRow) {
+        throw new PromotionGateError(`Cannot publish v${revision}: missing evidence ${rev.evidenceId}`);
+      }
+      if (evRow.project_id !== projectId) {
+        throw new PromotionGateError(
+          `Cannot publish v${revision}: evidence ${rev.evidenceId} belongs to another project`,
+        );
+      }
+      if (evRow.artifact_digest_hex !== rev.artifactDigestHex || evRow.promotable !== 1) {
+        throw new PromotionGateError(
+          `Cannot publish v${revision}: evidence digest/promotable mismatch`,
+        );
+      }
+      const ev = PlaytestEvidenceSchema.parse(JSON.parse(evRow.evidence_json));
+      if (!ev.promotable || ev.artifactDigestHex !== rev.artifactDigestHex) {
+        throw new PromotionGateError(
+          `Cannot publish v${revision}: parsed evidence is not promotable for ${rev.artifactDigestHex}`,
+        );
+      }
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE projects SET published_rev = ?, published_digest_label = ?, updated_at = ? WHERE project_id = ?`,
+        )
+        .run(revision, rev.artifactDigestLabel, now, projectId);
+
+      return {
+        ...proj.pointers,
+        publishedRev: revision,
+        publishedDigestLabel: rev.artifactDigestLabel,
+        updatedAt: now,
+      };
+    });
+  }
+
+  getRevision(projectId: string, revision: number): RevisionRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM revisions WHERE project_id = ? AND revision = ?`)
+      .get(projectId, revision) as Record<string, unknown> | undefined;
+    return row ? mapRevisionRow(row) : null;
+  }
+
+  listRevisions(projectId: string): RevisionRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM revisions WHERE project_id = ? ORDER BY revision DESC`)
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map(mapRevisionRow);
+  }
+
+  getSessionSnapshot(projectId: string, revision: number): SessionSnapshot | null {
+    const row = this.db
+      .prepare(`SELECT snapshot_json FROM session_snapshots WHERE project_id = ? AND revision = ?`)
+      .get(projectId, revision) as { snapshot_json: string } | undefined;
+    if (!row) return null;
+    return SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json));
+  }
+
+  getEvidence(evidenceId: string): PlaytestEvidence | null {
+    const row = this.db
+      .prepare(`SELECT evidence_json FROM playtest_evidence WHERE evidence_id = ?`)
+      .get(evidenceId) as { evidence_json: string } | undefined;
+    return row ? PlaytestEvidenceSchema.parse(JSON.parse(row.evidence_json)) : null;
+  }
+
+  recordCost(entry: CostLedgerEntry): void {
+    this.db
+      .prepare(
+        `INSERT INTO cost_ledger (
+          entry_id, project_id, attempt_id, category, provider, model,
+          input_tokens, output_tokens, cost_usd, succeeded, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.entryId,
+        entry.projectId,
+        entry.attemptId,
+        entry.category,
+        entry.provider,
+        entry.model,
+        entry.inputTokens,
+        entry.outputTokens,
+        entry.costUsd,
+        entry.succeeded ? 1 : 0,
+        entry.createdAt,
+      );
+  }
+
+  getProjectTotalCost(projectId: string): {
+    totalUsd: number;
+    succeededUsd: number;
+    failedAndRetryUsd: number;
+    entryCount: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(cost_usd), 0) AS total_usd,
+           COALESCE(SUM(CASE WHEN succeeded = 1 THEN cost_usd ELSE 0 END), 0) AS ok_usd,
+           COALESCE(SUM(CASE WHEN succeeded = 0 THEN cost_usd ELSE 0 END), 0) AS fail_usd,
+           COUNT(*) AS cnt
+         FROM cost_ledger WHERE project_id = ?`,
+      )
+      .get(projectId) as { total_usd: number; ok_usd: number; fail_usd: number; cnt: number };
+    return {
+      totalUsd: Number(row.total_usd),
+      succeededUsd: Number(row.ok_usd),
+      failedAndRetryUsd: Number(row.fail_usd),
+      entryCount: Number(row.cnt),
+    };
+  }
+
+  getAssetCandidateByKey(
+    projectId: string,
+    providerAccountId: string,
+    idempotencyKey: string,
+  ): AssetCandidate | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM asset_candidates
+         WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
+      )
+      .get(projectId, providerAccountId, idempotencyKey) as Record<string, unknown> | undefined;
+    return row ? mapCandidateRow(row) : null;
+  }
+
+  claimAssetCandidateSubmission(params: {
+    projectId: string;
+    slotId: string;
+    providerAccountId: string;
+    idempotencyKey: string;
+    requestFingerprint: string;
+    provider: string;
+    model: string;
+    allowResubmit: boolean;
+  }): AssetCandidateClaimResult {
+    return this.runTransaction(() => {
+      const existing = this.getAssetCandidateByKey(
+        params.projectId,
+        params.providerAccountId,
+        params.idempotencyKey,
+      );
+      const now = new Date().toISOString();
+
+      if (!existing) {
+        const created: AssetCandidate = AssetCandidateSchema.parse({
+          candidateId: randomUUID(),
+          projectId: params.projectId,
+          slotId: params.slotId,
+          providerAccountId: params.providerAccountId,
+          idempotencyKey: params.idempotencyKey,
+          requestFingerprint: params.requestFingerprint,
+          status: "pending",
+          remoteStatus: "pending",
+          localState: "none",
+          version: 1,
+          provider: params.provider,
+          model: params.model,
+          createdAt: now,
+          updatedAt: now,
+        });
+        this.db
+          .prepare(
+            `INSERT INTO asset_candidates (
+              candidate_id, project_id, slot_id, provider_account_id, idempotency_key,
+              request_fingerprint, status, remote_status, local_state, version,
+              content_hash, local_path, width, height, cost_usd,
+              provider, model, provider_job_id, error_message, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, ?, ?)`,
+          )
+          .run(
+            created.candidateId,
+            created.projectId,
+            created.slotId,
+            created.providerAccountId,
+            created.idempotencyKey,
+            created.requestFingerprint,
+            created.status,
+            created.remoteStatus,
+            created.localState,
+            created.version,
+            created.provider,
+            created.model,
+            created.createdAt,
+            created.updatedAt,
+          );
+        return { action: "submit", candidate: created };
+      }
+
+      if (existing.requestFingerprint !== params.requestFingerprint) {
+        throw new CommandPayloadMismatchError(params.idempotencyKey);
+      }
+
+      if (existing.status === "ready") {
+        return { action: "reuse_ready", candidate: existing };
+      }
+
+      if (existing.remoteStatus === "completed") {
+        if (existing.localState === "fetching") {
+          // Check OS-level PID liveness of fetch lease owner: if owner process died (e.g. SIGKILL mid-write),
+          // atomically reclaim the fetch lease so recovery can call `fetchJobArtifact` without re-billing!
+          const ownerRow = this.db
+            .prepare(`SELECT fetch_owner_pid FROM asset_candidates WHERE candidate_id = ?`)
+            .get(existing.candidateId) as { fetch_owner_pid: number | null } | undefined;
+          const ownerPid =
+            ownerRow && ownerRow.fetch_owner_pid !== null ? Number(ownerRow.fetch_owner_pid) : null;
+          if (ownerPid !== null && isProcessAlive(ownerPid)) {
+            return { action: "in_progress", candidate: existing };
+          }
+          const nextVersion = existing.version + 1;
+          const reclaimed = this.db
+            .prepare(
+              `UPDATE asset_candidates
+               SET local_state = 'fetching', fetch_owner_pid = ?, version = ?, updated_at = ?
+               WHERE candidate_id = ? AND version = ? AND local_state = 'fetching'`,
+            )
+            .run(process.pid, nextVersion, now, existing.candidateId, existing.version);
+          if (reclaimed.changes !== 1) {
+            const latest = this.getAssetCandidate(existing.candidateId) ?? existing;
+            return { action: "in_progress", candidate: latest };
+          }
+          return {
+            action: "fetch_remote",
+            candidate: {
+              ...existing,
+              localState: "fetching",
+              version: nextVersion,
+              updatedAt: now,
+            },
+          };
+        }
+        if (existing.localState !== "persisted") {
+          const nextVersion = existing.version + 1;
+          const res = this.db
+            .prepare(
+              `UPDATE asset_candidates
+               SET local_state = 'fetching', fetch_owner_pid = ?, version = ?, updated_at = ?
+               WHERE candidate_id = ? AND version = ? AND local_state IN ('none','write_failed')`,
+            )
+            .run(process.pid, nextVersion, now, existing.candidateId, existing.version);
+          if (res.changes !== 1) {
+            const latest = this.getAssetCandidate(existing.candidateId) ?? existing;
+            return { action: "in_progress", candidate: latest };
+          }
+          return {
+            action: "fetch_remote",
+            candidate: {
+              ...existing,
+              localState: "fetching",
+              version: nextVersion,
+              updatedAt: now,
+            },
+          };
+        }
+      }
+
+      if (existing.remoteStatus === "pending" || existing.remoteStatus === "unknown_outcome") {
+        return { action: "poll_remote", candidate: existing };
+      }
+
+      if (existing.remoteStatus === "failed" && !params.allowResubmit) {
+        return { action: "poll_remote", candidate: existing };
+      }
+
+      const nextVersion = existing.version + 1;
+      const res = this.db
+        .prepare(
+          `UPDATE asset_candidates
+           SET status = 'pending', remote_status = 'pending', error_message = NULL,
+               version = ?, updated_at = ?
+           WHERE candidate_id = ? AND version = ?`,
+        )
+        .run(nextVersion, now, existing.candidateId, existing.version);
+      if (res.changes !== 1) {
+        const latest = this.getAssetCandidate(existing.candidateId) ?? existing;
+        return { action: "in_progress", candidate: latest };
+      }
+      return {
+        action: "submit",
+        candidate: {
+          ...existing,
+          status: "pending",
+          remoteStatus: "pending",
+          version: nextVersion,
+          updatedAt: now,
+        },
+      };
+    });
+  }
+
+  updateAssetCandidateVersioned(
+    candidateId: string,
+    expectedVersion: number,
+    patch: {
+      status?: AssetCandidate["status"];
+      remoteStatus?: AssetCandidate["remoteStatus"];
+      localState?: AssetCandidate["localState"];
+      contentHash?: string;
+      localPath?: string;
+      width?: number;
+      height?: number;
+      costUsd?: number;
+      providerJobId?: string;
+      errorMessage?: string;
+      updatedAt: string;
+    },
+  ): AssetCandidate {
+    return this.runTransaction(() => {
+      const existing = this.getAssetCandidate(candidateId);
+      if (!existing) {
+        throw new Error(`Asset candidate not found: ${candidateId}`);
+      }
+      if (existing.version !== expectedVersion) {
+        throw new LedgerConflictError(
+          `Asset candidate "${candidateId}" version conflict: expected ${expectedVersion}, actual ${existing.version}`,
+        );
+      }
+
+      const next: AssetCandidate = AssetCandidateSchema.parse({
+        ...existing,
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.remoteStatus !== undefined ? { remoteStatus: patch.remoteStatus } : {}),
+        ...(patch.localState !== undefined ? { localState: patch.localState } : {}),
+        ...(patch.contentHash !== undefined ? { contentHash: patch.contentHash } : {}),
+        ...(patch.localPath !== undefined ? { localPath: patch.localPath } : {}),
+        ...(patch.width !== undefined ? { width: patch.width } : {}),
+        ...(patch.height !== undefined ? { height: patch.height } : {}),
+        ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd } : {}),
+        ...(patch.providerJobId !== undefined ? { providerJobId: patch.providerJobId } : {}),
+        ...(patch.errorMessage !== undefined ? { errorMessage: patch.errorMessage } : {}),
+        version: expectedVersion + 1,
+        updatedAt: patch.updatedAt,
+      });
+
+      const nextFetchOwnerPid = next.localState === "fetching" ? process.pid : null;
+      const res = this.db
+        .prepare(
+          `UPDATE asset_candidates
+           SET status = ?, remote_status = ?, local_state = ?, fetch_owner_pid = ?, version = ?,
+               content_hash = ?, local_path = ?, width = ?, height = ?,
+               cost_usd = ?, provider_job_id = ?, error_message = ?, updated_at = ?
+           WHERE candidate_id = ? AND version = ?`,
+        )
+        .run(
+          next.status,
+          next.remoteStatus,
+          next.localState,
+          nextFetchOwnerPid,
+          next.version,
+          next.contentHash ?? null,
+          next.localPath ?? null,
+          next.width ?? null,
+          next.height ?? null,
+          next.costUsd ?? null,
+          next.providerJobId ?? null,
+          next.errorMessage ?? null,
+          next.updatedAt,
+          candidateId,
+          expectedVersion,
+        );
+      if (res.changes !== 1) {
+        throw new LedgerConflictError(`Concurrent version conflict updating asset candidate ${candidateId}`);
+      }
+      return next;
+    });
+  }
+
+  getAssetCandidate(candidateId: string): AssetCandidate | null {
+    const row = this.db
+      .prepare(`SELECT * FROM asset_candidates WHERE candidate_id = ?`)
+      .get(candidateId) as Record<string, unknown> | undefined;
+    return row ? mapCandidateRow(row) : null;
+  }
+
+  private insertEvidenceImmutable(
+    projectId: string,
+    attemptId: string,
+    evidence: PlaytestEvidence,
+  ): void {
+    const serialized = canonicalJson(stripUndefinedForJson(evidence));
+    const existing = this.db
+      .prepare(
+        `SELECT project_id, attempt_id, artifact_digest_hex, evidence_json
+         FROM playtest_evidence WHERE evidence_id = ?`,
+      )
+      .get(evidence.evidenceId) as
+      | { project_id: string; attempt_id: string; artifact_digest_hex: string; evidence_json: string }
+      | undefined;
+
+    if (existing) {
+      const existingCanon = canonicalJson(stripUndefinedForJson(JSON.parse(existing.evidence_json)));
+      if (
+        existing.project_id === projectId &&
+        existing.attempt_id === attemptId &&
+        existing.artifact_digest_hex === evidence.artifactDigestHex &&
+        existingCanon === serialized
+      ) {
+        return;
+      }
+      throw new PromotionGateError(
+        `Evidence ID "${evidence.evidenceId}" already exists with conflicting payload or ownership`,
+      );
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO playtest_evidence (
+          evidence_id, project_id, attempt_id, artifact_digest_hex,
+          verification_level, promotable, evidence_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        evidence.evidenceId,
+        projectId,
+        attemptId,
+        evidence.artifactDigestHex,
+        evidence.verificationLevel,
+        evidence.promotable ? 1 : 0,
+        serialized,
+        evidence.createdAt,
+      );
+  }
+}
+
+function mapAttemptRow(row: Record<string, unknown>): AttemptRecord {
+  return {
+    attemptId: String(row.attempt_id),
+    commandId: String(row.command_id),
+    requestFingerprint: String(row.request_fingerprint),
+    projectId: String(row.project_id),
+    baseRevision: Number(row.base_revision),
+    baseCasVersion: Number(row.base_cas_version),
+    workerEpoch: Number(row.worker_epoch),
+    kind: String(row.kind) as AttemptRecord["kind"],
+    status: String(row.status) as TurnStatus,
+    ...(row.candidate_digest_hex !== null ? { candidateDigestHex: String(row.candidate_digest_hex) } : {}),
+    ...(row.evidence_id !== null ? { evidenceId: String(row.evidence_id) } : {}),
+    ...(row.error_code !== null ? { errorCode: String(row.error_code) } : {}),
+    ...(row.error_message !== null ? { errorMessage: String(row.error_message) } : {}),
+    ...(row.committed_revision !== null ? { committedRevision: Number(row.committed_revision) } : {}),
+    startedAt: String(row.started_at),
+    ...(row.finished_at !== null ? { finishedAt: String(row.finished_at) } : {}),
+  };
+}
+
+function mapRevisionRow(row: Record<string, unknown>): RevisionRecord {
+  return {
+    revision: Number(row.revision),
+    projectId: String(row.project_id),
+    parentRevision: row.parent_revision === null ? null : Number(row.parent_revision),
+    commandId: String(row.command_id),
+    sourceRev: String(row.source_rev),
+    artifactDigestHex: String(row.artifact_digest_hex),
+    artifactDigestLabel: String(row.artifact_digest_label),
+    evidenceId: String(row.evidence_id),
+    piActiveLeafId: row.pi_active_leaf_id === null ? null : String(row.pi_active_leaf_id),
+    summary: String(row.summary),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapCandidateRow(row: Record<string, unknown>): AssetCandidate {
+  return {
+    candidateId: String(row.candidate_id),
+    projectId: String(row.project_id),
+    slotId: String(row.slot_id),
+    providerAccountId: String(row.provider_account_id),
+    idempotencyKey: String(row.idempotency_key),
+    requestFingerprint: String(row.request_fingerprint),
+    status: String(row.status) as AssetCandidate["status"],
+    remoteStatus: String(row.remote_status) as AssetCandidate["remoteStatus"],
+    localState: String(row.local_state) as AssetCandidate["localState"],
+    version: Number(row.version),
+    ...(row.content_hash !== null ? { contentHash: String(row.content_hash) } : {}),
+    ...(row.local_path !== null ? { localPath: String(row.local_path) } : {}),
+    ...(row.width !== null ? { width: Number(row.width) } : {}),
+    ...(row.height !== null ? { height: Number(row.height) } : {}),
+    ...(row.cost_usd !== null ? { costUsd: Number(row.cost_usd) } : {}),
+    provider: String(row.provider),
+    model: String(row.model),
+    ...(row.provider_job_id !== null ? { providerJobId: String(row.provider_job_id) } : {}),
+    ...(row.error_message !== null ? { errorMessage: String(row.error_message) } : {}),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}

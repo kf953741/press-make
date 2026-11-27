@@ -1,0 +1,549 @@
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import {
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  createAgentSession,
+  createExtensionRuntime,
+  loadSkillsFromDir,
+  type AgentSession,
+  type AgentSessionEvent,
+  type FileEntry,
+  type LoadExtensionsResult,
+  type ResourceDiagnostic,
+  type ResourceLoader,
+  type SessionEntry,
+  type SessionHeader,
+  type Skill,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import {
+  PiSessionSnapshotSchema,
+  type CodingRunRequest,
+  type CodingRunResult,
+  type CodingSession,
+  type RuntimeEvent,
+  type SessionSnapshot,
+} from "@pressmake/protocol";
+import { createStage1WorkspaceTools } from "./tools.js";
+
+export interface PiCodingSessionOptions {
+  cwd: string;
+  provider: string;
+  modelId: string;
+  apiKey?: string;
+  model?: Model<Api>;
+  modelRuntime?: ModelRuntime;
+  skillPaths?: string[];
+  extraTools?: ToolDefinition<any, any, any>[];
+  initialSnapshot?: SessionSnapshot;
+  /** Disable auto-retry inside tests or customize retry count. */
+  retrySettings?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number };
+}
+
+interface ActiveAttemptState {
+  attemptId: string;
+  session: AgentSession | null;
+  settledPromise: Promise<void>;
+  resolveSettled: () => void;
+  aborted: boolean;
+}
+
+/**
+ * Strictly isolated Pi `ResourceLoader` with ZERO filesystem auto-discovery:
+ * - Never scans `~/.pi`, ancestor directories, `AGENTS.md`, `SYSTEM.md`, or `APPEND_SYSTEM.md`
+ * - Returns ONLY the app-supplied literal `systemPrompt` and explicit whitelisted `skillPaths`
+ * - Disables all extensions, MCP, themes, prompt templates, and external context files
+ */
+export class IsolatedPressMakeResourceLoader implements ResourceLoader {
+  private readonly emptyExtensions: LoadExtensionsResult = {
+    extensions: [],
+    errors: [],
+    runtime: createExtensionRuntime(),
+  };
+  private loadedSkills: Skill[] = [];
+  private skillDiagnostics: ResourceDiagnostic[] = [];
+
+  constructor(
+    private readonly systemPrompt: string,
+    private readonly explicitSkillDirs: readonly string[] = [],
+  ) {}
+
+  getExtensions(): LoadExtensionsResult {
+    return this.emptyExtensions;
+  }
+
+  getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] } {
+    return { skills: this.loadedSkills, diagnostics: this.skillDiagnostics };
+  }
+
+  getPrompts() {
+    return { prompts: [], diagnostics: [] };
+  }
+
+  getThemes() {
+    return { themes: [], diagnostics: [] };
+  }
+
+  getAgentsFiles() {
+    return { agentsFiles: [] };
+  }
+
+  getSystemPrompt(): string | undefined {
+    return this.systemPrompt;
+  }
+
+  getSystemPromptSource(): { path: string } | undefined {
+    return undefined;
+  }
+
+  getAppendSystemPrompt(): string[] {
+    return [];
+  }
+
+  getAppendSystemPromptSources(): Array<{ path: string }> {
+    return [];
+  }
+
+  extendResources(): void {
+    // Explicitly ignored: extensions cannot inject external resources
+  }
+
+  async reload(): Promise<void> {
+    const skills: Skill[] = [];
+    const diagnostics: ResourceDiagnostic[] = [];
+    for (const dir of this.explicitSkillDirs) {
+      const res = loadSkillsFromDir({ dir, source: "pressmake-builtin" });
+      skills.push(...res.skills);
+      diagnostics.push(...res.diagnostics);
+    }
+    this.loadedSkills = skills;
+    this.skillDiagnostics = diagnostics;
+  }
+}
+
+/**
+ * Anti-corruption wrapper around `@earendil-works/pi-coding-agent@1.3.0`.
+ * Enforces:
+ * 1) Strict `IsolatedPressMakeResourceLoader` (zero external auto-discovery or `APPEND_SYSTEM.md`)
+ * 2) Restricted Stage 1 tools only (`noTools: "builtin"` -> no arbitrary shell)
+ * 3) Explicit `activeLeafId` persistence & `branch(leafId)` / `resetLeaf()` on restore so
+ *    failed branches NEVER resurrect
+ * 4) Attempt registration & AbortSignal subscription BEFORE first `await`, outer `finally` cleanup
+ * 5) Mandatory `agent_settled` observation on `"started"` runs & explicit `"handled"` disposition
+ */
+export class PiCodingSession implements CodingSession {
+  readonly adapterKind = "pi-sdk" as const;
+
+  private sessionManager: SessionManager;
+  private modelRuntime: ModelRuntime | null = null;
+  private activeAttempt: ActiveAttemptState | null = null;
+  private readonly settledPromises = new Map<string, Promise<void>>();
+  private activeSession: AgentSession | null = null;
+
+  constructor(private readonly options: PiCodingSessionOptions) {
+    this.sessionManager = options.initialSnapshot
+      ? buildSessionManagerFromSnapshot(options.cwd, options.initialSnapshot)
+      : SessionManager.inMemory(options.cwd);
+  }
+
+  /** Exposed strictly for internal diagnostics & unit tests. */
+  getInternalSessionManager(): SessionManager {
+    return this.sessionManager;
+  }
+
+  private async ensureModelRuntime(): Promise<{ runtime: ModelRuntime; model: Model<Api> }> {
+    if (!this.modelRuntime) {
+      if (this.options.modelRuntime) {
+        this.modelRuntime = this.options.modelRuntime;
+      } else {
+        this.modelRuntime = await ModelRuntime.create({
+          allowModelNetwork: false,
+          refreshOnCreate: false,
+        });
+      }
+      if (this.options.apiKey) {
+        await this.modelRuntime.setRuntimeApiKey(this.options.provider, this.options.apiKey);
+      }
+    }
+
+    const model =
+      this.options.model ??
+      this.modelRuntime.getModel(this.options.provider, this.options.modelId);
+    if (!model) {
+      throw new Error(
+        `Model "${this.options.provider}/${this.options.modelId}" not found in ModelRuntime`,
+      );
+    }
+    return { runtime: this.modelRuntime, model };
+  }
+
+  async run(
+    request: CodingRunRequest,
+    onEvent?: (event: RuntimeEvent) => void,
+  ): Promise<CodingRunResult> {
+    if (this.activeAttempt) {
+      throw new Error(
+        `PiCodingSession already running attempt "${this.activeAttempt.attemptId}"; single active attempt enforced`,
+      );
+    }
+
+    // Register attempt & settled gate synchronously BEFORE the very first `await`!
+    let resolveSettled!: () => void;
+    const settledPromise = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+
+    const attemptState: ActiveAttemptState = {
+      attemptId: request.attemptId,
+      session: null,
+      settledPromise,
+      resolveSettled,
+      aborted: Boolean(request.signal?.aborted),
+    };
+    this.activeAttempt = attemptState;
+    this.settledPromises.set(request.attemptId, settledPromise);
+
+    const onAbortSignal = () => {
+      attemptState.aborted = true;
+      if (attemptState.session) {
+        void attemptState.session.abort();
+      }
+    };
+    if (!attemptState.aborted) {
+      request.signal?.addEventListener("abort", onAbortSignal, { once: true });
+    }
+
+    let session: AgentSession | null = null;
+    let unsubscribe: (() => void) | null = null;
+
+    try {
+      // Fast-path pre-aborted before init
+      if (attemptState.aborted) {
+        const snapshot = await this.exportSnapshot();
+        return {
+          attemptId: request.attemptId,
+          disposition: "cancelled",
+          settled: false,
+          cancelled: true,
+          finalText: "",
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: this.options.provider,
+          modelId: this.options.modelId,
+          snapshot,
+        };
+      }
+
+      const { runtime, model } = await this.ensureModelRuntime();
+      const emit = (event: RuntimeEvent) => onEvent?.(event);
+
+      const settingsManager = SettingsManager.inMemory({
+        ...(this.options.retrySettings ? { retry: this.options.retrySettings } : {}),
+      });
+
+      const resourceLoader = new IsolatedPressMakeResourceLoader(
+        request.systemPrompt,
+        this.options.skillPaths ?? [],
+      );
+      await resourceLoader.reload();
+
+      if (attemptState.aborted) {
+        const snapshot = await this.exportSnapshot();
+        return {
+          attemptId: request.attemptId,
+          disposition: "cancelled",
+          settled: false,
+          cancelled: true,
+          finalText: "",
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: this.options.provider,
+          modelId: this.options.modelId,
+          snapshot,
+        };
+      }
+
+      const customTools = [
+        ...createStage1WorkspaceTools(request.workspaceDir),
+        ...(this.options.extraTools ?? []),
+      ];
+
+      const created = await createAgentSession({
+        cwd: request.workspaceDir,
+        modelRuntime: runtime,
+        model,
+        noTools: "builtin",
+        customTools,
+        resourceLoader,
+        sessionManager: this.sessionManager,
+        settingsManager,
+      });
+      session = created.session;
+      attemptState.session = session;
+      this.activeSession = session;
+
+      // Re-check abort right after async session creation before prompting
+      if (attemptState.aborted) {
+        const snapshot = await this.exportSnapshot();
+        return {
+          attemptId: request.attemptId,
+          disposition: "cancelled",
+          settled: false,
+          cancelled: true,
+          finalText: "",
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: this.options.provider,
+          modelId: this.options.modelId,
+          snapshot,
+        };
+      }
+
+      const toolStartTimes = new Map<string, number>();
+      let agentSettledFired = false;
+      let agentSettledAborted = false;
+      let resolveAgentSettled!: () => void;
+      const agentSettledGate = new Promise<void>((resolve) => {
+        resolveAgentSettled = resolve;
+      });
+
+      let streamedText = "";
+      const baselineStats = session.getSessionStats();
+
+      unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+        const ts = new Date().toISOString();
+        switch (event.type) {
+          case "message_update": {
+            const ame = event.assistantMessageEvent;
+            if (ame.type === "text_delta" && ame.delta) {
+              streamedText += ame.delta;
+              emit({
+                type: "assistant_delta",
+                attemptId: request.attemptId,
+                text: ame.delta,
+                timestamp: ts,
+              });
+            }
+            break;
+          }
+          case "tool_execution_start": {
+            toolStartTimes.set(event.toolCallId, Date.now());
+            emit({
+              type: "tool_started",
+              attemptId: request.attemptId,
+              callId: event.toolCallId,
+              toolName: event.toolName,
+              timestamp: ts,
+            });
+            break;
+          }
+          case "tool_execution_end": {
+            const startedAt = toolStartTimes.get(event.toolCallId) ?? Date.now();
+            toolStartTimes.delete(event.toolCallId);
+            emit({
+              type: "tool_finished",
+              attemptId: request.attemptId,
+              callId: event.toolCallId,
+              toolName: event.toolName,
+              ok: !event.isError,
+              durationMs: Math.max(0, Date.now() - startedAt),
+              ...(event.isError ? { errorMessage: extractErrorText(event.result) } : {}),
+              timestamp: ts,
+            });
+            break;
+          }
+          case "agent_settled": {
+            agentSettledFired = true;
+            agentSettledAborted = event.aborted;
+            resolveAgentSettled();
+            break;
+          }
+          default:
+            break;
+        }
+      });
+
+      let preflightDisposition: "started" | "handled" | "queued" | undefined;
+      let runError: string | undefined;
+
+      try {
+        await session.prompt(request.userPrompt, {
+          expandPromptTemplates: false,
+          preflightResult: (disposition) => {
+            preflightDisposition = disposition;
+          },
+        });
+
+        if (preflightDisposition === "started") {
+          if (!agentSettledFired) {
+            await Promise.race([agentSettledGate, session.waitForIdle()]);
+          }
+          await session.waitForIdle();
+        } else {
+          await session.waitForIdle();
+        }
+      } catch (err) {
+        runError = err instanceof Error ? err.message : String(err);
+      }
+
+      const afterStats = session.getSessionStats();
+      const lastAssistant = findLastAssistantMessage(session.messages);
+      if (!runError && lastAssistant?.stopReason === "error") {
+        runError = lastAssistant.errorMessage ?? "Assistant returned stopReason='error'";
+      }
+
+      const cancelled =
+        attemptState.aborted ||
+        agentSettledAborted ||
+        lastAssistant?.stopReason === "aborted";
+
+      // Started runs MUST observe authoritative `agent_settled` before reporting settled!
+      if (!cancelled && !runError && preflightDisposition === "started" && !agentSettledFired) {
+        runError = "Pi session prompt returned without observing authoritative agent_settled event";
+      }
+
+      const finalText = extractAssistantText(lastAssistant) || streamedText;
+      const snapshot = await this.exportSnapshot();
+
+      const disposition = cancelled
+        ? "cancelled"
+        : runError
+          ? "failed"
+          : preflightDisposition === "handled"
+            ? "preflight_handled"
+            : "settled";
+
+      return {
+        attemptId: request.attemptId,
+        disposition,
+        settled: disposition === "settled" || disposition === "preflight_handled",
+        cancelled,
+        finalText,
+        inputTokens: Math.max(0, afterStats.tokens.input - baselineStats.tokens.input),
+        outputTokens: Math.max(0, afterStats.tokens.output - baselineStats.tokens.output),
+        costUsd: Math.max(0, afterStats.cost - baselineStats.cost),
+        provider: this.options.provider,
+        modelId: this.options.modelId,
+        snapshot,
+        ...(runError ? { errorMessage: runError } : {}),
+      };
+    } finally {
+      request.signal?.removeEventListener("abort", onAbortSignal);
+      unsubscribe?.();
+      session?.dispose();
+      if (this.activeSession === session) {
+        this.activeSession = null;
+      }
+      if (this.activeAttempt === attemptState) {
+        this.activeAttempt = null;
+      }
+      resolveSettled();
+    }
+  }
+
+  async cancel(attemptId: string): Promise<void> {
+    if (this.activeAttempt && this.activeAttempt.attemptId === attemptId) {
+      this.activeAttempt.aborted = true;
+      if (this.activeAttempt.session) {
+        await this.activeAttempt.session.abort();
+      }
+    }
+  }
+
+  async awaitSettled(attemptId: string): Promise<void> {
+    const p = this.settledPromises.get(attemptId);
+    if (p) {
+      await p;
+    }
+  }
+
+  async exportSnapshot(): Promise<SessionSnapshot> {
+    const header: SessionHeader = this.sessionManager.getHeader() ?? {
+      type: "session",
+      version: 3,
+      id: this.sessionManager.getSessionId(),
+      timestamp: new Date().toISOString(),
+      cwd: this.sessionManager.getCwd(),
+    };
+    const entries: SessionEntry[] = this.sessionManager.getEntries();
+    const activeLeafId = this.sessionManager.getLeafId();
+
+    return PiSessionSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "pi-sdk",
+      provider: this.options.provider,
+      modelId: this.options.modelId,
+      headerJson: JSON.stringify(header),
+      entriesJson: JSON.stringify(entries),
+      activeLeafId,
+      savedAt: new Date().toISOString(),
+    });
+  }
+
+  async restore(snapshot: SessionSnapshot): Promise<void> {
+    if (this.activeAttempt) {
+      throw new Error(
+        `Cannot restore PiCodingSession while attempt "${this.activeAttempt.attemptId}" is active`,
+      );
+    }
+    this.activeSession?.dispose();
+    this.activeSession = null;
+    this.sessionManager = buildSessionManagerFromSnapshot(this.options.cwd, snapshot);
+  }
+}
+
+export function buildSessionManagerFromSnapshot(
+  cwd: string,
+  rawSnapshot: SessionSnapshot,
+): SessionManager {
+  const snapshot = PiSessionSnapshotSchema.parse(rawSnapshot);
+  const header = JSON.parse(snapshot.headerJson) as SessionHeader;
+  const entries = JSON.parse(snapshot.entriesJson) as SessionEntry[];
+  const fileEntries: FileEntry[] = [header, ...entries];
+
+  const sm = SessionManager.inMemory(cwd, { id: header.id }, fileEntries);
+  if (snapshot.activeLeafId !== null) {
+    sm.branch(snapshot.activeLeafId);
+  } else {
+    sm.resetLeaf();
+  }
+  return sm;
+}
+
+function findLastAssistantMessage(messages: readonly unknown[]): AssistantMessage | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i] as { role?: string } | undefined;
+    if (msg?.role === "assistant") {
+      return msg as AssistantMessage;
+    }
+  }
+  return undefined;
+}
+
+function extractAssistantText(msg: AssistantMessage | undefined): string {
+  if (!msg || !Array.isArray(msg.content)) return "";
+  return msg.content
+    .filter((block): block is { type: "text"; text: string } => block.type === "text")
+    .map((b) => b.text)
+    .join("");
+}
+
+function extractErrorText(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (result && typeof result === "object" && "content" in result) {
+    const content = (result as { content?: unknown }).content;
+    if (Array.isArray(content)) {
+      return content
+        .map((c) =>
+          c && typeof c === "object" && "text" in c ? String((c as { text: unknown }).text) : "",
+        )
+        .filter(Boolean)
+        .join(" ");
+    }
+  }
+  return "Tool execution failed";
+}

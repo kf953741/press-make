@@ -1,0 +1,1529 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { deflateSync } from "node:zlib";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  type BuiltArtifact,
+  type CodingRunRequest,
+  type CodingRunResult,
+  type CodingSession,
+  type EngineAdapter,
+  type MediaProvider,
+  type PlaytestEvidence,
+  type PlaytestProfile,
+  type ProjectMeta,
+  type SessionSnapshot,
+  type TurnCommand,
+} from "@pressmake/protocol";
+import { normalizeAndHashManifest, sha256Base32, sha256Hex } from "@pressmake/protocol/node";
+import {
+  AssetAdoptionError,
+  CommandPayloadMismatchError,
+  ImageProbeError,
+  LedgerConflictError,
+  LocalCasStore,
+  LocalLedger,
+  PromotionGateError,
+  SandboxViolationError,
+  TurnOrchestrator,
+  adoptCandidateIntoSlot,
+  createRestrictedWorkspaceOps,
+  generateCandidateAsset,
+  probeImageBytes,
+  resolveWorkspacePath,
+  type PlaytestExecutor,
+} from "./index.js";
+
+function makeTempDir(): Promise<string> {
+  return mkdtemp(path.join(os.tmpdir(), "pressmake-core-test-"));
+}
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i]!;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const t = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+  return Buffer.concat([len, t, data, crc]);
+}
+
+/** Builds a genuinely valid, CRC-32 verified, zlib-compressed RGBA PNG for real decoder tests! */
+function makeRealValidPng(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 4 + 1);
+    raw[row] = 0;
+    for (let x = 0; x < width; x++) {
+      raw[row + 1 + x * 4] = 240;
+      raw[row + 1 + x * 4 + 1] = 190;
+      raw[row + 1 + x * 4 + 2] = 95;
+      raw[row + 1 + x * 4 + 3] = 255;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function makeFakeSession(initialLeaf = "leaf-v0"): CodingSession & {
+  currentLeaf: string | null;
+  restoreCalls: Array<string | null>;
+  nextMutator?: (workspaceDir: string) => Promise<void>;
+} {
+  const session: CodingSession & {
+    currentLeaf: string | null;
+    restoreCalls: Array<string | null>;
+    nextMutator?: (workspaceDir: string) => Promise<void>;
+  } = {
+    adapterKind: "mock",
+    currentLeaf: initialLeaf,
+    restoreCalls: [],
+    async run(req: CodingRunRequest): Promise<CodingRunResult> {
+      if (this.nextMutator) {
+        await this.nextMutator(req.workspaceDir);
+      }
+      this.currentLeaf = `leaf-${req.command.commandId}`;
+      return {
+        attemptId: req.attemptId,
+        disposition: "settled",
+        settled: true,
+        cancelled: false,
+        finalText: `Applied ${req.command.kind}`,
+        inputTokens: 120,
+        outputTokens: 60,
+        costUsd: 0.02,
+        provider: "mock",
+        modelId: "mock-1",
+        snapshot: await this.exportSnapshot(),
+      };
+    },
+    async cancel() {},
+    async awaitSettled() {},
+    async exportSnapshot(): Promise<SessionSnapshot> {
+      return {
+        formatVersion: 1,
+        adapterKind: "mock",
+        provider: "mock",
+        modelId: "mock-1",
+        headerJson: JSON.stringify({ type: "session", id: "sess-1" }),
+        entriesJson: JSON.stringify([{ id: this.currentLeaf }]),
+        activeLeafId: this.currentLeaf,
+        savedAt: new Date().toISOString(),
+      };
+    },
+    async restore(snapshot: SessionSnapshot): Promise<void> {
+      this.currentLeaf = snapshot.activeLeafId;
+      this.restoreCalls.push(snapshot.activeLeafId);
+    },
+  };
+  return session;
+}
+
+function makeFakeEngine(): EngineAdapter {
+  return {
+    id: "phaser-2d",
+    displayName: "Phaser 2D",
+    async scaffold(dir) {
+      await mkdir(path.join(dir, "src"), { recursive: true });
+      await writeFile(path.join(dir, "src", "main.ts"), "export const version = 0;\n");
+      await writeFile(
+        path.join(dir, "design-constraints.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            gameTitle: "Sunlit Cove",
+            engineId: "phaser-2d",
+            coreFantasy: "Sail through sunlit rings",
+            coreLoop: "Steer -> boost -> upgrade -> reach lighthouse",
+            keyChoices: ["Safe channel vs 2x headwind shortcut"],
+            lockedRules: [
+              {
+                id: "rule-fixed-step",
+                statement: "Keep fixed 60Hz deterministic simulation",
+                lockedAtRevision: 0,
+                category: "feel",
+              },
+            ],
+            visualDirection: {
+              palette: ["#121212", "#E8B97E"],
+              camera: "Smooth top-down follow",
+              readabilityHierarchy: ["Boat", "Rings", "Reefs"],
+              uiSafeZones: "Top corners only",
+            },
+            audioDirection: { mood: "Warm maritime", eventCues: ["ring"] },
+          },
+          null,
+          2,
+        ),
+      );
+    },
+    async validate(dir) {
+      const txt = await readFile(path.join(dir, "src", "main.ts"), "utf8");
+      if (txt.includes("SYNTAX_BROKEN")) {
+        return {
+          ok: false,
+          issues: [{ severity: "error", code: "SYNTAX", message: "Broken syntax" }],
+          durationMs: 2,
+        };
+      }
+      return { ok: true, issues: [], durationMs: 2 };
+    },
+    async build(stagingDir, outDir): Promise<BuiltArtifact> {
+      const code = await readFile(path.join(stagingDir, "src", "main.ts"), "utf8");
+      const html = `<!doctype html><script>${code}</script>`;
+      const htmlPath = path.join(outDir, "index.html");
+      await writeFile(htmlPath, html, "utf8");
+      const bytes = Buffer.byteLength(html, "utf8");
+      const hashed = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          {
+            path: "index.html",
+            bytes,
+            sha256Hex: sha256Hex(html),
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        totalBytes: bytes,
+      });
+      return {
+        manifest: hashed.canonicalManifest,
+        artifactDigestHex: hashed.artifactDigestHex,
+        artifactDigestLabel: hashed.artifactDigestLabel,
+        outDir,
+        durationMs: 5,
+        warnings: [],
+      };
+    },
+    playtestProfile(): PlaytestProfile {
+      return {
+        engineId: "phaser-2d",
+        viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+        bootTimeoutMs: 5000,
+        requiresWebGL: false,
+        requiresPressMakeHook: true,
+        mandatoryAssertions: ["boot", "restart"],
+        defaultSeed: 42,
+        defaultSceneId: "cove-main",
+      };
+    },
+    skillsDir() {
+      return "/tmp/skills";
+    },
+  };
+}
+
+function makeEvidence(
+  artifactDigestHex: string,
+  promotable: boolean,
+  suiteVersion = "1.0.0",
+): PlaytestEvidence {
+  return {
+    evidenceId: `ev-${Math.random().toString(36).slice(2)}`,
+    artifactDigestHex,
+    testSuiteVersion: suiteVersion,
+    seed: 42,
+    startSceneId: "cove-main",
+    hookDetected: promotable,
+    smokePromotionAuthorized: false,
+    verificationLevel: promotable ? "gameplay_verified" : "failed",
+    promotable,
+    environments: [
+      {
+        browserName: "chromium",
+        browserVersion: "136",
+        gpuBackend: "angle-metal",
+        renderMode: "hardware",
+        webgl2Available: true,
+        viewportId: "desktop",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      },
+    ],
+    assertions: [
+      {
+        id: "boot",
+        viewportId: "desktop",
+        name: "Boot clean",
+        mandatory: true,
+        passed: true,
+      },
+      {
+        id: "restart",
+        viewportId: "desktop",
+        name: "Restart resets state cleanly",
+        mandatory: true,
+        passed: promotable,
+        ...(promotable ? {} : { message: "Health stayed at 0 after restart" }),
+      },
+    ],
+    contactSheetPaths: [],
+    consoleErrors: [],
+    waivedConsoleErrors: [],
+    pageErrors: [],
+    durationMs: 120,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+describe("@pressmake/core — hardened sandbox security & serialized edits", () => {
+  let root: string;
+  let outside: string;
+
+  beforeEach(async () => {
+    root = await makeTempDir();
+    outside = await makeTempDir();
+    await writeFile(path.join(outside, "secret.txt"), "TOP_SECRET");
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  });
+
+  it("blocks traversal, case-folded .GIT/.PressMake, internal symlink aliases, and external symlinks", async () => {
+    const ops = createRestrictedWorkspaceOps(root);
+    await mkdir(path.join(root, ".git"), { recursive: true });
+    await writeFile(path.join(root, ".git", "config"), "secret-git");
+    await symlink(path.join(root, ".git"), path.join(root, "git-alias"));
+    await symlink(outside, path.join(root, "escape-link"));
+
+    await expect(resolveWorkspacePath(root, "../secret.txt")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, "assets/%2e%2e/secret.txt")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, ".git/config")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, ".GIT/config")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, ".PressMake/ledger.db")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, "NODE_MODULES/pkg/index.js")).rejects.toThrow(SandboxViolationError);
+
+    await expect(ops.readText("git-alias/config")).rejects.toThrow(SandboxViolationError);
+    await expect(ops.writeText("git-alias/hooks", "pwn")).rejects.toThrow(SandboxViolationError);
+    await expect(ops.readText("escape-link/secret.txt")).rejects.toThrow(SandboxViolationError);
+    await expect(ops.writeText("escape-link/pwn.txt", "x")).rejects.toThrow(SandboxViolationError);
+
+    await ops.writeText("src/ok.ts", "const x = 1;\nconst y = 1;\n");
+    await expect(ops.editText("src/ok.ts", "= 1;", "= 2;")).rejects.toThrow(/Found 2 occurrences/);
+    const res = await ops.editText("src/ok.ts", "= 1;", "= 2;", { replaceAll: true });
+    expect(res.occurrences).toBe(2);
+
+    await ops.writeText("src/state.json", JSON.stringify({ a: 0, b: 0 }));
+    await Promise.all([
+      ops.updateJsonFile("src/state.json", (cur) => ({ ...(cur as Record<string, number>), a: 1 })),
+      ops.updateJsonFile("src/state.json", (cur) => ({ ...(cur as Record<string, number>), b: 2 })),
+    ]);
+    expect(JSON.parse(await ops.readText("src/state.json"))).toEqual({ a: 1, b: 2 });
+  });
+});
+
+describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted policy, media concurrency & 3 SIGKILL boundaries", () => {
+  let tempRoot: string;
+  let workspaceDir: string;
+  let ledger: LocalLedger;
+  let store: LocalCasStore;
+  const project: ProjectMeta = {
+    projectId: "proj-sunlit",
+    name: "Sunlit Cove",
+    engineId: "phaser-2d",
+    skeletonId: "sunlit-cove",
+    servingProfile: "standard-static",
+    createdAt: "2026-11-28T02:30:00.000Z",
+  };
+  const futureExpiry = "2099-01-01T00:00:00.000Z";
+  const created = "2026-11-28T02:30:00.000Z";
+
+  beforeEach(async () => {
+    tempRoot = await makeTempDir();
+    workspaceDir = path.join(tempRoot, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    ledger = new LocalLedger(path.join(tempRoot, "ledger.sqlite"));
+    ledger.createProject(project);
+    store = new LocalCasStore(path.join(tempRoot, "cas"));
+    await store.init();
+  });
+
+  afterEach(async () => {
+    ledger.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it("prevents fenced old worker from overwriting newer committed workspace (P0-1) & keeps lease safe when turn_started throws (P1-1)", async () => {
+    const engine = makeFakeEngine();
+    await engine.scaffold(workspaceDir, "sunlit-cove", "Sunlit Cove");
+    const sessionA = makeFakeSession();
+    const sessionB = makeFakeSession();
+    const playtest: PlaytestExecutor = {
+      suiteVersion: "1.0.0",
+      async run({ artifact }) {
+        return makeEvidence(artifact.artifactDigestHex, true, "1.0.0");
+      },
+    };
+
+    const orchA = new TurnOrchestrator({
+      project,
+      workspaceDir,
+      ledger,
+      store,
+      engine,
+      session: sessionA,
+      playtest,
+    });
+    const orchB = new TurnOrchestrator({
+      project,
+      workspaceDir,
+      ledger,
+      store,
+      engine,
+      session: sessionB,
+      playtest,
+    });
+
+    // Commit v1 first — even if turn_started listener throws, lease MUST NOT leak!
+    sessionA.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const speed = 230;\n");
+    };
+    const r1 = await orchA.execute(
+      {
+        commandId: "cmd-v1",
+        projectId: project.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: 1,
+        kind: "create",
+        prompt: "v1 speed 230",
+        expiresAt: futureExpiry,
+        createdAt: created,
+      },
+      (ev) => {
+        if (ev.type === "turn_started") {
+          throw new Error("Buggy UI listener crashed on turn_started!");
+        }
+      },
+    );
+    expect(r1.committed).toBe(true);
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("230");
+
+    // Start old worker A on epoch 1 and pause it mid-agent
+    let releaseOldWorker!: () => void;
+    const oldGate = new Promise<void>((r) => {
+      releaseOldWorker = r;
+    });
+    sessionA.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const speed = 111;\n");
+      await oldGate;
+    };
+    const oldPromise = orchA.execute({
+      commandId: "cmd-old-epoch1",
+      projectId: project.projectId,
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      workerEpoch: 1,
+      kind: "edit",
+      prompt: "Slow old worker",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    // New worker B takes over via bumpWorkerEpoch (epoch 1 -> 2) and commits v2 with speed = 260!
+    const epoch2 = ledger.bumpWorkerEpoch(project.projectId);
+    expect(epoch2).toBe(2);
+
+    sessionB.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const speed = 260;\n");
+    };
+    const r2 = await orchB.execute({
+      commandId: "cmd-new-epoch2",
+      projectId: project.projectId,
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      workerEpoch: 2,
+      kind: "edit",
+      prompt: "New worker v2 speed 260",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    expect(r2.committed).toBe(true);
+    expect(r2.revision?.revision).toBe(2);
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("260");
+
+    // Release fenced old worker A — it MUST fail cleanly AND MUST NOT overwrite live workspace back to 230 or 111!
+    releaseOldWorker();
+    const oldRes = await oldPromise;
+    expect(oldRes.committed).toBe(false);
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("260");
+    expect(ledger.getProject(project.projectId)?.pointers.previewRev).toBe(2);
+    expect(ledger.getProjectSyncState(project.projectId)?.syncedCasVersion).toBe(2);
+
+    // P0-5: Instantiating a second TurnOrchestrator with a weaker adapter policy MUST throw PromotionGateError!
+    const weakerEngine: EngineAdapter = {
+      ...engine,
+      playtestProfile() {
+        return {
+          engineId: "phaser-2d",
+          viewports: [{ id: "desktop", width: 800, height: 600, isMobile: false, hasTouch: false }],
+          bootTimeoutMs: 5000,
+          requiresWebGL: false,
+          requiresPressMakeHook: false,
+          mandatoryAssertions: ["boot"],
+          defaultSeed: 1,
+          defaultSceneId: "other",
+        };
+      },
+    };
+    expect(
+      () =>
+        new TurnOrchestrator({
+          project,
+          workspaceDir,
+          ledger,
+          store,
+          engine: weakerEngine,
+          session: makeFakeSession(),
+          playtest,
+        }),
+    ).toThrow(PromotionGateError);
+
+    // P0-1: Pause old worker at `after_sql_commit`, let a new worker take over via forceTakeover + commit v4,
+    // then release old worker -> lock + assertActiveLease MUST prevent overwriting v4 on disk!
+    let releasePostCommitOld!: () => void;
+    const postCommitGate = new Promise<void>((r) => {
+      releasePostCommitOld = r;
+    });
+    const sessionC = makeFakeSession();
+    const orchC = new TurnOrchestrator({
+      project,
+      workspaceDir,
+      ledger,
+      store,
+      engine,
+      session: sessionC,
+      playtest,
+      onPhaseHook: async (phase) => {
+        if (phase === "after_sql_commit") {
+          await postCommitGate;
+        }
+      },
+    });
+    sessionC.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const speed = 280;\n");
+    };
+    const pPaused = orchC.execute({
+      commandId: "cmd-paused-post-sql",
+      projectId: project.projectId,
+      expectedRevision: 2,
+      expectedCasVersion: 2,
+      workerEpoch: 2,
+      kind: "edit",
+      prompt: "v3 paused before sync",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    await orchB.recoverAfterProcessRestart({ forceTakeover: true });
+    const pAfterTakeover = ledger.getProject(project.projectId)!.pointers;
+    sessionB.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const speed = 310;\n");
+    };
+    const r4 = await orchB.execute({
+      commandId: "cmd-v4-after-takeover",
+      projectId: project.projectId,
+      expectedRevision: pAfterTakeover.previewRev!,
+      expectedCasVersion: pAfterTakeover.casVersion,
+      workerEpoch: pAfterTakeover.workerEpoch,
+      kind: "edit",
+      prompt: "v4 speed 310",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    expect(r4.committed).toBe(true);
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("310");
+
+    releasePostCommitOld();
+    await pPaused;
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("310");
+  });
+
+  it("enforces DB-trusted policy in commitVerifiedRevision (P0-5), locked rules, idempotent replay, ABA rollback & post-commit safety", async () => {
+    const engine = makeFakeEngine();
+    await engine.scaffold(workspaceDir, "sunlit-cove", "Sunlit Cove");
+    const session = makeFakeSession();
+    let shouldPassPlaytest = true;
+    let throwAfterCommit = false;
+    const playtest: PlaytestExecutor = {
+      suiteVersion: "1.0.0",
+      async run({ artifact }) {
+        return makeEvidence(artifact.artifactDigestHex, shouldPassPlaytest, "1.0.0");
+      },
+    };
+
+    const orch = new TurnOrchestrator({
+      project,
+      workspaceDir,
+      ledger,
+      store,
+      engine,
+      session,
+      playtest,
+      onPhaseHook: (phase) => {
+        if (phase === "after_commit" && throwAfterCommit) {
+          throw new Error("Simulated UI hook crash AFTER SQLite commit");
+        }
+      },
+    });
+
+    // Wrong projectId rejected
+    await expect(
+      orch.execute({
+        commandId: "cmd-wrong-proj",
+        projectId: "other-project",
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: 1,
+        kind: "create",
+        prompt: "Wrong project",
+        expiresAt: futureExpiry,
+        createdAt: created,
+      }),
+    ).rejects.toThrow(LedgerConflictError);
+
+    // Direct ledger.commitVerifiedRevision without bound build candidate or wrong suite version MUST fail!
+    const attDirect = ledger.beginAttempt(
+      {
+        commandId: "cmd-direct-bypass",
+        projectId: project.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: 1,
+        kind: "create",
+        prompt: "direct",
+        expiresAt: futureExpiry,
+        createdAt: created,
+      },
+      "att-direct",
+    );
+    const fakeDigest = sha256Hex("fake");
+    expect(() =>
+      ledger.commitVerifiedRevision({
+        projectId: project.projectId,
+        attemptId: attDirect.attemptId,
+        commandId: attDirect.commandId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        expectedWorkerEpoch: 1,
+        sourceRev: sha256Hex("src"),
+        artifactDigestHex: fakeDigest,
+        artifactDigestLabel: sha256Base32("fake"),
+        evidence: makeEvidence(fakeDigest, true, "1.0.0"),
+        sessionSnapshot: {
+          formatVersion: 1,
+          adapterKind: "mock",
+          provider: "mock",
+          modelId: "mock-1",
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: new Date().toISOString(),
+        },
+        summary: "bypass attempt",
+      }),
+    ).toThrow(PromotionGateError);
+    // Clean up direct attempt lease
+    ledger.finishAttemptUnsuccessful({
+      projectId: project.projectId,
+      attemptId: attDirect.attemptId,
+      commandId: attDirect.commandId,
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      expectedWorkerEpoch: 1,
+      status: "failed",
+      errorCode: "TEST_CLEANUP",
+      errorMessage: "cleanup",
+    });
+
+    // Commit v1 & verify idempotent replay + payload mismatch
+    session.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const version = 'v1-good';\n");
+    };
+    const r1 = await orch.execute({
+      commandId: "cmd-1",
+      projectId: project.projectId,
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      workerEpoch: 1,
+      kind: "create",
+      prompt: "Build Sunlit Cove",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    expect(r1.committed).toBe(true);
+    expect(r1.revision?.revision).toBe(1);
+
+    const replay = await orch.execute({
+      commandId: "cmd-1",
+      projectId: project.projectId,
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      workerEpoch: 1,
+      kind: "create",
+      prompt: "Build Sunlit Cove",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    expect(replay.replayed).toBe(true);
+    expect(replay.committed).toBe(true);
+
+    await expect(
+      orch.execute({
+        commandId: "cmd-1",
+        projectId: project.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: 1,
+        kind: "create",
+        prompt: "Altered prompt!",
+        expiresAt: futureExpiry,
+        createdAt: created,
+      }),
+    ).rejects.toThrow(CommandPayloadMismatchError);
+
+    // Locked rule violation blocks commit without mutating live workspace!
+    session.nextMutator = async (dir) => {
+      const dcPath = path.join(dir, "design-constraints.json");
+      const dc = JSON.parse(await readFile(dcPath, "utf8")) as { lockedRules: unknown[] };
+      dc.lockedRules = [];
+      await writeFile(dcPath, JSON.stringify(dc, null, 2));
+    };
+    const lockedFail = await orch.execute({
+      commandId: "cmd-break-lock",
+      projectId: project.projectId,
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      workerEpoch: 1,
+      kind: "edit",
+      prompt: "Delete locked rule",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    expect(lockedFail.committed).toBe(false);
+    expect(lockedFail.errorCode).toBe("LOCKED_RULE_VIOLATION");
+
+    // Post-commit hook throw MUST NOT undo v2!
+    throwAfterCommit = true;
+    session.nextMutator = async (dir) => {
+      await writeFile(path.join(dir, "src", "main.ts"), "export const version = 'v2-awesome';\n");
+    };
+    const r2 = await orch.execute({
+      commandId: "cmd-2-post-hook",
+      projectId: project.projectId,
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      workerEpoch: 1,
+      kind: "edit",
+      prompt: "Upgrade to v2",
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    throwAfterCommit = false;
+    expect(r2.committed).toBe(true);
+    expect(r2.revision?.revision).toBe(2);
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("v2-awesome");
+
+    // Rollback v2 -> v1 + ABA guard
+    const rb = await orch.execute({
+      commandId: "cmd-3-rb",
+      projectId: project.projectId,
+      expectedRevision: 2,
+      expectedCasVersion: 2,
+      workerEpoch: 1,
+      kind: "rollback",
+      rollbackTargetRevision: 1,
+      expiresAt: futureExpiry,
+      createdAt: created,
+    });
+    expect(rb.committed).toBe(true);
+    expect(await readFile(path.join(workspaceDir, "src", "main.ts"), "utf8")).toContain("v1-good");
+
+    await expect(
+      orch.execute({
+        commandId: "cmd-aba-stale",
+        projectId: project.projectId,
+        expectedRevision: 1,
+        expectedCasVersion: 1,
+        workerEpoch: 1,
+        kind: "edit",
+        prompt: "Stale ABA command",
+        expiresAt: futureExpiry,
+        createdAt: created,
+      }),
+    ).rejects.toThrow(LedgerConflictError);
+  });
+
+  it("validates real PNG CRC+zlib decoding, exclusive concurrent media fetch lease, and real-pixel adoption (P1-2 & P1-5)", async () => {
+    const validPng = makeRealValidPng(64, 64);
+    const badAspectPng = makeRealValidPng(64, 16);
+
+    // Header-only stub with fake CRC MUST be rejected by probeImageBytes (P1-2)!
+    const fakeHeaderOnly = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(fakeHeaderOnly, 0);
+    fakeHeaderOnly.writeUInt32BE(13, 8);
+    fakeHeaderOnly.write("IHDR", 12, "ascii");
+    fakeHeaderOnly.writeUInt32BE(64, 16);
+    fakeHeaderOnly.writeUInt32BE(64, 20);
+    expect(() => probeImageBytes(fakeHeaderOnly)).toThrow(ImageProbeError);
+
+    // PNG with valid CRC & valid zlib IDAT but ILLEGAL scanline filter byte (=9 > 4) MUST be rejected (P1-2)!
+    const ihdrBad = Buffer.alloc(13);
+    ihdrBad.writeUInt32BE(2, 0);
+    ihdrBad.writeUInt32BE(2, 4);
+    ihdrBad[8] = 8;
+    ihdrBad[9] = 6;
+    const rawBadFilter = Buffer.alloc((2 * 4 + 1) * 2);
+    rawBadFilter[0] = 9;
+    const badFilterPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk("IHDR", ihdrBad),
+      pngChunk("IDAT", deflateSync(rawBadFilter)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(() => probeImageBytes(badFilterPng)).toThrow(/Invalid PNG scanline filter type/);
+
+    expect(probeImageBytes(validPng)).toMatchObject({
+      mediaType: "image/png",
+      extension: ".png",
+      width: 64,
+      height: 64,
+    });
+
+    let genCalls = 0;
+    let fetchCalls = 0;
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((r) => {
+      releaseFetch = r;
+    });
+
+    const provider: MediaProvider = {
+      id: "paid-img",
+      displayName: "PaidImg",
+      kind: "byok-http",
+      guaranteesIdempotencyKeyDedup: false,
+      async isAvailable() {
+        return true;
+      },
+      async generateImage() {
+        genCalls++;
+        return {
+          outcome: "completed",
+          bytes: validPng,
+          mediaType: "image/png",
+          provider: "paid-img",
+          model: "v1",
+          providerJobId: "job-777",
+          costUsd: 0.04,
+        };
+      },
+      async fetchJobArtifact() {
+        fetchCalls++;
+        await fetchGate;
+        return {
+          bytes: validPng,
+          mediaType: "image/png",
+          providerJobId: "job-777",
+          costUsd: 0.04,
+        };
+      },
+    };
+
+    const flakyStore = Object.create(store) as LocalCasStore;
+    let failWriteOnce = true;
+    flakyStore.writeCandidateAsset = async (cid, ext, bytes) => {
+      if (failWriteOnce) {
+        failWriteOnce = false;
+        throw new Error("ENOSPC simulated local disk error");
+      }
+      return store.writeCandidateAsset(cid, ext, bytes);
+    };
+
+    const req = {
+      idempotencyKey: "media-idem-concurrent-fetch",
+      providerAccountId: "acct-1",
+      slotId: "hero_boat",
+      prompt: "Cozy yellow sailboat",
+      aspectRatio: "1:1" as const,
+      transparentBackground: true,
+      references: [],
+    };
+
+    const first = await generateCandidateAsset({
+      projectId: project.projectId,
+      provider,
+      modelName: "v1",
+      request: req,
+      ledger,
+      store: flakyStore,
+    });
+    expect(first.remoteStatus).toBe("completed");
+    expect(first.localState).toBe("write_failed");
+    expect(genCalls).toBe(1);
+
+    // Fire TWO concurrent recovery fetches — exclusive 'fetching' lease ensures ONLY ONE fetches
+    // and the second does NOT clobber the active fetcher's version!
+    const pFetch1 = generateCandidateAsset({
+      projectId: project.projectId,
+      provider,
+      modelName: "v1",
+      request: req,
+      ledger,
+      store: flakyStore,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const resConcurrent = await generateCandidateAsset({
+      projectId: project.projectId,
+      provider,
+      modelName: "v1",
+      request: req,
+      ledger,
+      store: flakyStore,
+    });
+    expect(resConcurrent.localState).toBe("fetching");
+    expect(fetchCalls).toBe(1);
+
+    releaseFetch();
+    const resWinner = await pFetch1;
+    expect(resWinner.status).toBe("ready");
+    expect(resWinner.localState).toBe("persisted");
+    expect(genCalls).toBe(1);
+    expect(fetchCalls).toBe(1);
+
+    // Spoofed reference MIME rejected
+    await expect(
+      generateCandidateAsset({
+        projectId: project.projectId,
+        provider,
+        modelName: "v1",
+        request: {
+          ...req,
+          idempotencyKey: "media-spoof-ref",
+          references: [
+            {
+              mediaType: "image/jpeg",
+              bytesBase64: validPng.toString("base64"),
+              role: "style-reference",
+            },
+          ],
+        },
+        ledger,
+        store,
+      }),
+    ).rejects.toThrow(AssetAdoptionError);
+
+    // Adoption checks real decoded dimensions even if candidate omits width/height
+    await mkdir(path.join(workspaceDir, "src"), { recursive: true });
+    await writeFile(
+      path.join(workspaceDir, "src", "assets.manifest.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        slots: [
+          {
+            slotId: "hero_boat",
+            kind: "sprite",
+            label: "Boat",
+            adoptedHash: sha256Hex("init"),
+            adoptedPath: "assets/boat.png",
+            expectedWidth: 64,
+            expectedHeight: 64,
+            maxAspectDelta: 0.15,
+            provenance: { source: "procedural", license: "MIT" },
+          },
+        ],
+      }),
+    );
+    const badStored = await store.writeCandidateAsset("bad-aspect", ".png", badAspectPng);
+    await expect(
+      adoptCandidateIntoSlot({
+        projectId: project.projectId,
+        workspaceDir,
+        slotId: "hero_boat",
+        candidate: {
+          ...resWinner,
+          candidateId: "bad-aspect",
+          contentHash: badStored.contentHash,
+          localPath: badStored.localPath,
+          width: undefined,
+          height: undefined,
+        },
+      }),
+    ).rejects.toThrow(/Decoded candidate aspect ratio/);
+  });
+
+  it("recovers cleanly via unified recoverAfterProcessRestart across all 3 real SIGKILL crash boundaries (P1-1)", async () => {
+    const engine = makeFakeEngine();
+    await engine.scaffold(workspaceDir, "sunlit-cove", "Sunlit Cove");
+    const dbPath = path.join(tempRoot, "ledger.sqlite");
+    const casRoot = path.join(tempRoot, "cas");
+    const coreDistUrl = new URL("../dist/index.js", import.meta.url).href;
+    const protocolNodeUrl = new URL("../../protocol/dist/node-hash.js", import.meta.url).href;
+    ledger.close();
+
+    // Helper spawning real Node child that kills itself with SIGKILL at a chosen boundary
+    const runCrashChild = (boundary: "mid_edit" | "after_disk_flush" | "after_sql_commit") => {
+      const script = `
+        import { writeFile } from "node:fs/promises";
+        import path from "node:path";
+        import { LocalLedger, LocalCasStore, TurnOrchestrator } from ${JSON.stringify(coreDistUrl)};
+        import { normalizeAndHashManifest, sha256Hex } from ${JSON.stringify(protocolNodeUrl)};
+        const ledger = new LocalLedger(${JSON.stringify(dbPath)});
+        const store = new LocalCasStore(${JSON.stringify(casRoot)});
+        await store.init();
+        const project = ${JSON.stringify(project)};
+        const engine = {
+          id: "phaser-2d",
+          displayName: "Phaser 2D",
+          async scaffold() {},
+          async validate() { return { ok: true, issues: [], durationMs: 1 }; },
+          async build(staging, outDir) {
+            const code = await (await import("node:fs/promises")).readFile(path.join(staging, "src/main.ts"), "utf8");
+            const html = "<!doctype html><script>" + code + "</script>";
+            await writeFile(path.join(outDir, "index.html"), html, "utf8");
+            const bytes = Buffer.byteLength(html, "utf8");
+            const h = normalizeAndHashManifest({
+              schemaVersion: 1, engineId: "phaser-2d", entry: "index.html", servingProfile: "standard-static",
+              files: [{ path: "index.html", bytes, sha256Hex: sha256Hex(html), contentType: "text/html; charset=utf-8" }],
+              totalBytes: bytes,
+            });
+            return { manifest: h.canonicalManifest, artifactDigestHex: h.artifactDigestHex, artifactDigestLabel: h.artifactDigestLabel, outDir, durationMs: 1, warnings: [] };
+          },
+          playtestProfile() {
+            return {
+              engineId: "phaser-2d",
+              viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+              bootTimeoutMs: 5000, requiresWebGL: false, requiresPressMakeHook: true,
+              mandatoryAssertions: ["boot", "restart"], defaultSeed: 42, defaultSceneId: "cove-main",
+            };
+          },
+          skillsDir() { return "/tmp"; },
+        };
+        const session = {
+          adapterKind: "mock",
+          async run(req) {
+            await writeFile(path.join(req.workspaceDir, "src/main.ts"), "export const version = '${boundary}';\\n");
+            if (${JSON.stringify(boundary)} === "mid_edit") {
+              process.kill(process.pid, "SIGKILL");
+            }
+            return {
+              attemptId: req.attemptId, disposition: "settled", settled: true, cancelled: false,
+              finalText: "ok", inputTokens: 1, outputTokens: 1, costUsd: 0, provider: "mock", modelId: "m",
+              snapshot: await this.exportSnapshot(),
+            };
+          },
+          async cancel() {}, async awaitSettled() {},
+          async exportSnapshot() {
+            return { formatVersion: 1, adapterKind: "mock", provider: "mock", modelId: "m", headerJson: "{}", entriesJson: "[]", activeLeafId: null, savedAt: new Date().toISOString() };
+          },
+          async restore() {},
+        };
+        const playtest = {
+          suiteVersion: "1.0.0",
+          async run({ artifact }) {
+            return {
+              evidenceId: "ev-" + ${JSON.stringify(boundary)},
+              artifactDigestHex: artifact.artifactDigestHex,
+              testSuiteVersion: "1.0.0", seed: 42, startSceneId: "cove-main",
+              hookDetected: true, smokePromotionAuthorized: false, verificationLevel: "gameplay_verified", promotable: true,
+              environments: [{ browserName: "chromium", browserVersion: "136", gpuBackend: "metal", renderMode: "hardware", webgl2Available: true, viewportId: "desktop", viewportWidth: 1280, viewportHeight: 720 }],
+              assertions: [
+                { id: "boot", viewportId: "desktop", name: "Boot", mandatory: true, passed: true },
+                { id: "restart", viewportId: "desktop", name: "Restart", mandatory: true, passed: true },
+              ],
+              contactSheetPaths: [], consoleErrors: [], waivedConsoleErrors: [], pageErrors: [], durationMs: 10, createdAt: new Date().toISOString(),
+            };
+          },
+        };
+        const orch = new TurnOrchestrator({
+          project, workspaceDir: ${JSON.stringify(workspaceDir)}, ledger, store, engine, session, playtest,
+          onPhaseHook(phase) {
+            if (phase === ${JSON.stringify(boundary)}) {
+              process.kill(process.pid, "SIGKILL");
+            }
+          },
+        });
+        const p = ledger.getProject(project.projectId).pointers;
+        await orch.execute({
+          commandId: "cmd-" + ${JSON.stringify(boundary)},
+          projectId: project.projectId,
+          expectedRevision: p.previewRev ?? 0,
+          expectedCasVersion: p.casVersion,
+          workerEpoch: p.workerEpoch,
+          kind: p.previewRev === null ? "create" : "edit",
+          prompt: "crash at " + ${JSON.stringify(boundary)},
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T02:30:00.000Z",
+        });
+      `;
+      const proc = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+        stdio: "pipe",
+      });
+      expect(proc.signal).toBe("SIGKILL");
+    };
+
+    const makeRecoveryOrch = () =>
+      new TurnOrchestrator({
+        project,
+        workspaceDir,
+        ledger,
+        store,
+        engine,
+        session: makeFakeSession(),
+        playtest: {
+          suiteVersion: "1.0.0",
+          async run({ artifact }) {
+            return makeEvidence(artifact.artifactDigestHex, true, "1.0.0");
+          },
+        },
+      });
+
+    // Boundary 1: SIGKILL mid-edit -> live workspace untouched (version=0), previewRev still null!
+    runCrashChild("mid_edit");
+    ledger = new LocalLedger(dbPath);
+    const rec1 = await makeRecoveryOrch().recoverAfterProcessRestart();
+    expect(rec1.fencedDeadWorker).toBe(true);
+    expect(ledger.getProject(project.projectId)?.pointers.previewRev).toBeNull();
+    expect(await readFile(path.join(workspaceDir, "src/main.ts"), "utf8")).toContain("version = 0");
+    ledger.close();
+
+    // Boundary 2: SIGKILL after_disk_flush (before SQLite commit) -> previewRev still null, workspace still version=0!
+    runCrashChild("after_disk_flush");
+    ledger = new LocalLedger(dbPath);
+    const rec2 = await makeRecoveryOrch().recoverAfterProcessRestart();
+    expect(rec2.fencedDeadWorker).toBe(true);
+    expect(ledger.getProject(project.projectId)?.pointers.previewRev).toBeNull();
+    expect(await readFile(path.join(workspaceDir, "src/main.ts"), "utf8")).toContain("version = 0");
+    ledger.close();
+
+    // Boundary 3: SIGKILL after_sql_commit (BEFORE live workspace sync!) -> SQLite has v1 & pending_sync,
+    // unified recoverAfterProcessRestart aligns live workspace to committed v1 ('after_sql_commit')!
+    runCrashChild("after_sql_commit");
+    ledger = new LocalLedger(dbPath);
+    expect(ledger.getProject(project.projectId)?.pointers.previewRev).toBe(1);
+    expect(await readFile(path.join(workspaceDir, "src/main.ts"), "utf8")).toContain("version = 0");
+    const rec3 = await makeRecoveryOrch().recoverAfterProcessRestart();
+    expect(rec3.fencedDeadWorker).toBe(true);
+    expect(rec3.reconciled).toBe(true);
+    expect(ledger.getAttemptByCommandId("cmd-after_sql_commit")?.status).toBe("committed");
+    expect(await readFile(path.join(workspaceDir, "src/main.ts"), "utf8")).toContain(
+      "after_sql_commit",
+    );
+
+    // P0-1 OS-kernel lock stress: kill holder via SIGKILL, launch 2 racing child processes simultaneously ->
+    // ZERO overlapping critical section entries allowed!
+    const { spawn } = await import("node:child_process");
+    const logFile = path.join(tempRoot, "lock-race.log");
+    const locksDir = path.join(tempRoot, "race-locks");
+    const holderScript = `
+      import { withExclusiveWorkspaceLock } from ${JSON.stringify(coreDistUrl)};
+      await withExclusiveWorkspaceLock(${JSON.stringify(locksDir)}, ${JSON.stringify(workspaceDir)}, async () => {
+        process.stdout.write("HELD\\n");
+        await new Promise((r) => setTimeout(r, 10000));
+      });
+    `;
+    const holder = spawn(process.execPath, ["--input-type=module", "-e", holderScript], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise<void>((resolve) => {
+      holder.stdout.on("data", (d: Buffer) => {
+        if (d.toString().includes("HELD")) resolve();
+      });
+    });
+    holder.kill("SIGKILL");
+    await new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+
+    const racerScript = (id: string) => `
+      import { appendFile } from "node:fs/promises";
+      import { withExclusiveWorkspaceLock } from ${JSON.stringify(coreDistUrl)};
+      await withExclusiveWorkspaceLock(${JSON.stringify(locksDir)}, ${JSON.stringify(workspaceDir)}, async () => {
+        await appendFile(${JSON.stringify(logFile)}, "ENTER_${id}\\n");
+        await new Promise((r) => setTimeout(r, 80));
+        await appendFile(${JSON.stringify(logFile)}, "EXIT_${id}\\n");
+      });
+    `;
+    const pA = spawn(process.execPath, ["--input-type=module", "-e", racerScript("A")], {
+      stdio: "pipe",
+    });
+    const pB = spawn(process.execPath, ["--input-type=module", "-e", racerScript("B")], {
+      stdio: "pipe",
+    });
+    await Promise.all([
+      new Promise<void>((res, rej) => pA.once("exit", (c) => (c === 0 ? res() : rej(new Error(`A=${c}`))))),
+      new Promise<void>((res, rej) => pB.once("exit", (c) => (c === 0 ? res() : rej(new Error(`B=${c}`))))),
+    ]);
+    const events = (await readFile(logFile, "utf8")).trim().split("\n");
+    expect(events).toHaveLength(4);
+    // Must be strictly non-overlapping: [ENTER_X, EXIT_X, ENTER_Y, EXIT_Y]!
+    expect(events[0]!.startsWith("ENTER_")).toBe(true);
+    expect(events[1]).toBe(`EXIT_${events[0]!.slice("ENTER_".length)}`);
+    expect(events[2]!.startsWith("ENTER_")).toBe(true);
+    expect(events[3]).toBe(`EXIT_${events[2]!.slice("ENTER_".length)}`);
+  });
+
+  it("enforces builder-to-CAS digest binding (P0-3), post-commit sync exception recovery without deadlock (P1-1), exclusive media write lease (P1-3), and indexed PNG PLTE validation (P1-4)", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const { probeImageBytes, generateCandidateAsset } = await import("./index.js");
+
+    // 1. P1-4: Indexed-color PNG (colorType=3) missing PLTE MUST be rejected!
+    const crc32 = (buf: Buffer) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c ^= buf[i]!;
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const mkChunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, "ascii");
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const ihdrIndexed = Buffer.alloc(13);
+    ihdrIndexed.writeUInt32BE(1, 0);
+    ihdrIndexed.writeUInt32BE(1, 4);
+    ihdrIndexed[8] = 8; // bitDepth=8
+    ihdrIndexed[9] = 3; // colorType=3 (indexed)
+    const idatIndexed = deflateSync(Buffer.from([0, 0])); // filter=0, paletteIdx=0
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const indexedMissingPlte = Buffer.concat([
+      pngSig,
+      mkChunk("IHDR", ihdrIndexed),
+      mkChunk("IDAT", idatIndexed),
+      mkChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(() => probeImageBytes(indexedMissingPlte)).toThrow(/PLTE/);
+
+    // Valid indexed PNG with 1-entry PLTE passes; out-of-range palette index 1 fails!
+    const validIndexed = Buffer.concat([
+      pngSig,
+      mkChunk("IHDR", ihdrIndexed),
+      mkChunk("PLTE", Buffer.from([255, 0, 0])),
+      mkChunk("IDAT", idatIndexed),
+      mkChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(probeImageBytes(validIndexed).width).toBe(1);
+    const badIndexIndexed = Buffer.concat([
+      pngSig,
+      mkChunk("IHDR", ihdrIndexed),
+      mkChunk("PLTE", Buffer.from([255, 0, 0])),
+      mkChunk("IDAT", deflateSync(Buffer.from([0, 1]))),
+      mkChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(() => probeImageBytes(badIndexIndexed)).toThrow(/palette index/);
+
+    // P1-4: Unknown critical PNG chunk (uppercase first letter) MUST be rejected!
+    const unknownCriticalPng = Buffer.concat([
+      pngSig,
+      mkChunk("IHDR", ihdrIndexed),
+      mkChunk("PLTE", Buffer.from([255, 0, 0])),
+      mkChunk("XXXX", Buffer.from([1, 2, 3])),
+      mkChunk("IDAT", idatIndexed),
+      mkChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(() => probeImageBytes(unknownCriticalPng)).toThrow(/Unknown critical PNG chunk/);
+
+    // 2. P0-3 & P1-1: Setup project for builder-digest binding + post-commit sync failure self-heal
+    const hardeningDbPath = path.join(tempRoot, "ledger.sqlite");
+    const proj: ProjectMeta = {
+      projectId: "proj-stage1-hardening",
+      name: "Hardening",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      servingProfile: "standard-static",
+      createdAt: "2026-11-28T03:00:00.000Z",
+    };
+    const engine = makeFakeEngine();
+    const policy = { profile: engine.playtestProfile(proj), expectedSuiteVersion: "1.0.0" };
+    ledger.createProject(proj, policy);
+    const store = new LocalCasStore(path.join(tempRoot, "cas-hardening"));
+    await store.init();
+    const ws = path.join(tempRoot, "ws-hardening");
+    await engine.scaffold(ws, "sunlit-cove", "Hardening");
+
+    // P0-3: Mutate rawOutDir right after builder computes digest -> sealBuiltOutput MUST reject!
+    const tamperedEngine: EngineAdapter = {
+      ...engine,
+      async build(stagingDir, outDir, limits) {
+        const built = await engine.build(stagingDir, outDir, limits);
+        const origHtml = await readFile(path.join(outDir, "index.html"), "utf8");
+        await writeFile(path.join(outDir, "index.html"), `${origHtml}<!-- post-build-edit -->`, "utf8");
+        return built;
+      },
+    };
+    const tamperOrch = new TurnOrchestrator({
+      project: proj,
+      workspaceDir: ws,
+      ledger,
+      store,
+      engine: tamperedEngine,
+      session: makeFakeSession(),
+      playtest: {
+        suiteVersion: "1.0.0",
+        async run({ artifact }) {
+          return makeEvidence(artifact.artifactDigestHex, true, "1.0.0");
+        },
+      },
+    });
+    const p0 = ledger.getProject(proj.projectId)!.pointers;
+    expect(p0.casVersion).toBe(0);
+    const tamperRes = await tamperOrch.execute({
+      commandId: "cmd-p0-3-tamper",
+      projectId: proj.projectId,
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      workerEpoch: p0.workerEpoch,
+      kind: "create",
+      prompt: "Create with post-build output modification",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      createdAt: "2026-11-28T03:00:00.000Z",
+    });
+    expect(tamperRes.committed).toBe(false);
+    expect(tamperRes.errorMessage).toMatch(/modified before CAS sealing|digest mismatch/);
+    expect(ledger.getProject(proj.projectId)?.pointers.previewRev).toBeNull();
+
+    // P1-1: Throw during `after_sql_commit` in live process -> returns committed=true AND releases
+    // active lease (keeping pending_sync_source_rev), so next turn reconciles & commits v2 cleanly!
+    let failOnce = true;
+    const healOrch = new TurnOrchestrator({
+      project: proj,
+      workspaceDir: ws,
+      ledger,
+      store,
+      engine,
+      session: makeFakeSession(),
+      playtest: {
+        suiteVersion: "1.0.0",
+        async run({ artifact }) {
+          return makeEvidence(artifact.artifactDigestHex, true, "1.0.0");
+        },
+      },
+      onPhaseHook(phase) {
+        if (phase === "after_sql_commit" && failOnce) {
+          failOnce = false;
+          throw new Error("Simulated transient sync error after SQLite commit");
+        }
+      },
+    });
+    const p1 = ledger.getProject(proj.projectId)!.pointers;
+    expect(p1.casVersion).toBe(0);
+    const r1 = await healOrch.execute({
+      commandId: "cmd-p1-1-v1",
+      projectId: proj.projectId,
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      workerEpoch: p1.workerEpoch,
+      kind: "create",
+      prompt: "v1 with post-commit sync exception",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      createdAt: "2026-11-28T03:01:00.000Z",
+    });
+    expect(r1.committed).toBe(true);
+    expect(r1.revision?.revision).toBe(1);
+    const syncAfterR1 = ledger.getProjectSyncState(proj.projectId)!;
+    expect(syncAfterR1.activeAttemptId).toBeNull();
+    expect(syncAfterR1.casVersion).toBe(1);
+    expect(syncAfterR1.syncedCasVersion).toBe(0);
+    expect(syncAfterR1.pendingSyncSourceRev).toBeTruthy();
+
+    // Immediate next turn in the SAME live process MUST self-heal workspace & commit v2!
+    const p2 = ledger.getProject(proj.projectId)!.pointers;
+    const r2 = await healOrch.execute({
+      commandId: "cmd-p1-1-v2",
+      projectId: proj.projectId,
+      expectedRevision: p2.previewRev!,
+      expectedCasVersion: p2.casVersion,
+      workerEpoch: p2.workerEpoch,
+      kind: "edit",
+      prompt: "v2 after post-commit sync recovery",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      createdAt: "2026-11-28T03:02:00.000Z",
+    });
+    expect(r2.committed).toBe(true);
+    expect(r2.revision?.revision).toBe(2);
+    expect(ledger.getProjectSyncState(proj.projectId)!.syncedCasVersion).toBe(2);
+
+    // 3. P1-3: Exclusive `localState='fetching'` held across disk write -> concurrent SQLite connection sees in_progress!
+    let pauseWriteEntered!: () => void;
+    const writeEntered = new Promise<void>((r) => {
+      pauseWriteEntered = r;
+    });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((r) => {
+      releaseWrite = r;
+    });
+    let writeCalls = 0;
+    const origWrite = store.writeCandidateAsset.bind(store);
+    const gatedStore = Object.create(store) as LocalCasStore;
+    gatedStore.writeCandidateAsset = async (cid, ext, bytes) => {
+      writeCalls++;
+      pauseWriteEntered();
+      await writeGate;
+      return origWrite(cid, ext, bytes);
+    };
+
+    let fetchCalls = 0;
+    const mediaProvider = {
+      id: "gated-media",
+      displayName: "GatedMedia",
+      kind: "local-library" as const,
+      guaranteesIdempotencyKeyDedup: true,
+      async isAvailable() {
+        return true;
+      },
+      async generateImage() {
+        fetchCalls++;
+        return {
+          outcome: "completed" as const,
+          bytes: validIndexed,
+          mediaType: "image/png" as const,
+          provider: "gated-media",
+          model: "m1",
+          costUsd: 0.02,
+        };
+      },
+      async fetchJobArtifact() {
+        fetchCalls++;
+        return {
+          bytes: validIndexed,
+          mediaType: "image/png" as const,
+          costUsd: 0.02,
+        };
+      },
+    };
+    const req = {
+      idempotencyKey: "media-exclusive-write-key",
+      providerAccountId: "acct-1",
+      slotId: "hero-boat",
+      prompt: "Test exclusive write lease",
+      aspectRatio: "1:1" as const,
+      transparentBackground: false,
+      references: [],
+    };
+
+    const call1 = generateCandidateAsset({
+      projectId: proj.projectId,
+      provider: mediaProvider,
+      modelName: "m1",
+      request: req,
+      ledger,
+      store: gatedStore,
+    });
+    await writeEntered;
+
+    // Second SQLite connection retries while call1 is paused inside disk write!
+    const secondLedger = new LocalLedger(hardeningDbPath);
+    try {
+      const call2 = await generateCandidateAsset({
+        projectId: proj.projectId,
+        provider: mediaProvider,
+        modelName: "m1",
+        request: req,
+        ledger: secondLedger,
+        store,
+      });
+      expect(call2.localState).toBe("fetching");
+      expect(fetchCalls).toBe(1);
+      expect(writeCalls).toBe(1);
+    } finally {
+      secondLedger.close();
+    }
+
+    releaseWrite();
+    const call1Result = await call1;
+    expect(call1Result.status).toBe("ready");
+    expect(call1Result.localState).toBe("persisted");
+    expect(fetchCalls).toBe(1);
+    expect(writeCalls).toBe(1);
+
+    // P1-3 Crash Recovery: If a process holding `local_state='fetching'` dies (dead PID),
+    // retrying with the SAME idempotencyKey reclaims the lease and recovers via `fetchJobArtifact`!
+    const crashReq = {
+      ...req,
+      idempotencyKey: "media-dead-pid-recovery-key",
+    };
+    const { DatabaseSync } = await import("node:sqlite");
+    const claimedCrash = ledger.claimAssetCandidateSubmission({
+      projectId: proj.projectId,
+      slotId: crashReq.slotId,
+      providerAccountId: crashReq.providerAccountId,
+      idempotencyKey: crashReq.idempotencyKey,
+      requestFingerprint: call1Result.requestFingerprint,
+      provider: "gated-media",
+      model: "m1",
+      allowResubmit: true,
+    });
+    ledger.updateAssetCandidateVersioned(claimedCrash.candidate.candidateId, claimedCrash.candidate.version, {
+      status: "pending",
+      remoteStatus: "completed",
+      localState: "fetching",
+      providerJobId: "job-dead-pid",
+      costUsd: 0.02,
+      updatedAt: new Date().toISOString(),
+    });
+    // Stamp an unreachable dead PID on `fetch_owner_pid` to simulate SIGKILL mid-write
+    const rawDb = new DatabaseSync(hardeningDbPath);
+    try {
+      rawDb
+        .prepare(`UPDATE asset_candidates SET fetch_owner_pid = 99999999 WHERE candidate_id = ?`)
+        .run(claimedCrash.candidate.candidateId);
+    } finally {
+      rawDb.close();
+    }
+
+    let recoveredViaFetch = 0;
+    let reSubmitted = 0;
+    const recoveryMedia = {
+      ...mediaProvider,
+      async generateImage() {
+        reSubmitted++;
+        return mediaProvider.generateImage();
+      },
+      async fetchJobArtifact() {
+        recoveredViaFetch++;
+        return { bytes: validIndexed, mediaType: "image/png" as const, costUsd: 0.02 };
+      },
+    };
+    const recovered = await generateCandidateAsset({
+      projectId: proj.projectId,
+      provider: recoveryMedia,
+      modelName: "m1",
+      request: crashReq,
+      ledger,
+      store,
+    });
+    expect(recoveredViaFetch).toBe(1);
+    expect(reSubmitted).toBe(0);
+    expect(recovered.status).toBe("ready");
+    expect(recovered.localState).toBe("persisted");
+  });
+});

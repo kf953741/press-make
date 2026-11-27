@@ -1,0 +1,274 @@
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
+import { IsolatedPressMakeResourceLoader, PiCodingSession } from "./index.js";
+
+function makeCmd(commandId: string, expectedRevision: number, prompt: string): TurnCommand {
+  const base = {
+    commandId,
+    projectId: "proj-pi-test",
+    workerEpoch: 1,
+    prompt,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    createdAt: "2026-11-28T02:30:00.000Z",
+  };
+  if (expectedRevision === 0) {
+    return { ...base, kind: "create", expectedRevision: 0, expectedCasVersion: 0 };
+  }
+  return {
+    ...base,
+    kind: "edit",
+    expectedRevision,
+    expectedCasVersion: expectedRevision,
+  };
+}
+
+describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 503 retry & activeLeafId restore", () => {
+  let workspaceDir: string;
+
+  beforeEach(async () => {
+    workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-agent-test-"));
+  });
+
+  afterEach(async () => {
+    await rm(workspaceDir, { recursive: true, force: true });
+  });
+
+  async function setupFauxPi(
+    retrySettings?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number },
+  ) {
+    const faux = fauxProvider({
+      provider: "faux-pressmake",
+      models: [{ id: "faux-1", name: "Faux 1" }],
+    });
+    const runtime = await ModelRuntime.create({
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    });
+    runtime.registerNativeProvider(faux.provider);
+    const model = faux.getModel();
+
+    const session = new PiCodingSession({
+      cwd: workspaceDir,
+      provider: "faux-pressmake",
+      modelId: "faux-1",
+      model,
+      modelRuntime: runtime,
+      retrySettings: retrySettings ?? { enabled: true, maxRetries: 2, baseDelayMs: 10, maxDelayMs: 20 },
+    });
+    return { faux, runtime, model, session };
+  }
+
+  it("executes restricted tools, rejects ambiguous edit_file, blocks path escape, and isolates external resources", async () => {
+    // Plant external Pi files that MUST NOT be auto-discovered (P1-3)
+    await writeFile(path.join(workspaceDir, "APPEND_SYSTEM.md"), "INJECTED_EXTERNAL_PROMPT");
+    await writeFile(path.join(workspaceDir, "AGENTS.md"), "INJECTED_AGENTS_MD");
+    await mkdir(path.join(workspaceDir, ".pi"), { recursive: true });
+    await writeFile(path.join(workspaceDir, ".pi", "APPEND_SYSTEM.md"), "INJECTED_DOT_PI");
+
+    const loader = new IsolatedPressMakeResourceLoader("Strict literal system prompt");
+    await loader.reload();
+    expect(loader.getSystemPrompt()).toBe("Strict literal system prompt");
+    expect(loader.getAppendSystemPrompt()).toEqual([]);
+    expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
+    expect(loader.getExtensions().extensions).toEqual([]);
+
+    const { faux, session } = await setupFauxPi();
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("write_file", {
+          path: "src/hello.ts",
+          content: "export const a = 1;\nexport const b = 1;\n",
+        }),
+        fauxToolCall("read_file", { path: "../outside-secret.txt" }),
+      ]),
+      fauxAssistantMessage([
+        // Ambiguous edit_file without replaceAll=true must fail!
+        fauxToolCall("edit_file", { path: "src/hello.ts", target: "= 1;", replacement: "= 2;" }),
+      ]),
+      fauxAssistantMessage("Created src/hello.ts and respected workspace boundary."),
+    ]);
+
+    const events: RuntimeEvent[] = [];
+    const res = await session.run(
+      {
+        attemptId: "att-1",
+        command: makeCmd("cmd-1", 0, "Create hello.ts"),
+        workspaceDir,
+        systemPrompt: "You are a game agent.",
+        userPrompt: "Create src/hello.ts",
+      },
+      (e) => events.push(e),
+    );
+    await session.awaitSettled("att-1");
+
+    expect(res.settled).toBe(true);
+    expect(res.disposition).toBe("settled");
+    expect(await readFile(path.join(workspaceDir, "src", "hello.ts"), "utf8")).toBe(
+      "export const a = 1;\nexport const b = 1;\n",
+    );
+
+    const toolEnds = events.filter((e) => e.type === "tool_finished");
+    expect(toolEnds.find((e) => e.toolName === "write_file")?.ok).toBe(true);
+    expect(toolEnds.find((e) => e.toolName === "read_file")?.ok).toBe(false);
+    expect(toolEnds.find((e) => e.toolName === "edit_file")?.ok).toBe(false);
+  });
+
+  it("handles pre-aborted signal and immediate initialization cancel cleanly without leaking activeAttempt (P1-1)", async () => {
+    const { faux, session } = await setupFauxPi();
+    faux.setResponses([fauxAssistantMessage("Should never run when pre-aborted")]);
+
+    const controller = new AbortController();
+    controller.abort();
+
+    const res = await session.run({
+      attemptId: "att-pre-aborted",
+      command: makeCmd("cmd-pre-aborted", 0, "Aborted before start"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Do work",
+      signal: controller.signal,
+    });
+    await session.awaitSettled("att-pre-aborted");
+
+    expect(res.cancelled).toBe(true);
+    expect(res.settled).toBe(false);
+    expect(res.disposition).toBe("cancelled");
+    expect(faux.state.callCount).toBe(0);
+
+    // Mid-init cancel immediately after run() starts MUST also settle cleanly and unlock session!
+    const runPromise = session.run({
+      attemptId: "att-init-cancel",
+      command: makeCmd("cmd-init-cancel", 0, "Cancel during init"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Do work",
+    });
+    await session.cancel("att-init-cancel");
+    const res2 = await runPromise;
+    expect(res2.cancelled).toBe(true);
+    expect(res2.disposition).toBe("cancelled");
+
+    // Subsequent run proves zero leaked activeAttempt lock!
+    faux.setResponses([fauxAssistantMessage("Fresh run succeeded")]);
+    const res3 = await session.run({
+      attemptId: "att-after-cancel",
+      command: makeCmd("cmd-after-cancel", 0, "Fresh run"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Fresh run",
+    });
+    expect(res3.settled).toBe(true);
+    expect(res3.finalText).toBe("Fresh run succeeded");
+  });
+
+  it("restores exact activeLeafId so failed Turn 2 branch NEVER resurrects on reload or Turn 3", async () => {
+    const { faux, runtime, model, session } = await setupFauxPi();
+
+    faux.setResponses([fauxAssistantMessage("Built v1 of Sunlit Cove")]);
+    const r1 = await session.run({
+      attemptId: "att-v1",
+      command: makeCmd("cmd-v1", 0, "Create v1"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Create v1",
+    });
+    const snapV1 = r1.snapshot;
+    expect(snapV1.activeLeafId).toBeTruthy();
+
+    faux.setResponses([fauxAssistantMessage("Broken v2 attempt that must not survive")]);
+    const r2 = await session.run({
+      attemptId: "att-v2-bad",
+      command: makeCmd("cmd-v2-bad", 1, "Break game"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Break game",
+    });
+    expect(r2.snapshot.activeLeafId).not.toBe(snapV1.activeLeafId);
+
+    const restarted = new PiCodingSession({
+      cwd: workspaceDir,
+      provider: "faux-pressmake",
+      modelId: "faux-1",
+      model,
+      modelRuntime: runtime,
+      initialSnapshot: snapV1,
+    });
+    const ctxText = JSON.stringify(restarted.getInternalSessionManager().buildSessionContext().messages);
+    expect(ctxText).toContain("Built v1 of Sunlit Cove");
+    expect(ctxText).not.toContain("Broken v2 attempt");
+
+    const pollutedSnapshot = {
+      ...r2.snapshot,
+      activeLeafId: snapV1.activeLeafId,
+    };
+    await restarted.restore(pollutedSnapshot);
+    expect(restarted.getInternalSessionManager().getLeafId()).toBe(snapV1.activeLeafId);
+    const branchCtx = JSON.stringify(restarted.getInternalSessionManager().buildSessionContext().messages);
+    expect(branchCtx).toContain("Built v1 of Sunlit Cove");
+    expect(branchCtx).not.toContain("Broken v2 attempt");
+  });
+
+  it("waits past transient 503 auto-retry (multiple agent_end) until agent_settled before returning", async () => {
+    const { faux, session } = await setupFauxPi({
+      enabled: true,
+      maxRetries: 2,
+      baseDelayMs: 5,
+      maxDelayMs: 10,
+    });
+
+    faux.setResponses([
+      fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+      }),
+      fauxAssistantMessage([fauxText("Recovered after 503 retry!")]),
+    ]);
+
+    const res = await session.run({
+      attemptId: "att-retry",
+      command: makeCmd("cmd-retry", 0, "Build with transient 503"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Build with transient 503",
+    });
+
+    expect(faux.state.callCount).toBe(2);
+    expect(res.settled).toBe(true);
+    expect(res.finalText).toBe("Recovered after 503 retry!");
+    expect(res.errorMessage).toBeUndefined();
+  });
+
+  it("preserves Pi compaction summaries cleanly across snapshot export and restore", async () => {
+    const { session, runtime, model } = await setupFauxPi();
+    const sm = session.getInternalSessionManager();
+    const m1 = sm.appendMessage({
+      role: "user",
+      content: "Turn 1 prompt",
+      timestamp: Date.now(),
+    });
+    sm.appendCompaction("Summary of Turn 1 creative decisions", m1, 1200);
+    const snap = await session.exportSnapshot();
+
+    const restored = new PiCodingSession({
+      cwd: workspaceDir,
+      provider: "faux-pressmake",
+      modelId: "faux-1",
+      model,
+      modelRuntime: runtime,
+    });
+    await restored.restore(snap);
+
+    const ctx = JSON.stringify(restored.getInternalSessionManager().buildSessionContext().messages);
+    expect(ctx).toContain("Summary of Turn 1 creative decisions");
+  });
+});

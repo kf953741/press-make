@@ -1,0 +1,21 @@
+{
+  "name": "@pressmake/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pressmake": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@pressmake/agent": "workspace:*",
+    "@pressmake/core": "workspace:*",
+    "@pressmake/engine-phaser-2d": "workspace:*",
+    "@pressmake/playtest": "workspace:*",
+    "@pressmake/protocol": "workspace:*"
+  }
+}

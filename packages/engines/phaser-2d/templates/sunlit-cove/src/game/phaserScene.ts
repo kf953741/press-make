@@ -1,0 +1,477 @@
+import Phaser from "phaser";
+import { FIXED_DT, type SimEvent, type SimInput, type SunlitCoveSim } from "./sim.js";
+
+interface SparkParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  radius: number;
+  color: number;
+}
+
+interface RippleWave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  color: number;
+}
+
+export interface ProjectedObject {
+  sceneId: string;
+  objectId: string;
+  kind: string;
+  label: string;
+  screenBounds?: { x: number; y: number; w: number; h: number };
+}
+
+/**
+ * Presentation & Juice layer running on Phaser 3.
+ * Reads deterministic `SunlitCoveSim` state and reacts to gameplay events with wake bursts,
+ * golden ripples, boat spring recoil, fireflies, and subtle camera lead.
+ */
+export class SunlitCoveScene extends Phaser.Scene {
+  private bgGfx!: Phaser.GameObjects.Graphics;
+  private worldGfx!: Phaser.GameObjects.Graphics;
+  private fxGfx!: Phaser.GameObjects.Graphics;
+  private heroSprite: Phaser.GameObjects.Image | null = null;
+  private heroTextureReady = false;
+
+  private accumulator = 0;
+  private boatScaleSpring = 1;
+  private particles: SparkParticle[] = [];
+  private ripples: RippleWave[] = [];
+  private fireflies: Array<{ x: number; y: number; phase: number; speed: number }> = [];
+
+  constructor(
+    private readonly sim: SunlitCoveSim,
+    private readonly getInput: () => SimInput,
+    private readonly onEvents: (events: SimEvent[]) => void,
+    private readonly heroSpriteUrl?: string,
+  ) {
+    super("SunlitCoveScene");
+  }
+
+  isHeroTextureLoaded(): boolean {
+    return this.heroTextureReady;
+  }
+
+  preload(): void {
+    if (this.heroSpriteUrl) {
+      this.load.image("adopted-hero-boat", this.heroSpriteUrl);
+    }
+  }
+
+  create(): void {
+    const { width, height } = this.sim.level.world;
+    this.cameras.main.setBounds(0, 0, width, height);
+    this.cameras.main.setBackgroundColor("#163d52");
+
+    this.bgGfx = this.add.graphics();
+    this.worldGfx = this.add.graphics();
+    this.fxGfx = this.add.graphics();
+
+    if (this.textures.exists("adopted-hero-boat")) {
+      const p = this.sim.state.player;
+      this.heroSprite = this.add.image(p.x, p.y, "adopted-hero-boat");
+      this.heroSprite.setOrigin(0.5, 0.5);
+      this.heroSprite.setDisplaySize(54, 54);
+      this.heroSprite.setDepth(10);
+      this.heroTextureReady = true;
+    }
+
+    // Seed decorative coastal fireflies along islands
+    this.fireflies = [];
+    for (let i = 0; i < 36; i++) {
+      this.fireflies.push({
+        x: ((i * 197) % (width - 120)) + 60,
+        y: ((i * 313) % (height - 200)) + 100,
+        phase: i * 0.7,
+        speed: 0.9 + (i % 5) * 0.25,
+      });
+    }
+
+    this.drawStaticHarborBackdrop();
+    this.snapCameraToPlayer();
+  }
+
+  override update(_time: number, deltaMs: number): void {
+    const clampedDt = Math.min(0.05, deltaMs / 1000);
+    this.accumulator += clampedDt;
+    while (this.accumulator >= FIXED_DT) {
+      this.accumulator -= FIXED_DT;
+      const events = this.sim.step(this.getInput());
+      if (events.length > 0) {
+        this.handleJuiceEvents(events);
+        this.onEvents(events);
+      }
+      this.stepJuice(FIXED_DT);
+    }
+
+    this.updateCamera(clampedDt);
+    this.drawDynamicWorld();
+  }
+
+  handleJuiceEvents(events: SimEvent[]): void {
+    const p = this.sim.state.player;
+    const reduced = this.sim.getTuning().reducedMotion;
+
+    for (const ev of events) {
+      if (ev.event === "objective_hit") {
+        this.boatScaleSpring = 1.24;
+        this.ripples.push({
+          x: p.x,
+          y: p.y,
+          radius: 18,
+          maxRadius: 96,
+          alpha: 0.9,
+          color: 0xffd43b,
+        });
+        this.spawnBurst(p.x, p.y, 12, 0xffe066, 110);
+      } else if (ev.event === "boost") {
+        this.boatScaleSpring = 1.18;
+        this.spawnBurst(p.x, p.y, 14, 0xbfefff, 130);
+      } else if (ev.event === "near_miss") {
+        this.ripples.push({
+          x: p.x,
+          y: p.y,
+          radius: 12,
+          maxRadius: 68,
+          alpha: 0.85,
+          color: 0xf4a261,
+        });
+        this.spawnBurst(p.x, p.y, 8, 0xffd166, 95);
+      } else if (ev.event === "hazard_hit") {
+        this.spawnBurst(p.x, p.y, 14, 0xe76f51, 140);
+        if (!reduced) {
+          this.cameras.main.shake(140, 0.008);
+        }
+      } else if (ev.event === "run_clear") {
+        this.spawnBurst(p.x, p.y, 24, 0xffd43b, 170);
+      } else if (ev.event === "game_restart") {
+        this.particles = [];
+        this.ripples = [];
+        this.boatScaleSpring = 1;
+        this.snapCameraToPlayer();
+      }
+    }
+  }
+
+  private spawnBurst(x: number, y: number, count: number, color: number, speed: number): void {
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 * i) / count + (i % 3) * 0.14;
+      const spd = speed * (0.5 + (i % 4) * 0.18);
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life: 0.45,
+        maxLife: 0.45,
+        radius: 3.2,
+        color,
+      });
+    }
+  }
+
+  private stepJuice(dt: number): void {
+    this.boatScaleSpring += (1 - this.boatScaleSpring) * 0.16;
+
+    const p = this.sim.state.player;
+    if (this.sim.state.phase === "playing" && this.sim.state.tick % 3 === 0) {
+      const sternX = p.x - Math.cos(p.angle) * 18;
+      const sternY = p.y - Math.sin(p.angle) * 18;
+      const boosting = this.sim.state.boostTicksLeft > 0;
+      this.particles.push({
+        x: sternX,
+        y: sternY,
+        vx: -p.vx * 0.15,
+        vy: -p.vy * 0.15,
+        life: boosting ? 0.52 : 0.34,
+        maxLife: boosting ? 0.52 : 0.34,
+        radius: boosting ? 5.2 : 3.2,
+        color: boosting ? 0xfff3b0 : 0xd0f0ff,
+      });
+    }
+
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const pt = this.particles[i]!;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.life -= dt;
+      if (pt.life <= 0) this.particles.splice(i, 1);
+    }
+
+    for (let i = this.ripples.length - 1; i >= 0; i--) {
+      const rp = this.ripples[i]!;
+      rp.radius += (rp.maxRadius - rp.radius) * 0.12;
+      rp.alpha -= dt * 1.4;
+      if (rp.alpha <= 0) this.ripples.splice(i, 1);
+    }
+  }
+
+  private snapCameraToPlayer(): void {
+    const cam = this.cameras.main;
+    const p = this.sim.state.player;
+    cam.centerOn(p.x, p.y - 90);
+  }
+
+  private updateCamera(dt: number): void {
+    const cam = this.cameras.main;
+    const p = this.sim.state.player;
+    const leadX = p.vx * 0.22;
+    const leadY = p.vy * 0.26 - 75;
+    const targetX = p.x + leadX - cam.width / 2;
+    const targetY = p.y + leadY - cam.height / 2;
+    const lerp = Math.min(1, dt * 5.2);
+    cam.scrollX += (targetX - cam.scrollX) * lerp;
+    cam.scrollY += (targetY - cam.scrollY) * lerp;
+  }
+
+  private drawStaticHarborBackdrop(): void {
+    const g = this.bgGfx;
+    const { width, height } = this.sim.level.world;
+    g.clear();
+
+    // Layered deep-to-golden coastal water gradient bands
+    const bands = 14;
+    for (let i = 0; i < bands; i++) {
+      const t = i / (bands - 1);
+      const r = Math.round(18 + (1 - t) * 44);
+      const gr = Math.round(62 + (1 - t) * 56);
+      const b = Math.round(86 + (1 - t) * 44);
+      const col = (r << 16) | (gr << 8) | b;
+      g.fillStyle(col, 1);
+      g.fillRect(0, (height / bands) * i, width, height / bands + 2);
+    }
+
+    // Golden sunset path reflection down harbor center
+    for (let y = 120; y < height - 100; y += 36) {
+      const w = 130 + Math.sin(y * 0.015) * 42;
+      g.fillStyle(0xf4b67b, 0.11);
+      g.fillRoundedRect(width * 0.5 - w / 2, y, w, 10, 5);
+    }
+
+    // Decorative outer cozy islands framing the harbor edges
+    g.fillStyle(0x285648, 1);
+    g.fillEllipse(42, 2440, 170, 320);
+    g.fillEllipse(width - 42, 2320, 180, 300);
+    g.fillEllipse(545, 1600, 150, 520); // Central island splitting Safe Channel vs Headwind Shortcut!
+    g.fillStyle(0x3f7b60, 1);
+    g.fillEllipse(545, 1590, 112, 460);
+
+    // Cozy warm cottage on central island
+    g.fillStyle(0xebe0cb, 1);
+    g.fillRoundedRect(522, 1565, 42, 32, 4);
+    g.fillStyle(0xc85e4c, 1);
+    g.fillTriangle(516, 1568, 543, 1544, 570, 1568);
+    g.fillStyle(0xffd43b, 0.95);
+    g.fillRect(533, 1577, 10, 12);
+
+    // Safe vs Shortcut route lane hints
+    for (const route of this.sim.level.routes) {
+      const b = route.bounds;
+      if (route.kind === "safe") {
+        g.fillStyle(0x6fb68f, 0.07);
+        g.fillRoundedRect(b.x, b.y, b.w, b.h, 24);
+      } else {
+        g.fillStyle(0xf4a261, 0.09);
+        g.fillRoundedRect(b.x, b.y, b.w, b.h, 24);
+      }
+    }
+
+    // Lighthouse island at north end
+    const bx = this.sim.level.beacon.x;
+    const by = this.sim.level.beacon.y;
+    g.fillStyle(0x315c50, 1);
+    g.fillCircle(bx, by - 78, 96);
+    g.fillStyle(0x4d8065, 1);
+    g.fillCircle(bx, by - 82, 74);
+  }
+
+  private drawDynamicWorld(): void {
+    const g = this.worldGfx;
+    const fx = this.fxGfx;
+    g.clear();
+    fx.clear();
+
+    const t = this.sim.state.tick * FIXED_DT;
+
+    // Animated headwind streaks in shortcut channel
+    const shortcut = this.sim.level.routes.find((r) => r.kind === "shortcut");
+    if (shortcut) {
+      const b = shortcut.bounds;
+      g.lineStyle(2, 0xffe8c2, 0.28);
+      for (let i = 0; i < 10; i++) {
+        const sx = b.x + 36 + ((i * 73) % (b.w - 72));
+        const sy = b.y + ((t * 140 + i * 95) % b.h);
+        g.beginPath();
+        g.moveTo(sx, sy);
+        g.lineTo(sx, sy + 28);
+        g.strokePath();
+      }
+    }
+
+    // Reefs
+    for (const reef of this.sim.level.reefs) {
+      g.fillStyle(0xffffff, 0.14);
+      g.fillCircle(reef.x, reef.y, reef.radius + 6 + Math.sin(t * 3 + reef.x) * 2);
+      g.fillStyle(0x3b4454, 1);
+      g.fillCircle(reef.x, reef.y, reef.radius);
+      g.fillStyle(0x525d72, 1);
+      g.fillCircle(reef.x - 5, reef.y - 5, reef.radius * 0.62);
+    }
+
+    // Glowing rings
+    for (const ring of this.sim.level.rings) {
+      const passed = this.sim.state.passedRingIds.includes(ring.objectId);
+      if (passed) {
+        g.lineStyle(3, 0x6fb68f, 0.3);
+        g.strokeCircle(ring.x, ring.y, ring.radius * 0.85);
+        continue;
+      }
+      const pulse = 1 + Math.sin(t * 4 + ring.y * 0.02) * 0.06;
+      const ringCol = ring.route === "shortcut" ? 0xff9f43 : 0xffd43b;
+      g.fillStyle(ringCol, 0.12);
+      g.fillCircle(ring.x, ring.y, ring.radius * pulse);
+      g.lineStyle(4.5, ringCol, 0.95);
+      g.strokeCircle(ring.x, ring.y, ring.radius * pulse);
+    }
+
+    // Lighthouse Beacon Goal
+    const b = this.sim.level.beacon;
+    const beaconPulse = b.radius + Math.sin(t * 3.5) * 6;
+    g.fillStyle(0xffe066, 0.16);
+    g.fillCircle(b.x, b.y, beaconPulse);
+    g.lineStyle(4, 0xfff3b0, 0.95);
+    g.strokeCircle(b.x, b.y, b.radius);
+    // Lighthouse tower above goal circle
+    g.fillStyle(0xf6efe6, 1);
+    g.fillRoundedRect(b.x - 14, b.y - 120, 28, 56, 6);
+    g.fillStyle(0xd95b4b, 1);
+    g.fillRect(b.x - 14, b.y - 102, 28, 12);
+    g.fillStyle(0xfff5b8, 1);
+    g.fillCircle(b.x, b.y - 122, 11);
+
+    // Ripples & Particles
+    for (const rp of this.ripples) {
+      fx.lineStyle(3, rp.color, Math.max(0, rp.alpha));
+      fx.strokeCircle(rp.x, rp.y, rp.radius);
+    }
+    for (const pt of this.particles) {
+      const a = Math.max(0, pt.life / pt.maxLife);
+      fx.fillStyle(pt.color, a * 0.85);
+      fx.fillCircle(pt.x, pt.y, pt.radius * a);
+    }
+
+    // Floating Fireflies
+    for (const f of this.fireflies) {
+      const glow = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(t * f.speed + f.phase));
+      fx.fillStyle(0xfff5a8, glow);
+      fx.fillCircle(f.x + Math.sin(t + f.phase) * 10, f.y + Math.cos(t * 0.8 + f.phase) * 8, 2.8);
+    }
+
+    // Hero Sailboat (renders adopted sprite texture when loaded, vector hull fallback otherwise)
+    const p = this.sim.state.player;
+    const blink = this.sim.state.invulnTicks > 0 && Math.floor(this.sim.state.invulnTicks / 4) % 2 === 0;
+    if (this.heroSprite) {
+      this.heroSprite.setVisible(!blink);
+      this.heroSprite.setPosition(p.x, p.y);
+      this.heroSprite.setRotation(p.angle);
+      this.heroSprite.setDisplaySize(54 * this.boatScaleSpring, 54 * this.boatScaleSpring);
+    }
+    if (!blink) {
+      const s = this.boatScaleSpring;
+      const cos = Math.cos(p.angle);
+      const sin = Math.sin(p.angle);
+      const tx = (lx: number, ly: number) => p.x + (lx * cos - ly * sin) * s;
+      const ty = (lx: number, ly: number) => p.y + (lx * sin + ly * cos) * s;
+
+      // Hull shadow
+      g.fillStyle(0x091a26, 0.36);
+      g.fillCircle(p.x + 3, p.y + 5, 19 * s);
+
+      if (!this.heroSprite) {
+        // Wooden hull polygon fallback
+        g.fillStyle(0xc86d4a, 1);
+        g.fillPoints(
+          [
+            new Phaser.Geom.Point(tx(24, 0), ty(24, 0)),
+            new Phaser.Geom.Point(tx(6, 13), ty(6, 13)),
+            new Phaser.Geom.Point(tx(-18, 11), ty(-18, 11)),
+            new Phaser.Geom.Point(tx(-21, 0), ty(-21, 0)),
+            new Phaser.Geom.Point(tx(-18, -11), ty(-18, -11)),
+            new Phaser.Geom.Point(tx(6, -13), ty(6, -13)),
+          ],
+          true,
+        );
+
+        // Cream sail billowing cleanly
+        g.fillStyle(0xfff6e5, 0.96);
+        g.fillTriangle(tx(10, 0), ty(10, 0), tx(-10, 15), ty(-10, 15), tx(-8, -12), ty(-8, -12));
+      }
+
+      // Warm golden bow lantern glow
+      fx.fillStyle(0xffd43b, 0.32);
+      fx.fillCircle(tx(22, 0), ty(22, 0), 14);
+      fx.fillStyle(0xfff9c4, 1);
+      fx.fillCircle(tx(22, 0), ty(22, 0), 4);
+    }
+  }
+
+  /** Projects stable gameplay objects into normalized [0..1] viewport screen bounds for click-to-select. */
+  projectObjects(): ProjectedObject[] {
+    const cam = this.cameras.main;
+    if (!cam || cam.width <= 0 || cam.height <= 0) return [];
+    const sceneId = this.sim.state.sceneId;
+    const out: ProjectedObject[] = [];
+
+    const projectCircle = (
+      objectId: string,
+      kind: string,
+      label: string,
+      wx: number,
+      wy: number,
+      r: number,
+    ) => {
+      const sx = (wx - cam.scrollX) / cam.width;
+      const sy = (wy - cam.scrollY) / cam.height;
+      const sw = (r * 2) / cam.width;
+      const sh = (r * 2) / cam.height;
+      const x = sx - sw / 2;
+      const y = sy - sh / 2;
+      const inView = x >= 0 && y >= 0 && x + sw <= 1 && y + sh <= 1 && sw > 0 && sh > 0;
+      out.push({
+        sceneId,
+        objectId,
+        kind,
+        label,
+        ...(inView ? { screenBounds: { x, y, w: sw, h: sh } } : {}),
+      });
+    };
+
+    const p = this.sim.state.player;
+    projectCircle("hero-sailboat", "player", "主角帆船", p.x, p.y, 24);
+    projectCircle(
+      this.sim.level.beacon.objectId,
+      "beacon",
+      this.sim.level.beacon.label,
+      this.sim.level.beacon.x,
+      this.sim.level.beacon.y,
+      this.sim.level.beacon.radius,
+    );
+    for (const ring of this.sim.level.rings) {
+      if (!this.sim.state.passedRingIds.includes(ring.objectId)) {
+        projectCircle(ring.objectId, "ring", ring.label, ring.x, ring.y, ring.radius);
+      }
+    }
+    for (const reef of this.sim.level.reefs) {
+      projectCircle(reef.objectId, "hazard", reef.label, reef.x, reef.y, reef.radius);
+    }
+    return out;
+  }
+}

@@ -1,0 +1,59 @@
+import type { BuiltArtifact, RunLimits, ServingProfile, ValidationReport } from "./artifact.js";
+
+export type EngineId = "phaser-2d" | "three-3d" | "godot-4" | (string & {});
+
+export interface ViewportPreset {
+  id: "desktop" | "mobile";
+  width: number;
+  height: number;
+  isMobile: boolean;
+  hasTouch: boolean;
+}
+
+export interface PlaytestProfile {
+  engineId: EngineId;
+  viewports: readonly ViewportPreset[];
+  bootTimeoutMs: number;
+  requiresWebGL: boolean;
+  requiresPressMakeHook: boolean;
+  /**
+   * Explicitly authorizes promoting `boot_smoke_only` artifacts (must remain false for
+   * games with mandatory gameplay assertions).
+   */
+  allowSmokePromotion?: boolean;
+  mandatoryAssertions: readonly string[];
+  waivedConsolePatterns?: readonly string[];
+  defaultSeed: number;
+  defaultSceneId: string;
+}
+
+export interface ProjectMeta {
+  projectId: string;
+  name: string;
+  engineId: EngineId;
+  skeletonId: string;
+  servingProfile: ServingProfile;
+  createdAt: string;
+}
+
+export interface EngineEnvironmentStatus {
+  available: boolean;
+  version?: string;
+  executablePath?: string;
+  details?: string;
+}
+
+/**
+ * Engine-agnostic adapter contract locked on Day 1.
+ * `packages/core` must never import Phaser, Three.js, or Godot specifics directly.
+ */
+export interface EngineAdapter {
+  readonly id: EngineId;
+  readonly displayName: string;
+  detectEnvironment?(): Promise<EngineEnvironmentStatus>;
+  scaffold(targetDir: string, skeletonId: string, projectName: string): Promise<void>;
+  validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport>;
+  build(stagingDir: string, outDir: string, limits: RunLimits): Promise<BuiltArtifact>;
+  playtestProfile(project: ProjectMeta): PlaytestProfile;
+  skillsDir(): string;
+}

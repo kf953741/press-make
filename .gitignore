@@ -1,0 +1,12 @@
+node_modules/
+dist/
+build/
+out/
+.pressmake/
+*.tsbuildinfo
+*.log
+.DS_Store
+coverage/
+.env
+.env.*
+!.env.example

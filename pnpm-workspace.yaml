@@ -1,0 +1,6 @@
+packages:
+  - "packages/*"
+  - "packages/engines/*"
+  - "apps/*"
+  - "cli"
+  - "evals"

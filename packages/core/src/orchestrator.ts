@@ -1,0 +1,873 @@
+import { randomUUID } from "node:crypto";
+import {
+  DesignConstraintsSchema,
+  GameConfigSchema,
+  TurnCommandSchema,
+  evaluatePromotionGate,
+  type BuiltArtifact,
+  type CodingSession,
+  type DesignConstraints,
+  type EngineAdapter,
+  type PlaytestEvidence,
+  type PlaytestProfile,
+  type ProjectMeta,
+  type RevisionRecord,
+  type RuntimeEvent,
+  type SessionSnapshot,
+  type TurnCommand,
+} from "@pressmake/protocol";
+import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
+import { adoptCandidateIntoSlot } from "./assets.js";
+import { LedgerConflictError, LocalLedger } from "./ledger.js";
+import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
+import { createRestrictedWorkspaceOps } from "./sandbox.js";
+import { LocalCasStore } from "./store.js";
+
+export class LockedRuleViolationError extends Error {
+  readonly code = "LOCKED_RULE_VIOLATION" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "LockedRuleViolationError";
+  }
+}
+
+export interface PlaytestExecutor {
+  readonly suiteVersion: string;
+  run(params: {
+    artifact: BuiltArtifact;
+    profile: PlaytestProfile;
+    seed: number;
+    startSceneId: string;
+    evidenceOutputDir: string;
+    signal?: AbortSignal;
+  }): Promise<PlaytestEvidence>;
+}
+
+export interface TurnExecutionResult {
+  attemptId: string;
+  committed: boolean;
+  replayed?: boolean;
+  revision?: RevisionRecord;
+  artifact?: BuiltArtifact;
+  evidence?: PlaytestEvidence;
+  keptRevision: number | null;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface TurnOrchestratorDeps {
+  project: ProjectMeta;
+  workspaceDir: string;
+  ledger: LocalLedger;
+  store: LocalCasStore;
+  engine: EngineAdapter;
+  session: CodingSession;
+  playtest: PlaytestExecutor;
+  buildTimeoutMs?: number;
+  onPhaseHook?: (
+    phase: "after_agent" | "after_disk_flush" | "after_sql_commit" | "after_commit",
+  ) => Promise<void> | void;
+}
+
+export interface ExecuteTurnOptions {
+  /** Explicit app-layer authorization allowing specific locked rule IDs to be modified/removed. */
+  authorizedRuleChangeIds?: readonly string[];
+  signal?: AbortSignal;
+}
+
+/**
+ * Engine-agnostic Turn Orchestrator enforcing Press Make's core invariants:
+ * 1) Strict project ownership check, DB-bound PlaytestPolicy, exclusive write lease,
+ *    idempotent replay, monotonic CAS, and workerEpoch fencing
+ * 2) Per-attempt isolated working copy (`attemptWork`): live `workspaceDir` is NEVER mutated
+ *    during edits or failure recovery — fenced old workers CANNOT overwrite newer commits!
+ * 3) Single sealed `sourceRev` snapshot used for locked-rule verification, `engine.validate`,
+ *    `engine.build`, attempt build binding, and `commitVerifiedRevision`!
+ * 4) Lease-protected live workspace sync (`assertActiveLease` -> `restoreSource` -> `completeWorkspaceSync`)
+ *    and unified process-restart recovery (`recoverAfterProcessRestart`)!
+ */
+export class TurnOrchestrator {
+  private readonly buildTimeoutMs: number;
+
+  constructor(private readonly deps: TurnOrchestratorDeps) {
+    this.buildTimeoutMs = deps.buildTimeoutMs ?? 45_000;
+    this.ensureProjectPolicyRegistered();
+  }
+
+  private ensureProjectPolicyRegistered(): void {
+    const existing = this.deps.ledger.getProject(this.deps.project.projectId);
+    if (!existing) return;
+    const profile = this.deps.engine.playtestProfile(this.deps.project);
+    this.deps.ledger.registerProjectPolicy(
+      this.deps.project.projectId,
+      profile,
+      this.deps.playtest.suiteVersion,
+    );
+  }
+
+  /**
+   * Unified cold-start / crash recovery entry for CLI & Desktop processes:
+   * - Checks OS-level liveness of `active_owner_pid` before taking over!
+   * - NEVER hijacks a still-alive worker unless `forceTakeover: true` is explicitly requested
+   * - Acquires OS-level `withExclusiveWorkspaceLock` before fencing/reconciling live `workspaceDir`
+   */
+  async recoverAfterProcessRestart(opts?: {
+    forceTakeover?: boolean;
+  }): Promise<{ fencedDeadWorker: boolean; reconciled: boolean }> {
+    return withExclusiveWorkspaceLock(this.deps.store.locksDir, this.deps.workspaceDir, async () => {
+      const sync = this.deps.ledger.getProjectSyncState(this.deps.project.projectId);
+      if (!sync) return { fencedDeadWorker: false, reconciled: false };
+      let fencedDeadWorker = false;
+      if (sync.activeAttemptId !== null) {
+        const ownerAlive =
+          sync.activeOwnerPid !== null && isProcessAlive(sync.activeOwnerPid);
+        if (ownerAlive && !opts?.forceTakeover) {
+          // Live worker still owns this project — do NOT hijack it!
+          return { fencedDeadWorker: false, reconciled: false };
+        }
+        this.deps.ledger.bumpWorkerEpoch(this.deps.project.projectId);
+        fencedDeadWorker = true;
+      }
+      const reconciled = await this.reconcileWorkspaceLocked();
+      return { fencedDeadWorker, reconciled };
+    });
+  }
+
+  /**
+   * Aligns live workspace & CodingSession to SQLite's authoritative pointer under the
+   * cross-process exclusive workspace lock.
+   */
+  async reconcileWorkspaceWithLedger(): Promise<boolean> {
+    const quick = this.deps.ledger.getProjectSyncState(this.deps.project.projectId);
+    if (
+      !quick ||
+      quick.activeAttemptId !== null ||
+      (quick.pendingSyncSourceRev === null && quick.syncedCasVersion >= quick.casVersion)
+    ) {
+      return false;
+    }
+    return withExclusiveWorkspaceLock(this.deps.store.locksDir, this.deps.workspaceDir, () =>
+      this.reconcileWorkspaceLocked(),
+    );
+  }
+
+  private async reconcileWorkspaceLocked(): Promise<boolean> {
+    const sync = this.deps.ledger.getProjectSyncState(this.deps.project.projectId);
+    if (!sync) return false;
+    if (sync.activeAttemptId !== null) return false;
+
+    const needsSync =
+      sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion;
+    if (!needsSync) return false;
+
+    let targetSourceRev: string | null = sync.pendingSyncSourceRev;
+    let targetSnapshot: SessionSnapshot | null = null;
+
+    if (sync.previewRev !== null) {
+      const rev = this.deps.ledger.getRevision(this.deps.project.projectId, sync.previewRev);
+      if (rev) {
+        targetSourceRev = rev.sourceRev;
+      }
+      targetSnapshot = this.deps.ledger.getSessionSnapshot(
+        this.deps.project.projectId,
+        sync.previewRev,
+      );
+    } else {
+      targetSourceRev = targetSourceRev ?? sync.baselineSourceRev;
+      targetSnapshot = sync.baselineSessionSnapshot;
+    }
+
+    if (targetSourceRev) {
+      await this.deps.store.restoreSource(targetSourceRev, this.deps.workspaceDir);
+    }
+    if (targetSnapshot) {
+      await this.deps.session.restore(targetSnapshot);
+    }
+    this.deps.ledger.markWorkspaceSynced(this.deps.project.projectId, sync.casVersion);
+    return true;
+  }
+
+  async execute(
+    rawCommand: TurnCommand,
+    onEvent?: (event: RuntimeEvent) => void,
+    options?: ExecuteTurnOptions,
+  ): Promise<TurnExecutionResult> {
+    const command = TurnCommandSchema.parse(rawCommand);
+    if (command.projectId !== this.deps.project.projectId) {
+      throw new LedgerConflictError(
+        `Command projectId "${command.projectId}" does not match orchestrator project "${this.deps.project.projectId}"`,
+      );
+    }
+
+    this.ensureProjectPolicyRegistered();
+    await this.reconcileWorkspaceWithLedger();
+
+    // Event listener errors must NEVER abort execution or leak a DB lease!
+    const safeEmit = (ev: RuntimeEvent) => {
+      try {
+        onEvent?.(ev);
+      } catch {
+        // Listener errors isolated from transactional engine
+      }
+    };
+
+    const attemptId = randomUUID();
+    const begin = this.deps.ledger.beginOrReplayAttempt(command, attemptId);
+
+    if (begin.replayed) {
+      const existing = begin.attempt;
+      const proj = this.deps.ledger.getProject(command.projectId);
+      const committed = existing.status === "committed";
+      return {
+        attemptId: existing.attemptId,
+        committed,
+        replayed: true,
+        ...(begin.revision ? { revision: begin.revision } : {}),
+        keptRevision: existing.committedRevision ?? proj?.pointers.previewRev ?? null,
+        ...(existing.errorCode ? { errorCode: existing.errorCode } : {}),
+        ...(existing.errorMessage ? { errorMessage: existing.errorMessage } : {}),
+      };
+    }
+
+    const attempt = begin.attempt;
+    const priorRev =
+      attempt.baseRevision > 0
+        ? this.deps.ledger.getRevision(command.projectId, attempt.baseRevision)
+        : null;
+    const priorSnapshot =
+      attempt.baseRevision > 0
+        ? this.deps.ledger.getSessionSnapshot(command.projectId, attempt.baseRevision)
+        : null;
+
+    let baselineSnapshot: SessionSnapshot | null = priorSnapshot;
+    let attemptWork:
+      | { stagingWorkspace: string; stagingOutDir: string; cleanup: () => Promise<void> }
+      | null = null;
+
+    let committedRevision: RevisionRecord | null = null;
+    let committedArtifact: BuiltArtifact | undefined;
+    let committedEvidence: PlaytestEvidence | undefined;
+    let committedSummary = `${command.kind} update`;
+    let sqlCommitted = false;
+
+    try {
+      safeEmit({
+        type: "turn_started",
+        commandId: command.commandId,
+        attemptId,
+        baseRevision: attempt.baseRevision,
+        timestamp: new Date().toISOString(),
+      });
+
+      // Preserve initial scaffold & empty session baseline inside lease-protected try block!
+      let baselineSourceRev: string | null = priorRev?.sourceRev ?? null;
+      if (attempt.baseRevision === 0) {
+        const syncBefore = this.deps.ledger.getProjectSyncState(command.projectId);
+        if (syncBefore?.baselineSourceRev && syncBefore.baselineSessionSnapshot) {
+          baselineSourceRev = syncBefore.baselineSourceRev;
+          baselineSnapshot = syncBefore.baselineSessionSnapshot;
+        } else {
+          const snap = await this.deps.store.snapshotSource(this.deps.workspaceDir);
+          const sess = await this.deps.session.exportSnapshot();
+          this.deps.ledger.setProjectBaseline(command.projectId, snap.sourceRev, sess);
+          baselineSourceRev = snap.sourceRev;
+          baselineSnapshot = sess;
+        }
+      }
+
+      // Fast path: rollback pointer flip (<100ms) with lease-protected workspace sync!
+      if (command.kind === "rollback") {
+        const targetPreview = this.deps.ledger.getRevision(
+          command.projectId,
+          command.rollbackTargetRevision,
+        );
+        if (!targetPreview) {
+          throw new Error(`Target revision v${command.rollbackTargetRevision} not found`);
+        }
+        await this.deps.store.verifySealedSource(targetPreview.sourceRev);
+
+        const rolled = this.deps.ledger.rollbackPreviewPointer({
+          projectId: command.projectId,
+          attemptId,
+          commandId: command.commandId,
+          targetRevision: command.rollbackTargetRevision,
+          expectedRevision: command.expectedRevision,
+          expectedCasVersion: command.expectedCasVersion,
+          expectedWorkerEpoch: command.workerEpoch,
+        });
+        sqlCommitted = true;
+        committedRevision = rolled.target;
+        committedSummary = `Rolled back to v${rolled.target.revision}`;
+
+        await this.deps.onPhaseHook?.("after_sql_commit");
+
+        // Perform live workspace restore inside cross-process exclusive lock while re-verifying lease!
+        await withExclusiveWorkspaceLock(
+          this.deps.store.locksDir,
+          this.deps.workspaceDir,
+          async () => {
+            this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
+            await this.deps.store.restoreSource(rolled.target.sourceRev, this.deps.workspaceDir);
+            await this.deps.session.restore(rolled.snapshot);
+            this.deps.ledger.completeWorkspaceSync({
+              projectId: command.projectId,
+              attemptId,
+              expectedWorkerEpoch: command.workerEpoch,
+              expectedCasVersion: rolled.pointers.casVersion,
+            });
+          },
+        );
+      } else {
+        if (!baselineSourceRev) {
+          throw new Error(`Missing baseline sourceRev for revision v${attempt.baseRevision}`);
+        }
+
+        // P0-1: Execute ALL attempt edits strictly in a private per-attempt working copy!
+        // Live workspaceDir is NEVER mutated during agent/tune/adopt or on failure/fencing!
+        attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(baselineSourceRev);
+        const workDir = attemptWork.stagingWorkspace;
+
+        const baselineConstraints = await readDesignConstraintsFromSourceRev(
+          this.deps.store,
+          baselineSourceRev,
+        );
+
+        let summary = `${command.kind} update`;
+        let nextSessionSnapshot: SessionSnapshot;
+
+        if (command.kind === "tune_apply") {
+          await applyTuningPatch(workDir, command.tuningPatch);
+          summary = `Apply tuning: ${Object.entries(command.tuningPatch)
+            .map(([k, v]) => `${k}=${String(v)}`)
+            .join(", ")}`;
+          nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
+        } else if (command.kind === "adopt_asset") {
+          const cand = this.deps.ledger.getAssetCandidate(command.adoptAsset.candidateId);
+          if (!cand) {
+            throw new Error(`Candidate not found: ${command.adoptAsset.candidateId}`);
+          }
+          const adopted = await adoptCandidateIntoSlot({
+            projectId: command.projectId,
+            workspaceDir: workDir,
+            slotId: command.adoptAsset.slotId,
+            candidate: cand,
+          });
+          summary = `Adopt asset ${adopted.adoptedHash.slice(0, 8)} into slot ${adopted.slotId}`;
+          nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
+        } else {
+          summary = command.prompt.slice(0, 120);
+          const constraintsContext = baselineConstraints
+            ? formatDesignConstraintsPromptBlock(baselineConstraints)
+            : "";
+          const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext);
+          const userPrompt = buildUserPrompt(command);
+
+          const runResult = await this.deps.session.run(
+            {
+              attemptId,
+              command,
+              workspaceDir: workDir,
+              systemPrompt,
+              userPrompt,
+              ...(options?.signal ? { signal: options.signal } : {}),
+            },
+            safeEmit,
+          );
+          await this.deps.session.awaitSettled(attemptId);
+
+          this.deps.ledger.recordCost({
+            entryId: randomUUID(),
+            projectId: command.projectId,
+            attemptId,
+            category: "llm",
+            provider: runResult.provider,
+            model: runResult.modelId,
+            inputTokens: runResult.inputTokens,
+            outputTokens: runResult.outputTokens,
+            costUsd: runResult.costUsd,
+            succeeded: runResult.settled && !runResult.cancelled && !runResult.errorMessage,
+            createdAt: new Date().toISOString(),
+          });
+
+          if (runResult.cancelled) {
+            if (baselineSnapshot) {
+              await this.deps.session.restore(baselineSnapshot);
+            }
+            this.deps.ledger.finishAttemptUnsuccessful({
+              projectId: command.projectId,
+              attemptId,
+              commandId: command.commandId,
+              expectedRevision: command.expectedRevision,
+              expectedCasVersion: command.expectedCasVersion,
+              expectedWorkerEpoch: command.workerEpoch,
+              status: "cancelled",
+              errorCode: "CANCELLED",
+              errorMessage: "Turn was cancelled",
+            });
+            safeEmit({ type: "turn_cancelled", attemptId, timestamp: new Date().toISOString() });
+            return {
+              attemptId,
+              committed: false,
+              keptRevision: priorRev?.revision ?? null,
+              errorCode: "CANCELLED",
+              errorMessage: "Turn was cancelled",
+            };
+          }
+
+          if (!runResult.settled || runResult.errorMessage) {
+            throw new Error(runResult.errorMessage ?? "Agent session did not settle cleanly");
+          }
+
+          nextSessionSnapshot = runResult.snapshot;
+          if (runResult.finalText.trim()) {
+            summary = runResult.finalText.trim().split("\n")[0]!.slice(0, 140);
+          }
+          await this.deps.onPhaseHook?.("after_agent");
+        }
+
+        // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
+        // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
+        const { sourceRev } = await this.deps.store.snapshotSource(workDir);
+        const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
+        let sealedArtifact: BuiltArtifact;
+        try {
+          await verifyDesignConstraintsPreserved({
+            workspaceDir: buildStaging.stagingWorkspace,
+            baseline: baselineConstraints,
+            ...(options?.authorizedRuleChangeIds
+              ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
+              : {}),
+          });
+
+          safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
+          const buildStart = Date.now();
+          const validation = await this.deps.engine.validate(buildStaging.stagingWorkspace, {
+            timeoutMs: this.buildTimeoutMs,
+            ...(options?.signal ? { signal: options.signal } : {}),
+          });
+          if (!validation.ok) {
+            const msg = validation.issues
+              .filter((i) => i.severity === "error")
+              .map((i) => `${i.code}: ${i.message}`)
+              .join("; ");
+            safeEmit({
+              type: "build_finished",
+              attemptId,
+              ok: false,
+              durationMs: Date.now() - buildStart,
+              timestamp: new Date().toISOString(),
+            });
+            throw new Error(`Validation failed: ${msg || "unknown error"}`);
+          }
+
+          const rawBuilt = await this.deps.engine.build(
+            buildStaging.stagingWorkspace,
+            buildStaging.stagingOutDir,
+            {
+              timeoutMs: this.buildTimeoutMs,
+              ...(options?.signal ? { signal: options.signal } : {}),
+            },
+          );
+          // P0-3: Verify BOTH the actual in-memory bytes built by the engine AND post-build staging match `sourceRev`!
+          if (
+            rawBuilt.builtFromSourceRev !== undefined &&
+            rawBuilt.builtFromSourceRev !== sourceRev
+          ) {
+            throw new Error(
+              `Built artifact sourceRev mismatch: builtFromSourceRev=${rawBuilt.builtFromSourceRev}, expected=${sourceRev}`,
+            );
+          }
+          await this.deps.store.verifyWorkspaceMatchesSourceRev(
+            buildStaging.stagingWorkspace,
+            sourceRev,
+          );
+          sealedArtifact = await this.deps.store.sealBuiltOutput({
+            rawOutDir: rawBuilt.outDir,
+            engineId: this.deps.engine.id,
+            entry: rawBuilt.manifest.entry,
+            servingProfile: rawBuilt.manifest.servingProfile,
+            durationMs: rawBuilt.durationMs,
+            warnings: rawBuilt.warnings,
+            expectedArtifactDigestHex: rawBuilt.artifactDigestHex,
+          });
+          if (sealedArtifact.artifactDigestHex !== rawBuilt.artifactDigestHex) {
+            throw new Error(
+              `Sealed artifact digest mismatch: sealed=${sealedArtifact.artifactDigestHex}, builder=${rawBuilt.artifactDigestHex}`,
+            );
+          }
+          await verifyBuiltArtifactOnDisk(sealedArtifact);
+        } finally {
+          await buildStaging.cleanup();
+        }
+
+        safeEmit({
+          type: "build_finished",
+          attemptId,
+          ok: true,
+          artifactDigestLabel: sealedArtifact.artifactDigestLabel,
+          durationMs: sealedArtifact.durationMs,
+          timestamp: new Date().toISOString(),
+        });
+
+        // Bind sealed `(sourceRev, artifactDigestHex, seed, startSceneId)` onto DB attempt BEFORE playtest!
+        const policy = this.deps.ledger.getProjectPolicy(command.projectId)!;
+        const profile = policy.profile;
+        const seed = command.abScenario?.seed ?? profile.defaultSeed;
+        const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
+
+        this.deps.ledger.recordAttemptBuildCandidate({
+          projectId: command.projectId,
+          attemptId,
+          expectedWorkerEpoch: command.workerEpoch,
+          sourceRev,
+          artifactDigestHex: sealedArtifact.artifactDigestHex,
+          seed,
+          startSceneId,
+        });
+
+        safeEmit({ type: "playtest_started", attemptId, timestamp: new Date().toISOString() });
+        const evidenceOutDir = `${this.deps.store.evidenceDir}/${attemptId}`;
+
+        const evidence = await this.deps.playtest.run({
+          artifact: sealedArtifact,
+          profile,
+          seed,
+          startSceneId,
+          evidenceOutputDir: evidenceOutDir,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+
+        const gate = evaluatePromotionGate(evidence, profile, {
+          artifactDigestHex: sealedArtifact.artifactDigestHex,
+          testSuiteVersion: policy.expectedSuiteVersion,
+          seed,
+          startSceneId,
+        });
+
+        const passedCount = evidence.assertions.filter((a) => a.passed).length;
+        safeEmit({
+          type: "playtest_finished",
+          attemptId,
+          promotable: gate.promotable,
+          passedCount,
+          totalCount: evidence.assertions.length,
+          durationMs: evidence.durationMs,
+          timestamp: new Date().toISOString(),
+        });
+
+        await this.deps.store.saveEvidenceBundle(evidence);
+
+        if (!gate.promotable) {
+          const errMsg = `Playtest gate rejected candidate (${evidence.verificationLevel}): ${gate.reasons.join("; ")}`;
+          // Only restore in-memory session; live workspaceDir was NEVER mutated!
+          if (baselineSnapshot) {
+            await this.deps.session.restore(baselineSnapshot);
+          }
+          this.deps.ledger.finishAttemptUnsuccessful({
+            projectId: command.projectId,
+            attemptId,
+            commandId: command.commandId,
+            expectedRevision: command.expectedRevision,
+            expectedCasVersion: command.expectedCasVersion,
+            expectedWorkerEpoch: command.workerEpoch,
+            status: "rejected",
+            candidateDigestHex: sealedArtifact.artifactDigestHex,
+            evidence: { ...evidence, promotable: false },
+            errorCode: "PLAYTEST_REJECTED",
+            errorMessage: errMsg,
+          });
+          safeEmit({
+            type: "turn_failed",
+            attemptId,
+            code: "PLAYTEST_REJECTED",
+            message: errMsg,
+            keptRevision: priorRev?.revision ?? null,
+            timestamp: new Date().toISOString(),
+          });
+          return {
+            attemptId,
+            committed: false,
+            artifact: sealedArtifact,
+            evidence,
+            keptRevision: priorRev?.revision ?? null,
+            errorCode: "PLAYTEST_REJECTED",
+            errorMessage: errMsg,
+          };
+        }
+
+        await this.deps.onPhaseHook?.("after_disk_flush");
+
+        // Authoritative SQLite commit (enforces DB policy & retains active_attempt_id during sync!)
+        const committed = this.deps.ledger.commitVerifiedRevision({
+          projectId: command.projectId,
+          attemptId,
+          commandId: command.commandId,
+          expectedRevision: command.expectedRevision,
+          expectedCasVersion: command.expectedCasVersion,
+          expectedWorkerEpoch: command.workerEpoch,
+          sourceRev,
+          artifactDigestHex: sealedArtifact.artifactDigestHex,
+          artifactDigestLabel: sealedArtifact.artifactDigestLabel,
+          evidence,
+          sessionSnapshot: nextSessionSnapshot,
+          summary,
+          expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
+        });
+        sqlCommitted = true;
+        committedRevision = committed.revision;
+        committedArtifact = sealedArtifact;
+        committedEvidence = evidence;
+        committedSummary = summary;
+
+        await this.deps.onPhaseHook?.("after_sql_commit");
+
+        // P0-1: Lease-protected live workspace promotion strictly serialized by OS-level lock!
+        await withExclusiveWorkspaceLock(
+          this.deps.store.locksDir,
+          this.deps.workspaceDir,
+          async () => {
+            this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
+            await this.deps.store.restoreSource(sourceRev, this.deps.workspaceDir);
+            this.deps.ledger.completeWorkspaceSync({
+              projectId: command.projectId,
+              attemptId,
+              expectedWorkerEpoch: command.workerEpoch,
+              expectedCasVersion: committed.nextCasVersion,
+            });
+          },
+        );
+      }
+    } catch (err) {
+      if (sqlCommitted && committedRevision) {
+        // SQLite commit ALREADY succeeded (e.g., workspace sync threw or was fenced right after commit).
+        // Release this exiting attempt's active lease while preserving `pending_sync_source_rev` &
+        // `synced_cas_version < cas_version` so the next turn reconciles cleanly without deadlocking!
+        try {
+          this.deps.ledger.releaseCommittedAttemptLease({
+            projectId: command.projectId,
+            attemptId,
+            expectedWorkerEpoch: command.workerEpoch,
+          });
+        } catch {
+          // Lease was already released or fenced by a newer worker epoch
+        }
+        return {
+          attemptId,
+          committed: true,
+          revision: committedRevision,
+          ...(committedArtifact ? { artifact: committedArtifact } : {}),
+          ...(committedEvidence ? { evidence: committedEvidence } : {}),
+          keptRevision: committedRevision.revision,
+        };
+      }
+
+      const typedCode =
+        err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : "TURN_ERROR";
+      const message = err instanceof Error ? err.message : String(err);
+
+      // NEVER mutate live workspaceDir on failure/fencing — only restore in-memory session if we still hold lease!
+      try {
+        this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
+        if (baselineSnapshot) {
+          await this.deps.session.restore(baselineSnapshot);
+        }
+      } catch {
+        // Lease was fenced by newer worker — do NOT touch shared state!
+      }
+
+      try {
+        this.deps.ledger.finishAttemptUnsuccessful({
+          projectId: command.projectId,
+          attemptId,
+          commandId: command.commandId,
+          expectedRevision: command.expectedRevision,
+          expectedCasVersion: command.expectedCasVersion,
+          expectedWorkerEpoch: command.workerEpoch,
+          status: "failed",
+          errorCode: typedCode,
+          errorMessage: message,
+        });
+      } catch {
+        // Attempt was already fenced or finalized
+      }
+
+      safeEmit({
+        type: "turn_failed",
+        attemptId,
+        code: typedCode,
+        message,
+        keptRevision: priorRev?.revision ?? null,
+        timestamp: new Date().toISOString(),
+      });
+      return {
+        attemptId,
+        committed: false,
+        keptRevision: priorRev?.revision ?? null,
+        errorCode: typedCode,
+        errorMessage: message,
+      };
+    } finally {
+      if (attemptWork) {
+        await attemptWork.cleanup().catch(() => {});
+      }
+    }
+
+    // Post-commit hooks & events run strictly AFTER SQLite commit + lease release!
+    try {
+      await this.deps.onPhaseHook?.("after_commit");
+    } catch {
+      // Surface-safe
+    }
+    safeEmit({
+      type: "turn_settled",
+      attemptId,
+      committedRevision: committedRevision.revision,
+      summary: committedSummary,
+      timestamp: new Date().toISOString(),
+    });
+
+    return {
+      attemptId,
+      committed: true,
+      revision: committedRevision,
+      ...(committedArtifact ? { artifact: committedArtifact } : {}),
+      ...(committedEvidence ? { evidence: committedEvidence } : {}),
+      keptRevision: committedRevision.revision,
+    };
+  }
+}
+
+async function applyTuningPatch(
+  workspaceDir: string,
+  patch: Record<string, number | boolean>,
+): Promise<void> {
+  const ops = createRestrictedWorkspaceOps(workspaceDir);
+  await ops.updateJsonFile("src/config.json", (parsed) => {
+    const config = GameConfigSchema.parse(parsed);
+    return GameConfigSchema.parse({
+      ...config,
+      values: { ...config.values, ...patch },
+    });
+  });
+}
+
+async function readDesignConstraintsFromSourceRev(
+  store: LocalCasStore,
+  sourceRev: string,
+): Promise<DesignConstraints | null> {
+  const raw = await store.readSourceFile(sourceRev, "design-constraints.json");
+  if (raw === null) return null;
+  return DesignConstraintsSchema.parse(JSON.parse(raw));
+}
+
+async function verifyDesignConstraintsPreserved(params: {
+  workspaceDir: string;
+  baseline: DesignConstraints | null;
+  authorizedRuleChangeIds?: readonly string[];
+}): Promise<void> {
+  const ops = createRestrictedWorkspaceOps(params.workspaceDir);
+  let candidateRaw: string | null = null;
+  try {
+    candidateRaw = await ops.readText("design-constraints.json");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      candidateRaw = null;
+    } else {
+      throw err;
+    }
+  }
+
+  if (params.baseline && candidateRaw === null) {
+    throw new LockedRuleViolationError(
+      "Agent deleted design-constraints.json containing locked creative rules",
+    );
+  }
+  if (candidateRaw === null) {
+    return;
+  }
+
+  let candidate: DesignConstraints;
+  try {
+    candidate = DesignConstraintsSchema.parse(JSON.parse(candidateRaw));
+  } catch (err) {
+    throw new LockedRuleViolationError(
+      `Invalid or corrupted design-constraints.json blocks commit: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!params.baseline) {
+    return;
+  }
+
+  const authorized = new Set(params.authorizedRuleChangeIds ?? []);
+  const candidateById = new Map(candidate.lockedRules.map((r) => [r.id, r]));
+
+  for (const baseRule of params.baseline.lockedRules) {
+    if (authorized.has(baseRule.id)) continue;
+    const current = candidateById.get(baseRule.id);
+    if (!current) {
+      throw new LockedRuleViolationError(
+        `Locked rule "${baseRule.id}" ("${baseRule.statement}") was deleted without app authorization`,
+      );
+    }
+    if (
+      current.statement !== baseRule.statement ||
+      current.lockedAtRevision !== baseRule.lockedAtRevision ||
+      current.category !== baseRule.category
+    ) {
+      throw new LockedRuleViolationError(
+        `Locked rule "${baseRule.id}" was mutated without app authorization`,
+      );
+    }
+  }
+}
+
+function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
+  const locks = parsed.lockedRules
+    .map((r) => `- [${r.category}] ${r.statement} (locked at v${r.lockedAtRevision})`)
+    .join("\n");
+  return [
+    `## Versioned Design Constraints (${parsed.gameTitle})`,
+    `Core Fantasy: ${parsed.coreFantasy}`,
+    `Core Loop: ${parsed.coreLoop}`,
+    `Key Player Choices: ${parsed.keyChoices.join(" | ")}`,
+    `Visual Hierarchy: ${parsed.visualDirection.readabilityHierarchy.join(" > ")}`,
+    `UI Safe Zones: ${parsed.visualDirection.uiSafeZones}`,
+    locks ? `Locked Rules (MUST PRESERVE unless explicitly revoked by user):\n${locks}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
+  return [
+    `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
+    "Use ONLY the provided workspace tools to inspect and edit project files.",
+    "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
+    "Never modify or weaken tests outside the workspace, never alter locked rules in design-constraints.json, and never break restart/state-reset behavior.",
+    constraintsBlock,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function buildUserPrompt(command: Extract<TurnCommand, { kind: "create" | "edit" }>): string {
+  const parts: string[] = [command.prompt];
+  if (command.kind === "edit" && command.selectedObject) {
+    parts.push(
+      `\n[Selected Object]\nsceneId=${command.selectedObject.sceneId} objectId=${command.selectedObject.objectId} kind=${command.selectedObject.kind} label="${command.selectedObject.label}"`,
+    );
+  }
+  if (command.kind === "edit" && command.annotations?.length) {
+    const notes = command.annotations
+      .map(
+        (a) =>
+          `- #${a.id} (${a.bounds.x.toFixed(2)},${a.bounds.y.toFixed(2)} ${a.bounds.w.toFixed(2)}x${a.bounds.h.toFixed(2)}): ${a.note}`,
+      )
+      .join("\n");
+    parts.push(`\n[Canvas Annotations]\n${notes}`);
+  }
+  return parts.join("\n");
+}

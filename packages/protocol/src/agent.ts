@@ -1,0 +1,619 @@
+import { z } from "zod";
+import { SafeNonNegativeIntSchema } from "./artifact.js";
+import type { TurnCommand } from "./turn.js";
+
+/**
+ * Narrow, SDK-agnostic runtime events emitted to UI/CLI/Bridge.
+ * Never leak raw Pi SDK or third-party CLI event objects across package boundaries.
+ */
+export const RuntimeEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("turn_started"),
+    commandId: z.string().min(1),
+    attemptId: z.string().min(1),
+    baseRevision: SafeNonNegativeIntSchema,
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("assistant_delta"),
+    attemptId: z.string().min(1),
+    text: z.string(),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("tool_started"),
+    attemptId: z.string().min(1),
+    callId: z.string().min(1),
+    toolName: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("tool_finished"),
+    attemptId: z.string().min(1),
+    callId: z.string().min(1),
+    toolName: z.string().min(1),
+    ok: z.boolean(),
+    durationMs: SafeNonNegativeIntSchema,
+    errorMessage: z.string().optional(),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("build_started"),
+    attemptId: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("build_finished"),
+    attemptId: z.string().min(1),
+    ok: z.boolean(),
+    artifactDigestLabel: z.string().optional(),
+    durationMs: SafeNonNegativeIntSchema,
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("playtest_started"),
+    attemptId: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("playtest_finished"),
+    attemptId: z.string().min(1),
+    promotable: z.boolean(),
+    passedCount: SafeNonNegativeIntSchema,
+    totalCount: SafeNonNegativeIntSchema,
+    durationMs: SafeNonNegativeIntSchema,
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("turn_settled"),
+    attemptId: z.string().min(1),
+    committedRevision: z.number().int().positive(),
+    summary: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("turn_failed"),
+    attemptId: z.string().min(1),
+    code: z.string().min(1),
+    message: z.string().min(1),
+    keptRevision: z.number().int().positive().nullable(),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("turn_cancelled"),
+    attemptId: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+]);
+export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
+
+/**
+ * Validated Pi SDK 1.3.0 in-memory session snapshot.
+ * Verifies headerJson is a valid JSON object, entriesJson is a valid JSON array of entries with `id`,
+ * and non-null `activeLeafId` actually exists in `entriesJson` (preventing broken branch restores).
+ */
+export const PiSessionSnapshotBaseSchema = z.object({
+  formatVersion: z.literal(1),
+  adapterKind: z.literal("pi-sdk"),
+  provider: z.string().min(1),
+  modelId: z.string().min(1),
+  headerJson: z.string().min(2),
+  entriesJson: z.string().min(2),
+  activeLeafId: z.string().min(1).nullable(),
+  savedAt: z.string().datetime(),
+});
+
+const KNOWN_PI_ENTRY_TYPES = new Set([
+  "message",
+  "thinking_level_change",
+  "model_change",
+  "usage",
+  "compaction",
+  "branch_summary",
+  "custom",
+  "custom_message",
+  "context_edit",
+  "label",
+  "session_info",
+]);
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+function isValidUserOrToolContentBlock(blk: unknown): boolean {
+  if (!blk || typeof blk !== "object" || Array.isArray(blk)) return false;
+  const b = blk as Record<string, unknown>;
+  if (b.type === "text") return typeof b.text === "string";
+  if (b.type === "image") {
+    return typeof b.data === "string" && isNonEmptyString(b.mimeType);
+  }
+  return false;
+}
+
+function isValidContextEditableBlock(blk: unknown): boolean {
+  if (isValidUserOrToolContentBlock(blk)) return true;
+  if (!blk || typeof blk !== "object" || Array.isArray(blk)) return false;
+  const b = blk as Record<string, unknown>;
+  if (b.type === "thinking") return typeof b.thinking === "string";
+  if (b.type === "toolCall") {
+    return (
+      isNonEmptyString(b.id) &&
+      isNonEmptyString(b.name) &&
+      Boolean(b.arguments) &&
+      typeof b.arguments === "object" &&
+      !Array.isArray(b.arguments)
+    );
+  }
+  return false;
+}
+
+function validatePiSessionSnapshot(
+  snap: z.infer<typeof PiSessionSnapshotBaseSchema>,
+  ctx: z.RefinementCtx,
+): void {
+  let header: unknown;
+  try {
+    header = JSON.parse(snap.headerJson);
+  } catch {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "pi-sdk headerJson is not valid JSON" });
+    return;
+  }
+  if (!header || typeof header !== "object" || Array.isArray(header)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "pi-sdk headerJson must parse to a JSON object",
+    });
+    return;
+  }
+  const h = header as Record<string, unknown>;
+  if (h.type !== "session" || !isNonEmptyString(h.id) || typeof h.timestamp !== "string" || typeof h.cwd !== "string") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "pi-sdk headerJson missing required SessionHeader fields (type='session', id, timestamp, cwd)",
+    });
+    return;
+  }
+  if (h.version !== undefined && (typeof h.version !== "number" || !Number.isInteger(h.version) || h.version < 1 || h.version > 3)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `pi-sdk headerJson has unsupported version: ${String(h.version)}`,
+    });
+    return;
+  }
+
+  let entries: unknown;
+  try {
+    entries = JSON.parse(snap.entriesJson);
+  } catch {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "pi-sdk entriesJson is not valid JSON",
+    });
+    return;
+  }
+  if (!Array.isArray(entries)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "pi-sdk entriesJson must parse to a JSON array",
+    });
+    return;
+  }
+
+  const byId = new Map<string, Record<string, unknown>>();
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `pi-sdk entriesJson[${i}] must be a JSON object`,
+      });
+      return;
+    }
+    const e = raw as Record<string, unknown>;
+    if (!isNonEmptyString(e.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `pi-sdk entriesJson[${i}] must have a non-empty string id`,
+      });
+      return;
+    }
+    if (byId.has(e.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `pi-sdk entriesJson contains duplicate entry id "${e.id}"`,
+      });
+      return;
+    }
+    if (e.parentId !== null && !isNonEmptyString(e.parentId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `pi-sdk entriesJson[${i}] ("${e.id}") parentId must be null or non-empty string`,
+      });
+      return;
+    }
+    if (!isNonEmptyString(e.timestamp)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `pi-sdk entriesJson[${i}] ("${e.id}") missing required timestamp`,
+      });
+      return;
+    }
+    if (!isNonEmptyString(e.type) || !KNOWN_PI_ENTRY_TYPES.has(e.type)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `pi-sdk entriesJson[${i}] ("${e.id}") has unknown entry type "${String(e.type)}"`,
+      });
+      return;
+    }
+
+    // Native per-type structural checks
+    switch (e.type) {
+      case "message": {
+        const msg = e.message as Record<string, unknown> | null | undefined;
+        if (!msg || typeof msg !== "object" || Array.isArray(msg) || !isNonEmptyString(msg.role)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk message entry "${e.id}" missing valid message.role`,
+          });
+          return;
+        }
+        if (msg.role === "user") {
+          const validStr = typeof msg.content === "string";
+          const validArr =
+            Array.isArray(msg.content) &&
+            msg.content.every((blk) => isValidUserOrToolContentBlock(blk));
+          if (!validStr && !validArr) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `pi-sdk user message "${e.id}" must have string or valid text/image content blocks`,
+            });
+            return;
+          }
+        } else if (msg.role === "assistant") {
+          if (!Array.isArray(msg.content)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `pi-sdk assistant message "${e.id}" must have an array content (not null/missing)`,
+            });
+            return;
+          }
+          for (const blk of msg.content) {
+            if (!blk || typeof blk !== "object" || Array.isArray(blk)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `pi-sdk assistant message "${e.id}" contains non-object content block`,
+              });
+              return;
+            }
+            const b = blk as Record<string, unknown>;
+            if (b.type === "text") {
+              if (typeof b.text !== "string") {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  message: `pi-sdk assistant text block in "${e.id}" missing string text`,
+                });
+                return;
+              }
+            } else if (b.type === "thinking") {
+              if (typeof b.thinking !== "string") {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  message: `pi-sdk assistant thinking block in "${e.id}" missing string thinking`,
+                });
+                return;
+              }
+            } else if (b.type === "toolCall") {
+              if (
+                !isNonEmptyString(b.id) ||
+                !isNonEmptyString(b.name) ||
+                !b.arguments ||
+                typeof b.arguments !== "object" ||
+                Array.isArray(b.arguments)
+              ) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  message: `pi-sdk assistant toolCall block in "${e.id}" missing id/name/arguments`,
+                });
+                return;
+              }
+            } else {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: `pi-sdk assistant message "${e.id}" has unsupported content block type "${String(b.type)}"`,
+              });
+              return;
+            }
+          }
+        } else if (msg.role === "toolResult") {
+          if (
+            !isNonEmptyString(msg.toolCallId) ||
+            !isNonEmptyString(msg.toolName) ||
+            !Array.isArray(msg.content) ||
+            !msg.content.every((blk) => isValidUserOrToolContentBlock(blk)) ||
+            typeof msg.isError !== "boolean"
+          ) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `pi-sdk toolResult message "${e.id}" missing valid toolCallId/toolName/content[]/isError`,
+            });
+            return;
+          }
+        }
+        break;
+      }
+      case "thinking_level_change":
+        if (!isNonEmptyString(e.thinkingLevel)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk thinking_level_change "${e.id}" missing thinkingLevel`,
+          });
+          return;
+        }
+        break;
+      case "model_change":
+        if (!isNonEmptyString(e.provider) || !isNonEmptyString(e.modelId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk model_change "${e.id}" missing provider/modelId`,
+          });
+          return;
+        }
+        break;
+      case "usage":
+        if (
+          !isNonEmptyString(e.kind) ||
+          !isNonEmptyString(e.provider) ||
+          !isNonEmptyString(e.model) ||
+          !e.usage ||
+          typeof e.usage !== "object"
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk usage "${e.id}" missing required fields`,
+          });
+          return;
+        }
+        break;
+      case "compaction":
+        if (
+          typeof e.summary !== "string" ||
+          (e.firstKeptEntryId !== null && !isNonEmptyString(e.firstKeptEntryId)) ||
+          typeof e.tokensBefore !== "number" ||
+          !Number.isFinite(e.tokensBefore)
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk compaction "${e.id}" missing summary/firstKeptEntryId/tokensBefore`,
+          });
+          return;
+        }
+        break;
+      case "branch_summary":
+        if (!isNonEmptyString(e.fromId) || typeof e.summary !== "string") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk branch_summary "${e.id}" missing fromId/summary`,
+          });
+          return;
+        }
+        break;
+      case "custom":
+        if (!isNonEmptyString(e.customType)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk custom "${e.id}" missing customType`,
+          });
+          return;
+        }
+        break;
+      case "custom_message":
+        if (
+          !isNonEmptyString(e.customType) ||
+          (typeof e.content !== "string" && !Array.isArray(e.content)) ||
+          typeof e.display !== "boolean"
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk custom_message "${e.id}" missing customType/content/display`,
+          });
+          return;
+        }
+        break;
+      case "label":
+        if (
+          !isNonEmptyString(e.targetId) ||
+          (e.label !== undefined && typeof e.label !== "string")
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk label "${e.id}" missing targetId or non-string label`,
+          });
+          return;
+        }
+        break;
+      case "context_edit": {
+        const rep = e.replacement as Record<string, unknown> | null | undefined;
+        const validReplacement =
+          rep === null ||
+          (Boolean(rep) &&
+            typeof rep === "object" &&
+            !Array.isArray(rep) &&
+            (typeof rep!.content === "string" ||
+              (Array.isArray(rep!.content) &&
+                rep!.content.every((blk) => isValidContextEditableBlock(blk)))));
+        if (!isNonEmptyString(e.targetId) || !validReplacement) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk context_edit "${e.id}" invalid targetId/replacement content`,
+          });
+          return;
+        }
+        break;
+      }
+      case "session_info":
+        if (e.name !== undefined && typeof e.name !== "string") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `pi-sdk session_info "${e.id}" invalid name`,
+          });
+          return;
+        }
+        break;
+    }
+    byId.set(e.id, e);
+  }
+
+  // Validate parent chain integrity: no dangling parentId, no cycles!
+  const ancestorsOf = new Map<string, Set<string>>();
+  for (const [id] of byId) {
+    const chain = new Set<string>();
+    let cur: string | null = id;
+    while (cur !== null) {
+      if (chain.has(cur)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `pi-sdk parentId cycle detected involving entry "${cur}"`,
+        });
+        return;
+      }
+      chain.add(cur);
+      const node = byId.get(cur);
+      if (!node) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `pi-sdk entry has dangling parentId "${cur}"`,
+        });
+        return;
+      }
+      cur = node.parentId as string | null;
+    }
+    ancestorsOf.set(id, chain);
+  }
+
+  // Validate compaction.firstKeptEntryId AND cross-entry references (label/context_edit/branch_summary)
+  for (const [id, e] of byId) {
+    if (e.type === "compaction" && typeof e.firstKeptEntryId === "string") {
+      const chain = ancestorsOf.get(id)!;
+      if (!chain.has(e.firstKeptEntryId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `pi-sdk compaction "${id}" firstKeptEntryId "${e.firstKeptEntryId}" is not self or an ancestor on its branch`,
+        });
+        return;
+      }
+    }
+    if ((e.type === "label" || e.type === "context_edit") && typeof e.targetId === "string") {
+      if (!byId.has(e.targetId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `pi-sdk ${e.type} "${id}" references nonexistent targetId "${e.targetId}"`,
+        });
+        return;
+      }
+    }
+    if (e.type === "branch_summary" && typeof e.fromId === "string") {
+      // Pi SDK 1.3.0 natively uses fromId="root" when summarizing from before the first entry
+      if (e.fromId !== "root" && !byId.has(e.fromId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `pi-sdk branch_summary "${id}" references nonexistent fromId "${e.fromId}"`,
+        });
+        return;
+      }
+    }
+  }
+
+  if (snap.activeLeafId !== null && !byId.has(snap.activeLeafId)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `pi-sdk activeLeafId "${snap.activeLeafId}" does not exist in entriesJson`,
+    });
+  }
+}
+
+export const PiSessionSnapshotSchema = PiSessionSnapshotBaseSchema.superRefine(
+  validatePiSessionSnapshot,
+);
+
+export const ExternalCliSnapshotSchema = z.object({
+  formatVersion: z.literal(1),
+  adapterKind: z.enum(["claude-code", "codex-cli", "opencode"]),
+  provider: z.string().min(1),
+  modelId: z.string().min(1),
+  restoreCapability: z.enum(["full", "transcript-only", "none"]),
+  cliSessionId: z.string().min(1).nullable(),
+  payloadJson: z.string().min(2),
+  activeLeafId: z.string().min(1).nullable(),
+  savedAt: z.string().datetime(),
+});
+
+export const MockSessionSnapshotSchema = z.object({
+  formatVersion: z.literal(1),
+  adapterKind: z.literal("mock"),
+  provider: z.string().min(1),
+  modelId: z.string().min(1),
+  headerJson: z.string(),
+  entriesJson: z.string(),
+  activeLeafId: z.string().min(1).nullable(),
+  savedAt: z.string().datetime(),
+});
+
+export const SessionSnapshotSchema = z
+  .discriminatedUnion("adapterKind", [
+    PiSessionSnapshotBaseSchema,
+    ExternalCliSnapshotSchema,
+    MockSessionSnapshotSchema,
+  ])
+  .superRefine((snap, ctx) => {
+    if (snap.adapterKind === "pi-sdk") {
+      validatePiSessionSnapshot(snap, ctx);
+    }
+  });
+export type SessionSnapshot = z.infer<typeof SessionSnapshotSchema>;
+
+export interface CodingRunRequest {
+  attemptId: string;
+  command: TurnCommand;
+  workspaceDir: string;
+  systemPrompt: string;
+  userPrompt: string;
+  signal?: AbortSignal;
+}
+
+export type CodingRunDisposition =
+  | "settled"
+  | "preflight_handled"
+  | "cancelled"
+  | "failed";
+
+export interface CodingRunResult {
+  attemptId: string;
+  disposition: CodingRunDisposition;
+  settled: boolean;
+  cancelled: boolean;
+  finalText: string;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  provider: string;
+  modelId: string;
+  snapshot: SessionSnapshot;
+  errorMessage?: string;
+}
+
+/**
+ * Day 1 CodingSession facade isolating Pi SDK (Stage 1) and future external CLIs (Stage 3).
+ * `cancel` and `awaitSettled` are explicitly attempt-scoped to prevent cross-attempt races.
+ */
+export interface CodingSession {
+  readonly adapterKind: SessionSnapshot["adapterKind"];
+  run(
+    request: CodingRunRequest,
+    onEvent?: (event: RuntimeEvent) => void,
+  ): Promise<CodingRunResult>;
+  cancel(attemptId: string): Promise<void>;
+  awaitSettled(attemptId: string): Promise<void>;
+  exportSnapshot(): Promise<SessionSnapshot>;
+  restore(snapshot: SessionSnapshot): Promise<void>;
+}

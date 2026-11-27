@@ -1,0 +1,475 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  AssetsManifestSchema,
+  ImageGenerationRequestSchema,
+  type AssetCandidate,
+  type AssetsManifest,
+  type ImageGenerationRequest,
+  type MediaProvider,
+} from "@pressmake/protocol";
+import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import { probeImageBytes } from "./image-probe.js";
+import type { LocalLedger } from "./ledger.js";
+import type { LocalCasStore } from "./store.js";
+import { createRestrictedWorkspaceOps } from "./sandbox.js";
+
+export class AssetAdoptionError extends Error {
+  readonly code = "ASSET_ADOPTION_REJECTED" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "AssetAdoptionError";
+  }
+}
+
+export interface AdoptAssetResult {
+  slotId: string;
+  adoptedPath: string;
+  adoptedHash: string;
+  manifest: AssetsManifest;
+}
+
+/**
+ * Persists a remote-completed image payload after real binary probing, separating remote
+ * billing completion from local disk durability so local I/O errors NEVER re-bill!
+ */
+async function persistCompletedRemoteBytes(params: {
+  candidate: AssetCandidate;
+  bytes: Uint8Array;
+  providerJobId?: string;
+  costUsd?: number;
+  ledger: LocalLedger;
+  store: LocalCasStore;
+}): Promise<AssetCandidate> {
+  // Record remote completion durably while HOLDING exclusive `localState='fetching'` across probe & write
+  // so no concurrent SQLite connection can double-download or stomp this candidate's version before write completes!
+  const remoteCompleted = params.ledger.updateAssetCandidateVersioned(
+    params.candidate.candidateId,
+    params.candidate.version,
+    {
+      status: "pending",
+      remoteStatus: "completed",
+      localState: "fetching",
+      ...(params.providerJobId !== undefined ? { providerJobId: params.providerJobId } : {}),
+      ...(params.costUsd !== undefined ? { costUsd: params.costUsd } : {}),
+      updatedAt: new Date().toISOString(),
+    },
+  );
+
+  try {
+    const probed = probeImageBytes(params.bytes);
+    const stored = await params.store.writeCandidateAsset(
+      remoteCompleted.candidateId,
+      probed.extension,
+      params.bytes,
+    );
+    return params.ledger.updateAssetCandidateVersioned(
+      remoteCompleted.candidateId,
+      remoteCompleted.version,
+      {
+        status: "ready",
+        remoteStatus: "completed",
+        localState: "persisted",
+        contentHash: stored.contentHash,
+        localPath: stored.localPath,
+        width: probed.width,
+        height: probed.height,
+        updatedAt: new Date().toISOString(),
+      },
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // NEVER downgrade a remote-completed paid job to ordinary 'failed'!
+    return params.ledger.updateAssetCandidateVersioned(
+      remoteCompleted.candidateId,
+      remoteCompleted.version,
+      {
+        status: "unknown_outcome",
+        remoteStatus: "completed",
+        localState: "write_failed",
+        errorMessage: `Remote image succeeded but local persist failed: ${msg}`,
+        updatedAt: new Date().toISOString(),
+      },
+    );
+  }
+}
+
+/**
+ * Generates an immutable candidate asset without mutating the active game workspace.
+ * - Verifies reference images via real binary decoding (`probeImageBytes`) & fingerprints decoded content + role + mediaType
+ * - Atomically claims submission authority in SQLite (`claimAssetCandidateSubmission`)
+ * - Recovers already-paid remote-completed jobs via `fetchJobArtifact` without double-charging
+ * - Only re-submits when provider guarantees idempotency dedup OR explicitly confirms `confirmedNotExecuted=true`
+ */
+export async function generateCandidateAsset(params: {
+  projectId: string;
+  provider: MediaProvider;
+  modelName: string;
+  request: ImageGenerationRequest;
+  ledger: LocalLedger;
+  store: LocalCasStore;
+  signal?: AbortSignal;
+}): Promise<AssetCandidate> {
+  const req = ImageGenerationRequestSchema.parse(params.request);
+
+  // Validate reference images via real binary decoder and hash decoded bytes + role + mediaType
+  const referenceDigests: Array<{ sha256Hex: string; role: string; mediaType: string }> = [];
+  for (const ref of req.references) {
+    const decoded = Buffer.from(ref.bytesBase64, "base64");
+    const probed = probeImageBytes(decoded);
+    if (probed.mediaType !== ref.mediaType) {
+      throw new AssetAdoptionError(
+        `Reference image declared mediaType="${ref.mediaType}" does not match decoded format "${probed.mediaType}"`,
+      );
+    }
+    referenceDigests.push({
+      sha256Hex: sha256Hex(decoded),
+      role: ref.role,
+      mediaType: ref.mediaType,
+    });
+  }
+
+  const requestFingerprint = computeCanonicalFingerprint({
+    projectId: params.projectId,
+    provider: params.provider.id,
+    model: params.modelName,
+    providerAccountId: req.providerAccountId,
+    slotId: req.slotId,
+    prompt: req.prompt,
+    aspectRatio: req.aspectRatio,
+    transparentBackground: req.transparentBackground,
+    references: referenceDigests,
+  });
+
+  let claimed = params.ledger.claimAssetCandidateSubmission({
+    projectId: params.projectId,
+    slotId: req.slotId,
+    providerAccountId: req.providerAccountId,
+    idempotencyKey: req.idempotencyKey,
+    requestFingerprint,
+    provider: params.provider.id,
+    model: params.modelName,
+    allowResubmit: params.provider.guaranteesIdempotencyKeyDedup,
+  });
+
+  if (claimed.action === "reuse_ready" || claimed.action === "in_progress") {
+    return claimed.candidate;
+  }
+
+  // Case 1: Exclusive fetch lease acquired for remote-completed artifact -> fetch paid artifact without re-billing!
+  if (claimed.action === "fetch_remote") {
+    if (!params.provider.fetchJobArtifact) {
+      return params.ledger.updateAssetCandidateVersioned(
+        claimed.candidate.candidateId,
+        claimed.candidate.version,
+        {
+          status: "unknown_outcome",
+          remoteStatus: "completed",
+          localState: "none",
+          updatedAt: new Date().toISOString(),
+        },
+      );
+    }
+    try {
+      const fetched = await params.provider.fetchJobArtifact(
+        {
+          providerAccountId: req.providerAccountId,
+          ...(claimed.candidate.providerJobId
+            ? { providerJobId: claimed.candidate.providerJobId }
+            : {}),
+          idempotencyKey: req.idempotencyKey,
+        },
+        params.signal,
+      );
+      return await persistCompletedRemoteBytes({
+        candidate: claimed.candidate,
+        bytes: fetched.bytes,
+        ...(fetched.providerJobId !== undefined ? { providerJobId: fetched.providerJobId } : {}),
+        ...(fetched.costUsd !== undefined ? { costUsd: fetched.costUsd } : {}),
+        ledger: params.ledger,
+        store: params.store,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        return params.ledger.updateAssetCandidateVersioned(
+          claimed.candidate.candidateId,
+          claimed.candidate.version,
+          {
+            status: "unknown_outcome",
+            remoteStatus: "completed",
+            localState: "write_failed",
+            errorMessage: `fetchJobArtifact failed: ${msg}`,
+            updatedAt: new Date().toISOString(),
+          },
+        );
+      } catch {
+        return (
+          params.ledger.getAssetCandidate(claimed.candidate.candidateId) ?? claimed.candidate
+        );
+      }
+    }
+  }
+
+  // Case 2: Prior remote submission pending or unknown_outcome -> poll before deciding!
+  if (claimed.action === "poll_remote") {
+    if (!params.provider.checkJobStatus) {
+      return claimed.candidate;
+    }
+    const polled = await params.provider.checkJobStatus(
+      {
+        providerAccountId: req.providerAccountId,
+        ...(claimed.candidate.providerJobId
+          ? { providerJobId: claimed.candidate.providerJobId }
+          : {}),
+        idempotencyKey: req.idempotencyKey,
+      },
+      params.signal,
+    );
+
+    if (polled.status === "pending" || polled.status === "unknown_outcome") {
+      return claimed.candidate;
+    }
+
+    if (polled.status === "completed") {
+      // P1-2: Atomically claim exclusive `localState='fetching'` BEFORE downloading so concurrent
+      // callers on another SQLite connection see 'in_progress' and NEVER double-download or stomp versions!
+      const markedFetching = params.ledger.updateAssetCandidateVersioned(
+        claimed.candidate.candidateId,
+        claimed.candidate.version,
+        {
+          status: "unknown_outcome",
+          remoteStatus: "completed",
+          localState: params.provider.fetchJobArtifact ? "fetching" : "none",
+          ...(polled.providerJobId !== undefined ? { providerJobId: polled.providerJobId } : {}),
+          ...(polled.costUsd !== undefined ? { costUsd: polled.costUsd } : {}),
+          updatedAt: new Date().toISOString(),
+        },
+      );
+      if (!params.provider.fetchJobArtifact) {
+        return markedFetching;
+      }
+      try {
+        const fetched = await params.provider.fetchJobArtifact(
+          {
+            providerAccountId: req.providerAccountId,
+            ...(markedFetching.providerJobId ? { providerJobId: markedFetching.providerJobId } : {}),
+            idempotencyKey: req.idempotencyKey,
+          },
+          params.signal,
+        );
+        return await persistCompletedRemoteBytes({
+          candidate: markedFetching,
+          bytes: fetched.bytes,
+          ...(fetched.providerJobId !== undefined ? { providerJobId: fetched.providerJobId } : {}),
+          ...(fetched.costUsd !== undefined ? { costUsd: fetched.costUsd } : {}),
+          ledger: params.ledger,
+          store: params.store,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        try {
+          return params.ledger.updateAssetCandidateVersioned(
+            markedFetching.candidateId,
+            markedFetching.version,
+            {
+              status: "unknown_outcome",
+              remoteStatus: "completed",
+              localState: "write_failed",
+              errorMessage: `fetchJobArtifact failed after poll completion: ${msg}`,
+              updatedAt: new Date().toISOString(),
+            },
+          );
+        } catch {
+          return params.ledger.getAssetCandidate(markedFetching.candidateId) ?? markedFetching;
+        }
+      }
+    }
+
+    // polled.status === "failed": ONLY re-submit if provider explicitly confirmed NOT executed or guarantees dedup!
+    const safeToRetry =
+      polled.confirmedNotExecuted === true || params.provider.guaranteesIdempotencyKeyDedup;
+    const markedFailed = params.ledger.updateAssetCandidateVersioned(
+      claimed.candidate.candidateId,
+      claimed.candidate.version,
+      {
+        status: "failed",
+        remoteStatus: "failed",
+        ...(polled.providerJobId !== undefined ? { providerJobId: polled.providerJobId } : {}),
+        errorMessage: polled.errorMessage ?? "Remote job failed",
+        updatedAt: new Date().toISOString(),
+      },
+    );
+    if (!safeToRetry) {
+      return markedFailed;
+    }
+    claimed = params.ledger.claimAssetCandidateSubmission({
+      projectId: params.projectId,
+      slotId: req.slotId,
+      providerAccountId: req.providerAccountId,
+      idempotencyKey: req.idempotencyKey,
+      requestFingerprint,
+      provider: params.provider.id,
+      model: params.modelName,
+      allowResubmit: true,
+    });
+    if (claimed.action !== "submit") {
+      return claimed.candidate;
+    }
+  }
+
+  // Case 3: We hold the exclusive atomic submission claim!
+  const tracked = claimed.candidate;
+  try {
+    const outcome = await params.provider.generateImage(req, params.signal);
+    if (outcome.outcome === "completed") {
+      return await persistCompletedRemoteBytes({
+        candidate: tracked,
+        bytes: outcome.bytes,
+        ...(outcome.providerJobId !== undefined ? { providerJobId: outcome.providerJobId } : {}),
+        ...(outcome.costUsd !== undefined ? { costUsd: outcome.costUsd } : {}),
+        ledger: params.ledger,
+        store: params.store,
+      });
+    }
+
+    if (outcome.outcome === "pending") {
+      return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
+        status: "pending",
+        remoteStatus: "pending",
+        providerJobId: outcome.providerJobId,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (outcome.outcome === "unknown_outcome") {
+      return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
+        status: "unknown_outcome",
+        remoteStatus: "unknown_outcome",
+        errorMessage: outcome.errorMessage,
+        ...(outcome.providerJobId !== undefined ? { providerJobId: outcome.providerJobId } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
+      status: "failed",
+      remoteStatus: "failed",
+      errorMessage: outcome.errorMessage,
+      ...(outcome.providerJobId !== undefined ? { providerJobId: outcome.providerJobId } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isAmbiguous = /timeout|network|ECONNRESET|socket|aborted|502|503|504/i.test(msg);
+    return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
+      status: isAmbiguous ? "unknown_outcome" : "failed",
+      remoteStatus: isAmbiguous ? "unknown_outcome" : "failed",
+      errorMessage: msg,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+}
+
+/**
+ * Explicitly adopts a ready candidate into a game's `src/assets.manifest.json` slot.
+ * - Verifies ownership & SHA-256 content hash
+ * - Probes real binary format & dimensions (NEVER trusts provider width/height or file extension)
+ * - Enforces slot aspect ratio bounds against REAL decoded dimensions
+ * - Writes adopted bytes and manifest through the hardened symlink-safe sandbox boundary
+ */
+export async function adoptCandidateIntoSlot(params: {
+  projectId: string;
+  workspaceDir: string;
+  slotId: string;
+  candidate: AssetCandidate;
+  manifestRelPath?: string;
+}): Promise<AdoptAssetResult> {
+  if (params.candidate.projectId !== params.projectId) {
+    throw new AssetAdoptionError(
+      `Candidate ${params.candidate.candidateId} belongs to another project`,
+    );
+  }
+  if (params.candidate.slotId !== params.slotId) {
+    throw new AssetAdoptionError(
+      `Candidate ${params.candidate.candidateId} targets slot "${params.candidate.slotId}", not "${params.slotId}"`,
+    );
+  }
+  if (
+    params.candidate.status !== "ready" ||
+    !params.candidate.localPath ||
+    !params.candidate.contentHash
+  ) {
+    throw new AssetAdoptionError(
+      `Candidate ${params.candidate.candidateId} is not ready (status=${params.candidate.status})`,
+    );
+  }
+
+  const candidateBytes = await readFile(params.candidate.localPath);
+  const actualHash = sha256Hex(candidateBytes);
+  if (actualHash !== params.candidate.contentHash) {
+    throw new AssetAdoptionError(
+      `Candidate file hash mismatch on disk: expected ${params.candidate.contentHash}, got ${actualHash}`,
+    );
+  }
+
+  // Decode actual image format & pixel dimensions from raw bytes!
+  const probed = probeImageBytes(candidateBytes);
+
+  const manifestRel = params.manifestRelPath ?? "src/assets.manifest.json";
+  const ops = createRestrictedWorkspaceOps(params.workspaceDir, {
+    maxFileBytes: 16 * 1024 * 1024,
+  });
+  const raw = await ops.readText(manifestRel);
+  const manifest = AssetsManifestSchema.parse(JSON.parse(raw));
+  const slotIdx = manifest.slots.findIndex((s) => s.slotId === params.slotId);
+  if (slotIdx < 0) {
+    throw new AssetAdoptionError(`Unknown asset slot "${params.slotId}" in ${manifestRel}`);
+  }
+  const slot = manifest.slots[slotIdx]!;
+
+  if (slot.expectedWidth && slot.expectedHeight) {
+    const expectedRatio = slot.expectedWidth / slot.expectedHeight;
+    const actualRatio = probed.width / probed.height;
+    const delta = Math.abs(actualRatio - expectedRatio) / expectedRatio;
+    if (delta > slot.maxAspectDelta) {
+      throw new AssetAdoptionError(
+        `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) deviates from slot "${slot.slotId}" (${expectedRatio.toFixed(3)}) by ${(delta * 100).toFixed(1)}% > ${(slot.maxAspectDelta * 100).toFixed(1)}%`,
+      );
+    }
+  }
+
+  // Extension strictly derived from decoded binary format!
+  const destDir = path.posix.dirname(slot.adoptedPath);
+  const nextAdoptedPath =
+    destDir === "."
+      ? `${slot.slotId}-${actualHash.slice(0, 10)}${probed.extension}`
+      : `${destDir}/${slot.slotId}-${actualHash.slice(0, 10)}${probed.extension}`;
+
+  await ops.writeBytes(nextAdoptedPath, candidateBytes);
+
+  const updatedSlots = [...manifest.slots];
+  updatedSlots[slotIdx] = {
+    ...slot,
+    adoptedHash: actualHash,
+    adoptedPath: nextAdoptedPath,
+    provenance: {
+      ...slot.provenance,
+      source: "generated",
+      provider: params.candidate.provider,
+      model: params.candidate.model,
+    },
+  };
+  const updatedManifest: AssetsManifest = AssetsManifestSchema.parse({
+    schemaVersion: 1,
+    slots: updatedSlots,
+  });
+  await ops.writeText(manifestRel, `${JSON.stringify(updatedManifest, null, 2)}\n`);
+
+  return {
+    slotId: slot.slotId,
+    adoptedPath: nextAdoptedPath,
+    adoptedHash: actualHash,
+    manifest: updatedManifest,
+  };
+}

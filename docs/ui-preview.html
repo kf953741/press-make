@@ -1,0 +1,1488 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Press Make — Quiet Workbench UI</title>
+<style>
+  :root {
+    --pm-app: #121212;
+    --pm-rail: #121212;
+    --pm-pane: #171717;
+    --pm-surface: #1E1E1E;
+    --pm-bubble: #242424;
+    --pm-hover: #2B2B2B;
+    --pm-line: rgba(255, 255, 255, 0.07);
+    --pm-line-strong: rgba(255, 255, 255, 0.13);
+    --pm-text: #ECECEC;
+    --pm-text-2: #A0A0A0;
+    --pm-text-3: #6E6E6E;
+    --pm-ink-btn-bg: #ECECEC;
+    --pm-ink-btn-fg: #121212;
+    --pm-sage: #6FB68F;
+    --pm-amber: #D6AD66;
+    --pm-rose: #D97770;
+    --pm-popover-bg: #1F1F1F;
+    --pm-shadow: 0 18px 44px rgba(0, 0, 0, 0.46), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --pm-float-shadow: 0 12px 30px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  }
+
+  [data-theme="light"] {
+    --pm-app: #EFEFED;
+    --pm-rail: #ECECE9;
+    --pm-pane: #F7F7F5;
+    --pm-surface: #FFFFFF;
+    --pm-bubble: #EAEAE6;
+    --pm-hover: #E3E3DE;
+    --pm-line: rgba(0, 0, 0, 0.07);
+    --pm-line-strong: rgba(0, 0, 0, 0.13);
+    --pm-text: #1A1A18;
+    --pm-text-2: #5F5F5A;
+    --pm-text-3: #8F8F88;
+    --pm-ink-btn-bg: #1A1A18;
+    --pm-ink-btn-fg: #FFFFFF;
+    --pm-sage: #3B8C62;
+    --pm-amber: #A87923;
+    --pm-rose: #C24B43;
+    --pm-popover-bg: #FFFFFF;
+    --pm-shadow: 0 16px 40px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.08);
+    --pm-float-shadow: 0 10px 26px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    background: transparent !important;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Inter", sans-serif);
+    color: var(--foreground, #ECECEC);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .preview-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+  }
+  .preview-hint {
+    font-size: 11px;
+    color: var(--muted-foreground, #8C8C8C);
+  }
+  .seg {
+    display: inline-flex;
+    background: rgba(127, 127, 127, 0.14);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground, #9A9A9A);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 120ms, color 120ms;
+  }
+  .seg button.active {
+    background: rgba(255, 255, 255, 0.14);
+    color: var(--foreground, #FFFFFF);
+  }
+
+  /* ================= APP WINDOW ================= */
+  .window {
+    background: var(--pm-app);
+    color: var(--pm-text);
+    border-radius: 13px;
+    overflow: hidden;
+    box-shadow: var(--pm-shadow);
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  .titlebar {
+    height: 38px;
+    background: var(--pm-rail);
+    border-bottom: 1px solid var(--pm-line);
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    user-select: none;
+  }
+  .tb-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .dots {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .dots span {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+  }
+  .dots .d1 { background: #FF5F57; opacity: 0.85; }
+  .dots .d2 { background: #FEBC2E; opacity: 0.85; }
+  .dots .d3 { background: #28C840; opacity: 0.85; }
+
+  .nav-arrows {
+    display: flex;
+    gap: 4px;
+    color: var(--pm-text-3);
+    margin-left: 2px;
+  }
+  .proj-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--pm-text);
+    background: transparent;
+    border: 0;
+    padding: 3px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .proj-trigger:hover { background: var(--pm-hover); }
+  .proj-engine {
+    font-size: 10.5px;
+    color: var(--pm-text-3);
+    font-weight: 400;
+  }
+
+  .tb-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .quiet-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--pm-text-2);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 120ms, color 120ms;
+  }
+  .quiet-btn:hover, .quiet-btn.active {
+    background: var(--pm-hover);
+    color: var(--pm-text);
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--pm-sage);
+    flex-shrink: 0;
+  }
+  .primary-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 0;
+    background: var(--pm-ink-btn-bg);
+    color: var(--pm-ink-btn-fg);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 120ms;
+  }
+  .primary-btn:hover { opacity: 0.88; }
+
+  /* ================= MAIN WORKSPACE ================= */
+  .workspace {
+    display: grid;
+    grid-template-columns: 44px 236px 1fr;
+    height: 520px;
+    position: relative;
+  }
+
+  /* 1. Slim Project Rail */
+  .rail {
+    background: var(--pm-rail);
+    border-right: 1px solid var(--pm-line);
+    padding: 10px 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .rail-top {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    display: block;
+    margin-bottom: 2px;
+  }
+  .game-thumb {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    overflow: hidden;
+    position: relative;
+    cursor: pointer;
+    opacity: 0.72;
+    transition: opacity 120ms;
+  }
+  .game-thumb:hover { opacity: 1; }
+  .game-thumb.active {
+    opacity: 1;
+    box-shadow: 0 0 0 1.5px var(--pm-text);
+  }
+  .rail-add {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 1px solid var(--pm-line-strong);
+    background: transparent;
+    color: var(--pm-text-3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .rail-add:hover { color: var(--pm-text); border-color: var(--pm-text-2); }
+
+  .rail-bottom {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .rail-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 0;
+    background: transparent;
+    color: var(--pm-text-3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    position: relative;
+  }
+  .rail-icon:hover { background: var(--pm-hover); color: var(--pm-text); }
+  .rail-badge-dot {
+    position: absolute;
+    right: 5px;
+    bottom: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--pm-sage);
+    box-shadow: 0 0 0 1.5px var(--pm-rail);
+  }
+
+  /* 2. Quiet Chat & Proof Pane */
+  .chat-pane {
+    background: var(--pm-pane);
+    border-right: 1px solid var(--pm-line);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  .pane-header {
+    height: 36px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--pm-text-2);
+    flex-shrink: 0;
+  }
+  .pane-header-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--pm-text-3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .icon-btn:hover, .icon-btn.active { background: var(--pm-hover); color: var(--pm-text); }
+
+  .chat-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+
+  .msg-user {
+    align-self: flex-end;
+    max-width: 92%;
+    background: var(--pm-bubble);
+    color: var(--pm-text);
+    padding: 8px 11px;
+    border-radius: 12px;
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+
+  .msg-agent {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .proof-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--pm-text-3);
+    background: transparent;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+    font-family: inherit;
+  }
+  .proof-line:hover { color: var(--pm-text-2); }
+  .proof-line .vtag {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--pm-text-2);
+    font-weight: 500;
+  }
+
+  .proof-drawer {
+    display: none;
+    background: var(--pm-surface);
+    border-radius: 8px;
+    padding: 7px 8px;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .proof-drawer.open { display: flex; }
+  .proof-thumbs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+  .pthumb {
+    height: 24px;
+    border-radius: 4px;
+    overflow: hidden;
+    position: relative;
+  }
+  .pthumb span {
+    position: absolute;
+    left: 3px;
+    bottom: 1px;
+    font-size: 7.5px;
+    color: rgba(255,255,255,0.88);
+    text-shadow: 0 1px 2px rgba(0,0,0,0.7);
+  }
+  .proof-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--pm-text-3);
+  }
+  .text-link {
+    background: transparent;
+    border: 0;
+    color: var(--pm-text-2);
+    font-size: 10px;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .text-link:hover { color: var(--pm-text); }
+
+  .agent-prose {
+    font-size: 11.5px;
+    line-height: 1.56;
+    color: var(--pm-text);
+  }
+  .agent-list {
+    padding-left: 14px;
+    font-size: 11.5px;
+    line-height: 1.54;
+    color: var(--pm-text-2);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  /* Bottom Composer */
+  .composer-wrap {
+    padding: 8px 10px 10px;
+    flex-shrink: 0;
+  }
+  .composer {
+    background: var(--pm-surface);
+    border: 1px solid var(--pm-line-strong);
+    border-radius: 11px;
+    padding: 9px 10px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .composer-placeholder {
+    font-size: 11.5px;
+    color: var(--pm-text-3);
+  }
+  .composer-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .composer-model {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--pm-text-2);
+  }
+  .send-circle {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 0;
+    background: var(--pm-ink-btn-bg);
+    color: var(--pm-ink-btn-fg);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+
+  /* 3. Hero Stage Pane */
+  .stage-pane {
+    background: var(--pm-app);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+  }
+  .stage-tabs-bar {
+    height: 36px;
+    background: var(--pm-pane);
+    border-bottom: 1px solid var(--pm-line);
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--pm-text-3);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color 120ms, background 120ms;
+  }
+  .tab:hover { color: var(--pm-text-2); }
+  .tab.active {
+    background: var(--pm-bubble);
+    color: var(--pm-text);
+  }
+  .stage-icons {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .stage-view {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+    display: none;
+  }
+  .stage-view.active {
+    display: flex;
+    flex-direction: column;
+  }
+
+  #gameCanvas {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .hud-top-left {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: rgba(18, 18, 22, 0.56);
+    backdrop-filter: blur(8px);
+    padding: 5px 10px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #FFFFFF;
+  }
+  .hud-top-right {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    background: rgba(18, 18, 22, 0.56);
+    backdrop-filter: blur(8px);
+    padding: 5px 10px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #FFFFFF;
+    font-variant-numeric: tabular-nums;
+  }
+  .hud-bottom-right {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    gap: 6px;
+  }
+  .hud-slot {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    background: rgba(18, 18, 22, 0.58);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.16);
+    display: grid;
+    place-items: center;
+    position: relative;
+    color: #FFFFFF;
+  }
+  .hud-slot b {
+    position: absolute;
+    right: 3px;
+    bottom: 1px;
+    font-size: 9px;
+    font-weight: 700;
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px #000;
+  }
+
+  /* Clean Panels */
+  .clean-panel {
+    flex: 1;
+    background: var(--pm-pane);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    overflow: auto;
+  }
+  .panel-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+  .panel-head h3 {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--pm-text);
+  }
+  .panel-head span {
+    font-size: 11px;
+    color: var(--pm-text-3);
+  }
+
+  .tune-list {
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    max-width: 340px;
+  }
+  .tune-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tune-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+  .tune-row span:first-child { color: var(--pm-text); }
+  .tune-row span:last-child {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    color: var(--pm-text-2);
+  }
+  .tune-slider {
+    width: 100%;
+    accent-color: var(--pm-text);
+    height: 4px;
+    cursor: pointer;
+  }
+  .panel-foot {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--pm-line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .slot-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .slot-row {
+    background: var(--pm-surface);
+    border-radius: 9px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .slot-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .slot-swatch {
+    width: 34px;
+    height: 34px;
+    border-radius: 7px;
+    flex-shrink: 0;
+  }
+  .slot-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--pm-text);
+  }
+  .slot-sub {
+    font-size: 10.5px;
+    color: var(--pm-text-3);
+    margin-top: 2px;
+  }
+  .slot-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .outline-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--pm-line-strong);
+    background: transparent;
+    color: var(--pm-text-2);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .outline-btn:hover { background: var(--pm-hover); color: var(--pm-text); }
+
+  /* Floating Popovers */
+  .popover {
+    display: none;
+    position: absolute;
+    top: 42px;
+    right: 78px;
+    width: 248px;
+    background: var(--pm-popover-bg);
+    border-radius: 10px;
+    box-shadow: var(--pm-float-shadow);
+    padding: 8px;
+    z-index: 30;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .popover.open { display: flex; }
+  .pop-title {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--pm-text-3);
+    padding: 4px 6px 6px;
+  }
+  .pop-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    gap: 8px;
+  }
+  .pop-row:hover { background: var(--pm-hover); }
+  .pop-row.current { background: var(--pm-bubble); }
+  .pop-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .pop-main strong {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--pm-text);
+  }
+  .pop-main span {
+    font-size: 10px;
+    color: var(--pm-text-3);
+  }
+
+  .bridge-pop {
+    display: none;
+    position: absolute;
+    left: 50px;
+    bottom: 12px;
+    width: 214px;
+    background: var(--pm-popover-bg);
+    border-radius: 10px;
+    box-shadow: var(--pm-float-shadow);
+    padding: 10px 12px;
+    z-index: 30;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .bridge-pop.open { display: flex; }
+  .bridge-pop strong { font-size: 11.5px; color: var(--pm-text); font-weight: 600; }
+  .bridge-pop p { font-size: 10.5px; color: var(--pm-text-2); line-height: 1.45; }
+
+  @media (max-width: 640px) {
+    .workspace { grid-template-columns: 1fr; height: auto; }
+    .rail { display: none; }
+    .chat-pane { border-right: 0; border-bottom: 1px solid var(--pm-line); }
+    .stage-pane { height: 340px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="preview-controls">
+    <span class="preview-hint">Press Make Studio · 可点击切换标签、版本 v7、验收详情与明暗主题</span>
+    <div class="seg">
+      <button class="active" data-set-theme="dark">暗色</button>
+      <button data-set-theme="light">暖白</button>
+    </div>
+  </div>
+
+  <div class="window" id="appWindow">
+    <!-- Top Title Bar -->
+    <div class="titlebar">
+      <div class="tb-left">
+        <div class="dots"><span class="d1"></span><span class="d2"></span><span class="d3"></span></div>
+        <div class="nav-arrows">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+        </div>
+        <button class="proj-trigger">
+          <span>Sunlit Cove</span>
+          <span class="proj-engine">Three.js</span>
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+        </button>
+      </div>
+
+      <div class="tb-right">
+        <button class="quiet-btn" id="verBtn" title="查看不可变版本与秒级回退">
+          <span class="status-dot"></span>
+          <span>v7</span>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+        </button>
+        <button class="quiet-btn">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4.5 3.2L12.5 8l-8 4.8V3.2z"/></svg>
+          <span>Play</span>
+        </button>
+        <button class="primary-btn">
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10l4-4M7 5h4v4M12 10.5v2a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2"/></svg>
+          <span>Share</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Main 3-Zone Workspace -->
+    <div class="workspace">
+      <!-- 1. Slim Project Rail -->
+      <aside class="rail">
+        <div class="rail-top">
+          <svg class="brand-mark" viewBox="0 0 128 128" fill="none">
+            <defs>
+              <linearGradient id="pm-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFE047"/>
+                <stop offset="55%" stop-color="#FFD026"/>
+                <stop offset="100%" stop-color="#F0AC00"/>
+              </linearGradient>
+            </defs>
+            <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-sh)"/>
+            <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3"/>
+            <g transform="rotate(-14 64 64)">
+              <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20"/>
+              <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633"/>
+              <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333"/>
+              <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333"/>
+            </g>
+          </svg>
+
+          <div class="game-thumb active" title="Sunlit Cove · Three.js">
+            <svg viewBox="0 0 28 28"><defs><linearGradient id="t1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#5C6EB3"/><stop offset="55%" stop-color="#EC9F7E"/><stop offset="100%" stop-color="#225366"/></linearGradient></defs><rect width="28" height="28" fill="url(#t1)"/><circle cx="19" cy="11" r="4" fill="#FFE89E"/><path d="M0 19 Q10 14 28 20 L28 28 L0 28 Z" fill="#2A4D3E"/></svg>
+          </div>
+          <div class="game-thumb" title="Neon Pinball · Phaser 2D">
+            <svg viewBox="0 0 28 28"><rect width="28" height="28" fill="#1C2033"/><circle cx="10" cy="11" r="4" fill="#FF6B57"/><circle cx="19" cy="17" r="3" fill="#FFD43B"/><path d="M4 23 L13 20" stroke="#7DD3FC" stroke-width="2.4" stroke-linecap="round"/></svg>
+          </div>
+          <div class="game-thumb" title="Mossy Dungeon · Godot 4">
+            <svg viewBox="0 0 28 28"><rect width="28" height="28" fill="#1E2B24"/><rect x="6" y="13" width="16" height="10" rx="2" fill="#3B5947"/><circle cx="14" cy="10" r="3.5" fill="#A7F3D0"/></svg>
+          </div>
+          <button class="rail-add" title="新建游戏">+</button>
+        </div>
+
+        <div class="rail-bottom">
+          <button class="rail-icon" id="bridgeIcon" title="本机算力已连接 · MacBook Pro">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="11" height="7.5" rx="1.2"/><path d="M1.2 12.5h13.6"/></svg>
+            <span class="rail-badge-dot"></span>
+          </button>
+          <button class="rail-icon" title="设置">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.4M8 12.4v1.4M2.2 8h1.4M12.4 8h1.4M3.9 3.9l1 1M11.1 11.1l1 1M12.1 3.9l-1 1M4.9 11.1l-1 1"/></svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 2. Quiet Chat & Proof Stream -->
+      <section class="chat-pane">
+        <div class="pane-header">
+          <span class="pane-header-left">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5A1.5 1.5 0 0 1 11.5 11H6.8L4 13.2V11h-.5A1.5 1.5 0 0 1 2 9.5v-5"/></svg>
+            <span>Chat</span>
+          </span>
+          <div style="display:flex;gap:2px;">
+            <button class="icon-btn" id="historyShortcut" title="版本历史">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.2"/></svg>
+            </button>
+            <button class="icon-btn" title="新对话">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M11.5 2.8l1.7 1.7-6.6 6.6-2.3.6.6-2.3 6.6-6.6z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="chat-scroll">
+          <div class="msg-user">做一个治愈系海岛帆船收集游戏，夕阳下开小船穿过灯塔光圈。</div>
+
+          <div class="msg-agent">
+            <button class="proof-line" data-toggle-proof="p6">
+              <span class="status-dot"></span>
+              <span class="vtag">v6</span>
+              <span>已验收 4/4 · 42s ›</span>
+            </button>
+            <div class="proof-drawer" id="p6">
+              <div class="proof-thumbs">
+                <div class="pthumb" style="background:linear-gradient(#5A6BA8,#E79D73)"><span>开局</span></div>
+                <div class="pthumb" style="background:linear-gradient(#4C6299,#DF8C69)"><span>航行</span></div>
+                <div class="pthumb" style="background:linear-gradient(#3D5486,#C97A63)"><span>过圈</span></div>
+                <div class="pthumb" style="background:linear-gradient(#2D496E,#507B75)"><span>重开✓</span></div>
+              </div>
+              <div class="proof-meta">
+                <span>开始·操作·结算·重开通过</span>
+                <button class="text-link">回退 v6</button>
+              </div>
+            </div>
+            <div class="agent-prose">
+              <strong>Sunlit Cove</strong> 已就绪，基于 Three.js 搭建了海面波纹、灯塔岛屿和 9 个日落光环。
+            </div>
+          </div>
+
+          <div class="msg-user">加上萤火虫和海浪拖尾，顺便把转向手感调轻一点。</div>
+
+          <div class="msg-agent">
+            <button class="proof-line" data-toggle-proof="p7">
+              <span class="status-dot"></span>
+              <span class="vtag">v7</span>
+              <span>已验收 4/4 · 16s ›</span>
+            </button>
+            <div class="proof-drawer" id="p7">
+              <div class="proof-thumbs">
+                <div class="pthumb" style="background:linear-gradient(180deg,#5C6EB3 0%,#F0A678 65%,#285B6B 100%)"><span>开始</span></div>
+                <div class="pthumb" style="background:linear-gradient(180deg,#4E62A6 0%,#E69570 65%,#255365 100%)"><span>转向</span></div>
+                <div class="pthumb" style="background:linear-gradient(180deg,#425596 0%,#D88267 65%,#1F495B 100%)"><span>收集</span></div>
+                <div class="pthumb" style="background:linear-gradient(180deg,#334880 0%,#7F8E87 65%,#1D4150 100%)"><span>重开✓</span></div>
+              </div>
+              <div class="proof-meta">
+                <span>自动验过重开与碰撞</span>
+                <button class="text-link" id="openVerFromProof">对比 v6</button>
+              </div>
+            </div>
+            <div class="agent-prose">已更新并跑通 4 项试玩断言：</div>
+            <ul class="agent-list">
+              <li>岸边加入萤火虫与船尾水纹粒子。</li>
+              <li>舵向阻尼调轻至 0.84，可在 <strong>Tuning</strong> 中热调。</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Always Visible Clean Bottom Composer -->
+        <div class="composer-wrap">
+          <div class="composer">
+            <div class="composer-placeholder">描述想改的地方，或在画面点选…</div>
+            <div class="composer-foot">
+              <button class="icon-btn" style="width:20px;height:20px;" title="添加参考图或标注">+</button>
+              <div style="display:flex;align-items:center;gap:7px;">
+                <span class="composer-model">Pi · Sonnet ▾</span>
+                <button class="send-circle" title="发送">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Right Hero Stage -->
+      <main class="stage-pane">
+        <div class="stage-tabs-bar">
+          <div class="tabs">
+            <button class="tab active" data-tab="game">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="4.5" width="12" height="7" rx="3"/><path d="M5 8h2M6 7v2"/><circle cx="10.8" cy="7.5" r=".6" fill="currentColor"/><circle cx="11.8" cy="8.7" r=".6" fill="currentColor"/></svg>
+              <span>Game</span>
+            </button>
+            <button class="tab" data-tab="tuning">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.4" fill="var(--pm-pane)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--pm-pane)"/><circle cx="5" cy="11.5" r="1.4" fill="var(--pm-pane)"/></svg>
+              <span>Tuning</span>
+            </button>
+            <button class="tab" data-tab="assets">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>
+              <span>Assets</span>
+            </button>
+            <button class="tab" data-tab="code">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4.5L2.2 8l3.3 3.5M10.5 4.5L13.8 8l-3.3 3.5"/></svg>
+              <span>Code</span>
+            </button>
+          </div>
+
+          <div class="stage-icons">
+            <button class="icon-btn" title="切换手机 9:16 预览">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="8.5" rx="1.2"/><path d="M6 13.5h4"/></svg>
+            </button>
+            <button class="icon-btn" title="画面圈选标注">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="4.8"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6"/></svg>
+            </button>
+            <button class="icon-btn" title="重开游戏">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M12.5 8a4.5 4.5 0 1 1-1.2-3.1"/><path d="M12.8 2.8v2.5h-2.5"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- TAB 1: FULL-BLEED LIVE GAME -->
+        <div class="stage-view active" id="view-game">
+          <canvas id="gameCanvas" width="896" height="968"></canvas>
+
+          <div class="hud-top-left">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="#FFD43B" stroke-width="2.2"/></svg>
+            <span>7 / 9</span>
+          </div>
+          <div class="hud-top-right">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4" stroke-linecap="round"/></svg>
+            <span>01:42</span>
+          </div>
+          <div class="hud-bottom-right">
+            <div class="hud-slot">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="#FFD43B"><path d="M8 2l1.8 4.2L14 7.5l-3.4 2.8L11.6 14 8 11.8 4.4 14l1-3.7L2 7.5l4.2-1.3z"/></svg>
+              <b>3</b>
+            </div>
+            <div class="hud-slot">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="#93C5FD" stroke-width="1.6"><path d="M3 10.5c2-1.5 4-1.5 5 0s3 1.5 5 0M3 7c2-1.5 4-1.5 5 0s3 1.5 5 0" stroke-linecap="round"/></svg>
+              <b>18</b>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: TUNING -->
+        <div class="stage-view" id="view-tuning">
+          <div class="clean-panel">
+            <div class="panel-head">
+              <h3>手感参数</h3>
+              <span>src/config.json · 拖动即时预览</span>
+            </div>
+            <div class="tune-list">
+              <div class="tune-item">
+                <div class="tune-row"><span>舵向阻尼</span><span id="val-turn">0.84</span></div>
+                <input class="tune-slider" type="range" min="0.5" max="1.0" step="0.02" value="0.84" oninput="document.getElementById('val-turn').textContent=this.value">
+              </div>
+              <div class="tune-item">
+                <div class="tune-row"><span>帆船巡航速度</span><span id="val-spd">14.5 m/s</span></div>
+                <input class="tune-slider" type="range" min="8" max="24" step="0.5" value="14.5" oninput="document.getElementById('val-spd').textContent=this.value+' m/s'">
+              </div>
+              <div class="tune-item">
+                <div class="tune-row"><span>海浪起伏强度</span><span id="val-wave">0.35</span></div>
+                <input class="tune-slider" type="range" min="0.1" max="0.9" step="0.05" value="0.35" oninput="document.getElementById('val-wave').textContent=this.value">
+              </div>
+              <div class="tune-item">
+                <div class="tune-row"><span>萤火虫密度</span><span id="val-fire">48</span></div>
+                <input class="tune-slider" type="range" min="0" max="120" step="4" value="48" oninput="document.getElementById('val-fire').textContent=this.value">
+              </div>
+            </div>
+            <div class="panel-foot">
+              <span style="font-size:11px;color:var(--pm-text-3);">确认后生成 v8 并跑试玩验收</span>
+              <button class="primary-btn">应用为 v8</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: ASSETS -->
+        <div class="stage-view" id="view-assets">
+          <div class="clean-panel">
+            <div class="panel-head">
+              <h3>资产槽位</h3>
+              <span>生成与采用解耦 · 锁定包围盒与锚点</span>
+            </div>
+            <div class="slot-grid">
+              <div class="slot-row">
+                <div class="slot-left">
+                  <div class="slot-swatch" style="background:linear-gradient(135deg,#F4A261,#E76F51);"></div>
+                  <div>
+                    <div class="slot-title">主角帆船 · sailboat.glb</div>
+                    <div class="slot-sub">已采用 #4f2a · 1 个新候选已就绪（包围盒匹配）</div>
+                  </div>
+                </div>
+                <div class="slot-actions">
+                  <button class="outline-btn">试用</button>
+                  <button class="primary-btn">采用</button>
+                </div>
+              </div>
+              <div class="slot-row">
+                <div class="slot-left">
+                  <div class="slot-swatch" style="background:linear-gradient(135deg,#E9C46A,#2A9D8F);"></div>
+                  <div>
+                    <div class="slot-title">海岛灯塔 · lighthouse.glb</div>
+                    <div class="slot-sub">已采用 #9c11 · 2,480 tris · 锚点已锁</div>
+                  </div>
+                </div>
+                <div class="slot-actions">
+                  <button class="outline-btn">重生成</button>
+                </div>
+              </div>
+              <div class="slot-row">
+                <div class="slot-left">
+                  <div class="slot-swatch" style="background:linear-gradient(135deg,#5C6EB3,#264653);"></div>
+                  <div>
+                    <div class="slot-title">海浪环境音 · ambient_cove.ogg</div>
+                    <div class="slot-sub">Loop 38s · 已采用</div>
+                  </div>
+                </div>
+                <div class="slot-actions">
+                  <button class="outline-btn">试听</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: CODE -->
+        <div class="stage-view" id="view-code">
+          <div class="clean-panel" style="font-family:var(--font-mono,ui-monospace,monospace);font-size:11px;gap:10px;">
+            <div class="panel-head" style="font-family:inherit;">
+              <h3 style="font-family:var(--font-sans,sans-serif);">v7 变更差异</h3>
+              <span>2 files · +38 -6</span>
+            </div>
+            <div style="background:var(--pm-surface);border-radius:8px;padding:12px;line-height:1.7;color:var(--pm-text-2);overflow:auto;">
+              <div style="color:var(--pm-text-3);margin-bottom:6px;">src/game/boatController.ts</div>
+              <div>&nbsp; const cfg = getGameConfig();</div>
+              <div style="color:var(--pm-rose);">- this.turnDamping = 0.92;</div>
+              <div style="color:var(--pm-sage);">+ this.turnDamping = cfg.turnDamping; // 0.84</div>
+              <div style="color:var(--pm-sage);">+ this.wakeEmitter.emit(dt, this.speed);</div>
+              <div style="margin-top:10px;color:var(--pm-text-3);margin-bottom:6px;">src/game/fireflies.ts</div>
+              <div style="color:var(--pm-sage);">+ export function createFireflySwarm(seed, count) {</div>
+              <div style="color:var(--pm-sage);">+   const rand = mulberry32(seed);</div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Floating Version & Rollback Popover -->
+    <div class="popover" id="verPopover">
+      <div class="pop-title">不可变版本 · 秒级回退</div>
+      <div class="pop-row current">
+        <div class="pop-main">
+          <strong>v7 · 萤火虫与轻量化转向</strong>
+          <span>4/4 验收通过 · 当前试玩与分享版</span>
+        </div>
+        <span class="status-dot"></span>
+      </div>
+      <div class="pop-row">
+        <div class="pop-main">
+          <strong style="color:var(--pm-text-2);">attempt #6b（已自动拦截）</strong>
+          <span>重开后分数未清零 · 未覆盖主舞台</span>
+        </div>
+        <span class="status-dot" style="background:var(--pm-amber);"></span>
+      </div>
+      <div class="pop-row">
+        <div class="pop-main">
+          <strong>v6 · 初始可玩海岛版</strong>
+          <span>4/4 验收通过 · 14 分钟前</span>
+        </div>
+        <button class="outline-btn" style="height:21px;padding:0 7px;font-size:10px;">回退</button>
+      </div>
+    </div>
+
+    <!-- Floating Local Compute Popover -->
+    <div class="bridge-pop" id="bridgePopover">
+      <strong>本机算力直连 · MacBook Pro</strong>
+      <p>Pi 代理、构建与 Playwright 试玩均在本机运行，云端零算力；网页端通过反向 SSE 远程驱动。</p>
+    </div>
+  </div>
+</div>
+
+<script>
+  const win = document.getElementById('appWindow');
+  document.querySelectorAll('[data-set-theme]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-set-theme]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      win.setAttribute('data-theme', btn.dataset.setTheme);
+    });
+  });
+
+  document.querySelectorAll('.tab[data-tab]').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.stage-view').forEach(v => v.classList.remove('active'));
+      tab.classList.add('active');
+      document.getElementById('view-' + tab.dataset.tab).classList.add('active');
+    });
+  });
+
+  document.querySelectorAll('[data-toggle-proof]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.getElementById(btn.dataset.toggleProof).classList.toggle('open');
+    });
+  });
+
+  const verPop = document.getElementById('verPopover');
+  const bridgePop = document.getElementById('bridgePopover');
+  const toggleVer = () => {
+    bridgePop.classList.remove('open');
+    verPop.classList.toggle('open');
+  };
+  document.getElementById('verBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleVer(); });
+  document.getElementById('historyShortcut').addEventListener('click', (e) => { e.stopPropagation(); toggleVer(); });
+  document.getElementById('openVerFromProof').addEventListener('click', (e) => { e.stopPropagation(); toggleVer(); });
+  document.getElementById('bridgeIcon').addEventListener('click', (e) => {
+    e.stopPropagation();
+    verPop.classList.remove('open');
+    bridgePop.classList.toggle('open');
+  });
+  document.addEventListener('click', () => {
+    verPop.classList.remove('open');
+    bridgePop.classList.remove('open');
+  });
+
+  // Painterly Atmospheric Stylized 3D Sunset Cove Scene
+  (function paintGameScene() {
+    const c = document.getElementById('gameCanvas');
+    const ctx = c.getContext('2d');
+    const W = c.width, H = c.height;
+
+    function poly(pts, fill) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+
+    // 1. Lush Golden-Hour Sunset Sky
+    const sky = ctx.createLinearGradient(0, 0, 0, H * 0.50);
+    sky.addColorStop(0, '#2E3B6E');
+    sky.addColorStop(0.28, '#665A8E');
+    sky.addColorStop(0.58, '#C97A76');
+    sky.addColorStop(0.84, '#F1AE75');
+    sky.addColorStop(1, '#FCE3A6');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H * 0.52);
+
+    // 2. Soft Golden Cirrus Wisps (Painterly, not cartoon circles)
+    function wisp(x, y, w, h, alpha) {
+      const g = ctx.createLinearGradient(x, y, x + w, y);
+      g.addColorStop(0, `rgba(255, 220, 185, 0)`);
+      g.addColorStop(0.3, `rgba(255, 224, 192, ${alpha})`);
+      g.addColorStop(0.7, `rgba(255, 200, 170, ${alpha * 0.85})`);
+      g.addColorStop(1, `rgba(255, 190, 165, 0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2, y, w / 2, h, -0.04, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    wisp(60, 128, 340, 16, 0.24);
+    wisp(180, 162, 260, 11, 0.18);
+    wisp(420, 108, 360, 14, 0.22);
+    wisp(520, 196, 310, 12, 0.26);
+    wisp(110, 245, 290, 10, 0.22);
+
+    // 3. Sun Bloom & Disc
+    const sunX = W * 0.61, sunY = H * 0.43;
+    const sunGlow = ctx.createRadialGradient(sunX, sunY, 12, sunX, sunY, 270);
+    sunGlow.addColorStop(0, 'rgba(255, 247, 210, 0.96)');
+    sunGlow.addColorStop(0.24, 'rgba(255, 208, 136, 0.48)');
+    sunGlow.addColorStop(0.6, 'rgba(244, 152, 118, 0.16)');
+    sunGlow.addColorStop(1, 'rgba(244, 152, 118, 0)');
+    ctx.fillStyle = sunGlow;
+    ctx.fillRect(0, 0, W, H * 0.62);
+
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 42, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFF7D6';
+    ctx.fill();
+
+    // 4. Layered Atmospheric Horizon Headlands (Low-poly faceted with mist fade)
+    const mFar = ctx.createLinearGradient(0, 320, 0, 480);
+    mFar.addColorStop(0, '#6B628E');
+    mFar.addColorStop(1, '#A67A8C');
+    poly([[0,480],[95,388],[215,432],[335,376],[470,480]], mFar);
+    poly([[95,388],[162,480],[215,432]], 'rgba(54, 49, 82, 0.35)');
+    poly([[335,376],[408,480],[470,480]], 'rgba(54, 49, 82, 0.28)');
+
+    const mMid = ctx.createLinearGradient(0, 350, 0, 490);
+    mMid.addColorStop(0, '#5A5B82');
+    mMid.addColorStop(1, '#85708A');
+    poly([[0,490],[170,418],[295,468],[410,432],[520,490]], mMid);
+
+    // 5. Stylized Ocean Water with Horizon Haze
+    const sea = ctx.createLinearGradient(0, H * 0.49, 0, H);
+    sea.addColorStop(0, '#4F7A8C');
+    sea.addColorStop(0.18, '#2D6278');
+    sea.addColorStop(0.55, '#1D4B63');
+    sea.addColorStop(1, '#102D40');
+    ctx.fillStyle = sea;
+    ctx.fillRect(0, H * 0.49, W, H * 0.51);
+
+    // Soft horizon glow ribbon
+    const hGlow = ctx.createLinearGradient(0, H * 0.47, 0, H * 0.54);
+    hGlow.addColorStop(0, 'rgba(255, 224, 166, 0.34)');
+    hGlow.addColorStop(1, 'rgba(255, 224, 166, 0)');
+    ctx.fillStyle = hGlow;
+    ctx.fillRect(0, H * 0.47, W, H * 0.08);
+
+    // Shimmering Sun Path + Ambient Wave Glints
+    for (let i = 0; i < 30; i++) {
+      const y = H * 0.505 + i * 15;
+      const w = Math.max(16, 110 - i * 2.4);
+      const offset = Math.sin(i * 1.7) * (10 + i * 1.1);
+      ctx.fillStyle = `rgba(255, 228, 162, ${Math.max(0.05, 0.50 - i * 0.015)})`;
+      ctx.beginPath();
+      ctx.roundRect(sunX + offset - w / 2, y, w, 4, 2);
+      ctx.fill();
+      if (i % 3 === 0) {
+        ctx.fillStyle = `rgba(170, 220, 238, 0.10)`;
+        ctx.beginPath();
+        ctx.roundRect((i * 137) % (W - 90), y + 5, 54, 2.5, 1.5);
+        ctx.fill();
+      }
+    }
+
+    // 6. Right Cliff Peninsula & Warm Lighthouse
+    poly([[555,500],[630,428],[760,402],[896,435],[896,556],[668,568],[570,534]], '#315C50');
+    poly([[555,500],[646,474],[668,568],[570,534]], '#22423D');
+    poly([[630,428],[760,402],[805,468],[646,474]], '#4D8065');
+    poly([[546,522],[582,494],[624,520],[602,546],[554,542]], '#4D5668');
+    poly([[582,494],[624,520],[602,546]], '#384050');
+
+    function pine(x, y, s) {
+      poly([[x, y - 58*s], [x - 20*s, y - 16*s], [x + 20*s, y - 16*s]], '#234A40');
+      poly([[x, y - 58*s], [x, y - 16*s], [x + 20*s, y - 16*s]], '#356955');
+      poly([[x, y - 40*s], [x - 24*s, y], [x + 24*s, y]], '#1B3D36');
+      poly([[x, y - 40*s], [x, y], [x + 24*s, y]], '#2C5949');
+    }
+    pine(660, 434, 0.96);
+    pine(698, 424, 0.80);
+    pine(830, 446, 1.06);
+
+    // Lighthouse
+    poly([[736,412],[745,286],[777,286],[786,412]], '#F6EFE6');
+    poly([[761,412],[761,286],[777,286],[786,412]], '#D7CEC2');
+    poly([[739,374],[741,348],[781,348],[783,374]], '#D95B4B');
+    poly([[743,322],[744,302],[778,302],[779,322]], '#D95B4B');
+    const lg = ctx.createRadialGradient(761, 276, 4, 761, 276, 94);
+    lg.addColorStop(0, 'rgba(255, 228, 124, 0.95)');
+    lg.addColorStop(0.4, 'rgba(255, 198, 92, 0.28)');
+    lg.addColorStop(1, 'rgba(255, 198, 92, 0)');
+    ctx.fillStyle = lg;
+    ctx.beginPath(); ctx.arc(761, 276, 94, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#FFF4B8';
+    ctx.fillRect(748, 264, 26, 20);
+    poly([[742,264],[761,240],[780,264]], '#B9443A');
+
+    // 7. Left Cozy Island, Cottage, Blossom Tree & Wooden Dock
+    poly([[0,536],[174,524],[274,602],[228,686],[0,718]], '#376853');
+    poly([[0,536],[174,524],[216,580],[0,608]], '#4E8768');
+    poly([[216,580],[274,602],[228,686],[152,648]], '#244A40');
+
+    // Cottage
+    poly([[44,548],[118,530],[118,596],[44,612]], '#EBE0CB');
+    poly([[118,530],[166,548],[166,608],[118,596]], '#C8BA9F');
+    poly([[34,552],[104,494],[126,532]], '#C85E4C');
+    poly([[104,494],[178,546],[126,532]], '#A3483B');
+    ctx.fillStyle = '#FFD166';
+    ctx.fillRect(66, 562, 18, 22);
+    ctx.fillRect(92, 556, 14, 18);
+    const wg = ctx.createRadialGradient(82, 572, 4, 82, 572, 62);
+    wg.addColorStop(0, 'rgba(255, 208, 98, 0.44)');
+    wg.addColorStop(1, 'rgba(255, 208, 98, 0)');
+    ctx.fillStyle = wg; ctx.fillRect(10, 510, 160, 130);
+
+    pine(24, 548, 1.15);
+    pine(196, 574, 0.92);
+    ctx.fillStyle = '#6B4236';
+    ctx.fillRect(158, 548, 9, 34);
+    ctx.fillStyle = '#F29BB2';
+    ctx.beginPath();
+    ctx.arc(162, 526, 32, 0, Math.PI * 2);
+    ctx.arc(140, 538, 24, 0, Math.PI * 2);
+    ctx.arc(184, 538, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FAD0DC';
+    ctx.beginPath(); ctx.arc(156, 516, 18, 0, Math.PI * 2); ctx.fill();
+
+    // Wooden Dock
+    poly([[224,630],[326,654],[318,670],[216,646]], '#8B5E44');
+    ctx.fillStyle = '#5B3B2B';
+    ctx.fillRect(270, 657, 7, 28);
+    ctx.fillRect(310, 666, 7, 28);
+
+    // 8. Glowing Water Checkpoint Ring
+    ctx.save();
+    ctx.translate(556, 636);
+    ctx.scale(1, 0.42);
+    const rg = ctx.createRadialGradient(0, 0, 26, 0, 0, 78);
+    rg.addColorStop(0, 'rgba(255, 212, 59, 0)');
+    rg.addColorStop(0.55, 'rgba(255, 212, 59, 0.44)');
+    rg.addColorStop(1, 'rgba(255, 212, 59, 0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(0, 0, 78, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#FFE066';
+    ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(0, 0, 44, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+
+    // 9. Stylized Player Sailboat & Full Foam Wake (Perfectly Framed in Lower-Center!)
+    ctx.strokeStyle = 'rgba(220, 245, 255, 0.36)';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(418, 766); ctx.quadraticCurveTo(348, 822, 268, 906); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(454, 774); ctx.quadraticCurveTo(440, 842, 434, 926); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.moveTo(432, 778); ctx.quadraticCurveTo(386, 836, 344, 908); ctx.stroke();
+
+    // Water shadow
+    ctx.fillStyle = 'rgba(8, 22, 34, 0.45)';
+    ctx.beginPath(); ctx.ellipse(456, 768, 56, 17, -0.16, 0, Math.PI * 2); ctx.fill();
+
+    // Boat Hull
+    poly([[402,738],[468,712],[514,734],[488,766],[418,766]], '#C86D4A');
+    poly([[418,766],[488,766],[514,734],[462,748]], '#9A4B32');
+    poly([[412,736],[466,716],[500,732],[454,748]], '#E8C59B');
+
+    // Mast & Warm Illuminated Sail
+    ctx.strokeStyle = '#523426';
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(458, 736); ctx.lineTo(458, 618); ctx.stroke();
+    poly([[461,624],[520,688],[461,720]], '#FFF6E5');
+    poly([[461,624],[494,680],[461,720]], '#FFE2B3');
+    poly([[458,618],[428,626],[458,634]], '#FFD43B');
+
+    // Little Fox Sailor + Warm Bow Lantern
+    ctx.fillStyle = '#E07A38';
+    ctx.beginPath(); ctx.arc(442, 716, 11, 0, Math.PI * 2); ctx.fill();
+    poly([[433,708],[436,697],[442,707]], '#E07A38');
+    poly([[444,707],[449,697],[452,709]], '#E07A38');
+
+    const bg = ctx.createRadialGradient(498, 728, 2, 498, 728, 42);
+    bg.addColorStop(0, 'rgba(255, 224, 102, 0.95)');
+    bg.addColorStop(1, 'rgba(255, 224, 102, 0)');
+    ctx.fillStyle = bg; ctx.beginPath(); ctx.arc(498, 728, 42, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#FFF5B8'; ctx.beginPath(); ctx.arc(498, 728, 4.8, 0, Math.PI * 2); ctx.fill();
+
+    // 10. Drifting Fireflies
+    const flies = [
+      [148, 476, 3.2], [202, 514, 2.6], [246, 560, 2.2], [116, 504, 2.0],
+      [630, 396, 2.8], [684, 372, 2.4], [592, 456, 2.2], [326, 642, 2.8],
+      [518, 668, 2.5], [588, 608, 2.6], [716, 472, 2.0]
+    ];
+    flies.forEach(([x, y, r]) => {
+      const fg = ctx.createRadialGradient(x, y, 0.5, x, y, r * 6);
+      fg.addColorStop(0, 'rgba(255, 240, 145, 0.95)');
+      fg.addColorStop(0.45, 'rgba(255, 212, 75, 0.35)');
+      fg.addColorStop(1, 'rgba(255, 212, 75, 0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath(); ctx.arc(x, y, r * 6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#FFF9C4';
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Subtle Atmospheric Vignette
+    const vig = ctx.createRadialGradient(W * 0.52, H * 0.48, W * 0.28, W * 0.52, H * 0.48, W * 0.75);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(8, 12, 22, 0.28)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+  })();
+</script>
+</body>
+</html>

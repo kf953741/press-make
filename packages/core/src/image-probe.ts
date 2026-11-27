@@ -1,0 +1,484 @@
+import { inflateSync } from "node:zlib";
+
+export class ImageProbeError extends Error {
+  readonly code = "INVALID_IMAGE_BYTES" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "ImageProbeError";
+  }
+}
+
+export interface ProbedImageInfo {
+  mediaType: "image/png" | "image/jpeg" | "image/webp";
+  extension: ".png" | ".jpg" | ".webp";
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+export const MAX_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const MAX_IMAGE_DIMENSION = 16_384;
+export const MAX_IMAGE_PIXELS = 67_108_864; // 64 MP
+export const MAX_DECODED_IMAGE_BYTES = 64 * 1024 * 1024; // 64 MiB inflate cap
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(buf: Uint8Array, start: number, end: number): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function assertValidDimensions(width: number, height: number, format: string): void {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_IMAGE_DIMENSION ||
+    height > MAX_IMAGE_DIMENSION ||
+    width * height > MAX_IMAGE_PIXELS
+  ) {
+    throw new ImageProbeError(
+      `${format} image dimensions (${width}x${height}) exceed allowed bounds (max ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS}px^2)`,
+    );
+  }
+}
+
+function readUInt16BE(buf: Uint8Array, offset: number): number {
+  return (buf[offset]! << 8) | buf[offset + 1]!;
+}
+
+function readUInt16LE(buf: Uint8Array, offset: number): number {
+  return buf[offset]! | (buf[offset + 1]! << 8);
+}
+
+function readUInt24LE(buf: Uint8Array, offset: number): number {
+  return buf[offset]! | (buf[offset + 1]! << 8) | (buf[offset + 2]! << 16);
+}
+
+function readUInt32BE(buf: Uint8Array, offset: number): number {
+  return (
+    ((buf[offset]! << 24) >>> 0) +
+    ((buf[offset + 1]! << 16) >>> 0) +
+    ((buf[offset + 2]! << 8) >>> 0) +
+    buf[offset + 3]!
+  );
+}
+
+function readUInt32LE(buf: Uint8Array, offset: number): number {
+  return (
+    (buf[offset]! +
+      (buf[offset + 1]! << 8) +
+      (buf[offset + 2]! << 16) +
+      ((buf[offset + 3]! << 24) >>> 0)) >>>
+    0
+  );
+}
+
+function asciiAt(buf: Uint8Array, offset: number, len: number): string {
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += String.fromCharCode(buf[offset + i]!);
+  }
+  return out;
+}
+
+function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
+  if (bytes.byteLength < 33) {
+    throw new ImageProbeError("Truncated PNG stream");
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let sawIhdr = false;
+  let sawPlte = false;
+  let plteEntries = 0;
+  let sawIdat = false;
+  let finishedIdat = false;
+  let sawIend = false;
+  const idatChunks: Uint8Array[] = [];
+
+  const legalDepths: Record<number, number[]> = {
+    0: [1, 2, 4, 8, 16],
+    2: [8, 16],
+    3: [1, 2, 4, 8],
+    4: [8, 16],
+    6: [8, 16],
+  };
+  const channelsByColorType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+
+  let interlace = 0;
+  while (pos + 12 <= bytes.byteLength) {
+    const chunkLen = readUInt32BE(bytes, pos);
+    const typeStart = pos + 4;
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + chunkLen;
+    const crcStart = dataEnd;
+    const nextPos = crcStart + 4;
+
+    if (chunkLen > bytes.byteLength || nextPos > bytes.byteLength) {
+      throw new ImageProbeError("Corrupted PNG chunk length exceeds buffer bounds");
+    }
+
+    const expectedCrc = readUInt32BE(bytes, crcStart);
+    const actualCrc = computeCrc32(bytes, typeStart, dataEnd);
+    if (actualCrc !== expectedCrc) {
+      throw new ImageProbeError(
+        `PNG CRC-32 mismatch in chunk "${asciiAt(bytes, typeStart, 4)}"`,
+      );
+    }
+
+    const type = asciiAt(bytes, typeStart, 4);
+    for (let ti = 0; ti < 4; ti++) {
+      const ch = bytes[typeStart + ti]!;
+      const isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+      if (!isAlpha) {
+        throw new ImageProbeError(`Invalid non-ASCII PNG chunk type "${type}"`);
+      }
+    }
+    if (!sawIhdr) {
+      if (type !== "IHDR" || chunkLen !== 13) {
+        throw new ImageProbeError("PNG must start with 13-byte IHDR chunk");
+      }
+      width = readUInt32BE(bytes, dataStart);
+      height = readUInt32BE(bytes, dataStart + 4);
+      bitDepth = bytes[dataStart + 8]!;
+      colorType = bytes[dataStart + 9]!;
+      const compression = bytes[dataStart + 10]!;
+      const filter = bytes[dataStart + 11]!;
+      interlace = bytes[dataStart + 12]!;
+      if (compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) {
+        throw new ImageProbeError("Invalid PNG IHDR compression/filter/interlace method");
+      }
+      if (!channelsByColorType[colorType] || !legalDepths[colorType]?.includes(bitDepth)) {
+        throw new ImageProbeError(`Unsupported PNG colorType=${colorType} bitDepth=${bitDepth}`);
+      }
+      assertValidDimensions(width, height, "PNG");
+      sawIhdr = true;
+    } else if (type === "IHDR") {
+      throw new ImageProbeError("Duplicate PNG IHDR chunk");
+    } else if (type === "PLTE") {
+      if (sawPlte) {
+        throw new ImageProbeError("Duplicate PNG PLTE chunk");
+      }
+      if (sawIdat) {
+        throw new ImageProbeError("PNG PLTE chunk must appear before IDAT");
+      }
+      if (colorType === 0 || colorType === 4) {
+        throw new ImageProbeError(`PNG PLTE chunk is forbidden for grayscale colorType=${colorType}`);
+      }
+      if (chunkLen === 0 || chunkLen % 3 !== 0) {
+        throw new ImageProbeError(`Invalid PNG PLTE chunk length ${chunkLen} (must be positive multiple of 3)`);
+      }
+      const entries = chunkLen / 3;
+      const maxEntries = colorType === 3 ? Math.min(256, 1 << bitDepth) : 256;
+      if (entries > maxEntries) {
+        throw new ImageProbeError(
+          `PNG PLTE entry count ${entries} exceeds maximum ${maxEntries} for colorType=${colorType} bitDepth=${bitDepth}`,
+        );
+      }
+      sawPlte = true;
+      plteEntries = entries;
+    } else if (type === "IDAT") {
+      if (finishedIdat) {
+        throw new ImageProbeError("PNG IDAT chunks must be consecutive");
+      }
+      if (colorType === 3 && !sawPlte) {
+        throw new ImageProbeError("Indexed-color PNG (colorType=3) requires a PLTE chunk before IDAT");
+      }
+      sawIdat = true;
+      idatChunks.push(bytes.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      if (chunkLen !== 0) {
+        throw new ImageProbeError("Invalid non-empty PNG IEND chunk");
+      }
+      sawIend = true;
+      pos = nextPos;
+      break;
+    } else {
+      // W3C PNG §5.4: Bit 5 (0x20) of first type byte is 0 for CRITICAL chunks; unknown critical chunks MUST be rejected!
+      if ((bytes[typeStart]! & 0x20) === 0) {
+        throw new ImageProbeError(`Unknown critical PNG chunk "${type}"`);
+      }
+      if (sawIdat) {
+        finishedIdat = true;
+      }
+    }
+    pos = nextPos;
+  }
+
+  if (!sawIhdr || !sawIend || idatChunks.length === 0) {
+    throw new ImageProbeError("Incomplete PNG: requires valid IHDR, at least one IDAT, and IEND");
+  }
+  if (colorType === 3 && !sawPlte) {
+    throw new ImageProbeError("Indexed-color PNG (colorType=3) missing required PLTE chunk");
+  }
+
+  const channels = channelsByColorType[colorType]!;
+  const bitsPerPixel = channels * bitDepth;
+  const rowByteLen = (w: number) => Math.ceil((w * bitsPerPixel) / 8);
+
+  let expectedRawBytes = 0;
+  const passLayouts: Array<{ width: number; height: number; dataLen: number }> = [];
+  if (interlace === 0) {
+    const dataLen = rowByteLen(width);
+    expectedRawBytes = (dataLen + 1) * height;
+    passLayouts.push({ width, height, dataLen });
+  } else {
+    // Adam7 7-pass interlace scanline layout
+    const passes: ReadonlyArray<[number, number, number, number]> = [
+      [0, 0, 8, 8],
+      [4, 0, 8, 8],
+      [0, 4, 4, 8],
+      [2, 0, 4, 4],
+      [0, 2, 2, 4],
+      [1, 0, 2, 2],
+      [0, 1, 1, 2],
+    ];
+    for (const [x0, y0, dx, dy] of passes) {
+      const pw = Math.ceil((width - x0) / dx);
+      const ph = Math.ceil((height - y0) / dy);
+      if (pw > 0 && ph > 0) {
+        const dataLen = rowByteLen(pw);
+        expectedRawBytes += (dataLen + 1) * ph;
+        passLayouts.push({ width: pw, height: ph, dataLen });
+      }
+    }
+  }
+
+  if (expectedRawBytes <= 0 || expectedRawBytes > MAX_DECODED_IMAGE_BYTES) {
+    throw new ImageProbeError(
+      `Decoded PNG raw buffer (${expectedRawBytes}B) exceeds limit (${MAX_DECODED_IMAGE_BYTES}B)`,
+    );
+  }
+
+  const idatTotal = idatChunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const merged = Buffer.allocUnsafe(idatTotal);
+  let off = 0;
+  for (const c of idatChunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(merged, { maxOutputLength: expectedRawBytes + 1 });
+  } catch (err) {
+    throw new ImageProbeError(
+      `Corrupted or oversized PNG IDAT zlib payload: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (inflated.byteLength !== expectedRawBytes) {
+    throw new ImageProbeError(
+      `PNG pixel payload length mismatch: inflated ${inflated.byteLength}B !== expected ${expectedRawBytes}B`,
+    );
+  }
+
+  // Validate EVERY scanline filter byte (0..4 per PNG spec §9) and for indexed PNGs (colorType=3)
+  // unfilter scanlines (bpp=1) and verify every decoded palette index lies within [0, plteEntries - 1]!
+  let cursor = 0;
+  let globalRow = 0;
+  for (const pass of passLayouts) {
+    const prevRecon = colorType === 3 ? new Uint8Array(pass.dataLen) : null;
+    const curRecon = colorType === 3 ? new Uint8Array(pass.dataLen) : null;
+    for (let y = 0; y < pass.height; y++) {
+      const filterType = inflated[cursor]!;
+      if (filterType > 4) {
+        throw new ImageProbeError(
+          `Invalid PNG scanline filter type ${filterType} at row ${globalRow} (expected 0..4)`,
+        );
+      }
+      cursor += 1;
+      if (colorType === 3 && prevRecon && curRecon) {
+        for (let i = 0; i < pass.dataLen; i++) {
+          const raw = inflated[cursor + i]!;
+          const a = i >= 1 ? curRecon[i - 1]! : 0;
+          const b = prevRecon[i]!;
+          const c = i >= 1 ? prevRecon[i - 1]! : 0;
+          let recon = raw;
+          if (filterType === 1) recon = (raw + a) & 0xff;
+          else if (filterType === 2) recon = (raw + b) & 0xff;
+          else if (filterType === 3) recon = (raw + ((a + b) >> 1)) & 0xff;
+          else if (filterType === 4) {
+            const p = a + b - c;
+            const pa = Math.abs(p - a);
+            const pb = Math.abs(p - b);
+            const pc = Math.abs(p - c);
+            const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            recon = (raw + pr) & 0xff;
+          }
+          curRecon[i] = recon;
+        }
+        // Verify every pixel's palette index < plteEntries
+        const pixelsPerByte = 8 / bitDepth;
+        const mask = (1 << bitDepth) - 1;
+        for (let px = 0; px < pass.width; px++) {
+          const byteIdx = Math.floor(px / pixelsPerByte);
+          const shift = 8 - bitDepth * ((px % pixelsPerByte) + 1);
+          const palIdx = (curRecon[byteIdx]! >>> shift) & mask;
+          if (palIdx >= plteEntries) {
+            throw new ImageProbeError(
+              `Indexed PNG pixel palette index ${palIdx} out of bounds (PLTE has ${plteEntries} entries)`,
+            );
+          }
+        }
+        prevRecon.set(curRecon);
+      }
+      cursor += pass.dataLen;
+      globalRow++;
+    }
+  }
+
+  return {
+    mediaType: "image/png",
+    extension: ".png",
+    width,
+    height,
+    bytes: bytes.byteLength,
+  };
+}
+
+/**
+ * Resource-bounded binary image validator & decoder for PNG, JPEG, and WebP.
+ * - PNG: validates EVERY chunk length, IEEE 802.3 CRC-32, IHDR/IDAT/IEND structure, AND inflates
+ *   the compressed IDAT pixel stream under a strict memory cap (rejects fake header-only stubs!)
+ * - JPEG: walks markers, requires SOF dimension header, SOS scan data, and EOI marker (`FF D9`)
+ * - WebP: validates RIFF container length + VP8/VP8L/VP8X payload bounds & dimensions
+ */
+export function probeImageBytes(bytes: Uint8Array): ProbedImageInfo {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
+    throw new ImageProbeError(
+      `Image size (${bytes.byteLength}B) out of allowed bounds (1..${MAX_IMAGE_BYTES}B)`,
+    );
+  }
+
+  // 1. PNG
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return validateAndDecodePng(bytes);
+  }
+
+  // 2. WebP: RIFF<u32le>WEBP + bounded chunk payload
+  if (
+    bytes.byteLength >= 30 &&
+    asciiAt(bytes, 0, 4) === "RIFF" &&
+    asciiAt(bytes, 8, 4) === "WEBP"
+  ) {
+    const riffLen = readUInt32LE(bytes, 4);
+    if (riffLen + 8 > bytes.byteLength || riffLen < 22) {
+      throw new ImageProbeError("Truncated or invalid WebP RIFF container length");
+    }
+    const chunk = asciiAt(bytes, 12, 4);
+    const chunkSize = readUInt32LE(bytes, 16);
+    if (20 + chunkSize > bytes.byteLength) {
+      throw new ImageProbeError(`Truncated WebP "${chunk}" chunk`);
+    }
+    if (chunk === "VP8X") {
+      if (chunkSize < 10) throw new ImageProbeError("Truncated WebP VP8X header");
+      const width = readUInt24LE(bytes, 24) + 1;
+      const height = readUInt24LE(bytes, 27) + 1;
+      assertValidDimensions(width, height, "WebP(VP8X)");
+      return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
+    }
+    if (chunk === "VP8L") {
+      if (chunkSize < 5 || bytes[20] !== 0x2f) {
+        throw new ImageProbeError("Corrupted WebP VP8L header");
+      }
+      const b0 = bytes[21]!;
+      const b1 = bytes[22]!;
+      const b2 = bytes[23]!;
+      const b3 = bytes[24]!;
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      assertValidDimensions(width, height, "WebP(VP8L)");
+      return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
+    }
+    if (chunk === "VP8 ") {
+      if (chunkSize < 10 || bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) {
+        throw new ImageProbeError("Corrupted WebP VP8 keyframe start code");
+      }
+      const width = readUInt16LE(bytes, 26) & 0x3fff;
+      const height = readUInt16LE(bytes, 28) & 0x3fff;
+      assertValidDimensions(width, height, "WebP(VP8)");
+      return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
+    }
+    throw new ImageProbeError(`Unsupported WebP chunk type: ${chunk}`);
+  }
+
+  // 3. JPEG: FF D8 ... SOF + SOS + EOI (FF D9)
+  if (bytes.byteLength >= 16 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let pos = 2;
+    let width = 0;
+    let height = 0;
+    let sawSos = false;
+    while (pos + 4 <= bytes.byteLength) {
+      if (bytes[pos] !== 0xff) {
+        throw new ImageProbeError("Corrupted JPEG marker alignment");
+      }
+      while (pos < bytes.byteLength && bytes[pos] === 0xff) {
+        pos++;
+      }
+      if (pos >= bytes.byteLength) break;
+      const marker = bytes[pos++]!;
+
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        if (marker === 0xd9) break;
+        continue;
+      }
+      if (pos + 2 > bytes.byteLength) break;
+      const segLen = readUInt16BE(bytes, pos);
+      if (segLen < 2 || pos + segLen > bytes.byteLength) {
+        throw new ImageProbeError("Corrupted JPEG segment length");
+      }
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof) {
+        if (segLen < 7) throw new ImageProbeError("Truncated JPEG SOF frame header");
+        height = readUInt16BE(bytes, pos + 3);
+        width = readUInt16BE(bytes, pos + 5);
+        assertValidDimensions(width, height, "JPEG");
+      }
+      if (marker === 0xda) {
+        sawSos = true;
+        break;
+      }
+      pos += segLen;
+    }
+    const endsWithEoi =
+      bytes[bytes.byteLength - 2] === 0xff && bytes[bytes.byteLength - 1] === 0xd9;
+    if (!width || !height || !sawSos || !endsWithEoi) {
+      throw new ImageProbeError("Incomplete JPEG stream (requires SOF dimensions, SOS scan data, and EOI)");
+    }
+    return { mediaType: "image/jpeg", extension: ".jpg", width, height, bytes: bytes.byteLength };
+  }
+
+  throw new ImageProbeError("Unsupported or unrecognized binary image format (expected PNG/JPEG/WebP)");
+}

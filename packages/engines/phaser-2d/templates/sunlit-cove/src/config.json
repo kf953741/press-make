@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "turnRate",
+      "label": "舵向灵敏度",
+      "type": "number",
+      "unit": "rad/s",
+      "min": 1.8,
+      "max": 4.8,
+      "step": 0.1,
+      "defaultValue": 3.1,
+      "category": "feel"
+    },
+    {
+      "key": "turnDamping",
+      "label": "舵向阻尼",
+      "type": "number",
+      "min": 0.72,
+      "max": 0.96,
+      "step": 0.02,
+      "defaultValue": 0.84,
+      "category": "feel"
+    },
+    {
+      "key": "cruiseSpeed",
+      "label": "巡航船速",
+      "type": "number",
+      "unit": "px/s",
+      "min": 150,
+      "max": 340,
+      "step": 10,
+      "defaultValue": 230,
+      "category": "feel"
+    },
+    {
+      "key": "boostMultiplier",
+      "label": "尾浪冲刺倍率",
+      "type": "number",
+      "unit": "x",
+      "min": 1.25,
+      "max": 2.2,
+      "step": 0.05,
+      "defaultValue": 1.65,
+      "category": "feel"
+    },
+    {
+      "key": "boostDurationMs",
+      "label": "冲刺持续时间",
+      "type": "number",
+      "unit": "ms",
+      "min": 400,
+      "max": 1800,
+      "step": 50,
+      "defaultValue": 900,
+      "category": "feel"
+    },
+    {
+      "key": "headwindStrength",
+      "label": "捷径逆风强度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 20,
+      "max": 140,
+      "step": 5,
+      "defaultValue": 75,
+      "category": "difficulty"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头震动与闪动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "turnRate": 3.1,
+    "turnDamping": 0.84,
+    "cruiseSpeed": 230,
+    "boostMultiplier": 1.65,
+    "boostDurationMs": 900,
+    "headwindStrength": 75,
+    "reducedMotion": false
+  }
+}

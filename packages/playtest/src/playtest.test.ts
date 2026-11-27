@@ -1,0 +1,590 @@
+import { createServer } from "node:http";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  evaluatePromotionGate,
+  type BuiltArtifact,
+  type PlaytestProfile,
+} from "@pressmake/protocol";
+import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import {
+  PlaywrightPlaytestRunner,
+  startSealedArtifactServer,
+  verifyAdoptedAssetRendered,
+} from "./index.js";
+
+function makeMiniHtmlGame(opts: {
+  includeHook: boolean;
+  breakRestart?: boolean;
+  restartMutatesSeed?: boolean;
+  restartReturnsToMenu?: boolean;
+  disconnectControls?: boolean;
+  autoAccelerateAtTick?: number;
+  speedUpAfterRestart?: boolean;
+  omitBoostAndUpgrades?: boolean;
+  omitUpgradeTicksRange?: [number, number];
+  nullSnapshotTicksRange?: [number, number];
+  emptyObjectTicksRange?: [number, number];
+  disableStartButton?: boolean;
+  externalBeacon?: boolean;
+  externalWsPort?: number;
+  workerExternalPort?: number;
+  ignoreSeedZero?: boolean;
+}): string {
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #163d52; color: #fff; font-family: sans-serif; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #btn-start, #btn-hud-restart, #touch-boost, #touch-right { position: fixed; z-index: 10; padding: 12px 18px; }
+    #btn-start { left: 20px; top: 20px; }
+    #btn-hud-restart { right: 20px; top: 20px; }
+    #touch-right { left: 20px; bottom: 20px; }
+    #touch-boost { right: 20px; bottom: 20px; }
+  </style>
+</head>
+<body>
+  <canvas id="c" width="640" height="360"></canvas>
+  <button id="btn-start"${opts.disableStartButton ? " disabled" : ""}>Start</button>
+  <button id="btn-hud-restart" hidden>Restart</button>
+  <button id="touch-right" hidden>Right</button>
+  <button id="touch-boost" hidden>Boost</button>
+  <script>
+    ${opts.externalBeacon ? 'fetch("https://example.invalid/leak").catch(() => {});' : ""}
+    ${opts.externalWsPort ? `try { new WebSocket("ws://127.0.0.1:${opts.externalWsPort}/"); } catch {}` : ""}
+    ${
+      opts.workerExternalPort
+        ? `try { new Worker("/assets/worker.js"); } catch {} try { navigator.sendBeacon("http://127.0.0.1:${opts.workerExternalPort}/beacon", "x"); } catch {}`
+        : ""
+    }
+    const qs = new URLSearchParams(window.location.search);
+    const rawSeed = qs.get("seed");
+    const initialSeed = ${
+      opts.ignoreSeedZero
+        ? 'Number.parseInt(rawSeed ?? "42", 10) || 42'
+        : 'rawSeed !== null && /^-?\\d+$/.test(rawSeed) ? Number.parseInt(rawSeed, 10) : 42'
+    };
+    const requestedScene = qs.get("scene");
+    if (requestedScene !== null && requestedScene !== "cove-main") {
+      throw new Error("Unknown scene: " + requestedScene);
+    }
+
+    const state = {
+      phase: "menu",
+      tick: 0,
+      seed: initialSeed,
+      sceneId: "cove-main",
+      score: 0,
+      hull: 3,
+      maxHull: 3,
+      ringsPassed: 0,
+      upgradeCount: 0,
+      boostCharge: 1,
+      playerX: 200,
+      playerY: 400,
+      recentEvents: [],
+    };
+    const input = { right: false, boost: false };
+    const btnStart = document.getElementById("btn-start");
+    const btnRestart = document.getElementById("btn-hud-restart");
+    const btnRight = document.getElementById("touch-right");
+    const btnBoost = document.getElementById("touch-boost");
+
+    btnStart.addEventListener("click", () => {
+      state.phase = "playing";
+      btnStart.hidden = true;
+      btnRestart.hidden = false;
+      btnRight.hidden = false;
+      btnBoost.hidden = false;
+    });
+
+    let restartCount = 0;
+    btnRestart.addEventListener("click", () => {
+      restartCount += 1;
+      ${
+        opts.breakRestart
+          ? "state.phase = 'playing';"
+          : `state.phase = ${opts.restartReturnsToMenu ? "'menu'" : "'playing'"}; state.tick = 0; state.score = 0; state.hull = 3; state.ringsPassed = 0; state.upgradeCount = 0; state.boostCharge = 1; state.playerX = 200; state.playerY = 400; state.recentEvents = ['game_restart']; ${opts.restartMutatesSeed ? "state.seed = state.seed + 1;" : ""} ${opts.restartReturnsToMenu ? "btnStart.hidden = false; btnRestart.hidden = true;" : ""}`
+      }
+    });
+
+    ${
+      opts.disconnectControls
+        ? "// Disconnected keyboard & touch controls!"
+        : `
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "ArrowRight") { e.preventDefault(); input.right = true; }
+      if (e.code === "Space") { e.preventDefault(); input.boost = true; }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "ArrowRight") input.right = false;
+      if (e.code === "Space") input.boost = false;
+    });
+    btnRight.addEventListener("pointerdown", (e) => { e.preventDefault(); input.right = true; });
+    btnRight.addEventListener("pointerup", (e) => { e.preventDefault(); input.right = false; });
+    btnBoost.addEventListener("pointerdown", (e) => { e.preventDefault(); input.boost = true; });
+    btnBoost.addEventListener("pointerup", (e) => { e.preventDefault(); input.boost = false; });
+    `
+    }
+
+    function loop() {
+      if (state.phase === "playing") {
+        state.tick += 1;
+        let speedY = ${opts.autoAccelerateAtTick ? `state.tick >= ${opts.autoAccelerateAtTick} ? 9.5 : 2.5` : "2.5"};
+        ${opts.speedUpAfterRestart ? "if (restartCount > 0) speedY += 4.5;" : ""}
+        if (input.boost && state.boostCharge >= 0.45) {
+          state.boostCharge = Math.max(0, state.boostCharge - 0.55);
+          state.recentEvents.push("boost");
+          speedY = 5.5;
+        }
+        state.playerY -= speedY;
+        if (input.right) state.playerX += 3.2;
+        if (state.tick >= 20) state.score = 100;
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+
+    ${
+      opts.includeHook
+        ? `window.__PRESSMAKE__ = {
+            schemaVersion: 1,
+            getSnapshot() {
+              ${
+                opts.nullSnapshotTicksRange
+                  ? `if (state.phase === "playing" && state.tick >= ${opts.nullSnapshotTicksRange[0]} && state.tick <= ${opts.nullSnapshotTicksRange[1]}) return null;`
+                  : ""
+              }
+              ${
+                opts.emptyObjectTicksRange
+                  ? `if (state.phase === "playing" && state.tick >= ${opts.emptyObjectTicksRange[0]} && state.tick <= ${opts.emptyObjectTicksRange[1]}) return {};`
+                  : ""
+              }
+              const metrics = {
+                score: state.score,
+                hull: state.hull,
+                maxHull: state.maxHull,
+                ringsPassed: state.ringsPassed,
+                playerX: Math.round(state.playerX * 10) / 10,
+                playerY: Math.round(state.playerY * 10) / 10,
+                ${opts.omitBoostAndUpgrades ? "" : "boostCharge: Math.round(state.boostCharge * 100) / 100,"}
+                ${
+                  opts.omitBoostAndUpgrades
+                    ? ""
+                    : opts.omitUpgradeTicksRange
+                      ? `...(state.tick >= ${opts.omitUpgradeTicksRange[0]} && state.tick <= ${opts.omitUpgradeTicksRange[1]} ? {} : { upgradeCount: state.upgradeCount }),`
+                      : "upgradeCount: state.upgradeCount,"
+                }
+              };
+              return {
+                schemaVersion: 1,
+                phase: state.phase,
+                sceneId: state.sceneId,
+                tick: state.tick,
+                seed: state.seed,
+                metrics,
+                recentEvents: [...state.recentEvents],
+                objects: [],
+              };
+            },
+          };`
+        : ""
+    }
+  </script>
+</body>
+</html>`;
+}
+
+async function buildArtifactFromHtml(
+  dir: string,
+  html: string,
+  extraAssets?: Record<string, { content: string; contentType: string }>,
+): Promise<BuiltArtifact> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "index.html"), html, "utf8");
+  const files = [
+    {
+      path: "index.html",
+      bytes: Buffer.byteLength(html, "utf8"),
+      sha256Hex: sha256Hex(html),
+      contentType: "text/html; charset=utf-8",
+    },
+  ];
+  let totalBytes = files[0]!.bytes;
+  if (extraAssets) {
+    for (const [rel, spec] of Object.entries(extraAssets)) {
+      const full = path.join(dir, rel);
+      await mkdir(path.dirname(full), { recursive: true });
+      await writeFile(full, spec.content, "utf8");
+      const bytes = Buffer.byteLength(spec.content, "utf8");
+      totalBytes += bytes;
+      files.push({
+        path: rel,
+        bytes,
+        sha256Hex: sha256Hex(spec.content),
+        contentType: spec.contentType,
+      });
+    }
+  }
+  const hashed = normalizeAndHashManifest({
+    schemaVersion: 1,
+    engineId: "phaser-2d",
+    entry: "index.html",
+    servingProfile: "standard-static",
+    files,
+    totalBytes,
+  });
+  return {
+    manifest: hashed.canonicalManifest,
+    artifactDigestHex: hashed.artifactDigestHex,
+    artifactDigestLabel: hashed.artifactDigestLabel,
+    outDir: dir,
+    durationMs: 10,
+    warnings: [],
+  };
+}
+
+const DUAL_PROFILE: PlaytestProfile = {
+  engineId: "phaser-2d",
+  viewports: [
+    { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+    { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+  ],
+  bootTimeoutMs: 10_000,
+  requiresWebGL: false,
+  requiresPressMakeHook: true,
+  allowSmokePromotion: false,
+  mandatoryAssertions: [
+    "boot_no_errors",
+    "seed_and_scene_bound",
+    "start_transitions_to_playing",
+    "real_input_moves_player",
+    "restart_resets_state_cleanly",
+    "no_horizontal_overflow",
+  ],
+  defaultSeed: 0,
+  defaultSceneId: "cove-main",
+};
+
+describe("@pressmake/playtest — exact same-tick differential, WS egress block, mandatory telemetry & structured UI failure", () => {
+  let tmpRoot: string;
+
+  beforeEach(async () => {
+    tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-playtest-"));
+  });
+
+  afterEach(async () => {
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("passes dual-viewport same-tick differential + native touch + seed=0 and writes PNG frames", async () => {
+    const artifact = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-good"),
+      makeMiniHtmlGame({ includeHook: true }),
+    );
+
+    const runner = new PlaywrightPlaytestRunner();
+    const evidence = await runner.run({
+      artifact,
+      profile: DUAL_PROFILE,
+      seed: 0,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-good"),
+    });
+
+    expect(evidence.pageErrors).toEqual([]);
+    expect(evidence.consoleErrors).toEqual([]);
+    expect(evidence.assertions.filter((a) => !a.passed)).toEqual([]);
+    expect(evidence.promotable).toBe(true);
+    expect(evidence.verificationLevel).toBe("gameplay_verified");
+    expect(evidence.environments).toHaveLength(2);
+    expect(evidence.contactSheetPaths.length).toBe(8);
+    for (const framePath of evidence.contactSheetPaths) {
+      expect((await stat(framePath)).size).toBeGreaterThan(100);
+    }
+
+    const gate = evaluatePromotionGate(evidence, DUAL_PROFILE, {
+      artifactDigestHex: artifact.artifactDigestHex,
+      testSuiteVersion: runner.suiteVersion,
+      seed: 0,
+      startSceneId: "cove-main",
+    });
+    expect(gate).toEqual({ promotable: true, reasons: [] });
+  }, 45_000);
+
+  it("catches fixed-tick auto-acceleration without controls, missing boost/upgrade metrics, external WebSocket handshake, and disabled Start button", async () => {
+    const runner = new PlaywrightPlaytestRunner();
+
+    // Fault 1 (P0-2): Disconnected controls WITH fixed-tick auto-acceleration at tick 18 MUST STILL FAIL!
+    const autoAccelArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-auto-accel"),
+      makeMiniHtmlGame({ includeHook: true, disconnectControls: true, autoAccelerateAtTick: 18 }),
+    );
+    const autoAccelEv = await runner.run({
+      artifact: autoAccelArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-auto-accel"),
+    });
+    expect(autoAccelEv.promotable).toBe(false);
+    expect(
+      autoAccelEv.assertions.filter((a) => a.id === "real_input_moves_player" && !a.passed),
+    ).toHaveLength(2);
+
+    // Fault 2 (P0-2): Missing boostCharge/upgradeCount fails telemetry assertions!
+    const omitMetricsArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-omit-metrics"),
+      makeMiniHtmlGame({ includeHook: true, omitBoostAndUpgrades: true }),
+    );
+    const omitMetricsEv = await runner.run({
+      artifact: omitMetricsArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-omit-metrics"),
+    });
+    expect(omitMetricsEv.promotable).toBe(false);
+    expect(
+      omitMetricsEv.assertions.some((a) => a.id === "restart_resets_state_cleanly" && !a.passed),
+    ).toBe(true);
+
+    // Fault 3 (P0-4): External WebSocket listener on another port MUST receive ZERO handshakes!
+    let wsUpgradesReceived = 0;
+    const wsTrap = createServer();
+    wsTrap.on("upgrade", () => {
+      wsUpgradesReceived++;
+    });
+    await new Promise<void>((r) => wsTrap.listen(0, "127.0.0.1", () => r()));
+    const trapAddr = wsTrap.address();
+    const trapPort = typeof trapAddr === "object" && trapAddr ? trapAddr.port : 0;
+    try {
+      const wsArt = await buildArtifactFromHtml(
+        path.join(tmpRoot, "art-ws-egress"),
+        makeMiniHtmlGame({ includeHook: true, externalWsPort: trapPort }),
+      );
+      const wsEv = await runner.run({
+        artifact: wsArt,
+        profile: DUAL_PROFILE,
+        seed: 42,
+        startSceneId: "cove-main",
+        evidenceOutputDir: path.join(tmpRoot, "ev-ws-egress"),
+      });
+      expect(wsUpgradesReceived).toBe(0);
+      expect(wsEv.promotable).toBe(false);
+    } finally {
+      await new Promise<void>((r) => wsTrap.close(() => r()));
+    }
+
+    // Fault 4 (P2-1): Disabled #btn-start returns structured failed PlaytestEvidence (NOT uncaught TimeoutError!)
+    const disabledBtnArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-disabled-start"),
+      makeMiniHtmlGame({ includeHook: true, disableStartButton: true }),
+    );
+    const disabledEv = await runner.run({
+      artifact: disabledBtnArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-disabled-start"),
+    });
+    expect(disabledEv.promotable).toBe(false);
+    expect(disabledEv.verificationLevel).toBe("failed");
+    expect(
+      disabledEv.assertions.filter((a) => a.id === "start_transitions_to_playing" && !a.passed),
+    ).toHaveLength(2);
+
+    // Fault 5 (P0-1): Disconnected controls with faster auto-cruise AFTER Restart MUST STILL FAIL!
+    const restartSpeedArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-restart-speed"),
+      makeMiniHtmlGame({ includeHook: true, disconnectControls: true, speedUpAfterRestart: true }),
+    );
+    const restartSpeedEv = await runner.run({
+      artifact: restartSpeedArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-restart-speed"),
+    });
+    expect(restartSpeedEv.promotable).toBe(false);
+    expect(
+      restartSpeedEv.assertions.filter((a) => a.id === "real_input_moves_player" && !a.passed),
+    ).toHaveLength(2);
+
+    // Fault 6 (P1-2): Intermittent missing `upgradeCount` ONLY on ticks 12..16 MUST NOT be silently dropped!
+    const intermittentArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-intermittent-metrics"),
+      makeMiniHtmlGame({ includeHook: true, omitUpgradeTicksRange: [12, 16] }),
+    );
+    const intermittentEv = await runner.run({
+      artifact: intermittentArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-intermittent-metrics"),
+    });
+    expect(intermittentEv.promotable).toBe(false);
+    expect(
+      intermittentEv.assertions.filter((a) => a.id === "real_input_moves_player" && !a.passed),
+    ).toHaveLength(2);
+
+    // Fault 7 (P0-4): Dedicated Worker external fetch/WS + sendBeacon blocked AND JS asset serves strict CSP!
+    let trapHttpHits = 0;
+    let trapWsUpgrades = 0;
+    const egressTrap = createServer((_req, res) => {
+      trapHttpHits++;
+      res.writeHead(200);
+      res.end("leaked");
+    });
+    egressTrap.on("upgrade", () => {
+      trapWsUpgrades++;
+    });
+    await new Promise<void>((r) => egressTrap.listen(0, "127.0.0.1", () => r()));
+    const egressAddr = egressTrap.address();
+    const egressPort = typeof egressAddr === "object" && egressAddr ? egressAddr.port : 0;
+    try {
+      const workerCode = `
+        try { fetch("http://127.0.0.1:${egressPort}/worker-fetch").catch(() => {}); } catch {}
+        try { new WebSocket("ws://127.0.0.1:${egressPort}/worker-ws"); } catch {}
+      `;
+      const workerArt = await buildArtifactFromHtml(
+        path.join(tmpRoot, "art-worker-egress"),
+        makeMiniHtmlGame({ includeHook: true, workerExternalPort: egressPort }),
+        {
+          "assets/worker.js": {
+            content: workerCode,
+            contentType: "application/javascript; charset=utf-8",
+          },
+        },
+      );
+      // Verify server sends CSP on JS worker script responses too (NOT HTML-only!)
+      const srv = await startSealedArtifactServer(workerArt);
+      try {
+        const jsResp = await fetch(`${srv.baseUrl}/assets/worker.js`);
+        expect(jsResp.status).toBe(200);
+        expect(jsResp.headers.get("content-security-policy")).toContain("connect-src 'self'");
+      } finally {
+        await srv.close();
+      }
+
+      const workerEv = await runner.run({
+        artifact: workerArt,
+        profile: DUAL_PROFILE,
+        seed: 42,
+        startSceneId: "cove-main",
+        evidenceOutputDir: path.join(tmpRoot, "ev-worker-egress"),
+      });
+      expect(trapHttpHits).toBe(0);
+      expect(trapWsUpgrades).toBe(0);
+      expect(workerEv.promotable).toBe(false);
+    } finally {
+      await new Promise<void>((r) => egressTrap.close(() => r()));
+    }
+
+    // Fault 8 (P0-1): Restart mutating seed (42 -> 43) MUST FAIL restart_resets_state_cleanly on both viewports!
+    const seedDriftArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-seed-drift"),
+      makeMiniHtmlGame({ includeHook: true, restartMutatesSeed: true }),
+    );
+    const seedDriftEv = await runner.run({
+      artifact: seedDriftArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-seed-drift"),
+    });
+    expect(seedDriftEv.promotable).toBe(false);
+    expect(
+      seedDriftEv.assertions.filter((a) => a.id === "restart_resets_state_cleanly" && !a.passed),
+    ).toHaveLength(2);
+
+    // Fault 9 (P0-1): Restart returning to menu WITH leaked speed after re-Start MUST STILL BE CAUGHT!
+    const menuRestartLeakArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-menu-restart-leak"),
+      makeMiniHtmlGame({ includeHook: true, restartReturnsToMenu: true, speedUpAfterRestart: true }),
+    );
+    const menuRestartLeakEv = await runner.run({
+      artifact: menuRestartLeakArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-menu-restart-leak"),
+    });
+    expect(menuRestartLeakEv.promotable).toBe(false);
+    expect(
+      menuRestartLeakEv.assertions.filter((a) => a.id === "restart_resets_state_cleanly" && !a.passed),
+    ).toHaveLength(2);
+
+    // Fault 10 (P1-2): Whole-frame getSnapshot() === null on ticks 12..16 MUST NOT be silently skipped!
+    const nullFrameArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-null-frames"),
+      makeMiniHtmlGame({ includeHook: true, nullSnapshotTicksRange: [12, 16] }),
+    );
+    const nullFrameEv = await runner.run({
+      artifact: nullFrameArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-null-frames"),
+    });
+    expect(nullFrameEv.promotable).toBe(false);
+
+    // Fault 11 (P1-6): verifyAdoptedAssetRendered rejects missing target screenBounds even if unrelated corner has matching RGB!
+    const fakeDecoyHtml = `<!doctype html><html><body style="margin:0;background:#163d52">
+      <div style="position:fixed;top:0;right:0;width:120px;height:120px;background:rgb(224,92,66)"></div>
+      <button id="btn-start">Start</button>
+      <script>
+        window.__PRESSMAKE__ = {
+          schemaVersion: 1,
+          getSnapshot() {
+            return {
+              schemaVersion: 1, phase: "playing", sceneId: "cove-main", tick: 5, seed: 42,
+              metrics: { heroTextureLoaded: true, heroAssetHash: "${sha256Hex("x")}" },
+              recentEvents: [], objects: [],
+            };
+          }
+        };
+      </script></body></html>`;
+    const decoyArt = await buildArtifactFromHtml(path.join(tmpRoot, "art-decoy"), fakeDecoyHtml);
+    const decoyCheck = await verifyAdoptedAssetRendered({
+      artifact: decoyArt,
+      assetRelPath: "assets/hero-boat.png",
+      expectedSha256: sha256Hex("x"),
+      expectedRgb: [224, 92, 66],
+      targetObjectId: "hero-sailboat",
+    });
+    expect(decoyCheck.ok).toBe(false);
+    expect(decoyCheck.error).toMatch(/screenBounds/);
+
+    // Fault 11b (P1-6): Empty targetObjectId "" MUST also be rejected (NEVER falls back to full-screen scan!)
+    const emptyTargetCheck = await verifyAdoptedAssetRendered({
+      artifact: decoyArt,
+      assetRelPath: "assets/hero-boat.png",
+      expectedSha256: sha256Hex("x"),
+      expectedRgb: [224, 92, 66],
+      targetObjectId: "",
+    });
+    expect(emptyTargetCheck.ok).toBe(false);
+    expect(emptyTargetCheck.error).toMatch(/non-empty/);
+
+    // Fault 12 (P1-2): Returning empty `{}` (missing phase & tick) on ticks 12..16 MUST fail both viewports!
+    const emptyObjArt = await buildArtifactFromHtml(
+      path.join(tmpRoot, "art-empty-obj-frames"),
+      makeMiniHtmlGame({ includeHook: true, emptyObjectTicksRange: [12, 16] }),
+    );
+    const emptyObjEv = await runner.run({
+      artifact: emptyObjArt,
+      profile: DUAL_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-empty-obj-frames"),
+    });
+    expect(emptyObjEv.promotable).toBe(false);
+  }, 240_000);
+});

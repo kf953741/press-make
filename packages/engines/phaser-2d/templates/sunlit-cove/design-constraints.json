@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Sunlit Cove",
+  "engineId": "phaser-2d",
+  "coreFantasy": "Glide a cozy lantern sailboat across a golden-hour harbor, weaving through glowing lighthouse rings and tight wind-swept shortcuts.",
+  "coreLoop": "Sail through cove rings -> choose Safe Channel vs risky 2x Headwind Shortcut -> pick Nimble Rudder or Long Wake Boost upgrade -> thread final reef channel to Lighthouse Beacon",
+  "keyChoices": [
+    "Beat 2 route fork: wide calm Safe Channel (1x score) vs narrow rock-lined Headwind Shortcut (2x score + boost refill)",
+    "Beat 3 mid-run upgrade: Nimble Rudder (+35% turn agility) vs Long Wake Boost (+50% boost duration & headwind surge)"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-steering-feel",
+      "statement": "Preserve responsive drift sailing with smooth velocity carry and distinct Wake Boost surge.",
+      "lockedAtRevision": 1,
+      "category": "feel"
+    },
+    {
+      "id": "lock-route-meaningful-choice",
+      "statement": "Keep both Safe Channel and Headwind Shortcut clearly readable with genuine risk/reward contrast.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    },
+    {
+      "id": "lock-golden-hour-palette",
+      "statement": "Maintain warm golden-hour sunset contrast over deep teal water so active yellow rings and dark reefs read at a glance.",
+      "lockedAtRevision": 1,
+      "category": "visual"
+    },
+    {
+      "id": "lock-clean-restart",
+      "statement": "Restart must reset hull health, score, rings, upgrades, and player position cleanly with zero leaked timers.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#2E3B6E", "#F1AE75", "#1F556D", "#FFD43B", "#D95B4B"],
+    "camera": "Top-down follow camera with gentle velocity look-ahead and reduced-motion option",
+    "readabilityHierarchy": [
+      "Hero sailboat & bow lantern",
+      "Active golden rings & lighthouse beacon",
+      "Dark rock reefs & wind current streaks",
+      "Coastal islands & golden water reflections"
+    ],
+    "uiSafeZones": "Keep center 75% playfield unobstructed; compact HUD only in top corners; touch controls pinned to lower corners on mobile.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Warm coastal pentatonic chimes, breezy boost whoosh, crisp near-miss shimmer",
+    "eventCues": [
+      "objective_hit",
+      "boost",
+      "near_miss",
+      "upgrade_selected",
+      "hazard_hit",
+      "run_clear",
+      "run_fail"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

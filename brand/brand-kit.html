@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Press Make Brand Kit</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    color: var(--foreground);
+    line-height: 1.45;
+  }
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 12px);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .label {
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+  }
+  .banner-wrap {
+    width: 100%;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .banner-wrap img, .banner-wrap svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  .surface {
+    border-radius: 10px;
+    padding: 20px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    min-height: 98px;
+  }
+  .surface.dark {
+    background: #0D0F14;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .surface.light {
+    background: #F7F8FA;
+    border: 1px solid rgba(15,23,42,0.08);
+  }
+  .surface-tag {
+    position: absolute;
+    top: 7px;
+    left: 10px;
+    font-family: var(--font-mono, monospace);
+    font-size: 10px;
+    opacity: 0.45;
+    text-transform: uppercase;
+  }
+  .surface.dark .surface-tag { color: #FFF; }
+  .surface.light .surface-tag { color: #111; }
+  .surface img {
+    height: 54px;
+    width: auto;
+    display: block;
+  }
+  .icon-row {
+    display: grid;
+    grid-template-columns: 1.4fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 560px) {
+    .icon-row { grid-template-columns: 1fr; }
+  }
+  .scale-box {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-around;
+    gap: 10px;
+    padding: 14px 12px;
+    border-radius: 10px;
+    background: var(--secondary);
+  }
+  .scale-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .scale-item span {
+    font-family: var(--font-mono, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+  }
+  .swatches {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  @media (max-width: 560px) {
+    .swatches { grid-template-columns: repeat(2, 1fr); }
+  }
+  .swatch {
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .swatch-color {
+    height: 40px;
+  }
+  .swatch-meta {
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .swatch-name {
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+  .swatch-hex {
+    font-family: var(--font-mono, monospace);
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+  }
+</style>
+</head>
+<body>
+<div class="stack">
+
+  <!-- GitHub / Social Banner -->
+  <section class="card">
+    <div class="label">GitHub README / 社交封面 Banner (1200 × 400)</div>
+    <div class="banner-wrap">
+      <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-banner.svg" alt="Press Make Banner" />
+    </div>
+  </section>
+
+  <!-- Dark / Light Lockups -->
+  <section class="card">
+    <div class="label">横版标准组合（深底 / 浅底自适应）</div>
+    <div class="grid-2">
+      <div class="surface dark">
+        <span class="surface-tag">Dark UI</span>
+        <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-lockup-dark.svg" alt="Press Make Dark Lockup" />
+      </div>
+      <div class="surface light">
+        <span class="surface-tag">Light UI</span>
+        <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-lockup-light.svg" alt="Press Make Light Lockup" />
+      </div>
+    </div>
+  </section>
+
+  <!-- App Icon / Favicon / Mono & Color Tokens -->
+  <section class="card">
+    <div class="icon-row">
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <div class="label">全尺寸图标实测（精细主标 + 专用 Favicon）</div>
+        <div class="scale-box">
+          <div class="scale-item">
+            <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-icon.svg" width="64" height="64" alt="64px" />
+            <span>64px Dock</span>
+          </div>
+          <div class="scale-item">
+            <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-icon.svg" width="36" height="36" alt="36px" />
+            <span>36px Avatar</span>
+          </div>
+          <div class="scale-item">
+            <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-favicon.svg" width="24" height="24" alt="24px" />
+            <span>24px</span>
+          </div>
+          <div class="scale-item">
+            <img src="/Users/kf/.t3/scratch/2026-11-26-https-github-com-whitetowerai-ohmygame-3d60d179/brand/press-make/pressmake-favicon.svg" width="16" height="16" alt="16px" />
+            <span>16px Tab</span>
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <div class="label">单色标（贴纸 / CLI / 徽章）</div>
+        <div class="scale-box" style="height:100%;align-items:center;">
+          <div class="scale-item">
+            <div style="width:52px;height:52px;border-radius:12px;background:#14151A;color:#F8FAFC;display:flex;align-items:center;justify-content:center;">
+              <svg width="36" height="36" viewBox="0 0 128 128" fill="none">
+                <g transform="rotate(-14 64 64)">
+                  <rect x="12" y="36" width="104" height="56" rx="28" stroke="currentColor" stroke-width="10"/>
+                  <path d="M37 51.5C37 49.6 39 48.5 40.6 49.5L56.4 59.5C57.9 60.4 57.9 62.6 56.4 63.5L40.6 73.5C39 74.5 37 73.4 37 71.5V51.5Z" fill="currentColor"/>
+                  <rect x="77" y="49" width="8" height="28" rx="2.5" fill="currentColor"/>
+                  <rect x="67" y="59" width="28" height="8" rx="2.5" fill="currentColor"/>
+                </g>
+              </svg>
+            </div>
+            <span>反白单色</span>
+          </div>
+          <div class="scale-item">
+            <div style="width:52px;height:52px;border-radius:12px;background:#F5F6F8;color:#14151A;border:1px solid rgba(0,0,0,0.08);display:flex;align-items:center;justify-content:center;">
+              <svg width="36" height="36" viewBox="0 0 128 128" fill="none">
+                <g transform="rotate(-14 64 64)">
+                  <rect x="12" y="36" width="104" height="56" rx="28" stroke="currentColor" stroke-width="10"/>
+                  <path d="M37 51.5C37 49.6 39 48.5 40.6 49.5L56.4 59.5C57.9 60.4 57.9 62.6 56.4 63.5L40.6 73.5C39 74.5 37 73.4 37 71.5V51.5Z" fill="currentColor"/>
+                  <rect x="77" y="49" width="8" height="28" rx="2.5" fill="currentColor"/>
+                  <rect x="67" y="59" width="28" height="8" rx="2.5" fill="currentColor"/>
+                </g>
+              </svg>
+            </div>
+            <span>墨黑单色</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="label" style="margin-top:4px;">品牌色板（Brand Tokens）</div>
+    <div class="swatches">
+      <div class="swatch">
+        <div class="swatch-color" style="background:#FFD43B;"></div>
+        <div class="swatch-meta"><span class="swatch-name">Arcade Yellow</span><span class="swatch-hex">#FFD43B</span></div>
+      </div>
+      <div class="swatch">
+        <div class="swatch-color" style="background:#14151A;"></div>
+        <div class="swatch-meta"><span class="swatch-name">Console Ink</span><span class="swatch-hex">#14151A</span></div>
+      </div>
+      <div class="swatch">
+        <div class="swatch-color" style="background:#FF5333;"></div>
+        <div class="swatch-meta"><span class="swatch-name">Make Coral</span><span class="swatch-hex">#FF5333</span></div>
+      </div>
+      <div class="swatch">
+        <div class="swatch-color" style="background:#FFF6B8;"></div>
+        <div class="swatch-meta"><span class="swatch-name">Highlight Cream</span><span class="swatch-hex">#FFF6B8</span></div>
+      </div>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>
