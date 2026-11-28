@@ -364,11 +364,21 @@ export class LocalCasStore {
     leaf: "file" | "directory",
     allowMissing = false,
   ): Promise<string> {
-    const rel = path.relative(this.storeRoot, target);
-    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    const canonicalRoot = this.canonicalStoreRoot ?? this.storeRoot;
+    const relativeChild = (root: string): string | undefined => {
+      const rel = path.relative(root, target);
+      if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        return undefined;
+      }
+      return rel;
+    };
+    // Paths from directory fields use the configured root. Children of checked paths are
+    // already real paths, which differ on macOS under /var/folders and /var/tmp.
+    const rel = relativeChild(canonicalRoot) ?? relativeChild(this.storeRoot);
+    if (!rel) {
       throw new SandboxViolationError(`Path escapes CAS store root: ${target}`);
     }
-    const canonical = path.join(this.canonicalStoreRoot ?? this.storeRoot, rel);
+    const canonical = path.join(canonicalRoot, rel);
     await assertNoSymlinkPath(canonical, { leaf, allowMissing });
     return canonical;
   }
@@ -981,6 +991,13 @@ export class LocalCasStore {
   async hasSealedArtifact(artifactDigestHex: string): Promise<boolean> {
     if (!isValidSha256Hex(artifactDigestHex)) return false;
     return this.exists(path.join(this.artifactsDir, artifactDigestHex, "sealed.json"));
+  }
+
+  /** A damaged artifact directory may still be repaired from its manifest and blobs. */
+  async hasCachedArtifact(artifactDigestHex: string): Promise<boolean> {
+    if (!isValidSha256Hex(artifactDigestHex)) return false;
+    const dir = await this.checkStorePath(path.join(this.artifactsDir, artifactDigestHex), "directory", true);
+    return this.exists(dir);
   }
 
   /**

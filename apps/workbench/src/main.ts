@@ -13,6 +13,7 @@ import {
   shouldSubmitComposerKeydown,
   type BridgeMode,
 } from "./bridge-client.js";
+import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
 import type {
@@ -37,6 +38,7 @@ type SettingsModalTab = AiEngineMode | "godot-4";
 
 const desktop = window.pressmakeDesktop;
 const stage = new SingleStageController();
+const requestGodotStatus = createGodotStatusRequestGate();
 
 interface StreamNote {
   id: string;
@@ -1317,19 +1319,33 @@ function renderGodotUi(): void {
 
 async function refreshGodotStatus(overridePath?: string): Promise<GodotEnvironmentStatus | null> {
   try {
-    const st = await desktop.probeGodotStatus(
-      overridePath !== undefined ? { godotPath: overridePath } : undefined,
+    return await requestGodotStatus(
+      async () => {
+        const [status, installStatus] = await Promise.all([
+          desktop.probeGodotStatus(overridePath !== undefined ? { godotPath: overridePath } : undefined),
+          desktop.getGodotTemplateInstallStatus().catch(() => null),
+        ]);
+        return { ...status, installStatus };
+      },
+      ({ installStatus, ...status }) => {
+        state.godotStatus = status;
+        if (overridePath === undefined && document.activeElement !== dom.inpGodotPath) {
+          dom.inpGodotPath.value = status.configuredPath;
+        }
+        if (installStatus) state.godotInstall = installStatus;
+        renderGodotUi();
+      },
     );
-    state.godotStatus = st;
-    if (overridePath === undefined && document.activeElement !== dom.inpGodotPath) {
-      dom.inpGodotPath.value = st.configuredPath ?? "";
-    }
-    state.godotInstall = await desktop.getGodotTemplateInstallStatus().catch(() => state.godotInstall);
-    renderGodotUi();
-    return st;
   } catch {
     return null;
   }
+}
+
+function saveGodotPath(godotPath: string): Promise<GodotEnvironmentStatus | null> {
+  return requestGodotStatus(() => desktop.saveGodotPath({ godotPath }), (status) => {
+    state.godotStatus = status;
+    renderGodotUi();
+  });
 }
 
 function stopGodotInstallPolling(): void {
@@ -3576,17 +3592,15 @@ function wireEvents(): void {
     const picked = await desktop.pickGodotExecutable();
     if (!picked.canceled) {
       dom.inpGodotPath.value = picked.path;
-      const st = await desktop.saveGodotPath({ godotPath: picked.path });
-      state.godotStatus = st;
-      renderGodotUi();
+      const st = await saveGodotPath(picked.path);
+      if (!st) return;
       showToast(st.found ? `已关联 Godot ${st.version ?? ""}` : "已保存路径，但未检测到有效 Godot 4");
     }
   });
   dom.btnGodotSavePath.addEventListener("click", async () => {
     try {
-      const st = await desktop.saveGodotPath({ godotPath: dom.inpGodotPath.value.trim() });
-      state.godotStatus = st;
-      renderGodotUi();
+      const st = await saveGodotPath(dom.inpGodotPath.value.trim());
+      if (!st) return;
       showToast(st.found ? `已应用 Godot ${st.version ?? ""}` : "已更新路径配置");
     } catch (err) {
       showToast(`保存 Godot 路径失败：${err instanceof Error ? err.message : String(err)}`);
@@ -3773,9 +3787,8 @@ function wireEvents(): void {
   dom.btnAiSaveApply.addEventListener("click", async () => {
     if (state.aiModalTab === "godot-4") {
       try {
-        const st = await desktop.saveGodotPath({ godotPath: dom.inpGodotPath.value.trim() });
-        state.godotStatus = st;
-        renderGodotUi();
+        const st = await saveGodotPath(dom.inpGodotPath.value.trim());
+        if (!st) return;
         closeAiSettingsModal();
         showToast(st.found ? `已保存 Godot ${st.version ?? ""} 配置` : "已保存 Godot 路径");
       } catch (err) {

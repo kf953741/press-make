@@ -1,5 +1,5 @@
-import { constants as fsConstants } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { closeSync, fstatSync, linkSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,7 +10,7 @@ import {
   type ParsedGodotBuild,
 } from "./discovery.js";
 
-/** Single-threaded Web export templates required by Godot 4.3+ (`variant/thread_support=false`). */
+/** Single-threaded Web export templates required by Godot 4.3+ (variant/thread_support=false). */
 export const GODOT_WEB_TEMPLATE_FILES = [
   "web_nothreads_release.zip",
   "web_nothreads_debug.zip",
@@ -19,6 +19,8 @@ export const GODOT_WEB_TEMPLATE_FILES = [
 const TEMPLATE_MANIFEST_FILE = "pressmake-web-templates.json";
 const TEMPLATE_TX_JOURNAL_FILE = ".pressmake-install-tx.json";
 const TEMPLATE_LOCK_FILE = ".pressmake-install.lock";
+const TEMPLATE_TARGETS = [...GODOT_WEB_TEMPLATE_FILES, TEMPLATE_MANIFEST_FILE];
+const TEMPLATE_RUN_ID = /^[0-9a-f-]{36}$/i;
 
 interface InstalledTemplateRecord {
   sha256Hex: string;
@@ -32,17 +34,25 @@ interface TemplatePairManifest {
   installedAt: string;
 }
 
-interface TemplateTxJournal {
+interface LegacyTemplateTxJournal {
   schemaVersion: 1;
-  pid: number;
-  runId?: string;
   backups: Array<{ dest: string; backup: string }>;
   publishedWithoutBackup: string[];
   stagedTmps: string[];
 }
 
-const activeInstallFolders = new Set<string>();
-const activeInstallRunIds = new Set<string>();
+interface TemplateTxTarget {
+  dest: string;
+  tmp: string;
+  backup: string | null;
+}
+
+interface TemplateTxJournal {
+  schemaVersion: 2;
+  runId: string;
+  phase: "staging" | "publishing" | "committed";
+  targets: TemplateTxTarget[];
+}
 
 function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -58,60 +68,131 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function isTemplatesInstallActive(folder: string): Promise<boolean> {
-  const key = path.resolve(folder);
-  if (activeInstallFolders.has(key)) return true;
-  const lockPath = path.join(folder, TEMPLATE_LOCK_FILE);
-  const lockSt = await stat(lockPath).catch(() => null);
-  if (!lockSt) return false;
-  const existingRaw = await readFile(lockPath, "utf8").catch(() => "");
-  let ownerAlive = false;
+function readTemplateLock(lockPath: string): { identity: string; active: boolean } | null {
+  let fd: number;
   try {
-    const parsed = JSON.parse(existingRaw) as { pid?: number; runId?: string };
-    if (typeof parsed.runId === "string" && activeInstallRunIds.has(parsed.runId)) {
-      return true;
-    }
-    if (typeof parsed.pid === "number") {
-      ownerAlive = isPidAlive(parsed.pid);
-    }
-  } catch {
-    ownerAlive = false;
+    fd = openSync(lockPath, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
   }
-  return ownerAlive && Date.now() - lockSt.mtimeMs <= 30 * 60_000;
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    const raw = readFileSync(fd, "utf8");
+    let pid: number | undefined;
+    try {
+      const record = JSON.parse(raw) as { pid?: unknown } | null;
+      if (typeof record?.pid === "number") pid = record.pid;
+    } catch {
+      // Older installers wrote the owner record after creating the lock.
+    }
+    return {
+      identity: [stat.dev, stat.ino, stat.ctimeNs].join(":"),
+      active: pid !== undefined ? isPidAlive(pid) : Date.now() - Number(stat.mtimeMs) < 5_000,
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
-/** Caller MUST already hold `withTemplatesDirLock(folder)`! */
+function claimTemplateLock(lockPath: string, readyOwnerPath: string): void {
+  for (;;) {
+    try {
+      linkSync(readyOwnerPath, lockPath);
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    const owner = readTemplateLock(lockPath);
+    if (!owner) continue;
+    if (owner.active) {
+      throw new Error("Another Godot Web template install is currently active in " + path.dirname(lockPath));
+    }
+
+    // All contenders for this dead owner must claim the same guard before unlinking it.
+    // If a reaper dies, its guard can be reclaimed by the same protocol.
+    const guardId = sha256Hex(Buffer.from(path.basename(lockPath) + ":" + owner.identity));
+    const guardPath = path.join(path.dirname(lockPath), ".pressmake-install-reap-" + guardId);
+    claimTemplateLock(guardPath, readyOwnerPath);
+    try {
+      if (readTemplateLock(lockPath)?.identity === owner.identity) unlinkSync(lockPath);
+    } finally {
+      unlinkSync(guardPath);
+    }
+  }
+}
+
+async function exists(file: string): Promise<boolean> {
+  try {
+    await lstat(file);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+/** The directory lock excludes installers throughout recovery, including cleanup retries. */
 async function recoverInterruptedTemplateTxLocked(folder: string): Promise<void> {
   const txPath = path.join(folder, TEMPLATE_TX_JOURNAL_FILE);
-  let raw: string;
-  try {
-    raw = await readFile(txPath, "utf8");
-  } catch {
-    return;
+  const raw = await readFile(txPath, "utf8").catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (raw === null) return;
+  const journal = JSON.parse(raw) as TemplateTxJournal | LegacyTemplateTxJournal;
+  if (journal.schemaVersion === 1) {
+    // Recover journals already on disk from the previous installer.
+    const canonicalFolder = await realpath(folder);
+    const insideFolder = async (file: string, allowed: (name: string) => boolean): Promise<string> => {
+      const abs = path.resolve(file);
+      if (!allowed(path.basename(abs)) || await realpath(path.dirname(abs)) !== canonicalFolder) {
+        throw new Error("Invalid path in legacy Godot template installation journal");
+      }
+      return abs;
+    };
+    const isTarget = (name: string) => TEMPLATE_TARGETS.some((target) => target === name);
+    for (const dest of journal.publishedWithoutBackup) {
+      await rm(await insideFolder(dest, isTarget), { force: true });
+    }
+    for (const { dest, backup } of [...journal.backups].reverse()) {
+      const safeDest = await insideFolder(dest, isTarget);
+      const safeBackup = await insideFolder(backup, (name) => name.startsWith(".bak-"));
+      if (await exists(safeBackup)) await rename(safeBackup, safeDest);
+    }
+    for (const tmp of journal.stagedTmps) {
+      await rm(await insideFolder(tmp, (name) => name.startsWith(".tmp-")), { force: true });
+    }
+  } else {
+    if (
+      journal.schemaVersion !== 2 || !TEMPLATE_RUN_ID.test(journal.runId) ||
+      !["staging", "publishing", "committed"].includes(journal.phase) ||
+      journal.targets.length !== TEMPLATE_TARGETS.length ||
+      !TEMPLATE_TARGETS.every((dest, index) => {
+        const target = journal.targets[index];
+        return target?.dest === dest &&
+          target.tmp === ".tmp-" + journal.runId + "-" + dest &&
+          (target.backup === null || target.backup === ".bak-" + journal.runId + "-" + dest);
+      })
+    ) {
+      throw new Error("Invalid Godot template installation journal");
+    }
+    for (const { dest, tmp, backup } of [...journal.targets].reverse()) {
+      const backupPath = backup === null ? null : path.join(folder, backup);
+      if (journal.phase === "publishing") {
+        if (backupPath === null) {
+          await rm(path.join(folder, dest), { force: true });
+        } else if (await exists(backupPath)) {
+          await rename(backupPath, path.join(folder, dest));
+        }
+      } else if (journal.phase === "committed" && backupPath !== null) {
+        await rm(backupPath, { force: true });
+      }
+      await rm(path.join(folder, tmp), { force: true });
+    }
+    await rm(txPath + ".w-" + journal.runId, { force: true });
   }
-  try {
-    const journal = JSON.parse(raw) as Partial<TemplateTxJournal>;
-    if (typeof journal.runId === "string" && activeInstallRunIds.has(journal.runId)) {
-      return;
-    }
-    if (typeof journal.pid === "number" && journal.pid !== process.pid && isPidAlive(journal.pid)) {
-      return;
-    }
-    for (const dest of journal.publishedWithoutBackup ?? []) {
-      await rm(dest, { force: true }).catch(() => {});
-    }
-    for (const b of [...(journal.backups ?? [])].reverse()) {
-      await rm(b.dest, { force: true }).catch(() => {});
-      await rename(b.backup, b.dest).catch(() => {});
-    }
-    for (const tmp of journal.stagedTmps ?? []) {
-      await rm(tmp, { force: true }).catch(() => {});
-    }
-  } catch {
-    // ignore corrupt journal
-  } finally {
-    await rm(txPath, { force: true }).catch(() => {});
-  }
+  await rm(txPath, { force: true });
 }
 
 async function withTemplatesDirLock<T>(
@@ -119,62 +200,27 @@ async function withTemplatesDirLock<T>(
   fn: (runId: string) => Promise<T>,
   opts?: { createIfMissing?: boolean },
 ): Promise<T> {
-  const key = path.resolve(folder);
-  if (activeInstallFolders.has(key)) {
-    throw new Error(`Another Godot Web template install is currently active in "${folder}"`);
-  }
   if (opts?.createIfMissing !== false) {
     await mkdir(folder, { recursive: true });
   }
+  const canonicalFolder = await realpath(folder);
   const runId = randomUUID();
-  const lockPath = path.join(folder, TEMPLATE_LOCK_FILE);
+  const lockPath = path.join(canonicalFolder, TEMPLATE_LOCK_FILE);
+  const readyOwnerPath = lockPath + "-" + runId;
   let acquired = false;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const fh = await open(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-      try {
-        await fh.writeFile(
-          JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() }),
-          "utf8",
-        );
-      } finally {
-        await fh.close();
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const existingRaw = await readFile(lockPath, "utf8").catch(() => "");
-      const lockSt = await stat(lockPath).catch(() => null);
-      let ownerAlive = false;
-      try {
-        const parsed = JSON.parse(existingRaw) as { pid?: number; runId?: string };
-        if (typeof parsed.runId === "string" && activeInstallRunIds.has(parsed.runId)) {
-          ownerAlive = true;
-        } else if (typeof parsed.pid === "number") {
-          ownerAlive = isPidAlive(parsed.pid);
-        }
-      } catch {
-        ownerAlive = false;
-      }
-      const isStale = !ownerAlive || (lockSt ? Date.now() - lockSt.mtimeMs > 30 * 60_000 : true);
-      if (!isStale) {
-        throw new Error(`Another Godot Web template install is currently active in "${folder}"`);
-      }
-      await rm(lockPath, { force: true }).catch(() => {});
-    }
-  }
-  if (!acquired) {
-    throw new Error(`Unable to acquire Godot Web template install lock in "${folder}"`);
-  }
-  activeInstallFolders.add(key);
-  activeInstallRunIds.add(runId);
   try {
+    await writeFile(
+      readyOwnerPath,
+      JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() }),
+      { encoding: "utf8", flag: "wx", mode: 0o600 },
+    );
+    claimTemplateLock(lockPath, readyOwnerPath);
+    acquired = true;
+    await rm(readyOwnerPath, { force: true });
     return await fn(runId);
   } finally {
-    activeInstallRunIds.delete(runId);
-    activeInstallFolders.delete(key);
-    await rm(lockPath, { force: true }).catch(() => {});
+    if (acquired) await rm(lockPath, { force: true });
+    await rm(readyOwnerPath, { force: true }).catch(() => {});
   }
 }
 
@@ -241,12 +287,14 @@ export async function hasGodotWebTemplates(
 ): Promise<boolean> {
   if (!version && !opts.folder) return false;
   const folder = opts.folder?.trim() || getGodotTemplatesFolder(version!, opts);
-  // NEVER interrupt or roll back an in-progress install (same-process OR cross-process)!
-  if (await isTemplatesInstallActive(folder)) {
+  const lockPath = path.join(folder, TEMPLATE_LOCK_FILE);
+  try {
+    if (readTemplateLock(lockPath)?.active) return false;
+  } catch {
     return false;
   }
   const initialEntries = await readdir(folder).catch(() => [] as string[]);
-  if (initialEntries.includes(TEMPLATE_TX_JOURNAL_FILE)) {
+  if (initialEntries.includes(TEMPLATE_TX_JOURNAL_FILE) || initialEntries.includes(TEMPLATE_LOCK_FILE)) {
     try {
       await withTemplatesDirLock(
         folder,
@@ -293,7 +341,11 @@ export async function hasGodotWebTemplates(
       return false;
     }
   }
-  return true;
+  try {
+    return readTemplateLock(lockPath) === null;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -577,28 +629,35 @@ export async function installGodotWebTemplates(
 
   return withTemplatesDirLock(opts.folder, async (runId) => {
     await recoverInterruptedTemplateTxLocked(opts.folder);
-    const staged: Array<{ basename: string; tmp: string; dest: string; sha256Hex: string; bytes: number }> = [];
-    const backups: Array<{ dest: string; backup: string }> = [];
-    const publishedWithoutBackup: string[] = [];
+    const staged: Record<string, InstalledTemplateRecord> = {};
+    const journal: TemplateTxJournal = {
+      schemaVersion: 2,
+      runId,
+      phase: "staging",
+      targets: TEMPLATE_TARGETS.map((dest) => ({
+        dest,
+        tmp: `.tmp-${runId}-${dest}`,
+        backup: null,
+      })),
+    };
     const txPath = path.join(opts.folder, TEMPLATE_TX_JOURNAL_FILE);
-    const manifestPath = path.join(opts.folder, TEMPLATE_MANIFEST_FILE);
+    const tmpTx = `${txPath}.w-${runId}`;
+    const targetPath = (name: string) => path.join(opts.folder, name);
     const writeTxJournal = async () => {
-      const payload: TemplateTxJournal = {
-        schemaVersion: 1,
-        pid: process.pid,
-        runId,
-        backups,
-        publishedWithoutBackup,
-        stagedTmps: staged.map((s) => s.tmp),
-      };
-      const tmpTx = `${txPath}.w-${randomUUID()}`;
-      await writeFile(tmpTx, JSON.stringify(payload), "utf8");
+      const file = await open(tmpTx, "wx");
+      try {
+        await file.writeFile(JSON.stringify(journal), "utf8");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await rename(tmpTx, txPath);
     };
 
     try {
-      // Phase 1: Download, size-bounded inflate, CRC-32 verify, SHA-256 hash, and stage ALL templates!
-      for (const { basename, entry } of targets) {
+      // Record the temporary paths before any download can leave files behind.
+      await writeTxJournal();
+      for (const [index, { basename, entry }] of targets.entries()) {
         opts.signal?.throwIfAborted();
         const localHeader = await reader.read(
           entry.localHeaderOffset,
@@ -643,73 +702,55 @@ export async function installGodotWebTemplates(
           );
         }
 
-        const dest = path.join(opts.folder, basename);
-        const tmp = path.join(opts.folder, `.tmp-${randomUUID()}-${basename}`);
-        await writeFile(tmp, uncompressed);
-        staged.push({
-          basename,
-          tmp,
-          dest,
+        await writeFile(targetPath(journal.targets[index]!.tmp), uncompressed, { flag: "wx" });
+        staged[basename] = {
           sha256Hex: sha256Hex(uncompressed),
           bytes: uncompressed.byteLength,
-        });
-      }
-
-      // Phase 2: Journaled atomic pair publish with crash-recoverable rollback!
-      opts.signal?.throwIfAborted();
-      await writeTxJournal();
-      const installedFiles: string[] = [];
-      for (const item of staged) {
-        const backup = path.join(opts.folder, `.bak-${randomUUID()}-${path.basename(item.dest)}`);
-        let hadExisting = false;
-        try {
-          await rename(item.dest, backup);
-          backups.push({ dest: item.dest, backup });
-          hadExisting = true;
-          await writeTxJournal();
-        } catch (bakErr) {
-          if ((bakErr as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw bakErr;
-          }
-        }
-        await rename(item.tmp, item.dest);
-        if (!hadExisting) {
-          publishedWithoutBackup.push(item.dest);
-          await writeTxJournal();
-        }
-        installedFiles.push(item.dest);
+        };
       }
 
       const pairManifest: TemplatePairManifest = {
         schemaVersion: 1,
         version: build?.raw ?? version,
-        files: Object.fromEntries(
-          staged.map((s) => [s.basename, { sha256Hex: s.sha256Hex, bytes: s.bytes }]),
-        ),
+        files: staged,
         installedAt: new Date().toISOString(),
       };
-      const tmpManifest = path.join(opts.folder, `.tmp-manifest-${randomUUID()}.json`);
-      await writeFile(tmpManifest, `${JSON.stringify(pairManifest, null, 2)}\n`, "utf8");
-      await rename(tmpManifest, manifestPath);
+      const manifestTarget = journal.targets.at(-1)!;
+      await writeFile(targetPath(manifestTarget.tmp), `${JSON.stringify(pairManifest, null, 2)}\n`, {
+        encoding: "utf8",
+        flag: "wx",
+      });
 
-      await rm(txPath, { force: true }).catch(() => {});
-      for (const b of backups) {
-        await rm(b.backup, { force: true }).catch(() => {});
+      // Persist all destinations and backup paths, including the old manifest, before the first rename.
+      opts.signal?.throwIfAborted();
+      for (const item of journal.targets) {
+        if (await exists(targetPath(item.dest))) {
+          item.backup = `.bak-${runId}-${item.dest}`;
+        }
       }
-      return { folder: opts.folder, installedFiles, totalBytes };
+      journal.phase = "publishing";
+      await writeTxJournal();
+      for (const item of journal.targets) {
+        if (item.backup !== null) await rename(targetPath(item.dest), targetPath(item.backup));
+        await rename(targetPath(item.tmp), targetPath(item.dest));
+      }
+      journal.phase = "committed";
+      await writeTxJournal();
     } catch (err) {
-      for (const dest of publishedWithoutBackup) {
-        await rm(dest, { force: true }).catch(() => {});
+      try {
+        await recoverInterruptedTemplateTxLocked(opts.folder);
+      } catch (recoveryErr) {
+        throw new AggregateError([err, recoveryErr], "Godot template install failed and rollback needs retry");
+      } finally {
+        await rm(tmpTx, { force: true }).catch(() => {});
       }
-      for (const b of backups.reverse()) {
-        await rm(b.dest, { force: true }).catch(() => {});
-        await rename(b.backup, b.dest).catch(() => {});
-      }
-      for (const item of staged) {
-        await rm(item.tmp, { force: true }).catch(() => {});
-      }
-      await rm(txPath, { force: true }).catch(() => {});
       throw err;
     }
+    await recoverInterruptedTemplateTxLocked(opts.folder);
+    return {
+      folder: opts.folder,
+      installedFiles: GODOT_WEB_TEMPLATE_FILES.map(targetPath),
+      totalBytes,
+    };
   });
 }

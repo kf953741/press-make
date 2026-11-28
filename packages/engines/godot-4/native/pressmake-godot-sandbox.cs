@@ -200,7 +200,7 @@ internal static class PressMakeGodotSandbox
         return sb.ToString();
     }
 
-    private static void GrantDirAccess(string dirPath, SecurityIdentifier sid, FileSystemRights rights, bool ignoreUnauthorized, List<Tuple<string, FileSystemAccessRule>> applied)
+    private static void GrantDirAccess(string dirPath, SecurityIdentifier sid, FileSystemRights rights, bool ignoreUnauthorized, List<Action> undo)
     {
         if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return;
         try
@@ -215,7 +215,11 @@ internal static class PressMakeGodotSandbox
             var sec = info.GetAccessControl();
             sec.AddAccessRule(rule);
             info.SetAccessControl(sec);
-            applied.Add(Tuple.Create(dirPath, rule));
+            undo.Add(delegate {
+                var current = info.GetAccessControl();
+                current.RemoveAccessRuleSpecific(rule);
+                info.SetAccessControl(current);
+            });
         }
         catch (UnauthorizedAccessException)
         {
@@ -223,9 +227,37 @@ internal static class PressMakeGodotSandbox
         }
     }
 
+    private static void GrantFileReadAccess(string filePath, SecurityIdentifier sid, List<Action> undo)
+    {
+        var info = new FileInfo(filePath);
+        var rule = new FileSystemAccessRule(
+            sid,
+            FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+            InheritanceFlags.None,
+            PropagationFlags.None,
+            AccessControlType.Allow);
+        try
+        {
+            var sec = info.GetAccessControl();
+            sec.AddAccessRule(rule);
+            info.SetAccessControl(sec);
+            undo.Add(delegate {
+                var current = info.GetAccessControl();
+                current.RemoveAccessRuleSpecific(rule);
+                info.SetAccessControl(current);
+            });
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Program Files can already grant package access through the system ACL.
+            // CreateProcessW still enforces the executable's ACL for the sandboxed process.
+        }
+    }
+
     public static int Main(string[] args)
     {
         var roDirs = new List<string>();
+        var roFiles = new List<string>();
         var rwDirs = new List<string>();
         string cwd = Environment.CurrentDirectory;
         var childArgs = new List<string>();
@@ -237,6 +269,7 @@ internal static class PressMakeGodotSandbox
             {
                 if (args[i] == "--") { afterSep = true; continue; }
                 if (args[i] == "--ro" && i + 1 < args.Length) { roDirs.Add(Path.GetFullPath(args[++i])); continue; }
+                if (args[i] == "--ro-file" && i + 1 < args.Length) { roFiles.Add(Path.GetFullPath(args[++i])); continue; }
                 if (args[i] == "--rw" && i + 1 < args.Length) { rwDirs.Add(Path.GetFullPath(args[++i])); continue; }
                 if (args[i] == "--cwd" && i + 1 < args.Length) { cwd = Path.GetFullPath(args[++i]); continue; }
             }
@@ -248,7 +281,7 @@ internal static class PressMakeGodotSandbox
 
         if (childArgs.Count == 0)
         {
-            Console.Error.WriteLine("Usage: pressmake-godot-sandbox [--ro dir] [--rw dir] [--cwd dir] -- <exe> [args...]");
+            Console.Error.WriteLine("Usage: pressmake-godot-sandbox [--ro dir] [--ro-file file] [--rw dir] [--cwd dir] -- <exe> [args...]");
             return 2;
         }
 
@@ -257,7 +290,7 @@ internal static class PressMakeGodotSandbox
         IntPtr attrList = IntPtr.Zero;
         IntPtr capPtr = IntPtr.Zero;
         IntPtr jobHandle = IntPtr.Zero;
-        var appliedAcls = new List<Tuple<string, FileSystemAccessRule>>();
+        var undoAcls = new List<Action>();
         var procInfo = new PROCESS_INFORMATION();
 
         try
@@ -272,11 +305,15 @@ internal static class PressMakeGodotSandbox
 
             foreach (var d in roDirs)
             {
-                GrantDirAccess(d, appSid, FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize, true, appliedAcls);
+                GrantDirAccess(d, appSid, FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize, true, undoAcls);
+            }
+            foreach (var file in roFiles)
+            {
+                GrantFileReadAccess(file, appSid, undoAcls);
             }
             foreach (var d in rwDirs)
             {
-                GrantDirAccess(d, appSid, FileSystemRights.FullControl, false, appliedAcls);
+                GrantDirAccess(d, appSid, FileSystemRights.FullControl, false, undoAcls);
             }
 
             IntPtr listSize = IntPtr.Zero;
@@ -377,18 +414,9 @@ internal static class PressMakeGodotSandbox
             if (jobHandle != IntPtr.Zero) CloseHandle(jobHandle);
             if (attrList != IntPtr.Zero) { DeleteProcThreadAttributeList(attrList); Marshal.FreeHGlobal(attrList); }
             if (capPtr != IntPtr.Zero) Marshal.FreeHGlobal(capPtr);
-            foreach (var entry in appliedAcls)
+            for (int i = undoAcls.Count - 1; i >= 0; i--)
             {
-                try
-                {
-                    if (Directory.Exists(entry.Item1))
-                    {
-                        var info = new DirectoryInfo(entry.Item1);
-                        var sec = info.GetAccessControl();
-                        sec.RemoveAccessRule(entry.Item2);
-                        info.SetAccessControl(sec);
-                    }
-                }
+                try { undoAcls[i](); }
                 catch { }
             }
             if (sidPtr != IntPtr.Zero) FreeSid(sidPtr);

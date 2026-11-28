@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -14,9 +14,11 @@ export class GodotSandboxUnavailableError extends Error {
 }
 
 const MAX_GODOT_OUTPUT_CHARS = 40_000;
+const MAX_GODOT_ERRORS = 50;
+const GODOT_ERROR_LINE = /^\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\b/;
 const WEB_PRESET_NAME = "Web";
 const WEB_INCLUDE_FILTER = "*.json, *.png, *.svg, *.webp, *.ogg, *.wav";
-const WEB_EXCLUDE_FILTER = ".pressmake/*,.godot/*";
+const WEB_EXCLUDE_FILTER = ".pressmake/*, .godot/*";
 
 export interface GodotProcessResult {
   exitCode: number;
@@ -86,8 +88,8 @@ export async function scanGodotScriptsForUnsafeApis(
 export function extractGodotErrors(output: string): string[] {
   return output
     .split(/\r?\n/)
-    .filter((line) => /^\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\b/.test(line))
-    .slice(0, 50)
+    .filter((line) => GODOT_ERROR_LINE.test(line))
+    .slice(0, MAX_GODOT_ERRORS)
     .map((line) => line.trim());
 }
 
@@ -219,16 +221,6 @@ function findWindowsGodotSandboxHelper(): string | null {
   return null;
 }
 
-function isPidAlive(pid: number | undefined): boolean {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 /** Builds a minimal, secret-free child environment with isolated temp directory. */
 function buildIsolatedGodotEnv(opts: {
   isolatedTempDir?: string;
@@ -289,18 +281,16 @@ function buildIsolatedGodotEnv(opts: {
 function killProcessTree(pid: number | undefined, signal: NodeJS.Signals = "SIGKILL"): void {
   if (!pid || pid <= 0) return;
   if (process.platform === "win32") {
-    try {
-      spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-    } catch {
+    spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+      stdio: "ignore",
+      windowsHide: true,
+    }).once("error", () => {
       try {
         process.kill(pid, signal);
       } catch {
         // ignore
       }
-    }
+    });
     return;
   }
   try {
@@ -405,9 +395,7 @@ export async function runGodotProcess(
             );
           }
         } else {
-          const helperArgs: string[] = [];
-          const exeDir = path.dirname(realExe);
-          helperArgs.push("--ro", exeDir);
+          const helperArgs = ["--ro-file", realExe];
           for (const ro of readOnlyDirs) helperArgs.push("--ro", ro);
           for (const rw of writableDirs) helperArgs.push("--rw", rw);
           if (opts.cwd) helperArgs.push("--cwd", opts.cwd);
@@ -426,7 +414,7 @@ export async function runGodotProcess(
         } else {
           const realHome = await realpath(os.homedir()).catch(() => os.homedir());
           const realTmp = await realpath(os.tmpdir()).catch(() => path.resolve(os.tmpdir()));
-          const exeDir = path.dirname(realExe);
+          const sandboxCwd = opts.cwd ? await realpath(opts.cwd) : "/";
           const bwrapArgs: string[] = [
             "--unshare-net",
             "--die-with-parent",
@@ -443,10 +431,9 @@ export async function runGodotProcess(
           if (realTmp && realTmp !== "/" && realTmp !== "/tmp" && realTmp !== "/var/tmp") {
             bwrapArgs.push("--tmpfs", realTmp);
           }
-          bwrapArgs.push("--ro-bind", exeDir, exeDir);
           for (const ro of readOnlyDirs) bwrapArgs.push("--ro-bind", ro, ro);
           for (const rw of writableDirs) bwrapArgs.push("--bind", rw, rw);
-          bwrapArgs.push("--", executable, ...args);
+          bwrapArgs.push("--ro-bind", realExe, realExe, "--chdir", sandboxCwd, "--", realExe, ...args);
           spawnBin = bwrap;
           spawnArgs = bwrapArgs;
         }
@@ -475,15 +462,32 @@ export async function runGodotProcess(
         windowsHide: true,
       });
       let output = "";
+      const errors: string[] = [];
       let timedOut = false;
-      const append = (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        output = (output + text).slice(-MAX_GODOT_OUTPUT_CHARS);
-        const last = text.trim().split(/\r?\n/).pop();
-        if (last) opts.onProgress?.(last);
+      const rememberError = (line: string) => {
+        if (errors.length < MAX_GODOT_ERRORS && GODOT_ERROR_LINE.test(line)) {
+          errors.push(line.trim().slice(0, MAX_GODOT_OUTPUT_CHARS));
+        }
       };
-      child.stdout.on("data", append);
-      child.stderr.on("data", append);
+      const captureStream = (stream: typeof child.stdout) => {
+        let partial = "";
+        stream.setEncoding("utf8");
+        stream.on("data", (text: string) => {
+          output = (output + text).slice(-MAX_GODOT_OUTPUT_CHARS);
+          const lines = text.split("\n");
+          const trailing = lines.pop()!;
+          for (const line of lines) {
+            rememberError(partial + line);
+            partial = "";
+          }
+          partial = (partial + trailing).slice(0, MAX_GODOT_OUTPUT_CHARS);
+          const last = text.trim().split(/\r?\n/).pop();
+          if (last) opts.onProgress?.(last);
+        });
+        stream.on("end", () => rememberError(partial));
+      };
+      captureStream(child.stdout);
+      captureStream(child.stderr);
 
       const stop = () => {
         killProcessTree(child.pid, "SIGKILL");
@@ -515,7 +519,7 @@ export async function runGodotProcess(
         resolve({
           exitCode: code ?? 1,
           output,
-          errors: extractGodotErrors(output),
+          errors,
           durationMs: Date.now() - startedAt,
         });
       });
@@ -583,36 +587,28 @@ interface PresetSection {
 }
 
 function parsePresetSections(text: string): PresetSection[] {
-  const sections: PresetSection[] = [];
-  let current: PresetSection | null = null;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (/^\[[^\]]+\]$/.test(trimmed)) {
-      current = { header: trimmed, lines: [] };
+  let current: PresetSection = { header: "", lines: [] };
+  const sections = [current];
+  for (const rawLine of text.split("\n")) {
+    if (/^\[[^\]]+\]$/.test(rawLine.trim())) {
+      current = { header: rawLine, lines: [] };
       sections.push(current);
-      continue;
+    } else {
+      current.lines.push(rawLine);
     }
-    if (!current) {
-      if (!trimmed) continue;
-      current = { header: "", lines: [] };
-      sections.push(current);
-    }
-    current.lines.push(rawLine);
   }
   return sections;
 }
 
-function setKeyInSection(section: PresetSection, key: string, valueLiteral: string): void {
+function setKeyInSection(section: PresetSection, key: string, valueLiteral: string, cr: string): void {
   const keyRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`);
   const idx = section.lines.findIndex((line) => keyRe.test(line));
-  const formatted = `${key}=${valueLiteral}`;
+  const formatted = `${key}=${valueLiteral}${cr}`;
   if (idx >= 0) {
     section.lines[idx] = formatted;
   } else {
-    while (section.lines.length > 0 && section.lines[section.lines.length - 1]!.trim() === "") {
-      section.lines.pop();
-    }
-    section.lines.push(formatted);
+    const insertionIndex = section.lines.findLastIndex((line) => line.trim() !== "") + 1;
+    section.lines.splice(insertionIndex, 0, formatted);
   }
 }
 
@@ -642,77 +638,75 @@ function mergeCsvFilter(existingCsv: string | null, requiredCsv: string): string
 /**
  * Ensures `export_presets.cfg` contains a single-threaded (`variant/thread_support=false`)
  * Web preset with JSON/image `include_filter` while preserving all user-defined presets and filters!
- * Matches exact `name="Web"` first (preventing duplicate `name="Web"` presets when multiple Web presets exist).
+ * Only edits a preset whose name and platform are both "Web".
  */
 export async function ensureWebExportPreset(projectDir: string): Promise<void> {
+  await configureWebExportPreset(projectDir, false);
+}
+
+async function configureWebExportPreset(projectDir: string, forExport: boolean): Promise<string> {
   await assertNoSymlinkSegments(projectDir, "export_presets.cfg");
   const filePath = path.join(projectDir, "export_presets.cfg");
-  const existing = await readFile(filePath, "utf8").catch(() => "");
+  const existing = await readFile(filePath, "utf8").catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return "";
+    throw err;
+  });
   const sections = parsePresetSections(existing);
 
-  let exactNamedWebIndex: number | null = null;
-  let fallbackPlatformWebIndex: number | null = null;
-  for (const sec of sections) {
-    const m = /^\[preset\.(\d+)\]$/.exec(sec.header);
-    if (!m) continue;
-    const idx = Number(m[1]);
-    if (sec.lines.some((l) => /^\s*name\s*=\s*"Web"\s*$/.test(l))) {
-      exactNamedWebIndex = idx;
-      break;
-    }
-    if (fallbackPlatformWebIndex === null && sec.lines.some((l) => /^\s*platform\s*=\s*"Web"\s*$/.test(l))) {
-      fallbackPlatformWebIndex = idx;
+  const presets = sections.filter((section) => /^\[preset\.\d+\]$/.test(section.header.trim()));
+  const web = presets.find((section) =>
+    readQuotedKeyFromSection(section, "name") === WEB_PRESET_NAME &&
+    readQuotedKeyFromSection(section, "platform") === "Web",
+  );
+  const cr = existing.includes("\r\n") ? "\r" : "";
+  let presetName = WEB_PRESET_NAME;
+  // Godot's CLI looks up a preset by name. Only the ephemeral export copy needs a unique name.
+  if (forExport) {
+    const otherNames = new Set(presets.filter((section) => section !== web)
+      .map((section) => readQuotedKeyFromSection(section, "name")));
+    for (let suffix = 1; otherNames.has(presetName); suffix++) {
+      presetName = `Press Make Web ${suffix}`;
     }
   }
-  const webIndex = exactNamedWebIndex ?? fallbackPlatformWebIndex;
 
-  if (webIndex !== null) {
-    const mainHeader = `[preset.${webIndex}]`;
-    const optHeader = `[preset.${webIndex}.options]`;
-    const mainSec = sections.find((s) => s.header === mainHeader)!;
-    setKeyInSection(mainSec, "name", `"${WEB_PRESET_NAME}"`);
-    setKeyInSection(mainSec, "platform", '"Web"');
-    setKeyInSection(mainSec, "runnable", "true");
-    setKeyInSection(mainSec, "export_filter", '"all_resources"');
+  if (web) {
+    const optHeader = web.header.trim().replace(/\]$/, ".options]");
+    if (presetName !== WEB_PRESET_NAME) {
+      setKeyInSection(web, "name", `"${presetName}"`, cr);
+    }
+    setKeyInSection(web, "runnable", "true", cr);
+    setKeyInSection(web, "export_filter", '"all_resources"', cr);
     const mergedInclude = mergeCsvFilter(
-      readQuotedKeyFromSection(mainSec, "include_filter"),
+      readQuotedKeyFromSection(web, "include_filter"),
       WEB_INCLUDE_FILTER,
     );
     const mergedExclude = mergeCsvFilter(
-      readQuotedKeyFromSection(mainSec, "exclude_filter"),
+      readQuotedKeyFromSection(web, "exclude_filter"),
       WEB_EXCLUDE_FILTER,
     );
-    setKeyInSection(mainSec, "include_filter", `"${mergedInclude}"`);
-    setKeyInSection(mainSec, "exclude_filter", `"${mergedExclude}"`);
+    setKeyInSection(web, "include_filter", `"${mergedInclude}"`, cr);
+    setKeyInSection(web, "exclude_filter", `"${mergedExclude}"`, cr);
 
-    let optSec = sections.find((s) => s.header === optHeader);
+    let optSec = sections.find((s) => s.header.trim() === optHeader);
     if (!optSec) {
-      optSec = { header: optHeader, lines: [] };
-      const mainIdx = sections.indexOf(mainSec);
-      sections.splice(mainIdx + 1, 0, optSec);
+      optSec = { header: optHeader + cr, lines: [] };
+      sections.splice(sections.indexOf(web) + 1, 0, optSec);
     }
-    setKeyInSection(optSec, "variant/thread_support", "false");
+    setKeyInSection(optSec, "variant/thread_support", "false", cr);
 
     const serialized = sections
-      .map((s) => {
-        const body = s.lines.filter((l) => l.trim() !== "").join("\n");
-        return s.header ? `${s.header}\n\n${body}` : body;
-      })
-      .filter(Boolean)
-      .join("\n\n");
-    await writeFile(filePath, `${serialized}\n`, "utf8");
-    return;
+      .flatMap((s) => s.header ? [s.header, ...s.lines] : s.lines)
+      .join("\n");
+    await writeFile(filePath, serialized.endsWith("\r") ? serialized + "\n" : serialized, "utf8");
+    return presetName;
   }
 
-  const existingIndices = sections
-    .map((s) => /^\[preset\.(\d+)\]$/.exec(s.header))
-    .filter((m): m is RegExpExecArray => Boolean(m))
-    .map((m) => Number(m[1]));
+  const existingIndices = presets.map((section) => Number(section.header.trim().slice(8, -1)));
   const nextIndex = existingIndices.length > 0 ? Math.max(...existingIndices) + 1 : 0;
   const block = [
     `[preset.${nextIndex}]`,
     "",
-    `name="${WEB_PRESET_NAME}"`,
+    `name="${presetName}"`,
     'platform="Web"',
     "runnable=true",
     'export_filter="all_resources"',
@@ -724,9 +718,10 @@ export async function ensureWebExportPreset(projectDir: string): Promise<void> {
     "",
     "variant/thread_support=false",
     "",
-  ].join("\n");
-  const nextText = existing.trimEnd() ? `${existing.trimEnd()}\n\n${block}` : block;
-  await writeFile(filePath, nextText, "utf8");
+  ].join(cr + "\n");
+  const separator = existing && !existing.endsWith("\n") ? cr + "\n" : "";
+  await writeFile(filePath, existing + separator + block, "utf8");
+  return presetName;
 }
 
 /**
@@ -1084,7 +1079,7 @@ export async function exportGodotWeb(
       const buildWorkDir = await mkdtemp(path.join(os.tmpdir(), `pm-godot-build-${randomUUID().slice(0, 8)}-`));
       try {
         await copyWorkspaceNoSymlinks(projectDir, buildWorkDir);
-        await ensureWebExportPreset(buildWorkDir);
+        const presetName = await configureWebExportPreset(buildWorkDir, true);
 
         const importRes = await runIsolatedGodotImport(executable, buildWorkDir, {
           writableDirs: [buildWorkDir, outDir],
@@ -1103,7 +1098,7 @@ export async function exportGodotWeb(
         const outHtml = path.join(outDir, "index.html");
         const res = await runGodotProcess(
           executable,
-          ["--headless", "--path", buildWorkDir, "--export-release", WEB_PRESET_NAME, outHtml],
+          ["--headless", "--path", buildWorkDir, "--export-release", presetName, outHtml],
           {
             cwd: buildWorkDir,
             ...(opts.signal ? { signal: opts.signal } : {}),
@@ -1151,11 +1146,28 @@ export async function exportGodotWeb(
   }
 }
 
-/**
- * Controlled legacy project migration helper: upgrades an older `3c7edf5` Lantern Hopper `scripts/main.gd`
- * (which used `JavaScriptBridge.eval(...)` and lacked `__PRESSMAKE_GODOT__`) to the zero-eval bridge
- * template while leaving custom user scripts untouched.
- */
+// LF-normalized scripts/main.gd shipped by the original Lantern Hopper scaffold (3c7edf5).
+const LEGACY_LANTERN_HOPPER_SHA256 = "7c9b6e646de2277ee602bedc4f0c6e92e18020169ede408fe948447d870cfa75";
+const LEGACY_PATCH_READ = /^([\t ]*(?:var[\t ]+)?[\w]+[\t ]*(?::)?=[\t ]*)JavaScriptBridge\s*\.\s*eval\s*\(\s*(["'])window\.__PRESSMAKE_GODOT_PENDING_PATCH__\s*\?\s*window\.__PRESSMAKE_GODOT_PENDING_PATCH__\(\)\s*:\s*''\2\s*\)(?=[\t ]*(?:#|\r?$))/gm;
+const LEGACY_PATCH_CLEAR = /^([\t ]*)JavaScriptBridge\s*\.\s*eval\s*\(\s*(["'])window\.__PRESSMAKE_GODOT_CLEAR_PATCH__\s*&&\s*window\.__PRESSMAKE_GODOT_CLEAR_PATCH__\(\)\2\s*\)(?=[\t ]*(?:#|\r?$))/gm;
+const GDSCRIPT_STRING_OR_COMMENT = /"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|#[^\r\n]*/;
+const LEGACY_PATCH_HELPER = [
+  "func _pressmake_consume_legacy_patch():",
+  '\tif not OS.has_feature("web"):',
+  '\t\treturn ""',
+  '\tvar bridge = JavaScriptBridge.get_interface("__PRESSMAKE_GODOT__")',
+  '\treturn bridge.consumePendingPatch() if bridge != null else ""',
+  "",
+];
+
+function rewriteLegacyBridgeCall(source: string, call: RegExp, replacement: string): string {
+  const codeOrLiteral = new RegExp(call.source + "|" + GDSCRIPT_STRING_OR_COMMENT.source, "gm");
+  return source.replace(codeOrLiteral, (token: string, prefix?: string) =>
+    prefix === undefined ? token : prefix + replacement,
+  );
+}
+
+/** Migrate the released bridge calls in custom scripts. The exact original scaffold can be replaced. */
 export async function upgradeLegacyGodotBridgeIfNeeded(
   workspaceDir: string,
   templatesDir?: string,
@@ -1165,25 +1177,44 @@ export async function upgradeLegacyGodotBridgeIfNeeded(
   try {
     await assertNoSymlinkSegments(workspaceDir, "scripts/main.gd");
     current = await readFile(mainGdPath, "utf8");
-  } catch {
-    return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
   }
-  if (!/JavaScriptBridge\s*\.\s*eval\s*\(/.test(current) || current.includes("__PRESSMAKE_GODOT__")) {
-    return false;
+
+  let nextContent: string;
+  const normalized = current.replace(/\r\n/g, "\n");
+  if (createHash("sha256").update(normalized).digest("hex") === LEGACY_LANTERN_HOPPER_SHA256) {
+    const templateCandidates = [
+      ...(templatesDir ? [path.join(templatesDir, "lantern-hopper", "scripts", "main.gd")] : []),
+      fileURLToPath(new URL("../templates/lantern-hopper/scripts/main.gd", import.meta.url)),
+      fileURLToPath(new URL("../godot-templates/lantern-hopper/scripts/main.gd", import.meta.url)),
+    ];
+    const templateMainGd = templateCandidates.find((p) => existsSync(p));
+    if (!templateMainGd) {
+      throw new Error("Unable to locate Godot 4 Lantern Hopper main.gd template for legacy bridge upgrade");
+    }
+    nextContent = await readFile(templateMainGd, "utf8");
+  } else {
+    const withPatchRead = rewriteLegacyBridgeCall(current, LEGACY_PATCH_READ, "_pressmake_consume_legacy_patch()");
+    if (withPatchRead === current) return false;
+    if (/\b_pressmake_consume_legacy_patch\b/.test(current)) {
+      throw new Error("Cannot migrate the legacy Godot bridge: _pressmake_consume_legacy_patch is already in use");
+    }
+    // consumePendingPatch clears the queue itself. Keep a statement in the old clear call's position
+    // so any surrounding custom branch remains valid even if the call was its only statement.
+    const migrated = rewriteLegacyBridgeCall(withPatchRead, LEGACY_PATCH_CLEAR, "pass");
+    const newline = current.includes("\r\n") ? "\r\n" : "\n";
+    const separator = migrated.endsWith("\n") ? newline : newline + newline;
+    nextContent = migrated + separator + LEGACY_PATCH_HELPER.join(newline);
   }
-  const templateCandidates = [
-    ...(templatesDir ? [path.join(templatesDir, "lantern-hopper", "scripts", "main.gd")] : []),
-    fileURLToPath(new URL("../templates/lantern-hopper/scripts/main.gd", import.meta.url)),
-    fileURLToPath(new URL("../godot-templates/lantern-hopper/scripts/main.gd", import.meta.url)),
-  ];
-  const templateMainGd = templateCandidates.find((p) => existsSync(p));
-  if (!templateMainGd) {
-    throw new Error(`Unable to locate Godot 4 Lantern Hopper main.gd template for legacy bridge upgrade`);
-  }
-  const nextContent = await readFile(templateMainGd, "utf8");
   const tmpPath = `${mainGdPath}.mig-${randomUUID()}`;
-  await writeFile(tmpPath, nextContent, "utf8");
-  await rename(tmpPath, mainGdPath);
+  try {
+    await writeFile(tmpPath, nextContent, { encoding: "utf8", flag: "wx" });
+    await rename(tmpPath, mainGdPath);
+  } finally {
+    await rm(tmpPath, { force: true }).catch(() => {});
+  }
   return true;
 }
 
@@ -1239,7 +1270,7 @@ export async function launchGodotEditor(
           new Promise<void>((r) => setTimeout(r, 1500)),
         ]);
       }
-      if (!exited && (child.exitCode === null && child.signalCode === null) && isPidAlive(child.pid)) {
+      if (!exited) {
         throw new Error(
           `Godot editor process (pid=${String(child.pid)}) did not exit after SIGTERM/SIGKILL; refusing to continue`,
         );

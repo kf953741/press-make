@@ -2561,7 +2561,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       const healedFromBlob = await store.repairSealedArtifactFromBlobs(rehealedArt.artifactDigestHex);
       expect((await readFile(path.join(healedFromBlob.filesDir, "index.html"))).equals(htmlBuf)).toBe(true);
 
-      // 9. P0-5: Monotonic upgrade from legacy Godot smoke policy & Round 1 WebGL=false policy -> strict policy succeeds; weakening still fails!
+      // The legacy profile can only change via the lease-bound upgrade transaction.
       const legacyDb = new LocalLedger(path.join(root, "legacy-godot-policy.sqlite"));
       openLedgers.push(legacyDb);
       const legacyMeta: ProjectMeta = {
@@ -2570,119 +2570,71 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         engineId: "godot-4",
         skeletonId: "lantern-hopper",
       };
-      legacyDb.createProject(legacyMeta);
-      const baseVps = [
-        { id: "desktop" as const, width: 1280, height: 720, isMobile: false, hasTouch: false },
-        { id: "mobile" as const, width: 390, height: 844, isMobile: true, hasTouch: true },
-      ];
-      legacyDb.registerProjectPolicy(
-        legacyMeta.projectId,
-        {
-          engineId: "godot-4",
-          viewports: baseVps,
-          bootTimeoutMs: 25_000,
-          requiresWebGL: false,
-          requiresPressMakeHook: false,
-          allowSmokePromotion: true,
-          mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
-          defaultSeed: 42,
-          defaultSceneId: "lantern-main",
-        },
-        "1.0.0",
-      );
-      legacyDb.registerProjectPolicy(
-        legacyMeta.projectId,
-        {
-          engineId: "godot-4",
-          viewports: baseVps,
-          bootTimeoutMs: 25_000,
-          requiresWebGL: true,
-          requiresPressMakeHook: true,
-          allowSmokePromotion: false,
-          mandatoryAssertions: [
-            "boot_no_errors",
-            "seed_and_scene_bound",
-            "start_transitions_to_playing",
-            "real_input_moves_player",
-            "restart_resets_state_cleanly",
-            "no_horizontal_overflow",
-          ],
-          defaultSeed: 42,
-          defaultSceneId: "lantern-main",
-        },
-        "1.0.0",
-      );
-      expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile.requiresPressMakeHook).toBe(true);
-      expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile.requiresWebGL).toBe(true);
-      // Weakening back MUST STILL be rejected!
+      const legacyProfile: PlaytestProfile = {
+        engineId: "godot-4",
+        viewports: [
+          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+        ],
+        bootTimeoutMs: 25_000,
+        requiresWebGL: false,
+        requiresPressMakeHook: false,
+        allowSmokePromotion: true,
+        mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
+        defaultSeed: 42,
+        defaultSceneId: "main",
+      };
+      const strictProfile: PlaytestProfile = {
+        ...legacyProfile,
+        requiresWebGL: true,
+        requiresPressMakeHook: true,
+        allowSmokePromotion: false,
+        mandatoryAssertions: [...legacyProfile.mandatoryAssertions, "real_input_moves_player"],
+        defaultSceneId: "lantern-main",
+      };
+      const expectedSuiteVersion = "1.0.0";
+      legacyDb.createProject(legacyMeta, { profile: legacyProfile, expectedSuiteVersion });
+      legacyDb.setProjectBaseline(legacyMeta.projectId, snap1.sourceRev, await session.exportSnapshot());
       expect(() =>
-        legacyDb.registerProjectPolicy(
-          legacyMeta.projectId,
-          {
-            engineId: "godot-4",
-            viewports: baseVps,
-            bootTimeoutMs: 25_000,
-            requiresWebGL: false,
-            requiresPressMakeHook: false,
-            allowSmokePromotion: true,
-            mandatoryAssertions: ["boot_no_errors"],
-            defaultSeed: 42,
-            defaultSceneId: "lantern-main",
-          },
-          "1.0.0",
-        ),
+        legacyDb.registerProjectPolicy(legacyMeta.projectId, strictProfile, expectedSuiteVersion),
       ).toThrow(PromotionGateError);
 
-      // Also verify Round 1 (`requiresWebGL: false, requiresPressMakeHook: true, allowSmokePromotion: false`) -> `requiresWebGL: true` monotonic upgrade!
-      const r1Db = new LocalLedger(path.join(root, "legacy-godot-r1-policy.sqlite"));
-      openLedgers.push(r1Db);
-      const r1Meta: ProjectMeta = { ...legacyMeta, projectId: "proj-legacy-godot-r1" };
-      r1Db.createProject(r1Meta);
-      r1Db.registerProjectPolicy(
-        r1Meta.projectId,
-        {
-          engineId: "godot-4",
-          viewports: baseVps,
-          bootTimeoutMs: 25_000,
-          requiresWebGL: false,
-          requiresPressMakeHook: true,
-          allowSmokePromotion: false,
-          mandatoryAssertions: [
-            "boot_no_errors",
-            "seed_and_scene_bound",
-            "start_transitions_to_playing",
-            "real_input_moves_player",
-            "restart_resets_state_cleanly",
-            "no_horizontal_overflow",
-          ],
-          defaultSeed: 42,
-          defaultSceneId: "lantern-main",
-        },
-        "1.0.0",
-      );
-      r1Db.registerProjectPolicy(
-        r1Meta.projectId,
-        {
-          engineId: "godot-4",
-          viewports: baseVps,
-          bootTimeoutMs: 25_000,
-          requiresWebGL: true,
-          requiresPressMakeHook: true,
-          allowSmokePromotion: false,
-          mandatoryAssertions: [
-            "boot_no_errors",
-            "seed_and_scene_bound",
-            "start_transitions_to_playing",
-            "real_input_moves_player",
-            "restart_resets_state_cleanly",
-            "no_horizontal_overflow",
-          ],
-          defaultSeed: 42,
-          defaultSceneId: "lantern-main",
-        },
-        "1.0.0",
-      );
-      expect(r1Db.getProjectPolicy(r1Meta.projectId)?.profile.requiresWebGL).toBe(true);
+      const migrationLease = legacyDb.acquireMaintenanceLease(legacyMeta.projectId);
+      try {
+        const upgrade = (profile: PlaytestProfile, baselineSourceRev?: string, suite = expectedSuiteVersion) =>
+          legacyDb.upgradeLegacyGodotPolicy({
+            projectId: legacyMeta.projectId,
+            policy: { profile, expectedSuiteVersion: suite },
+            lease: migrationLease,
+            ...(baselineSourceRev ? { baselineSourceRev } : {}),
+          });
+        const mobile = strictProfile.viewports[1]!;
+        const weakened: PlaytestProfile[] = [
+          { ...strictProfile, waivedConsolePatterns: ["Script error"] },
+          { ...strictProfile, viewports: [{ ...mobile, isMobile: false }, strictProfile.viewports[0]!] },
+          { ...strictProfile, viewports: [{ ...mobile, hasTouch: false }, strictProfile.viewports[0]!] },
+          { ...strictProfile, viewports: [{ ...mobile, width: 320 }, strictProfile.viewports[0]!] },
+          { ...strictProfile, viewports: [strictProfile.viewports[0]!] },
+          { ...strictProfile, mandatoryAssertions: ["boot_no_errors", "boot_no_errors", "real_input_moves_player"] },
+          { ...strictProfile, bootTimeoutMs: 30_000 },
+        ];
+        for (const profile of weakened) {
+          expect(() => upgrade(profile, snap1.sourceRev)).toThrow(PromotionGateError);
+        }
+        expect(() => upgrade(strictProfile, snap1.sourceRev, "2.0.0")).toThrow(PromotionGateError);
+        expect(() => upgrade(strictProfile)).toThrow(LedgerConflictError);
+        expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile).toEqual(legacyProfile);
+        expect(legacyDb.getProjectSyncState(legacyMeta.projectId)?.baselineSourceRev).toBe(snap1.sourceRev);
+
+        await writeFile(path.join(ws, "src", "main.ts"), "export const migrated = true;");
+        const migrated = await store.snapshotSource(ws);
+        upgrade(strictProfile, migrated.sourceRev);
+        expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile).toEqual(strictProfile);
+        expect(legacyDb.getProjectSyncState(legacyMeta.projectId)?.baselineSourceRev).toBe(migrated.sourceRev);
+        expect(() => upgrade(legacyProfile, snap1.sourceRev)).toThrow(PromotionGateError);
+      } finally {
+        legacyDb.releaseMaintenanceLease(legacyMeta.projectId, migrationLease.leaseId);
+      }
     } finally {
       for (const db of openLedgers) {
         try {

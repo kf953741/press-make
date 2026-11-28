@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -8,6 +8,7 @@ import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
+import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc } from "./ipc.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
@@ -16,6 +17,11 @@ type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 const handlers = vi.hoisted(() => new Map<string, Handler>());
 const trashItemMock = vi.hoisted(() => vi.fn(async (_target: string) => {}));
 const showItemInFolderMock = vi.hoisted(() => vi.fn((_target: string) => {}));
+const launchGodotEditorMock = vi.hoisted(() => vi.fn());
+vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@pressmake/engine-godot-4")>(),
+  launchGodotEditor: launchGodotEditorMock,
+}));
 vi.mock("electron", () => ({
   app: { getPath: () => os.tmpdir() },
   dialog: {},
@@ -28,6 +34,168 @@ vi.mock("electron", () => ({
     removeHandler: (channel: string) => handlers.delete(channel),
   },
 }));
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+function godotStatus(executablePath: string) {
+  return {
+    available: true,
+    found: true,
+    version: "4.7.2.stable.official",
+    executablePath,
+    configuredPath: executablePath,
+    problem: null,
+    webTemplatesInstalled: true,
+    selfContained: false,
+  };
+}
+
+it("drains an inactive project's editor before trash, retries failed stops, and serializes editor launches against deletion", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot-delete-"));
+  const dirA = path.join(root, "a");
+  const dirB = path.join(root, "b");
+  const sessionA = "11111111-1111-4111-8111-111111111111";
+  const sessionB = "22222222-2222-4222-8222-222222222222";
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+
+  const call = vi.fn(async (method: string, req?: { projectDir?: string }) => {
+    if (method === "openProject") {
+      const isA = req?.projectDir === dirA;
+      return {
+        project: {
+          projectId: isA ? "proj-a" : "proj-b",
+          name: isA ? "A" : "B",
+          engineId: "godot-4",
+          skeletonId: "lantern-hopper",
+        },
+        projectSessionId: isA ? sessionA : sessionB,
+        workspaceDir: req?.projectDir,
+      };
+    }
+    if (method === "closeProject") return { ok: true };
+    throw new Error("Unexpected Worker call: " + method);
+  });
+  const godotService = new DesktopGodotService(path.join(root, "godot.json"));
+  vi.spyOn(godotService, "probeStatus").mockResolvedValue(godotStatus(path.join(root, "godot")));
+  const launchEntered = gate();
+  const releaseLaunch = gate();
+  const trashEntered = gate();
+  const releaseTrash = gate();
+  const stop = vi.fn(async () => {}).mockRejectedValueOnce(new Error("Editor did not exit"));
+  launchGodotEditorMock.mockImplementationOnce(async () => {
+    launchEntered.release();
+    await releaseLaunch.promise;
+    return { pid: 9876, stop };
+  });
+  trashItemMock.mockClear();
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: root,
+    godotService,
+    isPackaged: false,
+  });
+  const openEditor = (projectId: string, projectSessionId: string) =>
+    invoke(IPC_CHANNELS.openProjectInGodot, { projectId, projectSessionId });
+  const trash = (workspaceDir: string, projectId: string) =>
+    invoke(IPC_CHANNELS.deleteProject, { workspaceDir, projectId, mode: "trash" });
+  try {
+    for (const [dir, projectId] of [[dirA, "proj-a"], [dirB, "proj-b"]] as const) {
+      await mkdir(path.join(dir, ".pressmake"), { recursive: true });
+      await writeFile(path.join(dir, ".pressmake", "project.json"), JSON.stringify({
+        projectId, name: projectId, engineId: "godot-4", skeletonId: "lantern-hopper",
+      }));
+    }
+    await invoke(IPC_CHANNELS.openProject, { projectDir: dirA });
+    const launching = openEditor("proj-a", sessionA);
+    await launchEntered.promise;
+    const switching = invoke(IPC_CHANNELS.openProject, { projectDir: dirB });
+    const deleting = trash(dirA, "proj-a");
+    const rejected = expect(deleting).rejects.toThrow("Editor did not exit");
+    expect(trashItemMock).not.toHaveBeenCalled();
+    releaseLaunch.release();
+    await launching;
+    await switching;
+    await rejected;
+    expect(stop).toHaveBeenCalledOnce();
+    expect(trashItemMock).not.toHaveBeenCalled();
+
+    expect(await trash(dirA, "proj-a")).toMatchObject({ ok: true, closedActive: false });
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(call).not.toHaveBeenCalledWith("closeProject");
+    expect(trashItemMock).toHaveBeenCalledWith(await realpath(dirA));
+
+    trashItemMock.mockImplementationOnce(async () => {
+      trashEntered.release();
+      await releaseTrash.promise;
+    });
+    const deletingActive = trash(dirB, "proj-b");
+    await trashEntered.promise;
+    const queuedEditor = openEditor("proj-b", sessionB);
+    const noEditor = expect(queuedEditor).rejects.toThrow(/not the active project/i);
+    expect(launchGodotEditorMock).toHaveBeenCalledOnce();
+    releaseTrash.release();
+    expect(await deletingActive).toMatchObject({ ok: true, closedActive: true });
+    await noEditor;
+    expect(launchGodotEditorMock).toHaveBeenCalledOnce();
+  } finally {
+    releaseLaunch.release();
+    releaseTrash.release();
+    controller.dispose();
+    launchGodotEditorMock.mockReset();
+    trashItemMock.mockClear();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("returns probe and save generations so a stale probe cannot overwrite the worker's newer Godot configuration", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot-generations-"));
+  const service = new DesktopGodotService(path.join(root, "godot.json"));
+  const oldPath = path.join(root, "old-godot");
+  const newPath = path.join(root, "new-godot");
+  const probeEntered = gate();
+  const releaseProbe = gate();
+  vi.spyOn(service, "probeStatus").mockImplementation(async (overridePath) => {
+    if (overridePath !== undefined) return godotStatus(overridePath);
+    probeEntered.release();
+    await releaseProbe.promise;
+    return godotStatus(oldPath);
+  });
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+  const call = vi.fn(async () => ({}));
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: root,
+    godotService: service,
+    isPackaged: false,
+  });
+  try {
+    const probing = invoke(IPC_CHANNELS.probeGodotStatus);
+    await probeEntered.promise;
+    const saved = await invoke(IPC_CHANNELS.saveGodotPath, { godotPath: newPath });
+    expect(saved).toMatchObject({ generation: 2, configuredPath: newPath });
+    releaseProbe.release();
+    expect(await probing).toMatchObject({ generation: 1, configuredPath: oldPath });
+    expect(call.mock.calls).toEqual([["setGodotPath", { godotPath: newPath }]]);
+  } finally {
+    releaseProbe.release();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it("redacts desktop assistant deltas across interleaved tool events", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ai-ipc-"));

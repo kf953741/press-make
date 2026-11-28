@@ -29,11 +29,13 @@ import {
 } from "@pressmake/protocol";
 import {
   LocalCasStore,
+  LedgerConflictError,
   LocalLedger,
   TurnOrchestrator,
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  isMonotonicGodotUpgrade,
   isProcessAlive,
   type PlaytestExecutor,
 } from "@pressmake/core";
@@ -411,17 +413,25 @@ export async function openStudioProject(params: {
           engine,
           session: createDeterministicStudioSession(existingSnap),
           playtest: params.playtest,
+          deferPolicyRegistration: true,
         });
         await recoveryOrch.recoverAfterProcessRestart();
       }
     }
 
-    // Authoritative ledger reconciliation:
-    // 1) Sync project name from SQLite if `.pressmake/project.json` mirror drifted after a crash
-    // 2) Controlled monotonic upgrade for legacy Godot 4 smoke-policy projects -> strict gameplay gate & zero-eval bridge
     let effectiveProject: ProjectMeta = project;
     let needsRepair = false;
     let repairReason: string | undefined;
+    const acquireMaintenance = () => {
+      if (busyByOtherProcess) return null;
+      try {
+        return ledger.acquireMaintenanceLease(project.projectId);
+      } catch (err) {
+        if (!(err instanceof LedgerConflictError)) throw err;
+        busyByOtherProcess = true;
+        return null;
+      }
+    };
     const projRow = ledger.getProject(project.projectId);
     if (!projRow) {
       needsRepair = true;
@@ -429,71 +439,80 @@ export async function openStudioProject(params: {
     } else {
       if (projRow.name && projRow.name !== project.name) {
         effectiveProject = { ...project, name: projRow.name };
-        if (!busyByOtherProcess) {
-          const tmpMeta = `${projectJson}.sync-${randomUUID()}`;
-          await writeFile(tmpMeta, `${JSON.stringify(effectiveProject, null, 2)}\n`, "utf8")
-            .then(() => rename(tmpMeta, projectJson))
-            .catch(() => rm(tmpMeta, { force: true }).catch(() => {}));
-        }
       }
-
-      if (effectiveProject.engineId === "godot-4" && !busyByOtherProcess) {
-        const existingPolicy = ledger.getProjectPolicy(effectiveProject.projectId);
-        const strictProfile = engine.playtestProfile(effectiveProject);
-        const needsMonotonicPolicyUpgrade =
-          Boolean(existingPolicy) &&
-          existingPolicy!.profile.engineId === "godot-4" &&
-          ((!existingPolicy!.profile.requiresWebGL && strictProfile.requiresWebGL) ||
-            (!existingPolicy!.profile.requiresPressMakeHook && strictProfile.requiresPressMakeHook) ||
-            (Boolean(existingPolicy!.profile.allowSmokePromotion) && !strictProfile.allowSmokePromotion) ||
-            strictProfile.mandatoryAssertions.some(
-              (a) => !existingPolicy!.profile.mandatoryAssertions.includes(a),
-            ));
-        if (needsMonotonicPolicyUpgrade && existingPolicy) {
-          const migLease = ledger.acquireMaintenanceLease(
-            effectiveProject.projectId,
-            `maint-godot-mig-${randomUUID()}`,
-          );
+      const strictPolicy = project.engineId === "godot-4" ? {
+        profile: engine.playtestProfile(effectiveProject),
+        expectedSuiteVersion: params.playtest.suiteVersion,
+      } : null;
+      const existingPolicy = strictPolicy && ledger.getProjectPolicy(project.projectId);
+      if (
+        effectiveProject.name !== project.name ||
+        (existingPolicy && strictPolicy && isMonotonicGodotUpgrade(existingPolicy, strictPolicy))
+      ) {
+        const lease = acquireMaintenance();
+        if (lease) {
           try {
-            const upgradedBridge = await upgradeLegacyGodotBridgeIfNeeded(
-              canonicalWorkspaceDir,
-              params.enginesOptions?.godot?.templatesDir,
-            );
-            await ensureWebExportPreset(canonicalWorkspaceDir).catch(() => {});
-            ledger.registerProjectPolicy(
-              effectiveProject.projectId,
-              strictProfile,
-              existingPolicy.expectedSuiteVersion,
-            );
-            if (projRow.pointers.previewRev === null) {
-              const migSnap = await store.snapshotSource(canonicalWorkspaceDir);
-              if (upgradedBridge || !ledger.getProjectSyncState(effectiveProject.projectId)?.baselineSourceRev) {
-                ledger.updatePreV1BaselineSourceRev(
-                  effectiveProject.projectId,
-                  migSnap.sourceRev,
-                  migLease.leaseId,
+            const current = ledger.getProject(project.projectId)!;
+            effectiveProject = { ...project, name: current.name };
+            if (effectiveProject.name !== project.name) {
+              const tmpMeta = `${projectJson}.sync-${randomUUID()}`;
+              await writeFile(tmpMeta, `${JSON.stringify(effectiveProject, null, 2)}\n`, "utf8")
+                .then(() => rename(tmpMeta, projectJson))
+                .catch(() => rm(tmpMeta, { force: true }).catch(() => {}));
+            }
+            const latestPolicy = strictPolicy && ledger.getProjectPolicy(project.projectId);
+            if (latestPolicy && strictPolicy && isMonotonicGodotUpgrade(latestPolicy, strictPolicy)) {
+              // A committed project's source is prepared only on the next isolated candidate.
+              let baselineSourceRev: string | undefined;
+              if (current.pointers.previewRev === null) {
+                await upgradeLegacyGodotBridgeIfNeeded(
+                  canonicalWorkspaceDir,
+                  params.enginesOptions?.godot?.templatesDir,
                 );
+                await ensureWebExportPreset(canonicalWorkspaceDir);
+                ({ sourceRev: baselineSourceRev } = await store.snapshotSource(canonicalWorkspaceDir));
               }
+              ledger.upgradeLegacyGodotPolicy({
+                projectId: project.projectId,
+                policy: strictPolicy,
+                lease,
+                ...(baselineSourceRev ? { baselineSourceRev } : {}),
+              });
             }
           } finally {
-            ledger.releaseMaintenanceLease(effectiveProject.projectId, migLease.leaseId);
+            ledger.releaseMaintenanceLease(project.projectId, lease.leaseId);
           }
         }
       }
 
-      if (projRow.pointers.previewRev !== null) {
-        const rev = ledger.getRevision(effectiveProject.projectId, projRow.pointers.previewRev);
+      const previewRev = ledger.getProject(project.projectId)!.pointers.previewRev;
+      if (previewRev !== null) {
+        const rev = ledger.getRevision(effectiveProject.projectId, previewRev);
         if (!rev) {
           needsRepair = true;
-          repairReason = `Committed preview revision v${projRow.pointers.previewRev} missing from ledger`;
+          repairReason = `Committed preview revision v${previewRev} missing from ledger`;
         } else {
           try {
             await store.verifySealedSource(rev.sourceRev);
-            if (await store.hasSealedArtifact(rev.artifactDigestHex)) {
+            if (await store.hasCachedArtifact(rev.artifactDigestHex)) {
               try {
                 await store.verifySealedArtifact(rev.artifactDigestHex);
               } catch {
-                await store.repairSealedArtifactFromBlobs(rev.artifactDigestHex);
+                const lease = acquireMaintenance();
+                if (lease) {
+                  try {
+                    // A competing repair or GC may have finished before the lease was acquired.
+                    if (await store.hasCachedArtifact(rev.artifactDigestHex)) {
+                      try {
+                        await store.verifySealedArtifact(rev.artifactDigestHex);
+                      } catch {
+                        await store.repairSealedArtifactFromBlobs(rev.artifactDigestHex);
+                      }
+                    }
+                  } finally {
+                    ledger.releaseMaintenanceLease(project.projectId, lease.leaseId);
+                  }
+                }
               }
             }
           } catch (err) {

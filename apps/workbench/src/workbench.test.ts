@@ -4,6 +4,7 @@ import {
   clientPointToNormalizedStageCoords,
   shouldSubmitComposerKeydown,
 } from "./bridge-client.js";
+import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
 import type { PreviewSessionInfo, StageProjectionSnapshot } from "./types.js";
@@ -21,6 +22,22 @@ const preview: PreviewSessionInfo = {
   seed: 42,
   sceneId: "cove-main",
 };
+
+it("ignores a late Godot probe or stale generation after applying the newer save", async () => {
+  const request = createGodotStatusRequestGate();
+  const apply = vi.fn();
+  let resolveProbe!: (status: { generation: number; configuredPath: string }) => void;
+  const probe = new Promise<{ generation: number; configuredPath: string }>((resolve) => {
+    resolveProbe = resolve;
+  });
+  const previous = request(() => probe, apply);
+  const latest = { generation: 2, configuredPath: "/new/godot" };
+  expect(await request(async () => latest, apply)).toBe(latest);
+  resolveProbe({ generation: 1, configuredPath: "/old/godot" });
+  expect(await previous).toBeNull();
+  expect(await request(async () => ({ generation: 1, configuredPath: "/old/godot" }), apply)).toBeNull();
+  expect(apply.mock.calls).toEqual([[latest]]);
+});
 
 describe("@pressmake/workbench — DPI coordinate mapping, IME safety & MessageChannel bridge client", () => {
   it("maps CSS pointer coordinates consistently across 100%, 125%, and 150% DPI viewport rects", () => {

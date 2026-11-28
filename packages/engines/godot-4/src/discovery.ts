@@ -109,7 +109,7 @@ function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | u
 function parseWindowsReleaseSemver(filename: string): [number, number, number] | null {
   // Match official Windows Godot 4 release binaries, strictly excluding `_console.exe`!
   if (/_console\.exe$/i.test(filename)) return null;
-  const m = /^Godot_v(\d+)\.(\d+)(?:\.(\d+))?-[^\\/]+\.exe$/i.exec(filename);
+  const m = /^Godot_v(\d+)\.(\d+)(?:\.(\d+))?[._-][^\\/]+\.exe$/i.exec(filename);
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), m[3] ? Number(m[3]) : 0];
 }
@@ -138,7 +138,7 @@ function windowsArchPriority(filename: string, hostArch: string): number | null 
 }
 
 function isSupportedWindowsReleaseVersion(ver: [number, number, number], filename: string): boolean {
-  if (/\.mono\b|_mono\b/i.test(filename)) return false;
+  if (filename.toLowerCase().split(/[._-]/).includes("mono")) return false;
   return ver[0] > 4 || (ver[0] === 4 && ver[1] >= 3);
 }
 

@@ -1,7 +1,10 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { crc32, deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -121,9 +124,15 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     // Windows release naming: newest semver first, strictly skipping `_console.exe`
     const toolsDir = path.join(root, "Tools");
     await makeExe("Tools", "Godot_v4.3-stable_win64_console.exe");
-    await makeExe("Tools", "Godot_v4.3-stable_win64.exe");
+    const standard = await makeExe("Tools", "Godot_v4.3-stable_win64.exe");
     const newest = await makeExe("Tools", "Godot_v4.10-stable_win64.exe");
+    await makeExe("Tools", "Godot_v4.11-stable_mono_win64.exe");
+    await makeExe("Tools", "Godot_v4.12_mono_win64.exe");
     expect(await findGodotExecutable(undefined, winOpts({ PATH: toolsDir }))).toBe(newest);
+    await rm(newest);
+    expect(await findGodotExecutable(undefined, winOpts({ PATH: toolsDir }))).toBe(standard);
+    const monoOnly = await makeExe("Mono", "Godot_v4.12_mono_win64.exe");
+    expect(await findGodotExecutable(undefined, winOpts({ PATH: path.dirname(monoOnly) }))).toBe(monoOnly);
 
     // Steam multi-drive libraryfolders.vdf + Scoop + WinGet
     const steamRoot = path.join(root, "Steam");
@@ -298,6 +307,155 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
 
     const errs = extractGodotErrors("INFO ok\nSCRIPT ERROR: Invalid operand\nParse Error: Expected :\nDone");
     expect(errs).toEqual(["SCRIPT ERROR: Invalid operand", "Parse Error: Expected :"]);
+  });
+
+  it("recovers the entire template pair and manifest after interruption at each publish rename", async () => {
+    const release = "web_nothreads_release.zip";
+    const debug = "web_nothreads_debug.zip";
+    const manifest = "pressmake-web-templates.json";
+    const version = "4.3.stable.official";
+    const oldPair = { [release]: "old release", [debug]: "old debug" };
+    const newPair = { [release]: "new release", [debug]: "new debug" };
+    const oldManifest = JSON.stringify({
+      schemaVersion: 1,
+      version,
+      files: Object.fromEntries(Object.entries(oldPair).map(([name, content]) =>
+        [name, { bytes: content.length, sha256Hex: createHash("sha256").update(content).digest("hex") }],
+      )),
+    });
+    const archive = buildTestZip(Object.entries(newPair).map(([name, content]) => ({
+      name: "templates/" + name,
+      data: Buffer.from(content),
+    })));
+    const childScript = fileURLToPath(new URL("../test-fixtures/template-install-crash.mjs", import.meta.url));
+    const crash = (folder: string, after: number | "committed") => {
+      const child = spawnSync(process.execPath, [childScript, folder, archive.toString("base64"), String(after)], {
+        timeout: 10_000,
+        encoding: "utf8",
+      });
+      expect(child.status, child.stderr || String(child.error)).toBe(86);
+    };
+
+    for (const after of [1, 2, 3, 4, 5, 6, "committed"] as const) {
+      const folder = path.join(root, "upgrade-after-" + after);
+      await mkdir(folder);
+      await writeFile(path.join(folder, release), oldPair[release]);
+      await writeFile(path.join(folder, debug), oldPair[debug]);
+      await writeFile(path.join(folder, manifest), oldManifest);
+      crash(folder, after);
+      expect(await hasGodotWebTemplates(version, { folder })).toBe(true);
+      expect((await readdir(folder)).sort()).toEqual([release, debug, manifest].sort());
+      const expected = after === "committed" ? newPair : oldPair;
+      expect(await readFile(path.join(folder, release), "utf8")).toBe(expected[release]);
+      expect(await readFile(path.join(folder, debug), "utf8")).toBe(expected[debug]);
+      const recoveredManifest = await readFile(path.join(folder, manifest), "utf8");
+      if (after === "committed") expect(recoveredManifest).not.toBe(oldManifest);
+      else expect(recoveredManifest).toBe(oldManifest);
+    }
+
+    for (const after of [1, 3]) {
+      const folder = path.join(root, "fresh-install-after-" + after);
+      crash(folder, after);
+      expect(await hasGodotWebTemplates(version, { folder })).toBe(false);
+      expect(await readdir(folder)).toEqual([]);
+    }
+  });
+
+  it("does not reap a just-created empty legacy installer lock", async () => {
+    const folder = path.join(root, "legacy-lock");
+    await mkdir(folder);
+    const lock = path.join(folder, ".pressmake-install.lock");
+    const journal = path.join(folder, ".pressmake-install-tx.json");
+    await writeFile(lock, "");
+    await writeFile(journal, JSON.stringify({
+      schemaVersion: 1,
+      backups: [],
+      publishedWithoutBackup: [],
+      stagedTmps: [],
+    }));
+    expect(await hasGodotWebTemplates(null, { folder })).toBe(false);
+    expect(await readFile(lock, "utf8")).toBe("");
+    expect(await readdir(folder)).toContain(path.basename(journal));
+    const aged = new Date(Date.now() - 10_000);
+    await utimes(lock, aged, aged);
+    expect(await hasGodotWebTemplates(null, { folder })).toBe(false);
+    expect(await readdir(folder)).toEqual([]);
+  });
+
+  it("does not modify other platforms or non-matching Web presets, including CRLF formatting", async () => {
+    const cfg = path.join(root, "export_presets.cfg");
+    const otherPresets = [
+      "[preset.0]", "", 'name = "Web"  ', 'platform="Windows Desktop"',
+      'include_filter="*.dll"', "", "[preset.0.options]", "variant/thread_support=true", "", "",
+      "[preset.1]", "", 'name="Web Custom"', 'platform="Web"', "", "",
+    ].join("\r\n");
+    await writeFile(cfg, otherPresets);
+    await ensureWebExportPreset(root);
+    const preset = await readFile(cfg, "utf8");
+    expect(preset.startsWith(otherPresets)).toBe(true);
+    expect(preset.slice(otherPresets.length)).toMatch(/\[preset\.2\][\s\S]*name="Web"\r\nplatform="Web"/);
+    await ensureWebExportPreset(root);
+    expect(await readFile(cfg, "utf8")).toBe(preset);
+  });
+
+  it("captures chunk-split and unterminated error lines independently of either stream's output tail", async () => {
+    const child = [
+      'process.stdout.write("SCR");',
+      'process.stderr.write("independent stream\\n");',
+      'setTimeout(() => {',
+      '  process.stdout.write("IPT ERROR: early diagnostic\\r\\n" + "progress\\n".repeat(9000));',
+      '  process.stderr.write("ERROR: trailing diagnostic");',
+      '}, 25);',
+    ].join("\n");
+    const result = await runGodotProcess(process.execPath, ["-e", child]);
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.output).toHaveLength(40_000);
+    expect(result.output).not.toContain("early diagnostic");
+    expect(result.errors).toEqual(["SCRIPT ERROR: early diagnostic", "ERROR: trailing diagnostic"]);
+  });
+
+  it.skipIf(process.platform === "win32")("fails both --import entry points for early errors even though import exits zero", async () => {
+    const projectDir = path.join(root, "noisy-import");
+    await new Godot4EngineAdapter().scaffold(projectDir, "lantern-hopper", "Noisy Import");
+    const executable = path.join(root, "noisy-godot");
+    await writeFile(executable, [
+      "#!/bin/sh",
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "--import" ]; then',
+      '    echo "ERROR: native import fixture" >&2',
+      "    i=0",
+      '    while [ "$i" -lt 2000 ]; do',
+      '      echo "import resource progress beyond the diagnostic output limit"',
+      '      i=$((i+1))',
+      "    done",
+      "    exit 0",
+      "  fi",
+      "done",
+      'echo "ran after import"',
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const result = await runGodotHeadless(executable, projectDir, { frames: 1 });
+    expect(result.exitCode).toBe(1);
+    expect(result.errors).toContain("ERROR: native import fixture");
+    expect(result.output).not.toContain("ran after import");
+    await expect(exportGodotWeb(executable, projectDir, path.join(root, "out"))).rejects.toThrow(
+      /Godot --import failed before Web export \(exit 0\):\nERROR: native import fixture/,
+    );
+  });
+
+  it.skipIf(process.platform !== "linux")("mounts only the Linux executable when its parent is in the shared temp tree", async () => {
+    const executable = path.join(root, "godot");
+    const sibling = path.join(root, "same-directory.txt");
+    await writeFile(sibling, "host sibling bytes");
+    await writeFile(executable, [
+      "#!/bin/sh",
+      'if [ -r "$1" ]; then cat "$1"; else echo SIBLING_BLOCKED; fi',
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const result = await runGodotProcess(executable, [sibling], { sandbox: { writableDirs: [] } });
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.output).toContain("SIBLING_BLOCKED");
+    expect(result.output).not.toContain("host sibling bytes");
   });
 
   it("Round 2 regressions: strict Godot Playtest profile & zero-eval bridge (P0-5), static GDScript safety guard (P0-6), isolated --import export (P0-4), preset merge & Windows arch matching (P1-6), strict Range/CD verification (P1-5)", async () => {
@@ -518,6 +676,12 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     } else {
       // 8b. P0-4 (Windows): native AppContainer sandbox helper blocks external host probe reads!
       const externalProbe = path.join(root, "outside-host-probe.txt");
+      const privateExeDir = path.join(root, "private-godot");
+      await mkdir(privateExeDir);
+      const privateExe = path.join(privateExeDir, "godot-test.exe");
+      await copyFile(process.execPath, privateExe);
+      const siblingProbe = path.join(privateExeDir, "exe-sibling.txt");
+      await writeFile(siblingProbe, "HOST-SECRET-SIBLING", "utf8");
       await writeFile(externalProbe, "HOST-SECRET-PROBE-999", "utf8");
       const allowedFile = path.join(projDir, "project.godot");
       const script = [
@@ -525,15 +689,20 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
         `const ok = fs.readFileSync(${JSON.stringify(allowedFile)}, "utf8").includes("Lantern R2");`,
         'console.log(ok ? "ALLOWED_OK" : "ALLOWED_FAIL");',
         `try { console.log(fs.readFileSync(${JSON.stringify(externalProbe)}, "utf8")); } catch (e) { console.log("READ_BLOCKED:" + (e && e.code ? e.code : "ERR")); }`,
+        `try { console.log(fs.readFileSync(${JSON.stringify(siblingProbe)}, "utf8")); } catch (e) { console.log("SIBLING_BLOCKED:" + (e && e.code ? e.code : "ERR")); }`,
       ].join(" ");
-      const probeRes = await runGodotProcess(process.execPath, ["-e", script], {
-        cwd: projDir,
-        sandbox: { writableDirs: [projDir] },
-      });
-      expect(probeRes.exitCode, probeRes.output).toBe(0);
-      expect(probeRes.output).toContain("ALLOWED_OK");
-      expect(probeRes.output).not.toContain("HOST-SECRET-PROBE-999");
-      expect(probeRes.output).toContain("READ_BLOCKED:");
+      for (const executable of [process.execPath, privateExe]) {
+        const probeRes = await runGodotProcess(executable, ["-e", script], {
+          cwd: projDir,
+          sandbox: { writableDirs: [projDir] },
+        });
+        expect(probeRes.exitCode, probeRes.output).toBe(0);
+        expect(probeRes.output).toContain("ALLOWED_OK");
+        expect(probeRes.output).not.toContain("HOST-SECRET-PROBE-999");
+        expect(probeRes.output).not.toContain("HOST-SECRET-SIBLING");
+        expect(probeRes.output).toContain("READ_BLOCKED:");
+        expect(probeRes.output).toContain("SIBLING_BLOCKED:");
+      }
     }
 
     // 9. P1-6: Two Web presets (custom + target "Web") -> exact target match & merged include_filter!

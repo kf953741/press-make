@@ -59,7 +59,7 @@ export async function ensureSealedArtifactForRevision(params: {
   signal?: AbortSignal;
 }): Promise<{ manifest: BuiltArtifact["manifest"]; filesDir: string }> {
   const { store, engine, revision, signal } = params;
-  if (await store.hasSealedArtifact(revision.artifactDigestHex)) {
+  if (await store.hasCachedArtifact(revision.artifactDigestHex)) {
     try {
       const verified = await store.verifySealedArtifact(revision.artifactDigestHex);
       return { manifest: verified.manifest, filesDir: verified.filesDir };
@@ -146,6 +146,8 @@ export interface TurnOrchestratorDeps {
   engine: EngineAdapter;
   session: CodingSession;
   playtest: PlaytestExecutor;
+  /** A recovery-only orchestrator leaves policy registration to the project opener. */
+  deferPolicyRegistration?: boolean;
   buildTimeoutMs?: number;
   onPhaseHook?: (
     phase: "after_agent" | "after_disk_flush" | "after_sql_commit" | "after_commit",
@@ -178,7 +180,7 @@ export class TurnOrchestrator {
 
   constructor(private readonly deps: TurnOrchestratorDeps) {
     this.buildTimeoutMs = deps.buildTimeoutMs ?? 45_000;
-    this.ensureProjectPolicyRegistered();
+    if (!deps.deferPolicyRegistration) this.ensureProjectPolicyRegistered();
   }
 
   private ensureProjectPolicyRegistered(): void {

@@ -10,9 +10,11 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "@pressmake/protocol";
-import { sha256Hex } from "@pressmake/protocol/node";
-import { LocalCasStore, LocalLedger, type PlaytestExecutor } from "@pressmake/core";
+import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import { LocalCasStore, LocalLedger, TurnOrchestrator, type PlaytestExecutor } from "@pressmake/core";
+import { Godot4EngineAdapter } from "@pressmake/engine-godot-4";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
+import { createDeterministicStudioSession } from "./project-lifecycle.js";
 import {
   EncryptedFileSecretStore,
   StudioHost,
@@ -70,6 +72,26 @@ function latch() {
   const promise = new Promise<void>((r) => { resolve = r; });
   return { promise, resolve };
 }
+
+const releasedLegacyGodotScript = new URL(
+  "../../engines/godot-4/test-fixtures/legacy-lantern-hopper-main.gd",
+  import.meta.url,
+);
+
+const legacyGodotProfile: PlaytestProfile = {
+  engineId: "godot-4",
+  viewports: [
+    { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+    { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+  ],
+  bootTimeoutMs: 25_000,
+  requiresWebGL: false,
+  requiresPressMakeHook: false,
+  allowSmokePromotion: true,
+  mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
+  defaultSeed: 42,
+  defaultSceneId: "main",
+};
 
 function makeTestMediaProvider(
   generateImage: StudioMediaProviderHandle["provider"]["generateImage"],
@@ -1704,6 +1726,307 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     }
   }, 45_000);
 
+  it("migrates a committed legacy Godot v1 only in the isolated candidate and preserves custom gameplay", async () => {
+    const projectDir = path.join(tmpRoot, "legacy-godot-v1");
+    const playtest = makePassingPlaytestExecutor();
+    const godot = { godotPath: path.join(tmpRoot, "missing-godot") };
+    const host = new StudioHost({ playtest, enginesOptions: { godot } });
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Custom Lantern",
+      engineId: "godot-4",
+      autoBootstrapV1: false,
+    });
+    await host.closeProject();
+    const metaDir = path.join(projectDir, ".pressmake");
+    const ledgerPath = path.join(metaDir, "ledger.sqlite");
+    const main = "scripts/main.gd";
+    const oldTemplate = await readFile(releasedLegacyGodotScript, "utf8");
+    const customGameplay = oldTemplate
+      .replace("var score := 0", "var score := 25")
+      .replace("score += 100", "score += 75 + int(tick % 3)")
+      .replace("tuning[k] = parsed[k]", "tuning[k] = parsed[k] # Keep my tuning callback");
+    await writeFile(path.join(projectDir, main), customGameplay, "utf8");
+    const store = new LocalCasStore(path.join(metaDir, "cas"));
+    await store.init();
+    const baseline = await store.snapshotSource(projectDir);
+    const db = new DatabaseSync(ledgerPath);
+    try {
+      db.prepare("UPDATE projects SET playtest_profile_json = ?, baseline_source_rev = ? WHERE project_id = ?")
+        .run(JSON.stringify(legacyGodotProfile), baseline.sourceRev, created.project.projectId);
+    } finally {
+      db.close();
+    }
+
+    const buildFixture = async (stage: string, outDir: string): Promise<BuiltArtifact> => {
+      const bytes = Buffer.from(await readFile(path.join(stage, main), "utf8"));
+      await mkdir(outDir, { recursive: true });
+      await writeFile(path.join(outDir, "index.html"), bytes);
+      const manifest = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "godot-4",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [{ path: "index.html", bytes: bytes.length, sha256Hex: sha256Hex(bytes), contentType: "text/html; charset=utf-8" }],
+        totalBytes: bytes.length,
+      });
+      return {
+        ...manifest,
+        manifest: manifest.canonicalManifest,
+        outDir,
+        durationMs: 1,
+        warnings: [],
+        builtFromSourceRev: await store.computeSourceDigest(stage),
+      };
+    };
+    const build = vi.spyOn(Godot4EngineAdapter.prototype, "build").mockImplementation(buildFixture);
+    const ledger = new LocalLedger(ledgerPath);
+    try {
+      const legacyAdapter = new Godot4EngineAdapter(godot);
+      const legacyTurn = new TurnOrchestrator({
+        project: created.project,
+        workspaceDir: projectDir,
+        ledger,
+        store,
+        engine: {
+          id: "godot-4",
+          displayName: legacyAdapter.displayName,
+          scaffold: legacyAdapter.scaffold.bind(legacyAdapter),
+          skillsDir: legacyAdapter.skillsDir.bind(legacyAdapter),
+          playtestProfile: () => legacyGodotProfile,
+          async validate() { return { ok: true, durationMs: 0, issues: [] }; },
+          build: buildFixture,
+        },
+        session: createDeterministicStudioSession(),
+        playtest,
+      });
+      const oldTurnResult = await legacyTurn.execute({
+        commandId: "create-legacy-godot",
+        projectId: created.project.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: created.pointers.workerEpoch,
+        kind: "create",
+        prompt: "Create from the released legacy scaffold",
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(oldTurnResult.committed, oldTurnResult.errorMessage).toBe(true);
+      const original = oldTurnResult.revision!.sourceRev;
+      expect(await store.readSourceFile(original, main)).toBe(customGameplay);
+      expect(await legacyAdapter.validate(projectDir, { timeoutMs: 15_000 })).toMatchObject({ ok: false });
+
+      const opened = await host.openProject({ projectDir, autoBootstrapV1: false });
+      expect(opened.pointers.previewRev).toBe(1);
+      expect(opened.needsRepair).toBe(false);
+      expect(ledger.getProjectPolicy(created.project.projectId)?.profile.requiresPressMakeHook).toBe(true);
+      expect(ledger.getProjectSyncState(created.project.projectId)?.baselineSourceRev).toBe(baseline.sourceRev);
+      expect(await readFile(path.join(projectDir, main), "utf8")).toBe(customGameplay);
+
+      const candidate = await host.submitTuningSave({
+        projectId: opened.project.projectId,
+        projectSessionId: opened.projectSessionId,
+        expectedRevision: 1,
+        expectedCasVersion: opened.pointers.casVersion,
+        tuningPatch: { moveSpeed: 360 },
+      });
+      expect(candidate.committed, candidate.errorMessage).toBe(true);
+      const migrated = (await store.readSourceFile(candidate.revision!.sourceRev, main))!;
+      const expectedGameplay = customGameplay
+        .replace(/JavaScriptBridge\.eval\("window\.__PRESSMAKE_GODOT_PENDING_PATCH__[^\n]+/, "_pressmake_consume_legacy_patch()")
+        .replace(/JavaScriptBridge\.eval\("window\.__PRESSMAKE_GODOT_CLEAR_PATCH__[^\n]+/, "pass");
+      expect(migrated.slice(0, expectedGameplay.length)).toBe(expectedGameplay);
+      expect(migrated.slice(expectedGameplay.length)).toContain('JavaScriptBridge.get_interface("__PRESSMAKE_GODOT__")');
+      expect(await store.readSourceFile(original, main)).toBe(customGameplay);
+      const validated = await legacyAdapter.validate(projectDir, { timeoutMs: 15_000 });
+      expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
+    } finally {
+      build.mockRestore();
+      await host.closeProject();
+      ledger.close();
+    }
+  });
+
+  it("keeps the legacy pre-v1 Godot policy and baseline paired through failed startup recovery and retry", async () => {
+    const projectDir = path.join(tmpRoot, "godot-pre-v1-atomic");
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Legacy Pre-V1",
+      engineId: "godot-4",
+      autoBootstrapV1: false,
+    });
+    await host.closeProject();
+    const { projectId } = created.project;
+    const ledgerPath = path.join(projectDir, ".pressmake", "ledger.sqlite");
+    const store = new LocalCasStore(path.join(projectDir, ".pressmake", "cas"));
+    await store.init();
+    const legacyMain = await readFile(releasedLegacyGodotScript, "utf8");
+    await writeFile(path.join(projectDir, "scripts", "main.gd"), legacyMain);
+    const { sourceRev } = await store.snapshotSource(projectDir);
+    const db = new DatabaseSync(ledgerPath);
+    try {
+      db.prepare(`UPDATE projects SET playtest_profile_json = ?, baseline_source_rev = ?, pending_sync_source_rev = ?
+                  WHERE project_id = ?`)
+        .run(JSON.stringify(legacyGodotProfile), sourceRev, sourceRev, projectId);
+    } finally {
+      db.close();
+    }
+
+    const observer = new LocalLedger(ledgerPath);
+    const failSnapshot = vi.spyOn(LocalCasStore.prototype, "snapshotSource").mockImplementationOnce(async () => {
+      throw new Error("Snapshot interrupted");
+    });
+    try {
+      await expect(host.openProject({ projectDir, autoBootstrapV1: false })).rejects.toThrow("Snapshot interrupted");
+      expect(observer.getProjectPolicy(projectId)?.profile).toEqual(legacyGodotProfile);
+      expect(observer.getProjectSyncState(projectId)).toMatchObject({
+        baselineSourceRev: sourceRev,
+        pendingSyncSourceRev: null,
+        activeAttemptId: null,
+      });
+      failSnapshot.mockRestore();
+
+      const original = LocalCasStore.prototype.snapshotSource;
+      const observeSnapshot = vi.spyOn(LocalCasStore.prototype, "snapshotSource").mockImplementationOnce(async function (
+        this: LocalCasStore, workspaceDir,
+      ) {
+        expect(observer.getProjectPolicy(projectId)?.profile).toEqual(legacyGodotProfile);
+        expect(observer.getProjectSyncState(projectId)?.baselineSourceRev).toBe(sourceRev);
+        expect(() => observer.acquireMaintenanceLease(projectId)).toThrow(/busy/i);
+        return original.call(this, workspaceDir);
+      });
+      try {
+        const opened = await host.openProject({ projectDir, autoBootstrapV1: false });
+        expect(opened.needsRepair).toBe(false);
+        expect(observeSnapshot).toHaveBeenCalledOnce();
+        const sync = observer.getProjectSyncState(projectId)!;
+        expect(sync.baselineSourceRev).not.toBe(sourceRev);
+        expect(sync.activeAttemptId).toBeNull();
+        const migrated = await store.readSourceFile(sync.baselineSourceRev!, "scripts/main.gd");
+        expect(migrated).toContain("_init_web_bridge");
+        expect(migrated).not.toContain("JavaScriptBridge.eval");
+        expect(observer.getProjectPolicy(projectId)?.profile.requiresPressMakeHook).toBe(true);
+      } finally {
+        observeSnapshot.mockRestore();
+      }
+    } finally {
+      failSnapshot.mockRestore();
+      await host.closeProject();
+      observer.close();
+    }
+  });
+
+  it("takes a maintenance lease before repairing a corrupt warm artifact on open or preview", async () => {
+    const projectDir = path.join(tmpRoot, "repair-artifact-lease");
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Repair Lease",
+      engineId: "three-3d",
+      autoBootstrapV1: false,
+    });
+    const { projectId } = created.project;
+    const observer = new LocalLedger(path.join(projectDir, ".pressmake", "ledger.sqlite"));
+    const originalRepair = LocalCasStore.prototype.repairSealedArtifactFromBlobs;
+    const repair = vi.spyOn(LocalCasStore.prototype, "repairSealedArtifactFromBlobs").mockImplementation(async function (
+      this: LocalCasStore, digest,
+    ) {
+      expect(observer.getProjectSyncState(projectId)?.activeAttemptId).toMatch(/^maint-/);
+      expect(() => observer.acquireMaintenanceLease(projectId)).toThrow(/busy/i);
+      return originalRepair.call(this, digest);
+    });
+    try {
+      const boot = await host.ensureV1Bootstrapped({ projectId, projectSessionId: created.projectSessionId });
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const index = path.join(boot!.artifact!.outDir, "index.html");
+      const intact = await readFile(index);
+      const corrupt = async () => {
+        await rm(index);
+        await writeFile(index, "corrupt");
+      };
+      const start = () => host.startPreview({
+        projectId,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      await corrupt();
+      const gc = observer.acquireMaintenanceLease(projectId);
+      try {
+        await expect(start()).rejects.toThrow(/busy/i);
+        expect(repair).not.toHaveBeenCalled();
+        expect(await readFile(index, "utf8")).toBe("corrupt");
+      } finally {
+        observer.releaseMaintenanceLease(projectId, gc.leaseId);
+      }
+      await start();
+      expect(await readFile(index)).toEqual(intact);
+      expect(repair).toHaveBeenCalledTimes(1);
+      await host.closeProject();
+
+      await corrupt();
+      await rm(path.join(path.dirname(path.dirname(index)), "sealed.json"));
+      const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+      expect(reopened.needsRepair, reopened.repairReason).toBe(false);
+      expect(await readFile(index)).toEqual(intact);
+      expect(repair).toHaveBeenCalledTimes(2);
+      expect(observer.getProjectSyncState(projectId)?.activeAttemptId).toBeNull();
+    } finally {
+      repair.mockRestore();
+      await host.closeProject();
+      observer.close();
+    }
+  });
+
+  it("rejects a rename when close starts before commit and returns a rename committed before close", async () => {
+    const projectDir = path.join(tmpRoot, "rename-close-boundary");
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const created = await host.createProject({ targetDir: projectDir, name: "Before", autoBootstrapV1: false });
+    const { projectId } = created.project;
+    const metaDir = path.join(projectDir, ".pressmake");
+    const observer = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
+    const mirror = async () => JSON.parse(await readFile(path.join(metaDir, "project.json"), "utf8")).name;
+    const acquire = LocalLedger.prototype.acquireMaintenanceLease;
+    const release = LocalLedger.prototype.releaseMaintenanceLease;
+    let closing: Promise<void> | undefined;
+    const acquireSpy = vi.spyOn(LocalLedger.prototype, "acquireMaintenanceLease").mockImplementationOnce(function (
+      this: LocalLedger, ...args: Parameters<LocalLedger["acquireMaintenanceLease"]>
+    ) {
+      const lease = acquire.apply(this, args);
+      queueMicrotask(() => { closing = host.closeProject(); });
+      return lease;
+    });
+    try {
+      await expect(host.renameProject({ projectId, name: "Cancelled" })).rejects.toThrow(/closing/i);
+      await closing;
+      expect(await mirror()).toBe("Before");
+      expect(observer.getProject(projectId)?.name).toBe("Before");
+      expect(observer.getProjectSyncState(projectId)?.activeAttemptId).toBeNull();
+
+      await host.openProject({ projectDir, autoBootstrapV1: false });
+      const releaseSpy = vi.spyOn(LocalLedger.prototype, "releaseMaintenanceLease").mockImplementationOnce(function (
+        this: LocalLedger, ...args: Parameters<LocalLedger["releaseMaintenanceLease"]>
+      ) {
+        expect(observer.getProject(projectId)?.name).toBe("Committed");
+        closing = host.closeProject();
+        return release.apply(this, args);
+      });
+      try {
+        const renamed = await host.renameProject({ projectId, name: "Committed" });
+        expect(renamed.project.name).toBe("Committed");
+        expect(renamed.syncState.activeAttemptId).toBeNull();
+        await closing;
+        expect(await mirror()).toBe("Committed");
+        expect(observer.getProject(projectId)?.name).toBe("Committed");
+      } finally {
+        releaseSpy.mockRestore();
+      }
+    } finally {
+      acquireSpy.mockRestore();
+      await host.closeProject();
+      observer.close();
+    }
+  });
+
   it("M3 Round 2 regressions: pruneProjectCache preserves v1 Playtest frames (P1-1), renameProject is atomic on project.json failure (P1-3), and setGodotPath refreshes live Godot session (P1-6)", async () => {
     const projectDir = path.join(tmpRoot, "m3-r2-host-frames");
     const host = new StudioHost({
@@ -1774,25 +2097,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
       const db = new DatabaseSync(ledgerPath);
       db.prepare(`UPDATE projects SET playtest_profile_json = ?`).run(
-        JSON.stringify({
-          engineId: "godot-4",
-          viewports: [
-            { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
-            { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
-          ],
-          bootTimeoutMs: 25_000,
-          requiresWebGL: false,
-          requiresPressMakeHook: false,
-          allowSmokePromotion: true,
-          mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
-          defaultSeed: 42,
-          defaultSceneId: "lantern-main",
-        }),
+        JSON.stringify(legacyGodotProfile),
       );
       db.close();
       await writeFile(
         path.join(godotDir, "scripts", "main.gd"),
-        'extends Node2D\nfunc _ready():\n  JavaScriptBridge.eval("window.__OLD__=1")\n',
+        await readFile(releasedLegacyGodotScript, "utf8"),
         "utf8",
       );
       const reopenedGodot = await host.openProject({ projectDir: godotDir, autoBootstrapV1: false });
@@ -1858,27 +2168,14 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const legacyMainGdPath = path.join(legacyGodotDir, "scripts", "main.gd");
       await writeFile(
         legacyMainGdPath,
-        'extends Node2D\nfunc _ready():\n  JavaScriptBridge.eval("window.__OLD__ = 1")\n',
+        await readFile(releasedLegacyGodotScript, "utf8"),
         "utf8",
       );
       const lgStore = new LocalCasStore(path.join(legacyGodotDir, ".pressmake", "cas"));
       await lgStore.init();
       const legacySnap = await lgStore.snapshotSource(legacyGodotDir);
       const lgDb = new DatabaseSync(path.join(legacyGodotDir, ".pressmake", "ledger.sqlite"));
-      const legacyPolicyJson = JSON.stringify({
-        engineId: "godot-4",
-        viewports: [
-          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
-          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
-        ],
-        bootTimeoutMs: 25_000,
-        requiresWebGL: false,
-        requiresPressMakeHook: false,
-        allowSmokePromotion: true,
-        mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
-        defaultSeed: 42,
-        defaultSceneId: "lantern-main",
-      });
+      const legacyPolicyJson = JSON.stringify(legacyGodotProfile);
       lgDb
         .prepare("UPDATE projects SET playtest_profile_json = ?, baseline_source_rev = ? WHERE project_id = ?")
         .run(legacyPolicyJson, legacySnap.sourceRev, lgMeta.projectId);
@@ -1906,7 +2203,6 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const legacyCandDir = path.join(tmpRoot, "legacy-v1-cand");
       await lgStore.restoreSource(legacySnap.sourceRev, legacyCandDir);
       expect(await readFile(path.join(legacyCandDir, "scripts", "main.gd"), "utf8")).toContain("JavaScriptBridge.eval");
-      const { Godot4EngineAdapter } = await import("@pressmake/engine-godot-4");
       const gAdapter = new Godot4EngineAdapter();
       await gAdapter.prepareCandidateWorkspace(legacyCandDir);
       const valAfterPrep = await gAdapter.validate(legacyCandDir, { timeoutMs: 15_000 });

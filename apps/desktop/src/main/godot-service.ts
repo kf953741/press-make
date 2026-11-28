@@ -33,6 +33,7 @@ interface EngineSettingsFile {
 export class DesktopGodotService {
   private godotPath: string | undefined;
   private loaded = false;
+  private saveSettingsQueue: Promise<unknown> = Promise.resolve();
   private installController: AbortController | null = null;
   private activeInstallPromise: Promise<void> | null = null;
   private installStatus: GodotTemplateInstallStatus = {
@@ -41,20 +42,26 @@ export class DesktopGodotService {
     totalBytes: 0,
   };
   private readonly openEditors = new Map<string, GodotEditorHandle>();
+  private readonly editorOperations = new Map<string, Promise<unknown>>();
+  private disposed = false;
 
   constructor(private readonly settingsFilePath: string) {}
 
   async getSavedGodotPath(): Promise<string> {
     if (!this.loaded) {
-      this.loaded = true;
+      let savedPath: string | undefined;
       try {
         const raw = await readFile(this.settingsFilePath, "utf8");
         const parsed = JSON.parse(raw) as Partial<EngineSettingsFile>;
-        this.godotPath = typeof parsed.godotPath === "string" && parsed.godotPath.trim()
+        savedPath = typeof parsed.godotPath === "string" && parsed.godotPath.trim()
           ? parsed.godotPath.trim()
           : undefined;
       } catch {
-        this.godotPath = undefined;
+        savedPath = undefined;
+      }
+      if (!this.loaded) {
+        this.godotPath = savedPath;
+        this.loaded = true;
       }
     }
     return this.godotPath ?? "";
@@ -64,14 +71,18 @@ export class DesktopGodotService {
     const trimmed = rawPath.trim();
     this.godotPath = trimmed || undefined;
     this.loaded = true;
-    await mkdir(path.dirname(this.settingsFilePath), { recursive: true });
     const payload: EngineSettingsFile = {
       schemaVersion: 1,
       ...(trimmed ? { godotPath: trimmed } : {}),
     };
-    const tmp = `${this.settingsFilePath}.tmp-${randomUUID()}`;
-    await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    await rename(tmp, this.settingsFilePath);
+    const save = this.saveSettingsQueue.catch(() => {}).then(async () => {
+      await mkdir(path.dirname(this.settingsFilePath), { recursive: true });
+      const tmp = `${this.settingsFilePath}.tmp-${randomUUID()}`;
+      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      await rename(tmp, this.settingsFilePath);
+    });
+    this.saveSettingsQueue = save;
+    await save;
     return trimmed;
   }
 
@@ -198,42 +209,57 @@ export class DesktopGodotService {
     return process.platform === "win32" ? abs.toLowerCase() : abs;
   }
 
+  private async serializeEditorOperation<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.editorOperations.get(key) ?? Promise.resolve();
+    const operation = previous.catch(() => {}).then(run);
+    this.editorOperations.set(key, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.editorOperations.get(key) === operation) this.editorOperations.delete(key);
+    }
+  }
+
+  private async stopEditor(key: string): Promise<void> {
+    const handle = this.openEditors.get(key);
+    if (!handle) return;
+    await handle.stop();
+    this.openEditors.delete(key);
+  }
+
   async openProjectInEditor(projectDir: string): Promise<{ started: true; executablePath: string; pid?: number }> {
-    const status = await this.probeStatus();
-    if (!status.found || !status.executablePath) {
-      throw new Error("未检测到本机 Godot 4，请先安装或指定 Godot 可执行文件路径。");
-    }
     const key = this.editorKey(projectDir);
-    const prev = this.openEditors.get(key);
-    if (prev) {
-      this.openEditors.delete(key);
-      await prev.stop();
-    }
-    const handle = await launchGodotEditor(status.executablePath, projectDir);
-    this.openEditors.set(key, handle);
-    return {
-      started: true,
-      executablePath: status.executablePath,
-      ...(handle.pid !== undefined ? { pid: handle.pid } : {}),
-    };
+    return this.serializeEditorOperation(key, async () => {
+      if (this.disposed) throw new Error("Godot service is shutting down");
+      const status = await this.probeStatus();
+      if (!status.found || !status.executablePath) {
+        throw new Error("未检测到本机 Godot 4，请先安装或指定 Godot 可执行文件路径。");
+      }
+      await this.stopEditor(key);
+      const handle = await launchGodotEditor(status.executablePath, projectDir);
+      this.openEditors.set(key, handle);
+      return {
+        started: true,
+        executablePath: status.executablePath,
+        ...(handle.pid !== undefined ? { pid: handle.pid } : {}),
+      };
+    });
   }
 
   async stopEditorsForProject(projectDir?: string): Promise<void> {
     if (projectDir) {
       const key = this.editorKey(projectDir);
-      const h = this.openEditors.get(key);
-      if (h) {
-        this.openEditors.delete(key);
-        await h.stop();
-      }
+      await this.serializeEditorOperation(key, () => this.stopEditor(key));
       return;
     }
-    const handles = [...this.openEditors.values()];
-    this.openEditors.clear();
-    await Promise.allSettled(handles.map((h) => h.stop()));
+    const keys = new Set([...this.openEditors.keys(), ...this.editorOperations.keys()]);
+    await Promise.allSettled([...keys].map((key) =>
+      this.serializeEditorOperation(key, () => this.stopEditor(key)),
+    ));
   }
 
   dispose(): void {
+    this.disposed = true;
     void this.cancelInstall();
     void this.stopEditorsForProject();
   }

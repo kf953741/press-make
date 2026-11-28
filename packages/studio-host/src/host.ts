@@ -1,4 +1,5 @@
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { renameSync } from "node:fs";
+import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -707,6 +708,15 @@ export class StudioHost {
   async getProjectState(): Promise<StudioProjectSnapshot> {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
+    const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+    this.assertNotClosing(ctx);
+    return this.buildProjectSnapshot(ctx, meta);
+  }
+
+  private buildProjectSnapshot(
+    ctx: OpenProjectSession,
+    meta: Awaited<ReturnType<typeof readWorkspaceMetadataFiles>>,
+  ): StudioProjectSnapshot {
     const busyByOtherProcess = this.refreshBusyFlag(ctx);
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
@@ -714,8 +724,6 @@ export class StudioHost {
       throw new Error(`Project "${ctx.project.projectId}" missing from ledger`);
     }
     const revisions = ctx.ledger.listRevisions(ctx.project.projectId);
-    const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-    this.assertNotClosing(ctx);
     const bootstrapState = this.computeBootstrapState(ctx);
 
     const { pointers, ...projectMeta } = proj;
@@ -745,38 +753,43 @@ export class StudioHost {
     rev: RevisionRecord,
     opts?: { alreadyHoldingMaintenanceLease?: boolean; signal?: AbortSignal },
   ): Promise<BuiltArtifact> {
-    const needsRebuild = !(await ctx.store.hasSealedArtifact(rev.artifactDigestHex));
-    const runVerifyOrRebuild = async (signal?: AbortSignal): Promise<BuiltArtifact> => {
-      const verified = await ensureSealedArtifactForRevision({
+    const toArtifact = (verified: Awaited<ReturnType<typeof ensureSealedArtifactForRevision>>): BuiltArtifact => ({
+      manifest: verified.manifest,
+      artifactDigestHex: rev.artifactDigestHex,
+      artifactDigestLabel: rev.artifactDigestLabel,
+      outDir: verified.filesDir,
+      durationMs: 0,
+      warnings: [],
+    });
+    const ensureUnderLease = async (signal?: AbortSignal): Promise<BuiltArtifact> => {
+      signal?.throwIfAborted();
+      return toArtifact(await ensureSealedArtifactForRevision({
         store: ctx.store,
         engine: ctx.engine,
         revision: rev,
         ...(signal ? { signal } : {}),
-      });
-      return {
-        manifest: verified.manifest,
-        artifactDigestHex: rev.artifactDigestHex,
-        artifactDigestLabel: rev.artifactDigestLabel,
-        outDir: verified.filesDir,
-        durationMs: 0,
-        warnings: [],
-      };
+      }));
     };
 
     if (opts?.alreadyHoldingMaintenanceLease) {
-      return runVerifyOrRebuild(opts.signal);
+      return ensureUnderLease(opts.signal);
     }
-    if (needsRebuild) {
-      return this.trackMaintenanceOp(ctx, async (ac) => {
-        const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
-        try {
-          return await runVerifyOrRebuild(opts?.signal ?? ac.signal);
-        } finally {
-          this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
-        }
-      });
-    }
-    return this.trackMaintenanceOp(ctx, (ac) => runVerifyOrRebuild(opts?.signal ?? ac.signal));
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      try {
+        return toArtifact(await ctx.store.verifySealedArtifact(rev.artifactDigestHex));
+      } catch {
+        // A corrupt warm artifact and a missing cold artifact both require an exclusive lease
+        // before rechecking and publishing any files. Healthy reads can proceed during a turn.
+      }
+      this.assertNotClosing(ctx);
+      const signal = opts?.signal ? AbortSignal.any([ac.signal, opts.signal]) : ac.signal;
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        return await ensureUnderLease(signal);
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
   }
 
   async renameProject(rawReq: RenameProjectRequest): Promise<StudioProjectSnapshot> {
@@ -785,31 +798,39 @@ export class StudioHost {
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     return this.trackMaintenanceOp(ctx, async () => {
-      this.assertNotClosing(ctx);
       const trimmedName = req.name.trim();
-      // Serialize renames cross-process under SQLite maintenance lease so failed rollback can NEVER clobber a concurrent rename!
       const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+      const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
       try {
-        const prevRow = ctx.ledger.getProject(ctx.project.projectId);
-        const prevName = prevRow?.name ?? ctx.project.name;
+        const previous = ctx.ledger.getProject(ctx.project.projectId);
+        if (!previous) throw new Error("Project missing from ledger");
+        const { pointers: _pointers, ...project } = previous;
+        const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+        await writeFile(tmpPath, `${JSON.stringify({ ...project, name: trimmedName }, null, 2)}\n`, {
+          encoding: "utf8",
+          flag: "wx",
+        });
+        this.assertNotClosing(ctx);
+
+        // Keep SQLite and the mirror publication in the same event-loop turn. Close can
+        // cancel preparation above, and waits for a committed rename to return its snapshot.
         const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
-        const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
-        const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
         try {
-          await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
-          await rename(tmpPath, projectJsonPath);
+          renameSync(tmpPath, projectJsonPath);
         } catch (err) {
-          await rm(tmpPath, { force: true }).catch(() => {});
-          // Roll back authoritative SQLite name WHILE STILL HOLDING the exclusive maintenance lease!
-          try {
-            ctx.ledger.renameProject(ctx.project.projectId, prevName);
-          } catch {
-            // ignore secondary rollback failure
-          }
+          ctx.ledger.renameProject(ctx.project.projectId, previous.name);
           throw err;
         }
         ctx.project = updated;
-        return this.getProjectState();
+        const committed = this.buildProjectSnapshot(ctx, meta);
+        return {
+          ...committed,
+          syncState: { ...committed.syncState, activeAttemptId: null, activeOwnerPid: null },
+        };
+      } catch (err) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
       } finally {
         this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
       }

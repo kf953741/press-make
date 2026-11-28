@@ -102,11 +102,12 @@ export interface StudioEngineCatalogItem {
 }
 
 export interface GodotEnvironmentStatus {
+  generation: number;
   available: boolean;
   found: boolean;
   version?: string;
   executablePath?: string;
-  problem: "too_old" | "mono" | "custom" | "unknown" | null;
+  problem: "old" | "mono" | "custom" | "unknown" | null;
   webTemplatesInstalled: boolean;
   templatesFolder?: string;
   selfContained: boolean;

@@ -87,6 +87,56 @@ export interface ProjectPlaytestPolicy {
   expectedSuiteVersion: string;
 }
 
+export function isMonotonicGodotUpgrade(
+  current: ProjectPlaytestPolicy,
+  next: ProjectPlaytestPolicy,
+): boolean {
+  const { profile: from } = current;
+  const { profile: to } = next;
+  if (
+    current.expectedSuiteVersion !== next.expectedSuiteVersion ||
+    from.engineId !== "godot-4" || to.engineId !== "godot-4" ||
+    (from.requiresWebGL && !to.requiresWebGL) ||
+    (from.requiresPressMakeHook && !to.requiresPressMakeHook) ||
+    (!from.allowSmokePromotion && to.allowSmokePromotion) ||
+    to.bootTimeoutMs > from.bootTimeoutMs ||
+    from.defaultSeed !== to.defaultSeed ||
+    (from.defaultSceneId !== to.defaultSceneId &&
+      !(from.defaultSceneId === "main" && to.defaultSceneId === "lantern-main"))
+  ) return false;
+
+  const fromWaivers = new Set(from.waivedConsolePatterns);
+  const toWaivers = new Set(to.waivedConsolePatterns);
+  if ([...toWaivers].some((waiver) => !fromWaivers.has(waiver))) return false;
+
+  const fromAssertions = new Set(from.mandatoryAssertions);
+  const toAssertions = new Set(to.mandatoryAssertions);
+  if ([...fromAssertions].some((assertion) => !toAssertions.has(assertion))) return false;
+
+  const nextViewports = new Map(to.viewports.map((viewport) => [viewport.id, viewport]));
+  if (nextViewports.size !== to.viewports.length) return false;
+  let stricterViewport = to.viewports.length > from.viewports.length;
+  for (const previous of from.viewports) {
+    const proposed = nextViewports.get(previous.id);
+    if (
+      !proposed || previous.width !== proposed.width || previous.height !== proposed.height ||
+      (previous.isMobile && !proposed.isMobile) ||
+      (previous.hasTouch && !proposed.hasTouch)
+    ) return false;
+    stricterViewport ||= previous.isMobile !== proposed.isMobile || previous.hasTouch !== proposed.hasTouch;
+  }
+
+  return (
+    (!from.requiresWebGL && to.requiresWebGL) ||
+    (!from.requiresPressMakeHook && to.requiresPressMakeHook) ||
+    (Boolean(from.allowSmokePromotion) && !to.allowSmokePromotion) ||
+    to.bootTimeoutMs < from.bootTimeoutMs ||
+    toWaivers.size < fromWaivers.size ||
+    toAssertions.size > fromAssertions.size ||
+    stricterViewport
+  );
+}
+
 export type BeginOrReplayResult =
   | { replayed: false; attempt: AttemptRecord }
   | { replayed: true; attempt: AttemptRecord; revision?: RevisionRecord };
@@ -696,38 +746,6 @@ export class LocalLedger {
         if (sameProfile && sameSuite) {
           return;
         }
-        // Controlled monotonic strengthening ONLY for legacy Godot 4 policies (e.g. smoke -> strict gameplay,
-        // or requiresWebGL false -> true). Never allows weakening any policy, changing engineId, or changing suiteVersion.
-        const noWeakening =
-          (!existing.profile.requiresWebGL || profile.requiresWebGL) &&
-          (!existing.profile.requiresPressMakeHook || profile.requiresPressMakeHook) &&
-          (Boolean(existing.profile.allowSmokePromotion) || !profile.allowSmokePromotion) &&
-          existing.profile.mandatoryAssertions.every((a) => profile.mandatoryAssertions.includes(a)) &&
-          existing.profile.viewports.every((ev) =>
-            profile.viewports.some((pv) => pv.id === ev.id && pv.width === ev.width && pv.height === ev.height),
-          );
-        const strictlyStronger =
-          (!existing.profile.requiresWebGL && profile.requiresWebGL) ||
-          (!existing.profile.requiresPressMakeHook && profile.requiresPressMakeHook) ||
-          (Boolean(existing.profile.allowSmokePromotion) && !profile.allowSmokePromotion) ||
-          profile.mandatoryAssertions.length > existing.profile.mandatoryAssertions.length;
-        const isMonotonicGodotUpgrade =
-          sameSuite &&
-          existing.profile.engineId === "godot-4" &&
-          profile.engineId === "godot-4" &&
-          noWeakening &&
-          strictlyStronger;
-        if (isMonotonicGodotUpgrade) {
-          const now = new Date().toISOString();
-          this.db
-            .prepare(
-              `UPDATE projects
-               SET playtest_profile_json = ?, updated_at = ?
-               WHERE project_id = ?`,
-            )
-            .run(JSON.stringify(profile), now, projectId);
-          return;
-        }
         throw new PromotionGateError(
           `Refusing to overwrite immutable PlaytestPolicy on project "${projectId}" (existing suite=${existing.expectedSuiteVersion}, attempted suite=${expectedSuiteVersion})`,
         );
@@ -743,6 +761,34 @@ export class LocalLedger {
       if (res.changes !== 1) {
         throw new Error(`Project not found or policy concurrently set: ${projectId}`);
       }
+    });
+  }
+
+  /** Publishes a verified legacy Godot policy upgrade and the sealed pre-v1 baseline together. */
+  upgradeLegacyGodotPolicy(params: {
+    projectId: string;
+    policy: ProjectPlaytestPolicy;
+    lease: { leaseId: string; workerEpoch: number };
+    baselineSourceRev?: string;
+  }): void {
+    const { projectId, policy, lease, baselineSourceRev } = params;
+    this.runTransaction(() => {
+      this.assertActiveLease(projectId, lease.leaseId, lease.workerEpoch);
+      const project = this.getProject(projectId)!;
+      const existing = this.getProjectPolicy(projectId);
+      if (project.engineId !== "godot-4" || !existing || !isMonotonicGodotUpgrade(existing, policy)) {
+        throw new PromotionGateError(`Refusing to weaken or replace the Godot PlaytestPolicy on project "${projectId}"`);
+      }
+      if ((project.pointers.previewRev === null) !== (baselineSourceRev !== undefined)) {
+        throw new LedgerConflictError("Godot policy upgrade requires a sealed baseline exactly when v1 is uncommitted");
+      }
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET playtest_profile_json = ?, baseline_source_rev = COALESCE(?, baseline_source_rev), updated_at = ?
+           WHERE project_id = ?`,
+        )
+        .run(JSON.stringify(policy.profile), baselineSourceRev ?? null, new Date().toISOString(), projectId);
     });
   }
 
@@ -805,36 +851,6 @@ export class LocalLedger {
            WHERE project_id = ?`,
         )
         .run(sourceRev, JSON.stringify(parsedSnap), now, projectId);
-    });
-  }
-
-  /**
-   * Updates `baseline_source_rev` strictly BEFORE `v1` exists (e.g. during controlled legacy
-   * Godot 4 template bridge migration) so `v1` starts from the migrated zero-eval bridge.
-   */
-  updatePreV1BaselineSourceRev(
-    projectId: string,
-    sourceRev: string,
-    expectedLeaseId?: string,
-  ): boolean {
-    return this.runTransaction(() => {
-      const now = new Date().toISOString();
-      const res = expectedLeaseId
-        ? this.db
-            .prepare(
-              `UPDATE projects
-               SET baseline_source_rev = ?, updated_at = ?
-               WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id = ?`,
-            )
-            .run(sourceRev, now, projectId, expectedLeaseId)
-        : this.db
-            .prepare(
-              `UPDATE projects
-               SET baseline_source_rev = ?, updated_at = ?
-               WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id IS NULL`,
-            )
-            .run(sourceRev, now, projectId);
-      return res.changes === 1;
     });
   }
 

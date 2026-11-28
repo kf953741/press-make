@@ -227,6 +227,7 @@ export function registerDesktopIpc(params: {
   let lifecycleGeneration = 0;
   let previewStopGeneration = 0;
   let godotConfigGeneration = 0;
+  let godotStatusGeneration = 0;
 
   const canonicalizeRealFs = (target: string) => canonicalizeRealFsPath(target, params.driveHelperPath);
   const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
@@ -424,9 +425,12 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.closeProject, () =>
     runLifecycleSerialized(async () => {
       const closingDir = activeProject?.workspaceDir;
+      if (closingDir && params.godotService) {
+        const editorDir = await canonicalizeRealFs(closingDir).catch(() => closingDir);
+        await params.godotService.stopEditorsForProject(editorDir);
+      }
       activeProject = null;
       clearPreview();
-      if (closingDir) await params.godotService?.stopEditorsForProject(closingDir);
       return params.worker.call("closeProject");
     }),
   );
@@ -599,7 +603,7 @@ export function registerDesktopIpc(params: {
       ...req,
       projectSessionId,
     });
-    if (activeProject?.project.projectId === snap.project.projectId) {
+    if (activeProject?.projectSessionId === snap.projectSessionId) {
       activeProject = snap;
     }
     await recentStore
@@ -644,10 +648,10 @@ export function registerDesktopIpc(params: {
           )
         : null;
       const isActive = activeCanonical !== null && activeCanonical === targetKey;
+      await params.godotService?.stopEditorsForProject(targetFsPath);
       if (isActive) {
         const prevActive = activeProject;
         const prevOrigin = activePreviewOrigin;
-        await params.godotService?.stopEditorsForProject(targetFsPath);
         clearPreview();
         try {
           await params.worker.call("closeProject");
@@ -742,8 +746,10 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.listEngineCatalog, () => [...STUDIO_ENGINE_CATALOG]);
 
   handle(IPC_CHANNELS.probeGodotStatus, async (_ev, rawReq) => {
+    const generation = ++godotStatusGeneration;
     if (!params.godotService) {
       return {
+        generation,
         available: false,
         found: false,
         problem: null,
@@ -754,10 +760,14 @@ export function registerDesktopIpc(params: {
       };
     }
     const parsed = ProbeGodotRequestSchema.parse(rawReq);
-    const gen = godotConfigGeneration;
+    const configGeneration = godotConfigGeneration;
     const status = await params.godotService.probeStatus(parsed?.godotPath);
-    // Drop stale delayed probe responses if `saveGodotPath` ran concurrently!
-    if (gen === godotConfigGeneration && !parsed?.godotPath && status.found && status.executablePath) {
+    if (
+      configGeneration === godotConfigGeneration &&
+      generation === godotStatusGeneration &&
+      parsed?.godotPath === undefined &&
+      status.found && status.executablePath
+    ) {
       await params.worker
         .call("setGodotPath", {
           godotPath: status.executablePath,
@@ -765,22 +775,23 @@ export function registerDesktopIpc(params: {
         })
         .catch(() => {});
     }
-    return status;
+    return { ...status, generation };
   });
 
   handle(IPC_CHANNELS.saveGodotPath, async (_ev, rawReq) => {
     if (!params.godotService) throw new Error("Godot service is unavailable");
     const req = SaveGodotPathRequestSchema.parse(rawReq);
-    const gen = ++godotConfigGeneration;
+    const generation = ++godotStatusGeneration;
+    const configGeneration = ++godotConfigGeneration;
     const saved = await params.godotService.saveGodotPath(req.godotPath);
     const status = await params.godotService.probeStatus(saved);
-    if (gen === godotConfigGeneration) {
+    if (configGeneration === godotConfigGeneration) {
       await params.worker.call("setGodotPath", {
         godotPath: status.executablePath ?? saved,
         ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
       });
     }
-    return status;
+    return { ...status, generation };
   });
 
   handle(IPC_CHANNELS.pickGodotExecutable, async () => {
@@ -825,13 +836,16 @@ export function registerDesktopIpc(params: {
     return params.godotService.cancelInstall();
   });
 
-  handle(IPC_CHANNELS.openProjectInGodot, async (_ev, rawReq) => {
-    if (!params.godotService) throw new Error("Godot service is unavailable");
-    const req = OpenProjectInGodotRequestSchema.parse(rawReq);
-    currentSessionFor(req);
-    if (!activeProject) throw new Error("No active project");
-    return params.godotService.openProjectInEditor(activeProject.workspaceDir);
-  });
+  handle(IPC_CHANNELS.openProjectInGodot, (_ev, rawReq) =>
+    runLifecycleSerialized(async () => {
+      if (!params.godotService) throw new Error("Godot service is unavailable");
+      const req = OpenProjectInGodotRequestSchema.parse(rawReq);
+      currentSessionFor(req);
+      if (!activeProject) throw new Error("No active project");
+      const editorDir = await canonicalizeRealFs(activeProject.workspaceDir);
+      return params.godotService.openProjectInEditor(editorDir);
+    }),
+  );
 
   handle(IPC_CHANNELS.setWindowTheme, (_ev, rawReq) => {
     const req = SetWindowThemeRequestSchema.parse(rawReq);
