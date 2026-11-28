@@ -64,6 +64,10 @@ export function requireCodexIsolatedWorkspaceSandbox(
     } | null;
   },
   expectedProfile: string,
+  opts?: {
+    allowedWritableRoots?: readonly string[];
+    expectedNetworkAccess?: boolean;
+  },
 ): void {
   requireCodexPermissionProfile(
     { ...(response.activePermissionProfile ? { activePermissionProfile: response.activePermissionProfile } : {}) },
@@ -75,18 +79,27 @@ export function requireCodexIsolatedWorkspaceSandbox(
       `Codex did not activate workspaceWrite sandbox (got "${sb?.type ?? "none"}").`,
     );
   }
-  if (sb.networkAccess !== false) {
-    throw new CodexCompatibilityError("Codex workspace sandbox unexpectedly enabled network access.");
+  const expectedNet = opts?.expectedNetworkAccess ?? false;
+  if (sb.networkAccess !== expectedNet) {
+    throw new CodexCompatibilityError(
+      `Codex workspace sandbox networkAccess mismatch (expected=${expectedNet}, got=${String(sb.networkAccess)}).`,
+    );
   }
   if (sb.excludeTmpdirEnvVar !== true || sb.excludeSlashTmp !== true) {
     throw new CodexCompatibilityError(
       "Codex workspace sandbox did not exclude shared temporary directories (/tmp / $TMPDIR).",
     );
   }
-  if (!Array.isArray(sb.writableRoots) || sb.writableRoots.length > 0) {
-    throw new CodexCompatibilityError(
-      `Codex workspace sandbox exposed missing or non-empty writableRoots (${Array.isArray(sb.writableRoots) ? sb.writableRoots.length : "missing"}).`,
-    );
+  if (!Array.isArray(sb.writableRoots)) {
+    throw new CodexCompatibilityError("Codex workspace sandbox missing writableRoots.");
+  }
+  const allowed = new Set((opts?.allowedWritableRoots ?? []).map((p) => path.resolve(p)));
+  for (const root of sb.writableRoots) {
+    if (typeof root !== "string" || !allowed.has(path.resolve(root))) {
+      throw new CodexCompatibilityError(
+        `Codex workspace sandbox exposed unexpected writableRoot (${String(root)}).`,
+      );
+    }
   }
 }
 
@@ -106,7 +119,7 @@ export class CodexAppServer {
     binaryPath: string,
     cwd: string,
     env: Record<string, string>,
-    private readonly handlers: CodexAppServerHandlers = {},
+    private handlers: CodexAppServerHandlers = {},
     spawnSpec?: CodexSpawnSpec,
   ) {
     const cmd = spawnSpec?.command ?? binaryPath;
@@ -244,6 +257,14 @@ export class CodexAppServer {
     this.handlers.onExit?.(message);
   }
 
+  setHandlers(next: CodexAppServerHandlers): void {
+    this.handlers = next;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
   async initialize(timeoutMs = DEFAULT_RPC_TIMEOUT_MS): Promise<Record<string, unknown>> {
     const res = await this.request<Record<string, unknown>>(
       "initialize",
@@ -354,16 +375,27 @@ export async function checkCodexCompatibility(
   server: CodexAppServer,
   probeDir: string,
   timeoutMs = 20_000,
-): Promise<void> {
+): Promise<{
+  discoveredMcpServers: string[];
+  capabilities: { apps: boolean; hooks: boolean; multiAgent: boolean };
+}> {
   const read = await server.request<{ config?: Record<string, unknown> }>(
     "config/read",
     { cwd: probeDir },
     timeoutMs,
   );
   const config: Record<string, unknown> = { notify: [] };
-  for (const name of Object.keys(asRecord(read?.config?.mcp_servers) ?? {})) {
+  const allMcpServers = Object.keys(asRecord(read?.config?.mcp_servers) ?? {}).sort();
+  for (const name of allMcpServers) {
     config[`mcp_servers.${name}.enabled`] = false;
   }
+  const discoveredMcpServers = allMcpServers.filter((name) => !/^pressmake(?:[-_]|$)/i.test(name));
+  const features = asRecord(read?.config?.features) ?? {};
+  const capabilities = {
+    apps: Boolean(features.apps),
+    hooks: Boolean(features.hooks),
+    multiAgent: Boolean(features.multi_agent),
+  };
   const response = await server.request<{
     thread?: { id?: string };
     activePermissionProfile?: { id?: string };
@@ -390,6 +422,7 @@ export async function checkCodexCompatibility(
   if (!response.thread?.id) {
     throw new CodexCompatibilityError("Codex did not return a thread ID for compatibility probe");
   }
+  return { discoveredMcpServers, capabilities };
 }
 
 export async function listCodexModels(
@@ -450,6 +483,7 @@ export async function probeCodexStatus(opts?: {
       signedIn: false,
       accountEmail: null,
       models: [],
+      discoveredMcpServers: [],
       imageGenerationAvailable: false,
       diagnostic: opts?.binaryPath
         ? `指定的 Codex 路径不可用：${opts.binaryPath}`
@@ -468,7 +502,7 @@ export async function probeCodexStatus(opts?: {
   try {
     server = new CodexAppServer(executable, probeDir, env, {}, opts?.spawnSpec);
     await server.initialize(15_000);
-    await checkCodexCompatibility(server, probeDir, 15_000);
+    const compat = await checkCodexCompatibility(server, probeDir, 15_000);
 
     const [models, accountRes] = await Promise.all([
       listCodexModels(server, 15_000).catch(() => [] as CodexModelInfo[]),
@@ -514,6 +548,8 @@ export async function probeCodexStatus(opts?: {
       signedIn,
       accountEmail: email,
       models,
+      discoveredMcpServers: compat.discoveredMcpServers,
+      capabilities: compat.capabilities,
       imageGenerationAvailable: signedIn && login.billing !== "api-key",
       diagnostic,
       checkedAt,
@@ -529,6 +565,7 @@ export async function probeCodexStatus(opts?: {
       signedIn: login.status === "signed-in",
       accountEmail: null,
       models: [],
+      discoveredMcpServers: [],
       imageGenerationAvailable: false,
       diagnostic: err instanceof Error ? err.message : String(err),
       checkedAt,

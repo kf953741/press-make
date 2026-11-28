@@ -199,6 +199,13 @@ if (existsSync(path.join(godotPkgDir, "skills"))) {
     dereference: true,
   });
 }
+const studioSkillsSrc = path.join(repoRoot, "packages", "agent", "skills");
+if (existsSync(studioSkillsSrc)) {
+  await cp(studioSkillsSrc, path.join(extraRuntimeDir, "studio-skills"), {
+    recursive: true,
+    dereference: true,
+  });
+}
 
 const phaserRealDir = path.dirname(await realpath(engineRequire.resolve("phaser/package.json")));
 let threeRealDir = path.dirname(await realpath(threeRequire.resolve("three")));

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ import {
   type SessionSnapshot,
   type TurnCommand,
 } from "@pressmake/protocol";
-import { normalizeAndHashManifest, sha256Base32, sha256Hex } from "@pressmake/protocol/node";
+import { normalizeAndHashManifest, sha256Base32, sha256FileStreaming, sha256Hex } from "@pressmake/protocol/node";
 import {
   AssetAdoptionError,
   CommandPayloadMismatchError,
@@ -2646,4 +2646,238 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("M3.3: streams >64 MiB binary assets with O(1) CAS, APFS CoW staging, cache filtering, and multimodal repair feedback", async () => {
+    const root = await makeTempDir();
+    const ws = path.join(root, "ws-large");
+    const casDir = path.join(root, "cas");
+    const externalBase = path.join(root, "external-staging");
+    const restoreDir = path.join(root, "restored");
+    try {
+      await mkdir(path.join(ws, "assets"), { recursive: true });
+      await mkdir(path.join(ws, "src"), { recursive: true });
+      await mkdir(path.join(ws, ".godot", "imported"), { recursive: true });
+      await mkdir(path.join(ws, "Library"), { recursive: true });
+      await mkdir(path.join(ws, "Temp"), { recursive: true });
+      await mkdir(path.join(ws, "Obj"), { recursive: true });
+      await mkdir(path.join(ws, "Logs"), { recursive: true });
+
+      // 68 MiB synthetic GLB (> old 64 MiB binary restore cap!) + .uid/.meta preserved + engine caches excluded
+      const bigGlbPath = path.join(ws, "assets", "boss.glb");
+      const chunk = Buffer.alloc(1024 * 1024, 0x42);
+      chunk.write("glTF", 0, "ascii");
+      const bigParts: Buffer[] = [];
+      for (let i = 0; i < 68; i++) {
+        const b = Buffer.from(chunk);
+        b[16] = i & 0xff;
+        bigParts.push(b);
+      }
+      await writeFile(bigGlbPath, Buffer.concat(bigParts));
+      const expectedGlbHash = await sha256FileStreaming(bigGlbPath);
+
+      await writeFile(path.join(ws, "assets", "boss.glb.uid"), "uid://boss_model_01\n", "utf8");
+      await writeFile(path.join(ws, "assets", "boss.glb.meta"), "guid: abc123\n", "utf8");
+      await writeFile(path.join(ws, "src", "main.ts"), "export const v = 1;\n", "utf8");
+      await writeFile(path.join(ws, ".godot", "imported", "cached.scn"), "cache", "utf8");
+      await writeFile(path.join(ws, "Library", "artifact.bin"), "unity-cache", "utf8");
+      await writeFile(path.join(ws, "Temp", "scratch.dat"), "temp", "utf8");
+      await writeFile(path.join(ws, "Obj", "x.o"), "obj", "utf8");
+      await writeFile(path.join(ws, "Logs", "run.log"), "log", "utf8");
+
+      const store = new LocalCasStore(casDir);
+      await store.init();
+      const snap = await store.snapshotSource(ws);
+      const manifest = await store.verifySealedSource(snap.sourceRev);
+      const byPath = new Map(manifest.files.map((f) => [f.path, f]));
+
+      expect(byPath.get("assets/boss.glb")?.bytes).toBe(68 * 1024 * 1024);
+      expect(byPath.get("assets/boss.glb")?.sha256Hex).toBe(expectedGlbHash.sha256Hex);
+      expect(byPath.get("assets/boss.glb.uid")).toBeDefined();
+      expect(byPath.get("assets/boss.glb.meta")).toBeDefined();
+      expect(manifest.files.some((f) => f.path.startsWith(".godot/"))).toBe(false);
+      expect(manifest.files.some((f) => f.path.startsWith("Library/"))).toBe(false);
+      expect(manifest.files.some((f) => f.path.startsWith("Temp/"))).toBe(false);
+      expect(manifest.files.some((f) => f.path.startsWith("Obj/"))).toBe(false);
+      expect(manifest.files.some((f) => f.path.startsWith("Logs/"))).toBe(false);
+
+      // Verify & restore >64 MiB binary cleanly!
+      await store.verifySealedSource(snap.sourceRev);
+      await store.assertSourceRecoverable(snap.sourceRev);
+      await store.restoreSource(snap.sourceRev, restoreDir);
+      expect((await sha256FileStreaming(path.join(restoreDir, "assets", "boss.glb"))).sha256Hex).toBe(
+        expectedGlbHash.sha256Hex,
+      );
+
+      // Single-materialize external staging + APFS CoW isolation check!
+      const staging = await store.createIsolatedStagingFromSourceRev(snap.sourceRev, {
+        externalBaseDir: externalBase,
+      });
+      try {
+        const realExternalBase = await realpath(externalBase);
+        expect(staging.stagingWorkspace.startsWith(realExternalBase)).toBe(true);
+        expect(staging.privateTmpDir.startsWith(realExternalBase)).toBe(true);
+        if (process.platform === "darwin") {
+          expect(staging.materializationMode).toBe("cow");
+        }
+        // Mutating staged file MUST NOT mutate CAS blob!
+        await writeFile(path.join(staging.stagingWorkspace, "assets", "boss.glb"), "mutated-candidate", "utf8");
+        await store.verifySealedSource(snap.sourceRev);
+      } finally {
+        await staging.cleanup();
+      }
+
+      // Multimodal repairFeedback: failed Playtest attaches keyframe PNG data URL + seed + startSceneId!
+      const projDir = path.join(root, "proj-mm");
+      await mkdir(path.join(projDir, ".pressmake"), { recursive: true });
+      const engine = makeFakeEngine();
+      await engine.scaffold(projDir, "sunlit-cove", "Multimodal Repair");
+      const pStore = new LocalCasStore(path.join(projDir, ".pressmake", "cas"));
+      await pStore.init();
+      const ledger = new LocalLedger(path.join(projDir, ".pressmake", "ledger.sqlite"));
+      const meta: ProjectMeta = {
+        projectId: "proj-mm-repair",
+        name: "Multimodal Repair",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: new Date().toISOString(),
+      };
+      const profile = engine.playtestProfile(meta);
+      ledger.createProject(meta, { profile, expectedSuiteVersion: "1.0.0" });
+      const baseSnap = await pStore.snapshotSource(projDir);
+      const fakePng = makeRealValidPng(16, 16);
+
+      const receivedFeedbacks: CodingRunRequest["repairFeedback"][] = [];
+      const repairSession: CodingSession = {
+        adapterKind: "mock",
+        async run(req) {
+          if (req.command.kind === "edit") {
+            receivedFeedbacks.push(req.repairFeedback);
+            await writeFile(
+              path.join(req.workspaceDir, "src", "main.ts"),
+              `export const ok = ${req.repairFeedback ? "true" : "false"};\n`,
+              "utf8",
+            );
+          }
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: req.repairFeedback ? "Fixed using screenshot" : "First try",
+            provider: "fake",
+            modelId: "fake-v1",
+            inputTokens: 100,
+            cachedInputTokens: 60,
+            outputTokens: 30,
+            costUsd: 0.001,
+            snapshot: {
+              formatVersion: 1,
+              adapterKind: "mock",
+              provider: "fake",
+              modelId: "fake-v1",
+              headerJson: "{}",
+              entriesJson: "[]",
+              activeLeafId: null,
+              savedAt: new Date().toISOString(),
+            },
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async restore() {},
+        async exportSnapshot() {
+          return {
+            formatVersion: 1,
+            adapterKind: "mock",
+            provider: "fake",
+            modelId: "fake-v1",
+            headerJson: "{}",
+            entriesJson: "[]",
+            activeLeafId: null,
+            savedAt: new Date().toISOString(),
+          };
+        },
+      };
+      ledger.setProjectBaseline(meta.projectId, baseSnap.sourceRev, await repairSession.exportSnapshot());
+
+      let editPtCalls = 0;
+      const playtest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(opts) {
+          await mkdir(path.join(opts.evidenceOutputDir, "frames"), { recursive: true });
+          const shotRel = "frames/desktop.png";
+          await writeFile(path.join(opts.evidenceOutputDir, shotRel), fakePng);
+          const isFailEdit = editPtCalls === 1;
+          const ev = makeEvidence(opts.artifact.artifactDigestHex, !isFailEdit);
+          ev.contactSheetPaths = [shotRel];
+          if (isFailEdit) {
+            ev.assertions = [
+              {
+                id: "real_input_moves_player",
+                viewportId: "desktop",
+                name: "real_input_moves_player",
+                mandatory: true,
+                passed: false,
+                message: "Player stuck at wall",
+                screenshotPath: shotRel,
+              },
+            ];
+          }
+          editPtCalls++;
+          return ev;
+        },
+      };
+
+      const orch = new TurnOrchestrator({
+        project: meta,
+        workspaceDir: projDir,
+        ledger,
+        store: pStore,
+        engine,
+        playtest,
+        session: repairSession,
+        externalStagingBaseDir: externalBase,
+      });
+      const v1 = await orch.execute({
+        commandId: "cmd-mm-v1",
+        projectId: meta.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: 1,
+        kind: "create",
+        prompt: "Bootstrap v1",
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      expect(v1.committed, v1.errorMessage).toBe(true);
+      const p1 = ledger.getProject(meta.projectId)!.pointers;
+      const turnRes = await orch.execute(
+        {
+          commandId: "cmd-mm-1",
+          projectId: meta.projectId,
+          expectedRevision: p1.previewRev!,
+          expectedCasVersion: p1.casVersion,
+          workerEpoch: p1.workerEpoch,
+          kind: "edit",
+          prompt: "Fix player collision",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        undefined,
+        { maxAiRepairRounds: 1 },
+      );
+      ledger.close();
+      expect(turnRes.committed, turnRes.errorMessage).toBe(true);
+      expect(turnRes.repairAttempts).toBe(1);
+      expect(receivedFeedbacks.length).toBe(2);
+      expect(receivedFeedbacks[1]?.stage).toBe("playtest");
+      expect(receivedFeedbacks[1]?.screenshotDataUrls?.length).toBe(1);
+      expect(receivedFeedbacks[1]?.screenshotDataUrls?.[0]?.startsWith("data:image/png;base64,")).toBe(true);
+      expect(receivedFeedbacks[1]?.seed).toBe(profile.defaultSeed);
+      expect(receivedFeedbacks[1]?.startSceneId).toBe(profile.defaultSceneId);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

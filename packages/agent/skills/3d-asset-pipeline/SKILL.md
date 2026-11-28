@@ -1,0 +1,17 @@
+---
+name: 3d-asset-pipeline
+description: 3D scene composition, GLB/glTF asset budget, lighting & materials, Three.js Raycaster picking, and Canvas2D/SwiftShader resilience for Three.js 3D and Godot 3D projects.
+---
+
+# 3D Scene, Lighting & Asset Pipeline
+
+## Lighting, Materials & Readability
+- Use a structured 3-point or hemisphere + directional sun + rim light setup so silhouettes read crisply at both `1280x720` and `390x844` without washed-out flats or pitch-black shadows.
+- Add atmospheric depth (subtle distance fog, ground/water reference grid or horizon gradient, contact shadow under the player) so 3D spatial depth and speed are immediately legible.
+- Keep procedural meshes and `.glb` models lightweight with clean material roughness/metalness contrast and properly disposed geometries/textures on restart/teardown.
+
+## Three.js Runtime & Preview Contract
+- Only import `three` and `three/addons/*` (no external CDN fetches or `node:*` imports; runtime is strictly offline!).
+- Keep deterministic fixed-step simulation separated in `src/sim.ts`.
+- Tag interactive/editable meshes with semantic `userData.pressmakeObjectId` and `userData.pressmakeLabel` so Press Make's 3D Raycaster object picker lets creators click any object on stage to tune or modify it!
+- Maintain clean renderer fallback behavior when WebGL is software-rendered or unavailable so the game boots cleanly without unhandled WebGL exceptions.

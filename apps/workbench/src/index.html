@@ -139,11 +139,17 @@
                   </button>
                   <span class="composer-cost" id="composer-cost-label"></span>
                 </div>
-                <button class="send-circle" id="btn-composer-send" title="发送">
-                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8" />
-                  </svg>
-                </button>
+                <div class="composer-foot-right">
+                  <div class="composer-mode-seg" id="composer-mode-seg" role="group" aria-label="创作模式">
+                    <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收">执行</button>
+                    <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动">规划</button>
+                  </div>
+                  <button class="send-circle" id="btn-composer-send" title="发送">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -519,6 +525,34 @@
                 <span>自定义 Codex 可执行路径（可选，留空自动发现）</span>
                 <input id="inp-codex-binary" class="text-field" type="text" placeholder="/opt/homebrew/bin/codex" />
               </label>
+
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>网页检索（web_search）</span>
+                  <select id="sel-codex-websearch" class="text-field">
+                    <option value="cached">cached（缓存检索，推荐）</option>
+                    <option value="live">live（实时联网搜索）</option>
+                    <option value="disabled">disabled（完全关闭）</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span>沙箱 Shell 网络权限</span>
+                  <select id="sel-codex-network" class="text-field">
+                    <option value="disabled">disabled（默认离线沙箱）</option>
+                    <option value="project-allowed">project-allowed（允许项目内网络）</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="secret-box" id="codex-mcp-box">
+                <div class="secret-head">
+                  <span>外部 MCP 白名单（默认全关，递归挂载 Press Make 已被禁止）</span>
+                  <span class="secret-badge" id="codex-capabilities-badge">标准能力</span>
+                </div>
+                <div class="codex-mcp-list" id="codex-mcp-list">
+                  <span class="agent-muted">检测本机 Codex 配置后显示可选外部 MCP 服务器…</span>
+                </div>
+              </div>
             </div>
 
             <!-- Panel 2: Universal BYOK -->

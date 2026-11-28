@@ -102,6 +102,21 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     attemptId: z.string().min(1),
     timestamp: z.string().datetime(),
   }),
+  z.object({
+    type: z.literal("plan_proposed"),
+    attemptId: z.string().min(1),
+    planId: z.string().min(1),
+    title: z.string().min(1),
+    baseSourceRev: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("questionnaire_requested"),
+    attemptId: z.string().min(1),
+    questionnaireId: z.string().min(1),
+    questionCount: z.number().int().positive(),
+    timestamp: z.string().datetime(),
+  }),
 ]);
 export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
 
@@ -120,8 +135,47 @@ export const AiRepairFeedbackSchema = z.object({
   stage: z.enum(["validation", "build", "playtest"]),
   summary: z.string().min(1),
   details: z.array(z.string()),
+  screenshotDataUrls: z.array(z.string().min(1)).max(4).optional(),
+  seed: z.number().int().optional(),
+  startSceneId: z.string().min(1).optional(),
 });
 export type AiRepairFeedback = z.infer<typeof AiRepairFeedbackSchema>;
+
+export const TurnQuestionnaireQuestionSchema = z.object({
+  id: z.string().min(1).max(64),
+  question: z.string().min(1).max(240),
+  options: z.array(z.string().min(1).max(160)).min(2).max(6),
+  multiSelect: z.boolean().default(false),
+});
+export type TurnQuestionnaireQuestion = z.infer<typeof TurnQuestionnaireQuestionSchema>;
+
+export const TurnQuestionnaireSchema = z.object({
+  questionnaireId: z.string().min(1),
+  title: z.string().min(1).max(120).optional(),
+  questions: z.array(TurnQuestionnaireQuestionSchema).min(1).max(3),
+  baseSourceRev: z.string().min(1).optional(),
+  createdAt: z.string().datetime(),
+});
+export type TurnQuestionnaire = z.infer<typeof TurnQuestionnaireSchema>;
+
+export const ExecutionPlanStepSchema = z.object({
+  id: z.string().min(1).max(64),
+  title: z.string().min(1).max(160),
+  detail: z.string().min(1).max(600),
+});
+export type ExecutionPlanStep = z.infer<typeof ExecutionPlanStepSchema>;
+
+export const ExecutionPlanProposalSchema = z.object({
+  planId: z.string().min(1),
+  title: z.string().min(1).max(160),
+  summary: z.string().min(1).max(1200),
+  steps: z.array(ExecutionPlanStepSchema).min(1).max(10),
+  prompt: z.string().min(1),
+  baseSourceRev: z.string().min(1),
+  baseRevision: SafeNonNegativeIntSchema,
+  createdAt: z.string().datetime(),
+});
+export type ExecutionPlanProposal = z.infer<typeof ExecutionPlanProposalSchema>;
 
 export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli"]);
 export type AiEngineMode = z.infer<typeof AiEngineModeSchema>;
@@ -162,6 +216,9 @@ export const AiSettingsSchema = z.object({
       modelId: z.string().trim().optional(),
       reasoningEffort: z.string().trim().optional(),
       imageGenerationEnabled: z.boolean().default(true),
+      webSearchMode: z.enum(["cached", "live", "disabled"]).default("cached"),
+      shellNetworkMode: z.enum(["disabled", "project-allowed"]).default("disabled"),
+      allowedMcpServers: z.array(z.string().min(1).max(128)).default([]),
     })
     .default({}),
 });
@@ -184,6 +241,14 @@ export const CodexDiscoveryStatusSchema = z.object({
   signedIn: z.boolean(),
   accountEmail: z.string().nullable(),
   models: z.array(CodexModelInfoSchema).default([]),
+  discoveredMcpServers: z.array(z.string()).default([]),
+  capabilities: z
+    .object({
+      apps: z.boolean(),
+      hooks: z.boolean(),
+      multiAgent: z.boolean(),
+    })
+    .optional(),
   imageGenerationAvailable: z.boolean(),
   diagnostic: z.string().nullable(),
   checkedAt: z.string().datetime(),
@@ -688,6 +753,15 @@ export interface CodingRunRequest {
   attemptId: string;
   command: TurnCommand;
   workspaceDir: string;
+  /** Optional sibling private temp directory pre-created alongside an external candidate workspace. */
+  privateTmpDir?: string;
+  /** Execution mode: `"plan"` enforces read-only at BOTH Codex permissions and host tool bridge! */
+  mode?: "execute" | "plan";
+  /** Committed base revision & sealed sourceRev this turn starts from (binds Plan Mode & Codex thread/fork!). */
+  baseRevision?: number;
+  baseSourceRev?: string;
+  /** Creator answers supplied when resuming after a short Plan Mode questionnaire. */
+  questionnaireAnswers?: Record<string, string | string[]>;
   systemPrompt: string;
   userPrompt: string;
   stageScreenshotDataUrl?: string;
@@ -708,12 +782,15 @@ export interface CodingRunResult {
   cancelled: boolean;
   finalText: string;
   inputTokens: number;
+  cachedInputTokens?: number;
   outputTokens: number;
   costUsd: number;
   provider: string;
   modelId: string;
   snapshot: SessionSnapshot;
   generatedImages?: GeneratedTurnImage[];
+  plan?: ExecutionPlanProposal;
+  questionnaire?: TurnQuestionnaire;
   errorMessage?: string;
 }
 

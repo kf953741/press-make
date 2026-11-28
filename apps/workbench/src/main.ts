@@ -4,9 +4,11 @@ import type {
   ByokApiProtocol,
   ByokPresetId,
   CodexDiscoveryStatus,
+  ExecutionPlanProposal,
   GeneratedTurnImage,
   LockedRule,
   StableObjectRef,
+  TurnQuestionnaire,
 } from "@pressmake/protocol";
 import {
   clientPointToNormalizedStageCoords,
@@ -46,6 +48,10 @@ interface StreamNote {
   text: string;
   subtext?: string;
   images?: GeneratedTurnImage[];
+  plan?: ExecutionPlanProposal;
+  questionnaire?: TurnQuestionnaire;
+  planPrompt?: string;
+  planSelectedObject?: StableObjectRef;
   actionLabel?: string;
   onAction?: () => void;
   secondaryActionLabel?: string;
@@ -87,6 +93,9 @@ const DEFAULT_AI_SETTINGS: AiSettings = {
   codex: {
     enabled: false,
     imageGenerationEnabled: true,
+    webSearchMode: "cached",
+    shellNetworkMode: "disabled",
+    allowedMcpServers: [],
   },
 };
 
@@ -141,6 +150,10 @@ const state = {
   newProjNameEdited: false,
   newProjUseCustomDir: false,
   newProjCustomDir: "",
+  composerMode: "execute" as "execute" | "plan",
+  questionnaireAnswersById: new Map<string, Record<string, string | string[]>>(),
+  submittedQuestionnaireIds: new Set<string>(),
+  approvedPlanIds: new Set<string>(),
 };
 
 let godotInstallPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -193,6 +206,8 @@ const dom = {
   composerAiDot: el<HTMLSpanElement>("composer-ai-dot"),
   composerModeLabel: el<HTMLSpanElement>("composer-mode-label"),
   composerCostLabel: el<HTMLSpanElement>("composer-cost-label"),
+  btnModeExecute: el<HTMLButtonElement>("btn-mode-execute"),
+  btnModePlan: el<HTMLButtonElement>("btn-mode-plan"),
   btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
   stageTabs: el<HTMLDivElement>("stage-tabs"),
   btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
@@ -268,6 +283,10 @@ const dom = {
   selCodexModel: el<HTMLSelectElement>("sel-codex-model"),
   selCodexEffort: el<HTMLSelectElement>("sel-codex-effort"),
   inpCodexBinary: el<HTMLInputElement>("inp-codex-binary"),
+  selCodexWebSearch: el<HTMLSelectElement>("sel-codex-websearch"),
+  selCodexNetwork: el<HTMLSelectElement>("sel-codex-network"),
+  codexMcpList: el<HTMLDivElement>("codex-mcp-list"),
+  codexCapabilitiesBadge: el<HTMLSpanElement>("codex-capabilities-badge"),
   selByokPreset: el<HTMLSelectElement>("sel-byok-preset"),
   inpByokModel: el<HTMLInputElement>("inp-byok-model"),
   byokModelChips: el<HTMLDivElement>("byok-model-chips"),
@@ -335,7 +354,16 @@ function addNote(
   opts?: Partial<
     Pick<
       StreamNote,
-      "subtext" | "images" | "actionLabel" | "onAction" | "secondaryActionLabel" | "onSecondaryAction"
+      | "subtext"
+      | "images"
+      | "plan"
+      | "questionnaire"
+      | "planPrompt"
+      | "planSelectedObject"
+      | "actionLabel"
+      | "onAction"
+      | "secondaryActionLabel"
+      | "onSecondaryAction"
     >
   >,
 ): void {
@@ -345,6 +373,10 @@ function addNote(
     text,
     ...(opts?.subtext ? { subtext: opts.subtext } : {}),
     ...(opts?.images?.length ? { images: opts.images } : {}),
+    ...(opts?.plan ? { plan: opts.plan } : {}),
+    ...(opts?.questionnaire ? { questionnaire: opts.questionnaire } : {}),
+    ...(opts?.planPrompt ? { planPrompt: opts.planPrompt } : {}),
+    ...(opts?.planSelectedObject ? { planSelectedObject: opts.planSelectedObject } : {}),
     ...(opts?.actionLabel && opts?.onAction
       ? { actionLabel: opts.actionLabel, onAction: opts.onAction }
       : {}),
@@ -2029,6 +2061,142 @@ function renderStream(): void {
         }
         wrap.appendChild(imgGrid);
       }
+      if (note.questionnaire) {
+        const q = note.questionnaire;
+        const qCard = document.createElement("div");
+        qCard.className = "questionnaire-card";
+        const qHead = document.createElement("div");
+        qHead.className = "q-card-head";
+        const qTitle = document.createElement("strong");
+        qTitle.textContent = q.title ?? "先确认几个创作细节";
+        const qBadge = document.createElement("span");
+        qBadge.className = "plan-rev-badge";
+        qBadge.textContent = `${q.questions.length} 个问题`;
+        qHead.append(qTitle, qBadge);
+        qCard.appendChild(qHead);
+
+        const isSubmitted = state.submittedQuestionnaireIds.has(q.questionnaireId);
+        let answers = state.questionnaireAnswersById.get(q.questionnaireId);
+        if (!answers) {
+          answers = {};
+          state.questionnaireAnswersById.set(q.questionnaireId, answers);
+        }
+
+        for (const item of q.questions) {
+          const itemBox = document.createElement("div");
+          itemBox.className = "q-item";
+          const qLabel = document.createElement("div");
+          qLabel.className = "q-item-label";
+          qLabel.textContent = `${item.question}${item.multiSelect ? "（可多选）" : ""}`;
+          itemBox.appendChild(qLabel);
+
+          const optRow = document.createElement("div");
+          optRow.className = "q-options";
+          const currentVal = answers[item.id];
+          for (const opt of item.options) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            const selected = item.multiSelect
+              ? Array.isArray(currentVal) && currentVal.includes(opt)
+              : currentVal === opt;
+            btn.className = `q-opt-btn${selected ? " selected" : ""}`;
+            btn.textContent = opt;
+            btn.disabled = isSubmitted || isAnyWriteRunning();
+            btn.addEventListener("click", () => {
+              if (item.multiSelect) {
+                const prev = Array.isArray(answers![item.id]) ? [...(answers![item.id] as string[])] : [];
+                const idx = prev.indexOf(opt);
+                if (idx >= 0) prev.splice(idx, 1);
+                else prev.push(opt);
+                answers![item.id] = prev;
+              } else {
+                answers![item.id] = opt;
+              }
+              renderStream();
+            });
+            optRow.appendChild(btn);
+          }
+          itemBox.appendChild(optRow);
+          qCard.appendChild(itemBox);
+        }
+
+        const qActions = document.createElement("div");
+        qActions.className = "card-quick-actions";
+        const submitQBtn = document.createElement("button");
+        submitQBtn.className = "primary-btn";
+        submitQBtn.style.height = "24px";
+        submitQBtn.style.fontSize = "11px";
+        submitQBtn.textContent = isSubmitted ? "已提交回答" : "提交回答并生成方案";
+        const allAnswered = q.questions.every((item) => {
+          const v = answers![item.id];
+          return item.multiSelect ? Array.isArray(v) && v.length > 0 : typeof v === "string" && v.length > 0;
+        });
+        submitQBtn.disabled = isSubmitted || isAnyWriteRunning() || !allAnswered;
+        submitQBtn.addEventListener("click", () => {
+          state.submittedQuestionnaireIds.add(q.questionnaireId);
+          renderStream();
+          void runAiPlanTurn(note.planPrompt ?? note.text, {
+            ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
+            questionnaireAnswers: { ...answers! },
+          });
+        });
+        qActions.appendChild(submitQBtn);
+        qCard.appendChild(qActions);
+        wrap.appendChild(qCard);
+      }
+      if (note.plan) {
+        const plan = note.plan;
+        const pCard = document.createElement("div");
+        pCard.className = "plan-card";
+        const pHead = document.createElement("div");
+        pHead.className = "plan-card-head";
+        const pTitle = document.createElement("strong");
+        pTitle.textContent = plan.title;
+        const pBadge = document.createElement("span");
+        pBadge.className = "plan-rev-badge";
+        pBadge.textContent = `基于 v${plan.baseRevision}`;
+        pHead.append(pTitle, pBadge);
+        pCard.appendChild(pHead);
+
+        const pSummary = document.createElement("div");
+        pSummary.className = "agent-muted";
+        pSummary.textContent = plan.summary;
+        pCard.appendChild(pSummary);
+
+        const stepList = document.createElement("ol");
+        stepList.className = "plan-step-list";
+        for (const s of plan.steps) {
+          const li = document.createElement("li");
+          const strong = document.createElement("strong");
+          strong.textContent = s.title;
+          li.append(strong, document.createTextNode(`：${s.detail}`));
+          stepList.appendChild(li);
+        }
+        pCard.appendChild(stepList);
+
+        const alreadyApproved = state.approvedPlanIds.has(plan.planId);
+        const pActions = document.createElement("div");
+        pActions.className = "card-quick-actions";
+        const approveBtn = document.createElement("button");
+        approveBtn.className = "primary-btn";
+        approveBtn.style.height = "24px";
+        approveBtn.style.fontSize = "11px";
+        approveBtn.textContent = alreadyApproved ? "已批准执行" : "批准并开始执行";
+        approveBtn.disabled = alreadyApproved || isAnyWriteRunning();
+        approveBtn.addEventListener("click", () => {
+          state.approvedPlanIds.add(plan.planId);
+          setComposerMode("execute");
+          renderStream();
+          void runAiAgentTurn(plan.prompt, {
+            ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
+            approvedPlanId: plan.planId,
+            expectedBaseSourceRev: plan.baseSourceRev,
+          });
+        });
+        pActions.appendChild(approveBtn);
+        pCard.appendChild(pActions);
+        wrap.appendChild(pCard);
+      }
       if (note.actionLabel && note.onAction) {
         const actRow = document.createElement("div");
         actRow.className = "card-quick-actions";
@@ -3019,9 +3187,127 @@ function parseZeroKeyLocalFeelIntent(text: string): {
   return { patch, explanation: notes.join("，") };
 }
 
+function setComposerMode(mode: "execute" | "plan"): void {
+  state.composerMode = mode;
+  dom.btnModeExecute.classList.toggle("active", mode === "execute");
+  dom.btnModePlan.classList.toggle("active", mode === "plan");
+  dom.composerInput.placeholder =
+    mode === "plan"
+      ? "规划模式（只读，不改动代码）：描述你想新增的玩法或重构，AI 将先澄清细节并给出执行方案…"
+      : "说说你想怎么改这个游戏（点右侧画面可选中具体对象），例如“把小船改灵巧并加上浪花拖尾”…";
+}
+
+async function runAiPlanTurn(
+  prompt: string,
+  opts?: {
+    selectedObject?: StableObjectRef;
+    questionnaireAnswers?: Record<string, string | string[]>;
+  },
+): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || snap.pointers.previewRev === null) {
+    addNote("agent", "请等待初始版本 v1 准备完成后再进入规划模式。");
+    return;
+  }
+  if (isAnyWriteRunning()) {
+    showToast("当前已有任务正在执行，请稍候或先点击取消");
+    return;
+  }
+
+  const turnToken = makeTurnToken("plan");
+  const origSessionId = snap.projectSessionId;
+  state.isMutatingTurn = true;
+  state.activeTurnToken = turnToken;
+  state.activeTurnCancelledLocally = false;
+  state.activeTurnPhase = "只读规划中";
+  state.liveStreamText = "";
+  state.liveStreamSteps = ["正在阅读项目结构并制定方案（只读模式）"];
+  updateStatusChrome();
+  renderStream();
+
+  try {
+    const screenshot = hasUsableStageBox() ? await captureStageFreezeUrl().catch(() => null) : null;
+    if (
+      state.activeTurnCancelledLocally ||
+      state.activeTurnToken !== turnToken ||
+      state.snapshot?.projectSessionId !== origSessionId
+    ) {
+      addNote("agent", "已取消本轮规划。");
+      return;
+    }
+    const res = await desktop.submitPlanTurn({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      prompt,
+      expectedRevision: snap.pointers.previewRev,
+      expectedCasVersion: snap.pointers.casVersion,
+      ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+      ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
+      ...(opts?.questionnaireAnswers ? { questionnaireAnswers: opts.questionnaireAnswers } : {}),
+      turnToken,
+    });
+    if (state.snapshot?.projectSessionId !== origSessionId) return;
+
+    if (res.cancelled) {
+      addNote("agent", "已取消本轮规划。");
+      return;
+    }
+    if (!res.ok) {
+      addNote("agent", `规划未能完成：${res.errorMessage ?? "未知错误"}`);
+      return;
+    }
+    const usageNote = res.usage
+      ? `规划消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${res.usage.cachedInputTokens ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）` : ""}`
+      : undefined;
+    if (res.questionnaire) {
+      addNote("agent", res.finalText || "开始动手前，先确认下面几个细节：", {
+        ...(usageNote ? { subtext: usageNote } : {}),
+        questionnaire: res.questionnaire,
+        planPrompt: prompt,
+        ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+      });
+    } else if (res.plan) {
+      addNote("agent", res.finalText || `已生成执行方案「${res.plan.title}」，确认无误后点击下方按钮开始修改：`, {
+        ...(usageNote ? { subtext: usageNote } : {}),
+        plan: res.plan,
+        planPrompt: prompt,
+        ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+      });
+    } else {
+      addNote("agent", res.finalText || "规划完成（未提出修改步骤）。", {
+        ...(usageNote ? { subtext: usageNote } : {}),
+        actionLabel: "切回执行模式并直接改游",
+        onAction: () => {
+          setComposerMode("execute");
+          void runAiAgentTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+        },
+      });
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    addNote("agent", `规划请求失败：${msg}`);
+  } finally {
+    if (state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnCancelledLocally = false;
+      state.activeTurnPhase = null;
+      state.liveStreamText = "";
+      state.liveStreamSteps = [];
+    }
+    updateStatusChrome();
+    renderStream();
+  }
+}
+
 async function runAiAgentTurn(
   prompt: string,
-  opts?: { selectedObject?: StableObjectRef; authorizedRuleChangeIds?: string[] },
+  opts?: {
+    selectedObject?: StableObjectRef;
+    authorizedRuleChangeIds?: string[];
+    approvedPlanId?: string;
+    expectedBaseSourceRev?: string;
+  },
 ): Promise<void> {
   const snap = state.snapshot;
   if (!snap || snap.pointers.previewRev === null) {
@@ -3067,6 +3353,8 @@ async function runAiAgentTurn(
       ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
       ...(opts?.authorizedRuleChangeIds ? { authorizedRuleChangeIds: opts.authorizedRuleChangeIds } : {}),
+      ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
+      ...(opts?.expectedBaseSourceRev ? { expectedBaseSourceRev: opts.expectedBaseSourceRev } : {}),
       maxAiRepairRounds: 2,
       turnToken,
     });
@@ -3088,8 +3376,11 @@ async function runAiAgentTurn(
         res.repairAttempts && res.repairAttempts > 0
           ? `（自动修复 ${res.repairAttempts} 次后通过试玩检查）`
           : "";
+      const cacheNote = res.usage?.cachedInputTokens
+        ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）`
+        : "";
       const usageNote = res.usage
-        ? `消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${res.usage.costUsd > 0 ? ` · $${res.usage.costUsd.toFixed(4)}` : ""}`
+        ? `消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${cacheNote}${res.usage.costUsd > 0 ? ` · $${res.usage.costUsd.toFixed(4)}` : ""}`
         : undefined;
       addNote(
         "agent",
@@ -3101,6 +3392,14 @@ async function runAiAgentTurn(
       );
       await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
       showToast(`已更新至 v${res.revision.revision}`);
+    } else if (res.errorCode === "PLAN_STALE") {
+      addNote("agent", "该方案已过期（项目代码在你确认前发生了新变动），已安全取消执行。", {
+        subtext: "你可以基于最新版本重新生成规划方案。",
+        actionLabel: "基于最新版重新规划",
+        onAction: () => {
+          void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+        },
+      });
     } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length) {
       const ruleNames = res.violatedRuleIds
         .map((id) => state.snapshot?.constraints?.lockedRules.find((r) => r.id === id)?.statement ?? id)
@@ -3130,10 +3429,20 @@ async function runAiAgentTurn(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    addNote("agent", `AI 执行失败：${msg}`, {
-      actionLabel: "打开 AI 设置",
-      onAction: () => void openAiSettingsModal(),
-    });
+    if (msg.includes("PLAN_STALE")) {
+      addNote("agent", "该方案已过期（项目代码在你确认前发生了新变动），已安全取消执行。", {
+        subtext: "你可以基于最新版本重新生成规划方案。",
+        actionLabel: "基于最新版重新规划",
+        onAction: () => {
+          void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+        },
+      });
+    } else {
+      addNote("agent", `AI 执行失败：${msg}`, {
+        actionLabel: "打开 AI 设置",
+        onAction: () => void openAiSettingsModal(),
+      });
+    }
   } finally {
     if (state.activeTurnToken === turnToken) {
       state.isMutatingTurn = false;
@@ -3380,6 +3689,37 @@ function renderCodexStatusBox(): void {
   if (state.aiSettings.codex.modelId) {
     dom.selCodexModel.value = state.aiSettings.codex.modelId;
   }
+
+  const caps = st.capabilities;
+  const capLabels: string[] = [];
+  if (caps?.apps) capLabels.push("Apps");
+  if (caps?.hooks) capLabels.push("Hooks");
+  if (caps?.multiAgent) capLabels.push("Multi-Agent");
+  dom.codexCapabilitiesBadge.textContent = capLabels.length ? capLabels.join(" · ") : "标准能力";
+
+  const discovered = st.discoveredMcpServers ?? [];
+  const allowedSet = new Set(state.aiSettings.codex.allowedMcpServers ?? []);
+  const allNames = Array.from(new Set([...discovered, ...allowedSet]));
+  dom.codexMcpList.innerHTML = "";
+  if (allNames.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "agent-muted";
+    empty.textContent = "未在本机 Codex 配置中发现外部 MCP 服务器（所有外部 MCP 默认保持关闭）。";
+    dom.codexMcpList.appendChild(empty);
+  } else {
+    for (const name of allNames) {
+      const lbl = document.createElement("label");
+      lbl.className = "codex-mcp-item";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = name;
+      cb.checked = allowedSet.has(name);
+      const txt = document.createElement("span");
+      txt.textContent = name;
+      lbl.append(cb, txt);
+      dom.codexMcpList.appendChild(lbl);
+    }
+  }
 }
 
 async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<void> {
@@ -3403,6 +3743,8 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   dom.chkCodexImage.checked = state.aiSettings.codex.imageGenerationEnabled;
   dom.selCodexEffort.value = state.aiSettings.codex.reasoningEffort ?? "";
   dom.inpCodexBinary.value = state.aiSettings.codex.binaryPath ?? "";
+  dom.selCodexWebSearch.value = state.aiSettings.codex.webSearchMode ?? "cached";
+  dom.selCodexNetwork.value = state.aiSettings.codex.shellNetworkMode ?? "disabled";
 
   setAiModalTab(preferredTab ?? (state.aiSettings.codex.enabled ? "codex-cli" : state.aiSettings.activeEngine));
   dom.aiSettingsModal.classList.add("open");
@@ -3464,7 +3806,11 @@ async function handleComposerSubmit(): Promise<void> {
               : "prop",
         }
       : undefined;
-    await runAiAgentTurn(raw, selectedRef ? { selectedObject: selectedRef } : undefined);
+    if (state.composerMode === "plan") {
+      await runAiPlanTurn(raw, selectedRef ? { selectedObject: selectedRef } : undefined);
+    } else {
+      await runAiAgentTurn(raw, selectedRef ? { selectedObject: selectedRef } : undefined);
+    }
     return;
   }
 
@@ -3816,6 +4162,11 @@ function wireEvents(): void {
       codex: {
         enabled: state.aiModalTab === "codex-cli" ? true : dom.chkCodexEnabled.checked,
         imageGenerationEnabled: dom.chkCodexImage.checked,
+        webSearchMode: (dom.selCodexWebSearch.value as "cached" | "live" | "disabled") || "cached",
+        shellNetworkMode: (dom.selCodexNetwork.value as "disabled" | "project-allowed") || "disabled",
+        allowedMcpServers: Array.from(
+          dom.codexMcpList.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked'),
+        ).map((el) => el.value),
         ...(dom.inpCodexBinary.value.trim() ? { binaryPath: dom.inpCodexBinary.value.trim() } : {}),
         ...(dom.selCodexModel.value ? { modelId: dom.selCodexModel.value } : {}),
         ...(dom.selCodexEffort.value ? { reasoningEffort: dom.selCodexEffort.value } : {}),
@@ -3937,6 +4288,8 @@ function wireEvents(): void {
       void handleComposerSubmit();
     }
   });
+  dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
+  dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
   dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
 
   stage.bridge.onProjection((proj) => {
@@ -3978,10 +4331,25 @@ function wireEvents(): void {
       const friendly =
         ev.toolName === "generate_image"
           ? "正在生成贴图"
-          : ev.toolName.includes("tuning")
-            ? "正在微调参数"
-            : `正在执行 ${ev.toolName}`;
+          : ev.toolName === "pressmake_playtest_candidate"
+            ? "正在候选试玩截图自检"
+            : ev.toolName === "pressmake_image_process"
+              ? "正在处理精灵贴图（去背/裁切）"
+              : ev.toolName === "pressmake_generate_audio"
+                ? "正在合成游戏音效"
+                : ev.toolName === "pressmake_submit_plan"
+                  ? "正在整理执行方案"
+                  : ev.toolName === "pressmake_ask_questionnaire"
+                    ? "正在生成澄清短问卷"
+                    : ev.toolName.includes("tuning")
+                      ? "正在微调参数"
+                      : `正在执行 ${ev.toolName}`;
       state.liveStreamSteps.push(friendly);
+      renderStream();
+      return;
+    }
+    if ((type === "plan_proposed" || type === "questionnaire_requested") && state.isMutatingTurn) {
+      state.liveStreamSteps.push(type === "plan_proposed" ? "已生成执行方案" : "已生成澄清问题");
       renderStream();
       return;
     }

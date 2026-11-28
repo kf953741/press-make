@@ -653,6 +653,39 @@ body {
   gap: 6px;
 }
 
+.composer-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.composer-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--pm-line-strong);
+  border-radius: 999px;
+  padding: 1px;
+  background: var(--pm-bg);
+}
+
+.composer-mode-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--pm-text-3);
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.composer-mode-seg button.active {
+  background: var(--pm-bubble);
+  color: var(--pm-text);
+}
+
 .composer-model {
   font-size: 10px;
   color: var(--pm-text-3);
@@ -2056,4 +2089,121 @@ body {
   background: var(--pm-accent, #f0ac00);
   border-radius: 999px;
   transition: width 180ms ease;
+}
+
+/* M3.3 Plan Mode Proposal & Short Questionnaire Cards */
+.plan-card,
+.questionnaire-card {
+  margin-top: 6px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.plan-card-head,
+.q-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.plan-card-head strong,
+.q-card-head strong {
+  font-size: 12px;
+  color: var(--pm-text);
+}
+
+.plan-rev-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--pm-bubble);
+  color: var(--pm-text-2);
+  flex-shrink: 0;
+}
+
+.plan-step-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--pm-text-2);
+}
+
+.plan-step-list li strong {
+  color: var(--pm-text);
+  font-weight: 600;
+}
+
+.q-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.q-item-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pm-text);
+}
+
+.q-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.q-opt-btn {
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-bg);
+  color: var(--pm-text-2);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.q-opt-btn:hover:not(:disabled) {
+  border-color: var(--pm-accent, #f0ac00);
+  color: var(--pm-text);
+}
+
+.q-opt-btn.selected {
+  border-color: var(--pm-accent, #f0ac00);
+  background: var(--pm-bubble);
+  color: var(--pm-text);
+  font-weight: 600;
+}
+
+.q-opt-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.codex-mcp-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.codex-mcp-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-bg);
+  font-size: 11px;
+  color: var(--pm-text-2);
+  cursor: pointer;
 }

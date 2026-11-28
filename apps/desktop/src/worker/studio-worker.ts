@@ -106,11 +106,20 @@ function startWorker(): void {
       engineOptions?: Phaser2DEngineOptions;
       enginesOptions?: StudioEnginesOptions;
       driveHelperPath?: string;
+      externalStagingBaseDir?: string;
+      studioSkillsDir?: string;
     } | undefined;
     const port = event.ports?.[0] as MessagePortLike | undefined;
     if (msg?.type !== "init" || !port) return;
     initialized = true;
-    attachStudioHost(port, msg.engineOptions, msg.enginesOptions, msg.driveHelperPath);
+    attachStudioHost(
+      port,
+      msg.engineOptions,
+      msg.enginesOptions,
+      msg.driveHelperPath,
+      msg.externalStagingBaseDir,
+      msg.studioSkillsDir,
+    );
   });
 }
 
@@ -119,6 +128,8 @@ function attachStudioHost(
   engineOptions?: Phaser2DEngineOptions,
   enginesOptions?: StudioEnginesOptions,
   driveHelperPath?: string,
+  externalStagingBaseDir?: string,
+  studioSkillsDir?: string,
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
@@ -325,6 +336,8 @@ function attachStudioHost(
     ...(engineOptions ? { engineOptions } : {}),
     ...(enginesOptions ? { enginesOptions } : {}),
     ...(driveHelperPath ? { driveHelperPath } : {}),
+    ...(externalStagingBaseDir ? { externalStagingBaseDir } : {}),
+    ...(studioSkillsDir ? { studioSkillsDir } : {}),
   });
   hostRef = host;
 
@@ -374,6 +387,15 @@ function attachStudioHost(
         return host.submitAgentTurn(
           req.params as Parameters<StudioHost["submitAgentTurn"]>[0],
           { turnToken: req.id },
+        );
+      case "submitPlanTurn":
+        return host.submitPlanTurn(
+          req.params as Parameters<StudioHost["submitPlanTurn"]>[0],
+          { turnToken: req.id },
+        );
+      case "playtestCandidateWorkspace":
+        return host.playtestCandidateWorkspace(
+          req.params as Parameters<StudioHost["playtestCandidateWorkspace"]>[0],
         );
       case "generateAndAdoptAsset":
         return host.generateAndAdoptAsset(

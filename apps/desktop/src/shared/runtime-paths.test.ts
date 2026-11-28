@@ -15,6 +15,7 @@ describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
     expect(devPaths.preloadPath).toMatch(/dist[\\/]preload[\\/]index\.cjs$/);
     expect(devPaths.workerEntryPath).toMatch(/dist[\\/]worker[\\/]studio-worker\.js$/);
     expect(devPaths.engineOptions.templatesDir).toMatch(/packages[\\/]engines[\\/]phaser-2d[\\/]templates$/);
+    expect(devPaths.studioSkillsDir).toMatch(/packages[\\/]agent[\\/]skills$/);
 
     const fakeAppRoot = path.resolve("/opt/pressmake/resources/app.asar");
     const fakeMainUrl = pathToFileURL(path.join(fakeAppRoot, "dist", "main.mjs")).href;
@@ -28,6 +29,7 @@ describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
     expect(packagedPaths.workerEntryPath).toMatch(/pressmake-runtime[\\/]worker[\\/]studio-worker\.mjs$/);
     expect(packagedPaths.engineOptions.templatesDir).toMatch(/pressmake-runtime[\\/]templates$/);
     expect(packagedPaths.engineOptions.nodeModulesDir).toMatch(/pressmake-runtime[\\/]engine-libs$/);
+    expect(packagedPaths.studioSkillsDir).toMatch(/pressmake-runtime[\\/]studio-skills$/);
   });
 
   it("enforces strict desktop IPC schemas and exact workbench origin", () => {

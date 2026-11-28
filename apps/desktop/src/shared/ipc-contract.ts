@@ -50,6 +50,7 @@ export const IPC_CHANNELS = {
   submitRollback: "pressmake:submitRollback",
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
   submitAgentTurn: "pressmake:submitAgentTurn",
+  submitPlanTurn: "pressmake:submitPlanTurn",
   generateAndAdoptAsset: "pressmake:generateAndAdoptAsset",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
   updateLockedRules: "pressmake:updateLockedRules",
@@ -218,6 +219,8 @@ export interface MainToWorkerRpcRequest {
     | "submitRollback"
     | "importAndAdoptLocalAsset"
     | "submitAgentTurn"
+    | "submitPlanTurn"
+    | "playtestCandidateWorkspace"
     | "generateAndAdoptAsset"
     | "adoptInlineGeneratedImage"
     | "updateLockedRules"

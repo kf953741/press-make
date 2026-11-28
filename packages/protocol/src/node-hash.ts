@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
   ArtifactManifestSchema,
@@ -24,6 +25,44 @@ export function sha256Hex(data: Uint8Array | string): string {
 
 export function sha256Base32(data: Uint8Array | string): string {
   return encodeBase32Lower(sha256Bytes(data));
+}
+
+/**
+ * Streams a file on disk into SHA-256 in 1 MiB chunks so large >64 MiB binary assets
+ * (`.glb`, `.blend`, textures, audio) verify with O(1) memory overhead.
+ */
+export async function sha256FileStreaming(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<{ sha256Hex: string; bytes: number }> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    let bytes = 0;
+    const stream = createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    const onAbort = () => {
+      stream.destroy(new Error("Hashing aborted"));
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    stream.on("data", (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      bytes += buf.byteLength;
+      hash.update(buf);
+    });
+    stream.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+    stream.on("end", () => {
+      cleanup();
+      resolve({ sha256Hex: hash.digest("hex"), bytes });
+    });
+  });
 }
 
 /**
@@ -146,13 +185,17 @@ export async function verifyBuiltArtifactOnDisk(
     if (!st.isFile() || st.isSymbolicLink()) {
       throw new Error(`Manifest entry is not a regular file: ${entry.path}`);
     }
-    const buf = await readFile(full, { signal });
-    if (buf.byteLength !== entry.bytes) {
+    if (st.size !== entry.bytes) {
       throw new Error(
-        `Artifact file size mismatch for ${entry.path}: disk=${buf.byteLength}, manifest=${entry.bytes}`,
+        `Artifact file size mismatch for ${entry.path}: disk=${st.size}, manifest=${entry.bytes}`,
       );
     }
-    const actualHex = sha256Hex(buf);
+    const { sha256Hex: actualHex, bytes: streamedBytes } = await sha256FileStreaming(full, signal);
+    if (streamedBytes !== entry.bytes) {
+      throw new Error(
+        `Artifact file size mismatch for ${entry.path}: disk=${streamedBytes}, manifest=${entry.bytes}`,
+      );
+    }
     if (actualHex !== entry.sha256Hex) {
       throw new Error(
         `Artifact file SHA-256 mismatch for ${entry.path}: disk=${actualHex}, manifest=${entry.sha256Hex}`,

@@ -16,7 +16,7 @@ import {
   type StudioRollbackResult,
 } from "@pressmake/studio-host/main";
 import { decodeStandardPngRgba, startSealedArtifactServer } from "@pressmake/playtest/kernel";
-import { runGodotHeadless } from "@pressmake/engine-godot-4";
+import { exportGodotWeb, runGodotHeadless } from "@pressmake/engine-godot-4";
 import type { TurnExecutionResult } from "@pressmake/core";
 import {
   IPC_CHANNELS,
@@ -2103,6 +2103,26 @@ async function bootstrapDesktopApp(): Promise<void> {
           ...(signal ? { signal } : {}),
         });
       },
+      exportWeb: async (opts) => {
+        const status = await godotService.probeStatus();
+        if (!status.found || !status.executablePath || !status.webTemplatesInstalled) {
+          return {
+            ok: false,
+            errors: [status.details || "Godot 4 Web export environment not ready"],
+          };
+        }
+        const tmpOut = path.join(os.tmpdir(), `pm-godot-tool-exp-${Date.now()}`);
+        try {
+          const res = await exportGodotWeb(status.executablePath, workspaceDir, tmpOut, {
+            ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
+            ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+            ...(signal ? { signal } : {}),
+          });
+          return { ok: res.exitCode === 0, exitCode: res.exitCode, errors: res.errors, durationMs: res.durationMs };
+        } finally {
+          await rm(tmpOut, { recursive: true, force: true }).catch(() => {});
+        }
+      },
     }),
   });
   const savedGodotPath = await godotService.getSavedGodotPath();
@@ -2122,11 +2142,24 @@ async function bootstrapDesktopApp(): Promise<void> {
   const worker = new StudioWorkerBridge({
     workerEntryPath: paths.workerEntryPath,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
+    ...(paths.studioSkillsDir ? { studioSkillsDir: paths.studioSkillsDir } : {}),
     engineOptions: paths.engineOptions,
     enginesOptions: effectiveEnginesOptions,
     playtest,
     aiRuntime,
   });
+  aiRuntime.setCandidatePlaytestProvider((req) =>
+    worker.call(
+      "playtestCandidateWorkspace",
+      {
+        candidateWorkspaceDir: req.candidateWorkspaceDir,
+        ...(req.seed !== undefined ? { seed: req.seed } : {}),
+        ...(req.sceneId ? { sceneId: req.sceneId } : {}),
+        ...(req.viewports ? { viewports: req.viewports } : {}),
+      },
+      180_000,
+    ),
+  );
   workerBridge = worker;
   await worker.start();
 

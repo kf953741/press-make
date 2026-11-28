@@ -5,6 +5,7 @@ import type {
   ByokPresetId,
   CodexDiscoveryStatus,
   DesignConstraints,
+  ExecutionPlanProposal,
   GameConfig,
   GeneratedTurnImage,
   LockedRule,
@@ -14,6 +15,7 @@ import type {
   ProjectPointers,
   RevisionRecord,
   StableObjectRef,
+  TurnQuestionnaire,
 } from "@pressmake/protocol";
 
 export type WorkbenchTheme = "dark" | "light";
@@ -192,6 +194,7 @@ export interface TurnExecutionResult {
     modelId: string;
     inputTokens: number;
     outputTokens: number;
+    cachedInputTokens?: number;
     costUsd: number;
   };
   errorCode?: string;
@@ -201,6 +204,26 @@ export interface TurnExecutionResult {
     verifyAndSqlMs?: number;
     totalMs: number;
   };
+}
+
+export interface StudioPlanTurnResult {
+  attemptId: string;
+  ok: boolean;
+  cancelled?: boolean;
+  baseRevision: number;
+  baseSourceRev: string;
+  finalText: string;
+  plan?: ExecutionPlanProposal;
+  questionnaire?: TurnQuestionnaire;
+  usage?: {
+    provider: string;
+    modelId: string;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number;
+    costUsd: number;
+  };
+  errorMessage?: string;
 }
 
 export interface CancelActiveTurnResult {
@@ -338,8 +361,21 @@ export interface PressMakeDesktopBridge {
     stageScreenshotDataUrl?: string;
     authorizedRuleChangeIds?: string[];
     maxAiRepairRounds?: number;
+    approvedPlanId?: string;
+    expectedBaseSourceRev?: string;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
+  submitPlanTurn(req: {
+    projectId: string;
+    projectSessionId: string;
+    prompt: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    selectedObject?: StableObjectRef;
+    stageScreenshotDataUrl?: string;
+    questionnaireAnswers?: Record<string, string | string[]>;
+    turnToken?: string;
+  }): Promise<StudioPlanTurnResult>;
   generateAndAdoptAsset(req: {
     projectId: string;
     projectSessionId: string;

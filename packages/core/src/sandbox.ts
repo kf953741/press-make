@@ -193,7 +193,7 @@ export function assertNoSymlinkPathSync(targetPath: string, options?: PathCheckO
   }
 }
 
-async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
+export async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
   const maxAttempts = process.platform === "win32" ? 5 : 1;
   let delayMs = 20;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -321,7 +321,7 @@ export async function resolveWorkspacePath(
   return candidate;
 }
 
-async function ensureParentDirsNoSymlink(
+export async function ensureParentDirsNoSymlink(
   canonicalRoot: string,
   segments: string[],
 ): Promise<string> {

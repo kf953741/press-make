@@ -17,6 +17,7 @@ import {
   type Skill,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   PiSessionSnapshotSchema,
   type ByokApiProtocol,
@@ -24,10 +25,13 @@ import {
   type CodingRunRequest,
   type CodingRunResult,
   type CodingSession,
+  type ExecutionPlanProposal,
   type RuntimeEvent,
   type SessionSnapshot,
+  type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime } from "./byok-presets.js";
+import { createUnifiedPiHostTools, type UnifiedHostToolCallbacks } from "./host-tools.js";
 import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
@@ -55,6 +59,8 @@ export interface PiCodingSessionOptions {
   modelRuntime?: ModelRuntime;
   skillPaths?: string[];
   extraTools?: ToolDefinition<any, any, any>[];
+  engineId?: string;
+  hostToolCallbacks?: UnifiedHostToolCallbacks;
   initialSnapshot?: SessionSnapshot;
   /** Disable auto-retry inside tests or customize retry count. */
   retrySettings?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number };
@@ -298,10 +304,63 @@ export class PiCodingSession implements CodingSession {
         };
       }
 
-      const customTools = [
-        ...createStage1WorkspaceTools(request.workspaceDir),
-        ...(this.options.extraTools ?? []),
-      ];
+      const mode = request.mode ?? "execute";
+      let proposedPlan: ExecutionPlanProposal | undefined;
+      let requestedQuestionnaire: TurnQuestionnaire | undefined;
+
+      const stage1Tools = createStage1WorkspaceTools(request.workspaceDir);
+      const readOnlyStage1Names = new Set(["list_files", "read_file", "get_stage_context"]);
+      const filteredStage1Tools =
+        mode === "plan"
+          ? stage1Tools.filter((t) => readOnlyStage1Names.has(t.name))
+          : stage1Tools;
+
+      const unifiedPiTools =
+        this.options.hostToolCallbacks || mode === "plan"
+          ? createUnifiedPiHostTools({
+              workspaceDir: request.workspaceDir,
+              ops: createRestrictedWorkspaceOps(request.workspaceDir),
+              mode,
+              ...(this.options.engineId ? { engineId: this.options.engineId } : {}),
+              ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
+              ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
+              userPrompt: request.userPrompt,
+              callbacks: {
+                ...(this.options.hostToolCallbacks ?? {}),
+                onQuestionnaire: (q) => {
+                  requestedQuestionnaire = q;
+                  this.options.hostToolCallbacks?.onQuestionnaire?.(q);
+                  emit({
+                    type: "questionnaire_requested",
+                    attemptId: request.attemptId,
+                    questionnaireId: q.questionnaireId,
+                    questionCount: q.questions.length,
+                    timestamp: new Date().toISOString(),
+                  });
+                },
+                onPlanProposed: (p) => {
+                  proposedPlan = p;
+                  this.options.hostToolCallbacks?.onPlanProposed?.(p);
+                  emit({
+                    type: "plan_proposed",
+                    attemptId: request.attemptId,
+                    planId: p.planId,
+                    title: p.title,
+                    baseSourceRev: p.baseSourceRev,
+                    timestamp: new Date().toISOString(),
+                  });
+                },
+              },
+            })
+          : [];
+
+      const existingNames = new Set(filteredStage1Tools.map((t) => t.name));
+      const dedupedExtra = [...unifiedPiTools, ...(this.options.extraTools ?? [])].filter((t) => {
+        if (existingNames.has(t.name)) return false;
+        existingNames.add(t.name);
+        return true;
+      });
+      const customTools = [...filteredStage1Tools, ...dedupedExtra];
 
       const created = await createAgentSession({
         cwd: request.workspaceDir,
@@ -422,16 +481,25 @@ export class PiCodingSession implements CodingSession {
       let preflightDisposition: "started" | "handled" | "queued" | undefined;
       let runError: string | undefined;
 
-      const stageImage =
-        model.input?.includes("image") ? parseStageScreenshotImage(request.stageScreenshotDataUrl) : null;
+      const promptImages: ImageContent[] = [];
+      if (model.input?.includes("image")) {
+        const stageImage = parseStageScreenshotImage(request.stageScreenshotDataUrl);
+        if (stageImage) promptImages.push(stageImage);
+        for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 2)) {
+          const failImg = parseStageScreenshotImage(failUrl);
+          if (failImg) promptImages.push(failImg);
+        }
+      }
 
-      const effectivePrompt = this.pendingCrossEngineHandoff
-        ? `${this.pendingCrossEngineHandoff}${request.userPrompt}`
-        : request.userPrompt;
+      const answersBlock =
+        request.questionnaireAnswers && Object.keys(request.questionnaireAnswers).length > 0
+          ? `\n\nCreator questionnaire answers:\n${JSON.stringify(request.questionnaireAnswers, null, 2)}`
+          : "";
+      const effectivePrompt = `${this.pendingCrossEngineHandoff ? `${this.pendingCrossEngineHandoff}${request.userPrompt}` : request.userPrompt}${answersBlock}`;
       try {
         await session.prompt(effectivePrompt, {
           expandPromptTemplates: false,
-          ...(stageImage ? { images: [stageImage] } : {}),
+          ...(promptImages.length ? { images: promptImages } : {}),
           preflightResult: (disposition) => {
             preflightDisposition = disposition;
           },
@@ -494,6 +562,8 @@ export class PiCodingSession implements CodingSession {
         provider: this.options.provider,
         modelId: this.options.modelId,
         snapshot,
+        ...(proposedPlan ? { plan: proposedPlan } : {}),
+        ...(requestedQuestionnaire ? { questionnaire: requestedQuestionnaire } : {}),
         ...(runError ? { errorMessage: redactSecrets(runError, secretValues) } : {}),
       };
     } finally {

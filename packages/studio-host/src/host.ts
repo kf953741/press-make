@@ -9,6 +9,7 @@ import {
   type BuiltArtifact,
   type CodingSession,
   type DesignConstraints,
+  type ExecutionPlanProposal,
   type GameConfig,
   type MediaProvider,
   type PlaytestEvidence,
@@ -19,6 +20,7 @@ import {
   type RuntimeEvent,
   type SessionSnapshot,
   type TurnCommandKind,
+  type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import {
   CommandPayloadMismatchError,
@@ -76,6 +78,7 @@ import {
   SetProviderSecretRequestSchema,
   StartPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
+  SubmitPlanTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   UpdateLockedRulesRequestSchema,
@@ -96,6 +99,7 @@ import {
   type SetProviderSecretRequest,
   type StartPreviewRequest,
   type SubmitAgentTurnRequest,
+  type SubmitPlanTurnRequest,
   type SubmitRollbackRequest,
   type SubmitTuningSaveRequest,
   type UpdateLockedRulesRequest,
@@ -168,11 +172,48 @@ export interface SequencedStudioEvent {
       };
 }
 
+export interface StudioCandidatePlaytestResult {
+  ok: boolean;
+  promotable: boolean;
+  passedCount: number;
+  totalCount: number;
+  failedAssertions: string[];
+  consoleErrors: string[];
+  summary: string;
+  screenshotDataUrls: string[];
+}
+
+export interface StudioPlanTurnResult {
+  attemptId: string;
+  ok: boolean;
+  cancelled?: boolean;
+  baseRevision: number;
+  baseSourceRev: string;
+  finalText: string;
+  plan?: ExecutionPlanProposal;
+  questionnaire?: TurnQuestionnaire;
+  usage?: {
+    provider: string;
+    modelId: string;
+    inputTokens: number;
+    cachedInputTokens?: number;
+    outputTokens: number;
+    costUsd: number;
+  };
+  errorMessage?: string;
+}
+
 export interface StudioCodingSessionFactoryParams {
   project: ProjectMeta;
   workspaceDir: string;
   skillPaths: string[];
   initialSnapshot?: SessionSnapshot;
+  playtestCandidate?: (opts?: {
+    candidateWorkspaceDir?: string;
+    seed?: number;
+    sceneId?: string;
+    viewports?: Array<"desktop" | "mobile">;
+  }) => Promise<StudioCandidatePlaytestResult>;
 }
 
 export interface StudioMediaProviderHandle {
@@ -195,6 +236,10 @@ export interface StudioHostOptions {
     | null;
   /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
   prebuiltSampleArtifact?: BuiltArtifact;
+  /** Optional external staging base directory outside `.pressmake/` & `/tmp` for single-materialize zero-double-copy turns! */
+  externalStagingBaseDir?: string;
+  /** Optional studio methodology skills directory (`packages/agent/skills` or packaged `studio-skills`) mounted alongside engine skills. */
+  studioSkillsDir?: string;
   engineOptions?: Phaser2DEngineOptions;
   enginesOptions?: StudioEnginesOptions;
   driveHelperPath?: string;
@@ -252,6 +297,9 @@ export class StudioHost {
   private readonly engineOptions?: Phaser2DEngineOptions;
   private enginesOptions?: StudioEnginesOptions;
   private readonly prebuiltSampleArtifact?: BuiltArtifact;
+  private readonly externalStagingBaseDir?: string;
+  private readonly studioSkillsDir?: string;
+  private readonly pendingPlans = new Map<string, { projectId: string; plan: ExecutionPlanProposal }>();
 
   private activeProject: OpenProjectSession | null = null;
   private readonly pendingWrites = new Set<PendingProjectWrite>();
@@ -290,6 +338,8 @@ export class StudioHost {
     if (options.prebuiltSampleArtifact) {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
     }
+    if (options.externalStagingBaseDir) this.externalStagingBaseDir = options.externalStagingBaseDir;
+    if (options.studioSkillsDir) this.studioSkillsDir = options.studioSkillsDir;
   }
 
   setGodotPath(godotPath?: string, templatesFolder?: string): void {
@@ -565,6 +615,7 @@ export class StudioHost {
 
   private async closeProjectUnlocked(): Promise<void> {
     const ctx = this.activeProject;
+    this.pendingPlans.clear();
     if (ctx) {
       this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
@@ -630,11 +681,11 @@ export class StudioHost {
     }
   }
 
-  private trackProjectWrite(
+  private trackProjectWrite<T = TurnExecutionResult>(
     ctx: OpenProjectSession,
     turnToken: string | undefined,
-    run: (controller: AbortController) => Promise<TurnExecutionResult>,
-  ): Promise<TurnExecutionResult> {
+    run: (controller: AbortController) => Promise<T>,
+  ): Promise<T> {
     this.assertNotClosing(ctx);
     if (this.pruningCache) {
       throw new Error("Cannot start write while project cache cleanup is running");
@@ -649,7 +700,7 @@ export class StudioHost {
       this.assertNotClosing(ctx);
       return run(abortController);
     }).finally(() => this.pendingWrites.delete(write));
-    const write = { ctx, turnToken, abortController, settledPromise };
+    const write: PendingProjectWrite = { ctx, turnToken, abortController, settledPromise };
     this.pendingWrites.add(write);
     return settledPromise;
   }
@@ -1381,6 +1432,294 @@ export class StudioHost {
     return { configuredProviders: await this.secretStore.listConfiguredProviders() };
   }
 
+  private collectSkillPathsForProject(ctx: OpenProjectSession): string[] {
+    const out: string[] = [];
+    if (this.studioSkillsDir) out.push(this.studioSkillsDir);
+    out.push(ctx.engine.skillsDir());
+    return out;
+  }
+
+  private resolveCurrentSourceRev(ctx: OpenProjectSession): { revision: number; sourceRev: string } {
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (!sync) throw new Error("Project sync state missing from ledger");
+    if (sync.previewRev !== null) {
+      const rev = ctx.ledger.getRevision(ctx.project.projectId, sync.previewRev);
+      if (!rev) throw new Error(`Missing revision v${sync.previewRev}`);
+      return { revision: rev.revision, sourceRev: rev.sourceRev };
+    }
+    if (!sync.baselineSourceRev) {
+      throw new Error("Project baseline_source_rev missing");
+    }
+    return { revision: 0, sourceRev: sync.baselineSourceRev };
+  }
+
+  /**
+   * M3.3-3: In-turn candidate Playtest & visual inspection helper (NEVER commits or alters SQLite!).
+   * Validates + builds the candidate workspace into an ephemeral outDir, runs the real Playtest executor,
+   * and returns structured assertion results + up to 2 live rendered PNG screenshots as base64 data URLs.
+   */
+  async playtestCandidateWorkspace(params: {
+    candidateWorkspaceDir: string;
+    seed?: number;
+    sceneId?: string;
+    viewports?: Array<"desktop" | "mobile">;
+    signal?: AbortSignal;
+  }): Promise<StudioCandidatePlaytestResult> {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    const { cp: cpFs, lstat: lstatFs, mkdir: mkDir, mkdtemp: mkTmp, readdir: rdDir, readFile: rf, rm: rmDir } =
+      await import("node:fs/promises");
+    const osMod = await import("node:os");
+    const tmpBase = await mkTmp(path.join(osMod.tmpdir(), "pm-inturn-pt-"));
+    const workCopy = path.join(tmpBase, "work");
+    const outDir = path.join(tmpBase, "out");
+    const evDir = path.join(tmpBase, "evidence");
+    const SKIP_DIRS = new Set([".git", ".pressmake", "node_modules", ".godot", "library", "temp", "obj", "logs"]);
+    const copyClean = async (src: string, dst: string): Promise<void> => {
+      await mkDir(dst, { recursive: true });
+      const entries = await rdDir(src, { withFileTypes: true });
+      for (const e of entries) {
+        if (SKIP_DIRS.has(e.name.toLowerCase())) continue;
+        const s = path.join(src, e.name);
+        const d = path.join(dst, e.name);
+        const st = await lstatFs(s);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          await copyClean(s, d);
+        } else if (st.isFile()) {
+          await cpFs(s, d);
+        }
+      }
+    };
+    try {
+      await copyClean(params.candidateWorkspaceDir, workCopy);
+      if (ctx.engine.prepareCandidateWorkspace) {
+        await ctx.engine.prepareCandidateWorkspace(workCopy);
+      }
+      const validation = await ctx.engine.validate(workCopy, {
+        timeoutMs: 30_000,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      if (!validation.ok) {
+        const errs = validation.issues
+          .filter((i) => i.severity === "error")
+          .map((i) => `${i.code}: ${i.message}`);
+        return {
+          ok: false,
+          promotable: false,
+          passedCount: 0,
+          totalCount: errs.length,
+          failedAssertions: errs,
+          consoleErrors: [],
+          summary: `Candidate validation failed: ${errs.join("; ")}`,
+          screenshotDataUrls: [],
+        };
+      }
+      const built = await ctx.engine.build(workCopy, outDir, {
+        timeoutMs: 120_000,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      const baseProfile = ctx.ledger.getProjectPolicy(ctx.project.projectId)?.profile ?? ctx.engine.playtestProfile(ctx.project);
+      const selectedVps =
+        params.viewports && params.viewports.length > 0
+          ? baseProfile.viewports.filter((v) => params.viewports!.includes(v.id))
+          : baseProfile.viewports;
+      const profile = {
+        ...baseProfile,
+        viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
+      };
+      const evidence = await this.playtest.run({
+        artifact: built,
+        profile,
+        seed: params.seed ?? profile.defaultSeed,
+        startSceneId: params.sceneId ?? profile.defaultSceneId,
+        evidenceOutputDir: evDir,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+
+      const failedAssertions = evidence.assertions
+        .filter((a) => !a.passed)
+        .map((a) => `${a.name}: ${a.message ?? "failed"}`);
+      const passedCount = evidence.assertions.filter((a) => a.passed).length;
+
+      const framePaths = new Set<string>();
+      for (const a of evidence.assertions) {
+        if (!a.passed && a.screenshotPath) framePaths.add(a.screenshotPath);
+      }
+      for (const p of evidence.contactSheetPaths ?? []) {
+        if (framePaths.size >= 2) break;
+        framePaths.add(p);
+      }
+      const screenshotDataUrls: string[] = [];
+      const resolvedEvRoot = path.resolve(evDir);
+      for (const fp of framePaths) {
+        if (screenshotDataUrls.length >= 2) break;
+        try {
+          const fullFramePath = path.isAbsolute(fp) ? path.resolve(fp) : path.resolve(resolvedEvRoot, fp);
+          const relCheck = path.relative(resolvedEvRoot, fullFramePath);
+          if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+            continue;
+          }
+          const buf = await rf(fullFramePath);
+          if (
+            buf.byteLength > 16 &&
+            buf.byteLength <= 1_500_000 &&
+            buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+          ) {
+            screenshotDataUrls.push(`data:image/png;base64,${buf.toString("base64")}`);
+          }
+        } catch {
+          // ignore unreadable frame
+        }
+      }
+
+      return {
+        ok: true,
+        promotable: evidence.promotable,
+        passedCount,
+        totalCount: evidence.assertions.length,
+        failedAssertions,
+        consoleErrors: evidence.consoleErrors.slice(0, 10),
+        summary: evidence.promotable
+          ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
+          : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${failedAssertions.join("; ") || evidence.consoleErrors.join("; ")}`,
+        screenshotDataUrls,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        promotable: false,
+        passedCount: 0,
+        totalCount: 0,
+        failedAssertions: [err instanceof Error ? err.message : String(err)],
+        consoleErrors: [],
+        summary: `Candidate playtest error: ${err instanceof Error ? err.message : String(err)}`,
+        screenshotDataUrls: [],
+      };
+    } finally {
+      await rmDir(tmpBase, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * M3.3-4: Read-only Plan Mode & Short Questionnaire turn!
+   * Enforces read-only in BOTH Codex permissions and host tool bridge, verifies workspace is untouched,
+   * never commits a revision, and binds any returned plan to exact `baseSourceRev`.
+   */
+  async submitPlanTurn(
+    rawReq: SubmitPlanTurnRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioPlanTurnResult> {
+    const req = SubmitPlanTurnRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (!this.codingSessionFactory) {
+      throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex 或填写模型 API Key。");
+    }
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    return this.trackProjectWrite<StudioPlanTurnResult>(ctx, turnToken, async (abortController) => {
+      const { revision: baseRevision, sourceRev: baseSourceRev } = this.resolveCurrentSourceRev(ctx);
+      const attemptId = `plan-${randomUUID().slice(0, 8)}`;
+
+      const staging = await ctx.store.createIsolatedStagingFromSourceRev(
+        baseSourceRev,
+        this.externalStagingBaseDir ? { externalBaseDir: this.externalStagingBaseDir } : undefined,
+      );
+      try {
+        const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+        const existingSnap =
+          sync && sync.previewRev !== null
+            ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
+            : undefined;
+        const session = await this.codingSessionFactory!({
+          project: ctx.project,
+          workspaceDir: ctx.canonicalWorkspaceDir,
+          skillPaths: this.collectSkillPathsForProject(ctx),
+          ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+          playtestCandidate: (opts) =>
+            this.playtestCandidateWorkspace({
+              candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? staging.stagingWorkspace,
+              ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+              ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
+              ...(opts?.viewports ? { viewports: opts.viewports } : {}),
+              signal: abortController.signal,
+            }),
+        });
+        const res = await session.run(
+          {
+            attemptId,
+            mode: "plan",
+            baseRevision,
+            baseSourceRev,
+            ...(req.questionnaireAnswers ? { questionnaireAnswers: req.questionnaireAnswers } : {}),
+            workspaceDir: staging.stagingWorkspace,
+            privateTmpDir: staging.privateTmpDir,
+            systemPrompt:
+              `You are planning edits for Press Make project "${ctx.project.name}" (${ctx.project.engineId}). ` +
+              "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
+            userPrompt: req.prompt,
+            ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
+            command: {
+              commandId: `studio-plan-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: baseRevision,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch: ctx.ledger.getProject(ctx.project.projectId)?.pointers.workerEpoch ?? 1,
+              kind: "edit",
+              prompt: req.prompt,
+              ...(req.selectedObject ? { selectedObject: req.selectedObject } : {}),
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+            },
+            signal: abortController.signal,
+          },
+          (ev) => this.emit(ev, attemptId),
+        );
+        await session.awaitSettled(attemptId);
+
+        // Verify Plan Mode did NOT mutate candidate source files!
+        await ctx.store.verifyWorkspaceMatchesSourceRev(staging.stagingWorkspace, baseSourceRev);
+
+        const boundPlan = res.plan
+          ? { ...res.plan, baseSourceRev, baseRevision, prompt: req.prompt }
+          : undefined;
+        if (boundPlan) {
+          this.pendingPlans.set(boundPlan.planId, {
+            projectId: ctx.project.projectId,
+            plan: boundPlan,
+          });
+          if (this.pendingPlans.size > 16) {
+            const oldest = this.pendingPlans.keys().next().value;
+            if (oldest) this.pendingPlans.delete(oldest);
+          }
+        }
+
+        return {
+          attemptId,
+          ok: res.settled && !res.cancelled && !res.errorMessage,
+          ...(res.cancelled ? { cancelled: true } : {}),
+          baseRevision,
+          baseSourceRev,
+          finalText: res.finalText,
+          ...(boundPlan ? { plan: boundPlan } : {}),
+          ...(res.questionnaire ? { questionnaire: { ...res.questionnaire, baseSourceRev } } : {}),
+          usage: {
+            provider: res.provider,
+            modelId: res.modelId,
+            inputTokens: res.inputTokens,
+            ...(res.cachedInputTokens ? { cachedInputTokens: res.cachedInputTokens } : {}),
+            outputTokens: res.outputTokens,
+            costUsd: res.costUsd,
+          },
+          ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+        };
+      } finally {
+        await staging.cleanup().catch(() => {});
+      }
+    });
+  }
+
   async submitAgentTurn(
     rawReq: SubmitAgentTurnRequest,
     turnOpts?: { turnToken?: string },
@@ -1400,6 +1739,29 @@ export class StudioHost {
 
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      // M3.3-4: Verify Plan Mode `baseSourceRev` binding inside tracked write turn (zero TOCTOU)!
+      const currentBase = this.resolveCurrentSourceRev(ctx);
+      if (req.approvedPlanId) {
+        const stored = this.pendingPlans.get(req.approvedPlanId);
+        if (stored && stored.projectId !== ctx.project.projectId) {
+          throw new Error("PLAN_STALE: 规划方案不属于当前项目，请重新规划。");
+        }
+        const requiredRev = req.expectedBaseSourceRev ?? stored?.plan.baseSourceRev;
+        if (!requiredRev) {
+          throw new Error("PLAN_STALE: 规划方案已过期或不存在，请基于当前版本重新规划。");
+        }
+        if (requiredRev !== currentBase.sourceRev) {
+          throw new Error(
+            `PLAN_STALE: 项目源码已在规划后发生变更（计划基于 ${requiredRev.slice(0, 10)}，当前为 ${currentBase.sourceRev.slice(0, 10)}），请重新规划或确认最新状态。`,
+          );
+        }
+        if (stored) this.pendingPlans.delete(req.approvedPlanId);
+      } else if (req.expectedBaseSourceRev && req.expectedBaseSourceRev !== currentBase.sourceRev) {
+        throw new Error(
+          `PLAN_STALE: 项目源码已变更（期望 ${req.expectedBaseSourceRev.slice(0, 10)}，当前 ${currentBase.sourceRev.slice(0, 10)}）。`,
+        );
+      }
+
       const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
       const existingSnap =
         sync && sync.previewRev !== null
@@ -1408,8 +1770,16 @@ export class StudioHost {
       const session = await this.codingSessionFactory!({
         project: ctx.project,
         workspaceDir: ctx.canonicalWorkspaceDir,
-        skillPaths: [ctx.engine.skillsDir()],
+        skillPaths: this.collectSkillPathsForProject(ctx),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+        playtestCandidate: (opts) =>
+          this.playtestCandidateWorkspace({
+            candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
+            ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+            ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
+            ...(opts?.viewports ? { viewports: opts.viewports } : {}),
+            signal: abortController.signal,
+          }),
       });
       const res = await this.runOrchestratedTurn({
         ctx,
@@ -1912,6 +2282,7 @@ export class StudioHost {
       store: ctx.store,
       engine: ctx.engine,
       session: params.sessionOverride ?? createDeterministicStudioSession(existingSnap),
+      ...(this.externalStagingBaseDir ? { externalStagingBaseDir: this.externalStagingBaseDir } : {}),
       playtest: {
         suiteVersion: this.playtest.suiteVersion,
         run: (p) =>

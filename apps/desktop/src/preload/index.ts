@@ -26,6 +26,7 @@ const api = {
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
   submitAgentTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitAgentTurn, req),
+  submitPlanTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitPlanTurn, req),
   generateAndAdoptAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.generateAndAdoptAsset, req),
   adoptInlineGeneratedImage: (req: unknown) =>

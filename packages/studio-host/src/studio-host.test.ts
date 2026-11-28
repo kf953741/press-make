@@ -2211,4 +2211,190 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
     }
   }, 60_000);
+
+  it("M3.3: runs in-turn playtestCandidateWorkspace (read-only), Plan Mode + Questionnaire, and enforces PLAN_STALE guard", async () => {
+    const projectDir = path.join(tmpRoot, "m33-plan-proj");
+    const externalStaging = path.join(tmpRoot, "m33-ext-staging");
+    let planCallCount = 0;
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      externalStagingBaseDir: externalStaging,
+      codingSessionFactory: async (ctx) => ({
+        adapterKind: "pi-sdk",
+        async run(req) {
+          if (req.mode === "plan") {
+            planCallCount++;
+            // Verify in-turn candidate playtest works inside Plan Mode without mutating candidate workspace!
+            if (ctx.playtestCandidate) {
+              const pt = await ctx.playtestCandidate({ candidateWorkspaceDir: req.workspaceDir });
+              expect(pt.ok).toBe(true);
+              expect(pt.promotable).toBe(true);
+              expect(pt.screenshotDataUrls.length).toBeGreaterThanOrEqual(1);
+              expect(pt.screenshotDataUrls[0]?.startsWith("data:image/png;base64,")).toBe(true);
+            }
+            if (!req.questionnaireAnswers) {
+              return {
+                attemptId: req.attemptId,
+                disposition: "settled" as const,
+                settled: true,
+                cancelled: false,
+                finalText: "先确认方向",
+                questionnaire: {
+                  questionnaireId: `q-${planCallCount}`,
+                  title: "选择难度偏好",
+                  questions: [
+                    { id: "diff", question: "希望难度如何？", options: ["轻松", "硬核"], multiSelect: false },
+                  ],
+                  createdAt: new Date().toISOString(),
+                },
+                provider: "mock",
+                modelId: "mock-plan",
+                inputTokens: 50,
+                cachedInputTokens: 20,
+                outputTokens: 30,
+                costUsd: 0,
+                snapshot: await (await createDeterministicStudioSession()).exportSnapshot(),
+              };
+            }
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled" as const,
+              settled: true,
+              cancelled: false,
+              finalText: "执行计划已生成",
+              plan: {
+                planId: `plan-${planCallCount}`,
+                title: "调整舵向与难度",
+                summary: `基于回答 ${JSON.stringify(req.questionnaireAnswers)}`,
+                steps: [{ id: "s1", title: "更新 config.json", detail: "提升 turnRate 到 3.9" }],
+                prompt: req.userPrompt,
+                baseSourceRev: req.baseSourceRev ?? "unknown",
+                baseRevision: req.baseRevision ?? 0,
+                createdAt: new Date().toISOString(),
+              },
+              provider: "mock",
+              modelId: "mock-plan",
+              inputTokens: 60,
+              cachedInputTokens: 40,
+              outputTokens: 35,
+              costUsd: 0,
+              snapshot: await (await createDeterministicStudioSession()).exportSnapshot(),
+            };
+          }
+          // Execute mode: mutate turnRate
+          const cfgPath = path.join(req.workspaceDir, "src", "config.json");
+          const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+          cfg.values.turnRate = 3.9;
+          await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled" as const,
+            settled: true,
+            cancelled: false,
+            finalText: "已按批准方案更新 turnRate=3.9",
+            provider: "mock",
+            modelId: "mock-exec",
+            inputTokens: 90,
+            cachedInputTokens: 60,
+            outputTokens: 40,
+            costUsd: 0,
+            snapshot: await (await createDeterministicStudioSession()).exportSnapshot(),
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async restore() {},
+        async exportSnapshot() {
+          return (await createDeterministicStudioSession()).exportSnapshot();
+        },
+      }),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "M33 Plan Studio",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(base);
+      expect(boot?.committed).toBe(true);
+      const snapV1 = await host.getProjectState();
+
+      // 1. Standalone playtestCandidateWorkspace leaves pointers untouched
+      const ptDirect = await host.playtestCandidateWorkspace({ candidateWorkspaceDir: projectDir });
+      expect(ptDirect.ok).toBe(true);
+      expect(ptDirect.screenshotDataUrls[0]?.startsWith("data:image/png;base64,")).toBe(true);
+      expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+
+      // 2. Plan Mode round 1 -> Questionnaire, zero revision committed
+      const qRes = await host.submitPlanTurn({
+        ...base,
+        prompt: "提升操控手感",
+        expectedRevision: 1,
+        expectedCasVersion: snapV1.pointers.casVersion,
+      });
+      expect(qRes.ok).toBe(true);
+      expect(qRes.questionnaire?.questions.length).toBe(1);
+      expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+
+      // 3. Plan Mode round 2 (with answers) -> bound Plan proposal
+      const pRes = await host.submitPlanTurn({
+        ...base,
+        prompt: "提升操控手感",
+        expectedRevision: 1,
+        expectedCasVersion: snapV1.pointers.casVersion,
+        questionnaireAnswers: { diff: "硬核" },
+      });
+      expect(pRes.ok).toBe(true);
+      expect(pRes.plan?.baseRevision).toBe(1);
+      expect(pRes.plan?.baseSourceRev).toBe(pRes.baseSourceRev);
+      expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+
+      // 4. Advance project via tuning save to v2 -> approving stale v1 plan MUST reject with PLAN_STALE!
+      const tuneRes = await host.submitTuningSave({
+        ...base,
+        expectedRevision: 1,
+        expectedCasVersion: snapV1.pointers.casVersion,
+        tuningPatch: { turnRate: 3.4 },
+      });
+      expect(tuneRes.committed).toBe(true);
+      const snapV2 = await host.getProjectState();
+      await expect(
+        host.submitAgentTurn({
+          ...base,
+          prompt: "提升操控手感",
+          expectedRevision: 2,
+          expectedCasVersion: snapV2.pointers.casVersion,
+          approvedPlanId: pRes.plan!.planId,
+          expectedBaseSourceRev: pRes.plan!.baseSourceRev,
+        }),
+      ).rejects.toThrow(/PLAN_STALE/);
+
+      // 5. Re-plan on v2 -> approve & execute -> commits v3!
+      const pRes2 = await host.submitPlanTurn({
+        ...base,
+        prompt: "提升操控手感",
+        expectedRevision: 2,
+        expectedCasVersion: snapV2.pointers.casVersion,
+        questionnaireAnswers: { diff: "硬核" },
+      });
+      expect(pRes2.plan?.baseRevision).toBe(2);
+      const execRes = await host.submitAgentTurn({
+        ...base,
+        prompt: "提升操控手感",
+        expectedRevision: 2,
+        expectedCasVersion: snapV2.pointers.casVersion,
+        approvedPlanId: pRes2.plan!.planId,
+        expectedBaseSourceRev: pRes2.plan!.baseSourceRev,
+      });
+      expect(execRes.committed, execRes.errorMessage).toBe(true);
+      expect(execRes.revision?.revision).toBe(3);
+      expect(execRes.usage?.cachedInputTokens).toBe(60);
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
 });

@@ -1,5 +1,7 @@
-import { constants as fsConstants } from "node:fs";
+import { execFile } from "node:child_process";
+import { constants as fsConstants, createReadStream, createWriteStream } from "node:fs";
 import {
+  chmod,
   copyFile,
   link,
   lstat,
@@ -13,7 +15,11 @@ import {
   rmdir,
 } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   ArtifactManifestSchema,
   assertSafeRelativePosixPath,
@@ -28,6 +34,7 @@ import {
 } from "@pressmake/protocol";
 import {
   normalizeAndHashManifest,
+  sha256FileStreaming,
   sha256Hex,
   verifyBuiltArtifactOnDisk,
 } from "@pressmake/protocol/node";
@@ -36,8 +43,10 @@ import {
   assertLocalNonNetworkRoot,
   assertNoSymlinkPath,
   clearTrackedWorkspaceFiles,
-  createRestrictedWorkspaceOps,
+  ensureParentDirsNoSymlink,
   isForbiddenWorkspaceSegment,
+  renameWithWindowsRetry,
+  resolveWorkspacePath,
 } from "./sandbox.js";
 
 const IGNORED_SOURCE_DIRS_LOWER = new Set([
@@ -48,6 +57,11 @@ const IGNORED_SOURCE_DIRS_LOWER = new Set([
   "dist",
   "build",
   "out",
+  // Unity / Blender / native engine derived caches (preserves .uid, .meta & source assets!)
+  "library",
+  "temp",
+  "obj",
+  "logs",
 ]);
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
@@ -185,6 +199,126 @@ async function writeFileAtomicDurable(filePath: string, data: Uint8Array | strin
   }
 }
 
+/**
+ * Streams a regular non-symlink file into SHA-256 without loading >64 MiB binary assets into RAM.
+ */
+async function hashRegularFileStreamingNoFollow(
+  filePath: string,
+): Promise<{ sha256Hex: string; bytes: number }> {
+  const fh = await open(filePath, fsConstants.O_RDONLY | O_NOFOLLOW);
+  try {
+    const hash = createHash("sha256");
+    let bytes = 0;
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    while (true) {
+      const { bytesRead } = await fh.read(chunk, 0, chunk.byteLength, null);
+      if (bytesRead === 0) break;
+      hash.update(chunk.subarray(0, bytesRead));
+      bytes += bytesRead;
+    }
+    return { sha256Hex: hash.digest("hex"), bytes };
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Materializes an independent writable copy of `srcPath` into `destPath`:
+ * - On macOS APFS same-volume for files >= 1 MiB (or unknown size), uses `/bin/cp -c` (kernel `clonefile(2)`
+ *   instant Copy-on-Write with 0 extra disk blocks!)
+ * - On Linux Btrfs/XFS, uses `COPYFILE_FICLONE_FORCE` in-process ioctl
+ * - Cleanly falls back to `copyFile` when cross-volume or unsupported
+ * - Ensures destination file is writable on POSIX (`0o644`) and NEVER hardlinks immutable CAS blobs!
+ */
+export async function copyFileCowOrStream(
+  srcPath: string,
+  destPath: string,
+  bytesHint?: number,
+): Promise<"cow" | "copy"> {
+  await mkdir(path.dirname(destPath), { recursive: true });
+  if (process.platform === "darwin" && (bytesHint === undefined || bytesHint >= 1024 * 1024)) {
+    try {
+      await execFileAsync("/bin/cp", ["-c", "--", srcPath, destPath], { timeout: 15_000 });
+      await chmod(destPath, 0o644).catch(() => {});
+      return "cow";
+    } catch {
+      await rm(destPath, { force: true }).catch(() => {});
+    }
+  } else if (process.platform === "linux") {
+    const ficloneForce = fsConstants.COPYFILE_FICLONE_FORCE;
+    if (typeof ficloneForce === "number" && ficloneForce > 0) {
+      try {
+        await copyFile(srcPath, destPath, ficloneForce);
+        await chmod(destPath, 0o644).catch(() => {});
+        return "cow";
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (
+          code !== "EXDEV" &&
+          code !== "ENOTSUP" &&
+          code !== "EOPNOTSUPP" &&
+          code !== "EPERM" &&
+          code !== "EINVAL" &&
+          code !== "ENOSYS"
+        ) {
+          throw err;
+        }
+      }
+    }
+  }
+  await copyFile(srcPath, destPath);
+  if (process.platform !== "win32") {
+    await chmod(destPath, 0o644).catch(() => {});
+  }
+  return "copy";
+}
+
+/**
+ * Streams `srcPath` into `destPath` while verifying exact SHA-256 and byte length on the fly,
+ * fsyncing `destPath` so >64 MiB binary blobs store durably with O(1) memory overhead.
+ */
+async function streamVerifiedCopyDurable(
+  srcPath: string,
+  destPath: string,
+  expectedDigestHex: string,
+  expectedBytes: number,
+): Promise<void> {
+  const hash = createHash("sha256");
+  let written = 0;
+  const srcFh = await open(srcPath, fsConstants.O_RDONLY | O_NOFOLLOW);
+  const dstFh = await open(
+    destPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | O_NOFOLLOW,
+    0o644,
+  );
+  try {
+    const buf = Buffer.allocUnsafe(1024 * 1024);
+    while (true) {
+      const { bytesRead } = await srcFh.read(buf, 0, buf.byteLength, null);
+      if (bytesRead === 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      hash.update(slice);
+      let offset = 0;
+      while (offset < slice.byteLength) {
+        const res = await dstFh.write(slice, offset, slice.byteLength - offset);
+        offset += res.bytesWritten;
+      }
+      written += bytesRead;
+    }
+    await dstFh.sync();
+  } finally {
+    await srcFh.close();
+    await dstFh.close();
+  }
+  const actualHex = hash.digest("hex");
+  if (written !== expectedBytes || actualHex !== expectedDigestHex) {
+    await rm(destPath, { force: true }).catch(() => {});
+    throw new Error(
+      `Source file changed during streaming CAS copy (expected ${expectedDigestHex}/${expectedBytes}B, got ${actualHex}/${written}B)`,
+    );
+  }
+}
+
 async function collectTrackedFilesStrict(
   rootDir: string,
   skipIgnored: boolean,
@@ -285,20 +419,21 @@ export class LocalCasStore {
   }
 
   /**
-   * Stores immutable content bytes once under `blobs/<aa>/<sha256>` via atomic same-volume rename.
-   * Always verifies actual SHA-256 bytes before reusing an existing blob, self-healing corrupted
-   * same-length blobs atomically instead of silently hardlinking bad data!
+   * Streaming blob publisher: stores immutable file content once under `blobs/<aa>/<sha256>`
+   * without buffering large (>64 MiB) binary assets in memory, always verifying existing blobs
+   * via streaming SHA-256 and self-healing corrupted same-length blobs atomically!
    */
-  private async ensureBlob(digestHex: string, bytes: Uint8Array): Promise<string> {
-    if (sha256Hex(bytes) !== digestHex) {
-      throw new Error(`Refusing to store CAS blob with mismatched content hash for ${digestHex}`);
-    }
+  private async ensureBlobFromFile(
+    digestHex: string,
+    srcPath: string,
+    expectedBytes: number,
+  ): Promise<string> {
     const target = await this.checkStorePath(this.blobPathFor(digestHex), "file", true);
     if (await this.exists(target)) {
       const st = await lstat(target);
-      if (st.isFile() && st.size === bytes.byteLength) {
-        const existing = await readFile(target).catch(() => null);
-        if (existing && existing.byteLength === bytes.byteLength && sha256Hex(existing) === digestHex) {
+      if (st.isFile() && !st.isSymbolicLink() && st.size === expectedBytes) {
+        const existing = await sha256FileStreaming(target).catch(() => null);
+        if (existing && existing.bytes === expectedBytes && existing.sha256Hex === digestHex) {
           return target;
         }
       }
@@ -307,7 +442,7 @@ export class LocalCasStore {
     await mkdir(shardDir, { recursive: true });
     const tmp = path.join(shardDir, `.tmp-blob-${randomUUID()}`);
     try {
-      await writeFileDurable(tmp, bytes);
+      await streamVerifiedCopyDurable(srcPath, tmp, digestHex, expectedBytes);
       try {
         await renameWithWindowsBackoff(tmp, target);
       } catch (err) {
@@ -316,12 +451,11 @@ export class LocalCasStore {
           (code === "EEXIST" || code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
           (await this.exists(target))
         ) {
-          const existing = await readFile(target).catch(() => null);
-          if (existing && existing.byteLength === bytes.byteLength && sha256Hex(existing) === digestHex) {
+          const existing = await sha256FileStreaming(target).catch(() => null);
+          if (existing && existing.bytes === expectedBytes && existing.sha256Hex === digestHex) {
             await rm(tmp, { force: true }).catch(() => {});
             return target;
           }
-          // Existing blob was corrupted; remove and retry atomic publish so bad bytes are never accepted!
           await rm(target, { force: true }).catch(() => {});
           await renameWithWindowsBackoff(tmp, target);
         } else {
@@ -336,23 +470,36 @@ export class LocalCasStore {
     }
   }
 
-  private async readVerifiedBlob(digestHex: string, expectedBytes: number, label: string): Promise<Buffer> {
+  private async verifyBlobFileStreaming(
+    digestHex: string,
+    expectedBytes: number,
+    label: string,
+  ): Promise<string> {
     const target = await this.checkStorePath(this.blobPathFor(digestHex), "file");
-    const buf = await readFile(target);
-    if (buf.byteLength !== expectedBytes || sha256Hex(buf) !== digestHex) {
+    const st = await lstat(target);
+    if (!st.isFile() || st.isSymbolicLink() || st.size !== expectedBytes) {
+      throw new Error(`CAS blob size mismatch for ${label} (${digestHex})`);
+    }
+    const actual = await sha256FileStreaming(target);
+    if (actual.bytes !== expectedBytes || actual.sha256Hex !== digestHex) {
       throw new Error(`CAS blob integrity mismatch for ${label} (${digestHex})`);
     }
-    return buf;
+    return target;
   }
 
-  private async linkBlobIntoArtifact(blobPath: string, destPath: string, fallbackBytes: Buffer): Promise<void> {
+  private async readVerifiedBlob(digestHex: string, expectedBytes: number, label: string): Promise<Buffer> {
+    const target = await this.verifyBlobFileStreaming(digestHex, expectedBytes, label);
+    return readFile(target);
+  }
+
+  private async linkBlobIntoArtifact(blobPath: string, destPath: string): Promise<void> {
     await mkdir(path.dirname(destPath), { recursive: true });
     try {
       await link(blobPath, destPath);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EXDEV" || code === "EPERM" || code === "EACCES" || code === "EMLINK" || code === "ENOTSUP") {
-        await writeFileDurable(destPath, fallbackBytes);
+        await pipeline(createReadStream(blobPath), createWriteStream(destPath, { mode: 0o644 }));
         return;
       }
       throw err;
@@ -384,20 +531,14 @@ export class LocalCasStore {
   }
 
   /**
-   * Computes canonical sourceRev digest of a directory without writing to CAS,
-   * used to verify staging immutability across validate -> build (P0-3)!
+   * Computes canonical sourceRev digest of a directory via streaming SHA-256 without buffering files in RAM!
    */
   async computeSourceDigest(workspaceDir: string): Promise<string> {
     const relFiles = await collectTrackedFilesStrict(workspaceDir, true, true);
     const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
     for (const rel of relFiles) {
-      const fh = await open(path.join(workspaceDir, rel), fsConstants.O_RDONLY | O_NOFOLLOW);
-      try {
-        const buf = await fh.readFile();
-        index.push({ path: rel, sha256Hex: sha256Hex(buf), bytes: buf.byteLength });
-      } finally {
-        await fh.close();
-      }
+      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel));
+      index.push({ path: rel, sha256Hex: digest, bytes });
     }
     return sha256Hex(canonicalJson({ schemaVersion: 1, files: index }));
   }
@@ -419,22 +560,16 @@ export class LocalCasStore {
 
   /**
    * Snapshots tracked workspace source files into an immutable content-addressed directory
-   * keyed by `sourceRev` via atomic same-volume `tmpDir -> fsync -> rename`.
+   * keyed by `sourceRev` via streaming SHA-256 & streaming blob dedup (handles >64 MiB .glb/.blend cleanly!).
    */
   async snapshotSource(workspaceDir: string): Promise<{ sourceRev: string; fileCount: number }> {
     const relFiles = await collectTrackedFilesStrict(workspaceDir, true, true);
     const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
-    const contents = new Map<string, Buffer>();
 
     for (const rel of relFiles) {
-      const fh = await open(path.join(workspaceDir, rel), fsConstants.O_RDONLY | O_NOFOLLOW);
-      try {
-        const buf = await fh.readFile();
-        contents.set(rel, buf);
-        index.push({ path: rel, sha256Hex: sha256Hex(buf), bytes: buf.byteLength });
-      } finally {
-        await fh.close();
-      }
+      const fullPath = path.join(workspaceDir, rel);
+      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(fullPath);
+      index.push({ path: rel, sha256Hex: digest, bytes });
     }
 
     const manifestObj: SourceSnapshotManifest = { schemaVersion: 1, files: index };
@@ -444,15 +579,13 @@ export class LocalCasStore {
 
     const sourcesDir = path.dirname(destDir);
 
-    // If destination already exists, verify integrity AND self-heal any corrupted blobs from our
-    // already-verified in-memory `contents` before returning!
+    // If destination already exists, verify integrity AND self-heal any corrupted blobs directly from workspace files!
     if (await this.exists(destDir)) {
       try {
         await this.verifySealedSource(sourceRev);
       } catch {
         for (const entry of index) {
-          const buf = contents.get(entry.path)!;
-          await this.ensureBlob(entry.sha256Hex, buf);
+          await this.ensureBlobFromFile(entry.sha256Hex, path.join(workspaceDir, entry.path), entry.bytes);
         }
         await this.verifySealedSource(sourceRev);
       }
@@ -460,10 +593,9 @@ export class LocalCasStore {
       return { sourceRev, fileCount: relFiles.length };
     }
 
-    // Persist every unique file ONCE into `blobs/<aa>/<sha256>` (single-file content dedup!).
+    // Persist every unique file ONCE into `blobs/<aa>/<sha256>` via streaming O(1) memory copy!
     for (const entry of index) {
-      const buf = contents.get(entry.path)!;
-      await this.ensureBlob(entry.sha256Hex, buf);
+      await this.ensureBlobFromFile(entry.sha256Hex, path.join(workspaceDir, entry.path), entry.bytes);
     }
 
     await mkdir(sourcesDir, { recursive: true });
@@ -547,7 +679,7 @@ export class LocalCasStore {
     if (isBlobBacked) {
       for (const entry of manifest.files) {
         assertSafeRelativePosixPath(entry.path);
-        await this.readVerifiedBlob(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
+        await this.verifyBlobFileStreaming(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
       }
       return manifest;
     }
@@ -566,13 +698,22 @@ export class LocalCasStore {
       if (!diskSet.has(entry.path)) {
         throw new Error(`Source snapshot missing file ${entry.path} in ${sourceRev}`);
       }
-      const buf = await readFile(await this.checkStorePath(path.join(treeDir, entry.path), "file"));
-      if (buf.byteLength !== entry.bytes || sha256Hex(buf) !== entry.sha256Hex) {
+      const checked = await this.checkStorePath(path.join(treeDir, entry.path), "file");
+      const actual = await sha256FileStreaming(checked);
+      if (actual.bytes !== entry.bytes || actual.sha256Hex !== entry.sha256Hex) {
         throw new Error(`Source snapshot integrity mismatch for ${entry.path} in ${sourceRev}`);
       }
     }
 
     return manifest;
+  }
+
+  /**
+   * Pre-commit recoverability gate: verifies that `sourceRev` and EVERY referenced blob/entry
+   * is intact on disk and materializable before SQLite commits a new revision pointer!
+   */
+  async assertSourceRecoverable(sourceRev: string): Promise<void> {
+    await this.verifySealedSource(sourceRev);
   }
 
   private async isBlobBackedSource(sourceRev: string): Promise<boolean> {
@@ -619,41 +760,58 @@ export class LocalCasStore {
   }
 
   /**
-   * Restores a workspace directory to match a previously sealed `sourceRev` cleanly:
-   * - Verifies complete sealed snapshot integrity BEFORE touching workspace
+   * Restores a workspace directory to match a previously sealed `sourceRev` cleanly via streaming/CoW:
+   * - Verifies complete sealed snapshot integrity via streaming SHA-256 BEFORE touching workspace
    * - Cleans stale tracked files AND stale/conflicting tracked directories while preserving ignored dirs
-   * - Writes all restored files as independent copies (NEVER hardlinking CAS blobs into workspace!)
+   * - Materializes independent writable copies (APFS CoW on macOS, streaming copy elsewhere — NEVER
+   *   hardlinking CAS blobs into workspace and with ZERO 64 MiB single-file cap for large .glb/.blend!)
    */
   async restoreSource(sourceRev: string, targetWorkspaceDir: string): Promise<void> {
     const manifest = await this.verifySealedSource(sourceRev);
     const blobBacked = await this.isBlobBackedSource(sourceRev);
+    const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
 
-    // Pre-read & verify all bytes in memory before mutating targetWorkspaceDir
-    const payload = new Map<string, Buffer>();
+    const sourceFiles: Array<{ rel: string; srcPath: string; bytes: number }> = [];
     for (const entry of manifest.files) {
       assertSafeRelativePosixPath(entry.path);
-      const buf = await this.readSourceEntryBytes(sourceRev, blobBacked, entry);
-      payload.set(entry.path, buf);
+      const srcPath = blobBacked
+        ? await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file")
+        : await this.checkStorePath(path.join(treeDir, entry.path), "file");
+      sourceFiles.push({ rel: entry.path, srcPath, bytes: entry.bytes });
     }
 
     await mkdir(targetWorkspaceDir, { recursive: true });
     await clearTrackedWorkspaceFiles(targetWorkspaceDir, IGNORED_SOURCE_DIRS_LOWER);
+    const canonicalTarget = await realpath(targetWorkspaceDir);
 
-    const ops = createRestrictedWorkspaceOps(targetWorkspaceDir, {
-      maxFileBytes: 64 * 1024 * 1024,
-    });
-    for (const [rel, buf] of payload) {
-      await ops.writeBytes(rel, buf);
+    for (const { rel, srcPath, bytes } of sourceFiles) {
+      const dest = await resolveWorkspacePath(canonicalTarget, rel, { allowMissingLeaf: true });
+      await ensureParentDirsNoSymlink(canonicalTarget, rel.split("/"));
+      const tmp = path.join(path.dirname(dest), `.pm-restore-${randomUUID()}`);
+      try {
+        await copyFileCowOrStream(srcPath, tmp, bytes);
+        await renameWithWindowsRetry(tmp, dest);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => {});
+        throw err;
+      }
     }
   }
 
   /**
-   * Creates an isolated build staging directory directly from an immutable sealed `sourceRev`
-   * so the tested artifact is guaranteed 100% derived from the committed `sourceRev`.
+   * Creates an isolated staging/candidate working copy directly from an immutable sealed `sourceRev`
+   * using APFS CoW cloning when supported. When `opts.externalBaseDir` is supplied (outside `.pressmake/`
+   * and outside shared `/tmp`), materializes the candidate ONCE with a sibling private `tmp/` so Codex
+   * can edit directly in place with ZERO double-copy overhead!
    */
-  async createIsolatedStagingFromSourceRev(sourceRev: string): Promise<{
+  async createIsolatedStagingFromSourceRev(
+    sourceRev: string,
+    opts?: { externalBaseDir?: string },
+  ): Promise<{
     stagingWorkspace: string;
     stagingOutDir: string;
+    privateTmpDir: string;
+    materializationMode: "cow" | "copy";
     cleanup: () => Promise<void>;
   }> {
     const manifest = await this.verifySealedSource(sourceRev);
@@ -661,27 +819,39 @@ export class LocalCasStore {
     const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
 
     const id = randomUUID();
-    const base = await this.checkStorePath(path.join(this.stagingDir, `build-${id}`), "directory", true);
+    let base: string;
+    if (opts?.externalBaseDir) {
+      const extRoot = path.resolve(opts.externalBaseDir);
+      assertLocalNonNetworkRoot(extRoot);
+      await assertNoSymlinkPath(extRoot, { leaf: "directory", allowMissing: true });
+      await mkdir(extRoot, { recursive: true });
+      base = path.join(await realpath(extRoot), `run-${id}`);
+    } else {
+      base = await this.checkStorePath(path.join(this.stagingDir, `build-${id}`), "directory", true);
+    }
     const stagingWorkspace = path.join(base, "work");
     const stagingOutDir = path.join(base, "out");
+    const privateTmpDir = path.join(base, "tmp");
     await mkdir(stagingWorkspace, { recursive: true });
     await mkdir(stagingOutDir, { recursive: true });
+    await mkdir(privateTmpDir, { recursive: true });
 
+    let usedCow = false;
     for (const entry of manifest.files) {
       const dest = path.join(stagingWorkspace, entry.path);
       await mkdir(path.dirname(dest), { recursive: true });
-      if (blobBacked) {
-        const blobSrc = await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file");
-        await copyFile(blobSrc, dest);
-      } else {
-        const src = await this.checkStorePath(path.join(treeDir, entry.path), "file");
-        await copyFile(src, dest);
-      }
+      const src = blobBacked
+        ? await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file")
+        : await this.checkStorePath(path.join(treeDir, entry.path), "file");
+      const mode = await copyFileCowOrStream(src, dest, entry.bytes);
+      if (mode === "cow") usedCow = true;
     }
 
     return {
       stagingWorkspace,
       stagingOutDir,
+      privateTmpDir,
+      materializationMode: usedCow ? "cow" : "copy",
       cleanup: async () => {
         await rm(base, { recursive: true, force: true });
       },
@@ -716,17 +886,15 @@ export class LocalCasStore {
   }): Promise<BuiltArtifact> {
     const relFiles = await collectTrackedFilesStrict(params.rawOutDir, false, true);
     const files: ArtifactFileEntry[] = [];
-    const fileBuffers = new Map<string, Buffer>();
     let totalBytes = 0;
 
     for (const rel of relFiles) {
-      const buf = await readFile(path.join(params.rawOutDir, rel));
-      fileBuffers.set(rel, buf);
-      totalBytes += buf.byteLength;
+      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(params.rawOutDir, rel));
+      totalBytes += bytes;
       files.push({
         path: rel,
-        bytes: buf.byteLength,
-        sha256Hex: sha256Hex(buf),
+        bytes,
+        sha256Hex: digest,
         contentType: inferContentType(rel),
       });
     }
@@ -778,11 +946,14 @@ export class LocalCasStore {
     const tmpFilesDir = path.join(tmpDir, "files");
     try {
       await mkdir(tmpFilesDir, { recursive: true });
-      // Store each artifact file once in `blobs/` and hardlink into `files/` (0 extra disk blocks on APFS/NTFS!).
+      // Store each artifact file once in `blobs/` via streaming copy and hardlink into `files/`!
       for (const entry of canonicalManifest.files) {
-        const buf = fileBuffers.get(entry.path)!;
-        const blobPath = await this.ensureBlob(entry.sha256Hex, buf);
-        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path), buf);
+        const blobPath = await this.ensureBlobFromFile(
+          entry.sha256Hex,
+          path.join(params.rawOutDir, entry.path),
+          entry.bytes,
+        );
+        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path));
       }
       await writeFileDurable(path.join(tmpDir, "manifest.json"), canonicalBytes);
       await writeFileDurable(
@@ -915,17 +1086,16 @@ export class LocalCasStore {
       );
     }
 
-    // Verify EVERY referenced blob hash & size before mutating the sealed artifact directory!
-    const verifiedEntries: Array<{ entry: ArtifactFileEntry; blobPath: string; bytes: Buffer }> = [];
+    // Verify EVERY referenced blob hash & size via streaming SHA-256 before mutating sealed dir!
+    const verifiedEntries: Array<{ entry: ArtifactFileEntry; blobPath: string }> = [];
     for (const entry of canonicalManifest.files) {
       assertSafeRelativePosixPath(entry.path);
-      const bytes = await this.readVerifiedBlob(
+      const blobPath = await this.verifyBlobFileStreaming(
         entry.sha256Hex,
         entry.bytes,
         `repair:${artifactDigestHex}:${entry.path}`,
       );
-      const blobPath = await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file");
-      verifiedEntries.push({ entry, blobPath, bytes });
+      verifiedEntries.push({ entry, blobPath });
     }
 
     const artifactsDir = path.dirname(artDir);
@@ -933,8 +1103,8 @@ export class LocalCasStore {
     const tmpFilesDir = path.join(tmpDir, "files");
     try {
       await mkdir(tmpFilesDir, { recursive: true });
-      for (const { entry, blobPath, bytes } of verifiedEntries) {
-        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path), bytes);
+      for (const { entry, blobPath } of verifiedEntries) {
+        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path));
       }
       await writeFileDurable(path.join(tmpDir, "manifest.json"), canonicalBytes);
       await writeFileDurable(

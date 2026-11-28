@@ -6,19 +6,27 @@ import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodingRunResult, RuntimeEvent, TurnCommand } from "@pressmake/protocol";
 import * as codexImages from "./codex/images.js";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   BYOK_PRESETS,
   CodexCodingSession,
+  CodexServerPool,
   PiCodingSession,
   StreamingSecretRedactor,
   buildCodexChildEnv,
   createConfiguredModelRuntime,
+  decodePngRgba,
+  encodePngRgba,
   generateImageWithCodex,
+  generateProceduralWavAudio,
   probeCodexStatus,
+  processImageInWorkspace,
   readCodexImage,
   redactSecrets,
   redactSessionSnapshot,
+  searchAssetLibrary,
   testByokConnection,
+  useAssetFromLibrary,
 } from "./index.js";
 
 function crc32(buf: Buffer): number {
@@ -640,4 +648,482 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(imgRes.mediaType).toBe("image/png");
     expect(imgRes.bytes.equals(png)).toBe(true);
   });
+
+  it("M3.3: processes PNG sprites (bg_remove/trim/crop/resize/grid_split), searches asset library, and synthesizes deterministic PCM WAV", async () => {
+    const ws = path.join(tempDir, "media-ws");
+    const libDir = path.join(tempDir, "starter-lib");
+    await mkdir(path.join(ws, "assets"), { recursive: true });
+    await mkdir(path.join(libDir, "sprites"), { recursive: true });
+
+    // Create a 16x16 RGBA sprite: cyan background (0,255,255,255) with centered 6x6 red square (220,40,30,255)
+    const rgba = new Uint8Array(16 * 16 * 4);
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const idx = (y * 16 + x) * 4;
+        const inside = x >= 5 && x < 11 && y >= 5 && y < 11;
+        rgba[idx] = inside ? 220 : 0;
+        rgba[idx + 1] = inside ? 40 : 255;
+        rgba[idx + 2] = inside ? 30 : 255;
+        rgba[idx + 3] = 255;
+      }
+    }
+    await writeFile(path.join(ws, "assets", "hero_raw.png"), encodePngRgba({ width: 16, height: 16, rgba }));
+    await writeFile(path.join(libDir, "sprites", "lantern_prop.png"), encodePngRgba({ width: 16, height: 16, rgba }));
+
+    const ops = createRestrictedWorkspaceOps(ws);
+
+    // 1. bg_remove: corners become transparent, center remains opaque
+    const bgRes = await processImageInWorkspace(ops, {
+      op: "bg_remove",
+      inputPath: "assets/hero_raw.png",
+      outputPath: "assets/hero_cutout.png",
+      tolerance: 24,
+    });
+    expect(bgRes.width).toBe(16);
+    const cutout = decodePngRgba(await readFile(path.join(ws, "assets", "hero_cutout.png")));
+    expect(cutout.rgba[3]).toBe(0); // (0,0) corner transparent
+    expect(cutout.rgba[(8 * 16 + 8) * 4 + 3]).toBe(255); // (8,8) center opaque
+
+    // 2. trim: crops tightly to 6x6
+    const trimRes = await processImageInWorkspace(ops, {
+      op: "trim",
+      inputPath: "assets/hero_cutout.png",
+      outputPath: "assets/hero_trim.png",
+    });
+    expect(trimRes.width).toBe(6);
+    expect(trimRes.height).toBe(6);
+
+    // 3. resize & crop
+    const resizeRes = await processImageInWorkspace(ops, {
+      op: "resize",
+      inputPath: "assets/hero_trim.png",
+      outputPath: "assets/hero_12.png",
+      width: 12,
+      height: 12,
+      interpolation: "nearest",
+    });
+    expect(resizeRes.width).toBe(12);
+    const cropRes = await processImageInWorkspace(ops, {
+      op: "crop",
+      inputPath: "assets/hero_12.png",
+      outputPath: "assets/hero_crop.png",
+      x: 2,
+      y: 2,
+      width: 8,
+      height: 8,
+    });
+    expect(cropRes.width).toBe(8);
+
+    // 4. grid_split: 2x2 sheet -> 4 valid 6x6 PNG frames
+    const splitRes = await processImageInWorkspace(ops, {
+      op: "grid_split",
+      inputPath: "assets/hero_12.png",
+      outputDir: "assets/frames",
+      prefix: "hero",
+      cols: 2,
+      rows: 2,
+    });
+    expect(splitRes.frameCount).toBe(4);
+    const frame0 = decodePngRgba(await readFile(path.join(ws, "assets", "frames", "hero_00.png")));
+    expect(frame0.width).toBe(6);
+    expect(frame0.height).toBe(6);
+
+    // 5. searchAssetLibrary + useAssetFromLibrary
+    const hits = await searchAssetLibrary(ops, { query: "lantern", libraryRoots: [libDir] });
+    expect(hits.length).toBe(1);
+    expect(hits[0]!.id).toMatch(/^lib0:/);
+    const adopted = await useAssetFromLibrary(ops, {
+      assetId: hits[0]!.id,
+      targetPath: "assets/imported_lantern.png",
+      libraryRoots: [libDir],
+    });
+    expect(adopted.bytes).toBeGreaterThan(20);
+
+    // 6. generateProceduralWavAudio: deterministic valid 16-bit 44.1 kHz RIFF/WAVE PCM
+    const sfxA = await generateProceduralWavAudio(ops, {
+      preset: "jump",
+      outputPath: "assets/audio/jump.wav",
+      seed: 99,
+    });
+    const sfxB = await generateProceduralWavAudio(ops, {
+      preset: "jump",
+      outputPath: "assets/audio/jump2.wav",
+      seed: 99,
+    });
+    const bgm = await generateProceduralWavAudio(ops, {
+      preset: "bgm_chiptune",
+      outputPath: "assets/audio/bgm.wav",
+      durationSec: 1.0,
+    });
+    const wavA = await readFile(path.join(ws, "assets", "audio", "jump.wav"));
+    const wavB = await readFile(path.join(ws, "assets", "audio", "jump2.wav"));
+    expect(sfxA.sampleRate).toBe(44100);
+    expect(sfxA.bytes).toBe(sfxB.bytes);
+    expect(wavA.equals(wavB)).toBe(true);
+    expect(wavA.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(wavA.subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(wavA.readUInt16LE(20)).toBe(1); // PCM
+    expect(wavA.readUInt32LE(24)).toBe(44100);
+    expect(bgm.bytes).toBeGreaterThan(44100);
+  });
+
+  it("M3.3: exercises warm CodexServerPool, thread/fork, extraRoots, single-materialize, tiered permissions, multimodal playtest tool & Plan Mode", async () => {
+    const pngB64 = makeRealPng().toString("base64");
+    const m33ServerScript = path.join(tempDir, "fake-codex-m33.mjs");
+    await writeFile(
+      m33ServerScript,
+      `
+import readline from "node:readline";
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+
+const pngB64 = process.env.FAKE_CODEX_PNG_B64 || "";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+let threadSeq = 0;
+let turnSeq = 0;
+let lastThreadId = "";
+let lastTurnId = "";
+let lastMethod = "";
+let lastConfig = null;
+let lastPermissions = null;
+let lastExtraRootsParams = null;
+let pendingCallTool = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "fake-codex/0.172.0", capabilities: { apps: true, hooks: true, multiAgent: true } } });
+    return;
+  }
+  if (msg.method === "config/read") {
+    send({
+      id: msg.id,
+      result: {
+        config: {
+          features: { apps: true, hooks: true, multi_agent: true },
+          mcp_servers: {
+            blender_mcp: { enabled: true },
+            pressmake: { enabled: true },
+            pressmake_studio: { enabled: true },
+          },
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === "model/list") {
+    send({ id: msg.id, result: { data: [{ id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] } });
+    return;
+  }
+  if (msg.method === "account/read") {
+    send({ id: msg.id, result: { account: { email: "m33@example.com" } } });
+    return;
+  }
+  if (msg.method === "skills/extraRoots/set") {
+    lastExtraRootsParams = msg.params;
+    if (!Array.isArray(msg.params?.extraRoots)) {
+      send({ id: msg.id, error: { code: -32602, message: "extraRoots must be an array" } });
+      return;
+    }
+    send({ id: msg.id, result: { ok: true } });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/fork") {
+    lastMethod = msg.method;
+    lastConfig = msg.params?.config || {};
+    lastPermissions = msg.params?.permissions;
+    lastThreadId = "thr_" + (++threadSeq);
+    const sandbox = {
+      type: "workspaceWrite",
+      writableRoots: msg.params?.sandboxPolicy?.writableRoots || [],
+      networkAccess: Boolean(lastConfig?.["sandbox_workspace_write.network_access"]),
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: true,
+    };
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: lastThreadId },
+        activePermissionProfile: { id: lastPermissions },
+        sandbox,
+      },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const tid = msg.params.threadId;
+    lastTurnId = "turn_" + (++turnSeq);
+    send({ id: msg.id, result: { turn: { id: lastTurnId } } });
+    const promptText = (msg.params.input || []).filter((i) => i.type === "text").map((i) => i.text).join("\\n");
+    const imageCount = (msg.params.input || []).filter((i) => i.type === "image").length;
+
+    if (lastPermissions === ":read-only") {
+      // First attempt a write tool (MUST be rejected by Plan Mode!), then submit questionnaire or plan!
+      pendingCallTool = promptText.includes("QUESTIONNAIRE") ? "questionnaire" : "plan";
+      send({
+        id: "plan_write_probe",
+        method: "item/tool/call",
+        params: {
+          threadId: tid,
+          turnId: lastTurnId,
+          callId: "c_write_probe",
+          tool: "pressmake_update_tuning_config",
+          arguments: { patch: { turnRate: 4.5 } },
+        },
+      });
+      return;
+    }
+
+    // Execute mode: invoke pressmake_playtest_candidate and inspect returned multimodal contentItems!
+    pendingCallTool = "execute_playtest";
+    send({
+      id: "exec_pt_call",
+      method: "item/tool/call",
+      params: {
+        threadId: tid,
+        turnId: lastTurnId,
+        callId: "c_pt",
+        tool: "pressmake_playtest_candidate",
+        arguments: { seed: 42 },
+      },
+    });
+    return;
+  }
+
+  if (msg.id === "plan_write_probe") {
+    const writeBlocked = msg.result?.success === false;
+    if (!writeBlocked) {
+      send({ method: "turn/completed", params: { threadId: lastThreadId, turn: { id: lastTurnId, status: "failed", error: { message: "Write tool was not blocked in Plan Mode!" } } } });
+      return;
+    }
+    if (pendingCallTool === "questionnaire") {
+      send({
+        id: "plan_tool_final",
+        method: "item/tool/call",
+        params: {
+          threadId: lastThreadId,
+          turnId: lastTurnId,
+          callId: "c_q",
+          tool: "pressmake_ask_questionnaire",
+          arguments: {
+            title: "确认节奏方向",
+            questions: [
+              { id: "pace", question: "希望整体节奏偏快还是偏稳？", options: ["爽快高速", "策略稳健"], multiSelect: false },
+            ],
+          },
+        },
+      });
+    } else {
+      send({
+        id: "plan_tool_final",
+        method: "item/tool/call",
+        params: {
+          threadId: lastThreadId,
+          turnId: lastTurnId,
+          callId: "c_p",
+          tool: "pressmake_submit_plan",
+          arguments: {
+            title: "添加浪花粒子与冲刺音效",
+            summary: "在不改变核心操控的前提下新增拖尾与 WAV 音效",
+            steps: [
+              { id: "s1", title: "生成冲刺音效", detail: "合成 44.1kHz WAV 并接入冲刺事件" },
+              { id: "s2", title: "验证双视口试玩", detail: "运行候选试玩检查零报错" },
+            ],
+          },
+        },
+      });
+    }
+    return;
+  }
+
+  if (msg.id === "plan_tool_final") {
+    send({ method: "item/agentMessage/delta", params: { threadId: lastThreadId, delta: "PLAN_READY:" + pendingCallTool } });
+    send({ method: "thread/tokenUsage/updated", params: { threadId: lastThreadId, tokenUsage: { last: { inputTokens: 120, cachedInputTokens: 80, outputTokens: 45 } } } });
+    send({ method: "turn/completed", params: { threadId: lastThreadId, turn: { id: lastTurnId, status: "completed" } } });
+    return;
+  }
+
+  if (msg.id === "exec_pt_call") {
+    const items = msg.result?.contentItems || [];
+    const hasImage = items.some((i) => i.type === "inputImage" && typeof i.imageUrl === "string" && i.imageUrl.startsWith("data:image/png;base64,"));
+    const meta = {
+      pid: process.pid,
+      cwd: process.cwd(),
+      tmpdir: process.env.TMPDIR || process.env.TEMP || "",
+      method: lastMethod,
+      extraRootsOk: Array.isArray(lastExtraRootsParams?.extraRoots) && lastExtraRootsParams.extraRoots.length === 1,
+      blenderEnabled: lastConfig?.["mcp_servers.blender_mcp.enabled"],
+      pressmakeEnabled: lastConfig?.["mcp_servers.pressmake.enabled"],
+      webSearch: lastConfig?.["web_search"],
+      hasPlaytestImage: hasImage,
+    };
+    writeFileSync(path.join(process.cwd(), "src", "m33-meta.json"), JSON.stringify(meta), "utf8");
+    send({ method: "item/agentMessage/delta", params: { threadId: lastThreadId, delta: "M33_OK:" + JSON.stringify(meta) } });
+    send({ method: "thread/tokenUsage/updated", params: { threadId: lastThreadId, tokenUsage: { last: { inputTokens: 400, cachedInputTokens: 210, outputTokens: 90 } } } });
+    send({ method: "turn/completed", params: { threadId: lastThreadId, turn: { id: lastTurnId, status: "completed" } } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const baseEnv = { ...buildCodexChildEnv(), FAKE_CODEX_PNG_B64: pngB64 };
+
+    // 1. Discovery reports non-recursive external MCPs (filters out pressmake/pressmake_studio!) & capabilities
+    const disc = await probeCodexStatus({
+      env: baseEnv,
+      spawnSpec: { command: process.execPath, args: [m33ServerScript] },
+    });
+    expect(disc.compatible).toBe(true);
+    expect(disc.discoveredMcpServers).toEqual(["blender_mcp"]);
+    expect(disc.capabilities).toEqual({ apps: true, hooks: true, multiAgent: true });
+
+    // Create candidate workspace OUTSIDE shared os.tmpdir() (so single-materialize triggers with zero double-copy!)
+    const nonTmpBase = await mkdtemp(path.join(process.cwd(), ".pm-m33-test-"));
+    const pool = new CodexServerPool();
+    try {
+      const cand1 = path.join(nonTmpBase, "cand1");
+      const privTmp1 = path.join(nonTmpBase, "priv-tmp-1");
+      const skillsDir = path.join(nonTmpBase, "skills");
+      await mkdir(path.join(cand1, "src"), { recursive: true });
+      await mkdir(privTmp1, { recursive: true });
+      await mkdir(path.join(skillsDir, "game-studio"), { recursive: true });
+      await writeFile(path.join(skillsDir, "game-studio", "SKILL.md"), "# Game Studio\n", "utf8");
+      await writeFile(path.join(cand1, "src", "config.json"), JSON.stringify({ schemaVersion: 1, specs: [], values: {} }), "utf8");
+
+      const makeSession = (initialSnapshot?: CodingRunResult["snapshot"]) =>
+        new CodexCodingSession({
+          modelId: "gpt-6.2-sol",
+          serverPool: pool,
+          projectKey: "proj-m33",
+          skillPaths: [path.join(skillsDir, "game-studio", "SKILL.md")],
+          webSearchMode: "live",
+          shellNetworkMode: "disabled",
+          allowedMcpServers: ["blender_mcp", "pressmake"], // pressmake MUST STILL be blocked!
+          ...(initialSnapshot ? { initialSnapshot } : {}),
+          hostToolCallbacks: {
+            playtestCandidate: async () => ({
+              ok: true,
+              promotable: true,
+              passedCount: 4,
+              totalCount: 4,
+              failedAssertions: [],
+              consoleErrors: [],
+              summary: "All 4 checks passed",
+              screenshotDataUrls: [`data:image/png;base64,${pngB64}`],
+            }),
+          },
+          env: baseEnv,
+          spawnSpec: { command: process.execPath, args: [m33ServerScript] },
+        });
+
+      const cmdBase: TurnCommand = {
+        commandId: "cmd-m33-1",
+        projectId: "proj-m33",
+        expectedRevision: 1,
+        expectedCasVersion: 1,
+        workerEpoch: 1,
+        kind: "edit",
+        prompt: "Add dash polish",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        createdAt: "2026-11-29T00:00:00.000Z",
+      };
+
+      // Turn 1: cold pool miss, thread/start, single-materialize in-place cwd, extraRoots, tiered MCP/web_search, multimodal playtest image!
+      const s1 = makeSession();
+      const r1 = await s1.run({
+        attemptId: "att-m33-1",
+        mode: "execute",
+        baseRevision: 1,
+        command: cmdBase,
+        workspaceDir: cand1,
+        privateTmpDir: privTmp1,
+        systemPrompt: "Studio",
+        userPrompt: "Add dash polish",
+      });
+      expect(r1.settled, r1.errorMessage).toBe(true);
+      expect(r1.cachedInputTokens).toBe(210);
+      const m1 = JSON.parse(await readFile(path.join(cand1, "src", "m33-meta.json"), "utf8"));
+      expect(m1.method).toBe("thread/start");
+      expect(m1.extraRootsOk).toBe(true);
+      expect(m1.blenderEnabled).toBe(true);
+      expect(m1.pressmakeEnabled).toBe(false);
+      expect(m1.webSearch).toBe("live");
+      expect(m1.hasPlaytestImage).toBe(true);
+      expect(path.resolve(m1.cwd)).toBe(path.resolve(cand1)); // ZERO double-copy!
+      expect(pool.getStats().misses).toBe(1);
+
+      // Turn 2 (aligned baseRevision === 2 matching Turn 1's produced revision 2): warm pool HIT (same PID!) + thread/fork!
+      const r2 = await makeSession(r1.snapshot).run({
+        attemptId: "att-m33-2",
+        mode: "execute",
+        baseRevision: 2,
+        command: { ...cmdBase, commandId: "cmd-m33-2" },
+        workspaceDir: cand1,
+        privateTmpDir: privTmp1,
+        systemPrompt: "Studio",
+        userPrompt: "Second turn on warm pool",
+      });
+      expect(r2.settled, r2.errorMessage).toBe(true);
+      const m2 = JSON.parse(await readFile(path.join(cand1, "src", "m33-meta.json"), "utf8"));
+      expect(m2.pid).toBe(m1.pid); // Warm process reused!
+      expect(m2.method).toBe("thread/fork"); // Forked cleanly from turn 1!
+      expect(pool.getStats().hits).toBeGreaterThanOrEqual(1);
+
+      // Turn 3 (rollback / revision mismatch: baseRevision=1 != snapshot revision=2): MUST NOT fork stale thread!
+      const r3 = await makeSession(r1.snapshot).run({
+        attemptId: "att-m33-3",
+        mode: "execute",
+        baseRevision: 1,
+        command: { ...cmdBase, commandId: "cmd-m33-3" },
+        workspaceDir: cand1,
+        privateTmpDir: privTmp1,
+        systemPrompt: "Studio",
+        userPrompt: "After rollback",
+      });
+      expect(r3.settled, r3.errorMessage).toBe(true);
+      const m3 = JSON.parse(await readFile(path.join(cand1, "src", "m33-meta.json"), "utf8"));
+      expect(m3.method).toBe("thread/start");
+
+      // Turn 4: Plan Mode -> write tool strictly blocked, Questionnaire returned!
+      const rQ = await makeSession(r2.snapshot).run({
+        attemptId: "att-m33-q",
+        mode: "plan",
+        baseRevision: 2,
+        baseSourceRev: "src_rev_demo",
+        command: { ...cmdBase, commandId: "cmd-m33-q" },
+        workspaceDir: cand1,
+        privateTmpDir: privTmp1,
+        systemPrompt: "Studio Plan",
+        userPrompt: "QUESTIONNAIRE: redesign enemy waves",
+      });
+      expect(rQ.settled, rQ.errorMessage).toBe(true);
+      expect(rQ.questionnaire?.questions.length).toBe(1);
+      expect(rQ.questionnaire?.questions[0]?.options).toEqual(["爽快高速", "策略稳健"]);
+
+      // Turn 5: Plan Mode -> Execution Plan proposal returned!
+      const rP = await makeSession(r2.snapshot).run({
+        attemptId: "att-m33-p",
+        mode: "plan",
+        baseRevision: 2,
+        baseSourceRev: "src_rev_demo",
+        questionnaireAnswers: { pace: "爽快高速" },
+        command: { ...cmdBase, commandId: "cmd-m33-p" },
+        workspaceDir: cand1,
+        privateTmpDir: privTmp1,
+        systemPrompt: "Studio Plan",
+        userPrompt: "Submit plan for dash polish",
+      });
+      expect(rP.settled, rP.errorMessage).toBe(true);
+      expect(rP.plan?.title).toContain("浪花粒子");
+      expect(rP.plan?.steps.length).toBe(2);
+    } finally {
+      await pool.disposeAll();
+      await rm(nonTmpBase, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

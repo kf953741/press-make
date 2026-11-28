@@ -25,6 +25,7 @@ import {
   STUDIO_ENGINE_CATALOG,
   SetProviderSecretRequestSchema,
   SubmitAgentTurnRequestSchema,
+  SubmitPlanTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   UpdateLockedRulesRequestSchema,
@@ -425,9 +426,13 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.closeProject, () =>
     runLifecycleSerialized(async () => {
       const closingDir = activeProject?.workspaceDir;
+      const closingProjectId = activeProject?.project.projectId;
       if (closingDir && params.godotService) {
         const editorDir = await canonicalizeRealFs(closingDir).catch(() => closingDir);
         await params.godotService.stopEditorsForProject(editorDir);
+      }
+      if (closingProjectId && params.aiRuntime) {
+        await params.aiRuntime.invalidateCodexProject(closingProjectId).catch(() => {});
       }
       activeProject = null;
       clearPreview();
@@ -489,6 +494,12 @@ export function registerDesktopIpc(params: {
     const req = SubmitAgentTurnRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 1_860_000);
+  });
+
+  handle(IPC_CHANNELS.submitPlanTurn, (_ev, rawReq) => {
+    const req = SubmitPlanTurnRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 300_000);
   });
 
   handle(IPC_CHANNELS.generateAndAdoptAsset, (_ev, rawReq) => {

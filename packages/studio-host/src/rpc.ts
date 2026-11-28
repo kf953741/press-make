@@ -169,10 +169,28 @@ export const SubmitAgentTurnRequestSchema = z
     stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
     authorizedRuleChangeIds: z.array(z.string().min(1).max(128)).max(32).optional(),
     maxAiRepairRounds: z.number().int().min(0).max(2).optional(),
+    approvedPlanId: z.string().min(1).max(128).optional(),
+    expectedBaseSourceRev: z.string().min(1).max(128).optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type SubmitAgentTurnRequest = z.infer<typeof SubmitAgentTurnRequestSchema>;
+
+export const SubmitPlanTurnRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    prompt: z.string().trim().min(1).max(12_000),
+    expectedRevision: z.number().int().nonnegative(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    selectedObject: StableObjectRefSchema.optional(),
+    stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
+    questionnaireAnswers: z
+      .record(z.string().min(1).max(64), z.union([z.string().max(500), z.array(z.string().max(500)).max(8)]))
+      .optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type SubmitPlanTurnRequest = z.infer<typeof SubmitPlanTurnRequestSchema>;
 
 export const GenerateAndAdoptAssetRequestSchema = z
   .object({

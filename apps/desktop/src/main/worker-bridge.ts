@@ -55,6 +55,7 @@ export class StudioWorkerBridge {
     private readonly opts: {
       workerEntryPath: string;
       driveHelperPath?: string;
+      studioSkillsDir?: string;
       engineOptions: Phaser2DEngineOptions;
       enginesOptions?: StudioEnginesOptions;
       playtest: PlaytestExecutor;
@@ -75,7 +76,9 @@ export class StudioWorkerBridge {
     }
 
     const workerTempDir = path.join(app.getPath("userData"), "worker-tmp");
+    const externalStagingBaseDir = path.join(app.getPath("userData"), "candidate-staging");
     await mkdir(workerTempDir, { recursive: true });
+    await mkdir(externalStagingBaseDir, { recursive: true });
 
     const minimalEnv = buildMinimalChildEnv({
       controlledTempDir: workerTempDir,
@@ -307,6 +310,8 @@ export class StudioWorkerBridge {
         engineOptions: this.opts.engineOptions,
         enginesOptions: this.opts.enginesOptions,
         driveHelperPath: this.opts.driveHelperPath,
+        externalStagingBaseDir,
+        studioSkillsDir: this.opts.studioSkillsDir,
       }, [workerPort]);
     });
 
@@ -343,6 +348,7 @@ export class StudioWorkerBridge {
       "submitRollback",
       "importAndAdoptLocalAsset",
       "submitAgentTurn",
+      "submitPlanTurn",
       "generateAndAdoptAsset",
       "adoptInlineGeneratedImage",
       "updateLockedRules",
@@ -408,6 +414,7 @@ export class StudioWorkerBridge {
     this.activeAgentRuns.clear();
     for (const [, entry] of this.activeImageRuns) entry.ac.abort();
     this.activeImageRuns.clear();
+    await this.opts.aiRuntime?.disposeAll().catch(() => {});
     if (this.port && this.child) {
       await this.call("closeProject", undefined, 5000).catch(() => {});
     }

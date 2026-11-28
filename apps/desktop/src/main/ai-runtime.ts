@@ -4,9 +4,9 @@ import { app } from "electron";
 import {
   BYOK_PRESETS,
   CodexCodingSession,
+  CodexServerPool,
   PiCodingSession,
   StreamingSecretRedactor,
-  createGodotControlledTools,
   generateImageWithCodex,
   probeCodexStatus,
   redactSecrets,
@@ -15,7 +15,9 @@ import {
   testByokConnection,
   type ByokConnectionTestResult,
   type ByokPresetDefinition,
+  type CandidatePlaytestToolOutput,
   type GodotControlledToolsCallbacks,
+  type UnifiedHostToolCallbacks,
 } from "@pressmake/agent";
 import {
   AiSettingsSchema,
@@ -70,26 +72,55 @@ function redactRuntimeEvent(
  * - Pins engine & settings per `turnToken` across all self-repair rounds of a single turn
  * - Redacts every outgoing event, result, snapshot, and thrown error before crossing IPC / MessagePort
  */
+export type DesktopGodotToolsProvider = (
+  workspaceDir: string,
+  signal?: AbortSignal,
+) => GodotControlledToolsCallbacks & {
+  exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
+};
+
+export type DesktopCandidatePlaytestProvider = (params: {
+  candidateWorkspaceDir: string;
+  seed?: number;
+  sceneId?: string;
+  viewports?: Array<"desktop" | "mobile">;
+  signal?: AbortSignal;
+}) => Promise<CandidatePlaytestToolOutput>;
+
 export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
   private cachedCodexStatus: CodexDiscoveryStatus | null = null;
   private readonly pinnedTurnSettings = new Map<string, AiSettings>();
+  private readonly codexPool = new CodexServerPool();
 
-  private readonly godotToolsProvider?:
-    | ((workspaceDir: string, signal?: AbortSignal) => GodotControlledToolsCallbacks)
-    | undefined;
+  private readonly godotToolsProvider?: DesktopGodotToolsProvider | undefined;
+  private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
 
   constructor(
     private readonly secretStore: SecretStore,
     opts?: {
       settingsFilePath?: string;
-      godotToolsProvider?: (workspaceDir: string, signal?: AbortSignal) => GodotControlledToolsCallbacks;
+      godotToolsProvider?: DesktopGodotToolsProvider;
+      candidatePlaytestProvider?: DesktopCandidatePlaytestProvider;
     },
   ) {
     this.settingsPath =
       opts?.settingsFilePath ?? path.join(app.getPath("userData"), "ai-settings.json");
     this.godotToolsProvider = opts?.godotToolsProvider;
+    this.candidatePlaytestProvider = opts?.candidatePlaytestProvider;
+  }
+
+  setCandidatePlaytestProvider(provider: DesktopCandidatePlaytestProvider): void {
+    this.candidatePlaytestProvider = provider;
+  }
+
+  async invalidateCodexProject(projectKey: string): Promise<void> {
+    await this.codexPool.invalidateProject(projectKey);
+  }
+
+  async disposeAll(): Promise<void> {
+    await this.codexPool.disposeAll();
   }
 
   getByokPresets(): readonly ByokPresetDefinition[] {
@@ -134,6 +165,7 @@ export class DesktopAiRuntime {
     await writeFile(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
     await rename(tmpPath, this.settingsPath);
     this.cachedSettings = parsed;
+    await this.codexPool.disposeAll().catch(() => {});
     return parsed;
   }
 
@@ -294,6 +326,24 @@ export class DesktopAiRuntime {
     };
 
     try {
+      const hostToolCallbacks: UnifiedHostToolCallbacks = {
+        ...(params.project.engineId === "godot-4" && this.godotToolsProvider
+          ? { godot: this.godotToolsProvider(params.request.workspaceDir, signal) }
+          : {}),
+        ...(this.candidatePlaytestProvider
+          ? {
+              playtestCandidate: (opts) =>
+                this.candidatePlaytestProvider!({
+                  candidateWorkspaceDir: params.request.workspaceDir,
+                  ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+                  ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
+                  ...(opts?.viewports ? { viewports: opts.viewports } : {}),
+                  signal,
+                }),
+            }
+          : {}),
+      };
+
       let result: CodingRunResult;
       if (settings.activeEngine === "codex-cli") {
         if (!settings.codex.enabled) {
@@ -305,19 +355,20 @@ export class DesktopAiRuntime {
           ...(settings.codex.modelId ? { modelId: settings.codex.modelId } : {}),
           ...(settings.codex.reasoningEffort ? { reasoningEffort: settings.codex.reasoningEffort } : {}),
           imageGenerationEnabled: settings.codex.imageGenerationEnabled,
+          webSearchMode: settings.codex.webSearchMode,
+          shellNetworkMode: settings.codex.shellNetworkMode,
+          allowedMcpServers: settings.codex.allowedMcpServers,
+          serverPool: this.codexPool,
+          projectKey: params.project.projectId,
+          engineId: params.project.engineId,
           sandboxBaseDir,
           ...(params.workspaceDir ? { projectDir: params.workspaceDir } : {}),
           skillPaths: params.skillPaths,
+          hostToolCallbacks,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         result = await session.run({ ...params.request, signal }, safeOnEvent);
       } else {
-        const extraTools =
-          params.project.engineId === "godot-4" && this.godotToolsProvider
-            ? createGodotControlledTools(
-                this.godotToolsProvider(params.request.workspaceDir, signal),
-              )
-            : undefined;
         const session = new PiCodingSession({
           cwd: params.request.workspaceDir,
           presetId: byokEffective!.presetId,
@@ -326,8 +377,9 @@ export class DesktopAiRuntime {
           ...(byokEffective!.baseUrl ? { baseUrl: byokEffective!.baseUrl } : {}),
           apiProtocol: byokEffective!.apiProtocol,
           apiKey: byokApiKey!,
+          engineId: params.project.engineId,
           skillPaths: params.skillPaths,
-          ...(extraTools ? { extraTools } : {}),
+          hostToolCallbacks,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         result = await session.run({ ...params.request, signal }, safeOnEvent);

@@ -1,0 +1,566 @@
+import { randomUUID } from "node:crypto";
+import { Type } from "@earendil-works/pi-ai";
+import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { RestrictedWorkspaceOps } from "@pressmake/core";
+import {
+  ExecutionPlanProposalSchema,
+  GameConfigSchema,
+  TurnQuestionnaireSchema,
+  type ExecutionPlanProposal,
+  type TurnQuestionnaire,
+} from "@pressmake/protocol";
+import {
+  generateProceduralWavAudio,
+  processImageInWorkspace,
+  searchAssetLibrary,
+  useAssetFromLibrary,
+  type AudioPresetId,
+} from "./media-tools.js";
+import type { GodotControlledToolsCallbacks } from "./tools.js";
+
+export interface CandidatePlaytestToolOutput {
+  ok: boolean;
+  promotable: boolean;
+  passedCount: number;
+  totalCount: number;
+  failedAssertions: string[];
+  consoleErrors: string[];
+  summary: string;
+  screenshotDataUrls: string[];
+}
+
+export interface UnifiedHostToolCallbacks {
+  godot?: GodotControlledToolsCallbacks & {
+    exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
+  };
+  playtestCandidate?: (opts?: {
+    seed?: number;
+    sceneId?: string;
+    viewports?: Array<"desktop" | "mobile">;
+  }) => Promise<CandidatePlaytestToolOutput>;
+  libraryRoots?: readonly string[];
+  onQuestionnaire?: (q: TurnQuestionnaire) => void;
+  onPlanProposed?: (p: ExecutionPlanProposal) => void;
+}
+
+export interface UnifiedHostToolContext {
+  workspaceDir: string;
+  ops: RestrictedWorkspaceOps;
+  mode: "execute" | "plan";
+  engineId?: string;
+  baseSourceRev?: string;
+  baseRevision?: number;
+  userPrompt?: string;
+  callbacks?: UnifiedHostToolCallbacks;
+}
+
+export interface UnifiedHostToolResult {
+  ok: boolean;
+  text: string;
+  images?: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }>;
+  details?: Record<string, unknown>;
+}
+
+export interface CodexDynamicToolSpec {
+  type: "function";
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const WRITE_TOOLS = new Set([
+  "pressmake_update_tuning_config",
+  "pressmake_image_process",
+  "pressmake_library_use",
+  "pressmake_generate_audio",
+  "godot_export_web",
+]);
+
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+function parseImageDataUrl(raw: string): { dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp"; base64: string } | null {
+  const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(raw.trim());
+  if (!m) return null;
+  return {
+    dataUrl: `data:${m[1]};base64,${m[2]}`,
+    mediaType: m[1] as "image/png" | "image/jpeg" | "image/webp",
+    base64: m[2]!,
+  };
+}
+
+/**
+ * Returns the exact Codex `dynamicTools` specification list for the current project & execution mode.
+ * In `plan` mode, ONLY strictly read-only inspection + questionnaire + plan submission tools are exposed!
+ */
+export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDynamicToolSpec[] {
+  const tools: CodexDynamicToolSpec[] = [
+    {
+      type: "function",
+      name: "pressmake_get_stage_context",
+      description:
+        "Read src/config.json, src/assets.manifest.json, and design-constraints.json from the Press Make project.",
+      inputSchema: { type: "object", properties: {} },
+    },
+    {
+      type: "function",
+      name: "pressmake_library_search",
+      description:
+        "Search existing images, sprites, audio files, and 3D models in the workspace and local asset libraries.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Optional substring filter" },
+          kind: { type: "string", enum: ["all", "image", "audio", "model3d"] },
+        },
+      },
+    },
+  ];
+
+  if (ctx.callbacks?.playtestCandidate) {
+    tools.push({
+      type: "function",
+      name: "pressmake_playtest_candidate",
+      description:
+        "Build and run live Playtest on the current candidate game, returning assertion results, console errors, and real rendered PNG screenshots so you can visually inspect and fix issues in-turn.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          seed: { type: "number" },
+          sceneId: { type: "string" },
+          viewports: { type: "array", items: { type: "string", enum: ["desktop", "mobile"] } },
+        },
+      },
+    });
+  }
+
+  if (ctx.callbacks?.godot) {
+    tools.push(
+      {
+        type: "function",
+        name: "godot_status",
+        description: "Inspect installed Godot 4.3+ executable, version, diagnostics, and Web export template readiness.",
+        inputSchema: { type: "object", properties: {} },
+      },
+      {
+        type: "function",
+        name: "godot_run_headless",
+        description:
+          "Run the candidate Godot 4 project headless (--headless --quit-after N) to catch GDScript parse/runtime errors.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            quitAfterFrames: { type: "number" },
+            timeoutMs: { type: "number" },
+          },
+        },
+      },
+    );
+  }
+
+  if (ctx.mode === "plan") {
+    tools.push(
+      {
+        type: "function",
+        name: "pressmake_ask_questionnaire",
+        description:
+          "Ask the creator 1-3 crisp multiple-choice questions to resolve major gameplay or art direction choices before finalizing a plan.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            questions: {
+              type: "array",
+              minItems: 1,
+              maxItems: 3,
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  question: { type: "string" },
+                  options: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 6 },
+                  multiSelect: { type: "boolean" },
+                },
+                required: ["id", "question", "options"],
+              },
+            },
+          },
+          required: ["questions"],
+        },
+      },
+      {
+        type: "function",
+        name: "pressmake_submit_plan",
+        description:
+          "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            summary: { type: "string" },
+            steps: {
+              type: "array",
+              minItems: 1,
+              maxItems: 10,
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  title: { type: "string" },
+                  detail: { type: "string" },
+                },
+                required: ["id", "title", "detail"],
+              },
+            },
+          },
+          required: ["title", "summary", "steps"],
+        },
+      },
+    );
+    return tools;
+  }
+
+  // Execute-mode write & media tools
+  tools.push(
+    {
+      type: "function",
+      name: "pressmake_update_tuning_config",
+      description:
+        "Atomically update numeric/boolean values in src/config.json with range & step validation.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          patch: { type: "object", additionalProperties: true },
+        },
+        required: ["patch"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_image_process",
+      description:
+        "Process candidate PNG sprites/textures: bg_remove (alpha matting), trim, crop, resize, or grid_split (slice sprite sheet into frames).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          op: { type: "string", enum: ["bg_remove", "trim", "crop", "resize", "grid_split"] },
+          inputPath: { type: "string" },
+          outputPath: { type: "string" },
+          outputDir: { type: "string" },
+          prefix: { type: "string" },
+          tolerance: { type: "number" },
+          keyColorHex: { type: "string" },
+          feather: { type: "number" },
+          padding: { type: "number" },
+          x: { type: "number" },
+          y: { type: "number" },
+          width: { type: "number" },
+          height: { type: "number" },
+          interpolation: { type: "string", enum: ["nearest", "bilinear"] },
+          cols: { type: "number" },
+          rows: { type: "number" },
+          skipEmpty: { type: "boolean" },
+        },
+        required: ["op", "inputPath"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_library_use",
+      description:
+        "Copy an existing verified asset found via pressmake_library_search into a candidate workspace path.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          assetId: { type: "string" },
+          targetPath: { type: "string" },
+        },
+        required: ["assetId", "targetPath"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_generate_audio",
+      description:
+        "Synthesize a deterministic Web-ready 16-bit PCM WAV sound effect or looping BGM into the candidate workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          preset: {
+            type: "string",
+            enum: ["jump", "coin", "laser", "hit", "explosion", "click", "powerup", "win", "bgm_chiptune", "bgm_ambient"],
+          },
+          outputPath: { type: "string" },
+          durationSec: { type: "number" },
+          frequencyHz: { type: "number" },
+          volume: { type: "number" },
+          seed: { type: "number" },
+        },
+        required: ["preset", "outputPath"],
+      },
+    },
+  );
+
+  if (ctx.callbacks?.godot?.exportWeb) {
+    tools.push({
+      type: "function",
+      name: "godot_export_web",
+      description: "Run an isolated Godot 4 single-threaded Web export verification check on the candidate project.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          timeoutMs: { type: "number" },
+        },
+      },
+    });
+  }
+
+  return tools;
+}
+
+/**
+ * Single authoritative executor shared by BOTH Codex `item/tool/call` AND Pi custom tools!
+ * Enforces Plan Mode read-only boundary at the host bridge regardless of which AI engine invoked it.
+ */
+export async function executeUnifiedHostTool(
+  ctx: UnifiedHostToolContext,
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): Promise<UnifiedHostToolResult> {
+  if (ctx.mode === "plan" && WRITE_TOOLS.has(toolName)) {
+    return {
+      ok: false,
+      text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
+    };
+  }
+
+  try {
+    if (toolName === "pressmake_get_stage_context") {
+      const readOpt = async (rel: string) => {
+        try {
+          return JSON.parse(await ctx.ops.readText(rel));
+        } catch {
+          return null;
+        }
+      };
+      const [config, assets, constraints] = await Promise.all([
+        readOpt("src/config.json"),
+        readOpt("src/assets.manifest.json"),
+        readOpt("design-constraints.json"),
+      ]);
+      return {
+        ok: true,
+        text: JSON.stringify({ config, assets, constraints, mode: ctx.mode, engineId: ctx.engineId ?? null }, null, 2),
+      };
+    }
+
+    if (toolName === "pressmake_update_tuning_config") {
+      const patch = asRecord(rawArgs.patch) as Record<string, number | boolean> | undefined;
+      if (!patch || Object.keys(patch).length === 0) {
+        throw new Error("patch must be a non-empty object");
+      }
+      await ctx.ops.updateJsonFile("src/config.json", (parsed) => {
+        const cur = GameConfigSchema.parse(parsed);
+        return GameConfigSchema.parse({
+          ...cur,
+          values: { ...cur.values, ...patch },
+        });
+      });
+      return { ok: true, text: `Updated src/config.json keys: ${Object.keys(patch).join(", ")}` };
+    }
+
+    if (toolName === "pressmake_playtest_candidate") {
+      if (!ctx.callbacks?.playtestCandidate) {
+        throw new Error("In-turn candidate playtest is not enabled for this session");
+      }
+      const viewports = Array.isArray(rawArgs.viewports)
+        ? (rawArgs.viewports.filter((v) => v === "desktop" || v === "mobile") as Array<"desktop" | "mobile">)
+        : undefined;
+      const out = await ctx.callbacks.playtestCandidate({
+        ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
+        ...(typeof rawArgs.sceneId === "string" && rawArgs.sceneId.trim() ? { sceneId: rawArgs.sceneId.trim() } : {}),
+        ...(viewports && viewports.length > 0 ? { viewports } : {}),
+      });
+      const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
+      for (const rawUrl of (out.screenshotDataUrls ?? []).slice(0, 2)) {
+        const parsed = parseImageDataUrl(rawUrl);
+        if (parsed) images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
+      }
+      const summaryObj = {
+        ok: out.ok,
+        promotable: out.promotable,
+        passedCount: out.passedCount,
+        totalCount: out.totalCount,
+        failedAssertions: out.failedAssertions,
+        consoleErrors: out.consoleErrors,
+        summary: out.summary,
+        attachedScreenshots: images.length,
+      };
+      return {
+        ok: true,
+        text: JSON.stringify(summaryObj, null, 2),
+        ...(images.length ? { images } : {}),
+        details: summaryObj,
+      };
+    }
+
+    if (toolName === "pressmake_image_process") {
+      const res = await processImageInWorkspace(ctx.ops, rawArgs as unknown as Parameters<typeof processImageInWorkspace>[1]);
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res };
+    }
+
+    if (toolName === "pressmake_library_search") {
+      const items = await searchAssetLibrary(ctx.ops, {
+        ...(typeof rawArgs.query === "string" ? { query: rawArgs.query } : {}),
+        ...(rawArgs.kind === "image" || rawArgs.kind === "audio" || rawArgs.kind === "model3d"
+          ? { kind: rawArgs.kind }
+          : { kind: "all" }),
+        ...(ctx.callbacks?.libraryRoots ? { libraryRoots: ctx.callbacks.libraryRoots } : {}),
+      });
+      return { ok: true, text: JSON.stringify({ count: items.length, items }, null, 2), details: { count: items.length } };
+    }
+
+    if (toolName === "pressmake_library_use") {
+      const assetId = String(rawArgs.assetId ?? "").trim();
+      const targetPath = String(rawArgs.targetPath ?? "").trim();
+      if (!assetId || !targetPath) throw new Error("assetId and targetPath are required");
+      const res = await useAssetFromLibrary(ctx.ops, {
+        assetId,
+        targetPath,
+        ...(ctx.callbacks?.libraryRoots ? { libraryRoots: ctx.callbacks.libraryRoots } : {}),
+      });
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res };
+    }
+
+    if (toolName === "pressmake_generate_audio") {
+      const preset = String(rawArgs.preset ?? "") as AudioPresetId;
+      const outputPath = String(rawArgs.outputPath ?? "").trim();
+      if (!preset || !outputPath) throw new Error("preset and outputPath are required");
+      const res = await generateProceduralWavAudio(ctx.ops, {
+        preset,
+        outputPath,
+        ...(typeof rawArgs.durationSec === "number" ? { durationSec: rawArgs.durationSec } : {}),
+        ...(typeof rawArgs.frequencyHz === "number" ? { frequencyHz: rawArgs.frequencyHz } : {}),
+        ...(typeof rawArgs.volume === "number" ? { volume: rawArgs.volume } : {}),
+        ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
+      });
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res };
+    }
+
+    if (toolName === "godot_status") {
+      if (!ctx.callbacks?.godot) throw new Error("godot_status is only available on godot-4 projects");
+      const status = await ctx.callbacks.godot.probeStatus();
+      return { ok: true, text: JSON.stringify(status, null, 2) };
+    }
+
+    if (toolName === "godot_run_headless") {
+      if (!ctx.callbacks?.godot) throw new Error("godot_run_headless is only available on godot-4 projects");
+      const quitAfterFrames =
+        typeof rawArgs.quitAfterFrames === "number" && Number.isFinite(rawArgs.quitAfterFrames)
+          ? Math.max(1, Math.min(180, Math.round(rawArgs.quitAfterFrames)))
+          : 60;
+      const timeoutMs =
+        typeof rawArgs.timeoutMs === "number" && Number.isFinite(rawArgs.timeoutMs)
+          ? Math.max(1_000, Math.min(45_000, Math.round(rawArgs.timeoutMs)))
+          : 20_000;
+      const res = await ctx.callbacks.godot.runHeadless({ quitAfterFrames, timeoutMs });
+      return { ok: true, text: JSON.stringify(res, null, 2) };
+    }
+
+    if (toolName === "godot_export_web") {
+      if (!ctx.callbacks?.godot?.exportWeb) throw new Error("godot_export_web is not available");
+      const timeoutMs =
+        typeof rawArgs.timeoutMs === "number" && Number.isFinite(rawArgs.timeoutMs)
+          ? Math.max(10_000, Math.min(240_000, Math.round(rawArgs.timeoutMs)))
+          : 120_000;
+      const res = await ctx.callbacks.godot.exportWeb({ timeoutMs });
+      return { ok: true, text: JSON.stringify(res, null, 2) };
+    }
+
+    if (toolName === "pressmake_ask_questionnaire") {
+      if (ctx.mode !== "plan") {
+        throw new Error("pressmake_ask_questionnaire is only available in Plan Mode");
+      }
+      const parsed = TurnQuestionnaireSchema.parse({
+        questionnaireId: `q-${randomUUID().slice(0, 8)}`,
+        ...(typeof rawArgs.title === "string" && rawArgs.title.trim() ? { title: rawArgs.title.trim() } : {}),
+        questions: rawArgs.questions,
+        ...(ctx.baseSourceRev ? { baseSourceRev: ctx.baseSourceRev } : {}),
+        createdAt: new Date().toISOString(),
+      });
+      ctx.callbacks?.onQuestionnaire?.(parsed);
+      return {
+        ok: true,
+        text: `Questionnaire ${parsed.questionnaireId} queued for creator (${parsed.questions.length} question(s)). Stop and wait for creator answers.`,
+        details: { questionnaireId: parsed.questionnaireId },
+      };
+    }
+
+    if (toolName === "pressmake_submit_plan") {
+      if (ctx.mode !== "plan") {
+        throw new Error("pressmake_submit_plan is only available in Plan Mode");
+      }
+      const parsed = ExecutionPlanProposalSchema.parse({
+        planId: `plan-${randomUUID().slice(0, 8)}`,
+        title: String(rawArgs.title ?? "实施计划").trim(),
+        summary: String(rawArgs.summary ?? "").trim(),
+        steps: rawArgs.steps,
+        prompt: ctx.userPrompt ?? "",
+        baseSourceRev: ctx.baseSourceRev ?? "uninitialized",
+        baseRevision: ctx.baseRevision ?? 0,
+        createdAt: new Date().toISOString(),
+      });
+      ctx.callbacks?.onPlanProposed?.(parsed);
+      return {
+        ok: true,
+        text: `Plan ${parsed.planId} submitted for creator approval (${parsed.steps.length} step(s), bound to sourceRev=${parsed.baseSourceRev.slice(0, 12)}).`,
+        details: { planId: parsed.planId },
+      };
+    }
+
+    return { ok: false, text: `Error: Unsupported dynamic tool: ${toolName}` };
+  } catch (err) {
+    return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/**
+ * Wraps the unified host tools into Pi SDK `ToolDefinition[]` so BYOK/Pi receives the EXACT same
+ * multimodal playtest, media/audio, library, Godot, and Plan Mode capabilities as Codex CLI!
+ */
+export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefinition<any, any, any>[] {
+  const specs = buildCodexDynamicToolSpecs(ctx);
+  // Skip `pressmake_get_stage_context` and `pressmake_update_tuning_config` since Stage 1 Pi tools already expose `get_stage_context` / `update_tuning_config`
+  const piSpecs = specs.filter(
+    (s) => s.name !== "pressmake_get_stage_context" && s.name !== "pressmake_update_tuning_config",
+  );
+  return piSpecs.map((spec) =>
+    defineTool({
+      name: spec.name,
+      label: spec.name,
+      description: spec.description,
+      promptSnippet: spec.description,
+      parameters: Type.Record(Type.String(), Type.Any()),
+      async execute(_id, params) {
+        const res = await executeUnifiedHostTool(ctx, spec.name, asRecord(params) ?? {});
+        const content: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: "image/png" | "image/jpeg" | "image/webp" }
+        > = [{ type: "text", text: res.text }];
+        for (const img of res.images ?? []) {
+          const parsed = parseImageDataUrl(img.dataUrl);
+          if (parsed) {
+            content.push({ type: "image", data: parsed.base64, mimeType: parsed.mediaType });
+          }
+        }
+        return {
+          content,
+          details: { ok: res.ok, ...(res.details ?? {}) },
+        };
+      },
+    }),
+  );
+}

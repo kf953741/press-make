@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -131,6 +132,7 @@ export interface TurnExecutionResult {
     provider: string;
     modelId: string;
     inputTokens: number;
+    cachedInputTokens?: number;
     outputTokens: number;
     costUsd: number;
   };
@@ -146,6 +148,8 @@ export interface TurnOrchestratorDeps {
   engine: EngineAdapter;
   session: CodingSession;
   playtest: PlaytestExecutor;
+  /** Optional external staging root outside `.pressmake/` and `/tmp` for single-materialize zero-double-copy turns. */
+  externalStagingBaseDir?: string;
   /** A recovery-only orchestrator leaves policy registration to the project opener. */
   deferPolicyRegistration?: boolean;
   buildTimeoutMs?: number;
@@ -330,7 +334,7 @@ export class TurnOrchestrator {
 
     let baselineSnapshot: SessionSnapshot | null = priorSnapshot;
     let attemptWork:
-      | { stagingWorkspace: string; stagingOutDir: string; cleanup: () => Promise<void> }
+      | { stagingWorkspace: string; stagingOutDir: string; privateTmpDir: string; cleanup: () => Promise<void> }
       | null = null;
 
     let committedRevision: RevisionRecord | null = null;
@@ -428,9 +432,13 @@ export class TurnOrchestrator {
           throw new Error(`Missing baseline sourceRev for revision v${attempt.baseRevision}`);
         }
 
-        // P0-1: Execute ALL attempt edits strictly in a private per-attempt working copy!
-        // Live workspaceDir is NEVER mutated during agent/tune/adopt or on failure/fencing!
-        attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(baselineSourceRev);
+        // P0-1 & M3.3: Materialize candidate ONCE via CoW/streaming (externally outside `.pressmake/` when configured)!
+        attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(
+          baselineSourceRev,
+          this.deps.externalStagingBaseDir
+            ? { externalBaseDir: this.deps.externalStagingBaseDir }
+            : undefined,
+        );
         const workDir = attemptWork.stagingWorkspace;
         if (this.deps.engine.prepareCandidateWorkspace) {
           await this.deps.engine.prepareCandidateWorkspace(workDir);
@@ -490,6 +498,10 @@ export class TurnOrchestrator {
                 attemptId,
                 command,
                 workspaceDir: workDir,
+                privateTmpDir: attemptWork.privateTmpDir,
+                mode: "execute",
+                baseRevision: attempt.baseRevision,
+                baseSourceRev: baselineSourceRev,
                 systemPrompt,
                 userPrompt,
                 ...(round === 0 && options?.stageScreenshotDataUrl
@@ -520,6 +532,9 @@ export class TurnOrchestrator {
               provider: runResult.provider,
               modelId: runResult.modelId,
               inputTokens: (turnUsage?.inputTokens ?? 0) + runResult.inputTokens,
+              ...(((turnUsage?.cachedInputTokens ?? 0) + (runResult.cachedInputTokens ?? 0)) > 0
+                ? { cachedInputTokens: (turnUsage?.cachedInputTokens ?? 0) + (runResult.cachedInputTokens ?? 0) }
+                : {}),
               outputTokens: (turnUsage?.outputTokens ?? 0) + runResult.outputTokens,
               costUsd: Number(((turnUsage?.costUsd ?? 0) + runResult.costUsd).toFixed(6)),
             };
@@ -774,12 +789,48 @@ export class TurnOrchestrator {
                 .slice(0, 5)
                 .map((e) => `console: ${e}`);
               const details = [...gate.reasons, ...failedAssertions, ...consoleErrors];
+              // M3.3 Multimodal Repair: attach up to 2 failed keyframe PNG screenshots so Codex/Pi sees what broke!
+              const candidateFramePaths = new Set<string>();
+              for (const a of evidence.assertions) {
+                if (!a.passed && a.screenshotPath) candidateFramePaths.add(a.screenshotPath);
+              }
+              for (const p of evidence.contactSheetPaths ?? []) {
+                if (candidateFramePaths.size >= 2) break;
+                candidateFramePaths.add(p);
+              }
+              const screenshotDataUrls: string[] = [];
+              const resolvedEvRoot = path.resolve(evidenceOutDir);
+              for (const rawFramePath of candidateFramePaths) {
+                if (screenshotDataUrls.length >= 2) break;
+                try {
+                  const fullFramePath = path.isAbsolute(rawFramePath)
+                    ? path.resolve(rawFramePath)
+                    : path.resolve(resolvedEvRoot, rawFramePath);
+                  const relCheck = path.relative(resolvedEvRoot, fullFramePath);
+                  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+                    continue;
+                  }
+                  const frameBuf = await readFile(fullFramePath);
+                  if (
+                    frameBuf.byteLength > 16 &&
+                    frameBuf.byteLength <= 1_500_000 &&
+                    frameBuf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+                  ) {
+                    screenshotDataUrls.push(`data:image/png;base64,${frameBuf.toString("base64")}`);
+                  }
+                } catch {
+                  // ignore missing/unreadable frame
+                }
+              }
               repairAttempts = round + 1;
               repairFeedback = {
                 round: repairAttempts,
                 stage: "playtest",
                 summary: `Playtest rejected candidate: ${gate.reasons.join("; ")}`,
                 details,
+                ...(screenshotDataUrls.length ? { screenshotDataUrls } : {}),
+                seed,
+                startSceneId,
               };
               safeEmit({
                 type: "ai_repair_started",
@@ -835,6 +886,9 @@ export class TurnOrchestrator {
 
           break;
         }
+
+        // M3.3 Pre-commit recoverability check: guarantee sealed `sourceRev` & every blob are intact before SQLite commit!
+        await this.deps.store.assertSourceRecoverable(sourceRev);
 
         await this.deps.onPhaseHook?.("after_disk_flush");
 
