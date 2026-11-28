@@ -1,0 +1,159 @@
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+export interface SecretCipherBackend {
+  isAvailable(): boolean;
+  encryptString(plaintext: string): Promise<Buffer>;
+  decryptString(ciphertext: Buffer): Promise<string>;
+}
+
+/**
+ * Narrow async credential store boundary.
+ * Settings UI ONLY reads `listConfiguredProviders()` (never raw API keys);
+ * raw secrets are passed strictly in-memory to the chosen Provider client.
+ */
+export interface SecretStore {
+  isEncryptionAvailable(): boolean;
+  setSecret(providerId: string, secret: string): Promise<void>;
+  getSecret(providerId: string): Promise<string | null>;
+  deleteSecret(providerId: string): Promise<void>;
+  listConfiguredProviders(): Promise<string[]>;
+}
+
+const VALID_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function assertValidProviderId(providerId: string): string {
+  const trimmed = providerId.trim().toLowerCase();
+  if (!VALID_PROVIDER_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid credential providerId: ${JSON.stringify(providerId)}`);
+  }
+  return trimmed;
+}
+
+export class InMemorySecretStore implements SecretStore {
+  private readonly secrets = new Map<string, string>();
+
+  isEncryptionAvailable(): boolean {
+    return true;
+  }
+
+  async setSecret(providerId: string, secret: string): Promise<void> {
+    const id = assertValidProviderId(providerId);
+    if (!secret || secret.trim().length === 0) {
+      throw new Error("Secret value must be non-empty");
+    }
+    this.secrets.set(id, secret);
+  }
+
+  async getSecret(providerId: string): Promise<string | null> {
+    return this.secrets.get(assertValidProviderId(providerId)) ?? null;
+  }
+
+  async deleteSecret(providerId: string): Promise<void> {
+    this.secrets.delete(assertValidProviderId(providerId));
+  }
+
+  async listConfiguredProviders(): Promise<string[]> {
+    return [...this.secrets.keys()].sort();
+  }
+}
+
+interface EncryptedSecretsEnvelope {
+  schemaVersion: 1;
+  entries: Record<string, string>; // providerId -> base64(ciphertext)
+}
+
+/**
+ * Encrypted at-rest secret store backed by OS encryption (`electron.safeStorage` ->
+ * macOS Keychain / Windows DPAPI). Stores ciphertext strictly inside the app's userData
+ * directory — NEVER inside any game project directory!
+ */
+export class EncryptedFileSecretStore implements SecretStore {
+  constructor(
+    private readonly secretsFilePath: string,
+    private readonly backend: SecretCipherBackend,
+  ) {}
+
+  isEncryptionAvailable(): boolean {
+    return this.backend.isAvailable();
+  }
+
+  private async readEnvelope(): Promise<EncryptedSecretsEnvelope> {
+    try {
+      const raw = await readFile(this.secretsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<EncryptedSecretsEnvelope>;
+      if (parsed.schemaVersion !== 1 || !parsed.entries || typeof parsed.entries !== "object") {
+        return { schemaVersion: 1, entries: {} };
+      }
+      const clean: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed.entries)) {
+        if (VALID_PROVIDER_ID_RE.test(k) && typeof v === "string") {
+          clean[k] = v;
+        }
+      }
+      return { schemaVersion: 1, entries: clean };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { schemaVersion: 1, entries: {} };
+      }
+      throw err;
+    }
+  }
+
+  private async writeEnvelope(env: EncryptedSecretsEnvelope): Promise<void> {
+    const dir = path.dirname(this.secretsFilePath);
+    await mkdir(dir, { recursive: true });
+    const tmp = path.join(dir, `.secrets-${randomUUID()}.tmp`);
+    try {
+      const fh = await open(tmp, "w", 0o600);
+      try {
+        await fh.writeFile(`${JSON.stringify(env, null, 2)}\n`, "utf8");
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await rename(tmp, this.secretsFilePath);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async setSecret(providerId: string, secret: string): Promise<void> {
+    if (!this.backend.isAvailable()) {
+      throw new Error("OS secret encryption (Keychain/DPAPI) is unavailable on this session");
+    }
+    const id = assertValidProviderId(providerId);
+    if (!secret || secret.trim().length === 0) {
+      throw new Error("Secret value must be non-empty");
+    }
+    const cipher = await this.backend.encryptString(secret);
+    const env = await this.readEnvelope();
+    env.entries[id] = cipher.toString("base64");
+    await this.writeEnvelope(env);
+  }
+
+  async getSecret(providerId: string): Promise<string | null> {
+    if (!this.backend.isAvailable()) return null;
+    const id = assertValidProviderId(providerId);
+    const env = await this.readEnvelope();
+    const b64 = env.entries[id];
+    if (!b64) return null;
+    return this.backend.decryptString(Buffer.from(b64, "base64"));
+  }
+
+  async deleteSecret(providerId: string): Promise<void> {
+    const id = assertValidProviderId(providerId);
+    const env = await this.readEnvelope();
+    if (id in env.entries) {
+      delete env.entries[id];
+      await this.writeEnvelope(env);
+    }
+  }
+
+  async listConfiguredProviders(): Promise<string[]> {
+    const env = await this.readEnvelope();
+    return Object.keys(env.entries).sort();
+  }
+}

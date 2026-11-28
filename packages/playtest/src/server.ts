@@ -11,13 +11,48 @@ import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 export interface SealedArtifactServer {
   readonly baseUrl: string;
   readonly port: number;
+  readonly mode: "playtest" | "desktop-preview";
   /** Returns any outbound proxy/CONNECT/upgrade requests rejected by this server. */
   getBlockedEgress(): string[];
   close(): Promise<void>;
 }
 
-const STRICT_OFFLINE_CSP =
-  "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+export interface SealedArtifactServerOptions {
+  /**
+   * - `"playtest"` (default): locks `frame-ancestors 'none'` on ALL responses (Playtest harness).
+   * - `"desktop-preview"`: allows ONLY the entry HTML document to be embedded by the exact
+   *   `frameAncestorsOrigin` of the trusted Workbench window while keeping ALL outbound egress
+   *   restrictions (`connect-src 'self' data: blob:`, proxy/CONNECT/upgrade 403) 100% locked!
+   */
+  mode?: "playtest" | "desktop-preview";
+  /** Exact Workbench origin allowed to frame the entry HTML in `"desktop-preview"` mode (e.g. `pressmake://workbench`). */
+  frameAncestorsOrigin?: string;
+}
+
+const BASE_CSP_NO_FRAME_ANCESTORS =
+  "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; form-action 'self'; base-uri 'none'";
+
+const STRICT_OFFLINE_CSP = `${BASE_CSP_NO_FRAME_ANCESTORS}; frame-ancestors 'none'`;
+
+const EXACT_ORIGIN_RE = /^[a-z][a-z0-9+.-]*:\/\/[a-z0-9.-]+(?::\d{1,5})?$/i;
+
+function validateExactFrameAncestorsOrigin(origin: string): string {
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed.includes("*") || trimmed.includes(";") || /\s/.test(trimmed)) {
+    throw new Error(`Invalid or wildcard frameAncestorsOrigin: ${JSON.stringify(origin)}`);
+  }
+  if (!EXACT_ORIGIN_RE.test(trimmed)) {
+    throw new Error(`frameAncestorsOrigin must be an exact scheme://host[:port] origin: ${origin}`);
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.pathname !== "/" && parsed.pathname !== "") {
+    throw new Error(`frameAncestorsOrigin must not contain a path: ${origin}`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`frameAncestorsOrigin must not contain query or hash: ${origin}`);
+  }
+  return trimmed;
+}
 
 interface VerifiedCachedRoute {
   body: Buffer;
@@ -32,7 +67,18 @@ interface VerifiedCachedRoute {
  */
 export async function startSealedArtifactServer(
   artifact: BuiltArtifact,
+  options?: SealedArtifactServerOptions,
 ): Promise<SealedArtifactServer> {
+  const mode = options?.mode ?? "playtest";
+  let entryDocumentCsp = STRICT_OFFLINE_CSP;
+  if (mode === "desktop-preview") {
+    if (!options?.frameAncestorsOrigin) {
+      throw new Error('desktop-preview mode requires an explicit "frameAncestorsOrigin"');
+    }
+    const safeOrigin = validateExactFrameAncestorsOrigin(options.frameAncestorsOrigin);
+    entryDocumentCsp = `${BASE_CSP_NO_FRAME_ANCESTORS}; frame-ancestors ${safeOrigin}`;
+  }
+
   const verified = await verifyBuiltArtifactOnDisk(artifact);
   const routeTable = new Map<string, VerifiedCachedRoute>();
 
@@ -117,12 +163,15 @@ export async function startSealedArtifactServer(
       }
 
       // Send strict offline CSP on ALL responses (HTML, JS workers, CSS, SVG, assets) — NEVER HTML-only!
+      // In `desktop-preview` mode, ONLY the entry HTML document receives `frame-ancestors <workbenchOrigin>`;
+      // every JS/CSS/asset/error response remains locked to `frame-ancestors 'none'`.
+      const isEntryDocument = pathname === "/" || pathname === entryRoute;
       const headers: Record<string, string> = {
         ...profileHeaders,
         "content-type": target.contentType,
         "content-length": String(target.bytes),
         "cache-control": "no-store",
-        "content-security-policy": STRICT_OFFLINE_CSP,
+        "content-security-policy": isEntryDocument ? entryDocumentCsp : STRICT_OFFLINE_CSP,
       };
 
       if (method === "HEAD") {
@@ -178,6 +227,7 @@ export async function startSealedArtifactServer(
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     port: addr.port,
+    mode,
     getBlockedEgress: () => [...blockedEgress],
     close: () =>
       new Promise<void>((resolve, reject) => {

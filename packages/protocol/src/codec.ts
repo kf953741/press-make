@@ -12,6 +12,8 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SHA256_BASE32_RE = /^[a-z2-7]{52}$/;
 const DNS_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._@-]+$/;
+/** Windows DOS reserved device names (case-insensitive, with or without extension). */
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export const MAX_DNS_HOSTNAME_LENGTH = 253;
@@ -182,6 +184,12 @@ export function assertSafeRelativePosixPath(relPath: string): string {
   for (const seg of segments) {
     if (!seg || seg === "." || seg === ".." || !SAFE_SEGMENT_RE.test(seg)) {
       throw new Error(`Invalid or unsafe segment "${seg}" in artifact path: ${relPath}`);
+    }
+    if (seg.endsWith(".") || seg.endsWith(" ")) {
+      throw new Error(`Trailing dot or space forbidden in cross-platform path segment "${seg}": ${relPath}`);
+    }
+    if (WINDOWS_RESERVED_DEVICE_RE.test(seg)) {
+      throw new Error(`Windows reserved device name forbidden in path segment "${seg}": ${relPath}`);
     }
   }
   const resolved = new URL(relPath, "https://artifact.invalid/");

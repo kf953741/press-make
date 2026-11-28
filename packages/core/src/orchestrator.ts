@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   DesignConstraintsSchema,
   GameConfigSchema,
@@ -39,6 +40,8 @@ export interface PlaytestExecutor {
     seed: number;
     startSceneId: string;
     evidenceOutputDir: string;
+    /** Optional base dir for storing portable relative POSIX frame paths in PlaytestEvidence. */
+    evidenceBaseDir?: string;
     signal?: AbortSignal;
   }): Promise<PlaytestEvidence>;
 }
@@ -51,6 +54,8 @@ export interface TurnExecutionResult {
   artifact?: BuiltArtifact;
   evidence?: PlaytestEvidence;
   keptRevision: number | null;
+  /** True when SQLite commit succeeded but post-commit workspace sync failed and remains pending self-heal. */
+  workspaceSyncPending?: boolean;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -526,7 +531,7 @@ export class TurnOrchestrator {
         });
 
         safeEmit({ type: "playtest_started", attemptId, timestamp: new Date().toISOString() });
-        const evidenceOutDir = `${this.deps.store.evidenceDir}/${attemptId}`;
+        const evidenceOutDir = path.join(this.deps.store.evidenceDir, attemptId);
 
         const evidence = await this.deps.playtest.run({
           artifact: sealedArtifact,
@@ -654,6 +659,7 @@ export class TurnOrchestrator {
         return {
           attemptId,
           committed: true,
+          workspaceSyncPending: true,
           revision: committedRevision,
           ...(committedArtifact ? { artifact: committedArtifact } : {}),
           ...(committedEvidence ? { evidence: committedEvidence } : {}),
@@ -661,13 +667,20 @@ export class TurnOrchestrator {
         };
       }
 
-      const typedCode =
+      const rawCode =
         err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
           ? (err as { code: string }).code
           : "TURN_ERROR";
       const message = err instanceof Error ? err.message : String(err);
+      const isCancelled =
+        Boolean(options?.signal?.aborted) ||
+        rawCode === "TURN_CANCELLED" ||
+        rawCode === "ABORT_ERR" ||
+        (err instanceof Error && err.name === "AbortError");
+      const typedCode = isCancelled ? "TURN_CANCELLED" : rawCode;
+      const terminalStatus = isCancelled ? "cancelled" : "failed";
 
-      // NEVER mutate live workspaceDir on failure/fencing — only restore in-memory session if we still hold lease!
+      // NEVER mutate live workspaceDir on failure/fencing/cancel — only restore in-memory session if we still hold lease!
       try {
         this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
         if (baselineSnapshot) {
@@ -685,7 +698,7 @@ export class TurnOrchestrator {
           expectedRevision: command.expectedRevision,
           expectedCasVersion: command.expectedCasVersion,
           expectedWorkerEpoch: command.workerEpoch,
-          status: "failed",
+          status: terminalStatus,
           errorCode: typedCode,
           errorMessage: message,
         });

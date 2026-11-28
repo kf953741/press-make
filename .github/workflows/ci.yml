@@ -1,0 +1,63 @@
+name: Press Make Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-matrix:
+    name: Build, Typecheck & Stage 1 Gates (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-latest
+          - label: Windows x64
+            os: windows-latest
+          - label: Windows arm64
+            os: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.21.1"
+          cache: pnpm
+
+      - name: Install frozen dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium for CLI/CI tests
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ] && [ "${{ runner.arch }}" = "ARM64" ]; then
+            echo "Windows arm64 uses system Chromium/Edge or Electron runtime for Playtest; skipping x64-only playwright download if unsupported."
+            pnpm exec playwright-core install chromium --only-shell || true
+          else
+            pnpm exec playwright-core install chromium --only-shell
+          fi
+
+      - name: Build all packages
+        run: pnpm build
+
+      - name: Typecheck all packages
+        run: pnpm typecheck
+
+      - name: Run full test suite (including Stage 1 hard gates)
+        run: pnpm test

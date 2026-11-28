@@ -41,8 +41,42 @@ async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T
   }
 }
 
+/** Rejects Windows UNC network shares where SQLite WAL & local atomic rename guarantees do not hold. */
+export function assertLocalNonNetworkRoot(rootPath: string): void {
+  if (
+    rootPath.startsWith("\\\\") ||
+    rootPath.startsWith("//") ||
+    /^\\\\\?\\UNC\\/i.test(rootPath)
+  ) {
+    throw new SandboxViolationError(
+      `Network/UNC path is not supported for active Press Make workspace or ledger: ${rootPath}`,
+    );
+  }
+}
+
+async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? 5 : 1;
+  let delayMs = 20;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const retryable =
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+      delayMs *= 2;
+    }
+  }
+}
+
 export function isForbiddenWorkspaceSegment(segment: string, isTopLevel: boolean, allowNodeModules = false): boolean {
-  const lower = segment.toLowerCase();
+  const lower = segment.replace(/[. ]+$/, "").toLowerCase();
   if (FORBIDDEN_ANY_SEGMENT_LOWER.has(lower)) return true;
   if (isTopLevel && FORBIDDEN_TOP_DIRS_LOWER.has(lower)) {
     return !(allowNodeModules && lower === "node_modules");
@@ -86,8 +120,10 @@ export async function resolveWorkspacePath(
   relativePosixPath: string,
   opts?: { allowMissingLeaf?: boolean; allowNodeModules?: boolean },
 ): Promise<string> {
+  assertLocalNonNetworkRoot(workspaceRoot);
   const { normalized, segments } = assertCleanNormalizedPath(relativePosixPath, opts);
   const canonicalRoot = await realpath(workspaceRoot);
+  assertLocalNonNetworkRoot(canonicalRoot);
   const candidate = path.resolve(canonicalRoot, normalized);
   const relFromRoot = path.relative(canonicalRoot, candidate);
   if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
@@ -276,7 +312,7 @@ export function createRestrictedWorkspaceOps(
       if (relParent.startsWith("..") || path.isAbsolute(relParent)) {
         throw new SandboxViolationError(`Parent directory escaped workspace root: ${relPath}`);
       }
-      await rename(tmpPath, abs);
+      await renameWithWindowsRetry(tmpPath, abs);
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       throw err;

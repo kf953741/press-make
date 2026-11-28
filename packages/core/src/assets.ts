@@ -4,6 +4,7 @@ import {
   AssetsManifestSchema,
   ImageGenerationRequestSchema,
   type AssetCandidate,
+  type AssetProvenance,
   type AssetsManifest,
   type ImageGenerationRequest,
   type MediaProvider,
@@ -372,11 +373,76 @@ export async function generateCandidateAsset(params: {
 }
 
 /**
+ * Imports a user-supplied local image file as a ready candidate asset without external API calls.
+ * Validates real binary image structure, dimensions & byte limits via `probeImageBytes`, persists
+ * into CAS, and records `provider: "local-import"` so explicit adoption writes `source: "user-upload"`.
+ */
+export async function importLocalCandidateAsset(params: {
+  projectId: string;
+  slotId: string;
+  bytes: Uint8Array;
+  idempotencyKey?: string;
+  ledger: LocalLedger;
+  store: LocalCasStore;
+}): Promise<AssetCandidate> {
+  const probed = probeImageBytes(params.bytes);
+  const contentHash = sha256Hex(params.bytes);
+  const idempotencyKey =
+    params.idempotencyKey ?? `local-import:${params.slotId}:${contentHash.slice(0, 16)}`;
+  const requestFingerprint = computeCanonicalFingerprint({
+    projectId: params.projectId,
+    slotId: params.slotId,
+    kind: "local-import",
+    contentHash,
+    mediaType: probed.mediaType,
+    width: probed.width,
+    height: probed.height,
+  });
+
+  const claimed = params.ledger.claimAssetCandidateSubmission({
+    projectId: params.projectId,
+    slotId: params.slotId,
+    providerAccountId: "local-user",
+    idempotencyKey,
+    requestFingerprint,
+    provider: "local-import",
+    model: "user-upload",
+    allowResubmit: true,
+  });
+
+  if (claimed.action === "reuse_ready") {
+    return claimed.candidate;
+  }
+
+  const stored = await params.store.writeCandidateAsset(
+    claimed.candidate.candidateId,
+    probed.extension,
+    params.bytes,
+  );
+  return params.ledger.updateAssetCandidateVersioned(
+    claimed.candidate.candidateId,
+    claimed.candidate.version,
+    {
+      status: "ready",
+      remoteStatus: "completed",
+      localState: "persisted",
+      contentHash: stored.contentHash,
+      localPath: stored.localPath,
+      width: probed.width,
+      height: probed.height,
+      costUsd: 0,
+      updatedAt: new Date().toISOString(),
+    },
+  );
+}
+
+/**
  * Explicitly adopts a ready candidate into a game's `src/assets.manifest.json` slot.
  * - Verifies ownership & SHA-256 content hash
  * - Probes real binary format & dimensions (NEVER trusts provider width/height or file extension)
  * - Enforces slot aspect ratio bounds against REAL decoded dimensions
- * - Writes adopted bytes and manifest through the hardened symlink-safe sandbox boundary
+ * - Records accurate provenance (`user-upload` for local imports, `generated` for AI providers)
+ *   without inheriting stale license metadata from the previous slot occupant!
  */
 export async function adoptCandidateIntoSlot(params: {
   projectId: string;
@@ -384,6 +450,7 @@ export async function adoptCandidateIntoSlot(params: {
   slotId: string;
   candidate: AssetCandidate;
   manifestRelPath?: string;
+  provenanceOverride?: Partial<AssetProvenance>;
 }): Promise<AdoptAssetResult> {
   if (params.candidate.projectId !== params.projectId) {
     throw new AssetAdoptionError(
@@ -448,17 +515,32 @@ export async function adoptCandidateIntoSlot(params: {
 
   await ops.writeBytes(nextAdoptedPath, candidateBytes);
 
+  const isLocalUpload =
+    params.provenanceOverride?.source === "user-upload" ||
+    params.candidate.provider === "local-import";
+
+  const nextProvenance: AssetProvenance = isLocalUpload
+    ? {
+        source: "user-upload",
+        license: params.provenanceOverride?.license ?? "user-supplied",
+      }
+    : {
+        source: params.provenanceOverride?.source ?? "generated",
+        license: params.provenanceOverride?.license ?? "ai-generated",
+        provider: params.provenanceOverride?.provider ?? params.candidate.provider,
+        model: params.provenanceOverride?.model ?? params.candidate.model,
+        ...(params.provenanceOverride?.prompt ? { prompt: params.provenanceOverride.prompt } : {}),
+        ...(params.provenanceOverride?.referenceHash
+          ? { referenceHash: params.provenanceOverride.referenceHash }
+          : {}),
+      };
+
   const updatedSlots = [...manifest.slots];
   updatedSlots[slotIdx] = {
     ...slot,
     adoptedHash: actualHash,
     adoptedPath: nextAdoptedPath,
-    provenance: {
-      ...slot.provenance,
-      source: "generated",
-      provider: params.candidate.provider,
-      model: params.candidate.model,
-    },
+    provenance: nextProvenance,
   };
   const updatedManifest: AssetsManifest = AssetsManifestSchema.parse({
     schemaVersion: 1,

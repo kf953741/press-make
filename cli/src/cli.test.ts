@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openLocalProject, runCliCommand } from "./workspace.js";
 
@@ -108,22 +109,36 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       "Clean Recovery",
     );
 
-    // P0-7: Initializing an existing empty directory via a symlink ancestor MUST be rejected!
+    // P0-7: Initializing an existing empty directory via a symlink/junction ancestor MUST be rejected!
     const realParent = path.join(tmpDir, "real-parent");
     const emptyChild = path.join(realParent, "empty-child");
     await mkdir(emptyChild, { recursive: true });
     const symParent = path.join(tmpDir, "sym-parent");
-    await symlink(realParent, symParent);
+    await symlink(realParent, symParent, process.platform === "win32" ? "junction" : "dir");
     const symInit = await runCliCommand(["init", path.join(symParent, "empty-child")]);
     expect(symInit.exitCode).toBe(1);
     expect(symInit.stderr).toMatch(/Symlink ancestor forbidden/);
 
-    // P2-2: Invoking compiled CLI via symlink prints output properly!
-    const cliDistPath = new URL("../dist/index.js", import.meta.url).pathname;
-    const binLink = path.join(tmpDir, "pressmake-symlink");
-    await symlink(cliDistPath, binLink);
-    const symRun = spawnSync(process.execPath, [binLink, "--help"], { encoding: "utf8" });
-    expect(symRun.status).toBe(0);
-    expect(symRun.stdout).toContain("Press Make CLI");
+    // P2-2: Invoking compiled CLI directly AND via symlink (when OS permits file symlinks) works cleanly!
+    const cliDistPath = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+    const directRun = spawnSync(process.execPath, [cliDistPath, "--help"], { encoding: "utf8" });
+    expect(directRun.status).toBe(0);
+    expect(directRun.stdout).toContain("Press Make CLI");
+
+    const binLink = path.join(tmpDir, "pressmake-symlink.mjs");
+    let createdFileSymlink = false;
+    try {
+      await symlink(cliDistPath, binLink, "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+    if (createdFileSymlink) {
+      const symRun = spawnSync(process.execPath, [binLink, "--help"], { encoding: "utf8" });
+      expect(symRun.status).toBe(0);
+      expect(symRun.stdout).toContain("Press Make CLI");
+    }
   }, 120_000);
 });

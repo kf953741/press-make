@@ -1,0 +1,567 @@
+import path from "node:path";
+import { inflateSync } from "node:zlib";
+import {
+  GameSnapshotSchema,
+  PlaytestEvidenceSchema,
+  evaluatePromotionGate,
+  type AssertionResult,
+  type GameSnapshot,
+  type PlaytestEvidence,
+  type PlaytestProfile,
+  type RenderMode,
+  type RuntimeEnvironmentInfo,
+} from "@pressmake/protocol";
+
+/**
+ * Mandatory gameplay telemetry fields checked on every `window.__PRESSMAKE__` run.
+ * Shared across Playwright (CLI/CI) AND Electron (Desktop offline) Playtest runners so
+ * promotion standards are 100% identical regardless of browser backend!
+ */
+export const REQUIRED_GAMEPLAY_NUMERIC_METRICS = [
+  "score",
+  "hull",
+  "maxHull",
+  "ringsPassed",
+  "playerX",
+  "playerY",
+  "boostCharge",
+  "upgradeCount",
+] as const;
+
+export interface TrajectoryPoint {
+  tick: number;
+  x: number;
+  y: number;
+  boostCharge: number;
+  score: number;
+  recentEvents: string[];
+  snapshot: GameSnapshot;
+}
+
+export interface DrainedTrajectory {
+  points: TrajectoryPoint[];
+  violations: string[];
+}
+
+export interface RuntimeProbeResult {
+  webgl2Available: boolean;
+  vendor?: string;
+  renderer?: string;
+  scrollW: number;
+  clientW: number;
+  hasCanvas: boolean;
+  hasHook: boolean;
+}
+
+export function classifyRenderMode(renderer?: string): RenderMode {
+  if (!renderer) return "unknown";
+  if (/swiftshader|llvmpipe|software|basic render/i.test(renderer)) return "software";
+  if (/metal|apple|nvidia|amd|radeon|intel|angle|geforce|adreno|mali/i.test(renderer)) {
+    return "hardware";
+  }
+  return "unknown";
+}
+
+export function getFiniteMetric(snap: GameSnapshot, key: string): number | null {
+  const v = snap.metrics[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+export function missingRequiredMetrics(snap: GameSnapshot): string[] {
+  return REQUIRED_GAMEPLAY_NUMERIC_METRICS.filter((k) => getFiniteMetric(snap, k) === null);
+}
+
+export function parseDrainedTrajectory(
+  samples: readonly unknown[],
+  errors: readonly string[],
+): DrainedTrajectory {
+  const points: TrajectoryPoint[] = [];
+  const violations: string[] = [...errors];
+
+  for (const raw of samples) {
+    const parsed = GameSnapshotSchema.safeParse(raw);
+    if (!parsed.success) {
+      violations.push(
+        `Malformed recorded snapshot: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+      continue;
+    }
+    const snap = parsed.data;
+    const missing = missingRequiredMetrics(snap);
+    if (missing.length > 0) {
+      violations.push(
+        `Tick ${snap.tick} missing mandatory telemetry metric(s): ${missing.join(", ")}`,
+      );
+      continue;
+    }
+    points.push({
+      tick: snap.tick,
+      x: getFiniteMetric(snap, "playerX")!,
+      y: getFiniteMetric(snap, "playerY")!,
+      boostCharge: getFiniteMetric(snap, "boostCharge")!,
+      score: getFiniteMetric(snap, "score")!,
+      recentEvents: [...snap.recentEvents],
+      snapshot: snap,
+    });
+  }
+  return { points, violations };
+}
+
+/**
+ * Exact Same-Tick Matched Differential (IDENTICAL cold-start conditions, ZERO interpolation,
+ * ZERO silently dropped telemetry frames, DISTINCT tick counting!).
+ */
+export function evaluateSameTickDifferential(
+  ctrl: DrainedTrajectory,
+  input: DrainedTrajectory,
+  snapCtrlStart: GameSnapshot | null,
+  snapInputStart: GameSnapshot | null,
+): { ok: boolean; reason?: string } {
+  const allViolations = [...ctrl.violations, ...input.violations];
+  if (allViolations.length > 0) {
+    return {
+      ok: false,
+      reason: `Mandatory telemetry violation during run (${allViolations.length}): ${allViolations.slice(0, 3).join(" | ")}`,
+    };
+  }
+  if (!snapCtrlStart || !snapInputStart) {
+    return {
+      ok: false,
+      reason: "Missing initial playing snapshot for control or input run",
+    };
+  }
+  if (
+    snapCtrlStart.seed !== snapInputStart.seed ||
+    snapCtrlStart.sceneId !== snapInputStart.sceneId ||
+    snapCtrlStart.phase !== "playing" ||
+    snapInputStart.phase !== "playing"
+  ) {
+    return {
+      ok: false,
+      reason: `Initial state inconsistency between control (seed=${snapCtrlStart.seed}, scene=${snapCtrlStart.sceneId}, phase=${snapCtrlStart.phase}) and input (seed=${snapInputStart.seed}, scene=${snapInputStart.sceneId}, phase=${snapInputStart.phase}) runs`,
+    };
+  }
+
+  if (ctrl.points.length < 3 || input.points.length < 3) {
+    return {
+      ok: false,
+      reason: `Insufficient telemetry samples with all required metrics (${REQUIRED_GAMEPLAY_NUMERIC_METRICS.join(", ")}) for exact same-tick differential (ctrl=${ctrl.points.length}, input=${input.points.length})`,
+    };
+  }
+
+  const ctrlByTick = new Map<number, TrajectoryPoint>();
+  for (const pt of ctrl.points) {
+    if (!ctrlByTick.has(pt.tick)) {
+      ctrlByTick.set(pt.tick, pt);
+    }
+  }
+
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestDBoost = 0;
+  const matchedTickSet = new Set<number>();
+  let inputBoostEvent = false;
+
+  for (const pt of input.points) {
+    if (pt.tick < 8) continue;
+    const baseline = ctrlByTick.get(pt.tick);
+    if (!baseline) continue;
+    matchedTickSet.add(pt.tick);
+    bestDx = Math.max(bestDx, Math.abs(pt.x - baseline.x));
+    bestDy = Math.max(bestDy, Math.abs(pt.y - baseline.y));
+    bestDBoost = Math.max(bestDBoost, baseline.boostCharge - pt.boostCharge);
+    if (pt.recentEvents.includes("boost") && !baseline.recentEvents.includes("boost")) {
+      inputBoostEvent = true;
+    }
+  }
+
+  if (matchedTickSet.size < 2) {
+    return {
+      ok: false,
+      reason: `Insufficient distinct exact matching simulation ticks between control and input runs (matchedDistinct=${matchedTickSet.size})`,
+    };
+  }
+
+  if (bestDx >= 8 || bestDy >= 14 || bestDBoost >= 0.08 || inputBoostEvent) {
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    reason: `Real input produced zero divergence from identical cold-start zero-input baseline across ${matchedTickSet.size} distinct matched tick(s) (maxDx=${bestDx.toFixed(2)}, maxDy=${bestDy.toFixed(2)}, maxDBoost=${bestDBoost.toFixed(2)})`,
+  };
+}
+
+export function evaluateRestartCleanliness(
+  inStart: GameSnapshot | null,
+  inEnd: GameSnapshot | null,
+  afterRestart: GameSnapshot | null,
+  ctrlPoints: readonly TrajectoryPoint[],
+  postRestartDrained: DrainedTrajectory,
+  expectedSeed: number,
+  expectedSceneId: string,
+): { ok: boolean; reason?: string } {
+  if (postRestartDrained.violations.length > 0) {
+    return {
+      ok: false,
+      reason: `Mandatory telemetry violation after restart: ${postRestartDrained.violations.slice(0, 3).join(" | ")}`,
+    };
+  }
+  if (!inStart || !inEnd || !afterRestart) {
+    return { ok: false, reason: "window.__PRESSMAKE__ snapshot unavailable for restart verification" };
+  }
+  if (afterRestart.seed !== expectedSeed || afterRestart.sceneId !== expectedSceneId) {
+    return {
+      ok: false,
+      reason: `Restart mutated seed/scene: got (seed=${afterRestart.seed}, scene=${afterRestart.sceneId}), expected (seed=${expectedSeed}, scene=${expectedSceneId})`,
+    };
+  }
+  const missingStart = missingRequiredMetrics(inStart);
+  const missingEnd = missingRequiredMetrics(inEnd);
+  const missingAfter = missingRequiredMetrics(afterRestart);
+  if (missingStart.length > 0 || missingEnd.length > 0 || missingAfter.length > 0) {
+    return {
+      ok: false,
+      reason: `Missing required metrics for restart verification: ${[...new Set([...missingStart, ...missingEnd, ...missingAfter])].join(", ")}`,
+    };
+  }
+
+  const movedDist = Math.hypot(
+    getFiniteMetric(inEnd, "playerX")! - getFiniteMetric(inStart, "playerX")!,
+    getFiniteMetric(inEnd, "playerY")! - getFiniteMetric(inStart, "playerY")!,
+  );
+  const inScore = getFiniteMetric(inEnd, "score")!;
+  const inBoost = getFiniteMetric(inEnd, "boostCharge")!;
+  const stateMutated = inEnd.tick >= 12 && (inScore > 0 || movedDist > 20 || inBoost < 0.95);
+  if (!stateMutated) {
+    return {
+      ok: false,
+      reason: `Insufficient gameplay state progression before restart (tick=${inEnd.tick}, score=${inScore}, movedDist=${movedDist.toFixed(1)})`,
+    };
+  }
+
+  if (afterRestart.phase !== "playing" && afterRestart.phase !== "menu") {
+    return { ok: false, reason: `Unexpected phase after restart: ${afterRestart.phase}` };
+  }
+
+  const score = getFiniteMetric(afterRestart, "score")!;
+  const ringsPassed = getFiniteMetric(afterRestart, "ringsPassed")!;
+  const hull = getFiniteMetric(afterRestart, "hull")!;
+  const maxHull = getFiniteMetric(afterRestart, "maxHull")!;
+  const upgradeCount = getFiniteMetric(afterRestart, "upgradeCount")!;
+  const boostCharge = getFiniteMetric(afterRestart, "boostCharge")!;
+
+  if (score !== 0) {
+    return { ok: false, reason: `Score failed to reset to 0 after restart (got ${score})` };
+  }
+  if (ringsPassed !== 0) {
+    return { ok: false, reason: `ringsPassed failed to reset to 0 after restart (got ${ringsPassed})` };
+  }
+  if (hull !== maxHull) {
+    return { ok: false, reason: `Hull failed to restore to maxHull (${hull}/${maxHull})` };
+  }
+  if (upgradeCount !== 0) {
+    return { ok: false, reason: `upgradeCount failed to reset to 0 (got ${upgradeCount})` };
+  }
+  if (boostCharge < 0.9) {
+    return { ok: false, reason: `boostCharge failed to reset after restart (got ${boostCharge})` };
+  }
+  if (afterRestart.tick >= inEnd.tick) {
+    return {
+      ok: false,
+      reason: `Simulation tick did not reset on restart (before=${inEnd.tick}, after=${afterRestart.tick})`,
+    };
+  }
+
+  const startX = getFiniteMetric(inStart, "playerX")!;
+  const startY = getFiniteMetric(inStart, "playerY")!;
+  const afterX = getFiniteMetric(afterRestart, "playerX")!;
+  const afterY = getFiniteMetric(afterRestart, "playerY")!;
+  const restartDist = Math.hypot(afterX - startX, afterY - startY);
+  if (movedDist > 40 && restartDist >= movedDist * 0.85) {
+    return {
+      ok: false,
+      reason: `Player position failed to reset near spawn (movedDist=${movedDist.toFixed(1)}, restartDist=${restartDist.toFixed(1)})`,
+    };
+  }
+
+  if (ctrlPoints.length < 3 || postRestartDrained.points.length < 2) {
+    return {
+      ok: false,
+      reason: `Insufficient post-restart trajectory samples to verify baseline dynamics (ctrl=${ctrlPoints.length}, postRestart=${postRestartDrained.points.length})`,
+    };
+  }
+  const ctrlByTick = new Map<number, TrajectoryPoint>();
+  for (const pt of ctrlPoints) {
+    if (!ctrlByTick.has(pt.tick)) ctrlByTick.set(pt.tick, pt);
+  }
+  const matchedPostRestartTicks = new Set<number>();
+  for (const pt of postRestartDrained.points) {
+    if (pt.snapshot.seed !== expectedSeed || pt.snapshot.sceneId !== expectedSceneId) {
+      return {
+        ok: false,
+        reason: `Post-restart gameplay drifted seed/scene at tick ${pt.tick}: got (seed=${pt.snapshot.seed}, scene=${pt.snapshot.sceneId}), expected (seed=${expectedSeed}, scene=${expectedSceneId})`,
+      };
+    }
+    if (pt.tick < 8) continue;
+    const baseline = ctrlByTick.get(pt.tick);
+    if (!baseline) continue;
+    matchedPostRestartTicks.add(pt.tick);
+    const dx = Math.abs(pt.x - baseline.x);
+    const dy = Math.abs(pt.y - baseline.y);
+    if (dx > 6 || dy > 12) {
+      return {
+        ok: false,
+        reason: `Post-restart zero-input dynamics diverged from cold-start baseline at tick ${pt.tick} (dx=${dx.toFixed(2)}, dy=${dy.toFixed(2)}) — state leaked across restart`,
+      };
+    }
+  }
+  if (matchedPostRestartTicks.size < 2) {
+    return {
+      ok: false,
+      reason: `Insufficient distinct exact matching ticks between post-restart run and cold-start baseline (matchedDistinct=${matchedPostRestartTicks.size})`,
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Formats an evidence path relative to `evidenceBaseDir` (POSIX separators) when supplied so
+ * evidence records stay valid even if the user moves or copies the project across machines/OSes!
+ */
+export function formatStoredEvidencePath(absPath: string, evidenceBaseDir?: string): string {
+  if (!evidenceBaseDir) return absPath;
+  const rel = path.relative(path.resolve(evidenceBaseDir), path.resolve(absPath));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return absPath;
+  }
+  return rel.split(path.sep).join("/");
+}
+
+/**
+ * Shared final evidence builder & authoritative `evaluatePromotionGate` runner used by
+ * BOTH PlaywrightPlaytestRunner and ElectronPlaytestRunner!
+ */
+export function finalizeGatedEvidence(params: {
+  evidenceId: string;
+  artifactDigestHex: string;
+  suiteVersion: string;
+  profile: PlaytestProfile;
+  seed: number;
+  startSceneId: string;
+  environments: RuntimeEnvironmentInfo[];
+  assertions: AssertionResult[];
+  contactSheetPaths: string[];
+  tracePath: string;
+  consoleErrors: string[];
+  waivedConsoleErrors: string[];
+  pageErrors: string[];
+  allViewportsDetectedHook: boolean;
+  durationMs: number;
+  evidenceBaseDir?: string;
+}): PlaytestEvidence {
+  const hookDetected = params.allViewportsDetectedHook && params.environments.length > 0;
+  const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
+  const hasErrors = params.pageErrors.length > 0 || params.consoleErrors.length > 0;
+  const anyMandatoryFailed = params.assertions.some((a) => a.mandatory && !a.passed);
+
+  const verificationLevel: PlaytestEvidence["verificationLevel"] =
+    hasErrors || anyMandatoryFailed
+      ? "failed"
+      : hookDetected
+        ? "gameplay_verified"
+        : "boot_smoke_only";
+
+  const provisionalPromotable =
+    verificationLevel === "gameplay_verified" ||
+    (verificationLevel === "boot_smoke_only" && smokeAuthorized);
+
+  const storedAssertions = params.assertions.map((a) => ({
+    ...a,
+    ...(a.screenshotPath
+      ? { screenshotPath: formatStoredEvidencePath(a.screenshotPath, params.evidenceBaseDir) }
+      : {}),
+  }));
+  const storedContactSheets = params.contactSheetPaths.map((p) =>
+    formatStoredEvidencePath(p, params.evidenceBaseDir),
+  );
+  const storedTracePath = formatStoredEvidencePath(params.tracePath, params.evidenceBaseDir);
+
+  const candidateEvidence: PlaytestEvidence = {
+    evidenceId: params.evidenceId,
+    artifactDigestHex: params.artifactDigestHex,
+    testSuiteVersion: params.suiteVersion,
+    seed: params.seed,
+    startSceneId: params.startSceneId,
+    hookDetected,
+    smokePromotionAuthorized: smokeAuthorized,
+    verificationLevel,
+    promotable: provisionalPromotable,
+    environments: params.environments,
+    assertions: storedAssertions,
+    contactSheetPaths: storedContactSheets,
+    tracePath: storedTracePath,
+    consoleErrors: params.consoleErrors,
+    waivedConsoleErrors: params.waivedConsoleErrors,
+    pageErrors: params.pageErrors,
+    durationMs: Math.max(0, params.durationMs),
+    createdAt: new Date().toISOString(),
+  };
+
+  const gate = evaluatePromotionGate(candidateEvidence, params.profile, {
+    artifactDigestHex: params.artifactDigestHex,
+    testSuiteVersion: params.suiteVersion,
+    seed: params.seed,
+    startSceneId: params.startSceneId,
+  });
+
+  return PlaytestEvidenceSchema.parse({
+    ...candidateEvidence,
+    promotable: gate.promotable,
+    verificationLevel: gate.promotable ? candidateEvidence.verificationLevel : "failed",
+  });
+}
+
+export function decodeStandardPngRgba(
+  png: Buffer,
+): { width: number; height: number; pixels: Uint8Array; channels: number } {
+  if (png.length < 33 || png.readUInt32BE(0) !== 0x89504e47) {
+    throw new Error("Invalid PNG screenshot buffer");
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idats: Buffer[] = [];
+  while (pos + 12 <= png.length) {
+    const len = png.readUInt32BE(pos);
+    const type = png.subarray(pos + 4, pos + 8).toString("ascii");
+    const data = png.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8]!;
+      colorType = data[9]!;
+    } else if (type === "IDAT") {
+      idats.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+    pos += 12 + len;
+  }
+  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
+    throw new Error(`Unsupported screenshot PNG format (bitDepth=${bitDepth}, colorType=${colorType})`);
+  }
+  const channels = colorType === 6 ? 4 : 3;
+  const stride = width * channels;
+  const inflated = inflateSync(Buffer.concat(idats));
+  const pixels = new Uint8Array(width * height * channels);
+  for (let y = 0; y < height; y++) {
+    const srcRow = y * (stride + 1);
+    const filter = inflated[srcRow]!;
+    const dstRow = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const raw = inflated[srcRow + 1 + i]!;
+      const a = i >= channels ? pixels[dstRow + i - channels]! : 0;
+      const b = y > 0 ? pixels[dstRow - stride + i]! : 0;
+      const c = y > 0 && i >= channels ? pixels[dstRow - stride + i - channels]! : 0;
+      let val = raw;
+      if (filter === 1) val = (raw + a) & 0xff;
+      else if (filter === 2) val = (raw + b) & 0xff;
+      else if (filter === 3) val = (raw + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        val = (raw + pr) & 0xff;
+      }
+      pixels[dstRow + i] = val;
+    }
+  }
+  return { width, height, pixels, channels };
+}
+
+/** Shared in-page scripts usable identically in Playwright `page.evaluate` & Electron `executeJavaScript`. */
+export const IN_PAGE_PROBE_RUNTIME_FN = `(() => {
+  const canvas = document.createElement("canvas");
+  const gl2 = canvas.getContext("webgl2");
+  const gl = gl2 || canvas.getContext("webgl");
+  let vendor;
+  let renderer;
+  if (gl) {
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    if (dbg) {
+      vendor = String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) ?? "");
+      renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) ?? "");
+    } else {
+      vendor = String(gl.getParameter(gl.VENDOR) ?? "");
+      renderer = String(gl.getParameter(gl.RENDERER) ?? "");
+    }
+  }
+  return {
+    webgl2Available: Boolean(gl2),
+    vendor,
+    renderer,
+    scrollW: document.documentElement.scrollWidth,
+    clientW: document.documentElement.clientWidth,
+    hasCanvas: Boolean(document.querySelector("canvas")),
+    hasHook: Boolean(window.__PRESSMAKE__ && typeof window.__PRESSMAKE__.getSnapshot === "function"),
+  };
+})()`;
+
+export const IN_PAGE_INSTALL_RECORDER_FN = `(() => {
+  if (window.__pmRecActive) return;
+  window.__pmRecActive = true;
+  window.__pmSamples = [];
+  window.__pmRecorderErrors = [];
+  window.__pmSawPlaying = false;
+  const VALID_PHASES = new Set(["menu", "playing", "paused", "upgrade", "cleared", "failed"]);
+  const tick = () => {
+    try {
+      const s = window.__PRESSMAKE__ && window.__PRESSMAKE__.getSnapshot ? window.__PRESSMAKE__.getSnapshot() : null;
+      if (!s || typeof s !== "object") {
+        if (window.__pmSawPlaying) {
+          window.__pmRecorderErrors.push("getSnapshot() returned null or non-object during playing");
+        }
+      } else if (typeof s.phase !== "string" || !VALID_PHASES.has(s.phase)) {
+        if (window.__pmSawPlaying) {
+          window.__pmRecorderErrors.push("getSnapshot() returned missing or invalid phase (" + String(s.phase) + ") during playing");
+        }
+      } else if (s.phase === "playing") {
+        window.__pmSawPlaying = true;
+        if (typeof s.tick !== "number" || !Number.isFinite(s.tick)) {
+          window.__pmRecorderErrors.push("getSnapshot() missing finite numeric tick during playing");
+        } else {
+          const arr = window.__pmSamples;
+          const prev = arr.length > 0 ? arr[arr.length - 1] : null;
+          if (!prev || prev.tick !== s.tick) {
+            arr.push(s);
+            if (arr.length > 400) arr.shift();
+          }
+        }
+      }
+    } catch (err) {
+      window.__pmRecorderErrors.push("getSnapshot() threw during recording: " + (err && err.message ? err.message : String(err)));
+    }
+    window.requestAnimationFrame(tick);
+  };
+  window.requestAnimationFrame(tick);
+})()`;
+
+export const IN_PAGE_CLEAR_RECORDER_FN = `(() => {
+  window.__pmSamples = [];
+  window.__pmRecorderErrors = [];
+  window.__pmSawPlaying = false;
+})()`;
+
+export const IN_PAGE_DRAIN_RECORDER_FN = `(() => {
+  const samples = window.__pmSamples ? [...window.__pmSamples] : [];
+  const errors = window.__pmRecorderErrors ? [...window.__pmRecorderErrors] : [];
+  window.__pmSamples = [];
+  window.__pmRecorderErrors = [];
+  return { samples, errors };
+})()`;

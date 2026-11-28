@@ -1,0 +1,8 @@
+# Enforce consistent LF line endings across macOS & Windows so scaffold & CAS hashes never drift!
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.sqlite binary
+*.zip binary

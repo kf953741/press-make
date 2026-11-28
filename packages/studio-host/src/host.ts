@@ -1,0 +1,790 @@
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  type AssetsManifest,
+  type BuiltArtifact,
+  type DesignConstraints,
+  type GameConfig,
+  type PlaytestEvidence,
+  type ProjectMeta,
+  type ProjectPointers,
+  type RevisionRecord,
+  type RuntimeEvent,
+  type TurnCommandKind,
+} from "@pressmake/protocol";
+import {
+  TurnOrchestrator,
+  importLocalCandidateAsset,
+  isProcessAlive,
+  type PlaytestExecutor,
+  type ProjectSyncState,
+  type TurnExecutionResult,
+} from "@pressmake/core";
+import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+import {
+  PlaywrightPlaytestRunner,
+  startSealedArtifactServer,
+  type SealedArtifactServer,
+} from "@pressmake/playtest";
+import { InMemorySecretStore, type SecretStore } from "./credentials.js";
+import {
+  createDeterministicStudioSession,
+  initStudioProject,
+  openStudioProject,
+  readWorkspaceMetadataFiles,
+  type OpenedStudioProject,
+} from "./project-lifecycle.js";
+import {
+  CreateProjectRequestSchema,
+  DeleteProviderSecretRequestSchema,
+  ExportRevisionZipRequestSchema,
+  GetRevisionEvidenceRequestSchema,
+  ImportLocalAssetRequestSchema,
+  OpenProjectRequestSchema,
+  SetProviderSecretRequestSchema,
+  StartPreviewRequestSchema,
+  SubmitRollbackRequestSchema,
+  SubmitTuningSaveRequestSchema,
+  type CreateProjectRequest,
+  type DeleteProviderSecretRequest,
+  type ExportRevisionZipRequest,
+  type GetRevisionEvidenceRequest,
+  type ImportLocalAssetRequest,
+  type OpenProjectRequest,
+  type SetProviderSecretRequest,
+  type StartPreviewRequest,
+  type SubmitRollbackRequest,
+  type SubmitTuningSaveRequest,
+} from "./rpc.js";
+import { exportSealedArtifactToZip, type ExportArtifactZipResult } from "./zip-export.js";
+
+export type BootstrapState = "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
+
+export interface ActiveTurnState {
+  attemptId: string;
+  commandId: string;
+  kind: TurnCommandKind;
+  phase: "starting" | "running" | "building" | "playtesting" | "committing" | "syncing";
+  startedAt: string;
+  sqlCommitted: boolean;
+  cancellable: boolean;
+}
+
+export interface PreviewSessionInfo {
+  baseUrl: string;
+  origin: string;
+  revision: number | null;
+  isPrebuiltSample: boolean;
+  artifactDigestHex: string;
+  artifactDigestLabel: string;
+  bridgeNonce: string;
+  frameAncestorsOrigin: string;
+  seed: number;
+  sceneId: string;
+}
+
+export interface StudioProjectSnapshot {
+  project: ProjectMeta;
+  workspaceDir: string;
+  pointers: ProjectPointers;
+  syncState: ProjectSyncState;
+  bootstrapState: BootstrapState;
+  busyByOtherProcess: boolean;
+  needsRepair: boolean;
+  repairReason?: string;
+  activeTurn: ActiveTurnState | null;
+  revisions: RevisionRecord[];
+  config: GameConfig | null;
+  constraints: DesignConstraints | null;
+  assetsManifest: AssetsManifest | null;
+  preview: PreviewSessionInfo | null;
+}
+
+export interface SequencedStudioEvent {
+  seq: number;
+  projectId: string | null;
+  attemptId?: string;
+  timestamp: string;
+  event:
+    | RuntimeEvent
+    | {
+        type: "project_state_changed";
+        bootstrapState: BootstrapState;
+        previewRev: number | null;
+        casVersion: number;
+      }
+    | {
+        type: "turn_sync_pending";
+        attemptId: string;
+        committedRevision: number;
+      };
+}
+
+export interface StudioHostOptions {
+  /** Pluggable Playtest executor: CLI/tests use PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
+  playtest?: PlaytestExecutor;
+  /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
+  prebuiltSampleArtifact?: BuiltArtifact;
+  engineOptions?: Phaser2DEngineOptions;
+  secretStore?: SecretStore;
+}
+
+const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Pure-Node Studio Host service powering Press Make's desktop Workbench (run inside Electron's
+ * trusted UtilityProcess or directly in unit/integration tests):
+ * - Single active canonical project context per host instance
+ * - Authoritative SQLite WAL ledger + CAS + cross-process lock coordination
+ * - Zero-key v1 bootstrap with clear Draft / Verifying / Saved state transitions
+ * - Hardened `desktop-preview` static server with per-mount random bridge nonce
+ * - Clean pre-commit cancellation (`cancelled`) vs post-commit sync notice (`already_committed_syncing`)
+ * - Local image import (`user-upload` provenance) & itch.io HTML5 ZIP export
+ * - Narrow encrypted SecretStore boundary (settings never read raw API keys)
+ */
+export class StudioHost {
+  private readonly playtest: PlaytestExecutor;
+  private readonly secretStore: SecretStore;
+  private readonly engineOptions?: Phaser2DEngineOptions;
+  private readonly prebuiltSampleArtifact?: BuiltArtifact;
+
+  private activeProject: OpenedStudioProject | null = null;
+  private activePreview: {
+    server: SealedArtifactServer;
+    info: PreviewSessionInfo;
+  } | null = null;
+  private activeTurnCtx: {
+    state: ActiveTurnState;
+    abortController: AbortController;
+    settledPromise: Promise<TurnExecutionResult>;
+  } | null = null;
+  private bootstrapPromise: Promise<TurnExecutionResult> | null = null;
+
+  private eventSeq = 0;
+  private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
+
+  constructor(options?: StudioHostOptions) {
+    this.playtest = options?.playtest ?? new PlaywrightPlaytestRunner();
+    this.secretStore = options?.secretStore ?? new InMemorySecretStore();
+    if (options?.engineOptions) this.engineOptions = options.engineOptions;
+    if (options?.prebuiltSampleArtifact) {
+      this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
+    }
+  }
+
+  subscribe(listener: (ev: SequencedStudioEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(
+    event: SequencedStudioEvent["event"],
+    attemptId?: string,
+  ): SequencedStudioEvent {
+    const wrapped: SequencedStudioEvent = {
+      seq: ++this.eventSeq,
+      projectId: this.activeProject?.project.projectId ?? null,
+      ...(attemptId ? { attemptId } : {}),
+      timestamp: new Date().toISOString(),
+      event,
+    };
+    for (const fn of this.listeners) {
+      try {
+        fn(wrapped);
+      } catch {
+        // Isolate subscriber errors from host state machine
+      }
+    }
+    return wrapped;
+  }
+
+  private requireProject(): OpenedStudioProject {
+    if (!this.activeProject) {
+      throw new Error("No active Press Make project is open");
+    }
+    return this.activeProject;
+  }
+
+  private computeBootstrapState(ctx: OpenedStudioProject): BootstrapState {
+    if (ctx.needsRepair) return "needs_repair";
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) return "needs_repair";
+    if (proj.pointers.previewRev !== null) return "ready";
+    if (this.bootstrapPromise || this.activeTurnCtx?.state.kind === "create") {
+      return "bootstrapping_v1";
+    }
+    return "uninitialized";
+  }
+
+  private refreshBusyFlag(ctx: OpenedStudioProject): boolean {
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (!sync || sync.activeAttemptId === null) {
+      ctx.busyByOtherProcess = false;
+      return false;
+    }
+    if (this.activeTurnCtx && this.activeTurnCtx.state.attemptId === sync.activeAttemptId) {
+      ctx.busyByOtherProcess = false;
+      return false;
+    }
+    const otherLive =
+      sync.activeOwnerPid !== null &&
+      sync.activeOwnerPid !== process.pid &&
+      isProcessAlive(sync.activeOwnerPid);
+    ctx.busyByOtherProcess = otherLive;
+    return otherLive;
+  }
+
+  async getHostStatus(): Promise<{
+    hasActiveProject: boolean;
+    activeProjectId: string | null;
+    activeWorkspaceDir: string | null;
+    playtestSuiteVersion: string;
+    encryptionAvailable: boolean;
+    configuredProviders: string[];
+  }> {
+    return {
+      hasActiveProject: this.activeProject !== null,
+      activeProjectId: this.activeProject?.project.projectId ?? null,
+      activeWorkspaceDir: this.activeProject?.canonicalWorkspaceDir ?? null,
+      playtestSuiteVersion: this.playtest.suiteVersion,
+      encryptionAvailable: this.secretStore.isEncryptionAvailable(),
+      configuredProviders: await this.secretStore.listConfiguredProviders(),
+    };
+  }
+
+  async createProject(rawReq: CreateProjectRequest): Promise<StudioProjectSnapshot> {
+    const req = CreateProjectRequestSchema.parse(rawReq);
+    await this.closeProject();
+
+    const created = await initStudioProject({
+      targetDir: req.targetDir,
+      name: req.name,
+      skeletonId: req.skeletonId,
+      playtestSuiteVersion: this.playtest.suiteVersion,
+      ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+    });
+
+    return this.openProject({
+      projectDir: created.canonicalWorkspaceDir,
+      autoBootstrapV1: req.autoBootstrapV1,
+    });
+  }
+
+  async openProject(rawReq: OpenProjectRequest): Promise<StudioProjectSnapshot> {
+    const req = OpenProjectRequestSchema.parse(rawReq);
+    await this.closeProject();
+
+    const opened = await openStudioProject({
+      projectDir: req.projectDir,
+      playtest: this.playtest,
+      ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+    });
+    this.activeProject = opened;
+
+    const projRow = opened.ledger.getProject(opened.project.projectId);
+    if (
+      req.autoBootstrapV1 &&
+      !opened.needsRepair &&
+      !opened.busyByOtherProcess &&
+      projRow &&
+      projRow.pointers.previewRev === null
+    ) {
+      void this.ensureV1Bootstrapped().catch(() => {
+        // Reflected in authoritative ledger/events
+      });
+    }
+
+    const snap = await this.getProjectState();
+    this.emit({
+      type: "project_state_changed",
+      bootstrapState: snap.bootstrapState,
+      previewRev: snap.pointers.previewRev,
+      casVersion: snap.pointers.casVersion,
+    });
+    return snap;
+  }
+
+  async closeProject(): Promise<void> {
+    if (this.activeTurnCtx) {
+      await this.cancelActiveTurn().catch(() => {});
+    }
+    if (this.bootstrapPromise) {
+      await this.bootstrapPromise.catch(() => {});
+      this.bootstrapPromise = null;
+    }
+    await this.stopPreview();
+    if (this.activeProject) {
+      try {
+        this.activeProject.ledger.close();
+      } catch {
+        // ignore double-close
+      }
+      this.activeProject = null;
+    }
+  }
+
+  /**
+   * Runs zero-key deterministic `v1` creation (`create -> build -> dual-viewport Playtest -> commit v1`).
+   * Safe to call concurrently; returns the in-flight bootstrap promise if already running.
+   */
+  async ensureV1Bootstrapped(): Promise<TurnExecutionResult | null> {
+    const ctx = this.requireProject();
+    if (ctx.needsRepair) {
+      throw new Error(`Cannot bootstrap v1: project needs repair (${ctx.repairReason ?? "unknown"})`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+    if (proj.pointers.previewRev !== null) {
+      return null;
+    }
+    if (this.bootstrapPromise) {
+      return this.bootstrapPromise;
+    }
+
+    const promise = this.runOrchestratedTurn({
+      kind: "create",
+      command: {
+        commandId: `studio-bootstrap-v1-${randomUUID().slice(0, 8)}`,
+        projectId: ctx.project.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: proj.pointers.workerEpoch,
+        kind: "create",
+        prompt: `Initialize verified v1 for ${ctx.project.name}`,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      },
+    }).finally(() => {
+      if (this.bootstrapPromise === promise) {
+        this.bootstrapPromise = null;
+      }
+    });
+
+    this.bootstrapPromise = promise;
+    return promise;
+  }
+
+  async getProjectState(): Promise<StudioProjectSnapshot> {
+    const ctx = this.requireProject();
+    const busyByOtherProcess = this.refreshBusyFlag(ctx);
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (!proj || !sync) {
+      throw new Error(`Project "${ctx.project.projectId}" missing from ledger`);
+    }
+    const revisions = ctx.ledger.listRevisions(ctx.project.projectId);
+    const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+    const bootstrapState = this.computeBootstrapState(ctx);
+
+    const { pointers, ...projectMeta } = proj;
+    return {
+      project: projectMeta,
+      workspaceDir: ctx.canonicalWorkspaceDir,
+      pointers,
+      syncState: sync,
+      bootstrapState,
+      busyByOtherProcess,
+      needsRepair: ctx.needsRepair,
+      ...(ctx.repairReason ? { repairReason: ctx.repairReason } : {}),
+      activeTurn: this.activeTurnCtx ? { ...this.activeTurnCtx.state } : null,
+      revisions,
+      config: meta.config,
+      constraints: meta.constraints,
+      assetsManifest: meta.assetsManifest,
+      preview: this.activePreview ? { ...this.activePreview.info } : null,
+    };
+  }
+
+  private async loadVerifiedBuiltArtifact(
+    ctx: OpenedStudioProject,
+    rev: RevisionRecord,
+  ): Promise<BuiltArtifact> {
+    const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+    return {
+      manifest: verified.manifest,
+      artifactDigestHex: rev.artifactDigestHex,
+      artifactDigestLabel: rev.artifactDigestLabel,
+      outDir: verified.filesDir,
+      durationMs: 0,
+      warnings: [],
+    };
+  }
+
+  async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {
+    const req = StartPreviewRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const targetRevNum = req.revision ?? proj.pointers.previewRev;
+    let artifact: BuiltArtifact;
+    let isPrebuiltSample = false;
+
+    if (targetRevNum !== null) {
+      const rev = ctx.ledger.getRevision(ctx.project.projectId, targetRevNum);
+      if (!rev) {
+        throw new Error(`Revision v${targetRevNum} not found`);
+      }
+      artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
+    } else if (this.prebuiltSampleArtifact) {
+      artifact = this.prebuiltSampleArtifact;
+      isPrebuiltSample = true;
+    } else {
+      throw new Error(
+        "No verified revision available yet; wait for v1 bootstrap to finish or provide a prebuilt sample artifact",
+      );
+    }
+
+    await this.stopPreview();
+
+    const server = await startSealedArtifactServer(artifact, {
+      mode: "desktop-preview",
+      frameAncestorsOrigin: req.frameAncestorsOrigin,
+    });
+
+    const profile = ctx.engine.playtestProfile(ctx.project);
+    const info: PreviewSessionInfo = {
+      baseUrl: server.baseUrl,
+      origin: new URL(server.baseUrl).origin,
+      revision: targetRevNum,
+      isPrebuiltSample,
+      artifactDigestHex: artifact.artifactDigestHex,
+      artifactDigestLabel: artifact.artifactDigestLabel,
+      bridgeNonce: randomBytes(24).toString("hex"),
+      frameAncestorsOrigin: req.frameAncestorsOrigin,
+      seed: req.seed ?? profile.defaultSeed,
+      sceneId: req.sceneId ?? profile.defaultSceneId,
+    };
+    this.activePreview = { server, info };
+    return { ...info };
+  }
+
+  async stopPreview(): Promise<void> {
+    if (!this.activePreview) return;
+    const prev = this.activePreview;
+    this.activePreview = null;
+    await prev.server.close().catch(() => {});
+  }
+
+  async submitTuningSave(rawReq: SubmitTuningSaveRequest): Promise<TurnExecutionResult> {
+    const req = SubmitTuningSaveRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before saving changes: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    return this.runOrchestratedTurn({
+      kind: "tune_apply",
+      command: {
+        commandId: `studio-tune-${randomUUID().slice(0, 8)}`,
+        projectId: ctx.project.projectId,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch: proj.pointers.workerEpoch,
+        kind: "tune_apply",
+        tuningPatch: req.tuningPatch,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      },
+    });
+  }
+
+  async submitRollback(rawReq: SubmitRollbackRequest): Promise<TurnExecutionResult> {
+    const req = SubmitRollbackRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before rollback: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    return this.runOrchestratedTurn({
+      kind: "rollback",
+      command: {
+        commandId: `studio-rb-${randomUUID().slice(0, 8)}`,
+        projectId: ctx.project.projectId,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch: proj.pointers.workerEpoch,
+        kind: "rollback",
+        rollbackTargetRevision: req.targetRevision,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      },
+    });
+  }
+
+  async importAndAdoptLocalAsset(rawReq: ImportLocalAssetRequest): Promise<TurnExecutionResult> {
+    const req = ImportLocalAssetRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const absSrc = path.resolve(req.sourceFilePath);
+    const st = await stat(absSrc);
+    if (!st.isFile()) {
+      throw new Error(`Selected asset path is not a regular file: ${absSrc}`);
+    }
+    if (st.size <= 0 || st.size > MAX_LOCAL_IMPORT_BYTES) {
+      throw new Error(
+        `Selected asset file size (${st.size}B) exceeds allowed limit (1B..${MAX_LOCAL_IMPORT_BYTES}B)`,
+      );
+    }
+    const bytes = await readFile(absSrc);
+    const candidate = await importLocalCandidateAsset({
+      projectId: ctx.project.projectId,
+      slotId: req.slotId,
+      bytes,
+      ledger: ctx.ledger,
+      store: ctx.store,
+    });
+
+    return this.runOrchestratedTurn({
+      kind: "adopt_asset",
+      command: {
+        commandId: `studio-adopt-${randomUUID().slice(0, 8)}`,
+        projectId: ctx.project.projectId,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch: proj.pointers.workerEpoch,
+        kind: "adopt_asset",
+        adoptAsset: {
+          slotId: req.slotId,
+          candidateId: candidate.candidateId,
+        },
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      },
+    });
+  }
+
+  async cancelActiveTurn(): Promise<{
+    outcome: "no_active_turn" | "cancelled" | "already_committed_syncing";
+    attemptId?: string;
+  }> {
+    const active = this.activeTurnCtx;
+    if (!active) {
+      return { outcome: "no_active_turn" };
+    }
+    if (active.state.sqlCommitted) {
+      return {
+        outcome: "already_committed_syncing",
+        attemptId: active.state.attemptId,
+      };
+    }
+    active.abortController.abort();
+    const res = await active.settledPromise;
+    if (res.committed) {
+      return {
+        outcome: "already_committed_syncing",
+        attemptId: res.attemptId,
+      };
+    }
+    return {
+      outcome: "cancelled",
+      attemptId: res.attemptId,
+    };
+  }
+
+  async getRevisionEvidence(rawReq: GetRevisionEvidenceRequest): Promise<{
+    revision: RevisionRecord;
+    evidence: PlaytestEvidence;
+    resolvedFramePaths: string[];
+  }> {
+    const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    const evidence = ctx.ledger.getEvidence(rev.evidenceId);
+    if (!evidence) {
+      throw new Error(`Evidence "${rev.evidenceId}" missing for revision v${req.revision}`);
+    }
+
+    const evidenceRoot = path.resolve(ctx.store.evidenceDir);
+    const isInsideEvidenceRoot = (candidate: string): boolean => {
+      const rel = path.relative(evidenceRoot, candidate);
+      return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    };
+
+    const resolvedFramePaths = evidence.contactSheetPaths.map((p) => {
+      const normalizedInput = p.replace(/\\/g, "/");
+      // 1) Relative path (new portable format relative to `.pressmake/cas` or `evidenceDir`)
+      if (!path.isAbsolute(p) && !/^[a-zA-Z]:[\\/]/.test(p) && !normalizedInput.startsWith("/")) {
+        const fromStore = path.resolve(ctx.store.storeRoot, normalizedInput);
+        if (isInsideEvidenceRoot(fromStore)) {
+          return fromStore;
+        }
+        const fromEvidence = path.resolve(evidenceRoot, normalizedInput);
+        if (isInsideEvidenceRoot(fromEvidence)) {
+          return fromEvidence;
+        }
+        throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
+      }
+
+      // 2) Legacy Stage 1 absolute path (either in-place or from a moved project directory)
+      const directAbs = path.resolve(p);
+      if (isInsideEvidenceRoot(directAbs)) {
+        return directAbs;
+      }
+      const legacyMarker = /\/\.pressmake\/cas\/evidence\/(.+)$/i.exec(normalizedInput);
+      if (legacyMarker?.[1]) {
+        const rerooted = path.resolve(evidenceRoot, legacyMarker[1]);
+        if (isInsideEvidenceRoot(rerooted)) {
+          return rerooted;
+        }
+      }
+      throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
+    });
+
+    return { revision: rev, evidence, resolvedFramePaths };
+  }
+
+  async exportRevisionZip(rawReq: ExportRevisionZipRequest): Promise<ExportArtifactZipResult> {
+    const req = ExportRevisionZipRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
+    return exportSealedArtifactToZip(artifact, req.outZipPath);
+  }
+
+  async listConfiguredProviders(): Promise<string[]> {
+    return this.secretStore.listConfiguredProviders();
+  }
+
+  async setProviderSecret(rawReq: SetProviderSecretRequest): Promise<{ configuredProviders: string[] }> {
+    const req = SetProviderSecretRequestSchema.parse(rawReq);
+    await this.secretStore.setSecret(req.providerId, req.secret);
+    return { configuredProviders: await this.secretStore.listConfiguredProviders() };
+  }
+
+  async deleteProviderSecret(
+    rawReq: DeleteProviderSecretRequest,
+  ): Promise<{ configuredProviders: string[] }> {
+    const req = DeleteProviderSecretRequestSchema.parse(rawReq);
+    await this.secretStore.deleteSecret(req.providerId);
+    return { configuredProviders: await this.secretStore.listConfiguredProviders() };
+  }
+
+  private async runOrchestratedTurn(params: {
+    kind: TurnCommandKind;
+    command: Parameters<TurnOrchestrator["execute"]>[0];
+  }): Promise<TurnExecutionResult> {
+    const ctx = this.requireProject();
+    if (this.activeTurnCtx) {
+      throw new Error(`Another turn (${this.activeTurnCtx.state.attemptId}) is already in progress`);
+    }
+    if (this.refreshBusyFlag(ctx)) {
+      throw new Error(
+        `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
+      );
+    }
+
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const existingSnap =
+      sync && sync.previewRev !== null
+        ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
+        : undefined;
+
+    const abortController = new AbortController();
+    const turnState: ActiveTurnState = {
+      attemptId: "pending",
+      commandId: params.command.commandId,
+      kind: params.kind,
+      phase: "starting",
+      startedAt: new Date().toISOString(),
+      sqlCommitted: false,
+      cancellable: true,
+    };
+
+    const orch = new TurnOrchestrator({
+      project: ctx.project,
+      workspaceDir: ctx.canonicalWorkspaceDir,
+      ledger: ctx.ledger,
+      store: ctx.store,
+      engine: ctx.engine,
+      session: createDeterministicStudioSession(existingSnap),
+      playtest: {
+        suiteVersion: this.playtest.suiteVersion,
+        run: (p) =>
+          this.playtest.run({
+            ...p,
+            // Pass storeRoot so new PlaytestEvidence paths stay portable across OS/directory moves!
+            evidenceBaseDir: ctx.store.storeRoot,
+          }),
+      },
+      onPhaseHook: (phase) => {
+        if (phase === "after_sql_commit") {
+          turnState.sqlCommitted = true;
+          turnState.cancellable = false;
+          turnState.phase = "syncing";
+        }
+      },
+    });
+
+    const settledPromise = orch
+      .execute(
+        params.command,
+        (ev) => {
+          if (ev.type === "turn_started") {
+            turnState.attemptId = ev.attemptId;
+            turnState.phase = "running";
+          } else if (ev.type === "build_started") {
+            turnState.phase = "building";
+          } else if (ev.type === "playtest_started") {
+            turnState.phase = "playtesting";
+          } else if (ev.type === "playtest_finished") {
+            turnState.phase = "committing";
+          }
+          this.emit(ev, ev.attemptId);
+        },
+        { signal: abortController.signal },
+      )
+      .then((res) => {
+        if (res.committed && res.workspaceSyncPending && res.revision) {
+          this.emit(
+            {
+              type: "turn_sync_pending",
+              attemptId: res.attemptId,
+              committedRevision: res.revision.revision,
+            },
+            res.attemptId,
+          );
+        }
+        const latest = ctx.ledger.getProject(ctx.project.projectId);
+        if (latest) {
+          this.emit({
+            type: "project_state_changed",
+            bootstrapState: this.computeBootstrapState(ctx),
+            previewRev: latest.pointers.previewRev,
+            casVersion: latest.pointers.casVersion,
+          });
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.activeTurnCtx?.settledPromise === settledPromise) {
+          this.activeTurnCtx = null;
+        }
+      });
+
+    this.activeTurnCtx = {
+      state: turnState,
+      abortController,
+      settledPromise,
+    };
+    return settledPromise;
+  }
+}

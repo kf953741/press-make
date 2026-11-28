@@ -469,8 +469,35 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
         const jsResp = await fetch(`${srv.baseUrl}/assets/worker.js`);
         expect(jsResp.status).toBe(200);
         expect(jsResp.headers.get("content-security-policy")).toContain("connect-src 'self'");
+        expect(jsResp.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
       } finally {
         await srv.close();
+      }
+
+      // Stage 1.5 M0: Verify `desktop-preview` mode opens frame-ancestors ONLY for exact entry HTML origin!
+      await expect(
+        startSealedArtifactServer(workerArt, {
+          mode: "desktop-preview",
+          frameAncestorsOrigin: "*",
+        }),
+      ).rejects.toThrow(/Invalid or wildcard/);
+      const previewSrv = await startSealedArtifactServer(workerArt, {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      try {
+        const htmlResp = await fetch(`${previewSrv.baseUrl}/`);
+        expect(htmlResp.status).toBe(200);
+        expect(htmlResp.headers.get("content-security-policy")).toContain(
+          "frame-ancestors pressmake://workbench",
+        );
+        expect(htmlResp.headers.get("content-security-policy")).toContain("connect-src 'self'");
+
+        const subJsResp = await fetch(`${previewSrv.baseUrl}/assets/worker.js`);
+        expect(subJsResp.status).toBe(200);
+        expect(subJsResp.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      } finally {
+        await previewSrv.close();
       }
 
       const workerEv = await runner.run({

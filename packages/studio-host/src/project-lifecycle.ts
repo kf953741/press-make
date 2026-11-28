@@ -1,0 +1,427 @@
+import { constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  AssetsManifestSchema,
+  DesignConstraintsSchema,
+  GameConfigSchema,
+  type AssetsManifest,
+  type CodingSession,
+  type DesignConstraints,
+  type EngineAdapter,
+  type GameConfig,
+  type ProjectMeta,
+  type SessionSnapshot,
+} from "@pressmake/protocol";
+import {
+  LocalCasStore,
+  LocalLedger,
+  TurnOrchestrator,
+  assertLocalNonNetworkRoot,
+  isProcessAlive,
+  type PlaytestExecutor,
+} from "@pressmake/core";
+import { Phaser2DEngineAdapter, type Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+
+export const META_DIR_NAME = ".pressmake";
+export const PROJECT_JSON = "project.json";
+const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
+
+export async function assertNoSymlinkAncestors(targetPath: string): Promise<void> {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink()) {
+        if (!(process.platform === "darwin" && DARWIN_SYSTEM_ROOT_LINKS.has(cur))) {
+          throw new Error(`Symlink ancestor forbidden for target path: ${cur}`);
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return;
+    cur = parent;
+  }
+}
+
+const ProjectMetaFileSchema = z
+  .object({
+    projectId: z.string().min(1),
+    name: z.string().min(1),
+    engineId: z.string().min(1),
+    skeletonId: z.string().min(1),
+    servingProfile: z.enum(["standard-static", "cross-origin-isolated"]),
+    createdAt: z.string().datetime(),
+  })
+  .strict();
+
+export function makeInitialEmptySessionSnapshot(): SessionSnapshot {
+  return {
+    formatVersion: 1,
+    adapterKind: "mock",
+    provider: "pressmake-local",
+    modelId: "zero-key-deterministic",
+    headerJson: "{}",
+    entriesJson: "[]",
+    activeLeafId: null,
+    savedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Zero-key deterministic session used for `v1` bootstrap, tuning, local asset adoption,
+ * and rollback without overwriting any existing Pi `SessionSnapshot` branch!
+ */
+export function createDeterministicStudioSession(initial?: SessionSnapshot): CodingSession {
+  let snapshot: SessionSnapshot = initial ?? makeInitialEmptySessionSnapshot();
+  return {
+    adapterKind: snapshot.adapterKind,
+    async run(req) {
+      return {
+        attemptId: req.attemptId,
+        disposition: "settled",
+        settled: true,
+        cancelled: false,
+        finalText: `Applied local deterministic change: ${req.userPrompt}`,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        provider: snapshot.provider,
+        modelId: snapshot.modelId,
+        snapshot,
+      };
+    },
+    async cancel() {},
+    async awaitSettled() {},
+    async exportSnapshot() {
+      return snapshot;
+    },
+    async restore(next) {
+      snapshot = next;
+    },
+  };
+}
+
+export interface InitStudioProjectParams {
+  targetDir: string;
+  name: string;
+  skeletonId?: string;
+  engineOptions?: Phaser2DEngineOptions;
+  playtestSuiteVersion: string;
+}
+
+/**
+ * Atomic cross-platform project initializer (macOS + Windows):
+ * - Rejects UNC/network shares and symlink/junction ancestors
+ * - Claims `.pressmake` exclusively via `mkdir(recursive: false)`
+ * - Scaffolds into private `.pressmake/.scaffold-tmp` first, then promotes every dir via
+ *   `mkdir(recursive: false)` and every file via `O_CREAT | O_EXCL`, registering each file
+ *   BEFORE writing so even a mid-write `ENOSPC`/`EIO` unlinks half-written files without
+ *   ever touching concurrent user files or succeeding concurrent `init` projects!
+ */
+export async function initStudioProject(
+  params: InitStudioProjectParams,
+): Promise<{ project: ProjectMeta; workspaceDir: string; canonicalWorkspaceDir: string }> {
+  const workspaceDir = path.resolve(params.targetDir);
+  assertLocalNonNetworkRoot(workspaceDir);
+  await assertNoSymlinkAncestors(workspaceDir);
+
+  const metaDir = path.join(workspaceDir, META_DIR_NAME);
+  let createdWorkspaceDir = false;
+
+  try {
+    const st = await lstat(workspaceDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to initialize symlink target directory: ${params.targetDir}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Init target exists and is not a directory: ${params.targetDir}`);
+    }
+    const entries = (await readdir(workspaceDir)).filter((e) => e !== ".DS_Store");
+    if (entries.includes(META_DIR_NAME)) {
+      throw new Error(
+        `Directory "${workspaceDir}" is already an initialized Press Make project; refusing to overwrite`,
+      );
+    }
+    if (entries.length > 0) {
+      throw new Error(
+        `Directory "${workspaceDir}" is not empty (${entries.length} existing entry/entries); refusing to overwrite`,
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      await mkdir(workspaceDir, { recursive: true });
+      createdWorkspaceDir = true;
+    } else {
+      throw err;
+    }
+  }
+
+  try {
+    await mkdir(metaDir, { recursive: false });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(
+        `Directory "${workspaceDir}" is already an initialized Press Make project (or concurrent init in progress)`,
+      );
+    }
+    throw err;
+  }
+
+  const engine = new Phaser2DEngineAdapter(params.engineOptions);
+  const createdFiles: string[] = [];
+  const createdDirs: string[] = [];
+  const scaffoldTmp = path.join(metaDir, ".scaffold-tmp");
+
+  async function promoteScaffoldExclusively(srcDir: string, dstDir: string): Promise<void> {
+    const entries = await readdir(srcDir, { withFileTypes: true });
+    for (const ent of entries) {
+      const srcChild = path.join(srcDir, ent.name);
+      const dstChild = path.join(dstDir, ent.name);
+      if (ent.isDirectory()) {
+        await mkdir(dstChild, { recursive: false });
+        createdDirs.push(dstChild);
+        await promoteScaffoldExclusively(srcChild, dstChild);
+      } else {
+        const bytes = await readFile(srcChild);
+        const fh = await open(
+          dstChild,
+          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+          0o644,
+        );
+        createdFiles.push(dstChild);
+        try {
+          await fh.writeFile(bytes);
+        } finally {
+          await fh.close();
+        }
+      }
+    }
+  }
+
+  try {
+    const postClaimEntries = (await readdir(workspaceDir)).filter(
+      (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
+    );
+    if (postClaimEntries.length > 0) {
+      throw new Error(
+        `Directory "${workspaceDir}" is not empty (${postClaimEntries.length} existing entry/entries); refusing to overwrite`,
+      );
+    }
+
+    await mkdir(scaffoldTmp, { recursive: false });
+    await engine.scaffold(scaffoldTmp, params.skeletonId ?? "sunlit-cove", params.name);
+
+    const prePromoteEntries = (await readdir(workspaceDir)).filter(
+      (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
+    );
+    if (prePromoteEntries.length > 0) {
+      throw new Error(
+        `Directory "${workspaceDir}" is not empty (${prePromoteEntries.length} existing entry/entries); refusing to overwrite`,
+      );
+    }
+
+    await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
+    await rm(scaffoldTmp, { recursive: true, force: true });
+
+    const project: ProjectMeta = {
+      projectId: `pm-${randomUUID().slice(0, 8)}`,
+      name: params.name,
+      engineId: engine.id,
+      skeletonId: params.skeletonId ?? "sunlit-cove",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    };
+
+    const projectJsonPath = path.join(metaDir, PROJECT_JSON);
+    const fh = await open(
+      projectJsonPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o644,
+    );
+    try {
+      await fh.writeFile(`${JSON.stringify(project, null, 2)}\n`, "utf8");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+
+    const ledger = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
+    const store = new LocalCasStore(path.join(metaDir, "cas"));
+    try {
+      await store.init();
+      const policy = {
+        profile: engine.playtestProfile(project),
+        expectedSuiteVersion: params.playtestSuiteVersion,
+      };
+      ledger.createProject(project, policy);
+      const snap = await store.snapshotSource(workspaceDir);
+      ledger.setProjectBaseline(
+        project.projectId,
+        snap.sourceRev,
+        makeInitialEmptySessionSnapshot(),
+      );
+    } finally {
+      ledger.close();
+    }
+
+    const canonicalWorkspaceDir = await realpath(workspaceDir);
+    return { project, workspaceDir, canonicalWorkspaceDir };
+  } catch (err) {
+    for (let i = createdFiles.length - 1; i >= 0; i--) {
+      await unlink(createdFiles[i]!).catch(() => {});
+    }
+    for (let i = createdDirs.length - 1; i >= 0; i--) {
+      await rmdir(createdDirs[i]!).catch(() => {});
+    }
+    await rm(metaDir, { recursive: true, force: true }).catch(() => {});
+    if (createdWorkspaceDir) {
+      await rmdir(workspaceDir).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+export interface OpenedStudioProject {
+  workspaceDir: string;
+  canonicalWorkspaceDir: string;
+  metaDir: string;
+  project: ProjectMeta;
+  ledger: LocalLedger;
+  store: LocalCasStore;
+  engine: EngineAdapter;
+  busyByOtherProcess: boolean;
+  needsRepair: boolean;
+  repairReason?: string;
+}
+
+/**
+ * Opens an existing Press Make project (including existing Stage 1 CLI projects!),
+ * preserving its DB-bound PlaytestPolicy, running dead-writer crash recovery, detecting
+ * live external writers (e.g. concurrent CLI), and verifying committed CAS objects on disk.
+ */
+export async function openStudioProject(params: {
+  projectDir: string;
+  playtest: PlaytestExecutor;
+  engineOptions?: Phaser2DEngineOptions;
+}): Promise<OpenedStudioProject> {
+  const workspaceDir = path.resolve(params.projectDir);
+  assertLocalNonNetworkRoot(workspaceDir);
+  await assertNoSymlinkAncestors(workspaceDir);
+
+  const canonicalWorkspaceDir = await realpath(workspaceDir);
+  assertLocalNonNetworkRoot(canonicalWorkspaceDir);
+  const metaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
+  const raw = await readFile(path.join(metaDir, PROJECT_JSON), "utf8");
+  const project: ProjectMeta = ProjectMetaFileSchema.parse(JSON.parse(raw));
+
+  const ledger = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
+  try {
+    const store = new LocalCasStore(path.join(metaDir, "cas"));
+    await store.init();
+
+    const engine = new Phaser2DEngineAdapter(params.engineOptions);
+
+    let busyByOtherProcess = false;
+    const syncBefore = ledger.getProjectSyncState(project.projectId);
+    if (syncBefore) {
+      if (
+        syncBefore.activeAttemptId !== null &&
+        syncBefore.activeOwnerPid !== null &&
+        syncBefore.activeOwnerPid !== process.pid &&
+        isProcessAlive(syncBefore.activeOwnerPid)
+      ) {
+        busyByOtherProcess = true;
+      } else if (
+        syncBefore.activeAttemptId !== null ||
+        syncBefore.pendingSyncSourceRev !== null ||
+        syncBefore.syncedCasVersion < syncBefore.casVersion
+      ) {
+        const existingSnap =
+          syncBefore.previewRev !== null
+            ? (ledger.getSessionSnapshot(project.projectId, syncBefore.previewRev) ?? undefined)
+            : undefined;
+        const recoveryOrch = new TurnOrchestrator({
+          project,
+          workspaceDir: canonicalWorkspaceDir,
+          ledger,
+          store,
+          engine,
+          session: createDeterministicStudioSession(existingSnap),
+          playtest: params.playtest,
+        });
+        await recoveryOrch.recoverAfterProcessRestart();
+      }
+    }
+
+    // Startup integrity check: verify committed preview revision's source & artifact objects exist intact!
+    let needsRepair = false;
+    let repairReason: string | undefined;
+    const projRow = ledger.getProject(project.projectId);
+    if (!projRow) {
+      needsRepair = true;
+      repairReason = `Project record "${project.projectId}" missing from ledger.sqlite`;
+    } else if (projRow.pointers.previewRev !== null) {
+      const rev = ledger.getRevision(project.projectId, projRow.pointers.previewRev);
+      if (!rev) {
+        needsRepair = true;
+        repairReason = `Committed preview revision v${projRow.pointers.previewRev} missing from ledger`;
+      } else {
+        try {
+          await store.verifySealedSource(rev.sourceRev);
+          await store.verifySealedArtifact(rev.artifactDigestHex);
+        } catch (err) {
+          needsRepair = true;
+          repairReason = `Committed revision v${rev.revision} CAS object missing or corrupted: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+    }
+
+    return {
+      workspaceDir: canonicalWorkspaceDir,
+      canonicalWorkspaceDir,
+      metaDir,
+      project,
+      ledger,
+      store,
+      engine,
+      busyByOtherProcess,
+      needsRepair,
+      ...(repairReason ? { repairReason } : {}),
+    };
+  } catch (err) {
+    try {
+      ledger.close();
+    } catch {
+      // ignore close error on failure path
+    }
+    throw err;
+  }
+}
+
+export async function readWorkspaceMetadataFiles(workspaceDir: string): Promise<{
+  config: GameConfig | null;
+  constraints: DesignConstraints | null;
+  assetsManifest: AssetsManifest | null;
+}> {
+  const tryParse = async <T>(rel: string, parse: (v: unknown) => T): Promise<T | null> => {
+    try {
+      const raw = await readFile(path.join(workspaceDir, rel), "utf8");
+      return parse(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  };
+  const [config, constraints, assetsManifest] = await Promise.all([
+    tryParse("src/config.json", (v) => GameConfigSchema.parse(v)),
+    tryParse("design-constraints.json", (v) => DesignConstraintsSchema.parse(v)),
+    tryParse("src/assets.manifest.json", (v) => AssetsManifestSchema.parse(v)),
+  ]);
+  return { config, constraints, assetsManifest };
+}

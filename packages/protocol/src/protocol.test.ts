@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ArtifactManifestSchema,
@@ -36,7 +37,7 @@ import {
 
 describe("@pressmake/protocol — browser-safe entry & RFC 4648/1035/8785 invariants", () => {
   it("keeps main entry completely free of node:* imports for browser bundling", async () => {
-    const dir = path.dirname(new URL(import.meta.url).pathname);
+    const dir = path.dirname(fileURLToPath(import.meta.url));
     for (const file of [
       "index.ts",
       "codec.ts",
@@ -51,6 +52,13 @@ describe("@pressmake/protocol — browser-safe entry & RFC 4648/1035/8785 invari
       const src = await readFile(path.join(dir, file), "utf8");
       expect(src).not.toMatch(/from\s+["']node:/);
     }
+
+    // Cross-platform Windows segment safety: reject DOS reserved names & trailing dots!
+    expect(() => assertSafeRelativePosixPath("NUL.txt")).toThrow(/reserved device name/i);
+    expect(() => assertSafeRelativePosixPath("assets/CON")).toThrow(/reserved device name/i);
+    expect(() => assertSafeRelativePosixPath("src/COM1.ts")).toThrow(/reserved device name/i);
+    expect(() => assertSafeRelativePosixPath("foo.")).toThrow(/Trailing dot/i);
+    expect(() => assertSafeRelativePosixPath(".PressMake./ledger.sqlite")).toThrow(/Trailing dot/i);
   });
 
   it("encodes SHA-256 as exact 52-char RFC 1035 DNS-safe lowercase Base32 and rejects non-canonical pad bits", () => {

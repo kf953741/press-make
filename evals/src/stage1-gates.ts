@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import {
   fauxAssistantMessage,
@@ -280,7 +281,7 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
     `;
 
     const childProc = spawnSync(process.execPath, ["--input-type=module", "-e", childTurn2Script], {
-      cwd: path.resolve(new URL("..", import.meta.url).pathname),
+      cwd: path.resolve(fileURLToPath(new URL("..", import.meta.url))),
       encoding: "utf8",
       timeout: 60_000,
     });

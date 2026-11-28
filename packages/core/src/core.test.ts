@@ -303,18 +303,26 @@ describe("@pressmake/core — hardened sandbox security & serialized edits", () 
     await rm(outside, { recursive: true, force: true });
   });
 
-  it("blocks traversal, case-folded .GIT/.PressMake, internal symlink aliases, and external symlinks", async () => {
+  it("blocks traversal, case-folded .GIT/.PressMake, Windows reserved names, UNC paths, internal symlink/junction aliases, and external links", async () => {
+    const { assertLocalNonNetworkRoot } = await import("./index.js");
     const ops = createRestrictedWorkspaceOps(root);
     await mkdir(path.join(root, ".git"), { recursive: true });
     await writeFile(path.join(root, ".git", "config"), "secret-git");
-    await symlink(path.join(root, ".git"), path.join(root, "git-alias"));
-    await symlink(outside, path.join(root, "escape-link"));
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(path.join(root, ".git"), path.join(root, "git-alias"), dirLinkType);
+    await symlink(outside, path.join(root, "escape-link"), dirLinkType);
+
+    expect(() => assertLocalNonNetworkRoot("\\\\server\\share\\game")).toThrow(SandboxViolationError);
+    expect(() => assertLocalNonNetworkRoot("//server/share/game")).toThrow(SandboxViolationError);
 
     await expect(resolveWorkspacePath(root, "../secret.txt")).rejects.toThrow(SandboxViolationError);
     await expect(resolveWorkspacePath(root, "assets/%2e%2e/secret.txt")).rejects.toThrow(SandboxViolationError);
     await expect(resolveWorkspacePath(root, ".git/config")).rejects.toThrow(SandboxViolationError);
     await expect(resolveWorkspacePath(root, ".GIT/config")).rejects.toThrow(SandboxViolationError);
     await expect(resolveWorkspacePath(root, ".PressMake/ledger.db")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, ".PressMake./ledger.sqlite")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, "NUL.txt")).rejects.toThrow(SandboxViolationError);
+    await expect(resolveWorkspacePath(root, "foo.")).rejects.toThrow(SandboxViolationError);
     await expect(resolveWorkspacePath(root, "NODE_MODULES/pkg/index.js")).rejects.toThrow(SandboxViolationError);
 
     await expect(ops.readText("git-alias/config")).rejects.toThrow(SandboxViolationError);
@@ -1085,7 +1093,11 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       const proc = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
         stdio: "pipe",
       });
-      expect(proc.signal).toBe("SIGKILL");
+      if (process.platform === "win32") {
+        expect(proc.status).not.toBe(0);
+      } else {
+        expect(proc.signal).toBe("SIGKILL");
+      }
     };
 
     const makeRecoveryOrch = () =>
@@ -1525,5 +1537,90 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     expect(reSubmitted).toBe(0);
     expect(recovered.status).toBe("ready");
     expect(recovered.localState).toBe("persisted");
+
+    // Stage 1.5 M0: Local image import + adoption writes `source: "user-upload"` (NOT `"generated"` or stale MIT!)
+    const { importLocalCandidateAsset } = await import("./index.js");
+    const uploadWs = path.join(tempRoot, "ws-upload");
+    await engine.scaffold(uploadWs, "sunlit-cove", "UploadCheck");
+    await mkdir(path.join(uploadWs, "src"), { recursive: true });
+    await writeFile(
+      path.join(uploadWs, "src/assets.manifest.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        slots: [
+          {
+            slotId: "hero-boat",
+            kind: "sprite",
+            label: "Boat",
+            adoptedHash: sha256Hex("init"),
+            adoptedPath: "assets/boat.png",
+            expectedWidth: 64,
+            expectedHeight: 64,
+            maxAspectDelta: 0.15,
+            provenance: { source: "procedural", license: "MIT" },
+          },
+        ],
+      }),
+    );
+    const localPng = makeRealValidPng(64, 64);
+    const localCand = await importLocalCandidateAsset({
+      projectId: proj.projectId,
+      slotId: "hero-boat",
+      bytes: localPng,
+      ledger,
+      store,
+    });
+    const adoptedLocal = await adoptCandidateIntoSlot({
+      projectId: proj.projectId,
+      workspaceDir: uploadWs,
+      slotId: "hero-boat",
+      candidate: localCand,
+    });
+    const heroSlotAfter = adoptedLocal.manifest.slots.find((s) => s.slotId === "hero-boat")!;
+    expect(heroSlotAfter.provenance.source).toBe("user-upload");
+    expect(heroSlotAfter.provenance.license).toBe("user-supplied");
+    expect(heroSlotAfter.provenance.provider).toBeUndefined();
+
+    // Stage 1.5 M0: Pre-commit AbortSignal cancellation records status='cancelled' (NOT 'failed')!
+    const abortCtrl = new AbortController();
+    const cancelOrch = new TurnOrchestrator({
+      project: proj,
+      workspaceDir: ws,
+      ledger,
+      store,
+      engine,
+      session: makeFakeSession(),
+      playtest: {
+        suiteVersion: "1.0.0",
+        async run({ signal }) {
+          abortCtrl.abort();
+          if (signal?.aborted) {
+            const e = new Error("Playtest cancelled by AbortSignal");
+            e.name = "AbortError";
+            throw e;
+          }
+          return makeEvidence(sha256Hex("unused"), true, "1.0.0");
+        },
+      },
+    });
+    const pCancel = ledger.getProject(proj.projectId)!.pointers;
+    const cancelRes = await cancelOrch.execute(
+      {
+        commandId: "cmd-m0-cancel",
+        projectId: proj.projectId,
+        expectedRevision: pCancel.previewRev!,
+        expectedCasVersion: pCancel.casVersion,
+        workerEpoch: pCancel.workerEpoch,
+        kind: "edit",
+        prompt: "Cancelled edit before commit",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        createdAt: "2026-11-28T03:03:00.000Z",
+      },
+      undefined,
+      { signal: abortCtrl.signal },
+    );
+    expect(cancelRes.committed).toBe(false);
+    expect(cancelRes.errorCode).toBe("TURN_CANCELLED");
+    expect(ledger.getAttemptByCommandId("cmd-m0-cancel")?.status).toBe("cancelled");
   });
 });

@@ -111,6 +111,24 @@ importers:
         specifier: ^3.24.2
         version: 3.25.76
 
+  packages/studio-host:
+    dependencies:
+      '@pressmake/core':
+        specifier: workspace:*
+        version: link:../core
+      '@pressmake/engine-phaser-2d':
+        specifier: workspace:*
+        version: link:../engines/phaser-2d
+      '@pressmake/playtest':
+        specifier: workspace:*
+        version: link:../playtest
+      '@pressmake/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+
 packages:
 
   '@anthropic-ai/sdk@0.129.0':

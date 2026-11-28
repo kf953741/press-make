@@ -19,6 +19,7 @@ import {
 } from "@pressmake/protocol/node";
 import {
   SandboxViolationError,
+  assertLocalNonNetworkRoot,
   clearTrackedWorkspaceFiles,
   createRestrictedWorkspaceOps,
   isForbiddenWorkspaceSegment,
@@ -69,6 +70,12 @@ const UNSUPPORTED_DIR_FSYNC_CODES = new Set([
 ]);
 
 async function syncDir(dirPath: string): Promise<void> {
+  // Windows NTFS FlushFileBuffers does not support read-only directory handles opened via libuv.
+  // On win32, individual file fsync + atomic same-volume rename + startup reference verification
+  // provide process-crash safety; on POSIX (macOS/Linux) NEVER swallow EPERM/EACCES/EIO!
+  if (process.platform === "win32") {
+    return;
+  }
   try {
     const fh = await open(dirPath, fsConstants.O_RDONLY);
     try {
@@ -95,6 +102,27 @@ async function syncDirTree(rootDir: string): Promise<void> {
   await syncDir(rootDir);
 }
 
+async function renameWithWindowsBackoff(src: string, dest: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? 5 : 1;
+  let delayMs = 20;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const retryable =
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+      delayMs *= 2;
+    }
+  }
+}
+
 async function writeFileDurable(filePath: string, data: Uint8Array | string): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true });
   const fh = await open(filePath, "w");
@@ -112,7 +140,7 @@ async function writeFileAtomicDurable(filePath: string, data: Uint8Array | strin
   const tmp = path.join(dir, `.tmp-${randomUUID()}`);
   try {
     await writeFileDurable(tmp, data);
-    await rename(tmp, filePath);
+    await renameWithWindowsBackoff(tmp, filePath);
     await syncDir(dir);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
@@ -175,6 +203,7 @@ export class LocalCasStore {
   readonly locksDir: string;
 
   constructor(readonly storeRoot: string) {
+    assertLocalNonNetworkRoot(storeRoot);
     this.sourcesDir = path.join(storeRoot, "sources");
     this.artifactsDir = path.join(storeRoot, "artifacts");
     this.evidenceDir = path.join(storeRoot, "evidence");
@@ -275,14 +304,35 @@ export class LocalCasStore {
       );
       await syncDirTree(tmpDir);
 
-      try {
-        await rename(tmpDir, destDir);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM") {
-          await rm(tmpDir, { recursive: true, force: true });
-          await this.verifySealedSource(sourceRev);
-        } else {
+      const maxPublishAttempts = process.platform === "win32" ? 5 : 1;
+      let publishDelayMs = 25;
+      for (let attempt = 1; attempt <= maxPublishAttempts; attempt++) {
+        try {
+          await rename(tmpDir, destDir);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (
+            (code === "EEXIST" ||
+              code === "ENOTEMPTY" ||
+              code === "EPERM" ||
+              code === "EACCES" ||
+              code === "EBUSY") &&
+            (await this.exists(destDir))
+          ) {
+            await rm(tmpDir, { recursive: true, force: true });
+            await this.verifySealedSource(sourceRev);
+            break;
+          }
+          const retryableWinLock =
+            process.platform === "win32" &&
+            (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+            attempt < maxPublishAttempts;
+          if (retryableWinLock) {
+            await new Promise((r) => setTimeout(r, publishDelayMs));
+            publishDelayMs *= 2;
+            continue;
+          }
           throw err;
         }
       }
@@ -505,14 +555,35 @@ export class LocalCasStore {
       );
       await syncDirTree(tmpDir);
 
-      try {
-        await rename(tmpDir, sealedDir);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM") {
-          await rm(tmpDir, { recursive: true, force: true });
-          await this.verifySealedArtifact(artifactDigestHex);
-        } else {
+      const maxPublishAttempts = process.platform === "win32" ? 5 : 1;
+      let publishDelayMs = 25;
+      for (let attempt = 1; attempt <= maxPublishAttempts; attempt++) {
+        try {
+          await rename(tmpDir, sealedDir);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (
+            (code === "EEXIST" ||
+              code === "ENOTEMPTY" ||
+              code === "EPERM" ||
+              code === "EACCES" ||
+              code === "EBUSY") &&
+            (await this.exists(sealedDir))
+          ) {
+            await rm(tmpDir, { recursive: true, force: true });
+            await this.verifySealedArtifact(artifactDigestHex);
+            break;
+          }
+          const retryableWinLock =
+            process.platform === "win32" &&
+            (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+            attempt < maxPublishAttempts;
+          if (retryableWinLock) {
+            await new Promise((r) => setTimeout(r, publishDelayMs));
+            publishDelayMs *= 2;
+            continue;
+          }
           throw err;
         }
       }

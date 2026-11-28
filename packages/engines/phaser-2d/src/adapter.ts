@@ -19,10 +19,20 @@ import {
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 
-const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TEMPLATES_DIR = path.join(PKG_ROOT, "templates");
-const SKILLS_DIR = path.join(PKG_ROOT, "skills");
-const ENGINE_NODE_MODULES = path.join(PKG_ROOT, "node_modules");
+const RAW_PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+/** When running inside packaged Electron ASAR, prefer unpacked resources for templates, skills & phaser. */
+const PKG_ROOT = RAW_PKG_ROOT.includes("app.asar") && !RAW_PKG_ROOT.includes("app.asar.unpacked")
+  ? RAW_PKG_ROOT.replace("app.asar", "app.asar.unpacked")
+  : RAW_PKG_ROOT;
+const DEFAULT_TEMPLATES_DIR = path.join(PKG_ROOT, "templates");
+const DEFAULT_SKILLS_DIR = path.join(PKG_ROOT, "skills");
+const DEFAULT_ENGINE_NODE_MODULES = path.join(PKG_ROOT, "node_modules");
+
+export interface Phaser2DEngineOptions {
+  templatesDir?: string;
+  skillsDir?: string;
+  nodeModulesDir?: string;
+}
 
 const ALLOWED_SKELETONS = new Set(["sunlit-cove"]);
 const ALLOWED_ENGINE_PACKAGES = new Set(["phaser"]);
@@ -78,6 +88,8 @@ const MIME_MAP: Record<string, string> = {
 function createConstrainedResolverPlugin(
   canonicalSourceRoot: string,
   canonicalPhaserRoot: string,
+  engineNodeModulesDir: string,
+  resolveBaseDir: string,
   immutableSourceFiles?: ReadonlyMap<string, Buffer>,
 ): esbuild.Plugin {
   return {
@@ -106,7 +118,7 @@ function createConstrainedResolverPlugin(
             const resolved = await resolveExistingModulePath(candidate, canonicalPhaserRoot, false);
             return { path: resolved };
           }
-          const realEngineNm = await realpath(ENGINE_NODE_MODULES);
+          const realEngineNm = await realpath(engineNodeModulesDir);
           const result = await build.resolve(args.path, {
             resolveDir: args.resolveDir,
             kind: args.kind,
@@ -166,9 +178,9 @@ function createConstrainedResolverPlugin(
           };
         }
 
-        // Resolve whitelisted package strictly from fixed ENGINE_NODE_MODULES (not workspace!)
+        // Resolve whitelisted package strictly from fixed engine node_modules (not workspace!)
         const result = await build.resolve(args.path, {
-          resolveDir: PKG_ROOT,
+          resolveDir: resolveBaseDir,
           kind: args.kind,
           pluginData: { __pmInternalResolve: true },
         });
@@ -214,6 +226,17 @@ function createConstrainedResolverPlugin(
 export class Phaser2DEngineAdapter implements EngineAdapter {
   readonly id = "phaser-2d" as const;
   readonly displayName = "Phaser 2D";
+  private readonly templatesRoot: string;
+  private readonly skillsRoot: string;
+  private readonly engineNodeModules: string;
+  private readonly resolveBaseDir: string;
+
+  constructor(options?: Phaser2DEngineOptions) {
+    this.templatesRoot = options?.templatesDir ?? DEFAULT_TEMPLATES_DIR;
+    this.skillsRoot = options?.skillsDir ?? DEFAULT_SKILLS_DIR;
+    this.engineNodeModules = options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES;
+    this.resolveBaseDir = path.dirname(this.engineNodeModules);
+  }
 
   async detectEnvironment(): Promise<EngineEnvironmentStatus> {
     return {
@@ -224,7 +247,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
   }
 
   skillsDir(): string {
-    return SKILLS_DIR;
+    return this.skillsRoot;
   }
 
   async scaffold(
@@ -240,7 +263,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       );
     }
 
-    const templateRoot = path.join(TEMPLATES_DIR, resolvedSkeleton);
+    const templateRoot = path.join(this.templatesRoot, resolvedSkeleton);
     const resolvedTarget = path.resolve(targetDir);
 
     // Reject symlinks on ALL existing ancestors up to root & refuse non-empty conflicting target dirs!
@@ -328,19 +351,26 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
 
     try {
       const canonicalRoot = await realpath(workspaceDir);
-      const canonicalPhaser = await realpath(path.join(ENGINE_NODE_MODULES, "phaser"));
-      await runWithTimeout(
-        () =>
-          esbuild.build({
-            entryPoints: [path.join(canonicalRoot, "src/main.ts")],
-            bundle: true,
-            write: false,
-            format: "esm",
-            platform: "browser",
-            target: ["es2022"],
-            plugins: [createConstrainedResolverPlugin(canonicalRoot, canonicalPhaser)],
-            logLevel: "silent",
-          }),
+      const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
+      await runEsbuildCancellable(
+        {
+          absWorkingDir: canonicalRoot,
+          entryPoints: [path.join(canonicalRoot, "src/main.ts")],
+          bundle: true,
+          write: false,
+          format: "esm",
+          platform: "browser",
+          target: ["es2022"],
+          plugins: [
+            createConstrainedResolverPlugin(
+              canonicalRoot,
+              canonicalPhaser,
+              this.engineNodeModules,
+              this.resolveBaseDir,
+            ),
+          ],
+          logLevel: "silent",
+        },
         limits,
       );
     } catch (err) {
@@ -379,7 +409,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     await mkdir(assetsOut, { recursive: true });
 
     const canonicalStaging = await realpath(stagingDir);
-    const canonicalPhaser = await realpath(path.join(ENGINE_NODE_MODULES, "phaser"));
+    const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
 
     // P0-3: Read ALL tracked staging files ONCE into an immutable in-memory snapshot and compute
     // `builtFromSourceRev` from THESE EXACT BYTES so transient mid-build disk tampering CANNOT
@@ -417,33 +447,36 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
 
     const warnings: string[] = [];
 
-    const result = await runWithTimeout(
-      () =>
-        esbuild.build({
-          entryPoints: [path.join(canonicalStaging, "src/main.ts")],
-          outfile: path.join(assetsOut, "main.js"),
-          bundle: true,
-          minify: true,
-          metafile: true,
-          format: "esm",
-          platform: "browser",
-          target: ["es2022"],
-          plugins: [
-            createConstrainedResolverPlugin(
-              canonicalStaging,
-              canonicalPhaser,
-              immutableSourceFiles,
-            ),
-          ],
-          logLevel: "silent",
-        }),
+    const result = await runEsbuildCancellable(
+      {
+        absWorkingDir: canonicalStaging,
+        entryPoints: [path.join(canonicalStaging, "src/main.ts")],
+        outfile: path.join(assetsOut, "main.js"),
+        bundle: true,
+        minify: true,
+        metafile: true,
+        format: "esm",
+        platform: "browser",
+        target: ["es2022"],
+        plugins: [
+          createConstrainedResolverPlugin(
+            canonicalStaging,
+            canonicalPhaser,
+            this.engineNodeModules,
+            this.resolveBaseDir,
+            immutableSourceFiles,
+          ),
+        ],
+        logLevel: "silent",
+      },
       limits,
     );
 
     if (result.metafile) {
       for (const inputKey of Object.keys(result.metafile.inputs)) {
         if (inputKey.startsWith("pressmake-immutable-src:")) continue;
-        const realInput = await realpath(path.resolve(inputKey));
+        // Resolve strictly against fixed `absWorkingDir` (`canonicalStaging`), NEVER ambient `process.cwd()`!
+        const realInput = await realpath(path.resolve(canonicalStaging, inputKey));
         if (!isInsideDir(realInput, canonicalStaging) && !isInsideDir(realInput, canonicalPhaser)) {
           throw new Error(`esbuild read unauthorized input outside sealed root: ${inputKey}`);
         }
@@ -732,32 +765,64 @@ async function listRelativeFilesNoSymlinks(rootDir: string): Promise<string[]> {
   return out.sort();
 }
 
-async function runWithTimeout<T>(fn: () => Promise<T>, limits: RunLimits): Promise<T> {
+/**
+ * Runs esbuild via `esbuild.context()` so timeout or `AbortSignal` genuinely cancels the
+ * in-flight build and awaits `ctx.dispose()` BEFORE caller cleans up staging files (critical on Windows!).
+ */
+async function runEsbuildCancellable(
+  options: esbuild.BuildOptions,
+  limits: RunLimits,
+): Promise<esbuild.BuildResult> {
   if (limits.signal?.aborted) {
-    throw new Error("Build cancelled before start");
+    const err = new Error("Build cancelled before start");
+    err.name = "AbortError";
+    throw err;
   }
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Operation timed out after ${limits.timeoutMs}ms`));
-    }, limits.timeoutMs);
 
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Build cancelled by AbortSignal"));
-    };
-    limits.signal?.addEventListener("abort", onAbort, { once: true });
+  const ctx = await esbuild.context(options);
+  let cancelled = false;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-    fn().then(
-      (value) => {
-        clearTimeout(timer);
-        limits.signal?.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        limits.signal?.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
+  const cancelNow = () => {
+    void ctx.cancel().catch(() => {});
+  };
+
+  const onAbort = () => {
+    cancelled = true;
+    cancelNow();
+  };
+
+  limits.signal?.addEventListener("abort", onAbort, { once: true });
+  timer = setTimeout(() => {
+    timedOut = true;
+    cancelNow();
+  }, limits.timeoutMs);
+
+  try {
+    const result = await ctx.rebuild();
+    if (cancelled) {
+      const err = new Error("Build cancelled by AbortSignal");
+      err.name = "AbortError";
+      throw err;
+    }
+    if (timedOut) {
+      throw new Error(`Operation timed out after ${limits.timeoutMs}ms`);
+    }
+    return result;
+  } catch (err) {
+    if (cancelled) {
+      const abortErr = new Error("Build cancelled by AbortSignal");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    if (timedOut) {
+      throw new Error(`Operation timed out after ${limits.timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    limits.signal?.removeEventListener("abort", onAbort);
+    await ctx.dispose().catch(() => {});
+  }
 }

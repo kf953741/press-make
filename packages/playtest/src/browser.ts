@@ -32,17 +32,25 @@ async function scanPlaywrightCache(cacheDir: string): Promise<string | null> {
     .filter((e) => /^chromium_headless_shell-\d+$/.test(e))
     .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
 
-  const macArmCandidates = (dir: string) => [
+  const platformCandidates = (dir: string) => [
+    // macOS
     path.join(cacheDir, dir, "chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+    path.join(cacheDir, dir, "chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
     path.join(cacheDir, dir, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
     path.join(cacheDir, dir, "chrome-headless-shell-mac-arm64", "chrome-headless-shell"),
     path.join(cacheDir, dir, "chrome-headless-shell-mac-x64", "chrome-headless-shell"),
+    // Windows
+    path.join(cacheDir, dir, "chrome-win64", "chrome.exe"),
+    path.join(cacheDir, dir, "chrome-win", "chrome.exe"),
+    path.join(cacheDir, dir, "chrome-headless-shell-win64", "chrome-headless-shell.exe"),
+    path.join(cacheDir, dir, "chrome-headless-shell-win32", "chrome-headless-shell.exe"),
+    // Linux
     path.join(cacheDir, dir, "chrome-linux", "chrome"),
     path.join(cacheDir, dir, "chrome-headless-shell-linux64", "chrome-headless-shell"),
   ];
 
   for (const dir of [...fullChromiumDirs, ...headlessDirs]) {
-    for (const candidate of macArmCandidates(dir)) {
+    for (const candidate of platformCandidates(dir)) {
       if (await isExecutable(candidate)) {
         return candidate;
       }
@@ -52,11 +60,11 @@ async function scanPlaywrightCache(cacheDir: string): Promise<string | null> {
 }
 
 /**
- * Resolves a local Chromium binary with zero cloud dependency:
+ * Resolves a local Chromium binary with zero cloud dependency across macOS, Windows & Linux:
  * 1) Explicit path / `PRESSMAKE_CHROMIUM_PATH`
  * 2) `playwright-core`'s bundled `chromium.executablePath()`
  * 3) Local `ms-playwright` cache (`chromium-*` or `chromium_headless_shell-*`)
- * 4) System Google Chrome / Chromium installation
+ * 4) System Chrome / Chromium / Edge fallback (dev & Windows arm64 fallback)
  */
 export async function resolveChromiumBinary(
   explicitPath?: string,
@@ -75,10 +83,16 @@ export async function resolveChromiumBinary(
     // Fallback to cache scan
   }
 
-  const cacheDirs = [
+  const cacheDirs: string[] = [
     path.join(os.homedir(), "Library", "Caches", "ms-playwright"),
     path.join(os.homedir(), ".cache", "ms-playwright"),
   ];
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.PLAYWRIGHT_BROWSERS_PATH !== "0") {
+    cacheDirs.unshift(process.env.PLAYWRIGHT_BROWSERS_PATH);
+  }
+  if (process.env.LOCALAPPDATA) {
+    cacheDirs.push(path.join(process.env.LOCALAPPDATA, "ms-playwright"));
+  }
   for (const dir of cacheDirs) {
     const found = await scanPlaywrightCache(dir);
     if (found) {
@@ -86,13 +100,36 @@ export async function resolveChromiumBinary(
     }
   }
 
-  const systemCandidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ];
+  const systemCandidates: string[] =
+    process.platform === "win32"
+      ? [
+          ...(process.env.PROGRAMFILES
+            ? [
+                path.join(process.env.PROGRAMFILES, "Google", "Chrome", "Application", "chrome.exe"),
+                path.join(process.env.PROGRAMFILES, "Microsoft", "Edge", "Application", "msedge.exe"),
+              ]
+            : []),
+          ...(process.env["PROGRAMFILES(X86)"]
+            ? [
+                path.join(process.env["PROGRAMFILES(X86)"], "Google", "Chrome", "Application", "chrome.exe"),
+                path.join(process.env["PROGRAMFILES(X86)"], "Microsoft", "Edge", "Application", "msedge.exe"),
+              ]
+            : []),
+          ...(process.env.LOCALAPPDATA
+            ? [
+                path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe"),
+                path.join(process.env.LOCALAPPDATA, "Microsoft", "Edge", "Application", "msedge.exe"),
+              ]
+            : []),
+        ]
+      : [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Chromium.app/Contents/MacOS/Chromium",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+          "/usr/bin/google-chrome",
+        ];
+
   for (const sysPath of systemCandidates) {
     if (await isExecutable(sysPath)) {
       return { executablePath: sysPath, source: "system-chrome" };
