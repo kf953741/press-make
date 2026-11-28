@@ -330,24 +330,45 @@ export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
     }
   };
 
+  const parseSrcsetUrls = (raw: string): string[] => {
+    const urls: string[] = [];
+    let i = 0;
+    const n = raw.length;
+    while (i < n) {
+      while (i < n && (raw[i] === "," || /\s/.test(raw[i]!))) i++;
+      if (i >= n) break;
+      const start = i;
+      if (raw.slice(i, i + 5).toLowerCase() === "data:") {
+        while (i < n && !/\s/.test(raw[i]!)) i++;
+        urls.push(raw.slice(start, i));
+        while (i < n && raw[i] !== ",") i++;
+      } else {
+        while (i < n && raw[i] !== "," && !/\s/.test(raw[i]!)) i++;
+        urls.push(raw.slice(start, i));
+        while (i < n && raw[i] !== ",") i++;
+      }
+      if (i < n && raw[i] === ",") i++;
+    }
+    return urls;
+  };
+
   const scanHtml = (htmlRaw: string, fromEntry: string) => {
     const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, "");
-    // Quoted & unquoted src / href / poster / data attributes
     const attrRe =
       /\b(?:src|href|poster|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
     for (const m of html.matchAll(attrRe)) {
       validateRef(m[1] ?? m[2] ?? m[3] ?? "", fromEntry, "html attribute");
     }
-    // srcset attribute lists (quoted or unquoted single-url)
     const srcsetRe = /\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
     for (const m of html.matchAll(srcsetRe)) {
-      const list = (m[1] ?? m[2] ?? m[3] ?? "").split(",");
-      for (const candidate of list) {
-        const urlPart = candidate.trim().split(/\s+/)[0] ?? "";
+      for (const urlPart of parseSrcsetUrls(m[1] ?? m[2] ?? m[3] ?? "")) {
         if (urlPart) validateRef(urlPart, fromEntry, "html srcset");
       }
     }
-    // Inline <style> blocks
+    const inlineStyleAttrRe = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    for (const m of html.matchAll(inlineStyleAttrRe)) {
+      scanCss(m[1] ?? m[2] ?? "", fromEntry);
+    }
     const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
     for (const m of html.matchAll(styleRe)) {
       scanCss(m[1] ?? "", fromEntry);
@@ -361,11 +382,15 @@ export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
     } else if (lower.endsWith(".css")) {
       scanCss(data.toString("utf8"), entryPath);
     } else if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
-      // Check manifest-embedded runtime asset paths (`adoptedPath: "assets/..."`) resolve inside the ZIP!
       const jsText = data.toString("utf8");
       const adoptedRe = /["']?adoptedPath["']?\s*:\s*["']([^"']+)["']/g;
       for (const m of jsText.matchAll(adoptedRe)) {
         validateRef(m[1] ?? "", "index.html", "js adoptedPath");
+      }
+      const staticAssetRe =
+        /["'`](\.\/assets\/[A-Za-z0-9._/-]+\.(?:png|jpg|jpeg|webp|svg|gif|ogg|mp3|wav|json|css|js))["'`]/gi;
+      for (const m of jsText.matchAll(staticAssetRe)) {
+        validateRef(m[1] ?? "", "index.html", "js static asset");
       }
     }
   }

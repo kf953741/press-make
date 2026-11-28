@@ -29,6 +29,7 @@ export class SingleStageController {
   private currentPreview: PreviewSessionInfo | null = null;
   private mountSeq = 0;
   private abState: AbCompareState | null = null;
+  private pendingUnload: Promise<boolean> | null = null;
 
   getCurrentPreview(): PreviewSessionInfo | null {
     return this.currentPreview;
@@ -61,16 +62,22 @@ export class SingleStageController {
   }
 
   private unloadIframeToBlank(iframe: HTMLIFrameElement): Promise<boolean> {
+    if (this.pendingUnload) {
+      return this.pendingUnload;
+    }
     if (!iframe.src || iframe.src === "about:blank") {
       return Promise.resolve(true);
     }
-    return new Promise<boolean>((resolve) => {
+    const p = new Promise<boolean>((resolve) => {
       let settled = false;
       const finish = (ok: boolean) => {
         if (settled) return;
         settled = true;
         iframe.removeEventListener("load", onLoad);
         clearTimeout(unloadTimer);
+        if (this.pendingUnload === p) {
+          this.pendingUnload = null;
+        }
         resolve(ok);
       };
       const onLoad = () => finish(true);
@@ -78,6 +85,8 @@ export class SingleStageController {
       iframe.addEventListener("load", onLoad, { once: true });
       iframe.src = "about:blank";
     });
+    this.pendingUnload = p;
+    return p;
   }
 
   async mount(

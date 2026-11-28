@@ -894,6 +894,30 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       ]);
       expect(() => verifyItchHtml5Zip(missingAdoptedJsZip)).toThrow(/missing or wrong-case/i);
 
+      // P1-6 round 2 regressions: inline style="..." missing asset, JS static `./assets/...` literal missing, valid `data:` srcset accepted!
+      const inlineStyleMissingZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from('<!doctype html><div style="background-image:url(./assets/missing.png)"></div>', "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(inlineStyleMissingZip)).toThrow(/missing or wrong-case/i);
+
+      const jsStaticMissingZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from('<!doctype html><script src="./assets/main.js"></script>', "utf8") },
+        { path: "assets/main.js", data: Buffer.from('const img = "./assets/missing-sprite.png";', "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(jsStaticMissingZip)).toThrow(/missing or wrong-case/i);
+
+      const dataSrcsetValidZip = buildDeterministicZip([
+        {
+          path: "index.html",
+          data: Buffer.from(
+            '<!doctype html><img srcset="data:image/png;base64,iVBORw0KGgo= 1x, ./assets/a.png 2x">',
+            "utf8",
+          ),
+        },
+        { path: "assets/a.png", data: Buffer.from("x", "utf8") },
+      ]);
+      expect(verifyItchHtml5Zip(dataSrcsetValidZip).referencedLocalAssets).toContain("assets/a.png");
+
       // P1-2 regression: opening an invalid/empty directory MUST preserve the currently active project & preview!
       const emptyDir = path.join(tmpRoot, "not-a-project");
       await mkdir(emptyDir, { recursive: true });

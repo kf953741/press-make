@@ -247,8 +247,17 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
       };
       if (disposed) return;
 
+      let readyAnnounced = false;
+      let readyTimer: number | undefined;
+      const clearReadyTimer = () => {
+        if (readyTimer !== undefined) {
+          window.clearTimeout(readyTimer);
+          readyTimer = undefined;
+        }
+      };
+
       messageListener = (ev: MessageEvent) => {
-        if (disposed || activePort) return;
+        if (disposed || readyAnnounced) return;
         const ok = validateBridgeHandshake({
           meta,
           origin: ev.origin,
@@ -258,12 +267,11 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         });
         if (!ok) return;
 
+        // If a slow boot superseded an earlier waiting handshake port, cleanly replace it instead of locking out retries!
+        clearReadyTimer();
+        stopPort();
         const port = ev.ports[0]!;
         activePort = port;
-        if (messageListener) {
-          window.removeEventListener("message", messageListener);
-          messageListener = null;
-        }
 
         port.onmessage = (portEv: MessageEvent) => {
           const msg = portEv.data as Record<string, unknown> | null;
@@ -357,8 +365,14 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         const announceReady = () => {
           if (disposed || activePort !== port) return;
           if (deps.isReady && !deps.isReady()) {
-            window.setTimeout(announceReady, 30);
+            readyTimer = window.setTimeout(announceReady, 30);
             return;
+          }
+          readyTimer = undefined;
+          readyAnnounced = true;
+          if (messageListener) {
+            window.removeEventListener("message", messageListener);
+            messageListener = null;
           }
           port.postMessage({
             type: "pm:bridge:ready",

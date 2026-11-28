@@ -149,31 +149,41 @@ export function registerDesktopIpc(params: {
     setPreviewOrigin(null);
   };
 
-  const switchProject = async (generation: number, load: () => Promise<StudioProjectSnapshot>) => {
-    if (generation < lifecycleGeneration) throw new Error("Project operation was superseded");
-    lifecycleGeneration = generation;
-    const prevProject = activeProject;
-    const prevOrigin = activePreviewOrigin;
-    activeProject = null;
-    clearPreview();
-    try {
-      const snap = await load();
-      if (generation !== lifecycleGeneration) throw new Error("Project operation was superseded");
-      authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
-      activeProject = snap;
-      return snap;
-    } catch (err) {
-      // If pre-validation rejected the candidate before closing the previous project, restore Main's session mirror!
-      if (generation === lifecycleGeneration && prevProject) {
+  let lifecycleQueue: Promise<unknown> = Promise.resolve();
+
+  const runLifecycleSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = lifecycleQueue.then(fn, fn);
+    lifecycleQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const switchProject = (generation: number, load: () => Promise<StudioProjectSnapshot>) =>
+    runLifecycleSerialized(async () => {
+      if (generation < lifecycleGeneration) throw new Error("Project operation was superseded");
+      lifecycleGeneration = generation;
+      const prevOrigin = activePreviewOrigin;
+      activeProject = null;
+      clearPreview();
+      try {
+        const snap = await load();
+        authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
+        activeProject = snap;
+        return snap;
+      } catch (err) {
         const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
-        if (stillOpen && stillOpen.projectSessionId === prevProject.projectSessionId) {
+        if (stillOpen) {
           activeProject = stillOpen;
           setPreviewOrigin(stillOpen.preview?.origin ?? prevOrigin);
+        } else {
+          activeProject = null;
+          clearPreview();
         }
+        throw err;
       }
-      throw err;
-    }
-  };
+    });
 
   const currentSessionFor = (req: { projectId: string; projectSessionId?: string | undefined }): string => {
     if (!activeProject || activeProject.project.projectId !== req.projectId) {
@@ -291,12 +301,14 @@ export function registerDesktopIpc(params: {
     return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("openProject", req));
   });
 
-  handle(IPC_CHANNELS.closeProject, async () => {
-    lifecycleGeneration = ++projectRequestSequence;
-    activeProject = null;
-    clearPreview();
-    return params.worker.call("closeProject");
-  });
+  handle(IPC_CHANNELS.closeProject, () =>
+    runLifecycleSerialized(async () => {
+      lifecycleGeneration = ++projectRequestSequence;
+      activeProject = null;
+      clearPreview();
+      return params.worker.call("closeProject");
+    }),
+  );
 
   handle(IPC_CHANNELS.ensureV1Bootstrapped, (_ev, rawReq) => {
     const req = EnsureV1BootstrappedRequestSchema.parse(rawReq);
@@ -358,10 +370,14 @@ export function registerDesktopIpc(params: {
       projectId,
       projectSessionId: parsed.projectSessionId,
     });
+    if (!parsed.turnToken) {
+      throw new Error(`Missing required turnToken for cancelling turn on "${projectId}"`);
+    }
     return params.worker.call("cancelActiveTurn", {
       ...parsed,
       projectId,
       projectSessionId,
+      turnToken: parsed.turnToken,
     });
   });
 

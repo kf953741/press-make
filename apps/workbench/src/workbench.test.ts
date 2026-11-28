@@ -112,21 +112,28 @@ describe("@pressmake/workbench — DPI coordinate mapping, IME safety & MessageC
             port.postMessage({
               type: "pm:bridge:picked",
               reqId: msg.reqId,
+              normX: msg.normX,
+              normY: msg.normY,
               object: {
                 objectId: "hero-sailboat",
                 label: "主角帆船",
                 kind: "player",
-                worldX: 520,
-                worldY: 2200,
                 screenBounds: { x: 0.46, y: 0.65, w: 0.08, h: 0.1 },
               },
             });
           } else if (msg.type === "pm:bridge:restart") {
-            port.postMessage({
-              type: "pm:bridge:restarted",
-              reqId: msg.reqId,
-              seed: msg.seed ?? 42,
-            });
+            port.postMessage(
+              msg.seed === -999
+                ? { type: "pm:bridge:restarted", reqId: msg.reqId }
+                : {
+                    type: "pm:bridge:restarted",
+                    reqId: msg.reqId,
+                    seed: msg.seed ?? 42,
+                    sceneId: "cove-main",
+                    phase: "playing",
+                    tick: 0,
+                  },
+            );
           } else if (msg.type === "pm:bridge:teardown") {
             port.postMessage({ type: "pm:bridge:torn_down", reqId: msg.reqId });
             port.close();
@@ -137,9 +144,9 @@ describe("@pressmake/workbench — DPI coordinate mapping, IME safety & MessageC
           type: "pm:bridge:ready",
           protocolVersion: 1,
           nonce: validNonce,
-          sceneId: "harbor",
+          sceneId: "cove-main",
           seed: 42,
-          phase: "title",
+          phase: "menu",
           tuning: { turnRate: 3.1, boostMultiplier: 1.65 },
         });
       },
@@ -156,7 +163,7 @@ describe("@pressmake/workbench — DPI coordinate mapping, IME safety & MessageC
     expect(wrongRes.mode).toBe("legacy");
     expect(client.getMode()).toBe("legacy");
 
-    // 2. Valid nonce connects cleanly & executes RPCs
+    // 2. Valid nonce connects cleanly & executes RPCs with strict response validation
     const okRes = await client.connect({
       targetWindow: fakeIframeWindow,
       targetOrigin: expectedOrigin,
@@ -173,10 +180,14 @@ describe("@pressmake/workbench — DPI coordinate mapping, IME safety & MessageC
     const picked = await client.pick(0.5, 0.7);
     expect(picked?.objectId).toBe("hero-sailboat");
 
-    const restarted = await client.restart(42, true);
-    expect(restarted).toBe(true);
+    expect(await client.restart(42, true)).toBe(true);
+    // P1-5 regression: incomplete `restarted` reply missing seed/sceneId/phase/tick MUST return false!
+    expect(await client.restart(-999, true)).toBe(false);
 
+    // P1-1 regression: immediate teardown acknowledgement resolves well under the 350ms timeout!
+    const tdStart = Date.now();
     await client.teardown();
+    expect(Date.now() - tdStart).toBeLessThan(150);
     expect(client.getMode()).toBe("disconnected");
 
     // 3. P1-1 regression: a superseded/timed-out stale handshake MUST NOT disconnect a newer active connection!

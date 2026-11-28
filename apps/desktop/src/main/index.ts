@@ -237,6 +237,7 @@ function createWorkbenchWindow(params: {
       webviewTag: false,
       allowRunningInsecureContent: false,
       spellcheck: false,
+      ...(IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE ? { backgroundThrottling: false } : {}),
     },
   });
 
@@ -435,21 +436,28 @@ async function runGpuPathProbeSmoke(params: {
     const gpuProbe = gameFrame
       ? ((await gameFrame.executeJavaScript(`(async () => {
           const c = document.querySelector("canvas");
-          let webgl = false;
-          try {
-            const probeCanvas = document.createElement("canvas");
-            webgl = Boolean(probeCanvas.getContext("webgl2") || probeCanvas.getContext("webgl"));
-          } catch {}
+          const actualCanvasIs2d = Boolean(c && c.getContext && c.getContext("2d"));
           document.getElementById("btn-start")?.click();
-          await new Promise((r) => setTimeout(r, 350));
-          const snap = window.__PRESSMAKE__?.getSnapshot?.();
+          let snap = window.__PRESSMAKE__?.getSnapshot?.();
+          const deadline = Date.now() + 4500;
+          while (Date.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 4)) {
+            await new Promise((r) => setTimeout(r, 80));
+            snap = window.__PRESSMAKE__?.getSnapshot?.();
+          }
           return {
             hasCanvas: Boolean(c && c.width > 0 && c.height > 0),
-            webglAvailable: webgl,
+            actualCanvasIs2d,
+            rendererType: snap?.metrics?.rendererType ?? "unknown",
             phase: snap?.phase ?? null,
             tick: snap?.tick ?? 0,
           };
-        })()`)) as { hasCanvas: boolean; webglAvailable: boolean; phase: string | null; tick: number })
+        })()`)) as {
+          hasCanvas: boolean;
+          actualCanvasIs2d: boolean;
+          rendererType: string;
+          phase: string | null;
+          tick: number;
+        })
       : null;
     await params.win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
     record(
@@ -458,8 +466,10 @@ async function runGpuPathProbeSmoke(params: {
         mounted?.mounted &&
           mounted?.bridge?.mode === "connected" &&
           gpuProbe?.hasCanvas &&
+          gpuProbe.rendererType === "webgl" &&
+          !gpuProbe.actualCanvasIs2d &&
           gpuProbe.phase === "playing" &&
-          gpuProbe.tick > 0,
+          gpuProbe.tick >= 4,
       ),
       JSON.stringify({ mounted: mounted?.bridge?.mode, ...gpuProbe }),
     );
@@ -565,29 +575,40 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(rendererProbe),
     );
 
-    // 3b. M1 Quiet Workbench UI chrome + dark/warm-light native theme toggle & clickable titlebar bounds
+    // 3b. M1 Quiet Workbench UI chrome + dark/warm-light native theme toggle & non-occluded clickable titlebar bounds
     const uiThemeProbe = (await params.win.webContents.executeJavaScript(`(async () => {
       const api = window.__PM_WORKBENCH_TEST__;
       if (!api) return { ok: false, reason: "missing_workbench_hook" };
       const initial = api.getState();
-      const lightRes = await api.setTheme("light");
+      const overlayRect = navigator.windowControlsOverlay?.getTitlebarAreaRect?.();
+      const safeRight =
+        overlayRect && overlayRect.width > 0
+          ? overlayRect.x + overlayRect.width
+          : initial.platform === "win32"
+            ? window.innerWidth - 138
+            : window.innerWidth;
+      // Click real titlebar theme button to verify clickability in safe area!
+      document.getElementById("btn-theme-toggle")?.click();
+      await new Promise((r) => setTimeout(r, 120));
       const lightTheme = api.getState().theme;
       const buttons = ["verBtn", "btn-theme-toggle", "btn-export-zip"].map((id) => {
         const r = document.getElementById(id)?.getBoundingClientRect();
-        return r ? { id, w: r.width, h: r.height, inBounds: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 } : null;
+        return r
+          ? { id, w: r.width, h: r.height, inBounds: r.left >= 0 && r.right <= safeRight && r.top >= 0 }
+          : null;
       });
       return {
         ok: Boolean(document.getElementById("quick-turnRate") && document.getElementById("quick-boostMultiplier")),
         iframeCount: initial.iframeCount,
-        lightOk: Boolean(lightRes?.ok),
         lightTheme,
+        safeRight,
         buttons,
       };
     })()`)) as {
       ok: boolean;
       iframeCount: number;
-      lightOk: boolean;
       lightTheme: string;
+      safeRight: number;
       buttons: Array<{ id: string; w: number; h: number; inBounds: boolean } | null>;
     };
     const nativeLightBg = params.win.getBackgroundColor().toLowerCase();
@@ -599,7 +620,6 @@ async function runPackagedSmokeVerification(params: {
       "quiet_workbench_ui_and_theme_switch",
       uiThemeProbe.ok &&
         uiThemeProbe.iframeCount === 1 &&
-        uiThemeProbe.lightOk &&
         uiThemeProbe.lightTheme === "light" &&
         nativeLightBg === "#efefed" &&
         darkThemeRes?.ok &&
@@ -788,17 +808,20 @@ async function runPackagedSmokeVerification(params: {
       iframeCount: number;
     };
 
-    const realClickMatrix: Array<{ zoom: number; mobile: boolean; ratioOk: boolean; hitId: string | null }> = [];
+    const realClickMatrix: Array<{ zoom: number; mobile: boolean; clearedBefore: boolean; ratioOk: boolean; hitId: string | null }> = [];
     try {
       for (const zoom of [1, 1.25, 1.5]) {
         params.win.webContents.setZoomFactor(zoom);
         for (const mobile of [false, true]) {
-          await params.win.webContents.executeJavaScript(`(async () => {
+          // Strictly clear prior selection & assert null BEFORE sending mouseDown/mouseUp so stale hits can NEVER carry over!
+          const clearedBefore = (await params.win.webContents.executeJavaScript(`(async () => {
             const api = window.__PM_WORKBENCH_TEST__;
+            api.clearSelection();
             api.setMobileAspect(${mobile});
             api.setPickMode(true);
             await new Promise((r) => setTimeout(r, 220));
-          })()`);
+            return api.getState().selectedObject === null;
+          })()`)) as boolean;
           const targetCoords = (await params.win.webContents.executeJavaScript(`(async () => {
             const api = window.__PM_WORKBENCH_TEST__;
             let boat = null;
@@ -818,7 +841,7 @@ async function runPackagedSmokeVerification(params: {
           })()`)) as { ok: boolean; ratioOk: boolean; cssX: number; cssY: number };
 
           let hitId: string | null = null;
-          if (targetCoords.ok) {
+          if (clearedBefore && targetCoords.ok) {
             const dipX = Math.round(targetCoords.cssX * zoom);
             const dipY = Math.round(targetCoords.cssY * zoom);
             params.win.webContents.sendInputEvent({
@@ -835,18 +858,22 @@ async function runPackagedSmokeVerification(params: {
               button: "left",
               clickCount: 1,
             });
-            await new Promise((r) => setTimeout(r, 220));
-            hitId = (await params.win.webContents.executeJavaScript(
-              `window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null`,
-            )) as string | null;
+            const pickDeadline = Date.now() + 1200;
+            while (Date.now() < pickDeadline && !hitId) {
+              await new Promise((r) => setTimeout(r, 60));
+              hitId = (await params.win.webContents.executeJavaScript(
+                `window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null`,
+              )) as string | null;
+            }
           }
-          realClickMatrix.push({ zoom, mobile, ratioOk: targetCoords.ratioOk, hitId });
+          realClickMatrix.push({ zoom, mobile, clearedBefore, ratioOk: targetCoords.ratioOk, hitId });
         }
       }
     } finally {
       params.win.webContents.setZoomFactor(1);
       await params.win.webContents.executeJavaScript(`(() => {
         const api = window.__PM_WORKBENCH_TEST__;
+        api.clearSelection();
         api.setMobileAspect(false);
         api.setPickMode(false);
       })()`);
@@ -862,7 +889,7 @@ async function runPackagedSmokeVerification(params: {
         bridgeSetup.tunedBoost === 2.05 &&
         bridgeSetup.iframeCount === 1 &&
         realClickMatrix.length === 6 &&
-        realClickMatrix.every((c) => c.ratioOk && c.hitId === "hero-sailboat"),
+        realClickMatrix.every((c) => c.clearedBefore && c.ratioOk && c.hitId === "hero-sailboat"),
       JSON.stringify({ ...bridgeSetup, realClickMatrix }),
     );
 
@@ -1170,7 +1197,13 @@ async function runPackagedSmokeVerification(params: {
       show: false,
       width: 1024,
       height: 640,
-      webPreferences: { session: itchSession, sandbox: true, contextIsolation: true, nodeIntegration: false },
+      webPreferences: {
+        session: itchSession,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false,
+      },
     });
     try {
       await itchWin.loadURL(`http://127.0.0.1:${itchParentPort}/host.html`);
@@ -1181,8 +1214,12 @@ async function runPackagedSmokeVerification(params: {
       const itchProbe = itchChild
         ? ((await itchChild.executeJavaScript(`(async () => {
             document.getElementById("btn-start")?.click();
-            await new Promise((r) => setTimeout(r, 350));
-            const snap = window.__PRESSMAKE__?.getSnapshot?.();
+            let snap = window.__PRESSMAKE__?.getSnapshot?.();
+            const deadline = Date.now() + 3500;
+            while (Date.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 3)) {
+              await new Promise((r) => setTimeout(r, 80));
+              snap = window.__PRESSMAKE__?.getSnapshot?.();
+            }
             return {
               hasCanvas: Boolean(document.querySelector("canvas")),
               hasHook: Boolean(window.__PRESSMAKE__),
@@ -1208,7 +1245,7 @@ async function runPackagedSmokeVerification(params: {
             itchProbe.hasHook &&
             itchProbe.path === "/subpath/game/index.html" &&
             itchProbe.phase === "playing" &&
-            itchProbe.tick > 0 &&
+            itchProbe.tick >= 3 &&
             itchProbe.heroTextureLoaded &&
             itchNotFoundUrls.length === 0 &&
             itchNonceRequests.length === 0 &&

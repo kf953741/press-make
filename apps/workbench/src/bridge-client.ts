@@ -408,26 +408,32 @@ export class PreviewBridgeClient {
     tuning?: Record<string, number | boolean>;
   } | null> {
     const res = await this.callPort({ type: "pm:bridge:tune", patch });
-    if (!res || res.type !== "pm:bridge:tuned") return null;
-    const appliedKeys = Array.isArray(res.appliedKeys)
-      ? res.appliedKeys.filter((k): k is string => typeof k === "string")
-      : [];
+    if (!res || res.type !== "pm:bridge:tuned" || !Array.isArray(res.appliedKeys)) return null;
+    const appliedKeys = res.appliedKeys.filter((k): k is string => typeof k === "string");
+    if (appliedKeys.length !== res.appliedKeys.length) return null;
     const tuning = sanitizeTuningRecord(res.tuning);
-    return {
-      appliedKeys,
-      ...(tuning ? { tuning } : {}),
-    };
+    if (!tuning) return null;
+    return { appliedKeys, tuning };
   }
 
   async pick(normX: number, normY: number): Promise<ProjectedStageObject | null> {
     const res = await this.callPort({ type: "pm:bridge:pick", normX, normY });
-    if (!res || res.type !== "pm:bridge:picked") return null;
+    if (
+      !res ||
+      res.type !== "pm:bridge:picked" ||
+      typeof res.normX !== "number" ||
+      typeof res.normY !== "number" ||
+      !("object" in res)
+    ) {
+      return null;
+    }
+    if (res.object === null) return null;
     return parseProjectedStageObject(res.object);
   }
 
   async select(objectId: string | null): Promise<string | null> {
     const res = await this.callPort({ type: "pm:bridge:select", objectId });
-    if (!res || res.type !== "pm:bridge:selected") return null;
+    if (!res || res.type !== "pm:bridge:selected" || !("selectedObjectId" in res)) return null;
     return typeof res.selectedObjectId === "string" ? res.selectedObjectId : null;
   }
 
@@ -437,7 +443,17 @@ export class PreviewBridgeClient {
       ...(typeof seed === "number" ? { seed } : {}),
       autoPlay,
     });
-    return Boolean(res && res.type === "pm:bridge:restarted");
+    return Boolean(
+      res &&
+        res.type === "pm:bridge:restarted" &&
+        typeof res.seed === "number" &&
+        Number.isSafeInteger(res.seed) &&
+        typeof res.sceneId === "string" &&
+        res.sceneId.length > 0 &&
+        typeof res.phase === "string" &&
+        typeof res.tick === "number" &&
+        Number.isFinite(res.tick),
+    );
   }
 
   async requestProjection(): Promise<void> {
@@ -450,11 +466,13 @@ export class PreviewBridgeClient {
   }
 
   async teardown(): Promise<void> {
-    const mySeq = ++this.connectSeq;
+    // Keep current `connectSeq` active while awaiting `pm:bridge:torn_down` so the immediate reply is NOT dropped!
+    const mySeq = this.connectSeq;
     if (this.port && this.mode === "connected") {
       await this.callPort({ type: "pm:bridge:teardown" }, 350);
     }
     if (mySeq !== this.connectSeq) return;
+    this.connectSeq++;
     this.clearActivePort();
     this.setMode("disconnected");
   }

@@ -147,7 +147,7 @@ const PREVIEW_PERMISSIONS_POLICY =
 function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   const html = rawHtml.toString("utf8");
   const tag = `<script src="/__pm_preview_guard.js"></script>`;
-  if (html.includes("/__pm_preview_guard.js")) return rawHtml;
+  // Always inject unconditionally at document head start — NEVER skip via substring search on body text!
   const headMatch = /<head\b[^>]*>/i.exec(html);
   const patched = headMatch
     ? `${html.slice(0, headMatch.index + headMatch[0].length)}${tag}${html.slice(headMatch.index + headMatch[0].length)}`

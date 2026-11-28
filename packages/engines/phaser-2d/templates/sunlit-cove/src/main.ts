@@ -304,6 +304,7 @@ window.__PRESSMAKE__ = {
         heroAssetHash: heroBoatSlot?.adoptedHash ?? "",
         backdropAssetHash: backdropSlot?.adoptedHash ?? "",
         heroTextureLoaded: phaserScene.isHeroTextureLoaded(),
+        rendererType: game.renderer?.type === Phaser.WEBGL ? "webgl" : "canvas",
       },
       recentEvents: [...s.recentEvents],
       objects: phaserScene.projectObjects(),
