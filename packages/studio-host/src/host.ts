@@ -35,8 +35,10 @@ import {
   type OpenedStudioProject,
 } from "./project-lifecycle.js";
 import {
+  CancelActiveTurnRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
+  EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   GetRevisionEvidenceRequestSchema,
   ImportLocalAssetRequestSchema,
@@ -45,8 +47,10 @@ import {
   StartPreviewRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
+  type CancelActiveTurnRequest,
   type CreateProjectRequest,
   type DeleteProviderSecretRequest,
+  type EnsureV1BootstrappedRequest,
   type ExportRevisionZipRequest,
   type GetRevisionEvidenceRequest,
   type ImportLocalAssetRequest,
@@ -149,12 +153,14 @@ export class StudioHost {
   private readonly prebuiltSampleArtifact?: BuiltArtifact;
 
   private activeProject: OpenedStudioProject | null = null;
+  private readonly closingProjects = new WeakSet<OpenedStudioProject>();
   private activePreview: {
     server: SealedArtifactServer;
     info: PreviewSessionInfo;
   } | null = null;
   private activeTurnCtx: {
     state: ActiveTurnState;
+    turnToken?: string;
     abortController: AbortController;
     settledPromise: Promise<TurnExecutionResult>;
   } | null = null;
@@ -203,12 +209,24 @@ export class StudioHost {
     }
   }
 
-  private assertMatchingProjectId(ctx: OpenedStudioProject, requestedProjectId?: string): void {
-    if (requestedProjectId !== undefined && requestedProjectId !== ctx.project.projectId) {
+  private assertMatchingProjectId(ctx: OpenedStudioProject, requestedProjectId: string): void {
+    if (!requestedProjectId || requestedProjectId !== ctx.project.projectId) {
       throw new Error(
         `Project handle mismatch: requested "${requestedProjectId}", active project is "${ctx.project.projectId}"`,
       );
     }
+  }
+
+  private assertNotClosing(ctx: OpenedStudioProject): void {
+    if (this.activeProject !== ctx || this.closingProjects.has(ctx)) {
+      throw new Error(
+        `Project "${ctx.project.projectId}" is closing or switching; cannot start a new operation`,
+      );
+    }
+  }
+
+  getActiveTurnToken(): string | null {
+    return this.activeTurnCtx?.turnToken ?? null;
   }
 
   subscribe(listener: (ev: SequencedStudioEvent) => void): () => void {
@@ -295,6 +313,10 @@ export class StudioHost {
 
   async createProject(rawReq: CreateProjectRequest): Promise<StudioProjectSnapshot> {
     const req = CreateProjectRequestSchema.parse(rawReq);
+    // Synchronously fence off the currently active project BEFORE the first `await`!
+    if (this.activeProject) {
+      this.closingProjects.add(this.activeProject);
+    }
     return this.withLifecycleLock(async () => {
       await this.closeProjectUnlocked();
 
@@ -315,6 +337,10 @@ export class StudioHost {
 
   async openProject(rawReq: OpenProjectRequest): Promise<StudioProjectSnapshot> {
     const req = OpenProjectRequestSchema.parse(rawReq);
+    // Synchronously fence off the currently active project BEFORE the first `await`!
+    if (this.activeProject) {
+      this.closingProjects.add(this.activeProject);
+    }
     return this.withLifecycleLock(() => this.openProjectUnlocked(req));
   }
 
@@ -336,7 +362,7 @@ export class StudioHost {
       projRow &&
       projRow.pointers.previewRev === null
     ) {
-      void this.ensureV1Bootstrapped().catch(() => {
+      void this.ensureV1Bootstrapped({ projectId: opened.project.projectId }).catch(() => {
         // Reflected in authoritative ledger/events
       });
     }
@@ -352,23 +378,39 @@ export class StudioHost {
   }
 
   async closeProject(): Promise<void> {
+    // Synchronously fence off the currently active project BEFORE the first `await` so no turn
+    // can acquire a SQLite write lease while preview teardown or close is in progress!
+    if (this.activeProject) {
+      this.closingProjects.add(this.activeProject);
+    }
     return this.withLifecycleLock(() => this.closeProjectUnlocked());
   }
 
   private async closeProjectUnlocked(): Promise<void> {
-    if (this.activeTurnCtx) {
-      const active = this.activeTurnCtx;
-      await this.cancelActiveTurn().catch(() => {});
-      // CRITICAL: Even when SQLite already committed (already_committed_syncing), we MUST await
-      // `settledPromise` so post-commit workspace sync completes and releases the SQLite lease
-      // BEFORE closing `ledger`!
-      await active.settledPromise.catch(() => {});
+    if (this.activeProject) {
+      this.closingProjects.add(this.activeProject);
     }
-    if (this.bootstrapPromise) {
-      await this.bootstrapPromise.catch(() => {});
-      this.bootstrapPromise = null;
-    }
+    const drainActiveWork = async () => {
+      while (this.activeTurnCtx || this.bootstrapPromise) {
+        if (this.activeTurnCtx) {
+          const active = this.activeTurnCtx;
+          await this.cancelActiveTurn().catch(() => {});
+          // CRITICAL: Even when SQLite already committed (already_committed_syncing), we MUST await
+          // `settledPromise` so post-commit workspace sync completes and releases the SQLite lease
+          // BEFORE closing `ledger`!
+          await active.settledPromise.catch(() => {});
+        }
+        if (this.bootstrapPromise) {
+          await this.bootstrapPromise.catch(() => {});
+          this.bootstrapPromise = null;
+        }
+      }
+    };
+
+    await drainActiveWork();
     await this.stopPreview();
+    await drainActiveWork();
+
     if (this.activeProject) {
       try {
         this.activeProject.ledger.close();
@@ -383,8 +425,14 @@ export class StudioHost {
    * Runs zero-key deterministic `v1` creation (`create -> build -> dual-viewport Playtest -> commit v1`).
    * Safe to call concurrently; returns the in-flight bootstrap promise if already running.
    */
-  async ensureV1Bootstrapped(): Promise<TurnExecutionResult | null> {
+  async ensureV1Bootstrapped(
+    rawReq: EnsureV1BootstrappedRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult | null> {
+    const req = EnsureV1BootstrappedRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Cannot bootstrap v1: project needs repair (${ctx.repairReason ?? "unknown"})`);
     }
@@ -398,7 +446,9 @@ export class StudioHost {
     }
 
     const promise = this.runOrchestratedTurn({
+      ctx,
       kind: "create",
+      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
       command: {
         commandId: `studio-bootstrap-v1-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -471,6 +521,7 @@ export class StudioHost {
     const myGen = ++this.previewGeneration;
     return this.withPreviewLock(async () => {
       const ctx = this.requireProject();
+      this.assertNotClosing(ctx);
       this.assertMatchingProjectId(ctx, req.projectId);
       const proj = ctx.ledger.getProject(ctx.project.projectId);
       if (!proj) throw new Error("Project missing from ledger");
@@ -538,9 +589,13 @@ export class StudioHost {
     await prev.server.close().catch(() => {});
   }
 
-  async submitTuningSave(rawReq: SubmitTuningSaveRequest): Promise<TurnExecutionResult> {
+  async submitTuningSave(
+    rawReq: SubmitTuningSaveRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
     const req = SubmitTuningSaveRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before saving changes: ${ctx.repairReason ?? "unknown"}`);
@@ -549,7 +604,9 @@ export class StudioHost {
     if (!proj) throw new Error("Project missing from ledger");
 
     return this.runOrchestratedTurn({
+      ctx,
       kind: "tune_apply",
+      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
       command: {
         commandId: `studio-tune-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -564,9 +621,13 @@ export class StudioHost {
     });
   }
 
-  async submitRollback(rawReq: SubmitRollbackRequest): Promise<TurnExecutionResult> {
+  async submitRollback(
+    rawReq: SubmitRollbackRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
     const req = SubmitRollbackRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before rollback: ${ctx.repairReason ?? "unknown"}`);
@@ -575,7 +636,9 @@ export class StudioHost {
     if (!proj) throw new Error("Project missing from ledger");
 
     return this.runOrchestratedTurn({
+      ctx,
       kind: "rollback",
+      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
       command: {
         commandId: `studio-rb-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -590,9 +653,13 @@ export class StudioHost {
     });
   }
 
-  async importAndAdoptLocalAsset(rawReq: ImportLocalAssetRequest): Promise<TurnExecutionResult> {
+  async importAndAdoptLocalAsset(
+    rawReq: ImportLocalAssetRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
     const req = ImportLocalAssetRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
@@ -611,6 +678,7 @@ export class StudioHost {
       );
     }
     const bytes = await readFile(absSrc);
+    this.assertNotClosing(ctx);
     const candidate = await importLocalCandidateAsset({
       projectId: ctx.project.projectId,
       slotId: req.slotId,
@@ -618,9 +686,12 @@ export class StudioHost {
       ledger: ctx.ledger,
       store: ctx.store,
     });
+    this.assertNotClosing(ctx);
 
     return this.runOrchestratedTurn({
+      ctx,
       kind: "adopt_asset",
+      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
       command: {
         commandId: `studio-adopt-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -638,12 +709,18 @@ export class StudioHost {
     });
   }
 
-  async cancelActiveTurn(): Promise<{
+  async cancelActiveTurn(rawReq?: CancelActiveTurnRequest): Promise<{
     outcome: "no_active_turn" | "cancelled" | "already_committed_syncing";
     attemptId?: string;
   }> {
+    const req = rawReq ? CancelActiveTurnRequestSchema.parse(rawReq) : undefined;
     const active = this.activeTurnCtx;
     if (!active) {
+      return { outcome: "no_active_turn" };
+    }
+    // Scoped cancel: if a specific turnToken was requested (e.g. timed-out RPC cleanup),
+    // NEVER cancel a different/newer turn!
+    if (req?.turnToken !== undefined && active.turnToken !== req.turnToken) {
       return { outcome: "no_active_turn" };
     }
     if (active.state.sqlCommitted) {
@@ -790,10 +867,13 @@ export class StudioHost {
   }
 
   private async runOrchestratedTurn(params: {
+    ctx: OpenedStudioProject;
     kind: TurnCommandKind;
+    turnToken?: string;
     command: Parameters<TurnOrchestrator["execute"]>[0];
   }): Promise<TurnExecutionResult> {
-    const ctx = this.requireProject();
+    const ctx = params.ctx;
+    this.assertNotClosing(ctx);
     if (this.activeTurnCtx) {
       throw new Error(`Another turn (${this.activeTurnCtx.state.attemptId}) is already in progress`);
     }
@@ -893,6 +973,7 @@ export class StudioHost {
 
     this.activeTurnCtx = {
       state: turnState,
+      ...(params.turnToken ? { turnToken: params.turnToken } : {}),
       abortController,
       settledPromise,
     };

@@ -43,11 +43,12 @@ await mkdir(workerStageDir, { recursive: true });
 
 // 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
 //    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
-await Promise.all([
+const [mainBuild, preloadBuild, workerBuild] = await Promise.all([
   build({
     entryPoints: [path.join(desktopDir, "src", "main", "index.ts")],
     outfile: path.join(stageDir, "dist", "main.mjs"),
     bundle: true,
+    metafile: true,
     platform: "node",
     format: "esm",
     target: "node22",
@@ -60,6 +61,7 @@ await Promise.all([
     entryPoints: [path.join(desktopDir, "src", "preload", "index.ts")],
     outfile: path.join(stageDir, "dist", "preload.cjs"),
     bundle: true,
+    metafile: true,
     platform: "node",
     format: "cjs",
     target: "node22",
@@ -69,6 +71,7 @@ await Promise.all([
     entryPoints: [path.join(desktopDir, "src", "worker", "studio-worker.ts")],
     outfile: path.join(workerStageDir, "studio-worker.mjs"),
     bundle: true,
+    metafile: true,
     platform: "node",
     format: "esm",
     target: "node22",
@@ -79,29 +82,40 @@ await Promise.all([
   }),
 ]);
 
-// Hard packaging invariant: verify neither bundle carries leaked repo-only bare imports!
-async function assertAllowedExternalImports(bundlePath, allowedExternals) {
-  const src = await readFile(bundlePath, "utf8");
-  const found = new Set();
-  const re = /\b(?:import\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|require\(["']([^"']+)["']\))/g;
-  for (const m of src.matchAll(re)) {
-    const spec = m[1] || m[2];
-    if (!spec || spec.startsWith("node:") || spec.startsWith(".")) continue;
-    found.add(spec);
+// Hard packaging invariant: inspect esbuild metafile AST graphs across ALL 3 bundles
+// (catches static imports, dynamic `import()`, `require()`, and transitive inputs with zero regex blind spots!)
+function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) {
+  const metafile = buildResult.metafile;
+  if (!metafile) {
+    throw new Error(`Missing esbuild metafile for ${bundleName}`);
   }
-  const unexpected = [...found].filter((spec) => !allowedExternals.has(spec));
+  const externalImports = new Set();
+  for (const outMeta of Object.values(metafile.outputs)) {
+    for (const imp of outMeta.imports) {
+      if (!imp.external) continue;
+      if (imp.path.startsWith("node:")) continue;
+      externalImports.add(imp.path);
+    }
+  }
+  const unexpected = [...externalImports].filter((spec) => !allowedExternals.has(spec));
   if (unexpected.length > 0) {
     throw new Error(
-      `Bundle ${path.basename(bundlePath)} contains unexpected external imports: ${unexpected.join(", ")} (allowed: ${[...allowedExternals].join(", ")})`,
+      `Bundle ${bundleName} contains unexpected external imports: ${unexpected.join(", ")} (allowed: ${[...allowedExternals].join(", ")})`,
+    );
+  }
+  const forbiddenInputs = Object.keys(metafile.inputs).filter((inputPath) =>
+    /(^|[\\/])playwright(-core)?([\\/]|$)/i.test(inputPath),
+  );
+  if (forbiddenInputs.length > 0) {
+    throw new Error(
+      `Bundle ${bundleName} pulled forbidden playwright input(s): ${forbiddenInputs.join(", ")}`,
     );
   }
 }
 
-await assertAllowedExternalImports(path.join(stageDir, "dist", "main.mjs"), new Set(["electron"]));
-await assertAllowedExternalImports(
-  path.join(workerStageDir, "studio-worker.mjs"),
-  new Set(["esbuild"]),
-);
+assertAllowedMetafileBundle("main.mjs", mainBuild, new Set(["electron"]));
+assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
+assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"]));
 
 // Also include `esbuild` alongside Main for smoke-test bad-artifact build helper in unpacked runtime:
 // Actually Main uses `Phaser2DEngineAdapter` ONLY inside smoke test — let's bundle `esbuild` cleanly for

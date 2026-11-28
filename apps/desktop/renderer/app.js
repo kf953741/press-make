@@ -42,7 +42,8 @@
   };
 
   const mountPreview = async () => {
-    const info = await api.startPreview({});
+    if (!currentState) return;
+    const info = await api.startPreview({ projectId: currentState.project.projectId });
     if (stageFrame) {
       stageFrame.src = `${info.baseUrl}/?seed=${info.seed}&scene=${encodeURIComponent(info.sceneId)}`;
     }
@@ -59,9 +60,10 @@
   btnPlay?.addEventListener("click", async () => {
     try {
       setStatus("Creating Sunlit Cove…");
-      await api.createManagedProject({ name: "Sunlit Cove", autoBootstrapV1: false });
+      const created = await api.createManagedProject({ name: "Sunlit Cove", autoBootstrapV1: false });
+      renderState(created);
       setStatus("Verifying v1…");
-      await api.ensureV1Bootstrapped();
+      await api.ensureV1Bootstrapped({ projectId: created.project.projectId });
       const st = await api.getProjectState();
       renderState(st);
       await mountPreview();
@@ -87,6 +89,7 @@
     try {
       setStatus("Verifying changes…");
       const res = await api.submitTuningSave({
+        projectId: currentState.project.projectId,
         expectedRevision: currentState.pointers.previewRev,
         expectedCasVersion: currentState.pointers.casVersion,
         tuningPatch: {
@@ -115,6 +118,7 @@
       );
       if (picked.canceled) return;
       const res = await api.exportRevisionZip({
+        projectId: currentState.project.projectId,
         revision: currentState.pointers.previewRev,
         outZipPath: picked.path,
       });

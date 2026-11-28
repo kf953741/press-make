@@ -84,6 +84,7 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
     { resolve: (ev: PlaytestEvidence) => void; reject: (err: Error) => void }
   >();
 
+  let hostRef: StudioHost | null = null;
   const proxyPlaytest: PlaytestExecutor = {
     suiteVersion: "1.0.0",
     run(params) {
@@ -93,6 +94,7 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
         return Promise.reject(err);
       }
       const runId = randomUUID();
+      const turnToken = hostRef?.getActiveTurnToken() ?? undefined;
       return new Promise<PlaytestEvidence>((resolve, reject) => {
         const onAbort = () => {
           post({ type: "cancel_playtest", runId });
@@ -113,6 +115,7 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
         post({
           type: "run_playtest",
           runId,
+          ...(turnToken ? { turnToken } : {}),
           params: {
             artifact: params.artifact,
             profile: params.profile,
@@ -130,6 +133,7 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
     playtest: proxyPlaytest,
     ...(engineOptions ? { engineOptions } : {}),
   });
+  hostRef = host;
 
   host.subscribe((ev) => {
     post({ type: "studio_event", payload: ev });
@@ -147,7 +151,10 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
         await host.closeProject();
         return { ok: true };
       case "ensureV1Bootstrapped":
-        return host.ensureV1Bootstrapped();
+        return host.ensureV1Bootstrapped(
+          req.params as Parameters<StudioHost["ensureV1Bootstrapped"]>[0],
+          { turnToken: req.id },
+        );
       case "getProjectState":
         return host.getProjectState();
       case "startPreview":
@@ -156,15 +163,24 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
         await host.stopPreview();
         return { ok: true };
       case "submitTuningSave":
-        return host.submitTuningSave(req.params as Parameters<StudioHost["submitTuningSave"]>[0]);
+        return host.submitTuningSave(
+          req.params as Parameters<StudioHost["submitTuningSave"]>[0],
+          { turnToken: req.id },
+        );
       case "submitRollback":
-        return host.submitRollback(req.params as Parameters<StudioHost["submitRollback"]>[0]);
+        return host.submitRollback(
+          req.params as Parameters<StudioHost["submitRollback"]>[0],
+          { turnToken: req.id },
+        );
       case "importAndAdoptLocalAsset":
         return host.importAndAdoptLocalAsset(
           req.params as Parameters<StudioHost["importAndAdoptLocalAsset"]>[0],
+          { turnToken: req.id },
         );
       case "cancelActiveTurn":
-        return host.cancelActiveTurn();
+        return host.cancelActiveTurn(
+          req.params as Parameters<StudioHost["cancelActiveTurn"]>[0],
+        );
       case "getRevisionEvidence":
         return host.getRevisionEvidence(
           req.params as Parameters<StudioHost["getRevisionEvidence"]>[0],

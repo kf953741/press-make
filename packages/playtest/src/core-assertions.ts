@@ -204,10 +204,11 @@ export function evaluateSameTickDifferential(
     }
   }
 
-  // Verify pre-input equivalence at `snapInputStart.tick` (exact or bracketed in control run)
-  // so a cold-start offset can NEVER masquerade as input divergence, while a tick gap between
-  // `snapCtrlStart.tick` and `snapInputStart.tick` NEVER injects fake Y displacement!
+  // Verify trustworthy pre-input baseline anchor at `snapInputStart.tick` (exact same-tick control
+  // sample, identical start snapshot tick, or tightly bounded control bracket) so an unanchored
+  // constant offset can NEVER masquerade as input divergence!
   const ctrlAtInStart = ctrlByTick.get(snapInputStart.tick);
+  let sameRefStart: { x: number; y: number; boost: number } | null = null;
   if (ctrlAtInStart) {
     const refDx = Math.abs(inStartX - ctrlAtInStart.x);
     const refDy = Math.abs(inStartY - ctrlAtInStart.y);
@@ -218,48 +219,95 @@ export function evaluateSameTickDifferential(
         reason: `Pre-input baseline diverged at input start tick ${snapInputStart.tick} (dx=${refDx.toFixed(2)}, dy=${refDy.toFixed(2)}, dBoost=${refDBoost.toFixed(2)})`,
       };
     }
+    sameRefStart = {
+      x: ctrlAtInStart.x,
+      y: ctrlAtInStart.y,
+      boost: ctrlAtInStart.boostCharge,
+    };
+  } else if (snapCtrlStart.tick === snapInputStart.tick) {
+    // Already validated `startDx <= 4`, `startDy <= 4`, `startDBoost <= 0.06` at exact same tick above.
+    sameRefStart = { x: ctrlStartX, y: ctrlStartY, boost: ctrlStartBoost };
   } else {
-    let prevCtrl: TrajectoryPoint | undefined;
-    let nextCtrl: TrajectoryPoint | undefined;
-    for (const pt of ctrl.points) {
+    // Require a tightly bounded bracket `[prevCtrl, nextCtrl]` surrounding `snapInputStart.tick`
+    // (incorporating `snapCtrlStart` as a known zero-input control point if it precedes `snapInputStart`).
+    type AnchorPt = { tick: number; x: number; y: number; boostCharge: number };
+    const ctrlAnchors: AnchorPt[] = ctrl.points.map((pt) => ({
+      tick: pt.tick,
+      x: pt.x,
+      y: pt.y,
+      boostCharge: pt.boostCharge,
+    }));
+    if (!ctrlByTick.has(snapCtrlStart.tick)) {
+      ctrlAnchors.push({
+        tick: snapCtrlStart.tick,
+        x: ctrlStartX,
+        y: ctrlStartY,
+        boostCharge: ctrlStartBoost,
+      });
+    }
+    ctrlAnchors.sort((a, b) => a.tick - b.tick);
+
+    let prevCtrl: AnchorPt | undefined;
+    let nextCtrl: AnchorPt | undefined;
+    for (const pt of ctrlAnchors) {
       if (pt.tick < snapInputStart.tick) prevCtrl = pt;
       else if (pt.tick > snapInputStart.tick && !nextCtrl) nextCtrl = pt;
     }
-    if (prevCtrl && nextCtrl) {
-      const minX = Math.min(prevCtrl.x, nextCtrl.x) - 4;
-      const maxX = Math.max(prevCtrl.x, nextCtrl.x) + 4;
-      const minY = Math.min(prevCtrl.y, nextCtrl.y) - 6;
-      const maxY = Math.max(prevCtrl.y, nextCtrl.y) + 6;
-      const minB = Math.min(prevCtrl.boostCharge, nextCtrl.boostCharge) - 0.06;
-      const maxB = Math.max(prevCtrl.boostCharge, nextCtrl.boostCharge) + 0.06;
-      if (
-        inStartX < minX ||
-        inStartX > maxX ||
-        inStartY < minY ||
-        inStartY > maxY ||
-        inStartBoost < minB ||
-        inStartBoost > maxB
-      ) {
-        return {
-          ok: false,
-          reason: `Pre-input baseline diverged outside bracketed control ticks [${prevCtrl.tick}..${nextCtrl.tick}] at input start tick ${snapInputStart.tick}`,
-        };
-      }
+
+    if (!prevCtrl || !nextCtrl) {
+      return {
+        ok: false,
+        reason: `Missing trustworthy pre-input control anchor at input start tick ${snapInputStart.tick} (no exact control sample or surrounding control bracket)`,
+      };
+    }
+    const bracketSpan = nextCtrl.tick - prevCtrl.tick;
+    if (bracketSpan > 12) {
+      return {
+        ok: false,
+        reason: `Pre-input control bracket [${prevCtrl.tick}..${nextCtrl.tick}] is too wide (span=${bracketSpan} > 12) to anchor input start tick ${snapInputStart.tick}`,
+      };
+    }
+    const minX = Math.min(prevCtrl.x, nextCtrl.x) - 4;
+    const maxX = Math.max(prevCtrl.x, nextCtrl.x) + 4;
+    const minY = Math.min(prevCtrl.y, nextCtrl.y) - 6;
+    const maxY = Math.max(prevCtrl.y, nextCtrl.y) + 6;
+    const minB = Math.min(prevCtrl.boostCharge, nextCtrl.boostCharge) - 0.06;
+    const maxB = Math.max(prevCtrl.boostCharge, nextCtrl.boostCharge) + 0.06;
+    const frac = (snapInputStart.tick - prevCtrl.tick) / bracketSpan;
+    const expectedX = prevCtrl.x + (nextCtrl.x - prevCtrl.x) * frac;
+    const expectedY = prevCtrl.y + (nextCtrl.y - prevCtrl.y) * frac;
+    const expectedB = prevCtrl.boostCharge + (nextCtrl.boostCharge - prevCtrl.boostCharge) * frac;
+    if (
+      inStartX < minX ||
+      inStartX > maxX ||
+      inStartY < minY ||
+      inStartY > maxY ||
+      inStartBoost < minB ||
+      inStartBoost > maxB ||
+      Math.abs(inStartX - expectedX) > 4 ||
+      Math.abs(inStartY - expectedY) > 6 ||
+      Math.abs(inStartBoost - expectedB) > 0.06
+    ) {
+      return {
+        ok: false,
+        reason: `Pre-input baseline diverged outside bounded control bracket [${prevCtrl.tick}..${nextCtrl.tick}] at input start tick ${snapInputStart.tick}`,
+      };
     }
   }
 
-  // If both runs captured matching strictly pre-input early ticks (tick <= min start tick), require identical X/Y!
-  const maxPreInputTick = Math.min(snapCtrlStart.tick, snapInputStart.tick);
+  // EVERY matched tick up to and including `snapInputStart.tick` occurred BEFORE real input began;
+  // require tight equivalence on all pre-input matched ticks so pre-input drift NEVER passes!
   for (const pt of input.points) {
-    if (pt.tick > maxPreInputTick) continue;
+    if (pt.tick > snapInputStart.tick) continue;
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
     const earlyDx = Math.abs(pt.x - baseline.x);
     const earlyDy = Math.abs(pt.y - baseline.y);
-    if (earlyDx > 4 || earlyDy > 6) {
+    const earlyDBoost = Math.abs(pt.boostCharge - baseline.boostCharge);
+    if (earlyDx > 4 || earlyDy > 6 || earlyDBoost > 0.06) {
       return {
         ok: false,
-        reason: `Pre-input baseline diverged at matched early tick ${pt.tick} (dx=${earlyDx.toFixed(2)}, dy=${earlyDy.toFixed(2)})`,
+        reason: `Pre-input baseline diverged at matched pre-input tick ${pt.tick} (dx=${earlyDx.toFixed(2)}, dy=${earlyDy.toFixed(2)}, dBoost=${earlyDBoost.toFixed(2)})`,
       };
     }
   }
@@ -269,14 +317,11 @@ export function evaluateSameTickDifferential(
   let bestDBoost = 0;
   const matchedTickSet = new Set<number>();
   let inputBoostEvent = false;
-  const sameRefStart = ctrlAtInStart
-    ? { x: ctrlAtInStart.x, y: ctrlAtInStart.y, boost: ctrlAtInStart.boostCharge }
-    : snapCtrlStart.tick === snapInputStart.tick
-      ? { x: ctrlStartX, y: ctrlStartY, boost: ctrlStartBoost }
-      : null;
+  // Evaluate input effect STRICTLY on matched ticks AFTER real input began (`tick > snapInputStart.tick`).
+  const minPostInputTick = Math.max(8, snapInputStart.tick + 1);
 
   for (const pt of input.points) {
-    if (pt.tick < 8) continue;
+    if (pt.tick < minPostInputTick) continue;
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
     matchedTickSet.add(pt.tick);
@@ -293,8 +338,7 @@ export function evaluateSameTickDifferential(
         (baseline.boostCharge - sameRefStart.boost) - (pt.boostCharge - inStartBoost),
       );
     } else {
-      // Different start ticks and control skipped `snapInputStart.tick`: compare DIRECTLY at exact matched tick
-      // (never subtract two different ticks, which would inject tickGap * speed as fake displacement!).
+      // Tightly bracketed pre-input anchor: compare DIRECTLY at exact post-input matched tick.
       bestDx = Math.max(bestDx, Math.abs(pt.x - baseline.x));
       bestDy = Math.max(bestDy, Math.abs(pt.y - baseline.y));
       bestDBoost = Math.max(bestDBoost, baseline.boostCharge - pt.boostCharge);
@@ -494,9 +538,11 @@ export function finalizeGatedEvidence(params: {
   const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
   const hasErrors = params.pageErrors.length > 0 || params.consoleErrors.length > 0;
   const anyMandatoryFailed = params.assertions.some((a) => a.mandatory && !a.passed);
+  const missingEvidenceFrames =
+    params.contactSheetPaths.length < Math.max(1, params.profile.viewports.length);
 
   const verificationLevel: PlaytestEvidence["verificationLevel"] =
-    hasErrors || anyMandatoryFailed
+    hasErrors || anyMandatoryFailed || missingEvidenceFrames
       ? "failed"
       : hookDetected
         ? "gameplay_verified"

@@ -17,8 +17,9 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.createProjectAtAuthorizedDir, req),
   openProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openProject, req),
   closeProject: () => ipcRenderer.invoke(IPC_CHANNELS.closeProject),
-  ensureV1Bootstrapped: () => ipcRenderer.invoke(IPC_CHANNELS.ensureV1Bootstrapped),
-  startPreview: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startPreview, req ?? {}),
+  ensureV1Bootstrapped: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.ensureV1Bootstrapped, req),
+  startPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startPreview, req),
   stopPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopPreview),
   submitTuningSave: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitTuningSave, req),
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),

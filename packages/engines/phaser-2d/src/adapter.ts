@@ -756,7 +756,8 @@ async function listRelativeFilesNoSymlinks(rootDir: string): Promise<string[]> {
 
 /**
  * Runs esbuild via `esbuild.context()` so timeout or `AbortSignal` genuinely cancels the
- * in-flight build and awaits `ctx.dispose()` BEFORE caller cleans up staging files (critical on Windows!).
+ * ENTIRE lifecycle (including `esbuild.context()` creation AND `ctx.rebuild()`) and awaits
+ * `ctx.dispose()` BEFORE caller cleans up staging files (critical on Windows!).
  */
 async function runEsbuildCancellable(
   options: esbuild.BuildOptions,
@@ -768,56 +769,74 @@ async function runEsbuildCancellable(
     throw err;
   }
 
-  const ctx = await esbuild.context(options);
-  let cancelled = Boolean(limits.signal?.aborted);
+  let ctx: esbuild.BuildContext | null = null;
+  let cancelled = false;
   let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectInterrupt!: (err: Error) => void;
+  const interruptPromise = new Promise<never>((_resolve, reject) => {
+    rejectInterrupt = reject;
+  });
+  // Attach noop catch so interruptPromise never triggers unhandledRejection if build finishes first
+  interruptPromise.catch(() => {});
 
-  const cancelNow = () => {
-    void ctx.cancel().catch(() => {});
+  const makeAbort = () => {
+    const err = new Error("Build cancelled by AbortSignal");
+    err.name = "AbortError";
+    return err;
   };
+  const makeTimeout = () => new Error(`Operation timed out after ${limits.timeoutMs}ms`);
 
   const onAbort = () => {
     cancelled = true;
-    cancelNow();
+    void ctx?.cancel().catch(() => {});
+    rejectInterrupt(makeAbort());
   };
 
+  limits.signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void ctx?.cancel().catch(() => {});
+    rejectInterrupt(makeTimeout());
+  }, limits.timeoutMs);
+
+  let contextPromise: Promise<esbuild.BuildContext> | null = null;
   try {
-    if (cancelled) {
-      const err = new Error("Build cancelled before rebuild");
-      err.name = "AbortError";
-      throw err;
-    }
+    contextPromise = esbuild.context(options);
+    // Ensure a late-resolving context after abort/timeout is immediately disposed!
+    void contextPromise
+      .then((created) => {
+        if (cancelled || timedOut) {
+          void created.dispose().catch(() => {});
+        }
+      })
+      .catch(() => {});
 
-    limits.signal?.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => {
-      timedOut = true;
-      cancelNow();
-    }, limits.timeoutMs);
+    ctx = await Promise.race([contextPromise, interruptPromise]);
+    if (cancelled) throw makeAbort();
+    if (timedOut) throw makeTimeout();
 
-    const result = await ctx.rebuild();
-    if (cancelled) {
-      const err = new Error("Build cancelled by AbortSignal");
-      err.name = "AbortError";
-      throw err;
-    }
-    if (timedOut) {
-      throw new Error(`Operation timed out after ${limits.timeoutMs}ms`);
-    }
+    const result = await Promise.race([ctx.rebuild(), interruptPromise]);
+    if (cancelled) throw makeAbort();
+    if (timedOut) throw makeTimeout();
     return result;
   } catch (err) {
-    if (cancelled) {
-      const abortErr = new Error("Build cancelled by AbortSignal");
-      abortErr.name = "AbortError";
-      throw abortErr;
-    }
-    if (timedOut) {
-      throw new Error(`Operation timed out after ${limits.timeoutMs}ms`);
-    }
+    if (cancelled) throw makeAbort();
+    if (timedOut) throw makeTimeout();
     throw err;
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
     limits.signal?.removeEventListener("abort", onAbort);
-    await ctx.dispose().catch(() => {});
+    if (ctx) {
+      await ctx.dispose().catch(() => {});
+    } else if (contextPromise) {
+      // Best-effort wait briefly for an in-flight context creation to dispose cleanly before staging cleanup
+      const lateCtx = await Promise.race([
+        contextPromise.catch(() => null),
+        new Promise<null>((r) => setTimeout(() => r(null), 500)),
+      ]);
+      if (lateCtx) {
+        await lateCtx.dispose().catch(() => {});
+      }
+    }
   }
 }

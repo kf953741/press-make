@@ -67,7 +67,7 @@ export type CreateManagedProjectRequest = z.infer<typeof CreateManagedProjectReq
 
 export const StartDesktopPreviewRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128).optional(),
+    projectId: z.string().min(1).max(128),
     revision: z.number().int().positive().optional(),
     seed: z.number().int().optional(),
     sceneId: z.string().min(1).max(128).optional(),
@@ -155,6 +155,7 @@ export interface WorkerToMainEventPush {
 export interface WorkerToMainPlaytestRun {
   type: "run_playtest";
   runId: string;
+  turnToken?: string;
   params: {
     artifact: BuiltArtifact;
     profile: PlaytestProfile;

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
@@ -233,7 +233,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(initial.pointers.previewRev).toBeNull();
 
     // 1. Zero-key v1 bootstrap
-    const v1Res = await host.ensureV1Bootstrapped();
+    const projectId = initial.project.projectId;
+    const v1Res = await host.ensureV1Bootstrapped({ projectId });
     expect(v1Res?.committed).toBe(true);
     expect(v1Res?.revision?.revision).toBe(1);
 
@@ -244,6 +245,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
     // 2. Start desktop-preview server with exact Workbench origin & per-mount random nonce
     const preview = await host.startPreview({
+      projectId,
       frameAncestorsOrigin: "pressmake://workbench",
     });
     expect(preview.revision).toBe(1);
@@ -259,6 +261,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
     // 3. Submit tuning save -> v2
     const tuneRes = await host.submitTuningSave({
+      projectId,
       expectedRevision: 1,
       expectedCasVersion: stateAfterV1.pointers.casVersion,
       tuningPatch: { cruiseSpeed: 260, boostMultiplier: 1.75 },
@@ -271,6 +274,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     await writeFile(userBoatPath, makeRealPng(64, 64, [210, 80, 50]));
     const s2 = await host.getProjectState();
     const adoptRes = await host.importAndAdoptLocalAsset({
+      projectId,
       slotId: "hero-boat",
       sourceFilePath: userBoatPath,
       expectedRevision: s2.pointers.previewRev!,
@@ -285,7 +289,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
     // 5. Export verified v3 to itch.io HTML5 ZIP & verify byte-for-byte unpack!
     const outZip = path.join(tmpRoot, "exports", "my-cove-v3.zip");
-    const zipRes = await host.exportRevisionZip({ revision: 3, outZipPath: outZip });
+    const zipRes = await host.exportRevisionZip({ projectId, revision: 3, outZipPath: outZip });
     expect(zipRes.fileCount).toBeGreaterThanOrEqual(5);
     const zipEntries = extractZipEntries(await readFile(outZip));
     expect(zipEntries.has("index.html")).toBe(true);
@@ -293,17 +297,24 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(zipEntries.has(heroSlot!.adoptedPath)).toBe(true);
 
     // 6. Cancel an in-flight turn BEFORE SQLite commit -> status === 'cancelled', v3 preserved!
+    // Also verify P1-4 scoped turnToken cancel does NOT cancel an unrelated active turn!
     holdNextPlaytest = true;
     const reachedPlaytest = new Promise<void>((r) => {
       enteredPlaytest = r;
     });
-    const pendingTurn = host.submitTuningSave({
-      expectedRevision: s3.pointers.previewRev!,
-      expectedCasVersion: s3.pointers.casVersion,
-      tuningPatch: { cruiseSpeed: 290 },
-    });
+    const pendingTurn = host.submitTuningSave(
+      {
+        projectId,
+        expectedRevision: s3.pointers.previewRev!,
+        expectedCasVersion: s3.pointers.casVersion,
+        tuningPatch: { cruiseSpeed: 290 },
+      },
+      { turnToken: "rpc-live-turn-1" },
+    );
     await reachedPlaytest;
-    const cancelOutcome = await host.cancelActiveTurn();
+    const wrongTokenCancel = await host.cancelActiveTurn({ turnToken: "rpc-stale-turn-0" });
+    expect(wrongTokenCancel.outcome).toBe("no_active_turn");
+    const cancelOutcome = await host.cancelActiveTurn({ turnToken: "rpc-live-turn-1" });
     expect(cancelOutcome.outcome).toBe("cancelled");
     const cancelledRes = await pendingTurn;
     expect(cancelledRes.committed).toBe(false);
@@ -313,6 +324,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     // 7. Rollback v3 -> v1 and verify sequence monotonicity
     const sBeforeRb = await host.getProjectState();
     const rbRes = await host.submitRollback({
+      projectId,
       targetRevision: 1,
       expectedRevision: sBeforeRb.pointers.previewRev!,
       expectedCasVersion: sBeforeRb.pointers.casVersion,
@@ -386,16 +398,17 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
     const host = new StudioHost({ playtest });
     const projDir = path.join(tmpRoot, "compat-project");
-    await host.createProject({
+    const createdCompat = await host.createProject({
       targetDir: projDir,
       name: "Legacy Compat",
       skeletonId: "sunlit-cove",
       autoBootstrapV1: false,
     });
-    const v1 = await host.ensureV1Bootstrapped();
+    const compatId = createdCompat.project.projectId;
+    const v1 = await host.ensureV1Bootstrapped({ projectId: compatId });
     expect(v1?.committed).toBe(true);
 
-    const ev = await host.getRevisionEvidence({ revision: 1 });
+    const ev = await host.getRevisionEvidence({ projectId: compatId, revision: 1 });
     expect(ev.resolvedFramePaths).toHaveLength(2);
     expect(ev.resolvedFramePaths[0]).toMatch(/\.pressmake[\\/]cas[\\/]evidence[\\/]att-1[\\/]frames[\\/]desktop-01-boot\.png$/);
     expect(ev.resolvedFramePaths[1]).toMatch(/\.pressmake[\\/]cas[\\/]evidence[\\/]att-1[\\/]frames[\\/]desktop-02-title\.png$/);
@@ -404,12 +417,15 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     injectPaths = ["../../../etc/passwd"];
     const s1 = await host.getProjectState();
     const v2 = await host.submitTuningSave({
+      projectId: compatId,
       expectedRevision: 1,
       expectedCasVersion: s1.pointers.casVersion,
       tuningPatch: { cruiseSpeed: 250 },
     });
     expect(v2.committed).toBe(true);
-    await expect(host.getRevisionEvidence({ revision: 2 })).rejects.toThrow(/escapes project evidence directory/i);
+    await expect(host.getRevisionEvidence({ projectId: compatId, revision: 2 })).rejects.toThrow(
+      /escapes project evidence directory/i,
+    );
 
     await host.closeProject();
 
@@ -429,6 +445,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     // Attempt to save under mismatched suiteVersion MUST be blocked by the immutable DB-bound "1.0.0" policy!
     await expect(
       otherHost.submitTuningSave({
+        projectId: reopened.project.projectId,
         expectedRevision: 2,
         expectedCasVersion: reopened.pointers.casVersion,
         tuningPatch: { cruiseSpeed: 260 },
@@ -456,7 +473,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(await secStore.getSecret("openai")).toBe("sk-first-secret");
     expect(await secStore.getSecret("anthropic")).toBe("ant-second-secret");
 
-    // 2. P2-2: Truncating Central Directory + EOCD from ZIP MUST be rejected by extractZipEntries!
+    // 2. P2-2: Truncating Central Directory + EOCD, mismatched GP flags, and unsupported GP flags MUST be rejected!
     const { buildDeterministicZip } = await import("./index.js");
     const validZip = buildDeterministicZip([{ path: "index.html", data: Buffer.from("<h1>ok</h1>") }]);
     expect(extractZipEntries(validZip).get("index.html")?.toString("utf8")).toBe("<h1>ok</h1>");
@@ -465,21 +482,29 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const truncatedNoCd = validZip.subarray(0, cdSigIdx);
     expect(() => extractZipEntries(truncatedNoCd)).toThrow(/End of Central Directory/i);
 
-    // 3. P1-1 + P1-6: Parallel openProject + parallel startPreview + assets/readme.txt build & seal!
+    const badFlagsMismatch = Buffer.from(validZip);
+    badFlagsMismatch.writeUInt16LE(0x0000, 6); // Local header flags != Central Directory flags (0x0800)
+    expect(() => extractZipEntries(badFlagsMismatch)).toThrow(/header mismatch/i);
+
+    const badUnsupportedFlags = Buffer.from(validZip);
+    badUnsupportedFlags.writeUInt16LE(0x0808, 6); // Bit 3 (data descriptor) unsupported
+    badUnsupportedFlags.writeUInt16LE(0x0808, cdSigIdx + 8);
+    expect(() => extractZipEntries(badUnsupportedFlags)).toThrow(/Unsupported ZIP general purpose bit flags/i);
+
+    // 3. P1-1 + P1-6: Parallel openProject + parallel startPreview + required projectId + assets/readme.txt!
     const playtest = makePassingPlaytestExecutor();
     const host = new StudioHost({ playtest });
     const dirA = path.join(tmpRoot, "proj-a");
     const dirB = path.join(tmpRoot, "proj-b");
-    await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+    const createdA = await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
     await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8").catch(async () => {
-      const { mkdir } = await import("node:fs/promises");
       await mkdir(path.join(dirA, "assets"), { recursive: true });
       await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8");
     });
-    const v1A = await host.ensureV1Bootstrapped();
+    const v1A = await host.ensureV1Bootstrapped({ projectId: createdA.project.projectId });
     expect(v1A?.committed).toBe(true);
-    await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
-    const v1B = await host.ensureV1Bootstrapped();
+    const createdB = await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+    const v1B = await host.ensureV1Bootstrapped({ projectId: createdB.project.projectId });
     expect(v1B?.committed).toBe(true);
 
     // Parallel openProject must serialize cleanly without leaking handles
@@ -490,7 +515,17 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(o1.project.name).toBe("Proj A");
     expect(o2.project.name).toBe("Proj B");
 
-    // Wrong projectId on tuning save must be rejected!
+    // P1-1: Omitting projectId (even when revision/casVersion match!) MUST be rejected without mutating Proj B!
+    await expect(
+      host.submitTuningSave({
+        expectedRevision: 1,
+        expectedCasVersion: o2.pointers.casVersion,
+        tuningPatch: { cruiseSpeed: 260 },
+      } as never),
+    ).rejects.toThrow();
+    expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+
+    // Wrong projectId on tuning save must also be rejected!
     await expect(
       host.submitTuningSave({
         projectId: o1.project.projectId,
@@ -502,8 +537,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
     // Parallel startPreview followed by stopPreview must leave ZERO listening preview ports!
     const settledPreviews = await Promise.allSettled([
-      host.startPreview({ frameAncestorsOrigin: "pressmake://workbench" }),
-      host.startPreview({ frameAncestorsOrigin: "pressmake://workbench" }),
+      host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" }),
+      host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" }),
     ]);
     const urls: string[] = [];
     for (const r of settledPreviews) {
@@ -514,16 +549,40 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await expect(fetch(`${u}/`)).rejects.toThrow();
     }
 
-    // 4. P0-4: Calling closeProject while a turn is running/committing MUST settle cleanly & never leave a stuck lease!
-    const stB = await host.getProjectState();
-    const inFlightTune = host.submitTuningSave({
-      projectId: stB.project.projectId,
-      expectedRevision: 1,
-      expectedCasVersion: stB.pointers.casVersion,
-      tuningPatch: { cruiseSpeed: 250 },
+    // 4. P0-4 (Round 2 Repro): Pausing preview server cleanup during closeProject MUST immediately
+    // reject any new save attempt before acquiring a SQLite write lease, leaving zero stuck lease!
+    await host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" });
+    let releasePreviewClose!: () => void;
+    let previewCloseEntered!: () => void;
+    const previewCloseStarted = new Promise<void>((r) => {
+      previewCloseEntered = r;
     });
-    await host.closeProject();
-    await inFlightTune;
+    const activePreviewRef = (host as unknown as {
+      activePreview: { server: { close: () => Promise<void> } } | null;
+    }).activePreview!;
+    const origClose = activePreviewRef.server.close.bind(activePreviewRef.server);
+    activePreviewRef.server.close = async () => {
+      previewCloseEntered();
+      await new Promise<void>((r) => {
+        releasePreviewClose = r;
+      });
+      return origClose();
+    };
+
+    const stB = await host.getProjectState();
+    const closingPromise = host.closeProject();
+    await previewCloseStarted;
+    await expect(
+      host.submitTuningSave({
+        projectId: stB.project.projectId,
+        expectedRevision: 1,
+        expectedCasVersion: stB.pointers.casVersion,
+        tuningPatch: { cruiseSpeed: 250 },
+      }),
+    ).rejects.toThrow(/closing or switching/i);
+    releasePreviewClose();
+    await closingPromise;
+
     const reopenedB = await host.openProject({ projectDir: dirB, autoBootstrapV1: false });
     expect(reopenedB.syncState.activeAttemptId).toBeNull();
     expect(reopenedB.busyByOtherProcess).toBe(false);
@@ -536,5 +595,18 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     });
     expect(nextTune.committed).toBe(true);
     await host.closeProject();
+
+    // 5. P1-2: Replacing `.pressmake/cas/staging` with a symlink/junction MUST be rejected on openProject!
+    const outsideDir = path.join(tmpRoot, "outside-cas-target");
+    await mkdir(outsideDir, { recursive: true });
+    await rm(path.join(dirB, ".pressmake", "cas", "staging"), { recursive: true, force: true });
+    await symlink(
+      outsideDir,
+      path.join(dirB, ".pressmake", "cas", "staging"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(
+      host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
+    ).rejects.toThrow(/Symlink\/junction forbidden/i);
   }, 60_000);
 });

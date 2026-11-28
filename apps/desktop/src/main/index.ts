@@ -8,8 +8,10 @@ import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
   extractZipEntries,
   type PreviewSessionInfo,
+  type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
+import { decodeStandardPngRgba } from "@pressmake/playtest/kernel";
 import type { TurnExecutionResult } from "@pressmake/core";
 import {
   IPC_CHANNELS,
@@ -234,6 +236,8 @@ async function runPackagedSmokeVerification(params: {
   win: BrowserWindow;
   worker: StudioWorkerBridge;
   ipc: DesktopIpcController;
+  secretStore: SecretStore;
+  isPackaged: boolean;
   playtest: ElectronPlaytestRunner;
   preloadPath: string;
   engineOptions: ReturnType<typeof resolveDesktopRuntimePaths>["engineOptions"];
@@ -301,7 +305,7 @@ async function runPackagedSmokeVerification(params: {
       `window.pressmakeDesktop.createManagedProject({ name: "Smoke Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
     const v1Res = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.ensureV1Bootstrapped()`,
+      `window.pressmakeDesktop.ensureV1Bootstrapped({ projectId: ${JSON.stringify(createdSnap.project.projectId)} })`,
     )) as TurnExecutionResult;
     const stateAfterV1 = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getProjectState()`,
@@ -314,17 +318,21 @@ async function runPackagedSmokeVerification(params: {
 
     // 5. Desktop preview server (`frame-ancestors pressmake://workbench`) + real cross-origin iframe mount + subframe IPC isolation!
     const preview = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.startPreview({})`,
+      `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)} })`,
     )) as PreviewSessionInfo;
     const htmlResp = await fetch(`${preview.baseUrl}/`);
     const jsResp = await fetch(`${preview.baseUrl}/assets/main.js`);
+    const swScriptResp = await fetch(`${preview.baseUrl}/assets/main.js`, {
+      headers: { "Service-Worker": "script" },
+    });
     const htmlCsp = htmlResp.headers.get("content-security-policy") ?? "";
     const jsCsp = jsResp.headers.get("content-security-policy") ?? "";
     record(
       "desktop_preview_csp",
       htmlCsp.includes(`frame-ancestors ${WORKBENCH_ORIGIN}`) &&
-        jsCsp.includes("frame-ancestors 'none'"),
-      `htmlCsp=${htmlCsp.slice(0, 90)} | jsCsp=${jsCsp.slice(0, 90)}`,
+        jsCsp.includes("frame-ancestors 'none'") &&
+        swScriptResp.status === 403,
+      `htmlCsp=${htmlCsp.slice(0, 90)} | jsCsp=${jsCsp.slice(0, 90)} | swFetchStatus=${swScriptResp.status}`,
     );
 
     await params.win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
@@ -373,7 +381,20 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(subframeProbe),
     );
 
-    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, fast rollback v2 -> v1, projectId guard, and itch.io ZIP export!
+    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, fast rollback v2 -> v1, required+matching projectId guard, and itch.io ZIP export!
+    const missingProjectBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
+      try {
+        await window.pressmakeDesktop.submitTuningSave({
+          expectedRevision: 1,
+          expectedCasVersion: ${stateAfterV1.pointers.casVersion},
+          tuningPatch: { cruiseSpeed: 260 }
+        });
+        return false;
+      } catch (e) {
+        return /projectId|Required/i.test(String(e));
+      }
+    })()`)) as boolean;
+
     const wrongProjectBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
       try {
         await window.pressmakeDesktop.submitTuningSave({
@@ -419,24 +440,45 @@ async function runPackagedSmokeVerification(params: {
     record(
       "tuning_rollback_and_zip_export",
       Boolean(
-        wrongProjectBlocked &&
+        missingProjectBlocked &&
+          wrongProjectBlocked &&
           tuneRes.committed &&
           tuneRes.revision?.revision === 2 &&
           rbRes.committed &&
           zipEntries.has("index.html") &&
           zipEntries.has("assets/main.js"),
       ),
-      `wrongProjectBlocked=${wrongProjectBlocked}, v2=${tuneRes.revision?.revision}, rollbackMs=${rbElapsedMs}, zipFiles=${zipEntries.size}`,
+      `missingProjectBlocked=${missingProjectBlocked}, wrongProjectBlocked=${wrongProjectBlocked}, v2=${tuneRes.revision?.revision}, rollbackMs=${rbElapsedMs}, zipFiles=${zipEntries.size}`,
     );
 
-    // 7. Evidence frames readable via IPC data URLs (zero `file://`)
+    // 7. Evidence frames readable via IPC data URLs (zero `file://`) AND all 8 PNGs decode cleanly with non-zero dimensions!
     const evPayload = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getRevisionEvidence({ projectId: ${JSON.stringify(stateAfterV1.project.projectId)}, revision: 1 })`,
     )) as { frames: Array<{ name: string; dataUrl: string }> };
+    const decodedDims: string[] = [];
+    let allFramesDecoded = evPayload.frames.length === 8;
+    for (const frame of evPayload.frames) {
+      if (!frame.dataUrl.startsWith("data:image/png;base64,")) {
+        allFramesDecoded = false;
+        break;
+      }
+      try {
+        const pngBuf = Buffer.from(frame.dataUrl.slice("data:image/png;base64,".length), "base64");
+        const decoded = decodeStandardPngRgba(pngBuf);
+        if (decoded.width <= 0 || decoded.height <= 0 || decoded.pixels.byteLength === 0) {
+          allFramesDecoded = false;
+          break;
+        }
+        decodedDims.push(`${frame.name}:${decoded.width}x${decoded.height}`);
+      } catch {
+        allFramesDecoded = false;
+        break;
+      }
+    }
     record(
       "evidence_frames_ipc_data_urls",
-      evPayload.frames.length >= 4 && evPayload.frames.every((f) => f.dataUrl.startsWith("data:image/png;base64,")),
-      `frames=${evPayload.frames.length}`,
+      allFramesDecoded,
+      `frames=${evPayload.frames.length}, decoded=[${decodedDims.join(", ")}]`,
     );
 
     // 8. ElectronPlaytestRunner MUST block external HTTP, WebSocket, WebRTC, and ServiceWorker egress!
@@ -631,6 +673,80 @@ async function runPackagedSmokeVerification(params: {
       `unauthBlocked=${unauthBlocked}, existingOk=${!openedExisting.needsRepair}, repair=${repairSnap.bootstrapState}`,
     );
 
+    // 11. Same-WebContents subframe `senderFrame !== mainFrame` real IPC negative test!
+    // Uses a smoke-only BrowserWindow with `nodeIntegrationInSubFrames: true` wired to the EXACT
+    // production `registerDesktopIpc(...)` so a real child iframe on the SAME WebContents invokes
+    // `window.pressmakeDesktop.getHostStatus()` and exercises Main's `senderFrame !== mainFrame` guard!
+    params.ipc.dispose();
+    const subframeServer = createServer((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": `default-src 'self'; frame-ancestors ${WORKBENCH_ORIGIN}`,
+      });
+      res.end("<!doctype html><html><body>subframe-ipc-probe</body></html>");
+    });
+    await new Promise<void>((resolve) => subframeServer.listen(0, "127.0.0.1", resolve));
+    const sfAddr = subframeServer.address();
+    const sfPort = typeof sfAddr === "object" && sfAddr ? sfAddr.port : 0;
+    const subframeWin = new BrowserWindow({
+      show: false,
+      width: 640,
+      height: 480,
+      webPreferences: {
+        preload: params.preloadPath,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: true,
+      },
+    });
+    const subframeIpc = registerDesktopIpc({
+      mainWindow: subframeWin,
+      worker: params.worker,
+      secretStore: params.secretStore,
+      managedProjectsRoot: params.managedProjectsRoot,
+      isPackaged: params.isPackaged,
+    });
+    try {
+      await subframeWin.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+      const mainFrameOk = (await subframeWin.webContents.executeJavaScript(`(async () => {
+        const st = await window.pressmakeDesktop.getHostStatus();
+        return Boolean(st && typeof st.hasActiveProject === "boolean");
+      })()`)) as boolean;
+
+      await subframeWin.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+        const iframe = document.getElementById("stage-frame");
+        if (!iframe) return reject(new Error("Missing #stage-frame"));
+        const timer = setTimeout(() => reject(new Error("Subframe load timeout")), 10000);
+        iframe.onload = () => { clearTimeout(timer); resolve(true); };
+        iframe.src = ${JSON.stringify(`http://127.0.0.1:${sfPort}/`)};
+      })`);
+
+      const childFrame = subframeWin.webContents.mainFrame.frames.find((f) =>
+        f.url.startsWith(`http://127.0.0.1:${sfPort}`),
+      );
+      const subframeRejection = childFrame
+        ? ((await childFrame.executeJavaScript(`(async () => {
+            if (!window.pressmakeDesktop) return "missing_bridge";
+            try {
+              await window.pressmakeDesktop.getHostStatus();
+              return "unexpected_success";
+            } catch (e) {
+              return String(e);
+            }
+          })()`)) as string)
+        : "missing_child_frame";
+      record(
+        "same_webcontents_subframe_ipc_rejection",
+        mainFrameOk && /Rejected IPC call from non-main subframe/i.test(subframeRejection),
+        `mainFrameOk=${mainFrameOk}, subframeRejection=${subframeRejection}`,
+      );
+    } finally {
+      subframeIpc.dispose();
+      if (!subframeWin.isDestroyed()) subframeWin.destroy();
+      await new Promise<void>((resolve) => subframeServer.close(() => resolve()));
+    }
+
     const summary = {
       ok: true,
       platform: process.platform,
@@ -709,6 +825,8 @@ async function bootstrapDesktopApp(): Promise<void> {
       win,
       worker,
       ipc: ipcController,
+      secretStore,
+      isPackaged: paths.isPackaged,
       playtest,
       preloadPath: paths.preloadPath,
       engineOptions: paths.engineOptions,

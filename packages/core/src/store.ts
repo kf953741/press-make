@@ -1,5 +1,16 @@
 import { constants as fsConstants } from "node:fs";
-import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+} from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -192,13 +203,47 @@ export class LocalCasStore {
   }
 
   async init(): Promise<void> {
+    const ensureSafeDir = async (dirPath: string, canonicalParent?: string): Promise<string> => {
+      try {
+        const st = await lstat(dirPath);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new SandboxViolationError(
+            `CAS directory path is a symlink/junction or non-directory: ${dirPath}`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof SandboxViolationError) throw err;
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          await mkdir(dirPath, { recursive: true });
+          const st = await lstat(dirPath);
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new SandboxViolationError(
+              `Created CAS directory failed non-symlink directory check: ${dirPath}`,
+            );
+          }
+        } else {
+          throw err;
+        }
+      }
+      const realDir = await realpath(dirPath);
+      if (canonicalParent) {
+        const rel = path.relative(canonicalParent, realDir);
+        if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+          throw new SandboxViolationError(`CAS subdirectory escapes store root: ${dirPath}`);
+        }
+      }
+      return realDir;
+    };
+
+    const canonicalStoreRoot = await ensureSafeDir(this.storeRoot);
+    assertLocalNonNetworkRoot(canonicalStoreRoot);
     await Promise.all([
-      mkdir(this.sourcesDir, { recursive: true }),
-      mkdir(this.artifactsDir, { recursive: true }),
-      mkdir(this.evidenceDir, { recursive: true }),
-      mkdir(this.stagingDir, { recursive: true }),
-      mkdir(this.candidatesDir, { recursive: true }),
-      mkdir(this.locksDir, { recursive: true }),
+      ensureSafeDir(this.sourcesDir, canonicalStoreRoot),
+      ensureSafeDir(this.artifactsDir, canonicalStoreRoot),
+      ensureSafeDir(this.evidenceDir, canonicalStoreRoot),
+      ensureSafeDir(this.stagingDir, canonicalStoreRoot),
+      ensureSafeDir(this.candidatesDir, canonicalStoreRoot),
+      ensureSafeDir(this.locksDir, canonicalStoreRoot),
     ]);
   }
 

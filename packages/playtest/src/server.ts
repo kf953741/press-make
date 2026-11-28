@@ -121,6 +121,20 @@ export async function startSealedArtifactServer(
         return;
       }
 
+      // Enforce browser-protocol ServiceWorker denial (`Service-Worker: script` header is set by Chromium on every SW script fetch)
+      const swHeader = req.headers["service-worker"];
+      const swHeaderVal = Array.isArray(swHeader) ? swHeader.join(",") : String(swHeader ?? "");
+      if (swHeaderVal.toLowerCase() === "script") {
+        blockedEgress.push(`Blocked ServiceWorker script fetch: ${rawUrl}`);
+        res.writeHead(403, {
+          "content-type": "text/plain; charset=utf-8",
+          "content-security-policy": STRICT_OFFLINE_CSP,
+          connection: "close",
+        });
+        res.end("Forbidden: ServiceWorker blocked in offline sandbox");
+        return;
+      }
+
       const method = req.method?.toUpperCase() ?? "GET";
       if (method !== "GET" && method !== "HEAD") {
         res.writeHead(405, {

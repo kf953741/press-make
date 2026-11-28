@@ -1666,13 +1666,53 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     expect(ledger.getAttemptByCommandId("cmd-m0-late-cancel")?.status).toBe("cancelled");
     expect(ledger.getProject(proj.projectId)!.pointers.previewRev).toBe(pLate.previewRev);
 
-    // Stage 1.5 M0 (P1-2): Mapped Windows network drive detection rejects DRIVE_REMOTE roots!
+    // Stage 1.5 M0 (P1-2): Mapped Windows network drive AND unverifiable drive types fail closed!
     expect(() =>
       assertLocalNonNetworkRoot("Z:\\PressMake\\proj", {
         platform: "win32",
         probeDriveType: () => "remote",
       }),
     ).toThrow(/Mapped network drive/i);
+    expect(() =>
+      assertLocalNonNetworkRoot("Z:\\PressMake\\proj", {
+        platform: "win32",
+        probeDriveType: () => "unknown",
+      }),
+    ).toThrow(/Unable to verify local non-network drive type/i);
+    expect(() =>
+      assertLocalNonNetworkRoot("C:\\PressMake\\proj", {
+        platform: "win32",
+        probeDriveType: () => "local",
+      }),
+    ).not.toThrow();
+
+    // Stage 1.5 M0 (P1-2): LocalCasStore.init() & LocalLedger MUST reject symlinks/junctions on CAS subdirs and SQLite WAL!
+    const { mkdir: fsMkdir, symlink: fsSymlink } = await import("node:fs/promises");
+    const symTestRoot = path.join(tempRoot, "symlink-cas-check");
+    const outsideDir = path.join(tempRoot, "outside-target-dir");
+    await fsMkdir(path.join(symTestRoot, "cas"), { recursive: true });
+    await fsMkdir(outsideDir, { recursive: true });
+    await fsSymlink(
+      outsideDir,
+      path.join(symTestRoot, "cas", "sources"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const badStore = new LocalCasStore(path.join(symTestRoot, "cas"));
+    await expect(badStore.init()).rejects.toThrow(/symlink\/junction/i);
+
+    const walSymDir = path.join(tempRoot, "symlink-wal-check");
+    const outsideWal = path.join(tempRoot, "outside.wal");
+    await fsMkdir(walSymDir, { recursive: true });
+    await writeFile(outsideWal, "fake", "utf8");
+    try {
+      await fsSymlink(outsideWal, path.join(walSymDir, "ledger.sqlite-wal"), "file");
+      expect(() => new LocalLedger(path.join(walSymDir, "ledger.sqlite"))).toThrow(
+        /symlink\/junction/i,
+      );
+    } catch (err) {
+      // Non-admin Windows without Developer Mode may return EPERM on file symlinks; junction check above still ran!
+      if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+    }
 
     // Stage 1.5 M0 (P1-5): Rollback MUST verify target artifact integrity (not only source) before flipping pointer!
     const v1Row = ledger.getRevision(proj.projectId, 1)!;

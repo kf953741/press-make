@@ -22,6 +22,7 @@ import {
   IN_PAGE_INSTALL_RECORDER_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
   classifyRenderMode,
+  decodeStandardPngRgba,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
@@ -131,13 +132,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     }
     const startMs = Date.now();
     tracePt(startMs, "runner", `start seed=${params.seed} scene=${params.startSceneId} viewports=${params.profile.viewports.map((v) => v.id).join(",")}`);
-    await verifyBuiltArtifactOnDisk(params.artifact);
 
-    const framesDir = path.join(params.evidenceOutputDir, "frames");
-    await mkdir(framesDir, { recursive: true });
-
-    // Internal 90-second runner deadline so a stuck viewport always aborts, cleans up,
-    // and reports the exact failing stage BEFORE the outer 120s worker RPC deadline!
+    // Install internal 90-second runner deadline & external AbortSignal BEFORE any disk/server I/O
+    // so every phase of `run()` is covered by cancellation and deadline cleanup!
     const runnerAc = new AbortController();
     let timedOutInternal = false;
     const internalTimer = setTimeout(() => {
@@ -162,6 +159,21 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     effectiveSignal.addEventListener("abort", onAbort, { once: true });
 
     try {
+      await verifyBuiltArtifactOnDisk(params.artifact);
+      if (effectiveSignal.aborted) {
+        throw timedOutInternal
+          ? new Error("ElectronPlaytestRunner timed out after 90s during artifact verification")
+          : makeAbortError();
+      }
+
+      const framesDir = path.join(params.evidenceOutputDir, "frames");
+      await mkdir(framesDir, { recursive: true });
+      if (effectiveSignal.aborted) {
+        throw timedOutInternal
+          ? new Error("ElectronPlaytestRunner timed out after 90s before starting server")
+          : makeAbortError();
+      }
+
       server = await startSealedArtifactServer(params.artifact, { mode: "playtest" });
       if (effectiveSignal.aborted) {
         throw timedOutInternal
@@ -289,13 +301,6 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
     // Strict HTTP + WebSocket egress isolation BEFORE handshake!
     sess.webRequest.onBeforeRequest((details, callback) => {
-      if (String(details.resourceType) === "serviceWorker") {
-        const msg = `[${vp.id}] Blocked ServiceWorker registration: ${details.url}`;
-        tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
-        params.consoleErrors.push(msg);
-        callback({ cancel: true });
-        return;
-      }
       if (isAllowedEgressUrl(details.url, params.allowedOrigin)) {
         callback({ cancel: false });
         return;
@@ -304,6 +309,23 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
       params.consoleErrors.push(msg);
       callback({ cancel: true });
+    });
+
+    // Browser-network-layer ServiceWorker blocking: Chromium attaches `Service-Worker: script`
+    // to every SW script fetch (unspoofable from page JS; works across all Electron versions).
+    sess.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = details.requestHeaders ?? {};
+      const isSwScript = Object.entries(headers).some(
+        ([k, v]) => k.toLowerCase() === "service-worker" && String(v).toLowerCase() === "script",
+      );
+      if (isSwScript) {
+        const msg = `[${vp.id}] Blocked ServiceWorker script fetch: ${details.url}`;
+        tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
+        params.consoleErrors.push(msg);
+        callback({ cancel: true });
+        return;
+      }
+      callback({ cancel: false });
     });
 
     const disableWebglForCi =
@@ -406,7 +428,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             if (paintSeq > sinceSeq) finish(img);
           };
           const onAbort = () => finish(null);
-          const timer = setTimeout(() => finish(latestPaintImage), timeoutMs);
+          // On timeout return `null` (NEVER a stale `latestPaintImage` from an earlier phase or about:blank)
+          const timer = setTimeout(() => finish(null), timeoutMs);
           paintWaiters.add(onPaint);
           signal?.addEventListener("abort", onAbort, { once: true });
         });
@@ -432,6 +455,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
         try {
           sess.webRequest.onBeforeRequest(null);
+          sess.webRequest.onBeforeSendHeaders(null);
           await Promise.race([
             Promise.allSettled([sess.clearStorageData(), sess.clearCache()]),
             new Promise<void>((r) => setTimeout(r, 2000)),
@@ -671,8 +695,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       };
 
       const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
-      if (await capturePng(ctrlHandle, frameMenu, params.startMs, "01-menu", params.signal)) {
+      const capturedMenu = await capturePng(ctrlHandle, frameMenu, params.startMs, "01-menu", params.signal);
+      if (capturedMenu) {
         frames.push(frameMenu);
+      } else {
+        pageErrors.push(`[${vp.id}] Failed to capture valid menu evidence screenshot (01-menu)`);
       }
 
       // Assertion 1: boot_no_errors
@@ -687,7 +714,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         name: "Boot cleanly without errors and render canvas",
         mandatory: isMandatory("boot_no_errors"),
         passed: bootOk,
-        screenshotPath: frameMenu,
+        ...(capturedMenu ? { screenshotPath: frameMenu } : {}),
         ...(bootOk
           ? {}
           : {
@@ -785,8 +812,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
-      if (await capturePng(ctrlHandle, framePlaying, params.startMs, "02-playing", params.signal)) {
+      const capturedPlaying = await capturePng(
+        ctrlHandle,
+        framePlaying,
+        params.startMs,
+        "02-playing",
+        params.signal,
+      );
+      if (capturedPlaying) {
         frames.push(framePlaying);
+      } else {
+        pageErrors.push(`[${vp.id}] Failed to capture valid playing evidence screenshot (02-playing)`);
       }
 
       assertions.push({
@@ -795,7 +831,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         name: "Real start interaction transitions game to playing phase",
         mandatory: isMandatory("start_transitions_to_playing"),
         passed: startOk,
-        screenshotPath: framePlaying,
+        ...(capturedPlaying ? { screenshotPath: framePlaying } : {}),
         ...(snapCtrlStart ? { tick: snapCtrlStart.tick } : {}),
         ...(startOk
           ? {}
@@ -864,7 +900,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
           if (vp.hasTouch) {
             const startTick = snapInputStart?.tick ?? 1;
-            const boostEl = await locateElementCenter(inputHandle, "#touch-boost");
+            const boostEl = await locateElementCenter(inputHandle, "#touch-boost", params.signal);
             if (boostEl.found && boostEl.visible && boostEl.enabled) {
               trace.push({ tick: startTick, action: "click_selector", selector: "#touch-boost" });
               await cdpTouchHoldUntilTick(
@@ -876,9 +912,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                 params.signal,
               );
             }
-            const midSnap = await readSnapshotSafe(inputHandle);
+            const midSnap = await readSnapshotSafe(inputHandle, params.signal);
             const midTick = midSnap.ok ? midSnap.snapshot.tick : startTick + 10;
-            const rightEl = await locateElementCenter(inputHandle, "#touch-right");
+            const rightEl = await locateElementCenter(inputHandle, "#touch-right", params.signal);
             if (rightEl.found && rightEl.visible && rightEl.enabled) {
               trace.push({
                 tick: midTick,
@@ -929,8 +965,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
 
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
-      if (await capturePng(inputHandle, frameAction, params.startMs, "03-action", params.signal)) {
+      const capturedAction = await capturePng(
+        inputHandle,
+        frameAction,
+        params.startMs,
+        "03-action",
+        params.signal,
+      );
+      if (capturedAction) {
         frames.push(frameAction);
+      } else {
+        pageErrors.push(`[${vp.id}] Failed to capture valid action evidence screenshot (03-action)`);
       }
 
       const inputCheck = inputInteractionError
@@ -943,7 +988,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         name: "Real player input demonstrably diverges from identical cold-start baseline at matched simulation tick",
         mandatory: isMandatory("real_input_moves_player"),
         passed: inputCheck.ok,
-        screenshotPath: frameAction,
+        ...(capturedAction ? { screenshotPath: frameAction } : {}),
         ...(snapInputEnd ? { tick: snapInputEnd.tick } : {}),
         ...(inputCheck.reason ? { message: inputCheck.reason } : {}),
       });
@@ -1006,8 +1051,19 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
-      if (await capturePng(inputHandle, frameRestart, params.startMs, "04-restarted", params.signal)) {
+      const capturedRestart = await capturePng(
+        inputHandle,
+        frameRestart,
+        params.startMs,
+        "04-restarted",
+        params.signal,
+      );
+      if (capturedRestart) {
         frames.push(frameRestart);
+      } else {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture valid restarted evidence screenshot (04-restarted)`,
+        );
       }
 
       const restartCheck = finalRestartError
@@ -1027,7 +1083,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         name: "Real restart resets score, hull, progress, boost, upgrades, tick, position, and baseline dynamics cleanly",
         mandatory: isMandatory("restart_resets_state_cleanly"),
         passed: restartCheck.ok,
-        screenshotPath: frameRestart,
+        ...(capturedRestart ? { screenshotPath: frameRestart } : {}),
         ...(snapAfterRestart ? { tick: snapAfterRestart.tick } : {}),
         ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
       });
@@ -1256,6 +1312,7 @@ async function drainRecordedTrajectory(
 async function locateElementCenter(
   handle: ElectronPlaytestPageHandle,
   selector: string,
+  signal?: AbortSignal,
 ): Promise<ElementCenterResult> {
   return evalJson<ElementCenterResult>(
     handle,
@@ -1279,6 +1336,7 @@ async function locateElementCenter(
         reason: !visible ? "Element is hidden" : !unobscured ? "Element is obscured" : disabled ? "Element is disabled" : undefined,
       };
     })()`,
+    signal,
   );
 }
 
@@ -1398,7 +1456,7 @@ async function triggerRealStart(
 ): Promise<void> {
   const selectors = ["#btn-start", "[data-pressmake-start]", "button"];
   for (const sel of selectors) {
-    const loc = await locateElementCenter(handle, sel);
+    const loc = await locateElementCenter(handle, sel, signal);
     if (loc.found && loc.visible) {
       if (!loc.enabled) {
         throw new Error(`Start control "${sel}" is visible but disabled`);
@@ -1407,16 +1465,16 @@ async function triggerRealStart(
       if (vp.hasTouch) {
         await cdpTouchHold(handle, loc.x, loc.y, 45, signal);
       } else {
-        await cdpMouseClick(handle, loc.x, loc.y);
+        await cdpMouseClick(handle, loc.x, loc.y, signal);
       }
       return;
     }
   }
   // Fallback: press Space if no visible start button exists
   trace.push({ tick: 0, action: "key_down", key: "Space" });
-  await cdpKeyEvent(handle, "rawKeyDown", "Space");
+  await cdpKeyEvent(handle, "rawKeyDown", "Space", signal);
   await sleep(50, signal);
-  await cdpKeyEvent(handle, "keyUp", "Space");
+  await cdpKeyEvent(handle, "keyUp", "Space", signal);
   trace.push({ tick: 0, action: "key_up", key: "Space" });
 }
 
@@ -1428,7 +1486,7 @@ async function triggerRealRestart(
   signal?: AbortSignal,
 ): Promise<void> {
   for (const sel of ["#btn-hud-restart", "#btn-restart"]) {
-    const loc = await locateElementCenter(handle, sel);
+    const loc = await locateElementCenter(handle, sel, signal);
     if (loc.found && loc.visible) {
       if (!loc.enabled) {
         throw new Error(`Restart control "${sel}" is visible but disabled`);
@@ -1437,17 +1495,27 @@ async function triggerRealRestart(
       if (hasTouch) {
         await cdpTouchHold(handle, loc.x, loc.y, 45, signal);
       } else {
-        await cdpMouseClick(handle, loc.x, loc.y);
+        await cdpMouseClick(handle, loc.x, loc.y, signal);
       }
       return;
     }
   }
   trace.push({ tick, action: "key_down", key: "KeyR" });
-  await cdpKeyEvent(handle, "rawKeyDown", "KeyR");
-  await cdpKeyEvent(handle, "char", "KeyR");
+  await cdpKeyEvent(handle, "rawKeyDown", "KeyR", signal);
+  await cdpKeyEvent(handle, "char", "KeyR", signal);
   await sleep(50, signal);
-  await cdpKeyEvent(handle, "keyUp", "KeyR");
+  await cdpKeyEvent(handle, "keyUp", "KeyR", signal);
   trace.push({ tick, action: "key_up", key: "KeyR" });
+}
+
+function isValidDecodedPng(png: Buffer): boolean {
+  if (png.byteLength === 0) return false;
+  try {
+    const decoded = decodeStandardPngRgba(png);
+    return decoded.width > 0 && decoded.height > 0 && decoded.pixels.byteLength > 0;
+  } catch {
+    return false;
+  }
 }
 
 async function capturePng(
@@ -1457,6 +1525,7 @@ async function capturePng(
   label: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  if (signal?.aborted) throw makeAbortError();
   try {
     if (handle.win.isDestroyed()) return false;
     const beforeSeq = handle.getPaintSeq();
@@ -1465,12 +1534,13 @@ async function capturePng(
     } catch {
       // ignore
     }
-    let image = await handle.waitForNextPaint(beforeSeq, 350, signal);
+    let image = await handle.waitForNextPaint(beforeSeq, 450, signal);
+    if (signal?.aborted) throw makeAbortError();
     let source = "osr-paint";
 
     if (image && !image.isEmpty()) {
       const png = image.toPNG();
-      if (png.byteLength > 0) {
+      if (isValidDecodedPng(png)) {
         await writeFile(outPath, png);
         tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
         return true;
@@ -1488,34 +1558,39 @@ async function capturePng(
       );
       if (cdpShot?.data) {
         const png = Buffer.from(cdpShot.data, "base64");
-        if (png.byteLength > 0) {
+        if (isValidDecodedPng(png)) {
           await writeFile(outPath, png);
           source = "cdp-surface";
           tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
           return true;
         }
       }
-    } catch {
+    } catch (err) {
+      if ((err as Error).name === "AbortError") throw err;
       // Fall through to capturePage
     }
+
+    if (signal?.aborted) throw makeAbortError();
 
     // Fallback 2: bounded capturePage
     image = await Promise.race([
       handle.win.webContents.capturePage(),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 2_500)),
     ]);
+    if (signal?.aborted) throw makeAbortError();
     if (image && !image.isEmpty()) {
       const png = image.toPNG();
-      if (png.byteLength > 0) {
+      if (isValidDecodedPng(png)) {
         await writeFile(outPath, png);
         source = "capturePage";
         tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
         return true;
       }
     }
-    tracePt(startMs, handle.tag, `capture ${label} FAILED (empty frame)`);
+    tracePt(startMs, handle.tag, `capture ${label} FAILED (empty/invalid frame)`);
     return false;
   } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
     tracePt(startMs, handle.tag, `capture ${label} ERROR (${err instanceof Error ? err.message : String(err)})`);
     return false;
   }

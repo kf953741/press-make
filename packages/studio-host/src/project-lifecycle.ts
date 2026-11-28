@@ -340,8 +340,12 @@ export async function openStudioProject(params: {
   await assertNotSymlinkIfExists(metaDir, true);
   await assertNotSymlinkIfExists(path.join(metaDir, PROJECT_JSON), false);
   await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite"), false);
+  await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite-wal"), false);
+  await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite-shm"), false);
   await assertNotSymlinkIfExists(path.join(metaDir, "cas"), true);
-  await assertNotSymlinkIfExists(path.join(metaDir, "cas", "evidence"), true);
+  for (const sub of ["sources", "artifacts", "evidence", "staging", "candidates", "locks"]) {
+    await assertNotSymlinkIfExists(path.join(metaDir, "cas", sub), true);
+  }
 
   const raw = await readFile(path.join(metaDir, PROJECT_JSON), "utf8");
   const project: ProjectMeta = ProjectMetaFileSchema.parse(JSON.parse(raw));

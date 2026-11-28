@@ -162,6 +162,7 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
     if (zipBuf.readUInt32LE(cdPos) !== 0x02014b50) {
       throw new Error(`Invalid ZIP Central Directory signature at offset ${cdPos}`);
     }
+    const cdFlags = zipBuf.readUInt16LE(cdPos + 8);
     const cdMethod = zipBuf.readUInt16LE(cdPos + 10);
     const cdCrc = zipBuf.readUInt32LE(cdPos + 16);
     const cdCompSize = zipBuf.readUInt32LE(cdPos + 20);
@@ -181,6 +182,12 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
     if (out.has(safeName)) {
       throw new Error(`Duplicate ZIP Central Directory entry: ${safeName}`);
     }
+    // Only bit 11 (UTF-8 filename `0x0800`) is supported; reject encryption, data descriptors, etc.
+    if ((cdFlags & ~0x0800) !== 0) {
+      throw new Error(
+        `Unsupported ZIP general purpose bit flags 0x${cdFlags.toString(16)} for ${safeName}`,
+      );
+    }
 
     // Validate matching Local File Header at exact `localOffset`
     if (localOffset + 30 > cdOffset) {
@@ -189,6 +196,7 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
     if (zipBuf.readUInt32LE(localOffset) !== 0x04034b50) {
       throw new Error(`Invalid ZIP Local File Header signature for ${safeName}`);
     }
+    const lhFlags = zipBuf.readUInt16LE(localOffset + 6);
     const lhMethod = zipBuf.readUInt16LE(localOffset + 8);
     const lhCrc = zipBuf.readUInt32LE(localOffset + 14);
     const lhCompSize = zipBuf.readUInt32LE(localOffset + 18);
@@ -204,6 +212,7 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
     const lhName = zipBuf.subarray(lhNameStart, lhNameStart + lhNameLen).toString("utf8");
     if (
       lhName !== cdName ||
+      lhFlags !== cdFlags ||
       lhMethod !== cdMethod ||
       lhCrc !== cdCrc ||
       lhCompSize !== cdCompSize ||

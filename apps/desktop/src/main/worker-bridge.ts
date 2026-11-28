@@ -31,7 +31,10 @@ export class StudioWorkerBridge {
     string,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
-  private readonly activePlaytests = new Map<string, AbortController>();
+  private readonly activePlaytests = new Map<
+    string,
+    { ac: AbortController; turnToken?: string }
+  >();
   private readonly eventListeners = new Set<(ev: SequencedStudioEvent) => void>();
 
   constructor(
@@ -97,7 +100,7 @@ export class StudioWorkerBridge {
         const exitErr = new Error(`Studio UtilityProcess exited unexpectedly (code=${code})`);
         for (const [, p] of this.pendingRpc) p.reject(exitErr);
         this.pendingRpc.clear();
-        for (const [, ac] of this.activePlaytests) ac.abort();
+        for (const [, entry] of this.activePlaytests) entry.ac.abort();
         this.activePlaytests.clear();
         this.child = null;
         this.port = null;
@@ -144,7 +147,10 @@ export class StudioWorkerBridge {
 
         if (msg.type === "run_playtest") {
           const ac = new AbortController();
-          this.activePlaytests.set(msg.runId, ac);
+          this.activePlaytests.set(msg.runId, {
+            ac,
+            ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
+          });
           void this.opts.playtest
             .run({
               ...msg.params,
@@ -174,9 +180,9 @@ export class StudioWorkerBridge {
         }
 
         if (msg.type === "cancel_playtest") {
-          const ac = this.activePlaytests.get(msg.runId);
-          if (ac) {
-            ac.abort();
+          const entry = this.activePlaytests.get(msg.runId);
+          if (entry) {
+            entry.ac.abort();
           }
         }
       });
@@ -222,17 +228,20 @@ export class StudioWorkerBridge {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
-        // On turn RPC timeout, actively abort any in-flight playtests & tell worker to cancel
-        // the active turn so background work never leaks orphaned!
+        // On turn RPC timeout, ONLY abort playtests & turns scoped to this exact RPC request `id`
+        // so an unrelated subsequent turn can NEVER be cancelled by a stale timeout!
         if (TURN_METHODS.has(method)) {
-          for (const [, ac] of this.activePlaytests) {
-            ac.abort();
+          for (const [, entry] of this.activePlaytests) {
+            if (entry.turnToken === id) {
+              entry.ac.abort();
+            }
           }
           if (this.port && this.child) {
             this.safePost({
               type: "rpc_request",
               id: `timeout-cancel-${randomUUID()}`,
               method: "cancelActiveTurn",
+              params: { turnToken: id },
             });
           }
         }
@@ -255,7 +264,7 @@ export class StudioWorkerBridge {
   }
 
   async stop(): Promise<void> {
-    for (const [, ac] of this.activePlaytests) ac.abort();
+    for (const [, entry] of this.activePlaytests) entry.ac.abort();
     this.activePlaytests.clear();
     if (this.port && this.child) {
       await this.call("closeProject", undefined, 5000).catch(() => {});

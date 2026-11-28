@@ -478,8 +478,16 @@ export class PlaywrightPlaytestRunner {
       };
 
       const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
-      await page.screenshot({ path: frameMenu }).catch(() => {});
-      frames.push(frameMenu);
+      let capturedMenu = false;
+      try {
+        await page.screenshot({ path: frameMenu });
+        capturedMenu = true;
+        frames.push(frameMenu);
+      } catch (err) {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture menu evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
       // Assertion 1: boot_no_errors
       const bootOk =
@@ -493,7 +501,7 @@ export class PlaywrightPlaytestRunner {
         name: "Boot cleanly without errors and render canvas",
         mandatory: isMandatory("boot_no_errors"),
         passed: bootOk,
-        screenshotPath: frameMenu,
+        ...(capturedMenu ? { screenshotPath: frameMenu } : {}),
         ...(bootOk
           ? {}
           : {
@@ -589,8 +597,16 @@ export class PlaywrightPlaytestRunner {
       }
 
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
-      await page.screenshot({ path: framePlaying }).catch(() => {});
-      frames.push(framePlaying);
+      let capturedPlaying = false;
+      try {
+        await page.screenshot({ path: framePlaying });
+        capturedPlaying = true;
+        frames.push(framePlaying);
+      } catch (err) {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture playing evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
       assertions.push({
         id: "start_transitions_to_playing",
@@ -598,7 +614,7 @@ export class PlaywrightPlaytestRunner {
         name: "Real start interaction transitions game to playing phase",
         mandatory: isMandatory("start_transitions_to_playing"),
         passed: startOk,
-        screenshotPath: framePlaying,
+        ...(capturedPlaying ? { screenshotPath: framePlaying } : {}),
         ...(snapCtrlStart ? { tick: snapCtrlStart.tick } : {}),
         ...(startOk
           ? {}
@@ -720,8 +736,16 @@ export class PlaywrightPlaytestRunner {
         inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
 
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
-      await page.screenshot({ path: frameAction }).catch(() => {});
-      frames.push(frameAction);
+      let capturedAction = false;
+      try {
+        await page.screenshot({ path: frameAction });
+        capturedAction = true;
+        frames.push(frameAction);
+      } catch (err) {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture action evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
       // Assertion 5: real_input_moves_player (identical cold-start baseline + zero missing telemetry + exact same-tick!)
       const inputCheck = inputInteractionError
@@ -739,7 +763,7 @@ export class PlaywrightPlaytestRunner {
         name: "Real player input demonstrably diverges from identical cold-start baseline at matched simulation tick",
         mandatory: isMandatory("real_input_moves_player"),
         passed: inputCheck.ok,
-        screenshotPath: frameAction,
+        ...(capturedAction ? { screenshotPath: frameAction } : {}),
         ...(snapInputEnd ? { tick: snapInputEnd.tick } : {}),
         ...(inputCheck.reason ? { message: inputCheck.reason } : {}),
       });
@@ -801,8 +825,16 @@ export class PlaywrightPlaytestRunner {
       }
 
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
-      await page.screenshot({ path: frameRestart }).catch(() => {});
-      frames.push(frameRestart);
+      let capturedRestart = false;
+      try {
+        await page.screenshot({ path: frameRestart });
+        capturedRestart = true;
+        frames.push(frameRestart);
+      } catch (err) {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture restarted evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
       // Assertion 6: restart_resets_state_cleanly (state reset + seed/scene preserved + zero telemetry drops + matches cold-start zero-input baseline!)
       const restartCheck = finalRestartError
@@ -822,7 +854,7 @@ export class PlaywrightPlaytestRunner {
         name: "Real restart resets score, hull, progress, boost, upgrades, tick, position, and baseline dynamics cleanly",
         mandatory: isMandatory("restart_resets_state_cleanly"),
         passed: restartCheck.ok,
-        screenshotPath: frameRestart,
+        ...(capturedRestart ? { screenshotPath: frameRestart } : {}),
         ...(snapAfterRestart ? { tick: snapAfterRestart.tick } : {}),
         ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
       });

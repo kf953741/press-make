@@ -45,11 +45,17 @@ export function buildMinimalChildEnv(options?: MinimalChildEnvOptions): Record<s
     const systemRoot = getEnvCaseInsensitive(src, "SystemRoot") ?? "C:\\Windows";
     const system32 = path.win32.join(systemRoot, "System32");
     const wbem = path.win32.join(system32, "Wbem");
+    const winPsDir = path.win32.join(system32, "WindowsPowerShell", "v1.0");
+    const systemDrive =
+      getEnvCaseInsensitive(src, "SystemDrive") ??
+      (/^[a-zA-Z]:/.test(systemRoot) ? systemRoot.slice(0, 2) : "C:");
 
     out.SystemRoot = systemRoot;
+    out.WINDIR = systemRoot;
+    out.SystemDrive = systemDrive;
     out.TEMP = tempDir;
     out.TMP = tempDir;
-    out.Path = [...extraPaths, system32, systemRoot, wbem].join(";");
+    out.Path = [...extraPaths, system32, systemRoot, wbem, winPsDir].join(";");
 
     const comSpec =
       getEnvCaseInsensitive(src, "ComSpec") ?? path.win32.join(system32, "cmd.exe");

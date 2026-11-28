@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
+  EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   GetRevisionEvidenceRequestSchema,
   ImportLocalAssetRequestSchema,
@@ -256,10 +257,13 @@ export function registerDesktopIpc(params: {
     return params.worker.call("closeProject");
   });
 
-  handle(IPC_CHANNELS.ensureV1Bootstrapped, () => params.worker.call("ensureV1Bootstrapped"));
+  handle(IPC_CHANNELS.ensureV1Bootstrapped, (_ev, rawReq) => {
+    const req = EnsureV1BootstrappedRequestSchema.parse(rawReq);
+    return params.worker.call("ensureV1Bootstrapped", req);
+  });
 
   handle(IPC_CHANNELS.startPreview, async (_ev, rawReq) => {
-    const req = StartDesktopPreviewRequestSchema.parse(rawReq ?? {});
+    const req = StartDesktopPreviewRequestSchema.parse(rawReq);
     const info = await params.worker.call<PreviewSessionInfo>("startPreview", {
       ...req,
       frameAncestorsOrigin: WORKBENCH_ORIGIN,

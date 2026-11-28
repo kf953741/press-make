@@ -42,31 +42,61 @@ async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T
   }
 }
 
-const winDriveTypeCache = new Map<string, "local" | "remote" | "unknown">();
+const winDriveTypeCache = new Map<string, "local" | "remote">();
+
+function parseWindowsDriveTypeCode(raw: string): "local" | "remote" | "unknown" {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return "unknown";
+  const code = Number.parseInt(trimmed, 10);
+  // .NET System.IO.DriveType (matches Win32 GetDriveTypeW):
+  // 2 = Removable, 3 = Fixed, 4 = Network, 6 = Ram
+  if (code === 3 || code === 2 || code === 6) return "local";
+  if (code === 4) return "remote";
+  return "unknown";
+}
 
 function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unknown" {
   const key = driveLetter.toUpperCase();
+  if (!/^[A-Z]$/.test(key)) return "unknown";
   const cached = winDriveTypeCache.get(key);
   if (cached) return cached;
-  try {
-    const out = execFileSync("fsutil.exe", ["fsinfo", "drivetype", `${key}:`], {
-      encoding: "utf8",
-      timeout: 1500,
-      windowsHide: true,
-    });
-    const lower = out.toLowerCase();
-    const kind: "local" | "remote" | "unknown" =
-      lower.includes("remote") || lower.includes("network") ? "remote" : "local";
-    winDriveTypeCache.set(key, kind);
-    return kind;
-  } catch {
-    return "unknown";
+
+  const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
+  const psCandidates = [
+    path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    "powershell.exe",
+    "pwsh.exe",
+  ];
+  const psCommand = `(New-Object System.IO.DriveInfo '${key}').DriveType.value__`;
+
+  for (const exe of psCandidates) {
+    try {
+      const out = execFileSync(
+        exe,
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCommand],
+        {
+          encoding: "utf8",
+          timeout: 5000,
+          windowsHide: true,
+        },
+      );
+      const kind = parseWindowsDriveTypeCode(out);
+      if (kind === "local" || kind === "remote") {
+        winDriveTypeCache.set(key, kind);
+        return kind;
+      }
+      return "unknown";
+    } catch {
+      // Try next PowerShell candidate if binary wasn't found
+    }
   }
+  return "unknown";
 }
 
 /**
- * Rejects Windows UNC network shares AND Windows mapped network drives (`DRIVE_REMOTE`)
- * where SQLite WAL & local atomic rename guarantees do not hold.
+ * Rejects Windows UNC network shares, Windows mapped network drives (`DRIVE_REMOTE`),
+ * and unverifiable Windows drive types (fail-closed) where SQLite WAL & local atomic
+ * rename guarantees do not hold.
  */
 export function assertLocalNonNetworkRoot(
   rootPath: string,
@@ -89,9 +119,15 @@ export function assertLocalNonNetworkRoot(
     const driveMatch = /^(?:\\\\\?\\)?([a-zA-Z]):[\\/]/.exec(rootPath);
     if (driveMatch?.[1]) {
       const probe = opts?.probeDriveType ?? probeWindowsDriveType;
-      if (probe(driveMatch[1]) === "remote") {
+      const driveKind = probe(driveMatch[1]);
+      if (driveKind === "remote") {
         throw new SandboxViolationError(
           `Mapped network drive (${driveMatch[1].toUpperCase()}:) is not supported for active Press Make workspace or ledger: ${rootPath}`,
+        );
+      }
+      if (driveKind !== "local") {
+        throw new SandboxViolationError(
+          `Unable to verify local non-network drive type (${driveMatch[1].toUpperCase()}:) for active Press Make workspace or ledger: ${rootPath}`,
         );
       }
     }

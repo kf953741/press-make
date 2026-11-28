@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -26,6 +26,7 @@ import {
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
 import { isProcessAlive } from "./lock.js";
+import { SandboxViolationError, assertLocalNonNetworkRoot } from "./sandbox.js";
 
 export class LedgerConflictError extends Error {
   readonly code = "CAS_CONFLICT" as const;
@@ -111,7 +112,36 @@ export class LocalLedger {
 
   constructor(readonly dbPath: string) {
     if (dbPath !== ":memory:") {
-      mkdirSync(path.dirname(dbPath), { recursive: true });
+      assertLocalNonNetworkRoot(dbPath);
+      const dbDir = path.dirname(dbPath);
+      try {
+        const dirSt = lstatSync(dbDir);
+        if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+          throw new SandboxViolationError(`Ledger directory is a symlink/junction or non-directory: ${dbDir}`);
+        }
+      } catch (err) {
+        if (err instanceof SandboxViolationError) throw err;
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          mkdirSync(dbDir, { recursive: true });
+        } else {
+          throw err;
+        }
+      }
+      for (const filePath of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try {
+          const st = lstatSync(filePath);
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw new SandboxViolationError(
+              `SQLite ledger file is a symlink/junction or non-regular file: ${filePath}`,
+            );
+          }
+        } catch (err) {
+          if (err instanceof SandboxViolationError) throw err;
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+          }
+        }
+      }
     }
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`

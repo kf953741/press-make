@@ -700,5 +700,184 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     );
     expect(resTickGapBracket.ok).toBe(false);
     expect(resTickGapBracket.reason).toMatch(/zero divergence/i);
+
+    // P0-5 Round 2 Repro 1a: Missing pre-input control anchor (`snapInputStart.tick=6` before first
+    // control point at tick 8) with constant +16px Y offset & identical +5/tick velocity MUST be rejected!
+    const ctrlMissingAnchor = {
+      points: [mkPoint(8, 200, 140), mkPoint(12, 200, 160), mkPoint(16, 200, 180)],
+      violations: [],
+    };
+    const inputConst16Offset = {
+      points: [mkPoint(8, 200, 156), mkPoint(12, 200, 176), mkPoint(16, 200, 196)],
+      violations: [],
+    };
+    const resMissingAnchor = evaluateSameTickDifferential(
+      ctrlMissingAnchor,
+      inputConst16Offset,
+      makeSnap(8, 200, 140),
+      makeSnap(6, 200, 146),
+    );
+    expect(resMissingAnchor.ok).toBe(false);
+    expect(resMissingAnchor.reason).toMatch(/control anchor/i);
+
+    // P0-5 Round 2 Repro 1b: Even when bracketed `[1..8]`, constant +16px Y offset with identical
+    // +5/tick velocity (`105->140` vs `121->156`, `startDy=41 <= 44`) MUST be rejected by bracket check!
+    const resBracket16Offset = evaluateSameTickDifferential(
+      ctrlMissingAnchor,
+      inputConst16Offset,
+      makeSnap(1, 200, 105),
+      makeSnap(6, 200, 146),
+    );
+    expect(resBracket16Offset.ok).toBe(false);
+    expect(resBracket16Offset.reason).toMatch(/bounded control bracket/i);
+
+    // P0-5 Round 2 Repro 2: Input starts at tick 12, divergence ONLY at pre-input ticks 8 & 9,
+    // identical trajectories from tick 12 onward -> MUST be rejected!
+    const ctrlPreInput = {
+      points: [
+        mkPoint(8, 200, 380),
+        mkPoint(9, 200, 377.5),
+        mkPoint(12, 200, 370),
+        mkPoint(16, 200, 360),
+        mkPoint(20, 200, 350),
+      ],
+      violations: [],
+    };
+    const inputPreInputDrift = {
+      points: [
+        mkPoint(8, 240, 380), // pre-input divergence before tick 12!
+        mkPoint(9, 240, 377.5),
+        mkPoint(12, 200, 370),
+        mkPoint(16, 200, 360),
+        mkPoint(20, 200, 350),
+      ],
+      violations: [],
+    };
+    const resPreInputDrift = evaluateSameTickDifferential(
+      ctrlPreInput,
+      inputPreInputDrift,
+      makeSnap(12, 200, 370),
+      makeSnap(12, 200, 370),
+    );
+    expect(resPreInputDrift.ok).toBe(false);
+    expect(resPreInputDrift.reason).toMatch(/pre-input/i);
+
+    // Even a pre-input event-only "boost" at tick 9 before input starts at tick 12 MUST NOT pass!
+    const inputPreInputBoostEvent = {
+      points: [
+        { ...mkPoint(8, 200, 380), recentEvents: ["boost"] },
+        { ...mkPoint(9, 200, 377.5), recentEvents: ["boost"] },
+        mkPoint(12, 200, 370),
+        mkPoint(16, 200, 360),
+        mkPoint(20, 200, 350),
+      ],
+      violations: [],
+    };
+    const resPreInputBoostEvent = evaluateSameTickDifferential(
+      ctrlPreInput,
+      inputPreInputBoostEvent,
+      makeSnap(12, 200, 370),
+      makeSnap(12, 200, 370),
+    );
+    expect(resPreInputBoostEvent.ok).toBe(false);
+    expect(resPreInputBoostEvent.reason).toMatch(/zero divergence/i);
+  });
+
+  it("rejects empty contactSheetPaths in finalizeGatedEvidence and blocks Service-Worker: script fetches at sealed server boundary", async () => {
+    const { finalizeGatedEvidence } = await import("./core-assertions.js");
+    const { startSealedArtifactServer } = await import("./server.js");
+    const { normalizeAndHashManifest, sha256Hex } = await import("@pressmake/protocol/node");
+
+    const profile: PlaytestProfile = {
+      engineId: "phaser-2d",
+      viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+      bootTimeoutMs: 10_000,
+      requiresWebGL: false,
+      requiresPressMakeHook: true,
+      allowSmokePromotion: false,
+      mandatoryAssertions: ["boot_no_errors"],
+      defaultSeed: 42,
+      defaultSceneId: "harbor",
+    };
+
+    const emptyFramesEv = finalizeGatedEvidence({
+      evidenceId: "ev-empty-frames",
+      artifactDigestHex: "a".repeat(64),
+      suiteVersion: "1.0.0",
+      profile,
+      seed: 42,
+      startSceneId: "harbor",
+      environments: [
+        {
+          browserName: "chromium",
+          browserVersion: "136.0.0.0",
+          gpuBackend: "canvas2d",
+          renderMode: "software",
+          webgl2Available: false,
+          viewportId: "desktop",
+          viewportWidth: 1280,
+          viewportHeight: 720,
+        },
+      ],
+      assertions: [
+        {
+          id: "boot_no_errors",
+          viewportId: "desktop",
+          name: "boot",
+          mandatory: true,
+          passed: true,
+        },
+      ],
+      contactSheetPaths: [],
+      tracePath: "trace.json",
+      consoleErrors: [],
+      waivedConsoleErrors: [],
+      pageErrors: [],
+      allViewportsDetectedHook: true,
+      durationMs: 100,
+    });
+    expect(emptyFramesEv.promotable).toBe(false);
+    expect(emptyFramesEv.verificationLevel).toBe("failed");
+
+    // Verify sealed server blocks ServiceWorker script fetches (`Service-Worker: script`) with HTTP 403!
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-sw-server-"));
+    try {
+      const htmlBuf = Buffer.from("<!doctype html><html><body>ok</body></html>", "utf8");
+      const jsBuf = Buffer.from("self.addEventListener('fetch', () => {});", "utf8");
+      await writeFile(path.join(tmpDir, "index.html"), htmlBuf);
+      await writeFile(path.join(tmpDir, "sw.js"), jsBuf);
+      const hashed = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          { path: "index.html", bytes: htmlBuf.byteLength, sha256Hex: sha256Hex(htmlBuf), contentType: "text/html; charset=utf-8" },
+          { path: "sw.js", bytes: jsBuf.byteLength, sha256Hex: sha256Hex(jsBuf), contentType: "text/javascript; charset=utf-8" },
+        ],
+        totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+      });
+      const srv = await startSealedArtifactServer({
+        manifest: hashed.canonicalManifest,
+        artifactDigestHex: hashed.artifactDigestHex,
+        artifactDigestLabel: hashed.artifactDigestLabel,
+        outDir: tmpDir,
+        durationMs: 1,
+        warnings: [],
+      });
+      try {
+        const normalRes = await fetch(`${srv.baseUrl}/sw.js`);
+        expect(normalRes.status).toBe(200);
+        const swRes = await fetch(`${srv.baseUrl}/sw.js`, {
+          headers: { "Service-Worker": "script" },
+        });
+        expect(swRes.status).toBe(403);
+        expect(srv.getBlockedEgress().some((m) => /ServiceWorker/i.test(m))).toBe(true);
+      } finally {
+        await srv.close();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
