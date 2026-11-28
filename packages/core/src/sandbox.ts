@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { assertSafeRelativePosixPath } from "@pressmake/protocol";
@@ -43,6 +44,7 @@ async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T
 }
 
 const winDriveTypeCache = new Map<string, "local" | "remote">();
+let lastWinDriveProbeDiag = "";
 
 function parseWindowsDriveTypeCode(raw: string): "local" | "remote" | "unknown" {
   const trimmed = raw.trim();
@@ -55,31 +57,76 @@ function parseWindowsDriveTypeCode(raw: string): "local" | "remote" | "unknown" 
   return "unknown";
 }
 
+function isUncPath(p: string): boolean {
+  return p.startsWith("\\\\") || p.startsWith("//") || /^\\\\\?\\UNC\\/i.test(p);
+}
+
+function buildPowerShellProbeEnv(systemRoot: string): Record<string, string> {
+  const system32 = path.win32.join(systemRoot, "System32");
+  const wbem = path.win32.join(system32, "Wbem");
+  const winPsDir = path.win32.join(system32, "WindowsPowerShell", "v1.0");
+  const psModules = path.win32.join(winPsDir, "Modules");
+  const systemDrive = /^[a-zA-Z]:/.test(systemRoot) ? systemRoot.slice(0, 2) : "C:";
+  const tempDir = process.env.TEMP || process.env.TMP || os.tmpdir();
+  return {
+    SystemRoot: systemRoot,
+    WINDIR: systemRoot,
+    SystemDrive: systemDrive,
+    ComSpec: process.env.ComSpec || path.win32.join(system32, "cmd.exe"),
+    OS: "Windows_NT",
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    TEMP: tempDir,
+    TMP: tempDir,
+    // PowerShell 5.1 hangs on startup when USERPROFILE / PSModulePath are completely stripped
+    // (as in our minimal UtilityProcess env). Point profile dirs at our controlled TEMP dir only!
+    USERPROFILE: tempDir,
+    LOCALAPPDATA: tempDir,
+    APPDATA: tempDir,
+    PSModulePath: psModules,
+    Path: [system32, systemRoot, wbem, winPsDir].join(";"),
+  };
+}
+
 function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unknown" {
   const key = driveLetter.toUpperCase();
   if (!/^[A-Z]$/.test(key)) return "unknown";
   const cached = winDriveTypeCache.get(key);
   if (cached) return cached;
 
+  // Stage 1 (0ms in-process Win32 GetFinalPathNameByHandleW): immediately catches mapped network
+  // drives (`net use Z: \\server\share`) and `subst` mappings to UNC shares with zero subprocess!
+  try {
+    const nativeRoot = realpathSync.native(`${key}:\\`);
+    if (isUncPath(nativeRoot)) {
+      winDriveTypeCache.set(key, "remote");
+      return "remote";
+    }
+  } catch (err) {
+    lastWinDriveProbeDiag = `realpath(${key}:\\): ${err instanceof Error ? err.message : String(err)}`;
+    return "unknown";
+  }
+
+  // Stage 2: Locale-independent, non-admin numeric System.IO.DriveType verification via PowerShell
+  // with explicit non-hanging stdin & self-contained minimal PowerShell runtime env!
   const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
+  const psEnv = buildPowerShellProbeEnv(systemRoot);
   const psCandidates = [
     path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    "powershell.exe",
     "pwsh.exe",
   ];
   const psCommand = `(New-Object System.IO.DriveInfo '${key}').DriveType.value__`;
+  const diagParts: string[] = [];
 
   for (const exe of psCandidates) {
     try {
-      // CRITICAL on Windows GUI-subsystem processes (e.g. Electron UtilityProcess):
-      // PowerShell 5.1 hangs waiting for stdin unless BOTH `-InputFormat None` AND
-      // `stdio: ["ignore", "pipe", "pipe"]` are explicitly passed!
       const out = execFileSync(
         exe,
         [
           "-NoLogo",
           "-NoProfile",
           "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
           "-InputFormat",
           "None",
           "-OutputFormat",
@@ -89,6 +136,7 @@ function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unkno
         ],
         {
           encoding: "utf8",
+          env: psEnv,
           stdio: ["ignore", "pipe", "pipe"],
           timeout: 8000,
           windowsHide: true,
@@ -99,15 +147,16 @@ function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unkno
         winDriveTypeCache.set(key, kind);
         return kind;
       }
-      return "unknown";
+      diagParts.push(`${path.win32.basename(exe)}: unexpected="${out.trim().slice(0, 60)}"`);
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") {
-        continue;
-      }
-      // Binary existed but failed/timed out; try next candidate only if another binary exists
+      const e = err as NodeJS.ErrnoException & { stderr?: string | Buffer; status?: number | null };
+      const stderrText = e.stderr ? String(e.stderr).trim().replace(/\s+/g, " ").slice(0, 100) : "";
+      diagParts.push(
+        `${path.win32.basename(exe)}: code=${e.code ?? e.status ?? "err"} ${stderrText || e.message.slice(0, 80)}`,
+      );
     }
   }
+  lastWinDriveProbeDiag = diagParts.join(" | ").slice(0, 200);
   return "unknown";
 }
 
@@ -123,11 +172,7 @@ export function assertLocalNonNetworkRoot(
     probeDriveType?: (driveLetter: string) => "local" | "remote" | "unknown";
   },
 ): void {
-  if (
-    rootPath.startsWith("\\\\") ||
-    rootPath.startsWith("//") ||
-    /^\\\\\?\\UNC\\/i.test(rootPath)
-  ) {
+  if (isUncPath(rootPath)) {
     throw new SandboxViolationError(
       `Network/UNC path is not supported for active Press Make workspace or ledger: ${rootPath}`,
     );
@@ -144,8 +189,9 @@ export function assertLocalNonNetworkRoot(
         );
       }
       if (driveKind !== "local") {
+        const suffix = !opts?.probeDriveType && lastWinDriveProbeDiag ? ` [${lastWinDriveProbeDiag}]` : "";
         throw new SandboxViolationError(
-          `Unable to verify local non-network drive type (${driveMatch[1].toUpperCase()}:) for active Press Make workspace or ledger: ${rootPath}`,
+          `Unable to verify local non-network drive type (${driveMatch[1].toUpperCase()}:) for active Press Make workspace or ledger: ${rootPath}${suffix}`,
         );
       }
     }

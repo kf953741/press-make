@@ -129,7 +129,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("enforces explicit minimal child env whitelist with zero secret/canary leakage on both macOS and Windows", () => {
+  it("enforces explicit minimal child env whitelist with zero secret/canary leakage on both macOS and Windows", async () => {
     const poisoned = {
       OPENAI_API_KEY: "sk-canary-secret",
       ANTHROPIC_API_KEY: "ant-canary-secret",
@@ -168,6 +168,31 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(macEnv.ANTHROPIC_API_KEY).toBeUndefined();
     expect(macEnv.NODE_OPTIONS).toBeUndefined();
     expect(macEnv.ESBUILD_BINARY_PATH).toBeUndefined();
+
+    // On Windows CI, directly verify assertLocalNonNetworkRoot succeeds inside a fresh child
+    // Node process running with the exact stripped `buildMinimalChildEnv()`!
+    if (process.platform === "win32") {
+      const { execFileSync } = await import("node:child_process");
+      const minimalWinEnv = buildMinimalChildEnv({
+        platform: "win32",
+        controlledTempDir: tmpRoot,
+      });
+      const probeOut = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { assertLocalNonNetworkRoot } from "@pressmake/core"; assertLocalNonNetworkRoot(${JSON.stringify(tmpRoot)}); console.log("OK");`,
+        ],
+        {
+          env: minimalWinEnv,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 15_000,
+        },
+      );
+      expect(probeOut.trim()).toBe("OK");
+    }
   });
 
   it("encrypts provider secrets outside project directories and never exposes raw keys via listConfiguredProviders", async () => {
