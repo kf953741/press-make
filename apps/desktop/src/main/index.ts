@@ -205,22 +205,29 @@ async function runPackagedSmokeVerification(params: {
   worker: StudioWorkerBridge;
   ipc: DesktopIpcController;
   playtest: ElectronPlaytestRunner;
+  preloadPath: string;
   engineOptions: ReturnType<typeof resolveDesktopRuntimePaths>["engineOptions"];
   managedProjectsRoot: string;
 }): Promise<void> {
   const outPath = process.env.PRESSMAKE_SMOKE_OUT;
   const smokeTempRoot = path.join(os.tmpdir(), `pressmake-desktop-smoke-${Date.now().toString(36)}`);
   await mkdir(smokeTempRoot, { recursive: true });
+  const smokeStartMs = Date.now();
+  const traceStep = (msg: string) => {
+    console.log(`[smoke +${Date.now() - smokeStartMs}ms] ${msg}`);
+  };
 
   const checks: Record<string, { ok: boolean; detail: string }> = {};
   const record = (name: string, ok: boolean, detail: string) => {
     checks[name] = { ok, detail };
+    traceStep(`${ok ? "PASS" : "FAIL"} ${name}: ${detail}`);
     if (!ok) {
       throw new Error(`Smoke check "${name}" failed: ${detail}`);
     }
   };
 
   try {
+    traceStep("Starting M0 desktop smoke suite");
     // 1. UtilityProcess environment isolation & native `node:sqlite` WAL health
     const envAudit = await params.worker.call<WorkerEnvAudit>("auditEnvironment");
     record(
@@ -332,9 +339,24 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(subframeProbe),
     );
 
-    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, fast rollback v2 -> v1, and itch.io ZIP export!
+    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, fast rollback v2 -> v1, projectId guard, and itch.io ZIP export!
+    const wrongProjectBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
+      try {
+        await window.pressmakeDesktop.submitTuningSave({
+          projectId: "pm-wrong-project-handle",
+          expectedRevision: 1,
+          expectedCasVersion: ${stateAfterV1.pointers.casVersion},
+          tuningPatch: { cruiseSpeed: 260 }
+        });
+        return false;
+      } catch (e) {
+        return /Project handle mismatch/i.test(String(e));
+      }
+    })()`)) as boolean;
+
     const tuneRes = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.submitTuningSave({
+        projectId: ${JSON.stringify(stateAfterV1.project.projectId)},
         expectedRevision: 1,
         expectedCasVersion: ${stateAfterV1.pointers.casVersion},
         tuningPatch: { cruiseSpeed: 260, boostMultiplier: 1.75 }
@@ -346,6 +368,7 @@ async function runPackagedSmokeVerification(params: {
     const rbStart = Date.now();
     const rbRes = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.submitRollback({
+        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
         targetRevision: 1,
         expectedRevision: 2,
         expectedCasVersion: ${stateAfterV2.pointers.casVersion}
@@ -354,26 +377,27 @@ async function runPackagedSmokeVerification(params: {
     const rbElapsedMs = Date.now() - rbStart;
 
     const outZip = path.join(smokeTempRoot, "smoke-export.zip");
-    params.ipc.authorizeExportPath(outZip);
+    await params.ipc.authorizeExportPath(outZip);
     await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.exportRevisionZip({ revision: 2, outZipPath: ${JSON.stringify(outZip)} })`,
+      `window.pressmakeDesktop.exportRevisionZip({ projectId: ${JSON.stringify(stateAfterV2.project.projectId)}, revision: 2, outZipPath: ${JSON.stringify(outZip)} })`,
     );
     const zipEntries = extractZipEntries(await readFile(outZip));
     record(
       "tuning_rollback_and_zip_export",
       Boolean(
-        tuneRes.committed &&
+        wrongProjectBlocked &&
+          tuneRes.committed &&
           tuneRes.revision?.revision === 2 &&
           rbRes.committed &&
           zipEntries.has("index.html") &&
           zipEntries.has("assets/main.js"),
       ),
-      `v2=${tuneRes.revision?.revision}, rollbackMs=${rbElapsedMs}, zipFiles=${zipEntries.size}`,
+      `wrongProjectBlocked=${wrongProjectBlocked}, v2=${tuneRes.revision?.revision}, rollbackMs=${rbElapsedMs}, zipFiles=${zipEntries.size}`,
     );
 
     // 7. Evidence frames readable via IPC data URLs (zero `file://`)
     const evPayload = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.getRevisionEvidence({ revision: 1 })`,
+      `window.pressmakeDesktop.getRevisionEvidence({ projectId: ${JSON.stringify(stateAfterV1.project.projectId)}, revision: 1 })`,
     )) as { frames: Array<{ name: string; dataUrl: string }> };
     record(
       "evidence_frames_ipc_data_urls",
@@ -381,7 +405,7 @@ async function runPackagedSmokeVerification(params: {
       `frames=${evPayload.frames.length}`,
     );
 
-    // 8. ElectronPlaytestRunner MUST reject external HTTP + WebSocket egress BEFORE handshake!
+    // 8. ElectronPlaytestRunner MUST block external HTTP, WebSocket, WebRTC, and ServiceWorker egress!
     let trapHits = 0;
     const trapServer = createServer((_req, res) => {
       trapHits++;
@@ -404,7 +428,10 @@ async function runPackagedSmokeVerification(params: {
         "utf8",
       );
       const jsBuf = Buffer.from(
-        `fetch("http://127.0.0.1:${trapPort}/leak").catch(() => {});\ntry { new WebSocket("ws://127.0.0.1:${trapPort}/ws"); } catch {}\n`,
+        `fetch("http://127.0.0.1:${trapPort}/leak").catch(() => {});\n` +
+          `try { new WebSocket("ws://127.0.0.1:${trapPort}/ws"); } catch {}\n` +
+          `try { new RTCPeerConnection(); } catch {}\n` +
+          `try { navigator.serviceWorker?.register("/sw.js")?.catch(() => {}); } catch {}\n`,
         "utf8",
       );
       await writeFile(path.join(badOutDir, "index.html"), htmlBuf);
@@ -456,16 +483,74 @@ async function runPackagedSmokeVerification(params: {
         startSceneId: "harbor",
         evidenceOutputDir: path.join(smokeTempRoot, "bad-egress-ev"),
       });
+      const sawRtcBlock = badEv.consoleErrors.some((e) => /WebRTC/i.test(e));
+      const sawSwBlock = badEv.consoleErrors.some((e) => /ServiceWorker/i.test(e));
       record(
-        "electron_playtest_blocks_external_http_and_ws",
-        !badEv.promotable && trapHits === 0,
-        `promotable=${badEv.promotable}, trapHits=${trapHits}, consoleErrors=${badEv.consoleErrors.length}`,
+        "electron_playtest_blocks_external_http_ws_webrtc_sw",
+        !badEv.promotable && trapHits === 0 && sawRtcBlock && sawSwBlock,
+        `promotable=${badEv.promotable}, trapHits=${trapHits}, rtcBlocked=${sawRtcBlock}, swBlocked=${sawSwBlock}, consoleErrors=${badEv.consoleErrors.length}`,
       );
     } finally {
       await new Promise<void>((resolve) => trapServer.close(() => resolve()));
     }
 
-    // 9. Unauthorized path rejection + authorized reopen + corrupted CAS `needs_repair` detection!
+    // 9. Packaged negative checks: untrusted parent origin framing CSP rejection & unauthorized WebContents IPC rejection!
+    const untrustedParentServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html><body><iframe id="evil-embed" src="${preview.baseUrl}/"></iframe></body></html>`,
+      );
+    });
+    await new Promise<void>((resolve) => untrustedParentServer.listen(0, "127.0.0.1", resolve));
+    const evilParentAddr = untrustedParentServer.address();
+    const evilParentPort = typeof evilParentAddr === "object" && evilParentAddr ? evilParentAddr.port : 0;
+    const rogueWin = new BrowserWindow({
+      show: false,
+      width: 640,
+      height: 480,
+      webPreferences: {
+        preload: params.preloadPath,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    try {
+      let cspFrameFailedCode: number | null = null;
+      rogueWin.webContents.on("did-fail-load", (_ev, errorCode, _desc, validatedURL, isMainFrame) => {
+        if (!isMainFrame && validatedURL.startsWith(preview.origin)) {
+          cspFrameFailedCode = errorCode;
+        }
+      });
+      await rogueWin.loadURL(`http://127.0.0.1:${evilParentPort}/`);
+      await new Promise((r) => setTimeout(r, 400));
+      const rogueIpcRejected = (await rogueWin.webContents.executeJavaScript(`(async () => {
+        try {
+          await window.pressmakeDesktop.getHostStatus();
+          return false;
+        } catch (e) {
+          return /Rejected IPC call/i.test(String(e));
+        }
+      })()`)) as boolean;
+      let evilEmbedExecutedGame = false;
+      for (const f of rogueWin.webContents.mainFrame.frames) {
+        const ran = await f
+          .executeJavaScript(`Boolean(window.__PRESSMAKE__ || document.querySelector("canvas"))`)
+          .catch(() => false);
+        if (ran) evilEmbedExecutedGame = true;
+      }
+      const evilEmbedBlocked = cspFrameFailedCode !== null && !evilEmbedExecutedGame;
+      record(
+        "negative_wrong_origin_csp_and_ipc_rejection",
+        rogueIpcRejected && evilEmbedBlocked,
+        `rogueIpcRejected=${rogueIpcRejected}, evilEmbedBlocked=${evilEmbedBlocked}, failCode=${cspFrameFailedCode}`,
+      );
+    } finally {
+      if (!rogueWin.isDestroyed()) rogueWin.destroy();
+      await new Promise<void>((resolve) => untrustedParentServer.close(() => resolve()));
+    }
+
+    // 10. Unauthorized path rejection + authorized reopen + managed canonical reopen + corrupted CAS `needs_repair` detection!
     const existingCliProj = path.join(smokeTempRoot, "existing-stage1-proj");
     await params.worker.call("createProject", {
       targetDir: existingCliProj,
@@ -484,12 +569,12 @@ async function runPackagedSmokeVerification(params: {
         return /not authorized/i.test(String(e));
       }
     })()`)) as boolean;
-    params.ipc.authorizeProjectDir(existingCliProj);
+    await params.ipc.authorizeProjectDir(existingCliProj);
     const openedExisting = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.openProject({ projectDir: ${JSON.stringify(existingCliProj)}, autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
 
-    // Now reopen Smoke Cove after corrupting its committed v1 artifact on disk -> MUST enter `needs_repair`!
+    // Now reopen Smoke Cove (under managedProjectsRoot, testing canonical `/private/var` vs `/var`!) after corrupting v1 -> MUST enter `needs_repair`!
     await params.win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
     const v1Digest = v1Res.revision!.artifactDigestHex;
     await rm(
@@ -590,6 +675,7 @@ async function bootstrapDesktopApp(): Promise<void> {
       worker,
       ipc: ipcController,
       playtest,
+      preloadPath: paths.preloadPath,
       engineOptions: paths.engineOptions,
       managedProjectsRoot,
     });

@@ -199,10 +199,30 @@ export class StudioWorkerBridge {
     if (!this.port || !this.child) {
       throw new Error("Studio UtilityProcess is not running");
     }
+    const TURN_METHODS = new Set<MainToWorkerRpcRequest["method"]>([
+      "ensureV1Bootstrapped",
+      "submitTuningSave",
+      "submitRollback",
+      "importAndAdoptLocalAsset",
+    ]);
     const id = randomUUID();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
+        // On turn RPC timeout, actively abort any in-flight playtests & tell worker to cancel
+        // the active turn so background work never leaks orphaned!
+        if (TURN_METHODS.has(method)) {
+          for (const [, ac] of this.activePlaytests) {
+            ac.abort();
+          }
+          if (this.port && this.child) {
+            this.safePost({
+              type: "rpc_request",
+              id: `timeout-cancel-${randomUUID()}`,
+              method: "cancelActiveTurn",
+            });
+          }
+        }
         reject(new Error(`Studio worker RPC "${method}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 

@@ -142,6 +142,54 @@ export function evaluateSameTickDifferential(
     };
   }
 
+  const missingCtrlStart = missingRequiredMetrics(snapCtrlStart);
+  const missingInputStart = missingRequiredMetrics(snapInputStart);
+  if (missingCtrlStart.length > 0 || missingInputStart.length > 0) {
+    return {
+      ok: false,
+      reason: `Initial playing snapshot missing mandatory telemetry metrics: ${[...new Set([...missingCtrlStart, ...missingInputStart])].join(", ")}`,
+    };
+  }
+
+  // Verify cold-start baseline equivalence BEFORE input is applied so an initial offset
+  // between runs can NEVER masquerade as input-driven divergence!
+  const ctrlStartX = getFiniteMetric(snapCtrlStart, "playerX")!;
+  const ctrlStartY = getFiniteMetric(snapCtrlStart, "playerY")!;
+  const inStartX = getFiniteMetric(snapInputStart, "playerX")!;
+  const inStartY = getFiniteMetric(snapInputStart, "playerY")!;
+  const ctrlStartBoost = getFiniteMetric(snapCtrlStart, "boostCharge")!;
+  const inStartBoost = getFiniteMetric(snapInputStart, "boostCharge")!;
+  const ctrlStartScore = getFiniteMetric(snapCtrlStart, "score")!;
+  const inStartScore = getFiniteMetric(snapInputStart, "score")!;
+  const ctrlStartRings = getFiniteMetric(snapCtrlStart, "ringsPassed")!;
+  const inStartRings = getFiniteMetric(snapInputStart, "ringsPassed")!;
+  const ctrlStartHull = getFiniteMetric(snapCtrlStart, "hull")!;
+  const inStartHull = getFiniteMetric(snapInputStart, "hull")!;
+  const ctrlStartUpgrades = getFiniteMetric(snapCtrlStart, "upgradeCount")!;
+  const inStartUpgrades = getFiniteMetric(snapInputStart, "upgradeCount")!;
+
+  const startDx = Math.abs(inStartX - ctrlStartX);
+  const startDy = Math.abs(inStartY - ctrlStartY);
+  const startDBoost = Math.abs(inStartBoost - ctrlStartBoost);
+  // Allow slight Y progression if initial snapshot tick differs by a couple of ticks after start,
+  // while comparing identical early ticks strictly if both runs captured them!
+  const tickGap = Math.abs(snapInputStart.tick - snapCtrlStart.tick);
+  const maxAllowedStartDy = 4 + tickGap * 8;
+  if (
+    startDx > 4 ||
+    startDy > maxAllowedStartDy ||
+    startDBoost > 0.06 ||
+    ctrlStartScore !== inStartScore ||
+    ctrlStartRings !== inStartRings ||
+    ctrlStartHull !== inStartHull ||
+    ctrlStartUpgrades !== inStartUpgrades
+  ) {
+    return {
+      ok: false,
+      reason: `Cold-start baseline state diverged before input (startDx=${startDx.toFixed(2)}, startDy=${startDy.toFixed(2)}, startDBoost=${startDBoost.toFixed(2)}, score=${ctrlStartScore}/${inStartScore}, tickGap=${tickGap})`,
+    };
+  }
+
   if (ctrl.points.length < 3 || input.points.length < 3) {
     return {
       ok: false,
@@ -156,6 +204,21 @@ export function evaluateSameTickDifferential(
     }
   }
 
+  // If both runs captured matching pre-input early ticks (tick <= 3), require identical X/Y!
+  for (const pt of input.points) {
+    if (pt.tick > 3) continue;
+    const baseline = ctrlByTick.get(pt.tick);
+    if (!baseline) continue;
+    const earlyDx = Math.abs(pt.x - baseline.x);
+    const earlyDy = Math.abs(pt.y - baseline.y);
+    if (earlyDx > 4 || earlyDy > 6) {
+      return {
+        ok: false,
+        reason: `Pre-input baseline diverged at matched early tick ${pt.tick} (dx=${earlyDx.toFixed(2)}, dy=${earlyDy.toFixed(2)})`,
+      };
+    }
+  }
+
   let bestDx = 0;
   let bestDy = 0;
   let bestDBoost = 0;
@@ -167,9 +230,18 @@ export function evaluateSameTickDifferential(
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
     matchedTickSet.add(pt.tick);
-    bestDx = Math.max(bestDx, Math.abs(pt.x - baseline.x));
-    bestDy = Math.max(bestDy, Math.abs(pt.y - baseline.y));
-    bestDBoost = Math.max(bestDBoost, baseline.boostCharge - pt.boostCharge);
+    // Measure displacement delta relative to each run's initial start point so a constant
+    // offset can never masquerade as real input-driven divergence!
+    const inDispX = pt.x - inStartX;
+    const ctrlDispX = baseline.x - ctrlStartX;
+    const inDispY = pt.y - inStartY;
+    const ctrlDispY = baseline.y - ctrlStartY;
+    bestDx = Math.max(bestDx, Math.abs(inDispX - ctrlDispX));
+    bestDy = Math.max(bestDy, Math.abs(inDispY - ctrlDispY));
+    bestDBoost = Math.max(
+      bestDBoost,
+      (baseline.boostCharge - ctrlStartBoost) - (pt.boostCharge - inStartBoost),
+    );
     if (pt.recentEvents.includes("boost") && !baseline.recentEvents.includes("boost")) {
       inputBoostEvent = true;
     }

@@ -12,9 +12,16 @@ const stageDir = path.join(desktopDir, "build-stage");
 const extraRuntimeDir = path.join(stageDir, "extra-runtime");
 const workerStageDir = path.join(extraRuntimeDir, "worker");
 
+const cliArgs = process.argv.slice(2);
+const readArg = (flag) => {
+  const idx = cliArgs.indexOf(flag);
+  return idx >= 0 && cliArgs[idx + 1] ? cliArgs[idx + 1] : undefined;
+};
+
+const targetPlatform = readArg("--platform") || process.env.PRESSMAKE_TARGET_PLATFORM || process.platform;
+const targetArch = readArg("--arch") || process.env.PRESSMAKE_TARGET_ARCH || process.arch;
+
 function resolveTargetEsbuildSubpkg() {
-  const platform = process.env.PRESSMAKE_TARGET_PLATFORM || process.platform;
-  const arch = process.env.PRESSMAKE_TARGET_ARCH || process.arch;
   const map = {
     "darwin-arm64": "@esbuild/darwin-arm64",
     "darwin-x64": "@esbuild/darwin-x64",
@@ -23,9 +30,9 @@ function resolveTargetEsbuildSubpkg() {
     "linux-x64": "@esbuild/linux-x64",
     "linux-arm64": "@esbuild/linux-arm64",
   };
-  const pkg = map[`${platform}-${arch}`];
+  const pkg = map[`${targetPlatform}-${targetArch}`];
   if (!pkg) {
-    throw new Error(`Unsupported target platform/arch for esbuild staging: ${platform}-${arch}`);
+    throw new Error(`Unsupported target platform/arch for esbuild staging: ${targetPlatform}-${targetArch}`);
   }
   return pkg;
 }
@@ -139,6 +146,13 @@ await writeFile(
   `${JSON.stringify(stagedPkg, null, 2)}\n`,
   "utf8",
 );
+await writeFile(
+  path.join(stageDir, "stage-meta.json"),
+  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName }, null, 2)}\n`,
+  "utf8",
+);
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));
 
-console.log(`Staged self-contained Press Make Desktop app in ${stageDir} (esbuild=${subPkgName})`);
+console.log(
+  `Staged self-contained Press Make Desktop app in ${stageDir} (target=${targetPlatform}/${targetArch}, esbuild=${subPkgName})`,
+);

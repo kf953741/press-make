@@ -49,17 +49,17 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
 
     // P1-4: Standalone `pressmake playtest` command with seed=0!
     const playRes = await runCliCommand(["playtest", projDir, "--seed", "0"]);
-    expect(playRes.exitCode).toBe(0);
+    expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
     expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
 
     // Commit verified v1 (picks up user's edited index.html!)
     const commitRes = await runCliCommand(["commit", projDir, "--message", "Initial Sunlit Cove"]);
-    expect(commitRes.exitCode).toBe(0);
+    expect(commitRes.exitCode, `commit failed:\nSTDOUT:\n${commitRes.stdout}\nSTDERR:\n${commitRes.stderr}`).toBe(0);
     expect(commitRes.stdout).toContain("Committed verified v1");
 
     // Tune cruiseSpeed -> v2
     const tuneRes = await runCliCommand(["tune", projDir, "cruiseSpeed=260"]);
-    expect(tuneRes.exitCode).toBe(0);
+    expect(tuneRes.exitCode, `tune failed:\nSTDOUT:\n${tuneRes.stdout}\nSTDERR:\n${tuneRes.stderr}`).toBe(0);
     expect(tuneRes.stdout).toContain("Committed v2");
 
     // Rollback v2 -> v1

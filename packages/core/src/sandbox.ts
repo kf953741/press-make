@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
@@ -41,8 +42,39 @@ async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T
   }
 }
 
-/** Rejects Windows UNC network shares where SQLite WAL & local atomic rename guarantees do not hold. */
-export function assertLocalNonNetworkRoot(rootPath: string): void {
+const winDriveTypeCache = new Map<string, "local" | "remote" | "unknown">();
+
+function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unknown" {
+  const key = driveLetter.toUpperCase();
+  const cached = winDriveTypeCache.get(key);
+  if (cached) return cached;
+  try {
+    const out = execFileSync("fsutil.exe", ["fsinfo", "drivetype", `${key}:`], {
+      encoding: "utf8",
+      timeout: 1500,
+      windowsHide: true,
+    });
+    const lower = out.toLowerCase();
+    const kind: "local" | "remote" | "unknown" =
+      lower.includes("remote") || lower.includes("network") ? "remote" : "local";
+    winDriveTypeCache.set(key, kind);
+    return kind;
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * Rejects Windows UNC network shares AND Windows mapped network drives (`DRIVE_REMOTE`)
+ * where SQLite WAL & local atomic rename guarantees do not hold.
+ */
+export function assertLocalNonNetworkRoot(
+  rootPath: string,
+  opts?: {
+    platform?: NodeJS.Platform;
+    probeDriveType?: (driveLetter: string) => "local" | "remote" | "unknown";
+  },
+): void {
   if (
     rootPath.startsWith("\\\\") ||
     rootPath.startsWith("//") ||
@@ -51,6 +83,18 @@ export function assertLocalNonNetworkRoot(rootPath: string): void {
     throw new SandboxViolationError(
       `Network/UNC path is not supported for active Press Make workspace or ledger: ${rootPath}`,
     );
+  }
+  const platform = opts?.platform ?? process.platform;
+  if (platform === "win32") {
+    const driveMatch = /^(?:\\\\\?\\)?([a-zA-Z]):[\\/]/.exec(rootPath);
+    if (driveMatch?.[1]) {
+      const probe = opts?.probeDriveType ?? probeWindowsDriveType;
+      if (probe(driveMatch[1]) === "remote") {
+        throw new SandboxViolationError(
+          `Mapped network drive (${driveMatch[1].toUpperCase()}:) is not supported for active Press Make workspace or ledger: ${rootPath}`,
+        );
+      }
+    }
   }
 }
 

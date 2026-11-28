@@ -32,6 +32,14 @@ export class LockedRuleViolationError extends Error {
   }
 }
 
+function assertNotAborted(signal?: AbortSignal, phase = "before commit"): void {
+  if (!signal?.aborted) return;
+  const err = new Error(`Turn cancelled ${phase}`);
+  err.name = "AbortError";
+  (err as { code?: string }).code = "TURN_CANCELLED";
+  throw err;
+}
+
 export interface PlaytestExecutor {
   readonly suiteVersion: string;
   run(params: {
@@ -289,7 +297,12 @@ export class TurnOrchestrator {
         if (!targetPreview) {
           throw new Error(`Target revision v${command.rollbackTargetRevision} not found`);
         }
+        // Verify BOTH sealed source AND sealed artifact exist intact before flipping preview pointer!
         await this.deps.store.verifySealedSource(targetPreview.sourceRev);
+        await this.deps.store.verifySealedArtifact(targetPreview.artifactDigestHex);
+
+        // Final atomic pre-commit cancel check strictly AFTER the last await and BEFORE SQLite tx!
+        assertNotAborted(options?.signal, "before rollback commit");
 
         const rolled = this.deps.ledger.rollbackPreviewPointer({
           projectId: command.projectId,
@@ -561,6 +574,7 @@ export class TurnOrchestrator {
         });
 
         await this.deps.store.saveEvidenceBundle(evidence);
+        assertNotAborted(options?.signal, "after evidence save");
 
         if (!gate.promotable) {
           const errMsg = `Playtest gate rejected candidate (${evidence.verificationLevel}): ${gate.reasons.join("; ")}`;
@@ -601,6 +615,9 @@ export class TurnOrchestrator {
         }
 
         await this.deps.onPhaseHook?.("after_disk_flush");
+
+        // Final atomic pre-commit cancel check strictly AFTER the last await and BEFORE synchronous SQLite commit!
+        assertNotAborted(options?.signal, "before SQLite commit");
 
         // Authoritative SQLite commit (enforces DB policy & retains active_attempt_id during sync!)
         const committed = this.deps.ledger.commitVerifiedRevision({

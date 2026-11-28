@@ -222,6 +222,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     waivedConsoleErrors: string[];
     pageErrors: string[];
     activeHandles: Set<ElectronPlaytestPageHandle>;
+    signal?: AbortSignal;
   }): Promise<ElectronPlaytestPageHandle> {
     const vp = params.viewport;
     // Non-persistent partition (no `persist:` prefix): zero disk state, zero cookies/cache shared!
@@ -266,6 +267,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       },
     });
 
+    // Restrict WebRTC IP/UDP leak paths at the Chromium network layer
+    win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-attach-webview", (ev) => ev.preventDefault());
     win.webContents.on("will-navigate", (ev, navUrl) => {
@@ -275,61 +278,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
     });
 
-    // Commit an initial blank document first so the sandboxed RenderFrameHost exists
-    // before attaching CDP and enabling Page/Runtime/Log/Emulation domains!
-    await win.loadURL("about:blank");
-
     const cdp = win.webContents.debugger;
-    cdp.attach("1.3");
-    await cdp.sendCommand("Page.enable");
-    await cdp.sendCommand("Runtime.enable");
-    await cdp.sendCommand("Log.enable");
-    await cdp.sendCommand("Emulation.setDeviceMetricsOverride", {
-      width: vp.width,
-      height: vp.height,
-      deviceScaleFactor: 1,
-      mobile: vp.isMobile,
-      screenWidth: vp.width,
-      screenHeight: vp.height,
-    });
-    if (vp.hasTouch) {
-      await cdp.sendCommand("Emulation.setTouchEmulationEnabled", {
-        enabled: true,
-        maxTouchPoints: 5,
-      });
-    }
-
-    const recordConsoleError = (rawText: string) => {
-      const text = `[${vp.id}] ${rawText}`;
-      if (isConsoleErrorWaived(text, params.profile.waivedConsolePatterns)) {
-        params.waivedConsoleErrors.push(text);
-      } else {
-        params.consoleErrors.push(text);
-      }
-    };
-
-    cdp.on("message", (_event, method, payload) => {
-      if (method === "Runtime.exceptionThrown") {
-        const desc =
-          payload?.exceptionDetails?.exception?.description ||
-          payload?.exceptionDetails?.text ||
-          "Uncaught exception";
-        params.pageErrors.push(`[${vp.id}] ${String(desc)}`);
-      } else if (method === "Runtime.consoleAPICalled" && payload?.type === "error") {
-        const args = Array.isArray(payload.args)
-          ? payload.args
-              .map((a: { value?: unknown; description?: string }) =>
-                a.value !== undefined ? String(a.value) : (a.description ?? ""),
-              )
-              .filter(Boolean)
-              .join(" ")
-          : "console.error";
-        recordConsoleError(args || "console.error");
-      } else if (method === "Log.entryAdded" && payload?.entry?.level === "error") {
-        recordConsoleError(String(payload.entry.text ?? "Browser log error"));
-      }
-    });
-
     let closed = false;
     const handle: ElectronPlaytestPageHandle = {
       win,
@@ -355,15 +304,120 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
         try {
           sess.webRequest.onBeforeRequest(null);
-          await sess.clearStorageData();
-          await sess.clearCache();
+          await Promise.race([
+            Promise.allSettled([sess.clearStorageData(), sess.clearCache()]),
+            new Promise<void>((r) => setTimeout(r, 2500)),
+          ]);
         } catch {
           // ignore
         }
       },
     };
+    // Register IMMEDIATELY after BrowserWindow creation so AbortSignal / cleanup ALWAYS destroys
+    // this window even if initial loadURL or CDP attachment fails or cancels!
     params.activeHandles.add(handle);
-    return handle;
+
+    try {
+      // Commit an initial blank document first (with bounded timeout) so the sandboxed
+      // RenderFrameHost exists before attaching CDP and enabling domains!
+      await navigateWithTimeout(handle, "about:blank", 8_000, params.signal);
+
+      cdp.attach("1.3");
+      await cdpSendWithTimeout(handle, "Page.enable", undefined, 8_000, params.signal);
+      await cdpSendWithTimeout(handle, "Runtime.enable", undefined, 8_000, params.signal);
+      await cdpSendWithTimeout(handle, "Log.enable", undefined, 8_000, params.signal);
+      // Defense-in-depth alongside CSP `worker-src 'none'`: explicitly block WebRTC peer
+      // connections & ServiceWorker registrations before any game script executes!
+      await cdpSendWithTimeout(
+        handle,
+        "Page.addScriptToEvaluateOnNewDocument",
+        {
+          source: `(() => {
+            const blockedRtc = function () {
+              console.error("Blocked external WebRTC peer connection in offline playtest sandbox");
+              throw new DOMException("WebRTC is disabled in Press Make offline playtest", "SecurityError");
+            };
+            try {
+              Object.defineProperty(window, "RTCPeerConnection", { value: blockedRtc, configurable: false });
+              Object.defineProperty(window, "webkitRTCPeerConnection", { value: blockedRtc, configurable: false });
+            } catch {}
+            try {
+              if (navigator.serviceWorker) {
+                const blockedSw = () => {
+                  console.error("Blocked ServiceWorker registration in offline playtest sandbox");
+                  return Promise.reject(new DOMException("ServiceWorker is disabled in Press Make offline playtest", "SecurityError"));
+                };
+                Object.defineProperty(navigator.serviceWorker, "register", { value: blockedSw, configurable: false });
+              }
+            } catch {}
+          })();`,
+        },
+        8_000,
+        params.signal,
+      );
+      await cdpSendWithTimeout(
+        handle,
+        "Emulation.setDeviceMetricsOverride",
+        {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: 1,
+          mobile: vp.isMobile,
+          screenWidth: vp.width,
+          screenHeight: vp.height,
+        },
+        8_000,
+        params.signal,
+      );
+      if (vp.hasTouch) {
+        await cdpSendWithTimeout(
+          handle,
+          "Emulation.setTouchEmulationEnabled",
+          {
+            enabled: true,
+            maxTouchPoints: 5,
+          },
+          8_000,
+          params.signal,
+        );
+      }
+
+      const recordConsoleError = (rawText: string) => {
+        const text = `[${vp.id}] ${rawText}`;
+        if (isConsoleErrorWaived(text, params.profile.waivedConsolePatterns)) {
+          params.waivedConsoleErrors.push(text);
+        } else {
+          params.consoleErrors.push(text);
+        }
+      };
+
+      cdp.on("message", (_event, method, payload) => {
+        if (method === "Runtime.exceptionThrown") {
+          const desc =
+            payload?.exceptionDetails?.exception?.description ||
+            payload?.exceptionDetails?.text ||
+            "Uncaught exception";
+          params.pageErrors.push(`[${vp.id}] ${String(desc)}`);
+        } else if (method === "Runtime.consoleAPICalled" && payload?.type === "error") {
+          const args = Array.isArray(payload.args)
+            ? payload.args
+                .map((a: { value?: unknown; description?: string }) =>
+                  a.value !== undefined ? String(a.value) : (a.description ?? ""),
+                )
+                .filter(Boolean)
+                .join(" ")
+            : "console.error";
+          recordConsoleError(args || "console.error");
+        } else if (method === "Log.entryAdded" && payload?.entry?.level === "error") {
+          recordConsoleError(String(payload.entry.text ?? "Browser log error"));
+        }
+      });
+
+      return handle;
+    } catch (err) {
+      await handle.close();
+      throw err;
+    }
   }
 
   private async runViewport(params: {
@@ -425,6 +479,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       waivedConsoleErrors,
       pageErrors,
       activeHandles: params.activeHandles,
+      ...(params.signal ? { signal: params.signal } : {}),
     });
     try {
       let navigationError: string | undefined;
@@ -619,6 +674,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       waivedConsoleErrors,
       pageErrors,
       activeHandles: params.activeHandles,
+      ...(params.signal ? { signal: params.signal } : {}),
     });
     try {
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
@@ -842,20 +898,75 @@ async function navigateWithTimeout(
   });
 }
 
-async function evalJson<T>(handle: ElectronPlaytestPageHandle, expression: string): Promise<T> {
-  const res = await handle.cdp.sendCommand("Runtime.evaluate", {
-    expression,
-    returnByValue: true,
-    awaitPromise: true,
+async function cdpSendWithTimeout<T = any>(
+  handle: ElectronPlaytestPageHandle,
+  method: string,
+  params?: Record<string, unknown>,
+  timeoutMs = 10_000,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw makeAbortError();
+  if (handle.win.isDestroyed()) {
+    throw new Error(`CDP command "${method}" aborted: playtest window destroyed`);
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (err: Error | null, val?: T) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!handle.win.isDestroyed()) {
+        handle.win.webContents.removeListener("render-process-gone", onGone);
+      }
+      handle.cdp.removeListener("detach", onDetach);
+      if (err) reject(err);
+      else resolve(val as T);
+    };
+    const timer = setTimeout(
+      () => finish(new Error(`CDP "${method}" timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+    const onAbort = () => finish(makeAbortError());
+    const onGone = () => finish(new Error(`CDP "${method}" failed: renderer process exited`));
+    const onDetach = () => finish(new Error(`CDP "${method}" failed: debugger detached`));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    handle.win.webContents.once("render-process-gone", onGone);
+    handle.cdp.once("detach", onDetach);
+    handle.cdp
+      .sendCommand(method, params)
+      .then((res) => finish(null, res as T))
+      .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
   });
-  if (res.exceptionDetails) {
+}
+
+async function evalJson<T>(
+  handle: ElectronPlaytestPageHandle,
+  expression: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const res = await cdpSendWithTimeout<{
+    exceptionDetails?: { exception?: { description?: string }; text?: string };
+    result?: { value?: unknown };
+  }>(
+    handle,
+    "Runtime.evaluate",
+    {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    },
+    10_000,
+    signal,
+  );
+  if (res?.exceptionDetails) {
     throw new Error(
       res.exceptionDetails.exception?.description ||
         res.exceptionDetails.text ||
         "Runtime.evaluate exception",
     );
   }
-  return res.result?.value as T;
+  return res?.result?.value as T;
 }
 
 async function evalVoid(handle: ElectronPlaytestPageHandle, expression: string): Promise<void> {
@@ -963,26 +1074,27 @@ async function locateElementCenter(
   );
 }
 
-async function cdpMouseClick(handle: ElectronPlaytestPageHandle, x: number, y: number): Promise<void> {
-  await handle.cdp.sendCommand("Input.dispatchMouseEvent", {
-    type: "mouseMoved",
-    x,
-    y,
-  });
-  await handle.cdp.sendCommand("Input.dispatchMouseEvent", {
-    type: "mousePressed",
-    x,
-    y,
-    button: "left",
-    clickCount: 1,
-  });
-  await handle.cdp.sendCommand("Input.dispatchMouseEvent", {
-    type: "mouseReleased",
-    x,
-    y,
-    button: "left",
-    clickCount: 1,
-  });
+async function cdpMouseClick(
+  handle: ElectronPlaytestPageHandle,
+  x: number,
+  y: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  await cdpSendWithTimeout(handle, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, 8000, signal);
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchMouseEvent",
+    { type: "mousePressed", x, y, button: "left", clickCount: 1 },
+    8000,
+    signal,
+  );
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchMouseEvent",
+    { type: "mouseReleased", x, y, button: "left", clickCount: 1 },
+    8000,
+    signal,
+  );
 }
 
 async function cdpTouchHold(
@@ -992,31 +1104,44 @@ async function cdpTouchHold(
   holdMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
-  await handle.cdp.sendCommand("Input.dispatchTouchEvent", {
-    type: "touchStart",
-    touchPoints: [{ x, y, id: 1, radiusX: 8, radiusY: 8, force: 1 }],
-  });
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchTouchEvent",
+    { type: "touchStart", touchPoints: [{ x, y, id: 1, radiusX: 8, radiusY: 8, force: 1 }] },
+    8000,
+    signal,
+  );
   await sleep(holdMs, signal);
-  await handle.cdp.sendCommand("Input.dispatchTouchEvent", {
-    type: "touchEnd",
-    touchPoints: [],
-  });
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchTouchEvent",
+    { type: "touchEnd", touchPoints: [] },
+    8000,
+    signal,
+  );
 }
 
 async function cdpKeyEvent(
   handle: ElectronPlaytestPageHandle,
   type: "rawKeyDown" | "char" | "keyUp",
   codeKey: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const spec = CDP_KEY_MAP[codeKey] ?? { key: codeKey, code: codeKey, vk: 0 };
-  await handle.cdp.sendCommand("Input.dispatchKeyEvent", {
-    type,
-    key: spec.key,
-    code: spec.code,
-    windowsVirtualKeyCode: spec.vk,
-    nativeVirtualKeyCode: spec.vk,
-    ...(type === "char" && spec.text ? { text: spec.text } : {}),
-  });
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchKeyEvent",
+    {
+      type,
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.vk,
+      nativeVirtualKeyCode: spec.vk,
+      ...(type === "char" && spec.text ? { text: spec.text } : {}),
+    },
+    8000,
+    signal,
+  );
 }
 
 async function triggerRealStart(

@@ -33,6 +33,38 @@ export const SERVING_PROFILE_HEADERS: Record<ServingProfile, Readonly<Record<str
 const MIME_TYPE_RE =
   /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;\s*[a-z0-9._-]+=[a-z0-9._-]+)*$/;
 
+const ARTIFACT_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ogg": "audio/ogg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".woff2": "font/woff2",
+  ".wasm": "application/wasm",
+  ".pck": "application/octet-stream",
+  ".glb": "model/gltf-binary",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+/**
+ * Single authoritative MIME inference shared across all EngineAdapters and LocalCasStore
+ * so builder manifests and sealed CAS manifests never drift on any file extension.
+ */
+export function inferArtifactContentType(relPath: string): string {
+  const dot = relPath.lastIndexOf(".");
+  if (dot < 0) return "application/octet-stream";
+  const ext = relPath.slice(dot).toLowerCase();
+  return ARTIFACT_CONTENT_TYPES[ext] ?? "application/octet-stream";
+}
+
 export const SafeNonNegativeIntSchema = z
   .number()
   .int()

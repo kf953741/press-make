@@ -13,6 +13,7 @@ files:
   - package.json
   - "!extra-runtime/**/*"
   - "!electron-builder.yml"
+  - "!stage-meta.json"
 
 extraResources:
   - from: extra-runtime

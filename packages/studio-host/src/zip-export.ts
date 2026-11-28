@@ -111,44 +111,132 @@ export function buildDeterministicZip(entries: readonly ZipFileInput[]): Buffer 
 
 /**
  * Pure zero-dependency ZIP reader for verifying exported HTML5 bundles byte-for-byte.
+ * Strictly validates End of Central Directory (EOCD), Central Directory records, entry count,
+ * filenames, offsets, sizes, and CRC-32 consistency against every Local File Header!
  */
 export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
-  const out = new Map<string, Buffer>();
-  let pos = 0;
-  while (pos + 30 <= zipBuf.byteLength) {
-    const sig = zipBuf.readUInt32LE(pos);
-    if (sig !== 0x04034b50) break;
-    const method = zipBuf.readUInt16LE(pos + 8);
-    const expectedCrc = zipBuf.readUInt32LE(pos + 14);
-    const compSize = zipBuf.readUInt32LE(pos + 18);
-    const uncompSize = zipBuf.readUInt32LE(pos + 22);
-    const nameLen = zipBuf.readUInt16LE(pos + 26);
-    const extraLen = zipBuf.readUInt16LE(pos + 28);
-    const nameStart = pos + 30;
-    const dataStart = nameStart + nameLen + extraLen;
-    const dataEnd = dataStart + compSize;
-    if (dataEnd > zipBuf.byteLength) {
-      throw new Error("Truncated ZIP local entry payload");
+  if (zipBuf.byteLength < 22) {
+    throw new Error("Invalid ZIP archive: shorter than EOCD minimum (22 bytes)");
+  }
+
+  // Locate EOCD signature `0x06054b50` scanning backward within max comment window (65557 bytes)
+  const minEocdOffset = Math.max(0, zipBuf.byteLength - 65557);
+  let eocdPos = -1;
+  for (let p = zipBuf.byteLength - 22; p >= minEocdOffset; p--) {
+    if (zipBuf.readUInt32LE(p) === 0x06054b50) {
+      const commentLen = zipBuf.readUInt16LE(p + 20);
+      if (p + 22 + commentLen === zipBuf.byteLength) {
+        eocdPos = p;
+        break;
+      }
     }
-    const name = zipBuf.subarray(nameStart, nameStart + nameLen).toString("utf8");
-    const safeName = assertSafeRelativePosixPath(name);
+  }
+  if (eocdPos < 0) {
+    throw new Error("Invalid ZIP archive: missing or corrupted End of Central Directory (EOCD)");
+  }
+
+  const diskNum = zipBuf.readUInt16LE(eocdPos + 4);
+  const cdStartDisk = zipBuf.readUInt16LE(eocdPos + 6);
+  const diskEntries = zipBuf.readUInt16LE(eocdPos + 8);
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdPos + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+
+  if (diskNum !== 0 || cdStartDisk !== 0 || diskEntries !== totalEntries) {
+    throw new Error("Invalid or unsupported multi-disk ZIP archive");
+  }
+  if (cdOffset + cdSize !== eocdPos) {
+    throw new Error(
+      `ZIP Central Directory bounds mismatch (cdOffset=${cdOffset}, cdSize=${cdSize}, eocdPos=${eocdPos})`,
+    );
+  }
+
+  const out = new Map<string, Buffer>();
+  let cdPos = cdOffset;
+  let parsedCentralCount = 0;
+
+  while (cdPos < cdOffset + cdSize) {
+    if (cdPos + 46 > cdOffset + cdSize) {
+      throw new Error("Truncated ZIP Central Directory header");
+    }
+    if (zipBuf.readUInt32LE(cdPos) !== 0x02014b50) {
+      throw new Error(`Invalid ZIP Central Directory signature at offset ${cdPos}`);
+    }
+    const cdMethod = zipBuf.readUInt16LE(cdPos + 10);
+    const cdCrc = zipBuf.readUInt32LE(cdPos + 16);
+    const cdCompSize = zipBuf.readUInt32LE(cdPos + 20);
+    const cdUncompSize = zipBuf.readUInt32LE(cdPos + 24);
+    const cdNameLen = zipBuf.readUInt16LE(cdPos + 28);
+    const cdExtraLen = zipBuf.readUInt16LE(cdPos + 30);
+    const cdCommentLen = zipBuf.readUInt16LE(cdPos + 32);
+    const localOffset = zipBuf.readUInt32LE(cdPos + 42);
+
+    const cdNameStart = cdPos + 46;
+    const cdNext = cdNameStart + cdNameLen + cdExtraLen + cdCommentLen;
+    if (cdNext > cdOffset + cdSize) {
+      throw new Error("Truncated ZIP Central Directory entry fields");
+    }
+    const cdName = zipBuf.subarray(cdNameStart, cdNameStart + cdNameLen).toString("utf8");
+    const safeName = assertSafeRelativePosixPath(cdName);
+    if (out.has(safeName)) {
+      throw new Error(`Duplicate ZIP Central Directory entry: ${safeName}`);
+    }
+
+    // Validate matching Local File Header at exact `localOffset`
+    if (localOffset + 30 > cdOffset) {
+      throw new Error(`ZIP local header offset out of bounds for ${safeName}`);
+    }
+    if (zipBuf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`Invalid ZIP Local File Header signature for ${safeName}`);
+    }
+    const lhMethod = zipBuf.readUInt16LE(localOffset + 8);
+    const lhCrc = zipBuf.readUInt32LE(localOffset + 14);
+    const lhCompSize = zipBuf.readUInt32LE(localOffset + 18);
+    const lhUncompSize = zipBuf.readUInt32LE(localOffset + 22);
+    const lhNameLen = zipBuf.readUInt16LE(localOffset + 26);
+    const lhExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+    const lhNameStart = localOffset + 30;
+    const dataStart = lhNameStart + lhNameLen + lhExtraLen;
+    const dataEnd = dataStart + cdCompSize;
+    if (dataEnd > cdOffset) {
+      throw new Error(`Truncated ZIP local entry payload for ${safeName}`);
+    }
+    const lhName = zipBuf.subarray(lhNameStart, lhNameStart + lhNameLen).toString("utf8");
+    if (
+      lhName !== cdName ||
+      lhMethod !== cdMethod ||
+      lhCrc !== cdCrc ||
+      lhCompSize !== cdCompSize ||
+      lhUncompSize !== cdUncompSize
+    ) {
+      throw new Error(`ZIP Local vs Central Directory header mismatch for ${safeName}`);
+    }
+
     const raw = zipBuf.subarray(dataStart, dataEnd);
     const data =
-      method === 0
+      cdMethod === 0
         ? Buffer.from(raw)
-        : method === 8
+        : cdMethod === 8
           ? inflateRawSync(raw)
           : (() => {
-              throw new Error(`Unsupported ZIP compression method ${method} for ${safeName}`);
+              throw new Error(`Unsupported ZIP compression method ${cdMethod} for ${safeName}`);
             })();
-    if (data.byteLength !== uncompSize) {
+    if (data.byteLength !== cdUncompSize) {
       throw new Error(`ZIP uncompressed size mismatch for ${safeName}`);
     }
-    if (crc32(data) !== expectedCrc) {
+    if (crc32(data) !== cdCrc) {
       throw new Error(`ZIP CRC-32 mismatch for ${safeName}`);
     }
+
     out.set(safeName, data);
-    pos = dataEnd;
+    parsedCentralCount++;
+    cdPos = cdNext;
+  }
+
+  if (parsedCentralCount !== totalEntries) {
+    throw new Error(
+      `ZIP Central Directory entry count mismatch (parsed=${parsedCentralCount}, eocd=${totalEntries})`,
+    );
   }
   return out;
 }

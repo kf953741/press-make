@@ -1539,7 +1539,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     expect(recovered.localState).toBe("persisted");
 
     // Stage 1.5 M0: Local image import + adoption writes `source: "user-upload"` (NOT `"generated"` or stale MIT!)
-    const { importLocalCandidateAsset } = await import("./index.js");
+    const { assertLocalNonNetworkRoot, importLocalCandidateAsset } = await import("./index.js");
     const uploadWs = path.join(tempRoot, "ws-upload");
     await engine.scaffold(uploadWs, "sunlit-cove", "UploadCheck");
     await mkdir(path.join(uploadWs, "src"), { recursive: true });
@@ -1622,5 +1622,83 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     expect(cancelRes.committed).toBe(false);
     expect(cancelRes.errorCode).toBe("TURN_CANCELLED");
     expect(ledger.getAttemptByCommandId("cmd-m0-cancel")?.status).toBe("cancelled");
+
+    // Stage 1.5 M0 (P0-3): Aborting right before synchronous SQLite commit (during after_disk_flush)
+    // MUST NOT commit into SQLite and MUST record status='cancelled'!
+    const lateAbort = new AbortController();
+    const lateCancelOrch = new TurnOrchestrator({
+      project: proj,
+      workspaceDir: ws,
+      ledger,
+      store,
+      engine,
+      session: makeFakeSession(),
+      playtest: {
+        suiteVersion: "1.0.0",
+        async run({ artifact }) {
+          return makeEvidence(artifact.artifactDigestHex, true, "1.0.0");
+        },
+      },
+      onPhaseHook(phase) {
+        if (phase === "after_disk_flush") {
+          lateAbort.abort();
+        }
+      },
+    });
+    const pLate = ledger.getProject(proj.projectId)!.pointers;
+    const lateRes = await lateCancelOrch.execute(
+      {
+        commandId: "cmd-m0-late-cancel",
+        projectId: proj.projectId,
+        expectedRevision: pLate.previewRev!,
+        expectedCasVersion: pLate.casVersion,
+        workerEpoch: pLate.workerEpoch,
+        kind: "edit",
+        prompt: "Cancelled right before SQLite commit",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        createdAt: "2026-11-28T03:04:00.000Z",
+      },
+      undefined,
+      { signal: lateAbort.signal },
+    );
+    expect(lateRes.committed).toBe(false);
+    expect(lateRes.errorCode).toBe("TURN_CANCELLED");
+    expect(ledger.getAttemptByCommandId("cmd-m0-late-cancel")?.status).toBe("cancelled");
+    expect(ledger.getProject(proj.projectId)!.pointers.previewRev).toBe(pLate.previewRev);
+
+    // Stage 1.5 M0 (P1-2): Mapped Windows network drive detection rejects DRIVE_REMOTE roots!
+    expect(() =>
+      assertLocalNonNetworkRoot("Z:\\PressMake\\proj", {
+        platform: "win32",
+        probeDriveType: () => "remote",
+      }),
+    ).toThrow(/Mapped network drive/i);
+
+    // Stage 1.5 M0 (P1-5): Rollback MUST verify target artifact integrity (not only source) before flipping pointer!
+    const v1Row = ledger.getRevision(proj.projectId, 1)!;
+    const v1ArtIndex = path.join(store.artifactFilesDir(v1Row.artifactDigestHex), "index.html");
+    const v1ArtBackup = await readFile(v1ArtIndex);
+    await rm(v1ArtIndex);
+    try {
+      const pBeforeCorruptRb = ledger.getProject(proj.projectId)!.pointers;
+      // Ensure we are on rev >= 2 first, or test rollback target 1 from current rev
+      if (pBeforeCorruptRb.previewRev && pBeforeCorruptRb.previewRev !== 1) {
+        const corruptRbRes = await lateCancelOrch.execute({
+          commandId: "cmd-m0-corrupt-rb",
+          projectId: proj.projectId,
+          expectedRevision: pBeforeCorruptRb.previewRev,
+          expectedCasVersion: pBeforeCorruptRb.casVersion,
+          workerEpoch: pBeforeCorruptRb.workerEpoch,
+          kind: "rollback",
+          rollbackTargetRevision: 1,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T03:05:00.000Z",
+        });
+        expect(corruptRbRes.committed).toBe(false);
+        expect(ledger.getProject(proj.projectId)!.pointers.previewRev).toBe(pBeforeCorruptRb.previewRev);
+      }
+    } finally {
+      await writeFile(v1ArtIndex, v1ArtBackup);
+    }
   });
 });

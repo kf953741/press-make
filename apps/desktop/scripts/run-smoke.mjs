@@ -60,10 +60,10 @@ try {
 
   if (mode === "packaged") {
     command = resolvePackagedExecutable();
-    spawnArgs = [];
+    spawnArgs = process.platform === "darwin" ? ["--use-mock-keychain"] : [];
   } else {
     command = require("electron");
-    spawnArgs = [desktopDir];
+    spawnArgs = [desktopDir, ...(process.platform === "darwin" ? ["--use-mock-keychain"] : [])];
   }
 
   // Inject poisoned canary secrets & build overrides into the parent Electron environment

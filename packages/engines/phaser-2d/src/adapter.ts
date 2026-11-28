@@ -7,6 +7,7 @@ import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
+  inferArtifactContentType,
   type ArtifactFileEntry,
   type BuiltArtifact,
   type EngineAdapter,
@@ -64,19 +65,6 @@ const REQUIRED_FILES = [
   "design-constraints.json",
   "src/assets.manifest.json",
 ] as const;
-
-const MIME_MAP: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".jpg": "image/jpeg",
-  ".ogg": "audio/ogg",
-  ".woff2": "font/woff2",
-};
 
 /**
  * Restricts esbuild module resolution strictly to:
@@ -498,12 +486,11 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     for (const rel of relFiles) {
       const buf = await readFile(path.join(outDir, rel));
       totalBytes += buf.byteLength;
-      const ext = path.extname(rel).toLowerCase();
       files.push({
         path: rel,
         bytes: buf.byteLength,
         sha256Hex: sha256Hex(buf),
-        contentType: MIME_MAP[ext] ?? "application/octet-stream",
+        contentType: inferArtifactContentType(rel),
       });
     }
 
@@ -782,7 +769,7 @@ async function runEsbuildCancellable(
   }
 
   const ctx = await esbuild.context(options);
-  let cancelled = false;
+  let cancelled = Boolean(limits.signal?.aborted);
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -795,13 +782,19 @@ async function runEsbuildCancellable(
     cancelNow();
   };
 
-  limits.signal?.addEventListener("abort", onAbort, { once: true });
-  timer = setTimeout(() => {
-    timedOut = true;
-    cancelNow();
-  }, limits.timeoutMs);
-
   try {
+    if (cancelled) {
+      const err = new Error("Build cancelled before rebuild");
+      err.name = "AbortError";
+      throw err;
+    }
+
+    limits.signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      timedOut = true;
+      cancelNow();
+    }, limits.timeoutMs);
+
     const result = await ctx.rebuild();
     if (cancelled) {
       const err = new Error("Build cancelled by AbortSignal");

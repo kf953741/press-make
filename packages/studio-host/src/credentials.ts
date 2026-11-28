@@ -94,10 +94,26 @@ interface EncryptedSecretsEnvelope {
  * directory — NEVER inside any game project directory!
  */
 export class EncryptedFileSecretStore implements SecretStore {
+  private writeChain: Promise<void> = Promise.resolve();
+
   constructor(
     private readonly secretsFilePath: string,
     private readonly backend: SecretCipherBackend,
   ) {}
+
+  private async withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeChain;
+    let release!: () => void;
+    this.writeChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   isEncryptionAvailable(): Promise<boolean> | boolean {
     return this.backend.isAvailable();
@@ -145,20 +161,23 @@ export class EncryptedFileSecretStore implements SecretStore {
   }
 
   async setSecret(providerId: string, secret: string): Promise<void> {
-    if (!(await this.backend.isAvailable())) {
-      throw new Error("OS secret encryption (Keychain/DPAPI) is unavailable on this session");
-    }
-    const id = assertValidProviderId(providerId);
-    if (!secret || secret.trim().length === 0) {
-      throw new Error("Secret value must be non-empty");
-    }
-    const cipher = await this.backend.encryptString(secret);
-    const env = await this.readEnvelope();
-    env.entries[id] = cipher.toString("base64");
-    await this.writeEnvelope(env);
+    return this.withWriteLock(async () => {
+      if (!(await this.backend.isAvailable())) {
+        throw new Error("OS secret encryption (Keychain/DPAPI) is unavailable on this session");
+      }
+      const id = assertValidProviderId(providerId);
+      if (!secret || secret.trim().length === 0) {
+        throw new Error("Secret value must be non-empty");
+      }
+      const cipher = await this.backend.encryptString(secret);
+      const env = await this.readEnvelope();
+      env.entries[id] = cipher.toString("base64");
+      await this.writeEnvelope(env);
+    });
   }
 
   async getSecret(providerId: string): Promise<string | null> {
+    await this.writeChain.catch(() => {});
     if (!(await this.backend.isAvailable())) return null;
     const id = assertValidProviderId(providerId);
     const env = await this.readEnvelope();
@@ -168,15 +187,18 @@ export class EncryptedFileSecretStore implements SecretStore {
   }
 
   async deleteSecret(providerId: string): Promise<void> {
-    const id = assertValidProviderId(providerId);
-    const env = await this.readEnvelope();
-    if (id in env.entries) {
-      delete env.entries[id];
-      await this.writeEnvelope(env);
-    }
+    return this.withWriteLock(async () => {
+      const id = assertValidProviderId(providerId);
+      const env = await this.readEnvelope();
+      if (id in env.entries) {
+        delete env.entries[id];
+        await this.writeEnvelope(env);
+      }
+    });
   }
 
   async listConfiguredProviders(): Promise<string[]> {
+    await this.writeChain.catch(() => {});
     const env = await this.readEnvelope();
     return Object.keys(env.entries).sort();
   }

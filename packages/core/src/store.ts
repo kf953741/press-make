@@ -6,6 +6,7 @@ import {
   ArtifactManifestSchema,
   assertSafeRelativePosixPath,
   canonicalJson,
+  inferArtifactContentType,
   type ArtifactFileEntry,
   type ArtifactManifest,
   type BuiltArtifact,
@@ -28,35 +29,13 @@ import {
 const IGNORED_SOURCE_DIRS_LOWER = new Set([".git", ".pressmake", "node_modules", "dist", "build", "out"]);
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
-const CONTENT_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".ogg": "audio/ogg",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".woff2": "font/woff2",
-  ".wasm": "application/wasm",
-  ".pck": "application/octet-stream",
-  ".glb": "model/gltf-binary",
-  ".txt": "text/plain; charset=utf-8",
-};
-
 interface SourceSnapshotManifest {
   schemaVersion: 1;
   files: Array<{ path: string; sha256Hex: string; bytes: number }>;
 }
 
 export function inferContentType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  return CONTENT_TYPES[ext] ?? "application/octet-stream";
+  return inferArtifactContentType(filePath);
 }
 
 // Only tolerate explicit unsupported-dir-fsync errnos; NEVER swallow EPERM/EACCES/EIO!

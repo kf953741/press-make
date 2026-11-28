@@ -318,6 +318,31 @@ export async function openStudioProject(params: {
   const canonicalWorkspaceDir = await realpath(workspaceDir);
   assertLocalNonNetworkRoot(canonicalWorkspaceDir);
   const metaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
+  // Reject symlinks/junctions inside `.pressmake` metadata & storage roots before opening SQLite/CAS!
+  const assertNotSymlinkIfExists = async (target: string, expectDir?: boolean): Promise<void> => {
+    try {
+      const st = await lstat(target);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Symlink/junction forbidden inside project metadata: ${target}`);
+      }
+      if (expectDir === true && !st.isDirectory()) {
+        throw new Error(`Expected directory inside project metadata: ${target}`);
+      }
+      if (expectDir === false && !st.isFile()) {
+        throw new Error(`Expected regular file inside project metadata: ${target}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+  };
+  await assertNotSymlinkIfExists(metaDir, true);
+  await assertNotSymlinkIfExists(path.join(metaDir, PROJECT_JSON), false);
+  await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite"), false);
+  await assertNotSymlinkIfExists(path.join(metaDir, "cas"), true);
+  await assertNotSymlinkIfExists(path.join(metaDir, "cas", "evidence"), true);
+
   const raw = await readFile(path.join(metaDir, PROJECT_JSON), "utf8");
   const project: ProjectMeta = ProjectMetaFileSchema.parse(JSON.parse(raw));
 

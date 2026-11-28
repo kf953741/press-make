@@ -123,7 +123,15 @@ export class LocalLedger {
     this.migrate();
   }
 
+  private closed = false;
+
+  isOpen(): boolean {
+    return !this.closed;
+  }
+
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 

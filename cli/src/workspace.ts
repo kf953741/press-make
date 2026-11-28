@@ -473,6 +473,7 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
           seed,
           startSceneId: profile.defaultSceneId,
           evidenceOutputDir: evDir,
+          evidenceBaseDir: ctx.store.storeRoot,
         });
         const passed = evidence.assertions.filter((a) => a.passed).length;
         return {

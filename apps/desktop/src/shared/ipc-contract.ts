@@ -67,6 +67,7 @@ export type CreateManagedProjectRequest = z.infer<typeof CreateManagedProjectReq
 
 export const StartDesktopPreviewRequestSchema = z
   .object({
+    projectId: z.string().min(1).max(128).optional(),
     revision: z.number().int().positive().optional(),
     seed: z.number().int().optional(),
     sceneId: z.string().min(1).max(128).optional(),

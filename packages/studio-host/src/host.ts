@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
@@ -159,6 +159,9 @@ export class StudioHost {
     settledPromise: Promise<TurnExecutionResult>;
   } | null = null;
   private bootstrapPromise: Promise<TurnExecutionResult> | null = null;
+  private lifecycleChain: Promise<void> = Promise.resolve();
+  private previewChain: Promise<void> = Promise.resolve();
+  private previewGeneration = 0;
 
   private eventSeq = 0;
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
@@ -169,6 +172,42 @@ export class StudioHost {
     if (options.engineOptions) this.engineOptions = options.engineOptions;
     if (options.prebuiltSampleArtifact) {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
+    }
+  }
+
+  private async withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.lifecycleChain;
+    let release!: () => void;
+    this.lifecycleChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async withPreviewLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.previewChain;
+    let release!: () => void;
+    this.previewChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private assertMatchingProjectId(ctx: OpenedStudioProject, requestedProjectId?: string): void {
+    if (requestedProjectId !== undefined && requestedProjectId !== ctx.project.projectId) {
+      throw new Error(
+        `Project handle mismatch: requested "${requestedProjectId}", active project is "${ctx.project.projectId}"`,
+      );
     }
   }
 
@@ -256,25 +295,31 @@ export class StudioHost {
 
   async createProject(rawReq: CreateProjectRequest): Promise<StudioProjectSnapshot> {
     const req = CreateProjectRequestSchema.parse(rawReq);
-    await this.closeProject();
+    return this.withLifecycleLock(async () => {
+      await this.closeProjectUnlocked();
 
-    const created = await initStudioProject({
-      targetDir: req.targetDir,
-      name: req.name,
-      skeletonId: req.skeletonId,
-      playtestSuiteVersion: this.playtest.suiteVersion,
-      ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
-    });
+      const created = await initStudioProject({
+        targetDir: req.targetDir,
+        name: req.name,
+        skeletonId: req.skeletonId,
+        playtestSuiteVersion: this.playtest.suiteVersion,
+        ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+      });
 
-    return this.openProject({
-      projectDir: created.canonicalWorkspaceDir,
-      autoBootstrapV1: req.autoBootstrapV1,
+      return this.openProjectUnlocked({
+        projectDir: created.canonicalWorkspaceDir,
+        autoBootstrapV1: req.autoBootstrapV1,
+      });
     });
   }
 
   async openProject(rawReq: OpenProjectRequest): Promise<StudioProjectSnapshot> {
     const req = OpenProjectRequestSchema.parse(rawReq);
-    await this.closeProject();
+    return this.withLifecycleLock(() => this.openProjectUnlocked(req));
+  }
+
+  private async openProjectUnlocked(req: OpenProjectRequest): Promise<StudioProjectSnapshot> {
+    await this.closeProjectUnlocked();
 
     const opened = await openStudioProject({
       projectDir: req.projectDir,
@@ -307,8 +352,17 @@ export class StudioHost {
   }
 
   async closeProject(): Promise<void> {
+    return this.withLifecycleLock(() => this.closeProjectUnlocked());
+  }
+
+  private async closeProjectUnlocked(): Promise<void> {
     if (this.activeTurnCtx) {
+      const active = this.activeTurnCtx;
       await this.cancelActiveTurn().catch(() => {});
+      // CRITICAL: Even when SQLite already committed (already_committed_syncing), we MUST await
+      // `settledPromise` so post-commit workspace sync completes and releases the SQLite lease
+      // BEFORE closing `ledger`!
+      await active.settledPromise.catch(() => {});
     }
     if (this.bootstrapPromise) {
       await this.bootstrapPromise.catch(() => {});
@@ -414,54 +468,70 @@ export class StudioHost {
 
   async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {
     const req = StartPreviewRequestSchema.parse(rawReq);
-    const ctx = this.requireProject();
-    const proj = ctx.ledger.getProject(ctx.project.projectId);
-    if (!proj) throw new Error("Project missing from ledger");
+    const myGen = ++this.previewGeneration;
+    return this.withPreviewLock(async () => {
+      const ctx = this.requireProject();
+      this.assertMatchingProjectId(ctx, req.projectId);
+      const proj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!proj) throw new Error("Project missing from ledger");
 
-    const targetRevNum = req.revision ?? proj.pointers.previewRev;
-    let artifact: BuiltArtifact;
-    let isPrebuiltSample = false;
+      const targetRevNum = req.revision ?? proj.pointers.previewRev;
+      let artifact: BuiltArtifact;
+      let isPrebuiltSample = false;
 
-    if (targetRevNum !== null) {
-      const rev = ctx.ledger.getRevision(ctx.project.projectId, targetRevNum);
-      if (!rev) {
-        throw new Error(`Revision v${targetRevNum} not found`);
+      if (targetRevNum !== null) {
+        const rev = ctx.ledger.getRevision(ctx.project.projectId, targetRevNum);
+        if (!rev) {
+          throw new Error(`Revision v${targetRevNum} not found`);
+        }
+        artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
+      } else if (this.prebuiltSampleArtifact) {
+        artifact = this.prebuiltSampleArtifact;
+        isPrebuiltSample = true;
+      } else {
+        throw new Error(
+          "No verified revision available yet; wait for v1 bootstrap to finish or provide a prebuilt sample artifact",
+        );
       }
-      artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
-    } else if (this.prebuiltSampleArtifact) {
-      artifact = this.prebuiltSampleArtifact;
-      isPrebuiltSample = true;
-    } else {
-      throw new Error(
-        "No verified revision available yet; wait for v1 bootstrap to finish or provide a prebuilt sample artifact",
-      );
-    }
 
-    await this.stopPreview();
+      await this.stopPreviewUnlocked();
 
-    const server = await startSealedArtifactServer(artifact, {
-      mode: "desktop-preview",
-      frameAncestorsOrigin: req.frameAncestorsOrigin,
+      const server = await startSealedArtifactServer(artifact, {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: req.frameAncestorsOrigin,
+      });
+
+      // If another startPreview / stopPreview / closeProject superseded us while starting,
+      // immediately close the server so zero leaked HTTP sockets ever remain open!
+      if (myGen !== this.previewGeneration || this.activeProject !== ctx) {
+        await server.close().catch(() => {});
+        throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
+      }
+
+      const profile = ctx.engine.playtestProfile(ctx.project);
+      const info: PreviewSessionInfo = {
+        baseUrl: server.baseUrl,
+        origin: new URL(server.baseUrl).origin,
+        revision: targetRevNum,
+        isPrebuiltSample,
+        artifactDigestHex: artifact.artifactDigestHex,
+        artifactDigestLabel: artifact.artifactDigestLabel,
+        bridgeNonce: randomBytes(24).toString("hex"),
+        frameAncestorsOrigin: req.frameAncestorsOrigin,
+        seed: req.seed ?? profile.defaultSeed,
+        sceneId: req.sceneId ?? profile.defaultSceneId,
+      };
+      this.activePreview = { server, info };
+      return { ...info };
     });
-
-    const profile = ctx.engine.playtestProfile(ctx.project);
-    const info: PreviewSessionInfo = {
-      baseUrl: server.baseUrl,
-      origin: new URL(server.baseUrl).origin,
-      revision: targetRevNum,
-      isPrebuiltSample,
-      artifactDigestHex: artifact.artifactDigestHex,
-      artifactDigestLabel: artifact.artifactDigestLabel,
-      bridgeNonce: randomBytes(24).toString("hex"),
-      frameAncestorsOrigin: req.frameAncestorsOrigin,
-      seed: req.seed ?? profile.defaultSeed,
-      sceneId: req.sceneId ?? profile.defaultSceneId,
-    };
-    this.activePreview = { server, info };
-    return { ...info };
   }
 
   async stopPreview(): Promise<void> {
+    ++this.previewGeneration;
+    return this.withPreviewLock(() => this.stopPreviewUnlocked());
+  }
+
+  private async stopPreviewUnlocked(): Promise<void> {
     if (!this.activePreview) return;
     const prev = this.activePreview;
     this.activePreview = null;
@@ -471,6 +541,7 @@ export class StudioHost {
   async submitTuningSave(rawReq: SubmitTuningSaveRequest): Promise<TurnExecutionResult> {
     const req = SubmitTuningSaveRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before saving changes: ${ctx.repairReason ?? "unknown"}`);
     }
@@ -496,6 +567,7 @@ export class StudioHost {
   async submitRollback(rawReq: SubmitRollbackRequest): Promise<TurnExecutionResult> {
     const req = SubmitRollbackRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before rollback: ${ctx.repairReason ?? "unknown"}`);
     }
@@ -521,6 +593,7 @@ export class StudioHost {
   async importAndAdoptLocalAsset(rawReq: ImportLocalAssetRequest): Promise<TurnExecutionResult> {
     const req = ImportLocalAssetRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
     }
@@ -600,6 +673,7 @@ export class StudioHost {
   }> {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId);
     const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);
@@ -609,41 +683,78 @@ export class StudioHost {
       throw new Error(`Evidence "${rev.evidenceId}" missing for revision v${req.revision}`);
     }
 
-    const evidenceRoot = path.resolve(ctx.store.evidenceDir);
+    const evidenceRoot = await realpath(ctx.store.evidenceDir).catch(() =>
+      path.resolve(ctx.store.evidenceDir),
+    );
     const isInsideEvidenceRoot = (candidate: string): boolean => {
       const rel = path.relative(evidenceRoot, candidate);
       return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
     };
 
-    const resolvedFramePaths = evidence.contactSheetPaths.map((p) => {
+    const verifyNoSymlinksUnderEvidenceRoot = async (candidate: string): Promise<string> => {
+      const rel = path.relative(evidenceRoot, candidate);
+      const segs = rel.split(path.sep).filter(Boolean);
+      let cur = evidenceRoot;
+      for (const seg of segs) {
+        cur = path.join(cur, seg);
+        try {
+          const st = await lstat(cur);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Evidence frame path traverses symlink/junction: "${candidate}"`);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            return candidate;
+          }
+          throw err;
+        }
+      }
+      const st = await lstat(candidate);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Evidence frame path is not a regular non-symlink file: "${candidate}"`);
+      }
+      const real = await realpath(candidate);
+      if (!isInsideEvidenceRoot(real)) {
+        throw new Error(`Evidence frame canonical path escapes evidence directory: "${candidate}"`);
+      }
+      return real;
+    };
+
+    const resolvedFramePaths: string[] = [];
+    for (const p of evidence.contactSheetPaths) {
       const normalizedInput = p.replace(/\\/g, "/");
+      let chosen: string | null = null;
       // 1) Relative path (new portable format relative to `.pressmake/cas` or `evidenceDir`)
       if (!path.isAbsolute(p) && !/^[a-zA-Z]:[\\/]/.test(p) && !normalizedInput.startsWith("/")) {
         const fromStore = path.resolve(ctx.store.storeRoot, normalizedInput);
         if (isInsideEvidenceRoot(fromStore)) {
-          return fromStore;
+          chosen = fromStore;
+        } else {
+          const fromEvidence = path.resolve(evidenceRoot, normalizedInput);
+          if (isInsideEvidenceRoot(fromEvidence)) {
+            chosen = fromEvidence;
+          }
         }
-        const fromEvidence = path.resolve(evidenceRoot, normalizedInput);
-        if (isInsideEvidenceRoot(fromEvidence)) {
-          return fromEvidence;
+      } else {
+        // 2) Legacy Stage 1 absolute path (either in-place or from a moved project directory)
+        const directAbs = path.resolve(p);
+        if (isInsideEvidenceRoot(directAbs)) {
+          chosen = directAbs;
+        } else {
+          const legacyMarker = /\/\.pressmake\/cas\/evidence\/(.+)$/i.exec(normalizedInput);
+          if (legacyMarker?.[1]) {
+            const rerooted = path.resolve(evidenceRoot, legacyMarker[1]);
+            if (isInsideEvidenceRoot(rerooted)) {
+              chosen = rerooted;
+            }
+          }
         }
+      }
+      if (!chosen) {
         throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
       }
-
-      // 2) Legacy Stage 1 absolute path (either in-place or from a moved project directory)
-      const directAbs = path.resolve(p);
-      if (isInsideEvidenceRoot(directAbs)) {
-        return directAbs;
-      }
-      const legacyMarker = /\/\.pressmake\/cas\/evidence\/(.+)$/i.exec(normalizedInput);
-      if (legacyMarker?.[1]) {
-        const rerooted = path.resolve(evidenceRoot, legacyMarker[1]);
-        if (isInsideEvidenceRoot(rerooted)) {
-          return rerooted;
-        }
-      }
-      throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
-    });
+      resolvedFramePaths.push(await verifyNoSymlinksUnderEvidenceRoot(chosen));
+    }
 
     return { revision: rev, evidence, resolvedFramePaths };
   }
@@ -651,6 +762,7 @@ export class StudioHost {
   async exportRevisionZip(rawReq: ExportRevisionZipRequest): Promise<ExportArtifactZipResult> {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId);
     const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);

@@ -436,4 +436,105 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     ).rejects.toThrow(/Refusing to overwrite immutable PlaytestPolicy/i);
     await otherHost.closeProject();
   }, 60_000);
+
+  it("handles concurrent secret writes, ZIP central directory validation, parallel openProject/startPreview, and safe closeProject during post-commit sync", async () => {
+    // 1. P1-7: Concurrent setSecret writes MUST NOT lose either provider!
+    const fakeCipher: SecretCipherBackend = {
+      isAvailable: async () => true,
+      encryptString: async (p) => {
+        await new Promise((r) => setTimeout(r, 15));
+        return Buffer.from(`ENC:${Buffer.from(p, "utf8").toString("base64")}`);
+      },
+      decryptString: async (c) => Buffer.from(c.toString("utf8").slice(4), "base64").toString("utf8"),
+    };
+    const secStore = new EncryptedFileSecretStore(path.join(tmpRoot, "sec", "creds.enc.json"), fakeCipher);
+    await Promise.all([
+      secStore.setSecret("openai", "sk-first-secret"),
+      secStore.setSecret("anthropic", "ant-second-secret"),
+    ]);
+    expect(await secStore.listConfiguredProviders()).toEqual(["anthropic", "openai"]);
+    expect(await secStore.getSecret("openai")).toBe("sk-first-secret");
+    expect(await secStore.getSecret("anthropic")).toBe("ant-second-secret");
+
+    // 2. P2-2: Truncating Central Directory + EOCD from ZIP MUST be rejected by extractZipEntries!
+    const { buildDeterministicZip } = await import("./index.js");
+    const validZip = buildDeterministicZip([{ path: "index.html", data: Buffer.from("<h1>ok</h1>") }]);
+    expect(extractZipEntries(validZip).get("index.html")?.toString("utf8")).toBe("<h1>ok</h1>");
+    const cdSigIdx = validZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cdSigIdx).toBeGreaterThan(0);
+    const truncatedNoCd = validZip.subarray(0, cdSigIdx);
+    expect(() => extractZipEntries(truncatedNoCd)).toThrow(/End of Central Directory/i);
+
+    // 3. P1-1 + P1-6: Parallel openProject + parallel startPreview + assets/readme.txt build & seal!
+    const playtest = makePassingPlaytestExecutor();
+    const host = new StudioHost({ playtest });
+    const dirA = path.join(tmpRoot, "proj-a");
+    const dirB = path.join(tmpRoot, "proj-b");
+    await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+    await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8").catch(async () => {
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(path.join(dirA, "assets"), { recursive: true });
+      await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8");
+    });
+    const v1A = await host.ensureV1Bootstrapped();
+    expect(v1A?.committed).toBe(true);
+    await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+    const v1B = await host.ensureV1Bootstrapped();
+    expect(v1B?.committed).toBe(true);
+
+    // Parallel openProject must serialize cleanly without leaking handles
+    const [o1, o2] = await Promise.all([
+      host.openProject({ projectDir: dirA, autoBootstrapV1: false }),
+      host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
+    ]);
+    expect(o1.project.name).toBe("Proj A");
+    expect(o2.project.name).toBe("Proj B");
+
+    // Wrong projectId on tuning save must be rejected!
+    await expect(
+      host.submitTuningSave({
+        projectId: o1.project.projectId,
+        expectedRevision: 1,
+        expectedCasVersion: o2.pointers.casVersion,
+        tuningPatch: { cruiseSpeed: 260 },
+      }),
+    ).rejects.toThrow(/Project handle mismatch/i);
+
+    // Parallel startPreview followed by stopPreview must leave ZERO listening preview ports!
+    const settledPreviews = await Promise.allSettled([
+      host.startPreview({ frameAncestorsOrigin: "pressmake://workbench" }),
+      host.startPreview({ frameAncestorsOrigin: "pressmake://workbench" }),
+    ]);
+    const urls: string[] = [];
+    for (const r of settledPreviews) {
+      if (r.status === "fulfilled") urls.push(r.value.baseUrl);
+    }
+    await host.stopPreview();
+    for (const u of urls) {
+      await expect(fetch(`${u}/`)).rejects.toThrow();
+    }
+
+    // 4. P0-4: Calling closeProject while a turn is running/committing MUST settle cleanly & never leave a stuck lease!
+    const stB = await host.getProjectState();
+    const inFlightTune = host.submitTuningSave({
+      projectId: stB.project.projectId,
+      expectedRevision: 1,
+      expectedCasVersion: stB.pointers.casVersion,
+      tuningPatch: { cruiseSpeed: 250 },
+    });
+    await host.closeProject();
+    await inFlightTune;
+    const reopenedB = await host.openProject({ projectDir: dirB, autoBootstrapV1: false });
+    expect(reopenedB.syncState.activeAttemptId).toBeNull();
+    expect(reopenedB.busyByOtherProcess).toBe(false);
+    // Subsequent write succeeds cleanly!
+    const nextTune = await host.submitTuningSave({
+      projectId: reopenedB.project.projectId,
+      expectedRevision: reopenedB.pointers.previewRev!,
+      expectedCasVersion: reopenedB.pointers.casVersion,
+      tuningPatch: { cruiseSpeed: 270 },
+    });
+    expect(nextTune.committed).toBe(true);
+    await host.closeProject();
+  }, 60_000);
 });

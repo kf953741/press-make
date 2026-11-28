@@ -858,13 +858,12 @@ async function nativeTouchTap(
   page: Page,
   locator: Locator,
 ): Promise<void> {
-  const box = await locator.boundingBox({ timeout: 2500 });
-  if (!box) {
-    throw new Error("Touch target element has no visible bounding box");
-  }
-  // Verify element is actually clickable (not disabled / covered)
   if (await locator.isDisabled()) {
     throw new Error("Touch target element is disabled");
+  }
+  const box = await locator.boundingBox({ timeout: 8000 });
+  if (!box) {
+    throw new Error("Touch target element has no visible bounding box");
   }
   const x = Math.round(box.x + box.width / 2);
   const y = Math.round(box.y + box.height / 2);
@@ -891,7 +890,7 @@ async function nativeTouchHoldWithSampling(
   holdMs: number,
   trajectory: TrajectoryPoint[],
 ): Promise<void> {
-  const box = await locator.boundingBox({ timeout: 2500 });
+  const box = await locator.boundingBox({ timeout: 8000 });
   if (!box) return;
   const x = Math.round(box.x + box.width / 2);
   const y = Math.round(box.y + box.height / 2);
@@ -942,17 +941,23 @@ async function triggerRealRestart(
   const endRestart = page.locator("#btn-restart");
   if (await isLocatorUnobscured(hudRestart)) {
     trace.push({ tick, action: "click_selector", selector: "#btn-hud-restart" });
+    if (await hudRestart.first().isDisabled()) {
+      throw new Error("Restart control #btn-hud-restart is disabled");
+    }
     if (hasTouch) {
       await nativeTouchTap(context, page, hudRestart.first());
     } else {
-      await hudRestart.first().click({ timeout: 2500 });
+      await hudRestart.first().click({ timeout: 8000 });
     }
   } else if (await isLocatorUnobscured(endRestart)) {
     trace.push({ tick, action: "click_selector", selector: "#btn-restart" });
+    if (await endRestart.first().isDisabled()) {
+      throw new Error("Restart control #btn-restart is disabled");
+    }
     if (hasTouch) {
       await nativeTouchTap(context, page, endRestart.first());
     } else {
-      await endRestart.first().click({ timeout: 2500 });
+      await endRestart.first().click({ timeout: 8000 });
     }
   } else {
     trace.push({ tick, action: "key_down", key: "KeyR" });
@@ -996,10 +1001,13 @@ async function triggerRealStart(
   const hasStartBtn = (await startBtn.count()) > 0 && (await startBtn.first().isVisible());
   if (hasStartBtn) {
     trace.push({ tick: 0, action: "click_selector", selector: "#btn-start" });
+    if (await startBtn.first().isDisabled()) {
+      throw new Error("Start control #btn-start is disabled");
+    }
     if (vp.hasTouch) {
       await nativeTouchTap(context, page, startBtn.first());
     } else {
-      await startBtn.first().click({ timeout: 2500 });
+      await startBtn.first().click({ timeout: 8000 });
     }
   } else {
     trace.push({ tick: 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });

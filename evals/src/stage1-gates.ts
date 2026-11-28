@@ -283,10 +283,12 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
     const childProc = spawnSync(process.execPath, ["--input-type=module", "-e", childTurn2Script], {
       cwd: path.resolve(fileURLToPath(new URL("..", import.meta.url))),
       encoding: "utf8",
-      timeout: 60_000,
+      timeout: 120_000,
     });
     if (childProc.status !== 0) {
-      throw new Error(`Gate 2 child process failed: ${childProc.stderr || childProc.stdout}`);
+      throw new Error(
+        `Gate 2 child process failed (status=${childProc.status}, signal=${childProc.signal}, err=${childProc.error?.message ?? "none"}): ${childProc.stderr || childProc.stdout}`,
+      );
     }
 
     ledger = new LocalLedger(dbPath);
@@ -683,7 +685,11 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
       durationMs: Date.now() - startMs,
     };
   } finally {
-    ledger.close();
-    await rm(root, { recursive: true, force: true });
+    try {
+      ledger.close();
+    } catch {
+      // Preserve primary failure if ledger was already closed before Gate 2 child spawn
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 }

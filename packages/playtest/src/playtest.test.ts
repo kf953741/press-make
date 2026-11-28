@@ -614,4 +614,62 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     });
     expect(emptyObjEv.promotable).toBe(false);
   }, 240_000);
+
+  it("rejects non-deterministic cold-start initial offset in shared evaluateSameTickDifferential (P0-5)", async () => {
+    const { evaluateSameTickDifferential } = await import("./core-assertions.js");
+    const makeSnap = (tick: number, x: number, y: number) => ({
+      schemaVersion: 1 as const,
+      phase: "playing" as const,
+      sceneId: "cove-main",
+      tick,
+      seed: 42,
+      metrics: {
+        score: 0,
+        hull: 3,
+        maxHull: 3,
+        ringsPassed: 0,
+        playerX: x,
+        playerY: y,
+        boostCharge: 1,
+        upgradeCount: 0,
+      },
+      recentEvents: [],
+      objects: [],
+    });
+    const mkPoint = (tick: number, x: number, y: number) => ({
+      tick,
+      x,
+      y,
+      boostCharge: 1,
+      score: 0,
+      recentEvents: [] as string[],
+      snapshot: makeSnap(tick, x, y),
+    });
+    // Control starts at x=100; Input starts at x=116 (16px offset BEFORE input!) and input does nothing!
+    const ctrl = {
+      points: [mkPoint(1, 100, 100), mkPoint(10, 100, 150), mkPoint(15, 100, 180)],
+      violations: [],
+    };
+    const input = {
+      points: [mkPoint(1, 116, 100), mkPoint(10, 116, 150), mkPoint(15, 116, 180)],
+      violations: [],
+    };
+    const res = evaluateSameTickDifferential(ctrl, input, makeSnap(1, 100, 100), makeSnap(1, 116, 100));
+    expect(res.ok).toBe(false);
+    expect(res.reason).toMatch(/baseline state diverged before input/i);
+
+    // Even with a tiny 2px start offset and zero input effect, relative displacement delta is 0 -> MUST FAIL!
+    const inputTinyOffset = {
+      points: [mkPoint(1, 102, 100), mkPoint(10, 102, 150), mkPoint(15, 102, 180)],
+      violations: [],
+    };
+    const resTiny = evaluateSameTickDifferential(
+      ctrl,
+      inputTinyOffset,
+      makeSnap(1, 100, 100),
+      makeSnap(1, 102, 100),
+    );
+    expect(resTiny.ok).toBe(false);
+    expect(resTiny.reason).toMatch(/zero divergence/i);
+  });
 });
