@@ -1,7 +1,8 @@
-import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { crc32, inflateRawSync } from "node:zlib";
 import {
   diagnoseGodotBuild,
@@ -14,6 +15,116 @@ export const GODOT_WEB_TEMPLATE_FILES = [
   "web_nothreads_release.zip",
   "web_nothreads_debug.zip",
 ] as const;
+
+const TEMPLATE_MANIFEST_FILE = "pressmake-web-templates.json";
+const TEMPLATE_TX_JOURNAL_FILE = ".pressmake-install-tx.json";
+const TEMPLATE_LOCK_FILE = ".pressmake-install.lock";
+
+interface InstalledTemplateRecord {
+  sha256Hex: string;
+  bytes: number;
+}
+
+interface TemplatePairManifest {
+  schemaVersion: 1;
+  version: string;
+  files: Record<string, InstalledTemplateRecord>;
+  installedAt: string;
+}
+
+interface TemplateTxJournal {
+  schemaVersion: 1;
+  pid: number;
+  backups: Array<{ dest: string; backup: string }>;
+  publishedWithoutBackup: string[];
+  stagedTmps: string[];
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function recoverInterruptedTemplateTx(folder: string): Promise<void> {
+  const txPath = path.join(folder, TEMPLATE_TX_JOURNAL_FILE);
+  let raw: string;
+  try {
+    raw = await readFile(txPath, "utf8");
+  } catch {
+    return;
+  }
+  try {
+    const journal = JSON.parse(raw) as Partial<TemplateTxJournal>;
+    if (typeof journal.pid === "number" && isPidAlive(journal.pid) && journal.pid !== process.pid) {
+      return;
+    }
+    for (const dest of journal.publishedWithoutBackup ?? []) {
+      await rm(dest, { force: true }).catch(() => {});
+    }
+    for (const b of [...(journal.backups ?? [])].reverse()) {
+      await rm(b.dest, { force: true }).catch(() => {});
+      await rename(b.backup, b.dest).catch(() => {});
+    }
+    for (const tmp of journal.stagedTmps ?? []) {
+      await rm(tmp, { force: true }).catch(() => {});
+    }
+  } catch {
+    // ignore corrupt journal
+  } finally {
+    await rm(txPath, { force: true }).catch(() => {});
+  }
+}
+
+async function withTemplatesDirLock<T>(folder: string, fn: () => Promise<T>): Promise<T> {
+  await mkdir(folder, { recursive: true });
+  const lockPath = path.join(folder, TEMPLATE_LOCK_FILE);
+  let acquired = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fh = await open(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+      try {
+        await fh.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), "utf8");
+      } finally {
+        await fh.close();
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const existingRaw = await readFile(lockPath, "utf8").catch(() => "");
+      const lockSt = await stat(lockPath).catch(() => null);
+      let ownerAlive = false;
+      try {
+        const parsed = JSON.parse(existingRaw) as { pid?: number };
+        if (typeof parsed.pid === "number") ownerAlive = isPidAlive(parsed.pid);
+      } catch {
+        ownerAlive = false;
+      }
+      const isStale = !ownerAlive || (lockSt ? Date.now() - lockSt.mtimeMs > 30 * 60_000 : true);
+      if (!isStale) {
+        throw new Error(`Another Godot Web template install is currently active in "${folder}"`);
+      }
+      await rm(lockPath, { force: true }).catch(() => {});
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Unable to acquire Godot Web template install lock in "${folder}"`);
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lockPath, { force: true }).catch(() => {});
+  }
+}
 
 const MAX_DIRECTORY_BYTES = 4 * 1024 * 1024;
 const MAX_TEMPLATE_ENTRY_BYTES = 64 * 1024 * 1024;
@@ -77,8 +188,41 @@ export async function hasGodotWebTemplates(
 ): Promise<boolean> {
   if (!version) return false;
   const folder = getGodotTemplatesFolder(version, opts);
-  const files = new Set(await readdir(folder).catch(() => []));
-  return GODOT_WEB_TEMPLATE_FILES.every((required) => files.has(required));
+  await recoverInterruptedTemplateTx(folder);
+  const entries = await readdir(folder).catch(() => []);
+  const files = new Set(entries);
+  // Interrupted or incomplete pair transaction MUST never report ready!
+  if (
+    files.has(TEMPLATE_TX_JOURNAL_FILE) ||
+    entries.some((e) => e.startsWith(".bak-") || e.startsWith(".tmp-"))
+  ) {
+    return false;
+  }
+  if (!GODOT_WEB_TEMPLATE_FILES.every((required) => files.has(required))) {
+    return false;
+  }
+  // If installed by Press Make (pair manifest present), verify BOTH files match recorded pair metadata!
+  if (files.has(TEMPLATE_MANIFEST_FILE)) {
+    try {
+      const manifest = JSON.parse(
+        await readFile(path.join(folder, TEMPLATE_MANIFEST_FILE), "utf8"),
+      ) as Partial<TemplatePairManifest>;
+      if (manifest.schemaVersion !== 1 || !manifest.files) return false;
+      for (const required of GODOT_WEB_TEMPLATE_FILES) {
+        const rec = manifest.files[required];
+        if (!rec || typeof rec.bytes !== "number" || typeof rec.sha256Hex !== "string") {
+          return false;
+        }
+        const buf = await readFile(path.join(folder, required));
+        if (buf.byteLength !== rec.bytes || sha256Hex(buf) !== rec.sha256Hex) {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -360,103 +504,140 @@ export async function installGodotWebTemplates(
   let receivedBytes = 0;
   opts.onProgress?.({ receivedBytes: 0, totalBytes });
 
-  await mkdir(opts.folder, { recursive: true });
-  const staged: Array<{ tmp: string; dest: string }> = [];
-  const backups: Array<{ dest: string; backup: string }> = [];
-  const publishedWithoutBackup: string[] = [];
+  return withTemplatesDirLock(opts.folder, async () => {
+    await recoverInterruptedTemplateTx(opts.folder);
+    const staged: Array<{ basename: string; tmp: string; dest: string; sha256Hex: string; bytes: number }> = [];
+    const backups: Array<{ dest: string; backup: string }> = [];
+    const publishedWithoutBackup: string[] = [];
+    const txPath = path.join(opts.folder, TEMPLATE_TX_JOURNAL_FILE);
+    const manifestPath = path.join(opts.folder, TEMPLATE_MANIFEST_FILE);
+    const writeTxJournal = async () => {
+      const payload: TemplateTxJournal = {
+        schemaVersion: 1,
+        pid: process.pid,
+        backups,
+        publishedWithoutBackup,
+        stagedTmps: staged.map((s) => s.tmp),
+      };
+      const tmpTx = `${txPath}.w-${randomUUID()}`;
+      await writeFile(tmpTx, JSON.stringify(payload), "utf8");
+      await rename(tmpTx, txPath);
+    };
 
-  try {
-    // Phase 1: Download, size-bounded inflate, CRC-32 verify, and stage ALL templates before publishing ANY!
-    for (const { basename, entry } of targets) {
-      opts.signal?.throwIfAborted();
-      const localHeader = await reader.read(
-        entry.localHeaderOffset,
-        entry.localHeaderOffset + 29,
-        totalSize,
-      );
-      if (localHeader.readUInt32LE(0) !== 0x04034b50) {
-        throw new Error(`Corrupted ZIP local header for "${basename}"`);
-      }
-      const localMethod = localHeader.readUInt16LE(8);
-      if (localMethod !== entry.compressionMethod) {
-        throw new Error(
-          `ZIP local header compression method mismatch for "${basename}": local=${localMethod}, central=${entry.compressionMethod}`,
+    try {
+      // Phase 1: Download, size-bounded inflate, CRC-32 verify, SHA-256 hash, and stage ALL templates!
+      for (const { basename, entry } of targets) {
+        opts.signal?.throwIfAborted();
+        const localHeader = await reader.read(
+          entry.localHeaderOffset,
+          entry.localHeaderOffset + 29,
+          totalSize,
         );
-      }
-      const localNameLen = localHeader.readUInt16LE(26);
-      const localExtraLen = localHeader.readUInt16LE(28);
-      const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
-      const dataEnd = dataStart + entry.compressedSize - 1;
-      if (dataEnd >= totalSize) {
-        throw new Error(`ZIP entry "${basename}" extends beyond archive EOF (${dataEnd} >= ${totalSize})`);
-      }
-
-      const compressed = await reader.read(dataStart, dataEnd, totalSize, (n) => {
-        receivedBytes += n;
-        opts.onProgress?.({ receivedBytes, totalBytes, currentFile: basename });
-      });
-
-      const uncompressed =
-        entry.compressionMethod === 8
-          ? inflateRawSync(compressed, { maxOutputLength: entry.uncompressedSize })
-          : compressed;
-      if (uncompressed.byteLength !== entry.uncompressedSize) {
-        throw new Error(
-          `Decompressed size mismatch for "${basename}": got ${uncompressed.byteLength}, expected ${entry.uncompressedSize}`,
-        );
-      }
-      const actualCrc = crc32(uncompressed) >>> 0;
-      if (actualCrc !== (entry.expectedCrc32 >>> 0)) {
-        throw new Error(
-          `CRC-32 mismatch for "${basename}": got 0x${actualCrc.toString(16)}, expected 0x${entry.expectedCrc32.toString(16)}`,
-        );
-      }
-
-      const dest = path.join(opts.folder, basename);
-      const tmp = path.join(opts.folder, `.tmp-${randomUUID()}-${basename}`);
-      await writeFile(tmp, uncompressed);
-      staged.push({ tmp, dest });
-    }
-
-    // Phase 2: All target templates verified — atomic publish with transactional rollback on partial rename failure!
-    opts.signal?.throwIfAborted();
-    const installedFiles: string[] = [];
-    for (const item of staged) {
-      const backup = path.join(opts.folder, `.bak-${randomUUID()}-${path.basename(item.dest)}`);
-      let hadExisting = false;
-      try {
-        await rename(item.dest, backup);
-        backups.push({ dest: item.dest, backup });
-        hadExisting = true;
-      } catch (bakErr) {
-        if ((bakErr as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw bakErr;
+        if (localHeader.readUInt32LE(0) !== 0x04034b50) {
+          throw new Error(`Corrupted ZIP local header for "${basename}"`);
         }
-      }
-      await rename(item.tmp, item.dest);
-      if (!hadExisting) {
-        publishedWithoutBackup.push(item.dest);
-      }
-      installedFiles.push(item.dest);
-    }
+        const localMethod = localHeader.readUInt16LE(8);
+        if (localMethod !== entry.compressionMethod) {
+          throw new Error(
+            `ZIP local header compression method mismatch for "${basename}": local=${localMethod}, central=${entry.compressionMethod}`,
+          );
+        }
+        const localNameLen = localHeader.readUInt16LE(26);
+        const localExtraLen = localHeader.readUInt16LE(28);
+        const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+        const dataEnd = dataStart + entry.compressedSize - 1;
+        if (dataEnd >= totalSize) {
+          throw new Error(`ZIP entry "${basename}" extends beyond archive EOF (${dataEnd} >= ${totalSize})`);
+        }
 
-    // Commit succeeded for ALL templates — clean up backups
-    for (const b of backups) {
-      await rm(b.backup, { force: true }).catch(() => {});
+        const compressed = await reader.read(dataStart, dataEnd, totalSize, (n) => {
+          receivedBytes += n;
+          opts.onProgress?.({ receivedBytes, totalBytes, currentFile: basename });
+        });
+
+        const uncompressed =
+          entry.compressionMethod === 8
+            ? inflateRawSync(compressed, { maxOutputLength: entry.uncompressedSize })
+            : compressed;
+        if (uncompressed.byteLength !== entry.uncompressedSize) {
+          throw new Error(
+            `Decompressed size mismatch for "${basename}": got ${uncompressed.byteLength}, expected ${entry.uncompressedSize}`,
+          );
+        }
+        const actualCrc = crc32(uncompressed) >>> 0;
+        if (actualCrc !== (entry.expectedCrc32 >>> 0)) {
+          throw new Error(
+            `CRC-32 mismatch for "${basename}": got 0x${actualCrc.toString(16)}, expected 0x${entry.expectedCrc32.toString(16)}`,
+          );
+        }
+
+        const dest = path.join(opts.folder, basename);
+        const tmp = path.join(opts.folder, `.tmp-${randomUUID()}-${basename}`);
+        await writeFile(tmp, uncompressed);
+        staged.push({
+          basename,
+          tmp,
+          dest,
+          sha256Hex: sha256Hex(uncompressed),
+          bytes: uncompressed.byteLength,
+        });
+      }
+
+      // Phase 2: Journaled atomic pair publish with crash-recoverable rollback!
+      opts.signal?.throwIfAborted();
+      await writeTxJournal();
+      const installedFiles: string[] = [];
+      for (const item of staged) {
+        const backup = path.join(opts.folder, `.bak-${randomUUID()}-${path.basename(item.dest)}`);
+        let hadExisting = false;
+        try {
+          await rename(item.dest, backup);
+          backups.push({ dest: item.dest, backup });
+          hadExisting = true;
+          await writeTxJournal();
+        } catch (bakErr) {
+          if ((bakErr as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw bakErr;
+          }
+        }
+        await rename(item.tmp, item.dest);
+        if (!hadExisting) {
+          publishedWithoutBackup.push(item.dest);
+          await writeTxJournal();
+        }
+        installedFiles.push(item.dest);
+      }
+
+      const pairManifest: TemplatePairManifest = {
+        schemaVersion: 1,
+        version: build?.raw ?? version,
+        files: Object.fromEntries(
+          staged.map((s) => [s.basename, { sha256Hex: s.sha256Hex, bytes: s.bytes }]),
+        ),
+        installedAt: new Date().toISOString(),
+      };
+      const tmpManifest = path.join(opts.folder, `.tmp-manifest-${randomUUID()}.json`);
+      await writeFile(tmpManifest, `${JSON.stringify(pairManifest, null, 2)}\n`, "utf8");
+      await rename(tmpManifest, manifestPath);
+
+      await rm(txPath, { force: true }).catch(() => {});
+      for (const b of backups) {
+        await rm(b.backup, { force: true }).catch(() => {});
+      }
+      return { folder: opts.folder, installedFiles, totalBytes };
+    } catch (err) {
+      for (const dest of publishedWithoutBackup) {
+        await rm(dest, { force: true }).catch(() => {});
+      }
+      for (const b of backups.reverse()) {
+        await rm(b.dest, { force: true }).catch(() => {});
+        await rename(b.backup, b.dest).catch(() => {});
+      }
+      for (const item of staged) {
+        await rm(item.tmp, { force: true }).catch(() => {});
+      }
+      await rm(txPath, { force: true }).catch(() => {});
+      throw err;
     }
-    return { folder: opts.folder, installedFiles, totalBytes };
-  } catch (err) {
-    // Roll back any published files and restore pre-existing backups so half-installed state is impossible!
-    for (const dest of publishedWithoutBackup) {
-      await rm(dest, { force: true }).catch(() => {});
-    }
-    for (const b of backups.reverse()) {
-      await rm(b.dest, { force: true }).catch(() => {});
-      await rename(b.backup, b.dest).catch(() => {});
-    }
-    for (const item of staged) {
-      await rm(item.tmp, { force: true }).catch(() => {});
-    }
-    throw err;
-  }
+  });
 }

@@ -397,10 +397,13 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(events[i]!).toBeGreaterThan(events[i - 1]!);
     }
 
-    // 8. Close, corrupt committed v1 artifact on disk, reopen -> MUST enter `needs_repair`!
+    // 8. Close, corrupt committed v1 artifact AND its backing blob on disk, reopen -> MUST enter `needs_repair`!
     const v1Digest = v1Res!.revision!.artifactDigestHex;
     await host.closeProject();
-    await rm(path.join(projDir, ".pressmake", "cas", "artifacts", v1Digest, "files", "index.html"));
+    const v1HtmlPath = path.join(projDir, ".pressmake", "cas", "artifacts", v1Digest, "files", "index.html");
+    const v1HtmlHash = sha256Hex(await readFile(v1HtmlPath));
+    await rm(v1HtmlPath);
+    await rm(path.join(projDir, ".pressmake", "cas", "blobs", v1HtmlHash.slice(0, 2), v1HtmlHash), { force: true });
 
     const repairedCheck = await host.openProject({ projectDir: projDir, autoBootstrapV1: false });
     expect(repairedCheck.needsRepair).toBe(true);
@@ -1765,8 +1768,80 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(nextEngine).not.toBe(prevEngine);
       const activeEnv = await nextEngine.detectEnvironment();
       expect(activeEnv.details).toBeTruthy();
+
+      // P0-5: Legacy 3c7edf5 Godot project (smoke policy + JavaScriptBridge.eval) upgrades cleanly on open!
+      const ledgerPath = path.join(godotDir, ".pressmake", "ledger.sqlite");
+      await host.closeProject();
+      const db = new DatabaseSync(ledgerPath);
+      db.prepare(`UPDATE projects SET playtest_profile_json = ?`).run(
+        JSON.stringify({
+          engineId: "godot-4",
+          viewports: [
+            { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+            { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+          ],
+          bootTimeoutMs: 25_000,
+          requiresWebGL: false,
+          requiresPressMakeHook: false,
+          allowSmokePromotion: true,
+          mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
+          defaultSeed: 42,
+          defaultSceneId: "lantern-main",
+        }),
+      );
+      db.close();
+      await writeFile(
+        path.join(godotDir, "scripts", "main.gd"),
+        'extends Node2D\nfunc _ready():\n  JavaScriptBridge.eval("window.__OLD__=1")\n',
+        "utf8",
+      );
+      const reopenedGodot = await host.openProject({ projectDir: godotDir, autoBootstrapV1: false });
+      expect(reopenedGodot.needsRepair).toBe(false);
+      const migratedGd = await readFile(path.join(godotDir, "scripts", "main.gd"), "utf8");
+      expect(migratedGd).toContain("__PRESSMAKE_GODOT__");
+      expect(migratedGd).not.toContain("JavaScriptBridge.eval");
     } finally {
       await host.closeProject();
     }
-  }, 45_000);
+
+    // P0-1 (close during ZIP export) & P1-3 (normal load/export self-heals corrupted artifact file from blobs!)
+    const closeExportDir = path.join(tmpRoot, "m3-r2-close-export");
+    try {
+      const created = await host.createProject({
+        targetDir: closeExportDir,
+        name: "Export Lease Close",
+        engineId: "three-3d",
+        skeletonId: "skyward-drift",
+        autoBootstrapV1: false,
+      });
+      const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(base);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const digest = boot!.revision!.artifactDigestHex;
+
+      // Corrupt ONLY sealed index.html (unlinking first so CAS blob stays intact) -> normal export & reopen MUST self-heal!
+      const sealedHtml = path.join(closeExportDir, ".pressmake", "cas", "artifacts", digest, "files", "index.html");
+      await rm(sealedHtml);
+      await writeFile(sealedHtml, "CORRUPTED-ON-DISK", "utf8");
+      const outZip = path.join(tmpRoot, "healed-export.zip");
+      const exportPromise = host.exportRevisionZip({ ...base, revision: 1, outZipPath: outZip });
+      const closePromise = host.closeProject();
+      await Promise.allSettled([exportPromise, closePromise]);
+
+      // Reopen MUST succeed cleanly with ZERO stale maint-* lease and ZERO needsRepair!
+      const reopened = await host.openProject({ projectDir: closeExportDir, autoBootstrapV1: false });
+      expect(reopened.needsRepair).toBe(false);
+      expect(reopened.busyByOtherProcess).toBe(false);
+      const outZip2 = path.join(tmpRoot, "healed-export-2.zip");
+      const zipRes = await host.exportRevisionZip({
+        projectId: reopened.project.projectId,
+        projectSessionId: reopened.projectSessionId,
+        revision: 1,
+        outZipPath: outZip2,
+      });
+      expect(zipRes.fileCount).toBeGreaterThan(0);
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
 });

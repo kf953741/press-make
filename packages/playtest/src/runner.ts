@@ -139,7 +139,9 @@ export class PlaywrightPlaytestRunner {
             ...((process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1") &&
             !params.profile.requiresWebGL
               ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
-              : []),
+              : params.profile.requiresWebGL && (process.env.CI === "true" || process.platform === "win32")
+                ? ["--enable-unsafe-swiftshader"]
+                : []),
           ],
         });
       } catch (err) {

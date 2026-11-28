@@ -1,9 +1,17 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export class GodotSandboxUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GodotSandboxUnavailableError";
+  }
+}
 
 const MAX_GODOT_OUTPUT_CHARS = 40_000;
 const WEB_PRESET_NAME = "Web";
@@ -110,21 +118,44 @@ function escapeSbplRegex(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/"/g, '\\"');
 }
 
-function buildDarwinSandboxProfile(
-  writableDirs: readonly string[],
-  writableRegexes: readonly string[] = [],
-): string {
-  const home = os.homedir();
-  const sensitiveReadDenies = [
-    path.join(home, ".ssh"),
-    path.join(home, ".aws"),
-    path.join(home, ".gnupg"),
-    path.join(home, "Library", "Keychains"),
-  ].map((p) => `(deny file-read* (subpath "${escapeSbplString(p)}"))`);
+function resolveDarwinReadableExeScope(realExe: string): { kind: "subpath" | "literal"; path: string } {
+  const appMarker = ".app/";
+  const idx = realExe.indexOf(appMarker);
+  if (idx > 0) {
+    return { kind: "subpath", path: realExe.slice(0, idx + 4) };
+  }
+  return { kind: "literal", path: realExe };
+}
 
-  const writeAllows = [
-    ...writableDirs.map((dir) => `(allow file-write* (subpath "${escapeSbplString(dir)}"))`),
-    ...writableRegexes.map((re) => `(allow file-write* (regex #"${re}"))`),
+function buildDarwinSandboxProfile(params: {
+  executableRealPath: string;
+  writableDirs: readonly string[];
+  readOnlyDirs?: readonly string[];
+  writableRegexes?: readonly string[];
+}): string {
+  const realHome = (() => {
+    try {
+      return realpathSync(os.homedir());
+    } catch {
+      return os.homedir();
+    }
+  })();
+  const exeScope = resolveDarwinReadableExeScope(params.executableRealPath);
+  const roAllows = [
+    `(allow file-read-data (${exeScope.kind} "${escapeSbplString(exeScope.path)}"))`,
+    ...(params.readOnlyDirs ?? []).map(
+      (dir) => `(allow file-read-data (subpath "${escapeSbplString(dir)}"))`,
+    ),
+  ];
+  const rwAllows = [
+    ...params.writableDirs.flatMap((dir) => [
+      `(allow file-read-data (subpath "${escapeSbplString(dir)}"))`,
+      `(allow file-write* (subpath "${escapeSbplString(dir)}"))`,
+    ]),
+    ...(params.writableRegexes ?? []).flatMap((re) => [
+      `(allow file-read-data (regex #"${re}"))`,
+      `(allow file-write* (regex #"${re}"))`,
+    ]),
   ];
 
   return [
@@ -133,9 +164,52 @@ function buildDarwinSandboxProfile(
     "(deny network*)",
     "(deny file-write*)",
     '(allow file-write* (literal "/dev/null"))',
-    ...writeAllows,
-    ...sensitiveReadDenies,
+    // Strict read boundary: deny reading user home & shared temp trees by default so candidate
+    // scripts CANNOT read arbitrary host files or sibling temp probes!
+    `(deny file-read-data (subpath "${escapeSbplString(realHome)}"))`,
+    '(deny file-read-data (subpath "/tmp"))',
+    '(deny file-read-data (subpath "/private/tmp"))',
+    '(deny file-read-data (subpath "/var/folders"))',
+    '(deny file-read-data (subpath "/private/var/folders"))',
+    ...roAllows,
+    ...rwAllows,
   ].join("\n");
+}
+
+function findLinuxBubblewrap(): string | null {
+  for (const candidate of ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function findWindowsGodotSandboxHelper(): string | null {
+  const candidates: string[] = [];
+  if (process.env.PRESSMAKE_GODOT_SANDBOX_EXE) {
+    candidates.push(process.env.PRESSMAKE_GODOT_SANDBOX_EXE);
+  }
+  candidates.push(
+    fileURLToPath(new URL("./bin/pressmake-godot-sandbox.exe", import.meta.url)),
+    fileURLToPath(new URL("../bin/pressmake-godot-sandbox.exe", import.meta.url)),
+  );
+  const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, "pressmake-runtime", "bin", "pressmake-godot-sandbox.exe"));
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function isPidAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 /** Builds a minimal, secret-free child environment with isolated temp directory. */
@@ -233,6 +307,8 @@ export async function runGodotProcess(
     onProgress?: (line: string) => void;
     sandbox?: GodotSandboxPolicy;
     keepUserAppData?: boolean;
+    /** Defaults to true when `sandbox` is provided: refuses unsandboxed execution if OS sandbox is unavailable! */
+    requireOsSandbox?: boolean;
   } = {},
 ): Promise<GodotProcessResult> {
   const startedAt = Date.now();
@@ -251,7 +327,10 @@ export async function runGodotProcess(
     let spawnBin = executable;
     let spawnArgs = args;
     const writableDirs: string[] = [];
+    const readOnlyDirs: string[] = [];
     if (opts.sandbox) {
+      const requireOsSandbox = opts.requireOsSandbox !== false;
+      const realExe = await realpath(executable).catch(() => path.resolve(executable));
       for (const dir of opts.sandbox.writableDirs) {
         writableDirs.push(await realpath(dir).catch(() => path.resolve(dir)));
       }
@@ -264,6 +343,7 @@ export async function runGodotProcess(
         // so Godot never touches the user's real ~/Library/Application Support/Godot or %APPDATA%/Godot!
         if (opts.sandbox.templatesFolder && existsSync(opts.sandbox.templatesFolder)) {
           const tplReal = await realpath(opts.sandbox.templatesFolder).catch(() => opts.sandbox!.templatesFolder!);
+          readOnlyDirs.push(tplReal);
           const tplBase = path.basename(tplReal);
           const mountParent =
             process.platform === "darwin"
@@ -276,17 +356,79 @@ export async function runGodotProcess(
           await symlink(tplReal, mountLink, process.platform === "win32" ? "junction" : "dir").catch(() => {});
         }
       }
-      if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
-        const darwinTmp = getDarwinUserTempDir();
-        const writableRegexes: string[] = [];
-        // Godot's core/config/project_settings.cpp writes `tmpproject.binary` (and atomic temp siblings)
-        // to macOS DARWIN_USER_TEMP_DIR during savepack regardless of TMPDIR; allow ONLY that filename prefix!
-        if (darwinTmp) {
-          writableRegexes.push(`^${escapeSbplRegex(darwinTmp)}/tmpproject\\.binary[^/]*$`);
+
+      if (process.platform === "darwin") {
+        if (!existsSync("/usr/bin/sandbox-exec")) {
+          if (requireOsSandbox) {
+            throw new GodotSandboxUnavailableError(
+              "macOS OS sandbox (/usr/bin/sandbox-exec) is unavailable; refusing automated Godot execution.",
+            );
+          }
+        } else {
+          const darwinTmp = getDarwinUserTempDir();
+          const writableRegexes: string[] = [];
+          if (darwinTmp) {
+            writableRegexes.push(`^${escapeSbplRegex(darwinTmp)}/tmpproject\\.binary[^/]*$`);
+          }
+          const profile = buildDarwinSandboxProfile({
+            executableRealPath: realExe,
+            writableDirs,
+            readOnlyDirs,
+            writableRegexes,
+          });
+          spawnBin = "/usr/bin/sandbox-exec";
+          spawnArgs = ["-p", profile, executable, ...args];
         }
-        const profile = buildDarwinSandboxProfile(writableDirs, writableRegexes);
-        spawnBin = "/usr/bin/sandbox-exec";
-        spawnArgs = ["-p", profile, executable, ...args];
+      } else if (process.platform === "win32") {
+        const winHelper = findWindowsGodotSandboxHelper();
+        if (!winHelper) {
+          if (requireOsSandbox) {
+            throw new GodotSandboxUnavailableError(
+              "Windows AppContainer sandbox helper (pressmake-godot-sandbox.exe) is unavailable; refusing automated Godot execution.",
+            );
+          }
+        } else {
+          const helperArgs: string[] = [];
+          const exeDir = path.dirname(realExe);
+          helperArgs.push("--ro", exeDir);
+          for (const ro of readOnlyDirs) helperArgs.push("--ro", ro);
+          for (const rw of writableDirs) helperArgs.push("--rw", rw);
+          if (opts.cwd) helperArgs.push("--cwd", opts.cwd);
+          helperArgs.push("--", realExe, ...args);
+          spawnBin = winHelper;
+          spawnArgs = helperArgs;
+        }
+      } else {
+        const bwrap = findLinuxBubblewrap();
+        if (!bwrap) {
+          if (requireOsSandbox) {
+            throw new GodotSandboxUnavailableError(
+              "Linux OS sandbox (bwrap) is unavailable; refusing automated Godot execution.",
+            );
+          }
+        } else {
+          const realHome = await realpath(os.homedir()).catch(() => os.homedir());
+          const exeDir = path.dirname(realExe);
+          const bwrapArgs: string[] = [
+            "--unshare-net",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            realHome,
+            "--ro-bind",
+            exeDir,
+            exeDir,
+          ];
+          for (const ro of readOnlyDirs) bwrapArgs.push("--ro-bind", ro, ro);
+          for (const rw of writableDirs) bwrapArgs.push("--bind", rw, rw);
+          bwrapArgs.push("--", executable, ...args);
+          spawnBin = bwrap;
+          spawnArgs = bwrapArgs;
+        }
       }
     }
 
@@ -371,6 +513,7 @@ export async function readGodotExecutableVersion(
     ...(signal ? { signal } : {}),
     timeoutMs: 15_000,
     sandbox: { writableDirs: [] },
+    requireOsSandbox: false,
   });
   return res.output.trim().split(/\r?\n/).pop()?.trim() || null;
 }
@@ -452,10 +595,33 @@ function setKeyInSection(section: PresetSection, key: string, valueLiteral: stri
   }
 }
 
+function readQuotedKeyFromSection(section: PresetSection, key: string): string | null {
+  const keyRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=\\s*"(.*)"\\s*$`);
+  for (const line of section.lines) {
+    const m = keyRe.exec(line);
+    if (m) return m[1] ?? "";
+  }
+  return null;
+}
+
+function mergeCsvFilter(existingCsv: string | null, requiredCsv: string): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [existingCsv ?? "", requiredCsv]) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out.join(", ");
+}
+
 /**
  * Ensures `export_presets.cfg` contains a single-threaded (`variant/thread_support=false`)
- * Web preset with JSON/image `include_filter` while preserving all user-defined presets!
- * If a `"Web"` preset ALREADY exists, merges/normalizes its section & `.options` section in place.
+ * Web preset with JSON/image `include_filter` while preserving all user-defined presets and filters!
+ * Matches exact `name="Web"` first (preventing duplicate `name="Web"` presets when multiple Web presets exist).
  */
 export async function ensureWebExportPreset(projectDir: string): Promise<void> {
   await assertNoSymlinkSegments(projectDir, "export_presets.cfg");
@@ -463,18 +629,21 @@ export async function ensureWebExportPreset(projectDir: string): Promise<void> {
   const existing = await readFile(filePath, "utf8").catch(() => "");
   const sections = parsePresetSections(existing);
 
-  let webIndex: number | null = null;
+  let exactNamedWebIndex: number | null = null;
+  let fallbackPlatformWebIndex: number | null = null;
   for (const sec of sections) {
     const m = /^\[preset\.(\d+)\]$/.exec(sec.header);
     if (!m) continue;
-    const isWeb = sec.lines.some(
-      (l) => /^\s*name\s*=\s*"Web"\s*$/.test(l) || /^\s*platform\s*=\s*"Web"\s*$/.test(l),
-    );
-    if (isWeb) {
-      webIndex = Number(m[1]);
+    const idx = Number(m[1]);
+    if (sec.lines.some((l) => /^\s*name\s*=\s*"Web"\s*$/.test(l))) {
+      exactNamedWebIndex = idx;
       break;
     }
+    if (fallbackPlatformWebIndex === null && sec.lines.some((l) => /^\s*platform\s*=\s*"Web"\s*$/.test(l))) {
+      fallbackPlatformWebIndex = idx;
+    }
   }
+  const webIndex = exactNamedWebIndex ?? fallbackPlatformWebIndex;
 
   if (webIndex !== null) {
     const mainHeader = `[preset.${webIndex}]`;
@@ -484,8 +653,16 @@ export async function ensureWebExportPreset(projectDir: string): Promise<void> {
     setKeyInSection(mainSec, "platform", '"Web"');
     setKeyInSection(mainSec, "runnable", "true");
     setKeyInSection(mainSec, "export_filter", '"all_resources"');
-    setKeyInSection(mainSec, "include_filter", `"${WEB_INCLUDE_FILTER}"`);
-    setKeyInSection(mainSec, "exclude_filter", `"${WEB_EXCLUDE_FILTER}"`);
+    const mergedInclude = mergeCsvFilter(
+      readQuotedKeyFromSection(mainSec, "include_filter"),
+      WEB_INCLUDE_FILTER,
+    );
+    const mergedExclude = mergeCsvFilter(
+      readQuotedKeyFromSection(mainSec, "exclude_filter"),
+      WEB_EXCLUDE_FILTER,
+    );
+    setKeyInSection(mainSec, "include_filter", `"${mergedInclude}"`);
+    setKeyInSection(mainSec, "exclude_filter", `"${mergedExclude}"`);
 
     let optSec = sections.find((s) => s.header === optHeader);
     if (!optSec) {
@@ -532,9 +709,40 @@ export async function ensureWebExportPreset(projectDir: string): Promise<void> {
 }
 
 /**
+ * Shared isolated `--import` step used by BOTH `runGodotHeadless` and `exportGodotWeb` so
+ * fresh PNG/resource imports succeed cleanly without mutating the source staging directory,
+ * and import failures are NEVER silently ignored!
+ */
+async function runIsolatedGodotImport(
+  executable: string,
+  ephemeralWorkDir: string,
+  opts: {
+    writableDirs: string[];
+    templatesFolder?: string;
+    signal?: AbortSignal;
+    timeoutMs: number;
+    onProgress?: (line: string) => void;
+  },
+): Promise<GodotProcessResult> {
+  opts.onProgress?.("Importing Godot project resources...");
+  return runGodotProcess(executable, ["--headless", "--path", ephemeralWorkDir, "--import"], {
+    cwd: ephemeralWorkDir,
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    timeoutMs: opts.timeoutMs,
+    ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+    sandbox: {
+      writableDirs: opts.writableDirs,
+      ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
+    },
+    keepUserAppData: false,
+    requireOsSandbox: true,
+  });
+}
+
+/**
  * Runs a Godot project headlessly for N frames (default 60) inside an isolated ephemeral copy
- * with OS-level network/write sandboxing and static GDScript safety pre-scan, guaranteeing
- * `projectDir` is NEVER mutated and candidate scripts cannot touch host secrets or network!
+ * after completing isolated `--import`, with OS-level read/write/network sandboxing and static
+ * GDScript pre-scan, guaranteeing `projectDir` is NEVER mutated!
  */
 export async function runGodotHeadless(
   executable: string,
@@ -559,18 +767,42 @@ export async function runGodotHeadless(
 
   const frames = Number.isInteger(opts.frames) && (opts.frames ?? 0) > 0 ? opts.frames! : 60;
   const ephemeralDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-headless-"));
+  const totalBudgetMs = opts.timeoutMs ?? 90_000;
   try {
     await copyWorkspaceNoSymlinks(projectDir, ephemeralDir);
+    const importRes = await runIsolatedGodotImport(executable, ephemeralDir, {
+      writableDirs: [ephemeralDir],
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      timeoutMs: Math.min(totalBudgetMs, 60_000),
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+    });
+    if (importRes.exitCode !== 0 || importRes.errors.length > 0) {
+      return {
+        exitCode: importRes.exitCode !== 0 ? importRes.exitCode : 1,
+        output: importRes.output,
+        errors:
+          importRes.errors.length > 0
+            ? importRes.errors
+            : [`ERROR: Godot --import failed with exit code ${importRes.exitCode}`],
+        durationMs: importRes.durationMs,
+      };
+    }
+
     const args = ["--headless", "--path", ephemeralDir, "--quit-after", String(frames)];
     if (opts.scene?.trim()) args.push(opts.scene.trim());
-    return await runGodotProcess(executable, args, {
+    const runRes = await runGodotProcess(executable, args, {
       cwd: ephemeralDir,
       ...(opts.signal ? { signal: opts.signal } : {}),
-      timeoutMs: opts.timeoutMs ?? 90_000,
+      timeoutMs: totalBudgetMs,
       ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
       sandbox: { writableDirs: [ephemeralDir] },
       keepUserAppData: false,
+      requireOsSandbox: true,
     });
+    return {
+      ...runRes,
+      durationMs: importRes.durationMs + runRes.durationMs,
+    };
   } finally {
     await rm(ephemeralDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -833,18 +1065,18 @@ export async function exportGodotWeb(
         await copyWorkspaceNoSymlinks(projectDir, buildWorkDir);
         await ensureWebExportPreset(buildWorkDir);
 
-        opts.onProgress?.("Importing Godot project resources...");
-        await runGodotProcess(executable, ["--headless", "--path", buildWorkDir, "--import"], {
-          cwd: buildWorkDir,
+        const importRes = await runIsolatedGodotImport(executable, buildWorkDir, {
+          writableDirs: [buildWorkDir, outDir],
+          ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
           ...(opts.signal ? { signal: opts.signal } : {}),
           timeoutMs: Math.min(opts.timeoutMs ?? 300_000, 300_000),
           ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
-          sandbox: {
-            writableDirs: [buildWorkDir, outDir],
-            ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
-          },
-          keepUserAppData: false,
         });
+        if (importRes.exitCode !== 0 || importRes.errors.length > 0) {
+          throw new Error(
+            `Godot --import failed before Web export (exit ${importRes.exitCode}):\n${importRes.errors.join("\n") || importRes.output.slice(-3000)}`,
+          );
+        }
 
         opts.onProgress?.("Exporting Godot single-threaded Web build...");
         const outHtml = path.join(outDir, "index.html");
@@ -861,6 +1093,7 @@ export async function exportGodotWeb(
               ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
             },
             keepUserAppData: false,
+            requireOsSandbox: true,
           },
         );
         const packError = res.errors.find((e) =>
@@ -895,6 +1128,33 @@ export async function exportGodotWeb(
       exportQueues.delete(key);
     }
   }
+}
+
+/**
+ * Controlled legacy project migration helper: upgrades an older `3c7edf5` Lantern Hopper `scripts/main.gd`
+ * (which used `JavaScriptBridge.eval(...)` and lacked `__PRESSMAKE_GODOT__`) to the zero-eval bridge
+ * template while leaving custom user scripts untouched.
+ */
+export async function upgradeLegacyGodotBridgeIfNeeded(workspaceDir: string): Promise<boolean> {
+  const mainGdPath = path.join(workspaceDir, "scripts", "main.gd");
+  let current: string;
+  try {
+    await assertNoSymlinkSegments(workspaceDir, "scripts/main.gd");
+    current = await readFile(mainGdPath, "utf8");
+  } catch {
+    return false;
+  }
+  if (!/JavaScriptBridge\s*\.\s*eval\s*\(/.test(current) || current.includes("__PRESSMAKE_GODOT__")) {
+    return false;
+  }
+  const templateMainGd = fileURLToPath(
+    new URL("../templates/lantern-hopper/scripts/main.gd", import.meta.url),
+  );
+  const nextContent = await readFile(templateMainGd, "utf8");
+  const tmpPath = `${mainGdPath}.mig-${randomUUID()}`;
+  await writeFile(tmpPath, nextContent, "utf8");
+  await rename(tmpPath, mainGdPath);
+  return true;
 }
 
 export async function launchGodotEditor(
@@ -948,6 +1208,11 @@ export async function launchGodotEditor(
           exitPromise,
           new Promise<void>((r) => setTimeout(r, 1500)),
         ]);
+      }
+      if (!exited && (child.exitCode === null && child.signalCode === null) && isPidAlive(child.pid)) {
+        throw new Error(
+          `Godot editor process (pid=${String(child.pid)}) did not exit after SIGTERM/SIGKILL; refusing to continue`,
+        );
       }
     },
   };

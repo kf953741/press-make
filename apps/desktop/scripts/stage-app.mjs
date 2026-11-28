@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire, isBuiltin } from "node:module";
 import { build } from "esbuild";
 import { buildWindowsDriveHelper } from "../../../packages/core/scripts/build-win-drive-helper.mjs";
+import { buildWindowsGodotSandbox } from "../../../packages/engines/godot-4/scripts/build-win-godot-sandbox.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
@@ -125,9 +126,12 @@ assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"
 if (targetPlatform === "win32") {
   const helper = buildWindowsDriveHelper(targetArch);
   if (!helper) throw new Error("Windows drive helper staging requires a Windows build host");
+  const godotSandbox = buildWindowsGodotSandbox(targetArch);
+  if (!godotSandbox) throw new Error("Windows Godot sandbox helper staging requires a Windows build host");
   const binDir = path.join(extraRuntimeDir, "bin");
   await mkdir(binDir, { recursive: true });
   await cp(helper, path.join(binDir, path.basename(helper)), { dereference: true });
+  await cp(godotSandbox, path.join(binDir, path.basename(godotSandbox)), { dereference: true });
 }
 
 // Also include `esbuild` alongside Main for smoke-test bad-artifact build helper in unpacked runtime:

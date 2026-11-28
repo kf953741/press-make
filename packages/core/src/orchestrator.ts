@@ -60,8 +60,15 @@ export async function ensureSealedArtifactForRevision(params: {
 }): Promise<{ manifest: BuiltArtifact["manifest"]; filesDir: string }> {
   const { store, engine, revision, signal } = params;
   if (await store.hasSealedArtifact(revision.artifactDigestHex)) {
-    const verified = await store.verifySealedArtifact(revision.artifactDigestHex);
-    return { manifest: verified.manifest, filesDir: verified.filesDir };
+    try {
+      const verified = await store.verifySealedArtifact(revision.artifactDigestHex);
+      return { manifest: verified.manifest, filesDir: verified.filesDir };
+    } catch {
+      // Artifact file(s) may be corrupted while content-addressed blobs remain intact: self-heal atomically!
+      // If manifest or backing blobs are also corrupted/missing, fail closed so corruption is surfaced!
+      const healed = await store.repairSealedArtifactFromBlobs(revision.artifactDigestHex);
+      return { manifest: healed.manifest, filesDir: healed.filesDir };
+    }
   }
   await store.verifySealedSource(revision.sourceRev);
   const staging = await store.createIsolatedStagingFromSourceRev(revision.sourceRev);

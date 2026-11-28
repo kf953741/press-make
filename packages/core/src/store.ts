@@ -882,6 +882,75 @@ export class LocalCasStore {
     return { ok: true, manifest: rehashed.canonicalManifest, filesDir };
   }
 
+  /**
+   * Attempts atomic self-heal of a sealed artifact whose hardlinked files inside `artifacts/<digest>/files`
+   * were corrupted on disk while `manifest.json` and the content-addressed `blobs/` remain valid and intact.
+   * Returns verified `{ manifest, filesDir }` on success, or throws if manifest or any blob is corrupted/missing.
+   */
+  async repairSealedArtifactFromBlobs(
+    artifactDigestHex: string,
+  ): Promise<{ manifest: ArtifactManifest; filesDir: string }> {
+    if (!isValidSha256Hex(artifactDigestHex)) {
+      throw new Error(`Invalid artifact digest: ${artifactDigestHex}`);
+    }
+    const artDir = await this.checkStorePath(path.join(this.artifactsDir, artifactDigestHex), "directory");
+    const manifestPath = await this.checkStorePath(path.join(artDir, "manifest.json"), "file");
+    const manifestBytes = await readFile(manifestPath);
+    const parsedManifest = ArtifactManifestSchema.parse(JSON.parse(manifestBytes.toString("utf8")));
+    const { canonicalManifest, canonicalBytes, artifactDigestHex: recomputed } =
+      normalizeAndHashManifest(parsedManifest);
+    if (recomputed !== artifactDigestHex) {
+      throw new Error(
+        `Cannot self-heal artifact ${artifactDigestHex}: manifest digest mismatch (${recomputed})`,
+      );
+    }
+
+    // Verify EVERY referenced blob hash & size before mutating the sealed artifact directory!
+    const verifiedEntries: Array<{ entry: ArtifactFileEntry; blobPath: string; bytes: Buffer }> = [];
+    for (const entry of canonicalManifest.files) {
+      assertSafeRelativePosixPath(entry.path);
+      const bytes = await this.readVerifiedBlob(
+        entry.sha256Hex,
+        entry.bytes,
+        `repair:${artifactDigestHex}:${entry.path}`,
+      );
+      const blobPath = await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file");
+      verifiedEntries.push({ entry, blobPath, bytes });
+    }
+
+    const artifactsDir = path.dirname(artDir);
+    const tmpDir = path.join(artifactsDir, `.tmp-heal-${randomUUID()}`);
+    const tmpFilesDir = path.join(tmpDir, "files");
+    try {
+      await mkdir(tmpFilesDir, { recursive: true });
+      for (const { entry, blobPath, bytes } of verifiedEntries) {
+        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path), bytes);
+      }
+      await writeFileDurable(path.join(tmpDir, "manifest.json"), canonicalBytes);
+      await writeFileDurable(
+        path.join(tmpDir, "sealed.json"),
+        canonicalJson({ schemaVersion: 1, artifactDigestHex }),
+      );
+      await syncDirTree(tmpDir);
+
+      const corruptBackup = path.join(artifactsDir, `.tmp-corrupt-${randomUUID()}`);
+      await renameWithWindowsBackoff(artDir, corruptBackup);
+      try {
+        await renameWithWindowsBackoff(tmpDir, artDir);
+        await rm(corruptBackup, { recursive: true, force: true }).catch(() => {});
+      } catch (swapErr) {
+        await renameWithWindowsBackoff(corruptBackup, artDir).catch(() => {});
+        throw swapErr;
+      }
+      await syncDir(artifactsDir);
+    } catch (err) {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+
+    return this.verifySealedArtifact(artifactDigestHex);
+  }
+
   artifactFilesDir(artifactDigestHex: string): string {
     return path.join(this.artifactsDir, artifactDigestHex, "files");
   }
@@ -1147,7 +1216,23 @@ export class LocalCasStore {
     if (!this.canonicalStoreRoot) {
       await this.init();
     }
-    // Upfront structural symlink/junction verification of all CAS root subdirectories
+    // Upfront recursive structural symlink/junction scan of the ENTIRE CAS tree BEFORE deleting a single file!
+    const assertTreeNoSymlinks = async (dirPath: string): Promise<void> => {
+      const safeDir = await this.assertSafeCasDescendant(dirPath, "directory");
+      const entries = await readdir(safeDir, { withFileTypes: true });
+      for (const ent of entries) {
+        const full = path.join(safeDir, ent.name);
+        const st = await lstat(full);
+        if (st.isSymbolicLink()) {
+          throw new SandboxViolationError(`Symlink or junction forbidden inside CAS store: ${full}`);
+        }
+        if (st.isDirectory()) {
+          await assertTreeNoSymlinks(full);
+        } else if (st.isFile()) {
+          await this.assertSafeCasDescendant(full, "file");
+        }
+      }
+    };
     for (const sub of [
       this.stagingDir,
       this.sourcesDir,
@@ -1157,14 +1242,8 @@ export class LocalCasStore {
       this.blobsDir,
     ]) {
       if (await this.exists(sub)) {
-        await this.assertSafeCasDescendant(sub, "directory");
+        await assertTreeNoSymlinks(sub);
       }
-    }
-    // Pre-scan blob shards before deleting anything so a symlinked shard aborts the entire GC cleanly!
-    const preBlobShards = await readdir(this.blobsDir).catch(() => []);
-    for (const shard of preBlobShards) {
-      const shardPath = path.join(this.blobsDir, shard);
-      await this.assertSafeCasDescendant(shardPath, "directory");
     }
 
     const before = await this.getStorageUsage();

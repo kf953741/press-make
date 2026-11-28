@@ -347,6 +347,30 @@ it("enforces safe project deletion boundaries, closes active project before tras
     });
     const foundProj = listed.projects.find((p) => p.projectId === "proj-ledger-name");
     expect(foundProj?.name).toBe("Authoritative Ledger Name");
+
+    // 8. P0-2: Retry swap protection — if 1st trashItem fails with EBUSY and target dir is swapped
+    //    with a non-project dir, 2nd attempt MUST abort and NEVER trash the replaced directory!
+    const swapProj = path.join(managedRoot, "SwapTarget-Proj");
+    await mkdir(path.join(swapProj, ".pressmake"), { recursive: true });
+    await writeFile(
+      path.join(swapProj, ".pressmake", "project.json"),
+      JSON.stringify({ projectId: "proj-swap", name: "Swap Me", engineId: "phaser-2d", skeletonId: "sunlit-cove" }),
+    );
+    trashItemMock.mockReset();
+    trashItemMock.mockImplementationOnce(async (p: string) => {
+      await rm(p, { recursive: true, force: true });
+      await mkdir(p, { recursive: true });
+      await writeFile(path.join(p, "innocent-user-file.txt"), "precious", "utf8");
+      const err = new Error("EBUSY") as NodeJS.ErrnoException;
+      err.code = "EBUSY";
+      throw err;
+    });
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, { workspaceDir: swapProj, projectId: "proj-swap", mode: "trash" }),
+    ).rejects.toThrow();
+    expect(trashItemMock).toHaveBeenCalledTimes(1);
+    const { readFile: rf } = await import("node:fs/promises");
+    expect(await rf(path.join(swapProj, "innocent-user-file.txt"), "utf8")).toBe("precious");
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });

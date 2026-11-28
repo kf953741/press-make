@@ -418,6 +418,16 @@ async function runGpuPathProbeSmoke(params: {
     if (!ok) throw new Error(`GPU probe smoke "${name}" failed: ${detail}`);
   };
   try {
+    // Wait for workbench initial startup probe (`init()`) to finish so it cannot race `startPreview`!
+    await params.win.webContents.executeJavaScript(
+      `(async () => {
+        const deadline = Date.now() + 15000;
+        while (!window.__PM_WORKBENCH_TEST__?.waitForInit && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        await window.__PM_WORKBENCH_TEST__?.waitForInit?.();
+      })()`,
+    );
     const created = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: "GPU Probe Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
@@ -1753,6 +1763,17 @@ async function runPackagedSmokeVerification(params: {
     // Now reopen Smoke Cove (under managedProjectsRoot, testing canonical `/private/var` vs `/var`!) after corrupting v1 -> MUST enter `needs_repair`!
     await params.win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
     const v1Digest = v1Res.revision!.artifactDigestHex;
+    // Remove BOTH sealed artifact manifest & index.html so startup check detects unrecoverable corruption!
+    await rm(
+      path.join(
+        createdSnap.workspaceDir,
+        ".pressmake",
+        "cas",
+        "artifacts",
+        v1Digest,
+        "manifest.json",
+      ),
+    );
     await rm(
       path.join(
         createdSnap.workspaceDir,

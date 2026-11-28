@@ -137,17 +137,34 @@ function windowsArchPriority(filename: string, hostArch: string): number | null 
   return 2;
 }
 
+function isSupportedWindowsReleaseVersion(ver: [number, number, number], filename: string): boolean {
+  if (/\.mono\b|_mono\b/i.test(filename)) return false;
+  return ver[0] > 4 || (ver[0] === 4 && ver[1] >= 3);
+}
+
 async function scanWindowsDirForGodot(dir: string, hostArch: string): Promise<string | undefined> {
   const entries = await readdir(dir).catch(() => []);
-  const releaseMatches: Array<{ file: string; ver: [number, number, number]; archScore: number }> = [];
+  const releaseMatches: Array<{
+    file: string;
+    ver: [number, number, number];
+    supported: boolean;
+    archScore: number;
+  }> = [];
   for (const name of entries) {
     const ver = parseWindowsReleaseSemver(name);
     if (!ver) continue;
     const archScore = windowsArchPriority(name, hostArch);
     if (archScore === null) continue;
-    releaseMatches.push({ file: name, ver, archScore });
+    releaseMatches.push({
+      file: name,
+      ver,
+      supported: isSupportedWindowsReleaseVersion(ver, name),
+      archScore,
+    });
   }
   releaseMatches.sort((a, b) => {
+    // Always prioritize usable Godot 4.3+ standard builds over incompatible <4.3 / mono builds!
+    if (a.supported !== b.supported) return a.supported ? -1 : 1;
     if (a.archScore !== b.archScore) return b.archScore - a.archScore;
     return compareSemverDesc(a.ver, b.ver);
   });

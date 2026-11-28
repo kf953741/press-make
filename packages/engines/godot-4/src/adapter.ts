@@ -371,7 +371,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
       ],
       bootTimeoutMs: 25_000,
-      requiresWebGL: false,
+      requiresWebGL: true,
       requiresPressMakeHook: true,
       allowSmokePromotion: false,
       mandatoryAssertions: [

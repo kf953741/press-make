@@ -226,6 +226,7 @@ export function registerDesktopIpc(params: {
   let projectRequestSequence = 0;
   let lifecycleGeneration = 0;
   let previewStopGeneration = 0;
+  let godotConfigGeneration = 0;
 
   const canonicalizeRealFs = (target: string) => canonicalizeRealFsPath(target, params.driveHelperPath);
   const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
@@ -667,25 +668,30 @@ export function registerDesktopIpc(params: {
         }
       }
 
-      // Post-close, pre-trash identity re-verification (guards against TOCTOU / directory swap!)
-      const recheckedFsPath = await canonicalizeRealFs(req.workspaceDir);
-      const recheckedKey = normalizePathKey(recheckedFsPath);
-      if (recheckedKey !== targetKey) {
-        throw new Error("Target project path changed before deletion; aborting");
-      }
-      const afterIdentity = await readVerifiedProjectMarker(recheckedFsPath, beforeIdentity.projectId);
-      if (
-        afterIdentity.dev !== beforeIdentity.dev ||
-        (beforeIdentity.ino > 0n && afterIdentity.ino !== beforeIdentity.ino)
-      ) {
-        throw new Error("Target project directory was replaced before deletion; aborting");
-      }
+      const verifyTargetUnchanged = async (): Promise<string> => {
+        const recheckedFsPath = await canonicalizeRealFs(req.workspaceDir);
+        const recheckedKey = normalizePathKey(recheckedFsPath);
+        if (recheckedKey !== targetKey) {
+          throw new Error("Target project path changed before deletion; aborting");
+        }
+        const afterIdentity = await readVerifiedProjectMarker(recheckedFsPath, beforeIdentity.projectId);
+        if (
+          afterIdentity.dev !== beforeIdentity.dev ||
+          (beforeIdentity.ino > 0n && afterIdentity.ino !== beforeIdentity.ino)
+        ) {
+          throw new Error("Target project directory was replaced before deletion; aborting");
+        }
+        return recheckedFsPath;
+      };
 
       // Bounded retry for Windows SQLite WAL handle release right after closeProject()
+      // Re-verify exact projectId + (dev, ino) identity BEFORE EVERY SINGLE trashItem attempt!
       let lastErr: unknown;
+      let trashedFsPath = targetFsPath;
       for (let attempt = 0; attempt < 4; attempt++) {
+        trashedFsPath = await verifyTargetUnchanged();
         try {
-          await shell.trashItem(recheckedFsPath);
+          await shell.trashItem(trashedFsPath);
           lastErr = null;
           break;
         } catch (err) {
@@ -701,7 +707,7 @@ export function registerDesktopIpc(params: {
 
       authorizedProjectDirs.delete(targetKey);
       await recentStore.remove(req.workspaceDir).catch(() => {});
-      await recentStore.remove(recheckedFsPath).catch(() => {});
+      await recentStore.remove(trashedFsPath).catch(() => {});
       return { ok: true, mode: "trash" as const, closedActive: isActive };
     }),
   );
@@ -748,8 +754,10 @@ export function registerDesktopIpc(params: {
       };
     }
     const parsed = ProbeGodotRequestSchema.parse(rawReq);
+    const gen = godotConfigGeneration;
     const status = await params.godotService.probeStatus(parsed?.godotPath);
-    if (!parsed?.godotPath && status.found && status.executablePath) {
+    // Drop stale delayed probe responses if `saveGodotPath` ran concurrently!
+    if (gen === godotConfigGeneration && !parsed?.godotPath && status.found && status.executablePath) {
       await params.worker
         .call("setGodotPath", {
           godotPath: status.executablePath,
@@ -763,12 +771,15 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.saveGodotPath, async (_ev, rawReq) => {
     if (!params.godotService) throw new Error("Godot service is unavailable");
     const req = SaveGodotPathRequestSchema.parse(rawReq);
+    const gen = ++godotConfigGeneration;
     const saved = await params.godotService.saveGodotPath(req.godotPath);
     const status = await params.godotService.probeStatus(saved);
-    await params.worker.call("setGodotPath", {
-      godotPath: status.executablePath ?? saved,
-      ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
-    });
+    if (gen === godotConfigGeneration) {
+      await params.worker.call("setGodotPath", {
+        godotPath: status.executablePath ?? saved,
+        ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
+      });
+    }
     return status;
   });
 

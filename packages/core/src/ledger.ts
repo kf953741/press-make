@@ -107,6 +107,30 @@ export type AssetCandidateClaimResult =
  * - Crash-recoverable workspace sync generation (`synced_cas_version`, `pending_sync_source_rev`, baseline)
  * - Exclusive atomic media submission & fetch lease claiming (`local_state='fetching'`)
  */
+/**
+ * Shared path extractor used by BOTH `LocalLedger.collectCasRetentionRefs` (GC) and
+ * `StudioHost.getRevisionEvidence` (frame reader) so every readable frame directory under
+ * `.pressmake/cas/evidence/<dirId>/...` is guaranteed to be preserved by CAS GC!
+ */
+export function extractEvidenceRetentionTopDir(rawPath: string | null | undefined): string | null {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const norm = rawPath.replace(/\\/g, "/").trim().replace(/^\.\//, "");
+  const casMarker = /(?:^|\/)\.pressmake\/cas\/evidence\/(.+)$/i.exec(norm);
+  let rel: string;
+  if (casMarker?.[1]) {
+    rel = casMarker[1];
+  } else if (/^evidence\/(.+)$/i.test(norm)) {
+    rel = norm.replace(/^evidence\//i, "");
+  } else if (/^(?:\/|[a-zA-Z]:\/)/.test(norm)) {
+    return null;
+  } else {
+    rel = norm;
+  }
+  const topSegment = rel.split("/").filter(Boolean)[0];
+  if (!topSegment || topSegment === "." || topSegment === "..") return null;
+  return topSegment;
+}
+
 function isPidAlive(pid: number | null): boolean {
   if (pid === null || !Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -503,14 +527,9 @@ export class LocalLedger {
           ...(typeof parsed.tracePath === "string" ? [parsed.tracePath] : []),
         ];
         for (const p of allPaths) {
-          if (typeof p !== "string" || !p.trim()) continue;
-          const norm = p.replace(/\\/g, "/").trim();
-          const marker = "/.pressmake/cas/evidence/";
-          const idx = norm.indexOf(marker);
-          const rel = idx >= 0 ? norm.slice(idx + marker.length) : norm.replace(/^\/+/, "");
-          const topSegment = rel.split("/")[0];
-          if (topSegment && topSegment !== "." && topSegment !== "..") {
-            keepEvidenceIds.add(topSegment);
+          const topDir = extractEvidenceRetentionTopDir(p);
+          if (topDir) {
+            keepEvidenceIds.add(topDir);
           }
         }
       } catch {
@@ -677,6 +696,31 @@ export class LocalLedger {
         if (sameProfile && sameSuite) {
           return;
         }
+        // Controlled monotonic upgrade ONLY for legacy Godot 4 smoke policy -> strict gameplay policy!
+        // Never allows weakening any policy, changing engineId, or changing expectedSuiteVersion.
+        const isMonotonicGodotUpgrade =
+          sameSuite &&
+          existing.profile.engineId === "godot-4" &&
+          profile.engineId === "godot-4" &&
+          existing.profile.requiresPressMakeHook === false &&
+          existing.profile.allowSmokePromotion === true &&
+          profile.requiresPressMakeHook === true &&
+          profile.allowSmokePromotion === false &&
+          existing.profile.mandatoryAssertions.every((a) => profile.mandatoryAssertions.includes(a)) &&
+          existing.profile.viewports.every((ev) =>
+            profile.viewports.some((pv) => pv.id === ev.id && pv.width === ev.width && pv.height === ev.height),
+          );
+        if (isMonotonicGodotUpgrade) {
+          const now = new Date().toISOString();
+          this.db
+            .prepare(
+              `UPDATE projects
+               SET playtest_profile_json = ?, updated_at = ?
+               WHERE project_id = ?`,
+            )
+            .run(JSON.stringify(profile), now, projectId);
+          return;
+        }
         throw new PromotionGateError(
           `Refusing to overwrite immutable PlaytestPolicy on project "${projectId}" (existing suite=${existing.expectedSuiteVersion}, attempted suite=${expectedSuiteVersion})`,
         );
@@ -754,6 +798,24 @@ export class LocalLedger {
            WHERE project_id = ?`,
         )
         .run(sourceRev, JSON.stringify(parsedSnap), now, projectId);
+    });
+  }
+
+  /**
+   * Updates `baseline_source_rev` strictly BEFORE `v1` exists (e.g. during controlled legacy
+   * Godot 4 template bridge migration) so `v1` starts from the migrated zero-eval bridge.
+   */
+  updatePreV1BaselineSourceRev(projectId: string, sourceRev: string): boolean {
+    return this.runTransaction(() => {
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET baseline_source_rev = ?, updated_at = ?
+           WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id IS NULL`,
+        )
+        .run(sourceRev, now, projectId);
+      return res.changes === 1;
     });
   }
 

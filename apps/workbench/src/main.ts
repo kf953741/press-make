@@ -4063,56 +4063,66 @@ function exposeTestHook(): void {
       }
       return snap;
     },
+    waitForInit: () => initReadyPromise,
   };
 }
 
+let resolveInitReady!: () => void;
+const initReadyPromise = new Promise<void>((resolve) => {
+  resolveInitReady = resolve;
+});
+
 async function init(): Promise<void> {
-  wireEvents();
-  exposeTestHook();
+  try {
+    wireEvents();
+    exposeTestHook();
 
-  const savedTheme: WorkbenchTheme = (() => {
-    try {
-      return window.localStorage.getItem("pressmake.theme") === "light" ? "light" : "dark";
-    } catch {
-      return "dark";
+    const savedTheme: WorkbenchTheme = (() => {
+      try {
+        return window.localStorage.getItem("pressmake.theme") === "light" ? "light" : "dark";
+      } catch {
+        return "dark";
+      }
+    })();
+    await applyTheme(savedTheme).catch(() => {});
+
+    const info = await desktop.getDesktopInfo().catch(() => null);
+    state.desktopInfo = info;
+    if (info) {
+      dom.appWindow.setAttribute("data-platform", info.platform);
+      if (info.platform === "win32") {
+        syncWindowsTitlebarOverlayInset();
+        window.addEventListener("resize", syncWindowsTitlebarOverlayInset);
+      }
+      dom.bridgePopTitle.textContent = `本机运行环境 · ${info.platform} (${info.arch})`;
+      dom.bridgePopBody.textContent = `Electron ${info.electronVersion} · Node ${info.nodeVersion} · 游戏运行在离线安全沙箱，API Key 仅存本机系统保险箱。`;
     }
-  })();
-  await applyTheme(savedTheme).catch(() => {});
 
-  const info = await desktop.getDesktopInfo().catch(() => null);
-  state.desktopInfo = info;
-  if (info) {
-    dom.appWindow.setAttribute("data-platform", info.platform);
-    if (info.platform === "win32") {
-      syncWindowsTitlebarOverlayInset();
-      window.addEventListener("resize", syncWindowsTitlebarOverlayInset);
-    }
-    dom.bridgePopTitle.textContent = `本机运行环境 · ${info.platform} (${info.arch})`;
-    dom.bridgePopBody.textContent = `Electron ${info.electronVersion} · Node ${info.nodeVersion} · 游戏运行在离线安全沙箱，API Key 仅存本机系统保险箱。`;
-  }
-
-  await refreshAiConfiguration();
-  state.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
-  await refreshManagedProjects();
-  const existing = await refreshSnapshot();
-  if (existing) {
-    syncDraftFromSnapshot();
-    renderTuningPanel();
-    renderAssetsPanel();
-    renderVersionPopover();
-    renderStream();
-    void refreshStorageUsage();
-    if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
-      dom.welcomeOverlay.classList.add("hidden");
-      await refreshGodotStatus();
-      updateStatusChrome();
-      renderGodotUi();
+    await refreshAiConfiguration();
+    state.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
+    await refreshManagedProjects();
+    const existing = await refreshSnapshot();
+    if (existing) {
+      syncDraftFromSnapshot();
+      renderTuningPanel();
+      renderAssetsPanel();
+      renderVersionPopover();
+      renderStream();
+      void refreshStorageUsage();
+      if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
+        dom.welcomeOverlay.classList.add("hidden");
+        await refreshGodotStatus();
+        updateStatusChrome();
+        renderGodotUi();
+      } else {
+        await mountPreviewRevision({ captureFreeze: false });
+      }
     } else {
-      await mountPreviewRevision({ captureFreeze: false });
+      renderStream();
+      updateStatusChrome();
     }
-  } else {
-    renderStream();
-    updateStatusChrome();
+  } finally {
+    resolveInitReady();
   }
 }
 

@@ -1,5 +1,17 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -25,7 +37,11 @@ import {
   isProcessAlive,
   type PlaytestExecutor,
 } from "@pressmake/core";
-import { Godot4EngineAdapter } from "@pressmake/engine-godot-4";
+import {
+  Godot4EngineAdapter,
+  ensureWebExportPreset,
+  upgradeLegacyGodotBridgeIfNeeded,
+} from "@pressmake/engine-godot-4";
 import { Phaser2DEngineAdapter, type Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
 import {
@@ -261,19 +277,8 @@ export async function initStudioProject(
       createdAt: new Date().toISOString(),
     };
 
-    const projectJsonPath = path.join(metaDir, PROJECT_JSON);
-    const fh = await open(
-      projectJsonPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-      0o644,
-    );
-    try {
-      await fh.writeFile(`${JSON.stringify(project, null, 2)}\n`, "utf8");
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-
+    // Initialize SQLite ledger + baseline snapshot UNDER maintenance lease BEFORE publishing `.pressmake/project.json`
+    // so no concurrent process can open or run CAS GC on the project prior to baseline registration!
     const canonicalWorkspaceDir = await realpath(workspaceDir);
     assertLocalNonNetworkRoot(canonicalWorkspaceDir);
     const canonicalMetaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
@@ -286,14 +291,33 @@ export async function initStudioProject(
         expectedSuiteVersion: params.playtestSuiteVersion,
       };
       ledger.createProject(project, policy);
-      const snap = await store.snapshotSource(workspaceDir);
-      ledger.setProjectBaseline(
-        project.projectId,
-        snap.sourceRev,
-        makeInitialEmptySessionSnapshot(),
-      );
+      const initLease = ledger.acquireMaintenanceLease(project.projectId, `maint-init-${randomUUID()}`);
+      try {
+        const snap = await store.snapshotSource(workspaceDir);
+        ledger.setProjectBaseline(
+          project.projectId,
+          snap.sourceRev,
+          makeInitialEmptySessionSnapshot(),
+        );
+      } finally {
+        ledger.releaseMaintenanceLease(project.projectId, initLease.leaseId);
+      }
     } finally {
       ledger.close();
+    }
+
+    // Publish `.pressmake/project.json` LAST as the atomic readiness marker!
+    const projectJsonPath = path.join(canonicalMetaDir, PROJECT_JSON);
+    const fh = await open(
+      projectJsonPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o644,
+    );
+    try {
+      await fh.writeFile(`${JSON.stringify(project, null, 2)}\n`, "utf8");
+      await fh.sync();
+    } finally {
+      await fh.close();
     }
 
     return { project, workspaceDir, canonicalWorkspaceDir };
@@ -392,27 +416,69 @@ export async function openStudioProject(params: {
       }
     }
 
-    // Startup integrity check: verify committed preview revision's source & artifact objects exist intact!
+    // Authoritative ledger reconciliation:
+    // 1) Sync project name from SQLite if `.pressmake/project.json` mirror drifted after a crash
+    // 2) Controlled monotonic upgrade for legacy Godot 4 smoke-policy projects -> strict gameplay gate & zero-eval bridge
+    let effectiveProject: ProjectMeta = project;
     let needsRepair = false;
     let repairReason: string | undefined;
     const projRow = ledger.getProject(project.projectId);
     if (!projRow) {
       needsRepair = true;
       repairReason = `Project record "${project.projectId}" missing from ledger.sqlite`;
-    } else if (projRow.pointers.previewRev !== null) {
-      const rev = ledger.getRevision(project.projectId, projRow.pointers.previewRev);
-      if (!rev) {
-        needsRepair = true;
-        repairReason = `Committed preview revision v${projRow.pointers.previewRev} missing from ledger`;
-      } else {
-        try {
-          await store.verifySealedSource(rev.sourceRev);
-          if (await store.hasSealedArtifact(rev.artifactDigestHex)) {
-            await store.verifySealedArtifact(rev.artifactDigestHex);
+    } else {
+      if (projRow.name && projRow.name !== project.name) {
+        effectiveProject = { ...project, name: projRow.name };
+        if (!busyByOtherProcess) {
+          const tmpMeta = `${projectJson}.sync-${randomUUID()}`;
+          await writeFile(tmpMeta, `${JSON.stringify(effectiveProject, null, 2)}\n`, "utf8")
+            .then(() => rename(tmpMeta, projectJson))
+            .catch(() => rm(tmpMeta, { force: true }).catch(() => {}));
+        }
+      }
+
+      if (effectiveProject.engineId === "godot-4" && !busyByOtherProcess) {
+        const existingPolicy = ledger.getProjectPolicy(effectiveProject.projectId);
+        if (
+          existingPolicy &&
+          existingPolicy.profile.engineId === "godot-4" &&
+          existingPolicy.profile.requiresPressMakeHook === false &&
+          existingPolicy.profile.allowSmokePromotion === true
+        ) {
+          const strictProfile = engine.playtestProfile(effectiveProject);
+          ledger.registerProjectPolicy(
+            effectiveProject.projectId,
+            strictProfile,
+            existingPolicy.expectedSuiteVersion,
+          );
+          const upgradedBridge = await upgradeLegacyGodotBridgeIfNeeded(canonicalWorkspaceDir);
+          await ensureWebExportPreset(canonicalWorkspaceDir).catch(() => {});
+          if (upgradedBridge && projRow.pointers.previewRev === null) {
+            const migSnap = await store.snapshotSource(canonicalWorkspaceDir);
+            ledger.updatePreV1BaselineSourceRev(effectiveProject.projectId, migSnap.sourceRev);
           }
-        } catch (err) {
+        }
+      }
+
+      if (projRow.pointers.previewRev !== null) {
+        const rev = ledger.getRevision(effectiveProject.projectId, projRow.pointers.previewRev);
+        if (!rev) {
           needsRepair = true;
-          repairReason = `Committed revision v${rev.revision} CAS object missing or corrupted: ${err instanceof Error ? err.message : String(err)}`;
+          repairReason = `Committed preview revision v${projRow.pointers.previewRev} missing from ledger`;
+        } else {
+          try {
+            await store.verifySealedSource(rev.sourceRev);
+            if (await store.hasSealedArtifact(rev.artifactDigestHex)) {
+              try {
+                await store.verifySealedArtifact(rev.artifactDigestHex);
+              } catch {
+                await store.repairSealedArtifactFromBlobs(rev.artifactDigestHex);
+              }
+            }
+          } catch (err) {
+            needsRepair = true;
+            repairReason = `Committed revision v${rev.revision} CAS object missing or corrupted: ${err instanceof Error ? err.message : String(err)}`;
+          }
         }
       }
     }
@@ -421,7 +487,7 @@ export async function openStudioProject(params: {
       workspaceDir: canonicalWorkspaceDir,
       canonicalWorkspaceDir,
       metaDir,
-      project,
+      project: effectiveProject,
       ledger,
       store,
       engine,

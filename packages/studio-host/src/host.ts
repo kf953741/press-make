@@ -27,6 +27,7 @@ import {
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
   ensureSealedArtifactForRevision,
+  extractEvidenceRetentionTopDir,
   generateCandidateAsset,
   importLocalCandidateAsset,
   isProcessAlive,
@@ -597,6 +598,37 @@ export class StudioHost {
     }
   }
 
+  private trackMaintenanceOp<T>(
+    ctx: OpenProjectSession,
+    run: (controller: AbortController) => Promise<T>,
+  ): Promise<T> {
+    this.assertNotClosing(ctx);
+    const abortController = new AbortController();
+    const runPromise = Promise.resolve().then(() => {
+      abortController.signal.throwIfAborted();
+      this.assertNotClosing(ctx);
+      return run(abortController);
+    });
+    const write: PendingProjectWrite = {
+      ctx,
+      turnToken: undefined,
+      abortController,
+      settledPromise: runPromise.then(() => undefined, () => undefined),
+    };
+    this.pendingWrites.add(write);
+    return runPromise.finally(() => {
+      this.pendingWrites.delete(write);
+    });
+  }
+
+  private safeReleaseMaintenanceLease(ctx: OpenProjectSession, leaseId: string): void {
+    try {
+      ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, leaseId);
+    } catch {
+      // ignore if ledger already closed during fatal teardown
+    }
+  }
+
   private trackProjectWrite(
     ctx: OpenProjectSession,
     turnToken: string | undefined,
@@ -711,42 +743,40 @@ export class StudioHost {
   private async loadVerifiedBuiltArtifact(
     ctx: OpenProjectSession,
     rev: RevisionRecord,
-    opts?: { alreadyHoldingMaintenanceLease?: boolean },
+    opts?: { alreadyHoldingMaintenanceLease?: boolean; signal?: AbortSignal },
   ): Promise<BuiltArtifact> {
     const needsRebuild = !(await ctx.store.hasSealedArtifact(rev.artifactDigestHex));
-    if (needsRebuild && !opts?.alreadyHoldingMaintenanceLease) {
-      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
-      try {
-        const verified = await ensureSealedArtifactForRevision({
-          store: ctx.store,
-          engine: ctx.engine,
-          revision: rev,
-        });
-        return {
-          manifest: verified.manifest,
-          artifactDigestHex: rev.artifactDigestHex,
-          artifactDigestLabel: rev.artifactDigestLabel,
-          outDir: verified.filesDir,
-          durationMs: 0,
-          warnings: [],
-        };
-      } finally {
-        ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
-      }
-    }
-    const verified = await ensureSealedArtifactForRevision({
-      store: ctx.store,
-      engine: ctx.engine,
-      revision: rev,
-    });
-    return {
-      manifest: verified.manifest,
-      artifactDigestHex: rev.artifactDigestHex,
-      artifactDigestLabel: rev.artifactDigestLabel,
-      outDir: verified.filesDir,
-      durationMs: 0,
-      warnings: [],
+    const runVerifyOrRebuild = async (signal?: AbortSignal): Promise<BuiltArtifact> => {
+      const verified = await ensureSealedArtifactForRevision({
+        store: ctx.store,
+        engine: ctx.engine,
+        revision: rev,
+        ...(signal ? { signal } : {}),
+      });
+      return {
+        manifest: verified.manifest,
+        artifactDigestHex: rev.artifactDigestHex,
+        artifactDigestLabel: rev.artifactDigestLabel,
+        outDir: verified.filesDir,
+        durationMs: 0,
+        warnings: [],
+      };
     };
+
+    if (opts?.alreadyHoldingMaintenanceLease) {
+      return runVerifyOrRebuild(opts.signal);
+    }
+    if (needsRebuild) {
+      return this.trackMaintenanceOp(ctx, async (ac) => {
+        const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+        try {
+          return await runVerifyOrRebuild(opts?.signal ?? ac.signal);
+        } finally {
+          this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+        }
+      });
+    }
+    return this.trackMaintenanceOp(ctx, (ac) => runVerifyOrRebuild(opts?.signal ?? ac.signal));
   }
 
   async renameProject(rawReq: RenameProjectRequest): Promise<StudioProjectSnapshot> {
@@ -754,50 +784,36 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    const abortController = new AbortController();
-    const runPromise = (async () => {
+    return this.trackMaintenanceOp(ctx, async () => {
       this.assertNotClosing(ctx);
       const trimmedName = req.name.trim();
-      const candidateMeta: ProjectMeta = {
-        ...ctx.project,
-        name: trimmedName,
-      };
-      const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
-      const prevMetaJson = await readFile(projectJsonPath, "utf8").catch(() => null);
-      const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+      // Serialize renames cross-process under SQLite maintenance lease so failed rollback can NEVER clobber a concurrent rename!
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
       try {
-        await writeFile(tmpPath, `${JSON.stringify(candidateMeta, null, 2)}\n`, "utf8");
-        await rename(tmpPath, projectJsonPath);
-      } catch (err) {
-        await rm(tmpPath, { force: true }).catch(() => {});
-        throw err;
-      }
-      try {
+        const prevRow = ctx.ledger.getProject(ctx.project.projectId);
+        const prevName = prevRow?.name ?? ctx.project.name;
         const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
-        ctx.project = updated;
-      } catch (err) {
-        if (prevMetaJson !== null) {
-          const rollbackTmp = `${projectJsonPath}.rollback-${randomUUID()}`;
-          await writeFile(rollbackTmp, prevMetaJson, "utf8")
-            .then(() => rename(rollbackTmp, projectJsonPath))
-            .catch(() => rm(rollbackTmp, { force: true }).catch(() => {}));
+        const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+        const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+        try {
+          await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+          await rename(tmpPath, projectJsonPath);
+        } catch (err) {
+          await rm(tmpPath, { force: true }).catch(() => {});
+          // Roll back authoritative SQLite name WHILE STILL HOLDING the exclusive maintenance lease!
+          try {
+            ctx.ledger.renameProject(ctx.project.projectId, prevName);
+          } catch {
+            // ignore secondary rollback failure
+          }
+          throw err;
         }
-        throw err;
+        ctx.project = updated;
+        return this.getProjectState();
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
       }
-      return this.getProjectState();
-    })();
-    const write: PendingProjectWrite = {
-      ctx,
-      turnToken: undefined,
-      abortController,
-      settledPromise: runPromise.then(() => undefined, () => undefined),
-    };
-    this.pendingWrites.add(write);
-    try {
-      return await runPromise;
-    } finally {
-      this.pendingWrites.delete(write);
-    }
+    });
   }
 
   async getProjectStorageStats(rawReq: GetProjectStorageStatsRequest): Promise<CasStorageUsage> {
@@ -848,7 +864,7 @@ export class StudioHost {
           minAgeMs: req.minAgeMs,
         });
       } finally {
-        ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
       }
     });
     const write: PendingProjectWrite = {
@@ -1197,6 +1213,8 @@ export class StudioHost {
     for (const p of evidence.contactSheetPaths) {
       const normalizedInput = p.replace(/\\/g, "/");
       let chosen: string | null = null;
+      // Use shared path extraction convention consistent with `LocalLedger.collectCasRetentionRefs`!
+      const sharedTop = extractEvidenceRetentionTopDir(p);
       // 1) Relative path (new portable format relative to `.pressmake/cas` or `evidenceDir`)
       if (!path.isAbsolute(p) && !/^[a-zA-Z]:[\\/]/.test(p) && !normalizedInput.startsWith("/")) {
         const fromStore = path.resolve(ctx.store.storeRoot, normalizedInput);
@@ -1213,7 +1231,7 @@ export class StudioHost {
         const directAbs = path.resolve(p);
         if (isInsideEvidenceRoot(directAbs)) {
           chosen = directAbs;
-        } else {
+        } else if (sharedTop) {
           const legacyMarker = /\/\.pressmake\/cas\/evidence\/(.+)$/i.exec(normalizedInput);
           if (legacyMarker?.[1]) {
             const rerooted = path.resolve(evidenceRoot, legacyMarker[1]);
@@ -1308,16 +1326,20 @@ export class StudioHost {
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);
     }
-    const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
-    try {
-      const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev, {
-        alreadyHoldingMaintenanceLease: true,
-      });
-      this.assertNotClosing(ctx);
-      return await exportSealedArtifactToZip(artifact, req.outZipPath);
-    } finally {
-      ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
-    }
+    // Track in `pendingWrites` so `closeProject()` ALWAYS waits for export & lease release before closing SQLite!
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev, {
+          alreadyHoldingMaintenanceLease: true,
+          signal: ac.signal,
+        });
+        this.assertNotClosing(ctx);
+        return await exportSealedArtifactToZip(artifact, req.outZipPath);
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
   }
 
   async listConfiguredProviders(): Promise<string[]> {

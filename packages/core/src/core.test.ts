@@ -32,6 +32,7 @@ import {
   adoptCandidateIntoSlot,
   assertLocalNonNetworkRootAsync,
   createRestrictedWorkspaceOps,
+  extractEvidenceRetentionTopDir,
   generateCandidateAsset,
   probeImageBytes,
   resolveWorkspacePath,
@@ -1830,10 +1831,14 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     }
 
     // Stage 1.5 M0 (P1-5): Rollback MUST verify target artifact integrity (not only source) before flipping pointer!
+    // Remove BOTH the artifact copy and its backing CAS blob to test unrecoverable corruption.
     const v1Row = ledger.getRevision(proj.projectId, 1)!;
     const v1ArtIndex = path.join(store.artifactFilesDir(v1Row.artifactDigestHex), "index.html");
     const v1ArtBackup = await readFile(v1ArtIndex);
+    const v1IndexHash = sha256Hex(v1ArtBackup);
+    const v1IndexBlob = path.join(store.blobsDir, v1IndexHash.slice(0, 2), v1IndexHash);
     await rm(v1ArtIndex);
+    await rm(v1IndexBlob, { force: true });
     try {
       const pBeforeCorruptRb = ledger.getProject(proj.projectId)!.pointers;
       // Ensure we are on rev >= 2 first, or test rollback target 1 from current rev
@@ -1853,6 +1858,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         expect(ledger.getProject(proj.projectId)!.pointers.previewRev).toBe(pBeforeCorruptRb.previewRev);
       }
     } finally {
+      await writeFile(v1IndexBlob, v1ArtBackup);
       await writeFile(v1ArtIndex, v1ArtBackup);
     }
   });
@@ -2522,6 +2528,107 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
 
       await expect(store.pruneCache({ ...refs, minAgeMs: 0 })).rejects.toThrow(SandboxViolationError);
       expect(await readFile(victimFile, "utf8")).toBe("DO-NOT-DELETE");
+      await rm(evilShard, { force: true });
+
+      // 6. P1-1: Nested symlink inside a KEPT evidence directory aborts pruneCache BEFORE deleting other orphan evidence!
+      const orphanEvDir = path.join(casDir, "evidence", "orphan-must-survive-on-abort");
+      await mkdir(orphanEvDir, { recursive: true });
+      await writeFile(path.join(orphanEvDir, "evidence.json"), "{}", "utf8");
+      const nestedLinkParent = path.join(frameDir, "nested");
+      await mkdir(nestedLinkParent, { recursive: true });
+      await symlink(
+        externalDir,
+        path.join(nestedLinkParent, "evil-nested"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await expect(store.pruneCache({ ...refs, minAgeMs: 0 })).rejects.toThrow(SandboxViolationError);
+      expect(await readFile(path.join(orphanEvDir, "evidence.json"), "utf8")).toBe("{}");
+      await rm(nestedLinkParent, { recursive: true, force: true });
+
+      // 7. P1-2: Relative `evidence/<dir>/frame.png` extracts `<dir>` (NOT "evidence") so GC preserves migrated frames!
+      expect(extractEvidenceRetentionTopDir("evidence/migrated-frames-1/01-desktop.png")).toBe("migrated-frames-1");
+      expect(extractEvidenceRetentionTopDir("/moved/proj/.pressmake/cas/evidence/att-legacy/02.png")).toBe("att-legacy");
+
+      // 8. P1-3: repairSealedArtifactFromBlobs atomically heals corrupted sealed file when blobs remain intact!
+      // Unlink first so overwriting the sealed file does NOT mutate the shared hardlinked CAS blob inode.
+      const sealedFilePath = path.join(rehealedArt.outDir, "index.html");
+      await rm(sealedFilePath);
+      await writeFile(sealedFilePath, Buffer.from("CORRUPT", "utf8"));
+      await expect(store.verifySealedArtifact(rehealedArt.artifactDigestHex)).rejects.toThrow();
+      const healedFromBlob = await store.repairSealedArtifactFromBlobs(rehealedArt.artifactDigestHex);
+      expect((await readFile(path.join(healedFromBlob.filesDir, "index.html"))).equals(htmlBuf)).toBe(true);
+
+      // 9. P0-5: Monotonic upgrade from legacy Godot smoke policy -> strict gameplay policy succeeds; weakening still fails!
+      const legacyDb = new LocalLedger(path.join(root, "legacy-godot-policy.sqlite"));
+      const legacyMeta: ProjectMeta = {
+        ...projectMeta,
+        projectId: "proj-legacy-godot",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+      };
+      legacyDb.createProject(legacyMeta);
+      const baseVps = [
+        { id: "desktop" as const, width: 1280, height: 720, isMobile: false, hasTouch: false },
+        { id: "mobile" as const, width: 390, height: 844, isMobile: true, hasTouch: true },
+      ];
+      legacyDb.registerProjectPolicy(
+        legacyMeta.projectId,
+        {
+          engineId: "godot-4",
+          viewports: baseVps,
+          bootTimeoutMs: 25_000,
+          requiresWebGL: false,
+          requiresPressMakeHook: false,
+          allowSmokePromotion: true,
+          mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
+          defaultSeed: 42,
+          defaultSceneId: "lantern-main",
+        },
+        "1.0.0",
+      );
+      legacyDb.registerProjectPolicy(
+        legacyMeta.projectId,
+        {
+          engineId: "godot-4",
+          viewports: baseVps,
+          bootTimeoutMs: 25_000,
+          requiresWebGL: true,
+          requiresPressMakeHook: true,
+          allowSmokePromotion: false,
+          mandatoryAssertions: [
+            "boot_no_errors",
+            "seed_and_scene_bound",
+            "start_transitions_to_playing",
+            "real_input_moves_player",
+            "restart_resets_state_cleanly",
+            "no_horizontal_overflow",
+          ],
+          defaultSeed: 42,
+          defaultSceneId: "lantern-main",
+        },
+        "1.0.0",
+      );
+      expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile.requiresPressMakeHook).toBe(true);
+      expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile.requiresWebGL).toBe(true);
+      // Weakening back MUST STILL be rejected!
+      expect(() =>
+        legacyDb.registerProjectPolicy(
+          legacyMeta.projectId,
+          {
+            engineId: "godot-4",
+            viewports: baseVps,
+            bootTimeoutMs: 25_000,
+            requiresWebGL: false,
+            requiresPressMakeHook: false,
+            allowSmokePromotion: true,
+            mandatoryAssertions: ["boot_no_errors"],
+            defaultSeed: 42,
+            defaultSceneId: "lantern-main",
+          },
+          "1.0.0",
+        ),
+      ).toThrow(PromotionGateError);
+      legacyDb.close();
 
       ledgerA.close();
       ledgerB.close();

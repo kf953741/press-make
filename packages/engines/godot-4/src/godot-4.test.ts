@@ -17,6 +17,8 @@ import {
   hasGodotWebTemplates,
   installGodotWebTemplates,
   parseGodotVersion,
+  runGodotHeadless,
+  runGodotProcess,
   scanGodotScriptsForUnsafeApis,
 } from "./index.js";
 
@@ -312,6 +314,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     });
+    expect(profile.requiresWebGL).toBe(true);
     expect(profile.requiresPressMakeHook).toBe(true);
     expect(profile.allowSmokePromotion).toBe(false);
     expect(profile.mandatoryAssertions).toContain("restart_resets_state_cleanly");
@@ -468,6 +471,135 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
       expect(topFiles).not.toContain("icon.svg.import");
       const scriptFiles = await readdir(path.join(projDir, "scripts"));
       expect(scriptFiles).not.toContain("main.gd.uid");
+
+      // 7. P0-3: Both runGodotHeadless & exportGodotWeb fail closed when `--import` fails!
+      const failingImportGodot = path.join(root, "fail-import.sh");
+      await writeFile(
+        failingImportGodot,
+        '#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "--import" ]; then echo "ERROR: import broken"; exit 1; fi\ndone\nexit 0\n',
+        "utf8",
+      );
+      await chmod(failingImportGodot, 0o755);
+      const headlessImportFail = await runGodotHeadless(failingImportGodot, projDir, { frames: 5 });
+      expect(headlessImportFail.exitCode).not.toBe(0);
+      await expect(exportGodotWeb(failingImportGodot, projDir, path.join(root, "fail-out"))).rejects.toThrow(
+        /--import failed/i,
+      );
+
+      // 8. P0-4 (macOS): sandbox-exec blocks reading host probe files outside isolated project copy!
+      if (process.platform === "darwin") {
+        const externalProbe = path.join(root, "outside-host-probe.txt");
+        await writeFile(externalProbe, "HOST-SECRET-PROBE-999", "utf8");
+        const readerGodot = path.join(root, "probe-reader.sh");
+        await writeFile(
+          readerGodot,
+          `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "--import" ]; then exit 0; fi\ndone\ncat "${externalProbe}" 2>&1 || echo "READ_BLOCKED"\nexit 0\n`,
+          "utf8",
+        );
+        await chmod(readerGodot, 0o755);
+        const probeRes = await runGodotHeadless(readerGodot, projDir, { frames: 1 });
+        expect(probeRes.output).not.toContain("HOST-SECRET-PROBE-999");
+        expect(probeRes.output).toContain("READ_BLOCKED");
+      }
+    } else {
+      // 8b. P0-4 (Windows): native AppContainer sandbox helper blocks external host probe reads!
+      const externalProbe = path.join(root, "outside-host-probe.txt");
+      await writeFile(externalProbe, "HOST-SECRET-PROBE-999", "utf8");
+      const allowedFile = path.join(projDir, "project.godot");
+      const script = [
+        'const fs = require("node:fs");',
+        `const ok = fs.readFileSync(${JSON.stringify(allowedFile)}, "utf8").includes("Lantern R2");`,
+        'console.log(ok ? "ALLOWED_OK" : "ALLOWED_FAIL");',
+        `try { console.log(fs.readFileSync(${JSON.stringify(externalProbe)}, "utf8")); } catch (e) { console.log("READ_BLOCKED:" + (e && e.code ? e.code : "ERR")); }`,
+      ].join(" ");
+      const probeRes = await runGodotProcess(process.execPath, ["-e", script], {
+        cwd: projDir,
+        sandbox: { writableDirs: [projDir] },
+      });
+      expect(probeRes.exitCode, probeRes.output).toBe(0);
+      expect(probeRes.output).toContain("ALLOWED_OK");
+      expect(probeRes.output).not.toContain("HOST-SECRET-PROBE-999");
+      expect(probeRes.output).toContain("READ_BLOCKED:");
     }
+
+    // 9. P1-6: Two Web presets (custom + target "Web") -> exact target match & merged include_filter!
+    await writeFile(
+      path.join(projDir, "export_presets.cfg"),
+      [
+        "[preset.0]",
+        'name="Web Custom"',
+        'platform="Web"',
+        "",
+        "[preset.0.options]",
+        "variant/thread_support=true",
+        "",
+        "[preset.1]",
+        'name="Web"',
+        'platform="Web"',
+        'include_filter="*.txt, *.custom"',
+        "",
+        "[preset.1.options]",
+        "variant/thread_support=true",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await ensureWebExportPreset(projDir);
+    const twoWebText = await readFile(path.join(projDir, "export_presets.cfg"), "utf8");
+    expect(twoWebText).toContain('name="Web Custom"');
+    expect(twoWebText.match(/name="Web"/g)?.length).toBe(1);
+    expect(twoWebText).toContain("*.txt");
+    expect(twoWebText).toContain("*.custom");
+    expect(twoWebText).toContain("*.json");
+    const preset1Section = twoWebText.slice(twoWebText.indexOf("[preset.1.options]"));
+    expect(preset1Section).toContain("variant/thread_support=false");
+
+    // 10. P1-6: Windows x64 discovery prioritizes supported 4.6 win32 over unsupported 4.2 win64!
+    const verDir = path.join(root, "WinVerPriority");
+    await makeExe("WinVerPriority", "Godot_v4.2-stable_win64.exe");
+    const win46 = await makeExe("WinVerPriority", "Godot_v4.6-stable_win32.exe");
+    expect(
+      await findGodotExecutable(undefined, {
+        platform: "win32",
+        arch: "x64",
+        env: { PATH: verDir },
+        home: path.join(root, "no-home-2"),
+        steamRoot: path.join(root, "no-steam-2"),
+      }),
+    ).toBe(win46);
+
+    // 11. P1-5: Interrupted template publish journal recovers previous backups & rejects torn pairs!
+    const crashTplDir = getGodotTemplatesFolder("4.3.stable.official", {
+      platform: "linux",
+      env: { XDG_DATA_HOME: path.join(root, "xdg-crash-tx") },
+      home: root,
+    });
+    await mkdir(crashTplDir, { recursive: true });
+    await writeFile(path.join(crashTplDir, "web_nothreads_release.zip"), "NEW-HALF", "utf8");
+    await writeFile(path.join(crashTplDir, ".bak-1-web_nothreads_release.zip"), "OLD-RELEASE", "utf8");
+    await writeFile(path.join(crashTplDir, "web_nothreads_debug.zip"), "OLD-DEBUG", "utf8");
+    await writeFile(
+      path.join(crashTplDir, ".pressmake-install-tx.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: 99999999, // dead PID
+        backups: [
+          {
+            dest: path.join(crashTplDir, "web_nothreads_release.zip"),
+            backup: path.join(crashTplDir, ".bak-1-web_nothreads_release.zip"),
+          },
+        ],
+        publishedWithoutBackup: [],
+        stagedTmps: [],
+      }),
+      "utf8",
+    );
+    const recoveredReady = await hasGodotWebTemplates("4.3.stable.official", {
+      platform: "linux",
+      env: { XDG_DATA_HOME: path.join(root, "xdg-crash-tx") },
+      home: root,
+    });
+    expect(recoveredReady).toBe(true);
+    expect(await readFile(path.join(crashTplDir, "web_nothreads_release.zip"), "utf8")).toBe("OLD-RELEASE");
   });
 });
