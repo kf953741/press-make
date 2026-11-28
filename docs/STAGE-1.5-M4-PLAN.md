@@ -39,12 +39,12 @@
 ### M4.4 · Blender 4+ CLI 探测、glTF 2.0 (`.glb`) 纯 Node 体检器与安全 `.blend -> .glb` 转换底座
 - **痛点**：为后续接入 Blender 深度建模工作流与 Unity/Godot/Three.js 3D 资产流转提供零内置二进制体积、安全可控的工程基础。
 - **架构与实现**：
-  1. **纯 Node glTF 2.0 Binary (`.glb`) 静态体检器（`packages/agent/src/glb-tools.ts`）**：
-     - 严格解析 12 字节 GLB 头（`glTF` magic、version 2、length）与 JSON / BIN chunk；
+  1. **纯 Node glTF 2.0 Binary (`.glb`) 静态体检器（`packages/core/src/glb.ts`）**：
+     - 严格解析 12 字节 GLB 头（`glTF` magic、version 2、length）与 JSON / BIN chunk（O(1) BIN 内存占用，遵循 Khronos glTF 2.0 规范）；
      - 统计 `scenes / nodes / meshes / primitives / materials / textures / animations`、估算总顶点数与三角面数、提取 `POSITION` 包围盒 `bounds`、校验是否自包含（拒绝外部文件 URI 越界引用）。
-  2. **跨平台 Blender 4+ CLI 探测与受控无头导出（`packages/agent/src/blender-tools.ts`）**：
+  2. **跨平台 Blender 4+ CLI 探测、`.blend` 二进制预检与受控无头导出（`packages/agent/src/blender-tools.ts` + `packages/agent/src/blend-preflight.ts`）**：
      - 自动扫描 macOS / Windows / Linux 常见安装路径与自定义路径并解析版本（要求 Blender 4.0+）；
-     - `.blend -> .glb` 转换强制传入 `--background --factory-startup --disable-autoexec`（彻底阻止恶意 `.blend` 内嵌脚本自动执行！），校验输入输出路径位于工作区内且无符号链接，使用最小环境变量白名单、超时与 `AbortSignal` 取消，并在导出后自动运行 `inspectGlbFile` 验收。
+     - 导出前对 raw / gzip / zstd `.blend`（兼容 Blender 5 `BLENDER17-01` 数据块）执行二进制头预检；`.blend -> .glb` 转换强制传入 `--background --factory-startup --disable-autoexec`（彻底阻止恶意 `.blend` 内嵌脚本自动执行！），在脚本内与宿主双层强制外链贴图/链接库路径不越出工作区，使用最小环境变量白名单、超时、`AbortSignal` 与 Windows `taskkill` 进程树清理，并在导出后自动运行 `inspectGlbFile` 验收。
   3. **统一 Host Tool 接入与 Skill 更新**：
      - 向 Codex 与 Pi 注册 `pressmake_inspect_glb`（只读，Plan Mode 可用）、`pressmake_blender_status`（只读，Plan Mode 可用）、`pressmake_blend_to_glb`（写操作，Plan Mode 严格拒绝）；
      - 同步更新 `packages/agent/skills/3d-asset-pipeline/SKILL.md`。
@@ -56,3 +56,17 @@
 1. **全量单测与回归**：新增 M4.1–M4.4 单元测试与集成测试（安全源码读写与验证式手工改代码门禁拦截/提交、克隆项目独立 ID 与源码完整性、纯净源码 ZIP 零 `.pressmake/` 校验、真实 GLB 合成解析与异常拒绝、Blender 探针与 `--disable-autoexec` 参数校验、Plan Mode 写工具拦截），默认 `$TMPDIR` 与 `TMPDIR=/var/tmp` 双通过。
 2. **双平台打包与冒烟**：macOS arm64 `.dmg` 仓外挂载 audit（`symlinks=0, playwright=0, studio_skills=6`）+ `--gpu-probe` + `--force-canvas2d` 全绿；Windows x64 GitHub Actions CI 全绿。
 3. **Codex GPT 独立审查与签发**：完成 `gpt-6.2-sol`（`max`）独立审查，若发现问题严格执行审查直接交接修复并双平台复验后签发。
+
+---
+
+## 三、双平台签发台账（M4 正式签发）
+
+- **首版实现提交**：`9ccd479`（20 files）
+- **审查收口签发提交**：`d706eee`（23 files，含新增 `apps/desktop/src/main/m4-smoke.ts` 与 `packages/agent/src/blend-preflight.ts`，补齐 15 项回归测试与 4 项打包桌面 M4 冒烟）
+- **Codex GPT 独立审查与直接修复闭环**：`gpt-6.2-sol`（`max`）独立审查识别 **2 P0 + 13 P1 + 5 P2**，随即按直接交接规则由 GPT 全量修复并通过主协调者逐项代码复核与双平台实跑验收。
+- **macOS arm64 本机复验（Apple M5 Pro）**：
+  - `pnpm build && pnpm typecheck && pnpm test` 在默认 `$TMPDIR` 与 `TMPDIR=/var/tmp` 下均为 **19/19 测试文件、137 通过 / 2 跳过**（`git diff --check` 零告警）；
+  - 本机真实 **Blender 5.2.1** 实测通过（独立 `.blend`、打包贴图、工作区内链接库成功导出并通过 GLB 校验；越界贴图与越界链接库被精确拦截并自动清理临时文件）；
+  - 打包产物 `apps/desktop/release/PressMake-0.1.0-mac-arm64.dmg`（`155 MB`）仓外挂载审计 `symlinks=0, playwright=0, studio_skills=6`，`--gpu-probe`（Apple Metal WebGL）通过，`--force-canvas2d` **28/28 冒烟全绿**（含 `m4_source_draft_survives_refresh_and_tabs`、`m4_workbench_csp_decodes_wav_data_url`、`m4_new_revision_keeps_conflicted_draft_and_disposes_media`、`m4_project_switch_drops_old_drafts_and_late_reads`）。
+- **Windows x64 GitHub Actions CI**：
+  - Run [`46197810439`](https://github.com/kf953741/press-make/actions/runs/46197810439)（`16m24s`）**100% SUCCESS**：构建、类型检查、**19/19 套件（135 通过 / 4 平台条件跳过）**、NSIS 安装包构建、静默安装、`--gpu-probe`、`--force-canvas2d` **28/28 冒烟**（`rollbackSqlMs=3.57ms`）、覆盖升级与静默卸载全绿。

@@ -145,3 +145,12 @@
 | **M3.1** | **项目管理大厅**（全部项目卡片预览 / 正式新建弹窗 / 打开指定目录与最近记录 / 重命名 / 显示目录 / 安全移入废纸篓删除）+ CAS 文件级 Blob 去重 + 冷历史裁剪 + 自动 GC + 清理缓存 UI + `@pressmake/engine-three-3d` 首发 3D 模板与全闭环 | 项目全生命周期冒烟（新建指定名与目录 → 大厅预览 → 切换打开 → 重命名 → 删除当前活动项目零句柄占用并安全入废纸篓）+ 连续 30 轮含大贴图迭代磁盘增长验证（未改大素材 0 重复占用 + GC 回收孤儿）+ Three.js 3D 双平台（macOS arm64 + Windows x64 CI）构建/单测/3D 点选热调/WebGL 试玩/ZIP 导出全绿 |
 | **M3.2** | `@pressmake/engine-godot-4`（全平台探测 + HTTP Range 17 MB Web 模板安装器 + 60 帧无头预检 + 单线程 Web 导出 + `JavaScriptBridge` 预览桥 + Electron 自动试玩门禁 + ZIP 导出 + 原生打开） | 单元测试（跨平台路径/Steam VDF/版本解析/ZIP & ZIP64 Range 抠包与 CRC-32/预设自动补写）全平台 CI 全绿 + 本机真实 Godot 4.3+ 端到端实跑（模板 17 MB 拉取 → AI 改游自愈 → 舞台直玩热调 → 回退 → 导出 ZIP）+ GPT 审签放行 |
 | **M3.3** | **AI 游戏创作产线升级 & Codex 运行时重构**（消除双重搬运与流式大文件存储 + 修复 `extraRoots` 协议与统一工具桥 + 项目级热进程与 revision 绑定线程分支 + 分层 `web_search`/网络/外部 MCP 权限 + 专业游戏工作室 Skill 套件 + 轮内主动试玩看图 + 多模态失败截图自愈 + 美术/音频加工工具 + 可选 Plan Mode 与短问卷） | 在 **Web/Three.js 与真实 Godot 4** 上跑通轮内试玩看图、多模态截图自愈与 Plan/问卷端到端闭环；使用 Unity/Blender 级大素材样本（>64 MiB `.glb`/`.blend`）压测流式存储与 CoW 物化；量化验证首工具延迟、单轮磁盘写入量、峰值内存与 `cachedInputTokens` 命中率提升；验证拒绝发布、取消与崩溃重启后，源码、预览和已接受 Codex 会话节点严格指向同一 revision → GPT 审签放行 |
+
+---
+
+## 五、双平台签发台账（M3.1 / M3.2 / M3.3 全部完成）
+
+| 里程碑 | 签发提交 | Windows x64 CI | macOS arm64 & 实机工具复验 | Codex GPT 独立审查闭环 |
+| :--- | :--- | :--- | :--- | :--- |
+| **M3.1 + M3.2** | `0cd4231` | Run [`46183850084`](https://github.com/kf953741/press-make/actions/runs/46183850084) 全绿 | macOS arm64 双 `$TMPDIR` 全单测 + DMG 24/24 冒烟 + 本机真实 **Godot 4.7.2** 无头校验/Web 导出/双视口试玩全通 | 三轮严格对抗审查后由 GPT 直接收口全部 2 P0 + 6 P1 + 3 项细节并复验签发 |
+| **M3.3** | `a7d44a2`（首版）→ `4dd8575`（审查收口） | Run [`46192252645`](https://github.com/kf953741/press-make/actions/runs/46192252645)（`11m9s`，17/17 套件全绿 + NSIS 安装版 `--gpu-probe` & `--force-canvas2d` 24/24 冒烟 + 覆盖升级/静默卸载） | macOS arm64 双 `$TMPDIR` `119 passed / 2 skipped` + `/tmp` 仓 Codex 回归 `14/14` + DMG 仓外审计（`symlinks=0, playwright=0, studio_skills=6`）与 24/24 冒烟 + 本机 **Codex CLI 0.172.0**（`skills/extraRoots/set` 实测 `{}`）、**Three.js 3D**（12/12 + 2 截屏）与 **Godot 4.7.2**（12/12 + 2 截屏）实跑全通 | GPT（`gpt-6.2-sol`, `max`）独立审查发现 3 P0 + 11 P1 + 5 P2，按直接交接规则由 GPT 一次性收口并新增 9 套回归（含 Playwright `workbench-plan.test.ts` 与 `worker-bridge.test.ts`），主协调者双平台复验后正式签发 |
