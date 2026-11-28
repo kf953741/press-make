@@ -4,6 +4,7 @@ import configFile from "./config.json";
 import levelData from "./levels/cove-routes.json";
 import { CoastalAudio } from "./game/audio.js";
 import { SunlitCoveScene } from "./game/phaserScene.js";
+import { initDormantPreviewBridge, type TuningSpecLike } from "./game/previewBridge.js";
 import {
   SunlitCoveSim,
   type CoveLevelData,
@@ -235,8 +236,32 @@ bindTouch("touch-left", "left");
 bindTouch("touch-right", "right");
 bindTouch("touch-boost", "boost");
 
+window.addEventListener("blur", () => {
+  input.left = false;
+  input.right = false;
+  input.boost = false;
+});
+
 window.addEventListener("resize", () => syncUI());
 syncUI();
+
+initDormantPreviewBridge({
+  sim,
+  specs: configFile.specs as readonly TuningSpecLike[],
+  projectObjects: () => phaserScene.projectObjects(),
+  setSelectedObjectId: (objectId) => phaserScene.setSelectedObjectId(objectId),
+  clearInputs: () => {
+    input.left = false;
+    input.right = false;
+    input.boost = false;
+  },
+  suspendAudio: () => audio.suspendAll(),
+  restartRun: (seed, autoPlay = true) => {
+    const evs = sim.restart(seed ?? sim.state.seed, autoPlay);
+    phaserScene.handleJuiceEvents(evs);
+    handleEvents(evs);
+  },
+});
 
 /**
  * Optional Press Make diagnostic hook (`window.__PRESSMAKE__`).

@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
@@ -13,6 +13,7 @@ import {
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   GetRevisionEvidenceRequestSchema,
+  GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   OpenProjectRequestSchema,
   SetProviderSecretRequestSchema,
@@ -23,12 +24,15 @@ import {
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
 import {
+  CaptureStageFrameRequestSchema,
   CreateManagedProjectRequestSchema,
   IPC_CHANNELS,
+  SetWindowThemeRequestSchema,
   StartDesktopPreviewRequestSchema,
   WORKBENCH_ORIGIN,
   isTrustedWorkbenchUrl,
   type DesktopInfo,
+  type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -361,6 +365,12 @@ export function registerDesktopIpc(params: {
     };
   });
 
+  handle(IPC_CHANNELS.getRevisionSummary, async (_ev, rawReq) => {
+    const req = GetRevisionSummaryRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("getRevisionSummary", { ...req, projectSessionId });
+  });
+
   handle(IPC_CHANNELS.exportRevisionZip, async (_ev, rawReq) => {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
@@ -370,6 +380,80 @@ export function registerDesktopIpc(params: {
     }
     currentSessionFor({ ...req, projectSessionId });
     return params.worker.call("exportRevisionZip", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {
+    const canonicalRoot = await getCanonicalManagedRoot();
+    const out: ManagedProjectSummary[] = [];
+    const entries = await readdir(canonicalRoot, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const dir = path.join(canonicalRoot, entry.name);
+      const projJsonPath = path.join(dir, ".pressmake", "project.json");
+      try {
+        await assertNoSymlinkPath(projJsonPath, { leaf: "file" });
+        const st = await lstat(projJsonPath);
+        if (!st.isFile() || st.size > 256 * 1024) continue;
+        const parsed = JSON.parse(await readFile(projJsonPath, "utf8")) as {
+          projectId?: string;
+          name?: string;
+          engineId?: string;
+          skeletonId?: string;
+          updatedAt?: string;
+          createdAt?: string;
+        };
+        if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") continue;
+        out.push({
+          projectId: parsed.projectId,
+          name: parsed.name,
+          engineId: parsed.engineId ?? "phaser-2d",
+          skeletonId: parsed.skeletonId ?? "sunlit-cove",
+          workspaceDir: dir,
+          updatedAt: parsed.updatedAt ?? parsed.createdAt ?? new Date(st.mtimeMs).toISOString(),
+        });
+      } catch {
+        // Skip non-project or invalid directories
+      }
+    }
+    out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+    return out.slice(0, 24);
+  });
+
+  handle(IPC_CHANNELS.setWindowTheme, (_ev, rawReq) => {
+    const req = SetWindowThemeRequestSchema.parse(rawReq);
+    const isLight = req.theme === "light";
+    if (!params.mainWindow.isDestroyed()) {
+      params.mainWindow.setBackgroundColor(isLight ? "#EFEFED" : "#121212");
+      if (process.platform === "win32" && typeof params.mainWindow.setTitleBarOverlay === "function") {
+        params.mainWindow.setTitleBarOverlay({
+          color: isLight ? "#ECECE9" : "#121212",
+          symbolColor: isLight ? "#1A1A18" : "#ECECEC",
+          height: 38,
+        });
+      }
+    }
+    return { ok: true, theme: req.theme };
+  });
+
+  handle(IPC_CHANNELS.captureStageFrame, async (_ev, rawReq) => {
+    const req = CaptureStageFrameRequestSchema.parse(rawReq);
+    if (params.mainWindow.isDestroyed()) return { dataUrl: null };
+    try {
+      const [winW = 0, winH = 0] = params.mainWindow.getContentSize();
+      const x = Math.max(0, Math.min(Math.floor(req.rect.x), Math.max(0, winW - 1)));
+      const y = Math.max(0, Math.min(Math.floor(req.rect.y), Math.max(0, winH - 1)));
+      const width = Math.max(1, Math.min(Math.floor(req.rect.width), Math.max(1, winW - x)));
+      const height = Math.max(1, Math.min(Math.floor(req.rect.height), Math.max(1, winH - y)));
+      const img = await Promise.race([
+        params.mainWindow.webContents.capturePage({ x, y, width, height }),
+        new Promise<null>((r) => setTimeout(() => r(null), 1000)),
+      ]);
+      if (!img || img.isEmpty()) return { dataUrl: null };
+      const png = img.toPNG();
+      return { dataUrl: png.byteLength > 0 ? `data:image/png;base64,${png.toString("base64")}` : null };
+    } catch {
+      return { dataUrl: null };
+    }
   });
 
   handle(IPC_CHANNELS.listConfiguredProviders, () => params.secretStore.listConfiguredProviders());

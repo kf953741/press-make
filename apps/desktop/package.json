@@ -25,6 +25,7 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@pressmake/workbench": "workspace:*",
     "@types/node": "^22.15.3",
     "electron": "45.5.0",
     "electron-builder": "26.18.0",

@@ -28,6 +28,17 @@ export class CoastalAudio {
     this.muted = muted;
   }
 
+  suspendAll(): void {
+    this.ringStep = 0;
+    try {
+      if (this.ctx && this.ctx.state === "running") {
+        void this.ctx.suspend().catch(() => {});
+      }
+    } catch {
+      // Ignore suspended audio context errors
+    }
+  }
+
   playEvent(ev: SimEvent): void {
     if (this.muted || !this.ctx || this.ctx.state !== "running") return;
     switch (ev.event) {

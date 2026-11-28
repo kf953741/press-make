@@ -45,6 +45,7 @@ export class SunlitCoveScene extends Phaser.Scene {
   private lastRenderedTick = -1;
   private lastRenderedPhase = "";
   private boatScaleSpring = 1;
+  private selectedObjectId: string | null = null;
   private particles: SparkParticle[] = [];
   private ripples: RippleWave[] = [];
   private fireflies: Array<{ x: number; y: number; phase: number; speed: number }> = [];
@@ -60,6 +61,13 @@ export class SunlitCoveScene extends Phaser.Scene {
 
   isHeroTextureLoaded(): boolean {
     return this.heroTextureReady;
+  }
+
+  setSelectedObjectId(objectId: string | null): void {
+    this.selectedObjectId = objectId;
+    if (this.worldGfx && this.fxGfx) {
+      this.drawDynamicWorld();
+    }
   }
 
   preload(): void {
@@ -206,20 +214,38 @@ export class SunlitCoveScene extends Phaser.Scene {
     this.boatScaleSpring += (1 - this.boatScaleSpring) * 0.16;
 
     const p = this.sim.state.player;
+    const tuning = this.sim.getTuning();
     if (this.sim.state.phase === "playing" && this.sim.state.tick % 3 === 0) {
       const sternX = p.x - Math.cos(p.angle) * 18;
       const sternY = p.y - Math.sin(p.angle) * 18;
       const boosting = this.sim.state.boostTicksLeft > 0;
+      const boostIntensity = Math.max(1, tuning.boostMultiplier / 1.5);
       this.particles.push({
         x: sternX,
         y: sternY,
-        vx: -p.vx * 0.15,
-        vy: -p.vy * 0.15,
-        life: boosting ? 0.52 : 0.34,
-        maxLife: boosting ? 0.52 : 0.34,
-        radius: boosting ? 5.2 : 3.2,
-        color: boosting ? 0xfff3b0 : 0xd0f0ff,
+        vx: -p.vx * (boosting ? 0.22 : 0.15),
+        vy: -p.vy * (boosting ? 0.22 : 0.15),
+        life: boosting ? 0.56 : 0.34,
+        maxLife: boosting ? 0.56 : 0.34,
+        radius: boosting ? 4.6 * boostIntensity : 3.2,
+        color: boosting ? 0xffe58f : 0xd0f0ff,
       });
+      // Visceral steering spray makes `turnRate` immediately felt & seen while carving turns!
+      if (!tuning.reducedMotion && Math.abs(p.angularVel) > 0.7) {
+        const sideSign = p.angularVel > 0 ? -1 : 1;
+        const perpX = -Math.sin(p.angle) * sideSign;
+        const perpY = Math.cos(p.angle) * sideSign;
+        this.particles.push({
+          x: sternX + perpX * 8,
+          y: sternY + perpY * 8,
+          vx: perpX * (32 + Math.abs(p.angularVel) * 14),
+          vy: perpY * (32 + Math.abs(p.angularVel) * 14),
+          life: 0.28,
+          maxLife: 0.28,
+          radius: 2.6,
+          color: 0xe6f7ff,
+        });
+      }
     }
 
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -445,6 +471,42 @@ export class SunlitCoveScene extends Phaser.Scene {
       fx.fillStyle(0xfff9c4, 1);
       fx.fillCircle(tx(22, 0), ty(22, 0), 4);
     }
+
+    // Subtle M1 Click-to-Select highlight ring (only drawn when Workbench selects an entity)
+    if (this.selectedObjectId) {
+      let sx: number | null = null;
+      let sy: number | null = null;
+      let sr = 28;
+      if (this.selectedObjectId === "hero-sailboat") {
+        sx = p.x;
+        sy = p.y;
+        sr = 30;
+      } else if (this.selectedObjectId === this.sim.level.beacon.objectId) {
+        sx = this.sim.level.beacon.x;
+        sy = this.sim.level.beacon.y;
+        sr = this.sim.level.beacon.radius + 10;
+      } else {
+        const ring = this.sim.level.rings.find((r) => r.objectId === this.selectedObjectId);
+        if (ring) {
+          sx = ring.x;
+          sy = ring.y;
+          sr = ring.radius + 8;
+        } else {
+          const reef = this.sim.level.reefs.find((r) => r.objectId === this.selectedObjectId);
+          if (reef) {
+            sx = reef.x;
+            sy = reef.y;
+            sr = reef.radius + 8;
+          }
+        }
+      }
+      if (sx !== null && sy !== null) {
+        fx.lineStyle(2.5, 0x38bdf8, 0.92);
+        fx.strokeCircle(sx, sy, sr + Math.sin(t * 5) * 2.5);
+        fx.lineStyle(1, 0xffffff, 0.6);
+        fx.strokeCircle(sx, sy, sr + 6);
+      }
+    }
   }
 
   /** Projects stable gameplay objects into normalized [0..1] viewport screen bounds for click-to-select. */
@@ -466,15 +528,21 @@ export class SunlitCoveScene extends Phaser.Scene {
       const sy = (wy - cam.scrollY) / cam.height;
       const sw = (r * 2) / cam.width;
       const sh = (r * 2) / cam.height;
-      const x = sx - sw / 2;
-      const y = sy - sh / 2;
-      const inView = x >= 0 && y >= 0 && x + sw <= 1 && y + sh <= 1 && sw > 0 && sh > 0;
+      const rawX = sx - sw / 2;
+      const rawY = sy - sh / 2;
+      const x1 = Math.max(0, Math.min(1, rawX));
+      const y1 = Math.max(0, Math.min(1, rawY));
+      const x2 = Math.max(0, Math.min(1, rawX + sw));
+      const y2 = Math.max(0, Math.min(1, rawY + sh));
+      const clippedW = x2 - x1;
+      const clippedH = y2 - y1;
+      const inView = clippedW > 0.002 && clippedH > 0.002;
       out.push({
         sceneId,
         objectId,
         kind,
         label,
-        ...(inView ? { screenBounds: { x, y, w: sw, h: sh } } : {}),
+        ...(inView ? { screenBounds: { x: x1, y: y1, w: clippedW, h: clippedH } } : {}),
       });
     };
 

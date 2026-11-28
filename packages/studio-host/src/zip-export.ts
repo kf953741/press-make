@@ -259,6 +259,55 @@ export interface ExportArtifactZipResult {
   zipSha256Hex: string;
 }
 
+export interface ItchZipVerificationResult {
+  fileCount: number;
+  entry: string;
+  referencedLocalAssets: string[];
+}
+
+/**
+ * Verifies an exported HTML5 ZIP is strictly self-contained and itch.io subdirectory-iframe compatible:
+ * - Passes full PKZIP EOCD / Central Directory / Local Header / GP flags / CRC-32 validation
+ * - Contains `index.html` at archive root
+ * - Every `src`/`href` in `index.html` uses relative paths (ZERO root-absolute `/...` or external URLs)
+ *   and every referenced local file exists inside the archive!
+ */
+export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
+  const entries = extractZipEntries(zipBuf);
+  const indexBuf = entries.get("index.html");
+  if (!indexBuf) {
+    throw new Error("Exported HTML5 ZIP missing root index.html");
+  }
+  const html = indexBuf.toString("utf8");
+  const attrRe = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  const referencedLocalAssets: string[] = [];
+  for (const m of html.matchAll(attrRe)) {
+    const rawRef = (m[1] ?? m[2] ?? "").trim();
+    if (!rawRef || rawRef.startsWith("#") || rawRef.startsWith("data:") || rawRef.startsWith("blob:")) {
+      continue;
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawRef) || rawRef.startsWith("//")) {
+      throw new Error(`Exported index.html contains forbidden external reference: "${rawRef}"`);
+    }
+    if (rawRef.startsWith("/")) {
+      throw new Error(
+        `Exported index.html uses root-absolute path "${rawRef}" (breaks itch.io subdirectory hosting; must be relative "./...")`,
+      );
+    }
+    const cleanRel = rawRef.split(/[?#]/)[0]!.replace(/^\.\//, "");
+    const safeRel = assertSafeRelativePosixPath(cleanRel);
+    if (!entries.has(safeRel)) {
+      throw new Error(`Exported index.html references missing ZIP entry: "${safeRel}"`);
+    }
+    referencedLocalAssets.push(safeRel);
+  }
+  return {
+    fileCount: entries.size,
+    entry: "index.html",
+    referencedLocalAssets,
+  };
+}
+
 /**
  * Exports ONLY cryptographically verified files declared in a sealed CAS artifact manifest
  * to a standard itch.io HTML5 ZIP (`index.html` at archive root, relative POSIX paths).
@@ -284,6 +333,9 @@ export async function exportSealedArtifactToZip(
   }
 
   const zipBuf = buildDeterministicZip(zipInputs);
+  // Immediately verify ZIP integrity & itch.io relative subpath compatibility before writing!
+  verifyItchHtml5Zip(zipBuf);
+
   const resolvedOut = path.resolve(outZipPath);
   const outDir = path.dirname(resolvedOut);
   await mkdir(outDir, { recursive: true });

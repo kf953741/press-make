@@ -39,6 +39,9 @@ importers:
         specifier: ^3.24.2
         version: 3.25.76
     devDependencies:
+      '@pressmake/workbench':
+        specifier: workspace:*
+        version: link:../workbench
       '@types/node':
         specifier: ^22.15.3
         version: 22.20.7
@@ -48,6 +51,22 @@ importers:
       electron-builder:
         specifier: 26.18.0
         version: 26.18.0(electron-builder-squirrel-windows@26.18.0)
+      esbuild:
+        specifier: ^0.25.0
+        version: 0.25.12
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+
+  apps/workbench:
+    dependencies:
+      '@pressmake/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.3
+        version: 22.20.7
       esbuild:
         specifier: ^0.25.0
         version: 0.25.12

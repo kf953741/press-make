@@ -9,6 +9,8 @@ export * from "./credentials.js";
 export * from "./rpc.js";
 export type {
   PreviewSessionInfo,
+  RevisionDiffSummary,
   SequencedStudioEvent,
   StudioProjectSnapshot,
+  StudioRollbackResult,
 } from "./host.js";

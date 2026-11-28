@@ -1,0 +1,20 @@
+{
+  "name": "@pressmake/workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Press Make Quiet Workbench UI renderer (zero-framework TypeScript + esbuild)",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@pressmake/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
+  }
+}

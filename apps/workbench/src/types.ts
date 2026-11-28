@@ -1,0 +1,239 @@
+import type {
+  AssetsManifest,
+  GameConfig,
+  PlaytestEvidence,
+  ProjectMeta,
+  ProjectPointers,
+  RevisionRecord,
+} from "@pressmake/protocol";
+
+export type WorkbenchTheme = "dark" | "light";
+export type WorkbenchTab = "game" | "tuning" | "assets" | "diff";
+
+export interface DesktopInfo {
+  appVersion: string;
+  electronVersion: string;
+  chromiumVersion: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  isPackaged: boolean;
+  workbenchOrigin: string;
+  managedProjectsRoot: string;
+  encryptionAvailable: boolean;
+}
+
+export interface ManagedProjectSummary {
+  projectId: string;
+  name: string;
+  engineId: string;
+  skeletonId: string;
+  workspaceDir: string;
+  updatedAt: string;
+}
+
+export interface PreviewSessionInfo {
+  projectSessionId: string;
+  baseUrl: string;
+  origin: string;
+  revision: number | null;
+  isPrebuiltSample: boolean;
+  artifactDigestHex: string;
+  artifactDigestLabel: string;
+  bridgeNonce: string;
+  frameAncestorsOrigin: string;
+  seed: number;
+  sceneId: string;
+}
+
+export interface ActiveTurnState {
+  attemptId: string;
+  commandId: string;
+  kind: string;
+  phase: "starting" | "running" | "building" | "playtesting" | "committing" | "syncing";
+  startedAt: string;
+  sqlCommitted: boolean;
+  cancellable: boolean;
+}
+
+export interface StudioProjectSnapshot {
+  projectSessionId: string;
+  project: ProjectMeta;
+  workspaceDir: string;
+  pointers: ProjectPointers;
+  bootstrapState: "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
+  busyByOtherProcess: boolean;
+  needsRepair: boolean;
+  repairReason?: string;
+  activeTurn: ActiveTurnState | null;
+  revisions: RevisionRecord[];
+  config: GameConfig | null;
+  assetsManifest: AssetsManifest | null;
+  preview: PreviewSessionInfo | null;
+}
+
+export interface TurnExecutionResult {
+  attemptId: string;
+  commandId: string;
+  committed: boolean;
+  cancelled?: boolean;
+  revision?: RevisionRecord;
+  evidence?: PlaytestEvidence;
+  errorMessage?: string;
+  rollbackTimingMs?: {
+    sqlCommitMs: number;
+    totalMs: number;
+  };
+}
+
+export interface RevisionEvidenceResponse {
+  revision: RevisionRecord;
+  evidence: PlaytestEvidence;
+  frames: Array<{ name: string; dataUrl: string }>;
+}
+
+export interface RevisionDiffSummary {
+  revision: RevisionRecord;
+  previousRevision: RevisionRecord | null;
+  configValues: Record<string, number | boolean>;
+  previousConfigValues: Record<string, number | boolean> | null;
+  assetSlots: Array<{
+    slotId: string;
+    label: string;
+    adoptedPath: string;
+    adoptedHash: string;
+    source: string;
+  }>;
+  previousAssetSlots: Array<{
+    slotId: string;
+    label: string;
+    adoptedPath: string;
+    adoptedHash: string;
+    source: string;
+  }> | null;
+}
+
+export interface SequencedStudioEvent {
+  seq: number;
+  projectId: string | null;
+  projectSessionId: string | null;
+  attemptId?: string;
+  timestamp: string;
+  event: Record<string, unknown>;
+}
+
+export interface ProjectedStageObject {
+  objectId: string;
+  label: string;
+  kind: "player" | "ring" | "island" | "lighthouse" | "hazard" | "zone";
+  worldX: number;
+  worldY: number;
+  screenBounds: { x: number; y: number; w: number; h: number };
+}
+
+export interface StageProjectionSnapshot {
+  sceneId: string;
+  seed: number;
+  phase: string;
+  tick: number;
+  score: number;
+  ringsPassed: number;
+  totalRings: number;
+  hull: number;
+  maxHull: number;
+  boostCharge: number;
+  selectedObjectId: string | null;
+  viewport: { cssWidth: number; cssHeight: number; dpr: number };
+  objects: ProjectedStageObject[];
+}
+
+export interface PressMakeDesktopBridge {
+  getDesktopInfo(): Promise<DesktopInfo>;
+  getHostStatus(): Promise<Record<string, unknown>>;
+  getProjectState(): Promise<StudioProjectSnapshot>;
+  createManagedProject(req?: {
+    name?: string;
+    skeletonId?: string;
+    autoBootstrapV1?: boolean;
+  }): Promise<StudioProjectSnapshot>;
+  openProject(req: {
+    projectDir: string;
+    autoBootstrapV1?: boolean;
+  }): Promise<StudioProjectSnapshot>;
+  closeProject(): Promise<{ ok: boolean }>;
+  ensureV1Bootstrapped(req: {
+    projectId: string;
+    projectSessionId?: string;
+  }): Promise<TurnExecutionResult>;
+  startPreview(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision?: number;
+    seed?: number;
+    sceneId?: string;
+  }): Promise<PreviewSessionInfo>;
+  stopPreview(): Promise<{ ok: boolean }>;
+  submitTuningSave(req: {
+    projectId: string;
+    projectSessionId?: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    tuningPatch: Record<string, number | boolean>;
+    prompt?: string;
+  }): Promise<TurnExecutionResult>;
+  submitRollback(req: {
+    projectId: string;
+    projectSessionId?: string;
+    targetRevision: number;
+    expectedRevision: number;
+    expectedCasVersion: number;
+  }): Promise<TurnExecutionResult>;
+  importAndAdoptLocalAsset(req: {
+    projectId: string;
+    projectSessionId?: string;
+    slotId: string;
+    sourceFilePath: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+  }): Promise<TurnExecutionResult>;
+  cancelActiveTurn(): Promise<{ cancelled: boolean; reason?: string }>;
+  getRevisionEvidence(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision: number;
+  }): Promise<RevisionEvidenceResponse>;
+  getRevisionSummary(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision: number;
+  }): Promise<RevisionDiffSummary>;
+  exportRevisionZip(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision: number;
+    outZipPath: string;
+  }): Promise<{
+    outZipPath: string;
+    fileCount: number;
+    zipBytes: number;
+    artifactDigestLabel: string;
+  }>;
+  listManagedProjects(): Promise<ManagedProjectSummary[]>;
+  setWindowTheme(req: { theme: WorkbenchTheme }): Promise<{ ok: boolean; theme: WorkbenchTheme }>;
+  captureStageFrame(req: {
+    rect: { x: number; y: number; width: number; height: number };
+  }): Promise<{ dataUrl: string | null }>;
+  pickProjectDirectory(): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  pickLocalImage(): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  pickExportZipPath(
+    defaultFileName?: string,
+  ): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  onStudioEvent(callback: (ev: SequencedStudioEvent) => void): () => void;
+}
+
+declare global {
+  interface Window {
+    pressmakeDesktop: PressMakeDesktopBridge;
+    __PM_WORKBENCH_TEST__?: Record<string, unknown>;
+  }
+}

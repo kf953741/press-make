@@ -27,6 +27,8 @@ export interface SealedArtifactServerOptions {
   mode?: "playtest" | "desktop-preview";
   /** Exact Workbench origin allowed to frame the entry HTML in `"desktop-preview"` mode (e.g. `pressmake://workbench`). */
   frameAncestorsOrigin?: string;
+  /** Per-mount random nonce served strictly on same-origin `/__pm_bridge_nonce` in `desktop-preview` mode only. */
+  bridgeNonce?: string;
   signal?: AbortSignal;
 }
 
@@ -74,12 +76,23 @@ export async function startSealedArtifactServer(
   signal?.throwIfAborted();
   const mode = options?.mode ?? "playtest";
   let entryDocumentCsp = STRICT_OFFLINE_CSP;
+  let bridgeMetaBody: Buffer | null = null;
   if (mode === "desktop-preview") {
     if (!options?.frameAncestorsOrigin) {
       throw new Error('desktop-preview mode requires an explicit "frameAncestorsOrigin"');
     }
     const safeOrigin = validateExactFrameAncestorsOrigin(options.frameAncestorsOrigin);
     entryDocumentCsp = `${BASE_CSP_NO_FRAME_ANCESTORS}; frame-ancestors ${safeOrigin}`;
+    if (options.bridgeNonce && options.bridgeNonce.length >= 16) {
+      bridgeMetaBody = Buffer.from(
+        JSON.stringify({
+          protocolVersion: 1,
+          nonce: options.bridgeNonce,
+          parentOrigin: safeOrigin,
+        }),
+        "utf8",
+      );
+    }
   }
 
   const verified = await verifyBuiltArtifactOnDisk(artifact, signal);
@@ -158,6 +171,19 @@ export async function startSealedArtifactServer(
           "content-security-policy": STRICT_OFFLINE_CSP,
         });
         res.end("Bad Request");
+        return;
+      }
+
+      if (pathname === "/__pm_bridge_nonce" && mode === "desktop-preview" && bridgeMetaBody) {
+        const headers: Record<string, string> = {
+          ...profileHeaders,
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(bridgeMetaBody.byteLength),
+          "cache-control": "no-store",
+          "content-security-policy": STRICT_OFFLINE_CSP,
+        };
+        res.writeHead(200, headers);
+        res.end(method === "HEAD" ? undefined : bridgeMetaBody);
         return;
       }
 

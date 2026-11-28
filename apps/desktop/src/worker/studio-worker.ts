@@ -217,6 +217,10 @@ function attachStudioHost(
         return host.getRevisionEvidence(
           req.params as Parameters<StudioHost["getRevisionEvidence"]>[0],
         );
+      case "getRevisionSummary":
+        return host.getRevisionSummary(
+          req.params as Parameters<StudioHost["getRevisionSummary"]>[0],
+        );
       case "exportRevisionZip":
         return host.exportRevisionZip(req.params as Parameters<StudioHost["exportRevisionZip"]>[0]);
       case "auditEnvironment":

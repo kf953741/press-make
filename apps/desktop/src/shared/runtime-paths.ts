@@ -71,10 +71,14 @@ export function resolveDesktopRuntimePaths(opts?: {
   // Monorepo dev layout (`apps/desktop`)
   const repoRoot = path.resolve(appRootDir, "../..");
   const phaserPkgRoot = path.join(repoRoot, "packages", "engines", "phaser-2d");
+  const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
+  const rendererDir = existsSync(path.join(workbenchDistDir, "index.html"))
+    ? workbenchDistDir
+    : path.join(appRootDir, "renderer");
   return {
     isPackaged: false,
     appRootDir,
-    rendererDir: path.join(appRootDir, "renderer"),
+    rendererDir,
     preloadPath: path.join(appRootDir, "dist", "preload", "index.cjs"),
     workerEntryPath: path.join(appRootDir, "dist", "worker", "studio-worker.js"),
     ...(process.platform === "win32" ? {

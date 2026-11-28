@@ -914,8 +914,42 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
         });
         expect(swRes.status).toBe(403);
         expect(srv.getBlockedEgress().some((m) => /ServiceWorker/i.test(m))).toBe(true);
+        // Playtest mode MUST NOT expose `/__pm_bridge_nonce`
+        const playtestNonceRes = await fetch(`${srv.baseUrl}/__pm_bridge_nonce`);
+        expect(playtestNonceRes.status).toBe(404);
       } finally {
         await srv.close();
+      }
+
+      // Desktop preview mode with valid bridgeNonce MUST expose `/__pm_bridge_nonce` with no-store & zero CORS!
+      const testNonce = "0123456789abcdef0123456789abcdef";
+      const previewSrv = await startSealedArtifactServer(
+        {
+          manifest: hashed.canonicalManifest,
+          artifactDigestHex: hashed.artifactDigestHex,
+          artifactDigestLabel: hashed.artifactDigestLabel,
+          outDir: tmpDir,
+          durationMs: 1,
+          warnings: [],
+        },
+        {
+          mode: "desktop-preview",
+          frameAncestorsOrigin: "pressmake://workbench",
+          bridgeNonce: testNonce,
+        },
+      );
+      try {
+        const nonceRes = await fetch(`${previewSrv.baseUrl}/__pm_bridge_nonce`);
+        expect(nonceRes.status).toBe(200);
+        expect(nonceRes.headers.get("cache-control")).toBe("no-store");
+        expect(nonceRes.headers.get("access-control-allow-origin")).toBeNull();
+        expect(await nonceRes.json()).toEqual({
+          protocolVersion: 1,
+          nonce: testNonce,
+          parentOrigin: "pressmake://workbench",
+        });
+      } finally {
+        await previewSrv.close();
       }
     } finally {
       await rm(tmpDir, { recursive: true, force: true });

@@ -147,8 +147,12 @@ await cp(subPkgDir, path.join(workerStageDir, "node_modules", subPkgName), {
   dereference: true,
 });
 
-// 2. Copy static Workbench renderer
-await cp(path.join(desktopDir, "renderer"), path.join(stageDir, "renderer"), {
+// 2. Copy static Quiet Workbench renderer (`apps/workbench/dist`)
+const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
+if (!existsSync(path.join(workbenchDistDir, "index.html"))) {
+  throw new Error(`Missing built Quiet Workbench renderer at ${workbenchDistDir}; run pnpm build first`);
+}
+await cp(workbenchDistDir, path.join(stageDir, "renderer"), {
   recursive: true,
   dereference: true,
 });

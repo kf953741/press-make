@@ -9,6 +9,12 @@ import {
   type CoveLevelData,
   type SunlitTuningValues,
 } from "../templates/sunlit-cove/src/game/sim.js";
+import {
+  hitTestProjectedObjects,
+  isLocalPreviewBridgeHost,
+  sanitizeWhitelistedTuningPatch,
+  validateBridgeHandshake,
+} from "../templates/sunlit-cove/src/game/previewBridge.js";
 
 describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained build, sim.ts propagation & deterministic sim", () => {
   let tmpRoot: string;
@@ -122,5 +128,113 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(simA.state.hull).toBe(3);
     expect(simA.state.passedRingIds).toEqual([]);
     expect(simA.state.player.y).toBe(level.spawn.y);
+  });
+
+  it("enforces dormant preview bridge security guards, whitelisted tuning clamping, and DPI-independent object picking", () => {
+    expect(isLocalPreviewBridgeHost("127.0.0.1")).toBe(true);
+    expect(isLocalPreviewBridgeHost("localhost")).toBe(true);
+    expect(isLocalPreviewBridgeHost("[::1]")).toBe(true);
+    expect(isLocalPreviewBridgeHost("html-classic.itch.zone")).toBe(false);
+    expect(isLocalPreviewBridgeHost("127.0.0.1.evil.test")).toBe(false);
+
+    const meta = {
+      protocolVersion: 1 as const,
+      nonce: "deadbeef0123456789abcdef01234567",
+      parentOrigin: "pressmake://workbench",
+    };
+    const validMsg = { type: "pm:bridge:connect", protocolVersion: 1, nonce: meta.nonce };
+    expect(
+      validateBridgeHandshake({
+        meta,
+        origin: "pressmake://workbench",
+        sourceMatchesParent: true,
+        data: validMsg,
+        portsCount: 1,
+      }),
+    ).toBe(true);
+    // Reject wrong origin, wrong nonce, non-parent source, missing port, wrong protocol version
+    expect(
+      validateBridgeHandshake({
+        meta,
+        origin: "https://evil.example",
+        sourceMatchesParent: true,
+        data: validMsg,
+        portsCount: 1,
+      }),
+    ).toBe(false);
+    expect(
+      validateBridgeHandshake({
+        meta,
+        origin: "pressmake://workbench",
+        sourceMatchesParent: true,
+        data: { ...validMsg, nonce: "00000000000000000000000000000000" },
+        portsCount: 1,
+      }),
+    ).toBe(false);
+    expect(
+      validateBridgeHandshake({
+        meta,
+        origin: "pressmake://workbench",
+        sourceMatchesParent: false,
+        data: validMsg,
+        portsCount: 1,
+      }),
+    ).toBe(false);
+    expect(
+      validateBridgeHandshake({
+        meta,
+        origin: "pressmake://workbench",
+        sourceMatchesParent: true,
+        data: validMsg,
+        portsCount: 0,
+      }),
+    ).toBe(false);
+
+    const specs = [
+      { key: "turnRate", type: "number" as const, min: 1.8, max: 4.8 },
+      { key: "boostMultiplier", type: "number" as const, min: 1.25, max: 2.2 },
+      { key: "reducedMotion", type: "boolean" as const },
+    ];
+    const clean = sanitizeWhitelistedTuningPatch(
+      {
+        turnRate: 99,
+        boostMultiplier: 0.2,
+        reducedMotion: true,
+        score: 999999,
+        __proto__: { polluted: true },
+      },
+      specs,
+    );
+    expect(clean).toEqual({
+      turnRate: 4.8,
+      boostMultiplier: 1.25,
+      reducedMotion: true,
+    });
+
+    const hit = hitTestProjectedObjects(
+      [
+        {
+          objectId: "headwind-zone",
+          label: "逆风带",
+          kind: "zone",
+          worldX: 500,
+          worldY: 500,
+          screenBounds: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
+        },
+        {
+          objectId: "hero-sailboat",
+          label: "主角帆船",
+          kind: "player",
+          worldX: 500,
+          worldY: 500,
+          screenBounds: { x: 0.47, y: 0.68, w: 0.06, h: 0.09 },
+        },
+      ],
+      0.5,
+      0.72,
+    );
+    expect(hit?.objectId).toBe("hero-sailboat");
+    expect(hitTestProjectedObjects([], 0.5, 0.5)).toBeNull();
+    expect(hitTestProjectedObjects([], 1.2, 0.5)).toBeNull();
   });
 });

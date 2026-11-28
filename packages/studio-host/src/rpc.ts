@@ -91,6 +91,14 @@ export const GetRevisionEvidenceRequestSchema = z
   .strict();
 export type GetRevisionEvidenceRequest = z.infer<typeof GetRevisionEvidenceRequestSchema>;
 
+export const GetRevisionSummaryRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+  })
+  .strict();
+export type GetRevisionSummaryRequest = z.infer<typeof GetRevisionSummaryRequestSchema>;
+
 export const ExportRevisionZipRequestSchema = z
   .object({
     ...ProjectSessionFields,

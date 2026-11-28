@@ -13,8 +13,10 @@ import { LocalCasStore, type PlaytestExecutor } from "@pressmake/core";
 import {
   EncryptedFileSecretStore,
   StudioHost,
+  buildDeterministicZip,
   buildMinimalChildEnv,
   extractZipEntries,
+  verifyItchHtml5Zip,
   type SecretCipherBackend,
 } from "./index.js";
 
@@ -761,5 +763,107 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     await expect(
       host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
     ).rejects.toThrow(/Symlink\/junction forbidden/i);
+  }, 60_000);
+
+  it("supports M1 instant draft preview, warm rollback <100ms timing, revision diff summaries, and itch.io ZIP subpath verification", async () => {
+    const dir = path.join(tmpRoot, "m1-host-proj");
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    try {
+      const snap = await host.createProject({
+        targetDir: dir,
+        name: "M1 Draft Cove",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      expect(snap.pointers.previewRev).toBeNull();
+
+      // 1. Instant draft preview works BEFORE v1 is bootstrapped and serves `/__pm_bridge_nonce`
+      const draftPreview = await host.startPreview({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      expect(draftPreview.revision).toBeNull();
+      expect(draftPreview.isPrebuiltSample).toBe(true);
+      expect(draftPreview.bridgeNonce.length).toBeGreaterThanOrEqual(32);
+      const nonceResp = await fetch(`${draftPreview.baseUrl}/__pm_bridge_nonce`);
+      expect(nonceResp.status).toBe(200);
+      expect(await nonceResp.json()).toEqual({
+        protocolVersion: 1,
+        nonce: draftPreview.bridgeNonce,
+        parentOrigin: "pressmake://workbench",
+      });
+
+      // 2. Bootstrap v1 -> tuning save v2 -> diff summary v2 vs v1
+      const v1 = await host.ensureV1Bootstrapped({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+      });
+      expect(v1?.committed).toBe(true);
+      const st1 = await host.getProjectState();
+      const v2 = await host.submitTuningSave({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+        expectedRevision: 1,
+        expectedCasVersion: st1.pointers.casVersion,
+        tuningPatch: { turnRate: 4.3, boostMultiplier: 2.0 },
+      });
+      expect(v2.committed).toBe(true);
+
+      const diffV2 = await host.getRevisionSummary({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+        revision: 2,
+      });
+      expect(diffV2.previousRevision?.revision).toBe(1);
+      expect(diffV2.configValues.turnRate).toBe(4.3);
+      expect(diffV2.previousConfigValues?.turnRate).toBe(3.1);
+      expect(diffV2.assetSlots.length).toBeGreaterThanOrEqual(2);
+
+      // 3. Warm rollback timing (<100ms SQL commit gate)
+      const st2 = await host.getProjectState();
+      const rb = await host.submitRollback({
+        projectId: st2.project.projectId,
+        projectSessionId: st2.projectSessionId,
+        targetRevision: 1,
+        expectedRevision: 2,
+        expectedCasVersion: st2.pointers.casVersion,
+      });
+      expect(rb.committed).toBe(true);
+      expect(rb.rollbackTimingMs).toBeDefined();
+      expect(rb.rollbackTimingMs!.sqlCommitMs).toBeLessThan(100);
+      expect(rb.rollbackTimingMs!.totalMs).toBeGreaterThanOrEqual(rb.rollbackTimingMs!.sqlCommitMs);
+
+      // 4. Valid exported ZIP passes itch.io relative-path verification; broken ZIPs are rejected
+      const outZip = path.join(tmpRoot, "m1-export.zip");
+      await host.exportRevisionZip({
+        projectId: st2.project.projectId,
+        projectSessionId: st2.projectSessionId,
+        revision: 2,
+        outZipPath: outZip,
+      });
+      const validCheck = verifyItchHtml5Zip(await readFile(outZip));
+      expect(validCheck.entry).toBe("index.html");
+      expect(validCheck.referencedLocalAssets).toContain("assets/main.js");
+
+      const rootAbsZip = buildDeterministicZip([
+        {
+          path: "index.html",
+          data: Buffer.from('<!doctype html><script src="/assets/main.js"></script>', "utf8"),
+        },
+        { path: "assets/main.js", data: Buffer.from("console.log(1);", "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(rootAbsZip)).toThrow(/root-absolute/i);
+
+      const externalZip = buildDeterministicZip([
+        {
+          path: "index.html",
+          data: Buffer.from('<!doctype html><script src="https://cdn.example/a.js"></script>', "utf8"),
+        },
+      ]);
+      expect(() => verifyItchHtml5Zip(externalZip)).toThrow(/external reference/i);
+    } finally {
+      await host.closeProject();
+    }
   }, 60_000);
 });

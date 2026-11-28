@@ -46,7 +46,11 @@ export const IPC_CHANNELS = {
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
   cancelActiveTurn: "pressmake:cancelActiveTurn",
   getRevisionEvidence: "pressmake:getRevisionEvidence",
+  getRevisionSummary: "pressmake:getRevisionSummary",
   exportRevisionZip: "pressmake:exportRevisionZip",
+  listManagedProjects: "pressmake:listManagedProjects",
+  setWindowTheme: "pressmake:setWindowTheme",
+  captureStageFrame: "pressmake:captureStageFrame",
   listConfiguredProviders: "pressmake:listConfiguredProviders",
   setProviderSecret: "pressmake:setProviderSecret",
   deleteProviderSecret: "pressmake:deleteProviderSecret",
@@ -55,6 +59,36 @@ export const IPC_CHANNELS = {
   pickExportZipPath: "pressmake:dialog:pickExportZipPath",
   studioEventPush: "pressmake:event",
 } as const;
+
+export const SetWindowThemeRequestSchema = z
+  .object({
+    theme: z.enum(["dark", "light"]),
+  })
+  .strict();
+export type SetWindowThemeRequest = z.infer<typeof SetWindowThemeRequestSchema>;
+
+export const CaptureStageFrameRequestSchema = z
+  .object({
+    rect: z
+      .object({
+        x: z.number().finite().min(0),
+        y: z.number().finite().min(0),
+        width: z.number().finite().positive().max(8192),
+        height: z.number().finite().positive().max(8192),
+      })
+      .strict(),
+  })
+  .strict();
+export type CaptureStageFrameRequest = z.infer<typeof CaptureStageFrameRequestSchema>;
+
+export interface ManagedProjectSummary {
+  projectId: string;
+  name: string;
+  engineId: string;
+  skeletonId: string;
+  workspaceDir: string;
+  updatedAt: string;
+}
 
 export const CreateManagedProjectRequestSchema = z
   .object({
@@ -116,6 +150,7 @@ export interface MainToWorkerRpcRequest {
     | "importAndAdoptLocalAsset"
     | "cancelActiveTurn"
     | "getRevisionEvidence"
+    | "getRevisionSummary"
     | "exportRevisionZip"
     | "auditEnvironment";
   params?: unknown;

@@ -8,9 +8,11 @@ import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } fr
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
   extractZipEntries,
+  verifyItchHtml5Zip,
   type PreviewSessionInfo,
   type SecretStore,
   type StudioProjectSnapshot,
+  type StudioRollbackResult,
 } from "@pressmake/studio-host/main";
 import { decodeStandardPngRgba, startSealedArtifactServer } from "@pressmake/playtest/kernel";
 import type { TurnExecutionResult } from "@pressmake/core";
@@ -196,8 +198,8 @@ function createWorkbenchWindow(params: {
         ? {
             titleBarStyle: "hidden" as const,
             titleBarOverlay: {
-              color: "#15171c",
-              symbolColor: "#e6e8ec",
+              color: "#121212",
+              symbolColor: "#ECECEC",
               height: 38,
             },
           }
@@ -210,7 +212,7 @@ function createWorkbenchWindow(params: {
     minHeight: 620,
     show: params.showWindow,
     title: "Press Make",
-    backgroundColor: "#15171c",
+    backgroundColor: "#121212",
     ...platformChrome,
     webPreferences: {
       preload: params.preloadPath,
@@ -421,10 +423,53 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(rendererProbe),
     );
 
-    // 4. Zero-key managed Sunlit Cove creation + v1 bootstrap via REAL ElectronPlaytestRunner!
+    // 3b. M1 Quiet Workbench UI chrome + dark/warm-light native theme toggle
+    const uiThemeProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+      const api = window.__PM_WORKBENCH_TEST__;
+      if (!api) return { ok: false, reason: "missing_workbench_hook" };
+      const initial = api.getState();
+      await api.setTheme("light");
+      const lightTheme = api.getState().theme;
+      await api.setTheme("dark");
+      const darkTheme = api.getState().theme;
+      return {
+        ok: Boolean(document.getElementById("quick-turnRate") && document.getElementById("quick-boostMultiplier")),
+        iframeCount: initial.iframeCount,
+        lightTheme,
+        darkTheme,
+      };
+    })()`)) as { ok: boolean; iframeCount: number; lightTheme: string; darkTheme: string };
+    record(
+      "quiet_workbench_ui_and_theme_switch",
+      uiThemeProbe.ok &&
+        uiThemeProbe.iframeCount === 1 &&
+        uiThemeProbe.lightTheme === "light" &&
+        uiThemeProbe.darkTheme === "dark",
+      JSON.stringify(uiThemeProbe),
+    );
+
+    // 4. Zero-key managed Sunlit Cove creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
     const createdSnap = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: "Smoke Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
+    const draftPreview = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)}, projectSessionId: ${JSON.stringify(createdSnap.projectSessionId)} })`,
+    )) as PreviewSessionInfo;
+    const draftNonceResp = await fetch(`${draftPreview.baseUrl}/__pm_bridge_nonce`);
+    const draftNonceJson = draftNonceResp.ok
+      ? ((await draftNonceResp.json()) as { protocolVersion?: number; nonce?: string; parentOrigin?: string })
+      : null;
+    record(
+      "instant_draft_preview_before_v1",
+      draftPreview.revision === null &&
+        draftPreview.isPrebuiltSample === true &&
+        draftPreview.bridgeNonce.length >= 16 &&
+        draftNonceJson?.protocolVersion === 1 &&
+        draftNonceJson?.nonce === draftPreview.bridgeNonce &&
+        draftNonceJson?.parentOrigin === WORKBENCH_ORIGIN,
+      `rev=${String(draftPreview.revision)}, sample=${draftPreview.isPrebuiltSample}, nonceOk=${draftNonceJson?.nonce === draftPreview.bridgeNonce}`,
+    );
+
     const projectDb = new DatabaseSync(path.join(createdSnap.workspaceDir, ".pressmake", "ledger.sqlite"), {
       readOnly: true,
     });
@@ -512,7 +557,83 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(subframeProbe),
     );
 
-    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, fast rollback v2 -> v1, required+matching projectId guard, and itch.io ZIP export!
+    // 5b. M1 MessageChannel + Nonce security (wrong-nonce rejected, valid handshake connects, live tuning + real Click-to-Select!)
+    const bridgeProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+      const iframe = document.getElementById("stage-frame");
+      const preview = ${JSON.stringify(preview)};
+      // Load with ?pm_bridge=1 and first send a WRONG nonce to verify strict rejection
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Bridge iframe load timeout")), 15000);
+        iframe.onload = () => {
+          iframe.onload = null;
+          clearTimeout(timer);
+          resolve(true);
+        };
+        iframe.src = preview.baseUrl + "/?seed=" + preview.seed + "&scene=" + encodeURIComponent(preview.sceneId) + "&pm_bridge=1";
+      });
+      await new Promise((r) => setTimeout(r, 220));
+      const wrongNonceRejected = await new Promise((resolve) => {
+        const ch = new MessageChannel();
+        let gotReady = false;
+        ch.port1.onmessage = () => { gotReady = true; };
+        ch.port1.start();
+        iframe.contentWindow.postMessage(
+          { type: "pm:bridge:connect", protocolVersion: 1, nonce: "wrong-nonce-00000000000000000000" },
+          preview.origin,
+          [ch.port2],
+        );
+        setTimeout(() => { ch.port1.close(); resolve(!gotReady); }, 280);
+      });
+
+      // Now mount cleanly via Workbench PreviewBridgeClient with the REAL nonce
+      const api = window.__PM_WORKBENCH_TEST__;
+      const mountRes = await api.mountPreview(preview, true);
+      const tuneRes = await api.tuneLive({ turnRate: 4.3, boostMultiplier: 2.05 });
+      let boat = null;
+      for (let i = 0; i < 20; i++) {
+        const proj = api.getLastProjection();
+        const found = proj?.objects?.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
+        if (found) {
+          boat = found;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const picked = boat?.screenBounds
+        ? await api.pickAtNormalized(boat.screenBounds.x + boat.screenBounds.w / 2, boat.screenBounds.y + boat.screenBounds.h / 2)
+        : null;
+      return {
+        wrongNonceRejected,
+        bridgeMode: mountRes?.bridge?.mode ?? "unknown",
+        appliedKeys: tuneRes?.appliedKeys ?? [],
+        tunedTurnRate: tuneRes?.tuning?.turnRate ?? null,
+        tunedBoost: tuneRes?.tuning?.boostMultiplier ?? null,
+        pickedObjectId: picked?.objectId ?? null,
+        iframeCount: document.querySelectorAll("iframe").length,
+      };
+    })()`)) as {
+      wrongNonceRejected: boolean;
+      bridgeMode: string;
+      appliedKeys: string[];
+      tunedTurnRate: number | null;
+      tunedBoost: number | null;
+      pickedObjectId: string | null;
+      iframeCount: number;
+    };
+    record(
+      "messagechannel_bridge_live_tune_and_click_to_select",
+      bridgeProbe.wrongNonceRejected &&
+        bridgeProbe.bridgeMode === "connected" &&
+        bridgeProbe.appliedKeys.includes("turnRate") &&
+        bridgeProbe.appliedKeys.includes("boostMultiplier") &&
+        bridgeProbe.tunedTurnRate === 4.3 &&
+        bridgeProbe.tunedBoost === 2.05 &&
+        bridgeProbe.pickedObjectId === "hero-sailboat" &&
+        bridgeProbe.iframeCount === 1,
+      JSON.stringify(bridgeProbe),
+    );
+
+    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, single-stage A/B swap, warm rollback (<100ms SQL), and itch.io ZIP export!
     const missingProjectBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
       try {
         await window.pressmakeDesktop.submitTuningSave({
@@ -551,6 +672,58 @@ async function runPackagedSmokeVerification(params: {
     const stateAfterV2 = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getProjectState()`,
     )) as StudioProjectSnapshot;
+
+    // 6b. M1 Single-Stage, Single-Iframe A/B compare (v1 <-> v2 with identical seed & sceneId)
+    const abSwapProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+      const api = window.__PM_WORKBENCH_TEST__;
+      const pA = await window.pressmakeDesktop.startPreview({
+        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
+        projectSessionId: ${JSON.stringify(stateAfterV2.projectSessionId)},
+        revision: 1,
+        seed: 42,
+        sceneId: "cove-main",
+      });
+      const mA = await api.swapAb(pA);
+      const countA = document.querySelectorAll("iframe").length;
+      const pB = await window.pressmakeDesktop.startPreview({
+        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
+        projectSessionId: ${JSON.stringify(stateAfterV2.projectSessionId)},
+        revision: 2,
+        seed: 42,
+        sceneId: "cove-main",
+      });
+      const mB = await api.swapAb(pB);
+      const countB = document.querySelectorAll("iframe").length;
+      return {
+        revA: pA.revision,
+        revB: pB.revision,
+        seedMatch: pA.seed === 42 && pB.seed === 42 && pA.sceneId === "cove-main" && pB.sceneId === "cove-main",
+        modeA: mA?.bridge?.mode,
+        modeB: mB?.bridge?.mode,
+        countA,
+        countB,
+      };
+    })()`)) as {
+      revA: number | null;
+      revB: number | null;
+      seedMatch: boolean;
+      modeA: string;
+      modeB: string;
+      countA: number;
+      countB: number;
+    };
+    record(
+      "single_stage_single_iframe_ab_compare",
+      abSwapProbe.revA === 1 &&
+        abSwapProbe.revB === 2 &&
+        abSwapProbe.seedMatch &&
+        abSwapProbe.modeA === "connected" &&
+        abSwapProbe.modeB === "connected" &&
+        abSwapProbe.countA === 1 &&
+        abSwapProbe.countB === 1,
+      JSON.stringify(abSwapProbe),
+    );
+
     const rbStart = Date.now();
     const rbRes = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.submitRollback({
@@ -559,7 +732,7 @@ async function runPackagedSmokeVerification(params: {
         expectedRevision: 2,
         expectedCasVersion: ${stateAfterV2.pointers.casVersion}
       })`,
-    )) as TurnExecutionResult;
+    )) as StudioRollbackResult;
     const rbElapsedMs = Date.now() - rbStart;
 
     const outZip = path.join(smokeTempRoot, "smoke-export.zip");
@@ -567,7 +740,9 @@ async function runPackagedSmokeVerification(params: {
     await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.exportRevisionZip({ projectId: ${JSON.stringify(stateAfterV2.project.projectId)}, revision: 2, outZipPath: ${JSON.stringify(outZip)} })`,
     );
-    const zipEntries = extractZipEntries(await readFile(outZip));
+    const outZipBuf = await readFile(outZip);
+    const zipEntries = extractZipEntries(outZipBuf);
+    const itchZipCheck = verifyItchHtml5Zip(outZipBuf);
     record(
       "tuning_rollback_and_zip_export",
       Boolean(
@@ -576,11 +751,89 @@ async function runPackagedSmokeVerification(params: {
           tuneRes.committed &&
           tuneRes.revision?.revision === 2 &&
           rbRes.committed &&
+          typeof rbRes.rollbackTimingMs?.sqlCommitMs === "number" &&
+          rbRes.rollbackTimingMs.sqlCommitMs < 100 &&
+          itchZipCheck.entry === "index.html" &&
+          itchZipCheck.referencedLocalAssets.includes("assets/main.js") &&
           zipEntries.has("index.html") &&
           zipEntries.has("assets/main.js"),
       ),
-      `missingProjectBlocked=${missingProjectBlocked}, wrongProjectBlocked=${wrongProjectBlocked}, v2=${tuneRes.revision?.revision}, rollbackMs=${rbElapsedMs}, zipFiles=${zipEntries.size}`,
+      `missingProjectBlocked=${missingProjectBlocked}, wrongProjectBlocked=${wrongProjectBlocked}, v2=${tuneRes.revision?.revision}, rollbackSqlMs=${rbRes.rollbackTimingMs?.sqlCommitMs}, rollbackTotalMs=${rbElapsedMs}, zipFiles=${zipEntries.size}, itchAssets=${itchZipCheck.referencedLocalAssets.join(",")}`,
     );
+
+    // 6c. M1 itch.io HTML5 ZIP live subpath (`/subpath/game/`) & iframe verification (ZERO 404s, bridge dormant!)
+    const itchSubpathDir = path.join(smokeTempRoot, "itch-unpacked", "subpath", "game");
+    for (const [entryName, entryData] of zipEntries.entries()) {
+      const dest = path.join(itchSubpathDir, entryName);
+      await mkdir(path.dirname(dest), { recursive: true });
+      await writeFile(dest, entryData);
+    }
+    const itchRootDir = path.join(smokeTempRoot, "itch-unpacked");
+    const itchNotFoundUrls: string[] = [];
+    let itchServedCount = 0;
+    const itchServer = createServer(async (req, res) => {
+      const reqPath = new URL(req.url || "/", "http://127.0.0.1").pathname;
+      if (reqPath === "/host.html") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body><iframe id="itch-frame" src="/subpath/game/index.html" style="width:960px;height:540px;border:0"></iframe></body></html>`);
+        return;
+      }
+      const rel = decodeURIComponent(reqPath).replace(/^\/+/, "");
+      const candidate = path.resolve(itchRootDir, rel);
+      if (!candidate.startsWith(itchRootDir + path.sep)) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      try {
+        const body = await readFile(candidate);
+        itchServedCount++;
+        res.writeHead(200, { "content-type": inferArtifactContentType(rel), "cache-control": "no-store" });
+        res.end(body);
+      } catch {
+        itchNotFoundUrls.push(reqPath);
+        res.writeHead(404);
+        res.end("Not Found");
+      }
+    });
+    await new Promise<void>((resolve) => itchServer.listen(0, "127.0.0.1", resolve));
+    const itchAddr = itchServer.address();
+    const itchPort = typeof itchAddr === "object" && itchAddr ? itchAddr.port : 0;
+    const itchWin = new BrowserWindow({
+      show: false,
+      width: 1024,
+      height: 640,
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+    });
+    try {
+      await itchWin.loadURL(`http://127.0.0.1:${itchPort}/host.html`);
+      await new Promise((r) => setTimeout(r, 500));
+      const itchChild = itchWin.webContents.mainFrame.frames.find((f) =>
+        f.url.includes("/subpath/game/index.html"),
+      );
+      const itchProbe = itchChild
+        ? ((await itchChild.executeJavaScript(`({
+            hasCanvas: Boolean(document.querySelector("canvas")),
+            hasHook: Boolean(window.__PRESSMAKE__),
+            path: window.location.pathname,
+          })`)) as { hasCanvas: boolean; hasHook: boolean; path: string })
+        : null;
+      record(
+        "itch_zip_subpath_iframe_live_boot",
+        Boolean(
+          itchProbe &&
+            itchProbe.hasCanvas &&
+            itchProbe.hasHook &&
+            itchProbe.path === "/subpath/game/index.html" &&
+            itchNotFoundUrls.length === 0 &&
+            itchServedCount >= 4,
+        ),
+        `probe=${JSON.stringify(itchProbe)}, served=${itchServedCount}, notFound=${JSON.stringify(itchNotFoundUrls)}`,
+      );
+    } finally {
+      if (!itchWin.isDestroyed()) itchWin.destroy();
+      await new Promise<void>((resolve) => itchServer.close(() => resolve()));
+    }
 
     // 7. Evidence frames readable via IPC data URLs (zero `file://`) AND all 8 PNGs decode cleanly with non-zero dimensions!
     const evPayload = (await params.win.webContents.executeJavaScript(
@@ -881,6 +1134,113 @@ async function runPackagedSmokeVerification(params: {
       subframeIpc.dispose();
       if (!subframeWin.isDestroyed()) subframeWin.destroy();
       await new Promise<void>((resolve) => subframeServer.close(() => resolve()));
+    }
+
+    // 12. M1 Legacy Stage 1 artifact backward compatibility (artifact WITHOUT `previewBridge.ts` renders cleanly & degrades bridge to "legacy")
+    const legacyDir = path.join(smokeTempRoot, "legacy-stage1-artifact");
+    await mkdir(path.join(legacyDir, "assets"), { recursive: true });
+    const legacyHtml = Buffer.from(
+      `<!doctype html><html><body><canvas width="320" height="240"></canvas><script src="./assets/main.js"></script></body></html>`,
+      "utf8",
+    );
+    const legacyJs = Buffer.from(
+      `window.__PRESSMAKE__={schemaVersion:1,getSnapshot:()=>({schemaVersion:1,phase:"playing",sceneId:"harbor",tick:1,seed:42,metrics:{score:0},recentEvents:[],objects:[]})};`,
+      "utf8",
+    );
+    await writeFile(path.join(legacyDir, "index.html"), legacyHtml);
+    await writeFile(path.join(legacyDir, "assets", "main.js"), legacyJs);
+    const legacyHashed = normalizeAndHashManifest({
+      schemaVersion: 1,
+      engineId: "phaser-2d",
+      entry: "index.html",
+      servingProfile: "standard-static",
+      files: [
+        {
+          path: "index.html",
+          bytes: legacyHtml.byteLength,
+          sha256Hex: sha256Hex(legacyHtml),
+          contentType: "text/html; charset=utf-8",
+        },
+        {
+          path: "assets/main.js",
+          bytes: legacyJs.byteLength,
+          sha256Hex: sha256Hex(legacyJs),
+          contentType: "text/javascript; charset=utf-8",
+        },
+      ],
+      totalBytes: legacyHtml.byteLength + legacyJs.byteLength,
+    });
+    const legacyNonce = "legacy0123456789abcdef0123456789";
+    const legacySrv = await startSealedArtifactServer(
+      {
+        manifest: legacyHashed.canonicalManifest,
+        artifactDigestHex: legacyHashed.artifactDigestHex,
+        artifactDigestLabel: legacyHashed.artifactDigestLabel,
+        outDir: legacyDir,
+        durationMs: 1,
+        warnings: [],
+      },
+      {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: WORKBENCH_ORIGIN,
+        bridgeNonce: legacyNonce,
+      },
+    );
+    const legacyOrigin = new URL(legacySrv.baseUrl).origin;
+    const legacySession = session.fromPartition("pm-smoke-legacy", { cache: false });
+    lockWorkbenchSession(legacySession, () => legacyOrigin);
+    registerWorkbenchProtocol(legacySession, params.rendererDir);
+    const legacyWin = new BrowserWindow({
+      show: false,
+      width: 960,
+      height: 600,
+      webPreferences: {
+        session: legacySession,
+        preload: params.preloadPath,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    try {
+      await legacyWin.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+      const legacyPreviewInfo: PreviewSessionInfo = {
+        projectSessionId: "legacy-session",
+        baseUrl: legacySrv.baseUrl,
+        origin: legacyOrigin,
+        revision: 1,
+        isPrebuiltSample: false,
+        artifactDigestHex: legacyHashed.artifactDigestHex,
+        artifactDigestLabel: legacyHashed.artifactDigestLabel,
+        bridgeNonce: legacyNonce,
+        frameAncestorsOrigin: WORKBENCH_ORIGIN,
+        seed: 42,
+        sceneId: "harbor",
+      };
+      const legacyMount = (await legacyWin.webContents.executeJavaScript(
+        `window.__PM_WORKBENCH_TEST__.mountPreview(${JSON.stringify(legacyPreviewInfo)}, true)`,
+      )) as { bridge?: { mode?: string }; mounted?: boolean };
+      const legacyFrame = legacyWin.webContents.mainFrame.frames.find((f) =>
+        f.url.startsWith(legacyOrigin),
+      );
+      const legacyInner = legacyFrame
+        ? ((await legacyFrame.executeJavaScript(
+            `({ hasCanvas: Boolean(document.querySelector("canvas")), hasHook: Boolean(window.__PRESSMAKE__) })`,
+          )) as { hasCanvas: boolean; hasHook: boolean })
+        : null;
+      record(
+        "legacy_stage1_artifact_compat",
+        Boolean(
+          legacyMount?.mounted &&
+            legacyMount?.bridge?.mode === "legacy" &&
+            legacyInner?.hasCanvas &&
+            legacyInner?.hasHook,
+        ),
+        `mount=${JSON.stringify(legacyMount)}, inner=${JSON.stringify(legacyInner)}`,
+      );
+    } finally {
+      if (!legacyWin.isDestroyed()) legacyWin.destroy();
+      await legacySrv.close();
     }
 
     const summary = {

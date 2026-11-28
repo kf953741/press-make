@@ -1,6 +1,7 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import {
   type AssetsManifest,
   type BuiltArtifact,
@@ -42,6 +43,7 @@ import {
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   GetRevisionEvidenceRequestSchema,
+  GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   OpenProjectRequestSchema,
   SetProviderSecretRequestSchema,
@@ -54,6 +56,7 @@ import {
   type EnsureV1BootstrappedRequest,
   type ExportRevisionZipRequest,
   type GetRevisionEvidenceRequest,
+  type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
   type OpenProjectRequest,
   type SetProviderSecretRequest,
@@ -138,7 +141,26 @@ export interface StudioHostOptions {
   secretStore?: SecretStore;
 }
 
-type OpenProjectSession = OpenedStudioProject & { projectSessionId: string };
+type OpenProjectSession = OpenedStudioProject & {
+  projectSessionId: string;
+  draftPreview?: { artifact: BuiltArtifact; outDir: string };
+};
+
+export interface StudioRollbackResult extends TurnExecutionResult {
+  rollbackTimingMs?: {
+    sqlCommitMs: number;
+    totalMs: number;
+  };
+}
+
+export interface RevisionDiffSummary {
+  revision: RevisionRecord;
+  previousRevision: RevisionRecord | null;
+  configValues: Record<string, number | boolean>;
+  previousConfigValues: Record<string, number | boolean> | null;
+  assetSlots: Array<{ slotId: string; label: string; adoptedPath: string; source: string; adoptedHash: string }>;
+  previousAssetSlots: Array<{ slotId: string; label: string; adoptedPath: string; source: string; adoptedHash: string }> | null;
+}
 
 interface PendingProjectWrite {
   ctx: OpenProjectSession;
@@ -434,6 +456,10 @@ export class StudioHost {
 
     await this.stopPreview();
     if (ctx) {
+      if (ctx.draftPreview) {
+        await rm(ctx.draftPreview.outDir, { recursive: true, force: true }).catch(() => {});
+        delete ctx.draftPreview;
+      }
       try {
         ctx.ledger.close();
       } finally {
@@ -588,18 +614,40 @@ export class StudioHost {
         artifact = this.prebuiltSampleArtifact;
         isPrebuiltSample = true;
       } else {
-        throw new Error(
-          "No verified revision available yet; wait for v1 bootstrap to finish or provide a prebuilt sample artifact",
-        );
+        // Instant M1 zero-wait first-run draft preview: compile current workspace once into an
+        // isolated staging dir (~300ms) so the creator plays Sunlit Cove immediately while
+        // v1 builds + dual-viewport Playtest completes in the background!
+        if (!ctx.draftPreview) {
+          const draftOutDir = path.join(
+            ctx.store.stagingDir,
+            `draft-preview-${ctx.projectSessionId.slice(0, 8)}-${Date.now().toString(36)}`,
+          );
+          await mkdir(draftOutDir, { recursive: true });
+          try {
+            const builtDraft = await ctx.engine.build(
+              ctx.canonicalWorkspaceDir,
+              draftOutDir,
+              { timeoutMs: 25_000, maxOutputBytes: 32 * 1024 * 1024 },
+            );
+            ctx.draftPreview = { artifact: builtDraft, outDir: draftOutDir };
+          } catch (err) {
+            await rm(draftOutDir, { recursive: true, force: true }).catch(() => {});
+            throw err;
+          }
+        }
+        artifact = ctx.draftPreview.artifact;
+        isPrebuiltSample = true;
       }
 
       this.assertNotClosing(ctx);
       await this.stopPreviewUnlocked();
       this.assertNotClosing(ctx);
 
+      const bridgeNonce = randomBytes(24).toString("hex");
       const server = await startSealedArtifactServer(artifact, {
         mode: "desktop-preview",
         frameAncestorsOrigin: req.frameAncestorsOrigin,
+        bridgeNonce,
       });
 
       // If another startPreview / stopPreview / closeProject superseded us while starting,
@@ -618,7 +666,7 @@ export class StudioHost {
         isPrebuiltSample,
         artifactDigestHex: artifact.artifactDigestHex,
         artifactDigestLabel: artifact.artifactDigestLabel,
-        bridgeNonce: randomBytes(24).toString("hex"),
+        bridgeNonce,
         frameAncestorsOrigin: req.frameAncestorsOrigin,
         seed: req.seed ?? profile.defaultSeed,
         sceneId: req.sceneId ?? profile.defaultSceneId,
@@ -677,7 +725,7 @@ export class StudioHost {
   async submitRollback(
     rawReq: SubmitRollbackRequest,
     turnOpts?: { turnToken?: string },
-  ): Promise<TurnExecutionResult> {
+  ): Promise<StudioRollbackResult> {
     const req = SubmitRollbackRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
@@ -689,11 +737,16 @@ export class StudioHost {
     if (!proj) throw new Error("Project missing from ledger");
 
     const turnToken = turnOpts?.turnToken;
-    return this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
+    const t0 = performance.now();
+    let sqlCommitMs = 0;
+    const res = await this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "rollback",
       turnToken,
       abortController,
+      onSqlCommitted: () => {
+        sqlCommitMs = Math.round((performance.now() - t0) * 100) / 100;
+      },
       command: {
         commandId: `studio-rb-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -706,6 +759,14 @@ export class StudioHost {
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       },
     }));
+    const totalMs = Math.round((performance.now() - t0) * 100) / 100;
+    return {
+      ...res,
+      rollbackTimingMs: {
+        sqlCommitMs: sqlCommitMs || totalMs,
+        totalMs,
+      },
+    };
   }
 
   async importAndAdoptLocalAsset(
@@ -887,6 +948,77 @@ export class StudioHost {
     return { revision: rev, evidence, resolvedFramePaths };
   }
 
+  async getRevisionSummary(rawReq: GetRevisionSummaryRequest): Promise<RevisionDiffSummary> {
+    const req = GetRevisionSummaryRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    const prevRev =
+      rev.parentRevision !== null
+        ? ctx.ledger.getRevision(ctx.project.projectId, rev.parentRevision)
+        : req.revision > 1
+          ? ctx.ledger.getRevision(ctx.project.projectId, req.revision - 1)
+          : null;
+
+    const readConfigAndAssets = async (sourceRev: string) => {
+      let configValues: Record<string, number | boolean> = {};
+      let assetSlots: RevisionDiffSummary["assetSlots"] = [];
+      try {
+        const rawCfg = await ctx.store.readSourceFile(sourceRev, "src/config.json");
+        if (rawCfg) {
+          const parsedCfg = JSON.parse(rawCfg) as { values?: Record<string, number | boolean> };
+          if (parsedCfg?.values && typeof parsedCfg.values === "object") {
+            configValues = parsedCfg.values;
+          }
+        }
+      } catch {
+        // Ignore if template layout differs
+      }
+      try {
+        const rawAssets = await ctx.store.readSourceFile(sourceRev, "src/assets.manifest.json");
+        if (rawAssets) {
+          const parsedAssets = JSON.parse(rawAssets) as {
+            slots?: Array<{
+              slotId: string;
+              label: string;
+              adoptedPath: string;
+              adoptedHash: string;
+              provenance?: { source?: string };
+            }>;
+          };
+          if (Array.isArray(parsedAssets?.slots)) {
+            assetSlots = parsedAssets.slots.map((s) => ({
+              slotId: s.slotId,
+              label: s.label,
+              adoptedPath: s.adoptedPath,
+              adoptedHash: s.adoptedHash,
+              source: s.provenance?.source ?? "procedural",
+            }));
+          }
+        }
+      } catch {
+        // Ignore if template layout differs
+      }
+      return { configValues, assetSlots };
+    };
+
+    const current = await readConfigAndAssets(rev.sourceRev);
+    const previous = prevRev ? await readConfigAndAssets(prevRev.sourceRev) : null;
+    this.assertNotClosing(ctx);
+    return {
+      revision: rev,
+      previousRevision: prevRev ?? null,
+      configValues: current.configValues,
+      previousConfigValues: previous ? previous.configValues : null,
+      assetSlots: current.assetSlots,
+      previousAssetSlots: previous ? previous.assetSlots : null,
+    };
+  }
+
   async exportRevisionZip(rawReq: ExportRevisionZipRequest): Promise<ExportArtifactZipResult> {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
@@ -923,6 +1055,7 @@ export class StudioHost {
     kind: TurnCommandKind;
     turnToken: string | undefined;
     abortController: AbortController;
+    onSqlCommitted?: () => void;
     command: Parameters<TurnOrchestrator["execute"]>[0];
   }): Promise<TurnExecutionResult> {
     const { ctx, abortController } = params;
@@ -974,6 +1107,7 @@ export class StudioHost {
           turnState.sqlCommitted = true;
           turnState.cancellable = false;
           turnState.phase = "syncing";
+          params.onSqlCommitted?.();
         }
       },
     });
