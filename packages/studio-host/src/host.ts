@@ -1,4 +1,4 @@
-import { constants as fsConstants, renameSync } from "node:fs";
+import { renameSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -37,7 +37,7 @@ import {
   extractEvidenceRetentionTopDir,
   generateCandidateAsset,
   importLocalCandidateAsset,
-  inspectGlbFile,
+  inspectGlbInWorkspace,
   isProcessAlive,
   probeImageBytes,
   pruneOrphanedExternalStaging,
@@ -51,7 +51,7 @@ import {
   type ProjectSyncState,
   type TurnExecutionResult,
 } from "@pressmake/core";
-import { listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
+import { decodeUtf8, listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   startSealedArtifactServer,
@@ -85,6 +85,7 @@ import {
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   ListWorkspaceFilesRequestSchema,
+  MAX_MANUAL_EDIT_BYTES,
   OpenProjectRequestSchema,
   PruneProjectCacheRequestSchema,
   ReadWorkspaceFileRequestSchema,
@@ -345,11 +346,9 @@ const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".html", ".css"
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg"]);
 const AUDIO_EXTS = new Set([".wav", ".ogg", ".mp3"]);
 const MODEL3D_EXTS = new Set([".glb", ".gltf", ".blend", ".obj", ".fbx"]);
-const MAX_EDITABLE_FILE_BYTES = 1024 * 1024;
 const MAX_AUDIO_PREVIEW_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
 const MAX_SOURCE_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
-const O_NOFOLLOW_HOST = fsConstants.O_NOFOLLOW ?? 0;
 
 function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
   const ext = path.posix.extname(relPath).toLowerCase();
@@ -359,6 +358,55 @@ function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
   if (AUDIO_EXTS.has(ext)) return "audio";
   if (MODEL3D_EXTS.has(ext)) return "model3d";
   return "other";
+}
+
+function hasWavChunks(bytes: Buffer): boolean {
+  if (bytes.length < 12 || bytes.toString("latin1", 0, 4) !== "RIFF" ||
+      bytes.toString("latin1", 8, 12) !== "WAVE") return false;
+  const end = bytes.readUInt32LE(4) + 8;
+  if (end > bytes.length) return false;
+  let hasFormat = false;
+  let hasData = false;
+  let offset = 12;
+  while (offset + 8 <= end) {
+    const type = bytes.toString("latin1", offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    offset += 8 + size + (size % 2);
+    if (offset > end) return false;
+    if (type === "fmt " && size >= 16) hasFormat = true;
+    if (type === "data" && size > 0) hasData = true;
+  }
+  return offset === end && hasFormat && hasData;
+}
+
+function hasOggPage(bytes: Buffer): boolean {
+  if (bytes.length < 27 || bytes.toString("latin1", 0, 4) !== "OggS" || bytes[4] !== 0) return false;
+  const pageHeaderBytes = 27 + bytes[26]!;
+  if (pageHeaderBytes > bytes.length) return false;
+  let pageBytes = pageHeaderBytes;
+  for (let i = 27; i < pageHeaderBytes; i++) pageBytes += bytes[i]!;
+  return pageBytes <= bytes.length;
+}
+
+function hasMp3Header(bytes: Buffer): boolean {
+  if (bytes.toString("latin1", 0, 3) !== "ID3") {
+    return bytes.length >= 4 && bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0;
+  }
+  if (bytes.length < 10 || ![2, 3, 4].includes(bytes[3]!) || bytes[4] === 0xff) return false;
+  let tagBytes = 0;
+  for (let i = 6; i < 10; i++) {
+    const octet = bytes[i]!;
+    if (octet >= 0x80) return false;
+    tagBytes = tagBytes * 128 + octet;
+  }
+  const footerBytes = bytes[3] === 4 && (bytes[5]! & 0x10) !== 0 ? 10 : 0;
+  return bytes.length > 10 + tagBytes + footerBytes;
+}
+
+function manualEditConflict(message: string, cause?: unknown): Error {
+  return Object.assign(new Error(`MANUAL_EDIT_CONFLICT: ${message}`, { cause }), {
+    code: "MANUAL_EDIT_CONFLICT",
+  });
 }
 
 interface PendingProjectWrite {
@@ -1562,27 +1610,54 @@ export class StudioHost {
         );
         stagingCleanup = staging.cleanup;
         const zipEntries: Array<{ path: string; data: Buffer }> = [];
+        const stagedFiles = createRestrictedWorkspaceOps(staging.stagingWorkspace);
+        let archivedBytes = 0;
         for (const f of manifest.files) {
-          ac.signal.throwIfAborted();
-          const data = await readFile(path.join(staging.stagingWorkspace, f.path));
+          const data = await stagedFiles.readBytes(f.path, {
+            maxFileBytes: Math.min(f.bytes, MAX_SOURCE_ZIP_TOTAL_BYTES - archivedBytes),
+            signal: ac.signal,
+          });
+          archivedBytes += data.byteLength;
+          if (archivedBytes > MAX_SOURCE_ZIP_TOTAL_BYTES) {
+            throw new Error("Source ZIP export exceeded 256 MiB while reading files");
+          }
+          if (data.byteLength !== f.bytes || sha256Hex(data) !== f.sha256Hex) {
+            throw new Error(`Source file changed during ZIP export: ${f.path}`);
+          }
           zipEntries.push({ path: f.path, data });
         }
         this.assertNotClosing(ctx);
         const zipBuf = buildDeterministicZip(zipEntries);
-        const absOut = path.resolve(req.outZipPath);
-        await mkdir(path.dirname(absOut), { recursive: true });
-        const tmpOut = path.join(path.dirname(absOut), `.pm-srczip-${randomUUID()}.zip`);
-        const fh = await open(tmpOut, "w");
+        const requestedOut = await assertLocalNonNetworkRootAsync(req.outZipPath,
+          this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : undefined);
+        await assertNoSymlinkPath(requestedOut, { leaf: "file", allowMissing: true });
+        await mkdir(path.dirname(requestedOut), { recursive: true });
+        const outDir = await realpath(path.dirname(requestedOut));
+        const absOut = path.join(outDir, path.basename(requestedOut));
+        await assertNoSymlinkPath(requestedOut, { leaf: "file", allowMissing: true });
+        await assertNoSymlinkPath(outDir, { leaf: "directory" });
+        const dirIdentity = await lstat(outDir, { bigint: true });
+        const tmpOut = path.join(outDir, `.pm-srczip-${randomUUID()}.zip`);
+        let createdTemp = false;
         try {
-          await fh.writeFile(zipBuf);
-          await fh.sync();
-        } finally {
-          await fh.close();
-        }
-        try {
-          await renameWithWindowsRetry(tmpOut, absOut);
+          ac.signal.throwIfAborted();
+          const fh = await open(tmpOut, "wx");
+          createdTemp = true;
+          try {
+            await fh.writeFile(zipBuf);
+            await fh.sync();
+          } finally {
+            await fh.close();
+          }
+          await assertNoSymlinkPath(outDir, { leaf: "directory" });
+          await assertNoSymlinkPath(absOut, { leaf: "file", allowMissing: true });
+          const currentDir = await lstat(outDir, { bigint: true });
+          if (!currentDir.isDirectory() || currentDir.dev !== dirIdentity.dev || currentDir.ino !== dirIdentity.ino) {
+            throw new Error("Source ZIP output directory changed during export");
+          }
+          await renameWithWindowsRetry(tmpOut, absOut, ac.signal);
         } catch (err) {
-          await rm(tmpOut, { force: true }).catch(() => {});
+          if (createdTemp) await rm(tmpOut, { force: true }).catch(() => {});
           throw err;
         }
         return {
@@ -1625,7 +1700,11 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    const relPaths = await listTrackedSourceFiles(ctx.canonicalWorkspaceDir);
+    await assertNoSymlinkPath(ctx.canonicalWorkspaceDir, { leaf: "directory" });
+    const relPaths = await listTrackedSourceFiles(ctx.canonicalWorkspaceDir, undefined, {
+      skipInvalidEntries: true,
+      ignoreNestedNodeModules: true,
+    });
     const entries: WorkspaceFileEntry[] = [];
     for (const rel of relPaths) {
       try {
@@ -1634,7 +1713,7 @@ export class StudioHost {
         if (!st.isFile() || st.isSymbolicLink()) continue;
         const ext = path.posix.extname(rel).toLowerCase();
         const kind = classifyWorkspaceFileKind(rel);
-        const editable = EDITABLE_TEXT_EXTS.has(ext) && st.size <= MAX_EDITABLE_FILE_BYTES;
+        const editable = EDITABLE_TEXT_EXTS.has(ext) && st.size <= MAX_MANUAL_EDIT_BYTES;
         entries.push({ path: rel, bytes: st.size, kind, editable });
       } catch {
         // skip transient or unreadable entry
@@ -1651,28 +1730,18 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    const full = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, req.relPath);
-    const fh = await open(full, fsConstants.O_RDONLY | O_NOFOLLOW_HOST);
-    try {
-      const st = await fh.stat();
-      if (!st.isFile()) throw new Error(`"${req.relPath}" is not a regular file`);
-      if (st.size > MAX_EDITABLE_FILE_BYTES) {
-        throw new Error(`File "${req.relPath}" (${st.size}B) exceeds 1 MiB text editor limit`);
-      }
-      const buf = await fh.readFile();
-      if (buf.includes(0)) {
-        throw new Error(`File "${req.relPath}" appears to be binary and cannot be edited as text`);
-      }
-      const normalizedRel = path.relative(ctx.canonicalWorkspaceDir, full).split(path.sep).join("/");
-      return {
-        path: normalizedRel,
-        content: buf.toString("utf8"),
-        bytes: buf.byteLength,
-        sha256Hex: sha256Hex(buf),
-      };
-    } finally {
-      await fh.close();
+    const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+    const buf = await ops.readBytes(req.relPath, { maxFileBytes: MAX_MANUAL_EDIT_BYTES });
+    if (buf.includes(0)) {
+      throw new Error(`File "${req.relPath}" appears to be binary and cannot be edited as text`);
     }
+    let content: string;
+    try {
+      content = decodeUtf8(buf);
+    } catch (err) {
+      throw new Error(`File "${req.relPath}" is not valid UTF-8`, { cause: err });
+    }
+    return { path: req.relPath, content, bytes: buf.byteLength, sha256Hex: sha256Hex(buf) };
   }
 
   /**
@@ -1683,79 +1752,42 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    const full = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, req.relPath);
-    const normalizedRel = path.relative(ctx.canonicalWorkspaceDir, full).split(path.sep).join("/");
-    const ext = path.posix.extname(normalizedRel).toLowerCase();
-
+    const rel = req.relPath;
+    const ext = path.posix.extname(rel).toLowerCase();
     if (ext === ".glb") {
-      const glb = await inspectGlbFile(full);
+      const glb = await inspectGlbInWorkspace(ctx.canonicalWorkspaceDir, rel);
+      return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
+    }
+
+    const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+    if (AUDIO_EXTS.has(ext)) {
+      const buf = await ops.readBytes(rel, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
+      const valid = ext === ".wav" ? hasWavChunks(buf) : ext === ".ogg" ? hasOggPage(buf) : hasMp3Header(buf);
+      if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
+      const mimeType = ext === ".wav" ? "audio/wav" : ext === ".ogg" ? "audio/ogg" : "audio/mpeg";
       return {
-        path: normalizedRel,
-        kind: "model3d",
-        bytes: glb.fileBytes,
-        glb,
+        path: rel,
+        kind: "audio",
+        bytes: buf.byteLength,
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
       };
     }
 
-    const fh = await open(full, fsConstants.O_RDONLY | O_NOFOLLOW_HOST);
-    try {
-      const st = await fh.stat();
-      if (!st.isFile()) throw new Error(`"${normalizedRel}" is not a regular file`);
-
-      if (AUDIO_EXTS.has(ext)) {
-        if (st.size <= 0 || st.size > MAX_AUDIO_PREVIEW_BYTES) {
-          throw new Error(`Audio file "${normalizedRel}" (${st.size}B) exceeds 8 MiB preview limit`);
-        }
-        const buf = await fh.readFile();
-        let mimeType: string;
-        if (ext === ".wav") {
-          if (buf.byteLength < 12 || buf.subarray(0, 4).toString("ascii") !== "RIFF" || buf.subarray(8, 12).toString("ascii") !== "WAVE") {
-            throw new Error(`Invalid WAV audio header in "${normalizedRel}"`);
-          }
-          mimeType = "audio/wav";
-        } else if (ext === ".ogg") {
-          if (buf.byteLength < 4 || buf.subarray(0, 4).toString("ascii") !== "OggS") {
-            throw new Error(`Invalid OGG audio header in "${normalizedRel}"`);
-          }
-          mimeType = "audio/ogg";
-        } else {
-          const isId3 = buf.byteLength >= 3 && buf.subarray(0, 3).toString("ascii") === "ID3";
-          const isMpegFrame = buf.byteLength >= 2 && buf[0] === 0xff && ((buf[1]! & 0xe0) === 0xe0);
-          if (!isId3 && !isMpegFrame) {
-            throw new Error(`Invalid MP3 audio header in "${normalizedRel}"`);
-          }
-          mimeType = "audio/mpeg";
-        }
-        return {
-          path: normalizedRel,
-          kind: "audio",
-          bytes: buf.byteLength,
-          mimeType,
-          dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
-        };
-      }
-
-      if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
-        if (st.size <= 0 || st.size > MAX_IMAGE_PREVIEW_BYTES) {
-          throw new Error(`Image "${normalizedRel}" (${st.size}B) exceeds 4 MiB preview limit`);
-        }
-        const buf = await fh.readFile();
-        const probed = probeImageBytes(buf);
-        return {
-          path: normalizedRel,
-          kind: "image",
-          bytes: buf.byteLength,
-          mimeType: probed.mediaType,
-          dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
-          width: probed.width,
-          height: probed.height,
-        };
-      }
-
-      throw new Error(`Unsupported preview asset extension "${ext}" for "${normalizedRel}"`);
-    } finally {
-      await fh.close();
+    if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
+      const buf = await ops.readBytes(rel, { maxFileBytes: MAX_IMAGE_PREVIEW_BYTES });
+      const probed = probeImageBytes(buf);
+      return {
+        path: rel,
+        kind: "image",
+        bytes: buf.byteLength,
+        mimeType: probed.mediaType,
+        dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
+        width: probed.width,
+        height: probed.height,
+      };
     }
+    throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);
   }
 
   /**
@@ -1791,21 +1823,49 @@ export class StudioHost {
           ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
           : null) ?? (await (await createDeterministicStudioSession()).exportSnapshot());
 
+      const verifyActiveWorkspace = async (baselineSourceRev: string) => {
+        const { signal } = abortController;
+        signal.throwIfAborted();
+        const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+        if (!sync || sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
+          throw manualEditConflict("Active workspace synchronization is pending. Reopen the project before editing.");
+        }
+        const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+        for (const edit of req.edits) {
+          if (!edit.expectedSha256Hex) continue;
+          let bytes: Buffer;
+          try {
+            bytes = await ops.readBytes(edit.path, { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
+          } catch (err) {
+            signal.throwIfAborted();
+            throw manualEditConflict(`Cannot verify "${edit.path}" on disk. Reload the file before editing.`, err);
+          }
+          if (sha256Hex(bytes) !== edit.expectedSha256Hex.toLowerCase()) {
+            throw manualEditConflict(`"${edit.path}" changed on disk. Reload the file before editing.`);
+          }
+        }
+
+        let activeSourceRev: string;
+        try {
+          activeSourceRev = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
+        } catch (err) {
+          signal.throwIfAborted();
+          throw manualEditConflict("Cannot verify the active source tree. Review external workspace changes.", err);
+        }
+        if (activeSourceRev !== baselineSourceRev) {
+          throw manualEditConflict("The active workspace differs from the committed source. External edits were preserved.");
+        }
+      };
+
       const manualSession: CodingSession = {
         adapterKind: preservedSnap.adapterKind === "codex-cli" ? "codex-cli" : preservedSnap.adapterKind === "pi-sdk" ? "pi-sdk" : "mock",
         async run(runReq) {
           const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
           for (const edit of req.edits) {
-            if (edit.expectedSha256Hex) {
-              const existing = await ops.readText(edit.path);
-              const actualSha = sha256Hex(Buffer.from(existing, "utf8"));
-              if (actualSha.toLowerCase() !== edit.expectedSha256Hex.toLowerCase()) {
-                throw new Error(
-                  `MANUAL_EDIT_CONFLICT: "${edit.path}" changed on disk before save; reload file and retry`,
-                );
-              }
-            }
-            await ops.writeText(edit.path, edit.content);
+            abortController.signal.throwIfAborted();
+            await ops.writeBytes(edit.path, Buffer.from(edit.content, "utf8"), {
+              maxFileBytes: MAX_MANUAL_EDIT_BYTES,
+            });
           }
           return {
             attemptId: runReq.attemptId,
@@ -1835,6 +1895,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: manualSession,
+        verifyActiveWorkspace,
         maxAiRepairRounds: 0,
         command: {
           commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
@@ -2686,6 +2747,7 @@ export class StudioHost {
     abortController: AbortController;
     onSqlCommitted?: () => void;
     sessionOverride?: CodingSession;
+    verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
     authorizedRuleChangeIds?: readonly string[];
     stageScreenshotDataUrl?: string;
     maxAiRepairRounds?: number;
@@ -2770,6 +2832,7 @@ export class StudioHost {
         },
         {
           signal: abortController.signal,
+          ...(params.verifyActiveWorkspace ? { verifyActiveWorkspace: params.verifyActiveWorkspace } : {}),
           ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
           ...(params.authorizedRuleChangeIds
             ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }

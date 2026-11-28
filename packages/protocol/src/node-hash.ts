@@ -25,6 +25,11 @@ export function sha256Hex(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
+/** Preserve a UTF-8 BOM so an editor round trip retains the exact original bytes. */
+export function decodeUtf8(data: Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+}
+
 export function sha256Base32(data: Uint8Array | string): string {
   return encodeBase32Lower(sha256Bytes(data));
 }
@@ -68,20 +73,36 @@ export async function sha256FileStreaming(
 }
 
 /** Walks the same tracked tree used for building, snapshotting and verification. */
-export async function listTrackedSourceFiles(rootDir: string, signal?: AbortSignal): Promise<string[]> {
+export async function listTrackedSourceFiles(
+  rootDir: string,
+  signal?: AbortSignal,
+  options?: { skipInvalidEntries?: boolean; ignoreNestedNodeModules?: boolean },
+): Promise<string[]> {
   const paths: string[] = [];
   async function walk(dir: string, depth: number): Promise<void> {
     signal?.throwIfAborted();
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       signal?.throwIfAborted();
       if (isIgnoredSourceEntry(entry.name, depth)) continue;
+      if (options?.ignoreNestedNodeModules && entry.name.replace(/[. ]+$/, "").toLowerCase() === "node_modules") {
+        continue;
+      }
       const full = path.join(dir, entry.name);
-      const st = await lstat(full);
+      const st = await lstat(full).catch((err: unknown) => {
+        if (!options?.skipInvalidEntries) throw err;
+        return null;
+      });
+      if (!st) continue;
       if (st.isDirectory()) {
         await walk(full, depth + 1);
       } else if (st.isFile()) {
-        paths.push(assertTrackedSourcePath(path.relative(rootDir, full).split(path.sep).join("/")));
-      } else {
+        const relative = path.relative(rootDir, full).split(path.sep).join("/");
+        try {
+          paths.push(assertTrackedSourcePath(relative));
+        } catch (err) {
+          if (!options?.skipInvalidEntries) throw err;
+        }
+      } else if (!options?.skipInvalidEntries) {
         throw new Error(`Symlink or special file forbidden inside tracked tree: ${full}`);
       }
     }

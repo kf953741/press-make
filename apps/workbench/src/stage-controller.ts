@@ -121,6 +121,7 @@ export class SingleStageController {
         if (frozen) opts.onFreezeFrame(frozen);
       }
 
+      this.currentPreview = null;
       await this.bridge.teardown();
       if (!canContinue()) return superseded;
       const unloaded = await this.unloadIframeToBlank(iframe);
@@ -189,9 +190,9 @@ export class SingleStageController {
 
   async unmount(iframe: HTMLIFrameElement): Promise<void> {
     this.mountSeq++;
-    await this.bridge.teardown();
     this.currentPreview = null;
     this.abState = null;
+    await this.bridge.teardown();
     await this.unloadIframeToBlank(iframe);
   }
 }

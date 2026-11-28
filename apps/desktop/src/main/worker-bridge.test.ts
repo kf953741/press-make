@@ -6,6 +6,7 @@ import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { makeInitialEmptySessionSnapshot, type StudioProjectSnapshot } from "@pressmake/studio-host";
 import { expect, it, vi } from "vitest";
 import { attachStudioHost } from "../worker/studio-worker.js";
+import type { MainToWorkerRpcRequest } from "../shared/ipc-contract.js";
 import type { DesktopAiRuntime, MainAgentTurnRequest } from "./ai-runtime.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -147,6 +148,42 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
   } finally {
     finishSecondPlan();
     build.mockRestore();
+    await bridge.stop();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+it("cancels a timed-out manual edit using the same turn token sent to the Worker", async () => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-manual-timeout-"));
+  const received: MainToWorkerRpcRequest[] = [];
+  fixture.attach = (port) => {
+    port.on("message", ({ data }) => {
+      const req = data as MainToWorkerRpcRequest;
+      if (req.type !== "rpc_request") return;
+      received.push(req);
+      if (req.method !== "submitManualFileEdit") {
+        port.postMessage({ type: "rpc_response", id: req.id, ok: true, result: {} });
+      }
+    });
+    port.start();
+    port.postMessage({ type: "worker_ready", pid: process.pid });
+  };
+  const bridge = new StudioWorkerBridge({
+    workerEntryPath: "fixture", engineOptions: {},
+    playtest: { suiteVersion: "1.0.0", async run() { throw new Error("Unexpected Playtest"); } },
+  });
+  try {
+    await bridge.start();
+    await expect(bridge.call("submitManualFileEdit", { turnToken: "manual-editor" }, 25)).rejects.toThrow(/timed out/);
+    await expect(bridge.call("submitManualFileEdit", {}, 25)).rejects.toThrow(/timed out/);
+    expect(received.map(({ method }) => method)).toEqual([
+      "submitManualFileEdit", "cancelActiveTurn", "submitManualFileEdit", "cancelActiveTurn",
+    ]);
+    expect(received[0]?.params).toEqual({ turnToken: "manual-editor" });
+    expect(received[1]?.params).toEqual(received[0]?.params);
+    expect(received[2]?.params).toEqual({ turnToken: received[2]?.id });
+    expect(received[3]?.params).toEqual(received[2]?.params);
+  } finally {
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
   }

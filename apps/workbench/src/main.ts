@@ -29,7 +29,6 @@ import type {
   ProjectedStageObject,
   RevisionDiffSummary,
   RevisionEvidenceResponse,
-  StageProjectionSnapshot,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
   TurnExecutionResult,
@@ -84,6 +83,16 @@ interface DeferredMountRequest extends PreviewMountOptions {
   requestSeq: number;
   projectSessionId: string;
   preview?: PreviewSessionInfo;
+}
+
+interface CodeDraft {
+  projectSessionId: string;
+  revision: number | null;
+  casVersion: number;
+  originalContent: string;
+  originalSha256: string;
+  content: string;
+  diskChanged: boolean;
 }
 
 const DEFAULT_AI_SETTINGS: AiSettings = {
@@ -160,12 +169,12 @@ const state = {
   submittedQuestionnaireIds: new Set<string>(),
   approvedPlanIds: new Set<string>(),
   diagnosticsOpen: false,
-  lastProjection: null as StageProjectionSnapshot | null,
+  projectSwitching: false,
   workspaceFiles: [] as WorkspaceFileEntry[],
   codeSelectedPath: null as string | null,
-  codeOriginalContent: "",
-  codeOriginalSha256: null as string | null,
-  codeDraftContent: "",
+  codeDrafts: new Map<string, CodeDraft>(),
+  codeLoading: false,
+  codeLoadingPath: null as string | null,
   codeLoadSeq: 0,
   mediaPreviewCache: new Map<string, WorkspaceMediaAssetPreview>(),
   mediaLoadSeq: 0,
@@ -233,6 +242,7 @@ const dom = {
   btnPickMode: el<HTMLButtonElement>("btn-pick-mode"),
   btnStageRestart: el<HTMLButtonElement>("btn-stage-restart"),
   stageDiagDrawer: el<HTMLDivElement>("stage-diag-drawer"),
+  diagRevision: el<HTMLElement>("diag-revision"),
   diagPhase: el<HTMLElement>("diag-phase"),
   diagScene: el<HTMLElement>("diag-scene"),
   diagTick: el<HTMLElement>("diag-tick"),
@@ -672,6 +682,8 @@ function renderQuickSliders(disabled: boolean): void {
 }
 
 function updateStatusChrome(): void {
+  updateCodeEditorChrome();
+  renderDiagnosticsDrawer();
   const snap = state.snapshot;
   const currentPreview = stage.getCurrentPreview();
   const ab = stage.getAbState();
@@ -1050,7 +1062,8 @@ function renderProjectsHubGrid(): void {
             projectSessionId: state.snapshot.projectSessionId,
             name: nextName,
           });
-          state.snapshot = updated;
+          if (state.snapshot?.projectSessionId !== updated.projectSessionId) return;
+          setProjectSnapshot(updated);
           state.hubRenamingProjectId = null;
           updateStatusChrome();
           await refreshManagedProjects();
@@ -1110,6 +1123,12 @@ function renderProjectsHubGrid(): void {
       cancelBtn.className = "outline-btn";
       cancelBtn.textContent = "取消";
       confirmBtn.addEventListener("click", async () => {
+        const closingActive = isActive && !state.projectSwitching &&
+          state.snapshot?.project.projectId === proj.projectId;
+        if (closingActive) {
+          state.projectSwitching = true;
+          resetWorkspacePanels();
+        }
         try {
           const res = await desktop.deleteProject({
             workspaceDir: proj.workspaceDir,
@@ -1128,6 +1147,13 @@ function renderProjectsHubGrid(): void {
           );
         } catch (err) {
           showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+        } finally {
+          if (closingActive) {
+            state.projectSwitching = false;
+            if (state.activeTab === "code") void refreshCodeExplorer();
+            if (state.activeTab === "assets") void refreshWorkspaceMediaSection();
+            updateStatusChrome();
+          }
         }
       });
       cancelBtn.addEventListener("click", () => {
@@ -1732,8 +1758,9 @@ function renderDiagnosticsDrawer(): void {
   dom.stageDiagDrawer.classList.toggle("hidden", !state.diagnosticsOpen);
   dom.btnDiagnosticsToggle.classList.toggle("active", state.diagnosticsOpen);
   if (!state.diagnosticsOpen) return;
-  const proj = state.lastProjection;
   const curPrev = stage.getCurrentPreview();
+  const proj = curPrev ? stage.getLastProjection() : null;
+  dom.diagRevision.textContent = curPrev ? (curPrev.revision === null ? "草稿" : `v${curPrev.revision}`) : "--";
   dom.diagPhase.textContent = proj?.phase ?? "--";
   dom.diagScene.textContent = proj?.sceneId ?? curPrev?.sceneId ?? "--";
   dom.diagTick.textContent = String(proj?.tick ?? 0);
@@ -1746,43 +1773,99 @@ function renderDiagnosticsDrawer(): void {
   dom.diagBridge.textContent = stage.getBridgeMode();
 }
 
+function isCurrentWorkspaceRevision(snap: StudioProjectSnapshot): boolean {
+  const current = state.snapshot;
+  return !state.projectSwitching && current?.projectSessionId === snap.projectSessionId &&
+    current.pointers.previewRev === snap.pointers.previewRev &&
+    current.pointers.casVersion === snap.pointers.casVersion;
+}
+
+function isDirtyCodeDraft(draft: CodeDraft): boolean {
+  return draft.content !== draft.originalContent;
+}
+
+function isDraftBoundToSnapshot(draft: CodeDraft, snap: StudioProjectSnapshot): boolean {
+  return draft.projectSessionId === snap.projectSessionId && draft.revision === snap.pointers.previewRev &&
+    draft.casVersion === snap.pointers.casVersion;
+}
+
+function selectedCodeDraft(): CodeDraft | undefined {
+  return state.codeSelectedPath ? state.codeDrafts.get(state.codeSelectedPath) : undefined;
+}
+
+function canEditCode(snap: StudioProjectSnapshot): boolean {
+  return !state.projectSwitching && !state.codeLoading && snap.pointers.previewRev !== null &&
+    !snap.needsRepair && !isAnyWriteRunning() && !isSyncPendingSnapshot(snap) && !stage.getAbState()?.active;
+}
+
 function updateCodeEditorChrome(): void {
   const snap = state.snapshot;
-  const hasFile = Boolean(state.codeSelectedPath);
-  const isDirty = hasFile && state.codeDraftContent !== state.codeOriginalContent;
-  const canEdit = Boolean(snap && snap.pointers.previewRev !== null && !isAnyWriteRunning() && !isSyncPendingSnapshot(snap) && !stage.getAbState()?.active);
-  dom.codeActivePath.textContent = state.codeSelectedPath ?? "请选择左侧源码文件";
-  dom.codeDirtyBadge.classList.toggle("hidden", !isDirty);
-  dom.btnExportSourceZip.disabled = !snap || isAnyWriteRunning();
-  dom.btnCodeRevert.disabled = !isDirty || !canEdit;
-  dom.btnCodeSave.disabled = !isDirty || !canEdit;
-  dom.codeEditorArea.disabled = !hasFile || !canEdit;
+  const draft = selectedCodeDraft();
+  const dirty = Boolean(draft && isDirtyCodeDraft(draft));
+  const canEdit = Boolean(snap && canEditCode(snap));
+  const versionConflict = Boolean(dirty && snap && draft && !isDraftBoundToSnapshot(draft, snap));
+  const diskConflict = Boolean(dirty && draft?.diskChanged);
+  if (state.codeLoading) {
+    dom.codeActivePath.textContent = state.codeLoadingPath ? `正在读取 ${state.codeLoadingPath}…` : "正在扫描源码…";
+  } else {
+    dom.codeActivePath.textContent = state.codeSelectedPath ?? "请选择左侧源码文件";
+  }
+  dom.codeDirtyBadge.textContent = versionConflict
+    ? `版本冲突：草稿基于 ${draft?.revision === null ? "草稿" : `v${draft?.revision}`}，请复制修改后还原文件`
+    : diskConflict ? "文件已在磁盘上变更，请复制修改后还原文件" : "未保存";
+  dom.codeDirtyBadge.classList.toggle("hidden", !dirty);
+  dom.btnExportSourceZip.disabled = !snap || state.projectSwitching || isAnyWriteRunning();
+  dom.btnCodeRevert.disabled = !dirty || state.projectSwitching || state.codeLoading || isAnyWriteRunning();
+  dom.btnCodeSave.disabled = !dirty || !canEdit || versionConflict || diskConflict;
+  dom.codeEditorArea.disabled = !draft || !canEdit;
+  const content = draft?.content.replace(/\r\n?/g, "\n") ?? "";
+  if (dom.codeEditorArea.value !== content) dom.codeEditorArea.value = content;
 }
 
 async function openCodeFile(relPath: string): Promise<void> {
   const snap = state.snapshot;
-  if (!snap) return;
+  if (!snap || state.projectSwitching || isSyncPendingSnapshot(snap)) return;
   const reqSeq = ++state.codeLoadSeq;
-  const expectedSession = snap.projectSessionId;
-  dom.codeActivePath.textContent = `正在读取 ${relPath}…`;
+  const isCurrent = () => reqSeq === state.codeLoadSeq && isCurrentWorkspaceRevision(snap);
+  state.codeSelectedPath = relPath;
+  state.codeLoading = true;
+  state.codeLoadingPath = relPath;
+  renderCodeFileTree();
+  updateCodeEditorChrome();
+
   try {
     const file = await desktop.readWorkspaceFile({
       projectId: snap.project.projectId,
-      projectSessionId: expectedSession,
+      projectSessionId: snap.projectSessionId,
       relPath,
     });
-    if (reqSeq !== state.codeLoadSeq || state.snapshot?.projectSessionId !== expectedSession) return;
-    state.codeSelectedPath = file.path;
-    state.codeOriginalContent = file.content;
-    state.codeOriginalSha256 = file.sha256Hex;
-    state.codeDraftContent = file.content;
-    dom.codeEditorArea.value = file.content;
-    renderCodeFileTree();
-    updateCodeEditorChrome();
+    if (!isCurrent()) return;
+    const draft = state.codeDrafts.get(relPath);
+    if (draft && isDirtyCodeDraft(draft)) {
+      draft.diskChanged = file.sha256Hex !== draft.originalSha256;
+    } else {
+      state.codeDrafts.set(relPath, {
+        projectSessionId: snap.projectSessionId,
+        revision: snap.pointers.previewRev,
+        casVersion: snap.pointers.casVersion,
+        originalContent: file.content,
+        originalSha256: file.sha256Hex,
+        content: file.content,
+        diskChanged: false,
+      });
+    }
   } catch (err) {
-    if (reqSeq !== state.codeLoadSeq) return;
+    if (!isCurrent()) return;
+    const draft = state.codeDrafts.get(relPath);
+    if (draft && isDirtyCodeDraft(draft)) draft.diskChanged = true;
+    else state.codeDrafts.delete(relPath);
     showToast(`读取源码失败：${err instanceof Error ? err.message : String(err)}`, 3600);
-    updateCodeEditorChrome();
+  } finally {
+    if (isCurrent()) {
+      state.codeLoading = false;
+      state.codeLoadingPath = null;
+      updateCodeEditorChrome();
+    }
   }
 }
 
@@ -1810,7 +1893,7 @@ function renderCodeFileTree(): void {
     sizeSpan.textContent = formatBytes(f.bytes);
     btn.append(nameSpan, sizeSpan);
     btn.addEventListener("click", () => {
-      if (state.codeSelectedPath === f.path) return;
+      if (state.codeSelectedPath === f.path && (selectedCodeDraft() || state.codeLoading)) return;
       void openCodeFile(f.path);
     });
     dom.codeFileTree.appendChild(btn);
@@ -1819,92 +1902,93 @@ function renderCodeFileTree(): void {
 
 async function refreshCodeExplorer(): Promise<void> {
   const snap = state.snapshot;
-  if (!snap) {
-    state.workspaceFiles = [];
-    state.codeSelectedPath = null;
-    state.codeOriginalContent = "";
-    state.codeDraftContent = "";
-    dom.codeEditorArea.value = "";
-    renderCodeFileTree();
-    updateCodeEditorChrome();
-    return;
-  }
+  if (!snap || state.projectSwitching || isSyncPendingSnapshot(snap)) return;
   const reqSeq = ++state.codeLoadSeq;
-  const expectedSession = snap.projectSessionId;
+  const isCurrent = () => reqSeq === state.codeLoadSeq && isCurrentWorkspaceRevision(snap);
+  state.codeLoading = true;
+  state.codeLoadingPath = null;
+  updateCodeEditorChrome();
   try {
     const files = await desktop.listWorkspaceFiles({
       projectId: snap.project.projectId,
-      projectSessionId: expectedSession,
+      projectSessionId: snap.projectSessionId,
     });
-    if (reqSeq !== state.codeLoadSeq || state.snapshot?.projectSessionId !== expectedSession) return;
+    if (!isCurrent()) return;
     state.workspaceFiles = files;
-    renderCodeFileTree();
     const editableFiles = files.filter((f) => f.editable);
-    const preferred =
-      (state.codeSelectedPath && editableFiles.some((f) => f.path === state.codeSelectedPath)
-        ? state.codeSelectedPath
-        : editableFiles.find((f) => /sim\.ts$|main\.gd$|main\.ts$|config\.json$/i.test(f.path))?.path ??
-          editableFiles[0]?.path) ?? null;
+    const selected = state.codeSelectedPath;
+    const draft = selectedCodeDraft();
+    const preferred = selected && ((draft && isDirtyCodeDraft(draft)) || editableFiles.some((f) => f.path === selected))
+      ? selected
+      : editableFiles.find((f) => /sim\.ts$|main\.gd$|main\.ts$|config\.json$/i.test(f.path))?.path ??
+        editableFiles[0]?.path;
     if (preferred) {
       await openCodeFile(preferred);
     } else {
-      updateCodeEditorChrome();
+      state.codeSelectedPath = null;
+      renderCodeFileTree();
     }
   } catch (err) {
-    if (reqSeq !== state.codeLoadSeq) return;
+    if (!isCurrent()) return;
     showToast(`扫描项目文件失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    if (isCurrent()) {
+      state.codeLoading = false;
+      updateCodeEditorChrome();
+    }
   }
 }
 
 async function handleSaveManualCodeEdit(): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || !state.codeSelectedPath || isAnyWriteRunning()) return;
-  if (state.codeDraftContent === state.codeOriginalContent) return;
-
   const targetPath = state.codeSelectedPath;
+  const draft = selectedCodeDraft();
+  if (!snap || !targetPath || !draft || draft.revision === null || !canEditCode(snap) ||
+      !isDirtyCodeDraft(draft) || draft.diskChanged || !isDraftBoundToSnapshot(draft, snap)) return;
+
   const turnToken = makeTurnToken("manual");
-  const origSessionId = snap.projectSessionId;
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
   state.activeTurnPhase = `校验手工编辑 (${targetPath})`;
   updateStatusChrome();
-  updateCodeEditorChrome();
 
   try {
     const res = await desktop.submitManualFileEdit({
       projectId: snap.project.projectId,
-      projectSessionId: snap.projectSessionId,
-      expectedRevision: snap.pointers.previewRev,
-      expectedCasVersion: snap.pointers.casVersion,
-      edits: [
-        {
-          path: targetPath,
-          content: state.codeDraftContent,
-          ...(state.codeOriginalSha256 ? { expectedSha256Hex: state.codeOriginalSha256 } : {}),
-        },
-      ],
+      projectSessionId: draft.projectSessionId,
+      expectedRevision: draft.revision,
+      expectedCasVersion: draft.casVersion,
+      edits: [{ path: targetPath, content: draft.content, expectedSha256Hex: draft.originalSha256 }],
       turnToken,
     });
-    if (state.snapshot?.projectSessionId !== origSessionId) return;
-    await refreshSnapshot();
+    if (state.snapshot?.projectSessionId !== draft.projectSessionId) return;
+    if (res.committed) state.codeDrafts.delete(targetPath);
+    const latest = await refreshSnapshot(draft.projectSessionId);
+    if (!latest) return;
     if (res.committed && res.revision) {
       syncDraftFromSnapshot();
       renderTuningPanel();
       renderAssetsPanel();
       renderVersionPopover();
       renderStream();
-      addNote("agent", `手工编辑 ${targetPath} 已通过自动试玩检查并保存为 v${res.revision.revision}。`);
-      await openCodeFile(targetPath);
-      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-      showToast(`已保存为 v${res.revision.revision}`);
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latest)) {
+        addNote("agent", `v${res.revision.revision} 已写入账本，重新打开项目可恢复工作区同步。`);
+        showToast("版本已保存，工作区待恢复同步", 4200);
+      } else {
+        addNote("agent", `手工编辑 ${targetPath} 已通过自动试玩检查并保存为 v${res.revision.revision}。`);
+        await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+        showToast(`已保存为 v${res.revision.revision}`);
+      }
     } else {
       addNote("agent", `手工编辑未通过检查，已安全保留当前可玩版本：${res.errorMessage ?? "验证失败"}`, {
-        subtext: "你可以继续修改代码后再次点击「验证并保存版本」。",
+        subtext: "代码草稿已保留。",
       });
       showToast(`校验未通过：${res.errorMessage ?? "请检查代码"}`, 4200);
     }
   } catch (err) {
-    showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    if (state.snapshot?.projectSessionId === draft.projectSessionId) {
+      showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
   } finally {
     if (state.activeTurnToken === turnToken) {
       state.isMutatingTurn = false;
@@ -1912,7 +1996,6 @@ async function handleSaveManualCodeEdit(): Promise<void> {
       state.activeTurnPhase = null;
     }
     updateStatusChrome();
-    updateCodeEditorChrome();
   }
 }
 
@@ -1941,24 +2024,46 @@ async function handleExportSourceZip(): Promise<void> {
   }
 }
 
+function showWorkspaceMediaMessage(container: HTMLElement, text: string): void {
+  const label = document.createElement("span");
+  label.className = "agent-muted";
+  label.textContent = text;
+  container.replaceChildren(label);
+}
+
+function destroyWorkspaceMediaElements(): void {
+  for (const audio of dom.workspaceMediaList.querySelectorAll("audio")) {
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+  }
+  dom.workspaceMediaList.replaceChildren();
+}
+
+function resetWorkspaceMedia(): void {
+  state.mediaLoadSeq++;
+  state.mediaPreviewCache.clear();
+  destroyWorkspaceMediaElements();
+}
+
 async function refreshWorkspaceMediaSection(): Promise<void> {
   const snap = state.snapshot;
-  dom.workspaceMediaList.innerHTML = "";
-  if (!snap) {
-    dom.workspaceMediaList.innerHTML = `<span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>`;
+  const reqSeq = ++state.mediaLoadSeq;
+  destroyWorkspaceMediaElements();
+  if (!snap || state.projectSwitching || isSyncPendingSnapshot(snap)) {
+    showWorkspaceMediaMessage(dom.workspaceMediaList, "打开项目后将自动扫描音频与 3D 模型资产。");
     return;
   }
-  const reqSeq = ++state.mediaLoadSeq;
-  const expectedSession = snap.projectSessionId;
+  const isCurrent = () => reqSeq === state.mediaLoadSeq && isCurrentWorkspaceRevision(snap);
   try {
     const files = await desktop.listWorkspaceFiles({
       projectId: snap.project.projectId,
-      projectSessionId: expectedSession,
+      projectSessionId: snap.projectSessionId,
     });
-    if (reqSeq !== state.mediaLoadSeq || state.snapshot?.projectSessionId !== expectedSession) return;
+    if (!isCurrent()) return;
     const mediaFiles = files.filter((f) => f.kind === "audio" || (f.kind === "model3d" && f.path.toLowerCase().endsWith(".glb")));
     if (mediaFiles.length === 0) {
-      dom.workspaceMediaList.innerHTML = `<span class="agent-muted">当前项目暂无 .wav/.ogg/.mp3 音效或 .glb 3D 模型（可在创作流让 AI 生成音效或导入 3D 模型）。</span>`;
+      showWorkspaceMediaMessage(dom.workspaceMediaList, "当前项目暂无 .wav/.ogg/.mp3 音效或 .glb 3D 模型。");
       return;
     }
     for (const f of mediaFiles) {
@@ -1975,9 +2080,10 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
       card.appendChild(row);
 
       const previewBox = document.createElement("div");
-      const cached = state.mediaPreviewCache.get(f.path);
+      const cacheKey = JSON.stringify([snap.projectSessionId, snap.pointers.previewRev, snap.pointers.casVersion, f.path]);
+      const cached = state.mediaPreviewCache.get(cacheKey);
       const renderPreviewPayload = (payload: WorkspaceMediaAssetPreview) => {
-        previewBox.innerHTML = "";
+        previewBox.replaceChildren();
         if (payload.kind === "audio" && payload.dataUrl) {
           const audio = document.createElement("audio");
           audio.controls = true;
@@ -2023,14 +2129,15 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
           try {
             const payload = await desktop.readWorkspaceMediaAsset({
               projectId: snap.project.projectId,
-              projectSessionId: expectedSession,
+              projectSessionId: snap.projectSessionId,
               relPath: f.path,
             });
-            if (state.snapshot?.projectSessionId !== expectedSession) return;
-            state.mediaPreviewCache.set(f.path, payload);
+            if (!isCurrent()) return;
+            state.mediaPreviewCache.set(cacheKey, payload);
             renderPreviewPayload(payload);
           } catch (err) {
-            previewBox.innerHTML = `<span class="agent-muted">加载失败：${err instanceof Error ? err.message : String(err)}</span>`;
+            if (!isCurrent()) return;
+            showWorkspaceMediaMessage(previewBox, `加载失败：${err instanceof Error ? err.message : String(err)}`);
           }
         });
         previewBox.appendChild(loadBtn);
@@ -2039,8 +2146,8 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
       dom.workspaceMediaList.appendChild(card);
     }
   } catch (err) {
-    if (reqSeq !== state.mediaLoadSeq) return;
-    dom.workspaceMediaList.innerHTML = `<span class="agent-muted">扫描失败：${err instanceof Error ? err.message : String(err)}</span>`;
+    if (!isCurrent()) return;
+    showWorkspaceMediaMessage(dom.workspaceMediaList, `扫描失败：${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -2747,24 +2854,70 @@ async function mountPreviewRequest(request: DeferredMountRequest): Promise<Previ
   return preview;
 }
 
+function invalidateCodeReads(): void {
+  state.codeLoadSeq++;
+  state.codeLoading = false;
+  state.codeLoadingPath = null;
+  state.workspaceFiles = [];
+}
+
+function resetWorkspacePanels(): void {
+  invalidateCodeReads();
+  state.codeSelectedPath = null;
+  state.codeDrafts.clear();
+  resetWorkspaceMedia();
+  renderCodeFileTree();
+  updateCodeEditorChrome();
+}
+
+function setProjectSnapshot(snap: StudioProjectSnapshot | null): void {
+  const previous = state.snapshot;
+  const wasSyncPending = isSyncPendingSnapshot(previous);
+  state.snapshot = snap;
+  state.workspaceSyncPending = Boolean(snap && snap.syncState.syncedCasVersion < snap.pointers.casVersion);
+  const sessionChanged = previous?.projectSessionId !== snap?.projectSessionId;
+  const revisionChanged = previous?.pointers.casVersion !== snap?.pointers.casVersion ||
+    previous?.pointers.previewRev !== snap?.pointers.previewRev;
+  const syncChanged = wasSyncPending !== state.workspaceSyncPending;
+  if (sessionChanged) {
+    resetWorkspacePanels();
+  } else if (revisionChanged || syncChanged) {
+    invalidateCodeReads();
+    for (const [filePath, draft] of state.codeDrafts) {
+      if (!isDirtyCodeDraft(draft)) state.codeDrafts.delete(filePath);
+    }
+    resetWorkspaceMedia();
+    renderCodeFileTree();
+  }
+  updateCodeEditorChrome();
+  if (snap && !state.projectSwitching && !state.workspaceSyncPending &&
+      (sessionChanged || revisionChanged || syncChanged)) {
+    if (state.activeTab === "code") void refreshCodeExplorer();
+    if (state.activeTab === "assets") void refreshWorkspaceMediaSection();
+  }
+}
+
 async function refreshSnapshot(expectedSessionId?: string): Promise<StudioProjectSnapshot | null> {
+  const atStart = state.snapshot;
+  if (expectedSessionId && atStart?.projectSessionId !== expectedSessionId) return null;
+  const canApply = () => state.snapshot?.projectSessionId === atStart?.projectSessionId;
   try {
     const snap = await desktop.getProjectState();
-    if (expectedSessionId && (snap.projectSessionId !== expectedSessionId ||
-        state.snapshot?.projectSessionId !== expectedSessionId)) return null;
-    state.snapshot = snap;
-    state.workspaceSyncPending = snap.syncState.syncedCasVersion < snap.pointers.casVersion;
+    if (!canApply() || (expectedSessionId && snap.projectSessionId !== expectedSessionId)) return null;
+    if (snap.projectSessionId === state.snapshot?.projectSessionId && snap.pointers.casVersion < state.snapshot.pointers.casVersion) {
+      return state.snapshot;
+    }
+    setProjectSnapshot(snap);
     return snap;
   } catch {
-    if (expectedSessionId) return null;
-    state.snapshot = null;
-    state.workspaceSyncPending = false;
+    if (!expectedSessionId && canApply()) setProjectSnapshot(null);
     return null;
   }
 }
 
 async function resetToNoProjectState(): Promise<void> {
-  state.snapshot = null;
+  setProjectSnapshot(null);
+  resetWorkspacePanels();
   state.storageUsage = null;
   state.workspaceSyncPending = false;
   state.pendingMount = null;
@@ -2870,22 +3023,11 @@ async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<vo
 }
 
 async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<void> {
-  state.snapshot = snap;
-  state.workspaceSyncPending = false;
+  setProjectSnapshot(snap);
   state.evidenceCache.clear();
   state.openProofRevs.clear();
   state.streamNotes = [];
   state.savedPreAbDraft = null;
-  state.lastProjection = null;
-  state.workspaceFiles = [];
-  state.codeSelectedPath = null;
-  state.codeOriginalContent = "";
-  state.codeOriginalSha256 = null;
-  state.codeDraftContent = "";
-  state.mediaPreviewCache.clear();
-  dom.codeEditorArea.value = "";
-  renderDiagnosticsDrawer();
-  updateCodeEditorChrome();
   stage.setAbState(null);
   await stage.unmount(dom.stageFrame);
   syncDraftFromSnapshot();
@@ -3000,11 +3142,12 @@ async function handleCreateProjectFromModal(): Promise<void> {
 }
 
 async function openProjectByPath(projectDir: string): Promise<void> {
-  if (isAnyWriteRunning()) return;
+  if (isAnyWriteRunning() || state.projectSwitching) return;
+  state.projectSwitching = true;
+  resetWorkspacePanels();
   try {
     const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
-    state.snapshot = snap;
-    state.workspaceSyncPending = snap.syncState.syncedCasVersion < snap.pointers.casVersion;
+    setProjectSnapshot(snap);
     state.evidenceCache.clear();
     state.openProofRevs.clear();
     state.streamNotes = [];
@@ -3050,6 +3193,11 @@ async function openProjectByPath(projectDir: string): Promise<void> {
       updateStatusChrome();
     }
     showToast(`打开项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  } finally {
+    state.projectSwitching = false;
+    if (state.activeTab === "code") void refreshCodeExplorer();
+    if (state.activeTab === "assets") void refreshWorkspaceMediaSection();
+    updateStatusChrome();
   }
 }
 
@@ -4705,18 +4853,22 @@ function wireEvents(): void {
     renderDiagnosticsDrawer();
   });
   dom.btnRefreshMediaAssets.addEventListener("click", () => {
-    state.mediaPreviewCache.clear();
+    resetWorkspaceMedia();
     void refreshWorkspaceMediaSection();
   });
   dom.btnCodeRefresh.addEventListener("click", () => void refreshCodeExplorer());
   dom.btnCodeRevert.addEventListener("click", () => {
-    state.codeDraftContent = state.codeOriginalContent;
-    dom.codeEditorArea.value = state.codeOriginalContent;
+    const selected = state.codeSelectedPath;
+    if (!selected || dom.btnCodeRevert.disabled) return;
+    state.codeDrafts.delete(selected);
+    void openCodeFile(selected);
     updateCodeEditorChrome();
   });
   dom.btnCodeSave.addEventListener("click", () => void handleSaveManualCodeEdit());
   dom.codeEditorArea.addEventListener("input", () => {
-    state.codeDraftContent = dom.codeEditorArea.value;
+    const draft = selectedCodeDraft();
+    if (!draft || dom.codeEditorArea.disabled) return;
+    draft.content = dom.codeEditorArea.value;
     updateCodeEditorChrome();
   });
   dom.codeEditorArea.addEventListener("keydown", (ev) => {
@@ -4732,8 +4884,7 @@ function wireEvents(): void {
       const end = elArea.selectionEnd;
       elArea.value = `${elArea.value.slice(0, start)}  ${elArea.value.slice(end)}`;
       elArea.selectionStart = elArea.selectionEnd = start + 2;
-      state.codeDraftContent = elArea.value;
-      updateCodeEditorChrome();
+      elArea.dispatchEvent(new Event("input"));
     }
   });
 
@@ -4785,7 +4936,6 @@ function wireEvents(): void {
   dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
 
   stage.bridge.onProjection((proj) => {
-    state.lastProjection = proj;
     if (state.diagnosticsOpen) {
       renderDiagnosticsDrawer();
     }
@@ -4799,7 +4949,6 @@ function wireEvents(): void {
   stage.bridge.onModeChange((_mode: BridgeMode) => {
     updateStatusChrome();
     renderTuningPanel();
-    if (state.diagnosticsOpen) renderDiagnosticsDrawer();
   });
 
   desktop.onStudioEvent((seqEv) => {

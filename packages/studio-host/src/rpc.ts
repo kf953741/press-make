@@ -256,6 +256,8 @@ export const ReadWorkspaceMediaAssetRequestSchema = z
   .strict();
 export type ReadWorkspaceMediaAssetRequest = z.infer<typeof ReadWorkspaceMediaAssetRequestSchema>;
 
+export const MAX_MANUAL_EDIT_BYTES = 1024 * 1024;
+
 export const SubmitManualFileEditRequestSchema = z
   .object({
     ...ProjectSessionFields,
@@ -266,7 +268,11 @@ export const SubmitManualFileEditRequestSchema = z
         z
           .object({
             path: z.string().trim().min(1).max(512),
-            content: z.string().max(1024 * 1024),
+            content: z.string().max(MAX_MANUAL_EDIT_BYTES)
+              .refine((content) => Buffer.byteLength(content, "utf8") <= MAX_MANUAL_EDIT_BYTES,
+                "Manual edit exceeds the 1 MiB UTF-8 byte limit")
+              .refine((content) => !/[\u0000\uD800-\uDFFF]/u.test(content),
+                "Manual edit must be UTF-8 text without NUL characters"),
             expectedSha256Hex: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
           })
           .strict(),

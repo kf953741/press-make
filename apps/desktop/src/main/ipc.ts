@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
@@ -6,6 +7,7 @@ import {
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  isOutsideRoot,
 } from "@pressmake/core";
 import {
   AdoptInlineGeneratedImageRequestSchema,
@@ -172,9 +174,8 @@ async function readVerifiedProjectMarker(
 }
 
 function isInsideCanonicalDir(canonicalParent: string, canonicalCandidate: string): boolean {
-  if (canonicalParent === canonicalCandidate) return false;
   const rel = path.relative(canonicalParent, canonicalCandidate);
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== "" && !isOutsideRoot(rel);
 }
 
 function sanitizeSlug(name: string): string {
@@ -220,7 +221,7 @@ export function registerDesktopIpc(params: {
 }): DesktopIpcController {
   const authorizedProjectDirs = new Set<string>();
   const authorizedImportFiles = new Set<string>();
-  const authorizedExportPaths = new Set<string>();
+  const authorizedExportPaths = new Map<string, { requestedKey: string; realPath: string }>();
   const recentStore = new RecentProjectsStore(
     params.recentProjectsFilePath ??
       path.join(
@@ -238,6 +239,23 @@ export function registerDesktopIpc(params: {
 
   const canonicalizeRealFs = (target: string) => canonicalizeRealFsPath(target, params.driveHelperPath);
   const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
+  const authorizeExport = (chosen: string, realPath: string) => {
+    authorizedExportPaths.set(normalizePathKey(realPath), {
+      requestedKey: normalizePathKey(path.resolve(chosen)),
+      realPath,
+    });
+  };
+  const consumeExportPath = async (requested: string): Promise<string> => {
+    const key = normalizePathKey(path.resolve(requested));
+    const grant = authorizedExportPaths.get(key) ??
+      [...authorizedExportPaths.values()].find((entry) => entry.requestedKey === key);
+    if (!grant) throw new Error("Export ZIP path was not authorized via native save picker");
+    const approvedKey = normalizePathKey(grant.realPath);
+    authorizedExportPaths.delete(approvedKey);
+    const realPath = await canonicalizeRealFs(requested);
+    if (normalizePathKey(realPath) !== approvedKey) throw new Error("Authorized export path changed");
+    return realPath;
+  };
 
   const getCanonicalManagedRootFs = async (): Promise<string> => {
     const rootFs = await canonicalizeRealFs(params.managedProjectsRoot);
@@ -279,6 +297,7 @@ export function registerDesktopIpc(params: {
     const prevOrigin = activePreviewOrigin;
     const previous = activeProject;
     activeProject = null;
+    authorizedExportPaths.clear();
     clearPreview();
     try {
       if (previous && params.aiRuntime) {
@@ -445,6 +464,7 @@ export function registerDesktopIpc(params: {
         await params.aiRuntime.invalidateCodexProject(closingProjectId, closingDir).catch(() => {});
       }
       activeProject = null;
+      authorizedExportPaths.clear();
       clearPreview();
       return params.worker.call("closeProject");
     }),
@@ -602,41 +622,36 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.exportRevisionZip, async (_ev, rawReq) => {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    const canonicalOut = await canonicalize(req.outZipPath);
-    if (!authorizedExportPaths.has(canonicalOut)) {
-      throw new Error("Export ZIP path was not authorized via native save picker");
-    }
+    const realPath = await consumeExportPath(req.outZipPath);
     currentSessionFor({ ...req, projectSessionId });
-    return params.worker.call("exportRevisionZip", { ...req, projectSessionId });
+    return params.worker.call("exportRevisionZip", { ...req, outZipPath: realPath, projectSessionId });
   });
 
   handle(IPC_CHANNELS.exportSourceZip, async (_ev, rawReq) => {
     const req = ExportSourceZipRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    const canonicalOut = await canonicalize(req.outZipPath);
-    if (!authorizedExportPaths.has(canonicalOut)) {
-      throw new Error("Export source ZIP path was not authorized via native save picker");
-    }
+    const realPath = await consumeExportPath(req.outZipPath);
     currentSessionFor({ ...req, projectSessionId });
-    return params.worker.call("exportSourceZip", { ...req, projectSessionId }, 180_000);
+    return params.worker.call("exportSourceZip", { ...req, outZipPath: realPath, projectSessionId }, 180_000);
   });
 
   handle(IPC_CHANNELS.duplicateProject, (_ev, rawReq) =>
     runLifecycleSerialized(async () => {
       const req = DuplicateManagedProjectRequestSchema.parse(rawReq);
-      const canonicalSource = await canonicalize(req.sourceWorkspaceDir);
-      const canonicalManagedRoot = await getCanonicalManagedRoot();
+      const realSource = await canonicalizeRealFs(req.sourceWorkspaceDir);
+      const canonicalSource = normalizePathKey(realSource);
+      const managedRootFs = await getCanonicalManagedRootFs();
+      const canonicalManagedRoot = normalizePathKey(managedRootFs);
       if (
         !authorizedProjectDirs.has(canonicalSource) &&
         !isInsideCanonicalDir(canonicalManagedRoot, canonicalSource)
       ) {
         throw new Error("Source project directory was not authorized for duplication");
       }
-      const managedRootFs = await getCanonicalManagedRootFs();
       const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.newName)}-${stamp}`);
-      const canonicalTarget = await canonicalize(targetDir);
-      if (!isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget)) {
+      const realTarget = await canonicalizeRealFs(targetDir);
+      if (!isInsideCanonicalDir(canonicalManagedRoot, normalizePathKey(realTarget))) {
         throw new Error("Allocated duplicate directory escapes managed projects root");
       }
       const res = await params.worker.call<{
@@ -647,8 +662,8 @@ export function registerDesktopIpc(params: {
       }>(
         "duplicateProject",
         {
-          sourceWorkspaceDir: req.sourceWorkspaceDir,
-          targetDir,
+          sourceWorkspaceDir: realSource,
+          targetDir: realTarget,
           newName: req.newName,
         },
         180_000,
@@ -679,7 +694,8 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.submitManualFileEdit, (_ev, rawReq) => {
     const req = SubmitManualFileEditRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    return params.worker.call("submitManualFileEdit", { ...req, projectSessionId }, 300_000);
+    const turnToken = req.turnToken ?? randomUUID();
+    return params.worker.call("submitManualFileEdit", { ...req, projectSessionId, turnToken }, 300_000);
   });
 
   handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {
@@ -755,6 +771,7 @@ export function registerDesktopIpc(params: {
         try {
           await params.worker.call("closeProject");
           activeProject = null;
+          authorizedExportPaths.clear();
         } catch (err) {
           const stillOpen = await params.worker
             .call<StudioProjectSnapshot>("getProjectState")
@@ -1068,17 +1085,21 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.pickExportZipPath, async (_ev, rawDefaultName) => {
     const defaultName = OptionalFileNameSchema.parse(rawDefaultName) ?? "pressmake-game.zip";
+    const exportSession = activeProject?.projectSessionId;
+    const sourceExport = defaultName.toLowerCase().endsWith("-source.zip");
     const result = await dialog.showSaveDialog(params.mainWindow, {
-      title: "Export HTML5 ZIP (itch.io ready)",
+      title: sourceExport ? "Export Clean Source ZIP" : "Export HTML5 ZIP (itch.io ready)",
       defaultPath: defaultName.endsWith(".zip") ? defaultName : `${defaultName}.zip`,
-      filters: [{ name: "HTML5 ZIP Archive", extensions: ["zip"] }],
+      filters: [{ name: sourceExport ? "Source ZIP Archive" : "HTML5 ZIP Archive", extensions: ["zip"] }],
     });
     if (result.canceled || !result.filePath) {
       return { canceled: true as const };
     }
     const chosen = result.filePath;
-    authorizedExportPaths.add(await canonicalize(chosen));
-    return { canceled: false as const, path: chosen };
+    const realPath = await canonicalizeRealFs(chosen);
+    if (activeProject?.projectSessionId !== exportSession) return { canceled: true as const };
+    authorizeExport(chosen, realPath);
+    return { canceled: false as const, path: realPath };
   });
 
   const unsubscribeEvents = params.worker.onEvent((ev) => {
@@ -1096,10 +1117,11 @@ export function registerDesktopIpc(params: {
       authorizedImportFiles.add(await canonicalize(filePath));
     },
     authorizeExportPath: async (filePath) => {
-      authorizedExportPaths.add(await canonicalize(filePath));
+      authorizeExport(filePath, await canonicalizeRealFs(filePath));
     },
     dispose: () => {
       unsubscribeEvents();
+      authorizedExportPaths.clear();
       for (const ch of registeredChannels) {
         ipcMain.removeHandler(ch);
       }

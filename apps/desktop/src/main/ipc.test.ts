@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -18,13 +18,14 @@ const handlers = vi.hoisted(() => new Map<string, Handler>());
 const trashItemMock = vi.hoisted(() => vi.fn(async (_target: string) => {}));
 const showItemInFolderMock = vi.hoisted(() => vi.fn((_target: string) => {}));
 const launchGodotEditorMock = vi.hoisted(() => vi.fn());
+const showSaveDialogMock = vi.hoisted(() => vi.fn());
 vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
   ...await importOriginal<typeof import("@pressmake/engine-godot-4")>(),
   launchGodotEditor: launchGodotEditorMock,
 }));
 vi.mock("electron", () => ({
   app: { getPath: () => os.tmpdir() },
-  dialog: {},
+  dialog: { showSaveDialog: showSaveDialogMock },
   shell: {
     trashItem: trashItemMock,
     showItemInFolder: showItemInFolderMock,
@@ -650,5 +651,84 @@ it("isolates saved project permissions, preserves a Codex repair session and red
     run.mockRestore();
     await runtime.disposeAll();
     await rm(root, { force: true, recursive: true });
+  }
+});
+
+it("passes only canonical clone and export paths and consumes export authorization on failure", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-m4-"));
+  const recentProjectsFilePath = path.join(root, "recents.json");
+  const projectDir = path.join(root, "source");
+  const projectSessionId = "11111111-1111-4111-8111-111111111111";
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+  const call = vi.fn(async (method: string, req?: unknown) => {
+    if (method === "openProject") return {
+      project: { projectId: "active", name: "Source", engineId: "phaser-2d", skeletonId: "sunlit-cove" },
+      projectSessionId, workspaceDir: projectDir,
+    };
+    if (method === "duplicateProject") return { canonicalWorkspaceDir: (req as { targetDir: string }).targetDir };
+    if (method === "exportSourceZip") throw new Error("Worker export failed");
+    return {};
+  });
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: path.join(root, "managed"),
+    recentProjectsFilePath,
+    isPackaged: false,
+  });
+  try {
+    await mkdir(projectDir);
+    await controller.authorizeProjectDir(projectDir);
+    await invoke(IPC_CHANNELS.openProject, { projectDir, autoBootstrapV1: false });
+    await invoke(IPC_CHANNELS.duplicateProject, { sourceWorkspaceDir: projectDir, newName: "Clone" });
+    const wantedSource = await realpath(projectDir);
+    expect(call).toHaveBeenCalledWith("duplicateProject", {
+      sourceWorkspaceDir: wantedSource,
+      targetDir: expect.stringContaining(path.join(await realpath(root), "managed", "clone-")),
+      newName: "Clone",
+    }, 180_000);
+
+    const chosen = path.join(root, "save.zip");
+    showSaveDialogMock.mockResolvedValue({ canceled: false, filePath: chosen });
+    const picker = await invoke(IPC_CHANNELS.pickExportZipPath, "game-v1-source.zip");
+    const canonicalOut = path.join(await realpath(root), "save.zip");
+    expect(picker).toEqual({ canceled: false, path: canonicalOut });
+    expect(showSaveDialogMock).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      title: "Export Clean Source ZIP",
+    }));
+    const request = { projectId: "active", projectSessionId, revision: 1, outZipPath: chosen };
+    await expect(invoke(IPC_CHANNELS.exportSourceZip, request)).rejects.toThrow(/Worker export failed/);
+    expect(call).toHaveBeenCalledWith("exportSourceZip", { ...request, outZipPath: canonicalOut }, 180_000);
+    await expect(invoke(IPC_CHANNELS.exportSourceZip, request)).rejects.toThrow(/not authorized/);
+    expect(call.mock.calls.filter(([method]) => method === "exportSourceZip")).toHaveLength(1);
+
+    await invoke(IPC_CHANNELS.pickExportZipPath, "game-v1-itch.zip");
+    expect(showSaveDialogMock).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      title: expect.stringContaining("HTML5 ZIP"),
+    }));
+    await invoke(IPC_CHANNELS.exportRevisionZip, request);
+    await expect(invoke(IPC_CHANNELS.exportRevisionZip, request)).rejects.toThrow(/not authorized/);
+    if (process.platform !== "win32") {
+      await controller.authorizeExportPath(chosen);
+      await symlink(path.join(root, "outside.zip"), chosen);
+      await expect(invoke(IPC_CHANNELS.exportSourceZip, request)).rejects.toThrow(/symlink/i);
+      await rm(chosen);
+      await expect(invoke(IPC_CHANNELS.exportSourceZip, request)).rejects.toThrow(/not authorized/);
+    }
+
+    const edits = [{ path: "src/main.ts", content: "// new source" }];
+    await invoke(IPC_CHANNELS.submitManualFileEdit, { ...{ projectId: "active", projectSessionId },
+      expectedRevision: 1, expectedCasVersion: 1, edits, turnToken: "editor-token" });
+    expect(call).toHaveBeenCalledWith("submitManualFileEdit", expect.objectContaining({
+      projectSessionId, edits, turnToken: "editor-token",
+    }), 300_000);
+  } finally {
+    showSaveDialogMock.mockReset();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
   }
 });

@@ -31,6 +31,7 @@ import { DesktopAiRuntime } from "./ai-runtime.js";
 import { ElectronPlaytestRunner } from "./electron-playtest.js";
 import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
+import { verifyM4Workbench } from "./m4-smoke.js";
 import { createElectronSecretStore } from "./secrets.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -117,6 +118,7 @@ const WORKBENCH_CSP = [
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
+  "media-src data:",
   "font-src 'self'",
   "connect-src 'none'",
   "frame-src http://127.0.0.1:*",
@@ -1735,6 +1737,8 @@ async function runPackagedSmokeVerification(params: {
           !listedAfterDelete.includes("custom-openai") && !listedAfterDelete.includes("anthropic"),
       }),
     );
+
+    await verifyM4Workbench(contents, params.worker, record);
 
     // 10. Unauthorized path rejection + authorized reopen + managed canonical reopen + corrupted CAS `needs_repair` detection!
     const existingCliProj = path.join(smokeTempRoot, "existing-stage1-proj");

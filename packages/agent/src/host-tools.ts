@@ -500,12 +500,12 @@ export async function executeUnifiedHostTool(
     if (toolName === "pressmake_inspect_glb") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
-      const report = await inspectGlbInWorkspace(ctx.workspaceDir, relPath);
+      const report = await inspectGlbInWorkspace(ctx.workspaceDir, relPath, ctx.signal ? { signal: ctx.signal } : undefined);
       return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
     }
 
     if (toolName === "pressmake_blender_status") {
-      const st = await discoverBlenderCli();
+      const st = await discoverBlenderCli(ctx.signal ? { signal: ctx.signal } : undefined);
       return { ok: true, text: JSON.stringify(st, null, 2), details: st as unknown as Record<string, unknown> };
     }
 

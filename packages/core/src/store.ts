@@ -50,6 +50,7 @@ import {
   assertNoSymlinkPath,
   ensureParentDirsNoSymlink,
   isOutsideRoot,
+  openVerifiedRegularFile,
   renameWithWindowsRetry,
   resolveWorkspacePath,
 } from "./sandbox.js";
@@ -200,18 +201,28 @@ async function writeFileAtomicDurable(filePath: string, data: Uint8Array | strin
  */
 async function hashRegularFileStreamingNoFollow(
   filePath: string,
+  signal?: AbortSignal,
 ): Promise<{ sha256Hex: string; bytes: number }> {
-  const fh = await open(filePath, fsConstants.O_RDONLY | O_NOFOLLOW);
+  signal?.throwIfAborted();
+  const fh = await openVerifiedRegularFile(filePath);
   try {
+    const before = await fh.stat();
     const hash = createHash("sha256");
     let bytes = 0;
     const chunk = Buffer.allocUnsafe(1024 * 1024);
     while (true) {
-      const { bytesRead } = await fh.read(chunk, 0, chunk.byteLength, null);
+      signal?.throwIfAborted();
+      const { bytesRead } = await fh.read(chunk, 0, Math.min(chunk.length, before.size - bytes + 1), null);
       if (bytesRead === 0) break;
       hash.update(chunk.subarray(0, bytesRead));
       bytes += bytesRead;
+      if (bytes > before.size) break;
     }
+    const after = await fh.stat();
+    if (bytes !== before.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+      throw new Error(`File changed while hashing: ${filePath}`);
+    }
+    signal?.throwIfAborted();
     return { sha256Hex: hash.digest("hex"), bytes };
   } finally {
     await fh.close();
@@ -599,11 +610,11 @@ export class LocalCasStore {
   /**
    * Computes canonical sourceRev digest of a directory via streaming SHA-256 without buffering files in RAM!
    */
-  async computeSourceDigest(workspaceDir: string): Promise<string> {
-    const relFiles = await collectTrackedFilesStrict(workspaceDir, true);
+  async computeSourceDigest(workspaceDir: string, signal?: AbortSignal): Promise<string> {
+    const relFiles = await listTrackedSourceFiles(workspaceDir, signal);
     const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
     for (const rel of relFiles) {
-      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel));
+      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel), signal);
       index.push({ path: rel, sha256Hex: digest, bytes });
     }
     return sha256Hex(canonicalJson({ schemaVersion: 1, files: index }));
@@ -852,7 +863,11 @@ export class LocalCasStore {
   }
 
   /** Stages and verifies the full replacement before moving any existing tracked files. */
-  async restoreSource(sourceRev: string, targetWorkspaceDir: string): Promise<void> {
+  async restoreSource(
+    sourceRev: string,
+    targetWorkspaceDir: string,
+    options?: { beforeApply: () => Promise<void> },
+  ): Promise<void> {
     const manifest = await this.verifySealedSource(sourceRev);
     await assertNoSymlinkPath(targetWorkspaceDir, { leaf: "directory", allowMissing: true });
     await mkdir(targetWorkspaceDir, { recursive: true });
@@ -871,6 +886,7 @@ export class LocalCasStore {
       await this.materializeSource(sourceRev, manifest, staged);
       await this.verifyWorkspaceMatchesSourceRev(staged, sourceRev);
       const moves = await prepareRestoreMoves(canonicalTarget, staged, backup);
+      await options?.beforeApply();
       for (const move of moves) {
         await assertNoSymlinkPath(move.from);
         await assertNoSymlinkPath(path.dirname(move.to), { leaf: "directory" });

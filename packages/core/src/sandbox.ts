@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants as fsConstants, lstatSync, type Stats } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import path from "node:path";
@@ -20,6 +20,7 @@ const FORBIDDEN_TOP_DIRS_LOWER = new Set([".git", ".pressmake", "node_modules"])
 const FORBIDDEN_ANY_SEGMENT_LOWER = new Set([".git", ".pressmake"]);
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB for source/text writes
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = process.platform === "win32" ? 0 : fsConstants.O_NONBLOCK;
 
 /** Per-file async serialization queues keyed by `${canonicalRoot}::${relPosixLower}` */
 const fileMutationQueues = new Map<string, Promise<void>>();
@@ -193,10 +194,11 @@ export function assertNoSymlinkPathSync(targetPath: string, options?: PathCheckO
   }
 }
 
-export async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
+export async function renameWithWindowsRetry(src: string, dest: string, signal?: AbortSignal): Promise<void> {
   const maxAttempts = process.platform === "win32" ? 5 : 1;
   let delayMs = 20;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    signal?.throwIfAborted();
     try {
       await rename(src, dest);
       return;
@@ -265,8 +267,15 @@ export async function resolveWorkspacePath(
 ): Promise<string> {
   assertLocalNonNetworkRoot(workspaceRoot);
   const { normalized, segments } = assertCleanNormalizedPath(relativePosixPath, opts);
+  await assertNoSymlinkPath(workspaceRoot, { leaf: "directory" });
+  const expectedRoot = await lstat(workspaceRoot, { bigint: true });
   const canonicalRoot = await realpath(workspaceRoot);
   assertLocalNonNetworkRoot(canonicalRoot);
+  const actualRoot = await lstat(canonicalRoot, { bigint: true });
+  if (!expectedRoot.isDirectory() || !actualRoot.isDirectory() ||
+      expectedRoot.dev !== actualRoot.dev || expectedRoot.ino !== actualRoot.ino) {
+    throw new SandboxViolationError(`Workspace root changed during path resolution: ${workspaceRoot}`);
+  }
   const candidate = path.resolve(canonicalRoot, normalized);
   const relFromRoot = path.relative(canonicalRoot, candidate);
   if (isOutsideRoot(relFromRoot)) {
@@ -325,6 +334,58 @@ export async function resolveWorkspacePath(
   return candidate;
 }
 
+/** Recheck the canonical path and compare its identity with the opened handle before reading. */
+export async function openVerifiedRegularFile(filePath: string): Promise<FileHandle> {
+  await assertNoSymlinkPath(filePath, { leaf: "file" });
+  const expected = await lstat(filePath, { bigint: true });
+  const handle = await open(filePath, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    await assertNoSymlinkPath(filePath, { leaf: "file" });
+    const current = await lstat(filePath, { bigint: true });
+    if (!opened.isFile() || !expected.isFile() || !current.isFile() ||
+        opened.dev !== expected.dev || opened.ino !== expected.ino ||
+        opened.dev !== current.dev || opened.ino !== current.ino) {
+      throw new SandboxViolationError(`File changed while opening: ${filePath}`);
+    }
+    return handle;
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
+export async function readRegularFileBounded(
+  filePath: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid file read limit");
+  signal?.throwIfAborted();
+  const handle = await openVerifiedRegularFile(filePath);
+  const tooLarge = () => new SandboxViolationError(`File exceeds read limit (${maxBytes} bytes): ${filePath}`);
+  try {
+    const { size } = await handle.stat();
+    if (size > maxBytes) throw tooLarge();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      signal?.throwIfAborted();
+      const expected = total === 0 ? size + 1 : 64 * 1024;
+      const chunk = Buffer.allocUnsafe(Math.min(expected, 64 * 1024, maxBytes - total + 1));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      signal?.throwIfAborted();
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw tooLarge();
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function ensureParentDirsNoSymlink(
   canonicalRoot: string,
   segments: string[],
@@ -359,7 +420,7 @@ export async function ensureParentDirsNoSymlink(
 }
 
 export interface RestrictedWorkspaceOps {
-  readBytes(relPath: string, options?: { maxFileBytes: number }): Promise<Buffer>;
+  readBytes(relPath: string, options?: { maxFileBytes: number; signal?: AbortSignal }): Promise<Buffer>;
   writeBytes(relPath: string, bytes: Uint8Array, options?: { maxFileBytes: number }): Promise<{ bytes: number }>;
   statFile(relPath: string): Promise<{ bytes: number }>;
   readText(relPath: string): Promise<string>;
@@ -389,31 +450,11 @@ export function createRestrictedWorkspaceOps(
 ): RestrictedWorkspaceOps {
   const defaultMaxBytes = options?.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
 
-  async function readBytesUnlocked(relPath: string, maxBytes = defaultMaxBytes): Promise<Buffer> {
+  async function readBytesUnlocked(
+    relPath: string, maxBytes = defaultMaxBytes, signal?: AbortSignal,
+  ): Promise<Buffer> {
     const abs = await resolveWorkspacePath(workspaceRoot, relPath);
-    const fh = await open(abs, fsConstants.O_RDONLY | O_NOFOLLOW);
-    try {
-      const st = await fh.stat();
-      if (!st.isFile()) {
-        throw new SandboxViolationError(`Path is not a regular file: ${relPath}`);
-      }
-      if (st.size > maxBytes) {
-        throw new SandboxViolationError(`File exceeds read limit (${maxBytes} bytes): ${relPath}`);
-      }
-      const data = await fh.readFile();
-      if (data.byteLength > maxBytes) {
-        throw new SandboxViolationError(`File exceeds read limit (${maxBytes} bytes): ${relPath}`);
-      }
-      return data;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "ELOOP") {
-        throw new SandboxViolationError(`Symlink open refused (O_NOFOLLOW): ${relPath}`);
-      }
-      throw err;
-    } finally {
-      await fh.close();
-    }
+    return readRegularFileBounded(abs, maxBytes, signal);
   }
 
   async function writeBytesUnlocked(
@@ -479,7 +520,7 @@ export function createRestrictedWorkspaceOps(
 
   return {
     async readBytes(relPath, opts) {
-      return readBytesUnlocked(relPath, opts?.maxFileBytes);
+      return readBytesUnlocked(relPath, opts?.maxFileBytes, opts?.signal);
     },
 
     async writeBytes(relPath, bytes, opts) {

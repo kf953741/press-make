@@ -282,6 +282,7 @@
             <!-- M4.3 Collapsible Live Stage Telemetry Diagnostics Drawer -->
             <div class="stage-diag-drawer hidden" id="stage-diag-drawer">
               <div class="diag-grid" id="stage-diag-grid">
+                <span class="diag-kv"><span>版本</span><strong id="diag-revision">--</strong></span>
                 <span class="diag-kv"><span>阶段</span><strong id="diag-phase">--</strong></span>
                 <span class="diag-kv"><span>场景</span><strong id="diag-scene">--</strong></span>
                 <span class="diag-kv"><span>Tick</span><strong id="diag-tick">0</strong></span>
@@ -379,7 +380,7 @@
                 <div class="code-editor-head">
                   <div class="code-editor-title">
                     <strong id="code-active-path">请选择左侧源码文件</strong>
-                    <span class="plan-rev-badge hidden" id="code-dirty-badge">未保存</span>
+                    <span class="plan-rev-badge hidden" id="code-dirty-badge" role="status">未保存</span>
                   </div>
                   <div class="code-editor-actions">
                     <button class="outline-btn" id="btn-export-source-zip" type="button" disabled title="导出不含 .pressmake 缓存的纯净引擎源码 ZIP">导出源码 ZIP</button>

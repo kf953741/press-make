@@ -26,7 +26,7 @@ import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
 import { LedgerConflictError, LocalLedger } from "./ledger.js";
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
-import { assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
+import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
 import { LocalCasStore } from "./store.js";
 
 export class LockedRuleViolationError extends Error {
@@ -238,6 +238,8 @@ export interface ExecuteTurnOptions {
   maxAiRepairRounds?: number;
   approvedPlanContext?: string;
   signal?: AbortSignal;
+  /** Guard a manual edit against external writes, both before build and under the promotion lock. */
+  verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
 }
 
 /**
@@ -365,7 +367,8 @@ export class TurnOrchestrator {
     }
 
     this.ensureProjectPolicyRegistered();
-    await this.reconcileWorkspaceWithLedger();
+    const verifyActiveWorkspace = options?.verifyActiveWorkspace;
+    if (!verifyActiveWorkspace) await this.reconcileWorkspaceWithLedger();
 
     // Event listener errors must NEVER abort execution or leak a DB lease!
     const safeEmit = (ev: RuntimeEvent) => {
@@ -503,6 +506,7 @@ export class TurnOrchestrator {
         if (!baselineSourceRev) {
           throw new Error(`Missing baseline sourceRev for revision v${attempt.baseRevision}`);
         }
+        if (verifyActiveWorkspace) await verifyActiveWorkspace(baselineSourceRev);
 
         // P0-1 & M3.3: Materialize candidate ONCE via CoW/streaming (externally outside `.pressmake/` when configured)!
         attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(
@@ -938,32 +942,36 @@ export class TurnOrchestrator {
 
         await this.deps.onPhaseHook?.("after_disk_flush");
 
-        // Final atomic pre-commit cancel check strictly AFTER the last await and BEFORE synchronous SQLite commit!
-        assertNotAborted(options?.signal, "before SQLite commit");
+        let nextCasVersion: number | undefined;
+        const commit = () => {
+          assertNotAborted(options?.signal, "before SQLite commit");
+          const committed = this.deps.ledger.commitVerifiedRevision({
+            projectId: command.projectId,
+            attemptId,
+            commandId: command.commandId,
+            expectedRevision: command.expectedRevision,
+            expectedCasVersion: command.expectedCasVersion,
+            expectedWorkerEpoch: command.workerEpoch,
+            sourceRev,
+            artifactDigestHex: sealedArtifact.artifactDigestHex,
+            artifactDigestLabel: sealedArtifact.artifactDigestLabel,
+            evidence,
+            sessionSnapshot: nextSessionSnapshot,
+            summary,
+            expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
+          });
+          sqlCommitted = true;
+          committedRevision = committed.revision;
+          committedArtifact = sealedArtifact;
+          committedEvidence = evidence;
+          committedSummary = summary;
+          nextCasVersion = committed.nextCasVersion;
+        };
 
-        // Authoritative SQLite commit (enforces DB policy & retains active_attempt_id during sync!)
-        const committed = this.deps.ledger.commitVerifiedRevision({
-          projectId: command.projectId,
-          attemptId,
-          commandId: command.commandId,
-          expectedRevision: command.expectedRevision,
-          expectedCasVersion: command.expectedCasVersion,
-          expectedWorkerEpoch: command.workerEpoch,
-          sourceRev,
-          artifactDigestHex: sealedArtifact.artifactDigestHex,
-          artifactDigestLabel: sealedArtifact.artifactDigestLabel,
-          evidence,
-          sessionSnapshot: nextSessionSnapshot,
-          summary,
-          expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
-        });
-        sqlCommitted = true;
-        committedRevision = committed.revision;
-        committedArtifact = sealedArtifact;
-        committedEvidence = evidence;
-        committedSummary = summary;
-
-        await this.deps.onPhaseHook?.("after_sql_commit");
+        if (!verifyActiveWorkspace) {
+          commit();
+          await this.deps.onPhaseHook?.("after_sql_commit");
+        }
 
         // P0-1: Lease-protected live workspace promotion strictly serialized by OS-level lock!
         await withExclusiveWorkspaceLock(
@@ -971,12 +979,29 @@ export class TurnOrchestrator {
           this.deps.workspaceDir,
           async () => {
             this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
-            await this.deps.store.restoreSource(sourceRev, this.deps.workspaceDir);
+            const restoreGuard = verifyActiveWorkspace ? {
+              beforeApply: async () => {
+                // The replacement is staged. Check the live tree immediately before committing.
+                await verifyActiveWorkspace(baselineSourceRev);
+                commit();
+                await this.deps.onPhaseHook?.("after_sql_commit");
+              },
+            } : undefined;
+            try {
+              await this.deps.store.restoreSource(sourceRev, this.deps.workspaceDir, restoreGuard);
+            } catch (err) {
+              // A newly introduced symlink or special file can invalidate the move plan first.
+              if (verifyActiveWorkspace && !sqlCommitted && err instanceof SandboxViolationError) {
+                await verifyActiveWorkspace(baselineSourceRev);
+              }
+              throw err;
+            }
+            if (nextCasVersion === undefined) throw new Error("Verified revision was not committed");
             this.deps.ledger.completeWorkspaceSync({
               projectId: command.projectId,
               attemptId,
               expectedWorkerEpoch: command.workerEpoch,
-              expectedCasVersion: committed.nextCasVersion,
+              expectedCasVersion: nextCasVersion,
             });
           },
         );
@@ -1074,6 +1099,7 @@ export class TurnOrchestrator {
       }
     }
 
+    if (!committedRevision) throw new Error("Turn finished without a committed revision");
     // Post-commit hooks & events run strictly AFTER SQLite commit + lease release!
     try {
       await this.deps.onPhaseHook?.("after_commit");

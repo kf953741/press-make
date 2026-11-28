@@ -351,6 +351,7 @@ export class StudioWorkerBridge {
       "submitRollback",
       "importAndAdoptLocalAsset",
       "submitAgentTurn",
+      "submitManualFileEdit",
       "submitPlanTurn",
       "generateAndAdoptAsset",
       "adoptInlineGeneratedImage",

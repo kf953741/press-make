@@ -1,15 +1,17 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
+import { access, lstat, readdir, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  assertNoSymlinkPath,
   ensureParentDirsNoSymlink,
   inspectGlbFile,
   renameWithWindowsRetry,
   resolveWorkspacePath,
   type GlbInspectionReport,
 } from "@pressmake/core";
+import { assertBlendHasNoLinkedLibraries } from "./blend-preflight.js";
 
 export interface BlenderDiscoveryStatus {
   found: boolean;
@@ -114,56 +116,87 @@ async function runProcessCollect(
     let settled = false;
     let timedOut = false;
     let aborted = false;
+    let exitCode: number | null = null;
+    let processExited = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let taskkill: ReturnType<typeof spawn> | undefined;
 
+    const cleanup = () => {
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = (code: number | null) => {
+      if (settled) return;
+      cleanup();
+      if (timedOut || aborted) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        taskkill?.kill();
+        taskkill?.unref();
+      }
+      resolve({ code, stdout, stderr, timedOut, aborted });
+    };
     const killTree = () => {
-      try {
-        if (process.platform !== "win32" && child.pid) {
+      if (killTimer) return;
+      // Inherited stdout/stderr can outlive Blender. Bound the termination wait.
+      killTimer = setTimeout(() => finish(exitCode), 2_000);
+      if (process.platform === "win32" && child.pid) {
+        const taskkillExe = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+        taskkill = spawn(taskkillExe, ["/T", "/F", "/PID", String(child.pid)], {
+          cwd: opts.cwd,
+          env: opts.env,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        taskkill.once("error", () => {
+          child.kill();
+          if (processExited) finish(exitCode);
+        });
+        taskkill.once("exit", (code) => {
+          taskkill = undefined;
+          if (code !== 0 && !processExited) child.kill();
+          if (processExited) finish(exitCode);
+        });
+      } else if (child.pid) {
+        try {
           process.kill(-child.pid, "SIGKILL");
-        } else {
+        } catch {
           child.kill("SIGKILL");
         }
-      } catch {
-        // ignore already exited
+        if (processExited) finish(exitCode);
       }
     };
-
     const timer = setTimeout(() => {
       timedOut = true;
       killTree();
     }, opts.timeoutMs);
-
     const onAbort = () => {
       aborted = true;
       killTree();
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const appendCap = (cur: string, chunk: Buffer): string => {
-      const next = cur + chunk.toString("utf8");
-      return next.length > 32_000 ? next.slice(-32_000) : next;
-    };
+    const appendCap = (cur: string, chunk: Buffer): string =>
+      (cur + chunk.toString("utf8")).slice(-32_000);
 
-    child.stdout.on("data", (d: Buffer) => {
-      stdout = appendCap(stdout, d);
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      stderr = appendCap(stderr, d);
-    });
+    child.stdout.on("data", (d: Buffer) => { stdout = appendCap(stdout, d); });
+    child.stderr.on("data", (d: Buffer) => { stderr = appendCap(stderr, d); });
 
     child.on("error", (err) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
+      cleanup();
       reject(err);
     });
-
+    child.on("exit", (code) => {
+      processExited = true;
+      exitCode = code;
+      if ((timedOut || aborted) && !taskkill) finish(code);
+    });
     child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-      resolve({ code, stdout, stderr, timedOut, aborted });
+      if (!taskkill) finish(code);
     });
   });
 }
@@ -178,13 +211,11 @@ async function listCandidateBlenderPaths(configuredPath?: string, env?: Record<s
 
   const pathEnv = env?.PATH ?? env?.Path ?? process.env.PATH ?? process.env.Path ?? "";
   const sep = process.platform === "win32" ? ";" : ":";
-  const binNames = process.platform === "win32" ? ["blender.exe", "blender.cmd"] : ["blender"];
+  const binName = process.platform === "win32" ? "blender.exe" : "blender";
   for (const dir of pathEnv.split(sep)) {
     const trimmed = dir.trim();
     if (!trimmed) continue;
-    for (const name of binNames) {
-      candidates.push({ path: path.join(trimmed, name), source: "path" });
-    }
+    candidates.push({ path: path.join(trimmed, binName), source: "path" });
   }
 
   if (process.platform === "darwin") {
@@ -238,81 +269,54 @@ export async function discoverBlenderCli(opts?: {
   configuredPath?: string;
   env?: Record<string, string>;
   spawnSpec?: BlenderSpawnSpec;
+  signal?: AbortSignal;
 }): Promise<BlenderDiscoveryStatus> {
-  if (opts?.spawnSpec) {
+  const signal = opts?.signal;
+  signal?.throwIfAborted();
+  const candidates = opts?.spawnSpec
+    ? [{ path: opts.spawnSpec.command, source: "configured" as const }]
+    : await listCandidateBlenderPaths(opts?.configuredPath, opts?.env);
+  const env = buildBlenderChildEnv(opts?.env);
+  let firstFailure: BlenderDiscoveryStatus | undefined;
+  const diagnostics: string[] = [];
+  for (const candidate of candidates) {
+    signal?.throwIfAborted();
+    if (process.platform === "win32" && !candidate.path.toLowerCase().endsWith(".exe")) continue;
+    if (!(await isExecutableFile(candidate.path))) continue;
+    const real = await realpath(candidate.path).catch(() => null);
+    if (!real) continue;
+    const base = { found: true, binaryPath: candidate.path, realPath: real, source: candidate.source };
+    const args = [...(opts?.spawnSpec?.args ?? []), "--version"];
     try {
-      const res = await runProcessCollect(opts.spawnSpec.command, [...opts.spawnSpec.args, "--version"], {
+      const res = await runProcessCollect(real, args, {
         cwd: os.tmpdir(),
-        env: buildBlenderChildEnv(opts.env),
+        env,
         timeoutMs: 10_000,
+        ...(signal ? { signal } : {}),
       });
-      const parsed = parseBlenderVersionOutput(`${res.stdout}\n${res.stderr}`);
-      if (!parsed) {
-        return {
-          found: true,
-          compatible: false,
-          version: null,
-          binaryPath: opts.spawnSpec.command,
-          realPath: opts.spawnSpec.command,
-          source: "configured",
-          diagnostic: "Could not parse Blender version output",
-        };
+      signal?.throwIfAborted();
+      const parsed = res.code === 0 && !res.timedOut && !res.aborted
+        ? parseBlenderVersionOutput(`${res.stdout}\n${res.stderr}`)
+        : null;
+      if (parsed && parsed.major >= MIN_BLENDER_MAJOR) {
+        return { ...base, compatible: true, version: parsed.version, diagnostic: diagnostics.join("\n") || null };
       }
-      const compatible = parsed.major >= MIN_BLENDER_MAJOR;
-      return {
-        found: true,
-        compatible,
-        version: parsed.version,
-        binaryPath: opts.spawnSpec.command,
-        realPath: opts.spawnSpec.command,
-        source: "configured",
-        diagnostic: compatible ? null : `Blender ${parsed.version} detected; Blender ${MIN_BLENDER_MAJOR}.0+ is required.`,
-      };
+      const detail = parsed ? `Blender ${parsed.version} is incompatible (requires Blender 4.0+)`
+        : res.timedOut ? "Blender --version timed out"
+          : res.code !== 0 ? `Blender --version exited with code ${res.code}`
+            : "Could not parse Blender version output";
+      const diagnostic = `${candidate.path}: ${detail}`;
+      diagnostics.push(diagnostic);
+      firstFailure ??= { ...base, compatible: false, version: parsed?.version ?? null, diagnostic };
     } catch (err) {
-      return {
-        found: false,
-        compatible: false,
-        version: null,
-        binaryPath: null,
-        realPath: null,
-        source: "none",
-        diagnostic: err instanceof Error ? err.message : String(err),
-      };
+      signal?.throwIfAborted();
+      const diagnostic = `${candidate.path}: ${err instanceof Error ? err.message : String(err)}`;
+      diagnostics.push(diagnostic);
+      firstFailure ??= { ...base, compatible: false, version: null, diagnostic };
     }
   }
-
-  const candidates = await listCandidateBlenderPaths(opts?.configuredPath, opts?.env);
-  for (const cand of candidates) {
-    if (!(await isExecutableFile(cand.path))) continue;
-    let realPath: string;
-    try {
-      realPath = await realpath(cand.path);
-    } catch {
-      continue;
-    }
-    try {
-      const res = await runProcessCollect(realPath, ["--version"], {
-        cwd: os.tmpdir(),
-        env: buildBlenderChildEnv(opts?.env),
-        timeoutMs: 10_000,
-      });
-      const parsed = parseBlenderVersionOutput(`${res.stdout}\n${res.stderr}`);
-      if (!parsed) continue;
-      const compatible = parsed.major >= MIN_BLENDER_MAJOR;
-      return {
-        found: true,
-        compatible,
-        version: parsed.version,
-        binaryPath: cand.path,
-        realPath,
-        source: cand.source,
-        diagnostic: compatible ? null : `Detected Blender ${parsed.version}; Press Make requires Blender 4.0+.`,
-      };
-    } catch {
-      continue;
-    }
-  }
-
+  signal?.throwIfAborted();
+  if (firstFailure) return { ...firstFailure, diagnostic: diagnostics.join("\n") };
   return {
     found: false,
     compatible: false,
@@ -322,21 +326,75 @@ export async function discoverBlenderCli(opts?: {
     source: "none",
     diagnostic: opts?.configuredPath
       ? `Configured Blender path is unavailable: ${opts.configuredPath}`
-      : "No local Blender 4.0+ CLI found. Install Blender 4.x to convert .blend files to .glb.",
+      : "No local Blender 4.0+ CLI found. Install Blender to convert .blend files to .glb.",
   };
 }
 
-/**
- * Constant Python snippet passed via `--python-expr`. Output path is passed ONLY through `PM_GLB_OUT`
- * environment variable (zero string interpolation / zero Python code injection!).
- */
-const BLEND_TO_GLB_PYTHON = [
-  "import os, sys, bpy",
-  "out = os.environ.get('PM_GLB_OUT', '')",
-  "if not out: raise SystemExit('PM_GLB_OUT missing')",
-  "bpy.ops.export_scene.gltf(filepath=out, export_format='GLB', export_apply=True)",
-].join("; ");
+/** Fixed code with all input, output and workspace paths passed through environment variables. */
+const BLEND_TO_GLB_PYTHON = String.raw`
+import os
+import bpy
 
+root = os.path.normcase(os.path.realpath(os.environ["PM_BLEND_ROOT"]))
+blend = os.environ["PM_BLEND_INPUT"]
+out = os.environ["PM_GLB_OUT"]
+
+def require_workspace_path(absolute, resource):
+    resolved = os.path.realpath(absolute)
+    try:
+        inside = os.path.commonpath([root, os.path.normcase(resolved)]) == root
+    except ValueError:
+        inside = False
+    if not inside:
+        raise RuntimeError(f"External Blender {resource} outside candidate workspace: {absolute}")
+    return resolved
+
+# Inspect linked library metadata without opening or importing its datablocks.
+pending = [require_workspace_path(blend, "input")]
+checked = set()
+while pending:
+    candidate = pending.pop()
+    if candidate in checked:
+        continue
+    checked.add(candidate)
+    if len(checked) > 256:
+        raise RuntimeError("Too many linked Blender libraries")
+    with bpy.data.libraries.load(candidate) as (source, target):
+        dependencies = getattr(source, "libraries", None)
+        if dependencies is None:
+            if os.environ["PM_BLEND_LEGACY_CHECKED"] != "1":
+                raise RuntimeError("Blender cannot inspect linked libraries before opening this blend")
+        else:
+            for library in dependencies:
+                if not library.is_archive:
+                    absolute = bpy.path.abspath(library.filepath, start=os.path.dirname(candidate))
+                    pending.append(require_workspace_path(absolute, "library"))
+
+if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False):
+    raise RuntimeError("Blender could not open the input blend")
+
+for library in bpy.data.libraries:
+    if library.filepath and not library.packed_file and not getattr(library, "is_archive", False):
+        require_workspace_path(bpy.path.abspath(library.filepath, library=library.parent), "library")
+
+for image in bpy.data.images:
+    if image.source in {"GENERATED", "VIEWER"}:
+        continue
+    if image.source == "TILED":
+        packed = {part.tile_number for part in image.packed_files if part.packed_file}
+        for tile in image.tiles:
+            if tile.number in packed or not image.filepath:
+                continue
+            index = tile.number - 1001
+            filename = image.filepath.replace("<UDIM>", str(tile.number))
+            filename = filename.replace("<UVTILE>", f"u{index % 10 + 1}_v{index // 10 + 1}")
+            require_workspace_path(bpy.path.abspath(filename, library=image.library), "image")
+    elif image.filepath and not image.packed_file:
+        require_workspace_path(bpy.path.abspath(image.filepath, library=image.library), "image")
+
+if "FINISHED" not in bpy.ops.export_scene.gltf(filepath=out, export_format="GLB", export_apply=True):
+    raise RuntimeError("Blender GLB export did not finish")
+`;
 /**
  * Safely converts a workspace `.blend` file into a verified self-contained `.glb` file using
  * `blender --background --factory-startup --disable-autoexec` (preventing untrusted embedded `.blend`
@@ -344,6 +402,7 @@ const BLEND_TO_GLB_PYTHON = [
  */
 export async function convertBlendToGlb(opts: ConvertBlendToGlbOptions): Promise<ConvertBlendToGlbResult> {
   const startedAt = Date.now();
+  opts.signal?.throwIfAborted();
   const inRel = opts.inputRelPath.trim();
   const outRel = opts.outputRelPath.trim();
   if (!inRel.toLowerCase().endsWith(".blend")) {
@@ -361,18 +420,21 @@ export async function convertBlendToGlb(opts: ConvertBlendToGlbOptions): Promise
 
   const canonicalWs = await realpath(opts.workspaceDir);
   const resolvedOutput = await resolveWorkspacePath(canonicalWs, outRel, { allowMissingLeaf: true });
-  await ensureParentDirsNoSymlink(canonicalWs, outRel.split("/"));
-  await mkdir(path.dirname(resolvedOutput), { recursive: true });
-
   const status = await discoverBlenderCli({
     ...(opts.configuredBlenderPath ? { configuredPath: opts.configuredBlenderPath } : {}),
     ...(opts.env ? { env: opts.env } : {}),
     ...(opts.spawnSpec ? { spawnSpec: opts.spawnSpec } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
   });
   if (!status.found || !status.compatible || !status.realPath) {
     throw new Error(status.diagnostic ?? "Blender 4.0+ CLI is not available");
   }
 
+  const version = parseBlenderVersionOutput(`Blender ${status.version}`);
+  const legacy = Boolean(version && (version.major < 5 || (version.major === 5 && version.minor < 2)));
+  if (legacy && !opts.spawnSpec) await assertBlendHasNoLinkedLibraries(resolvedInput, opts.signal);
+  opts.signal?.throwIfAborted();
+  await ensureParentDirsNoSymlink(canonicalWs, outRel.split("/"));
   const tmpOut = path.join(path.dirname(resolvedOutput), `.pm-glb-${randomUUID()}.glb`);
   const cmd = opts.spawnSpec?.command ?? status.realPath;
   const baseArgs = opts.spawnSpec?.args ?? [];
@@ -381,7 +443,8 @@ export async function convertBlendToGlb(opts: ConvertBlendToGlbOptions): Promise
     "--background",
     "--factory-startup",
     "--disable-autoexec",
-    resolvedInput,
+    "--python-exit-code",
+    "1",
     "--python-expr",
     BLEND_TO_GLB_PYTHON,
   ];
@@ -389,7 +452,13 @@ export async function convertBlendToGlb(opts: ConvertBlendToGlbOptions): Promise
   try {
     const res = await runProcessCollect(cmd, args, {
       cwd: canonicalWs,
-      env: buildBlenderChildEnv({ ...(opts.env ?? {}), PM_GLB_OUT: tmpOut }),
+      env: buildBlenderChildEnv({
+        ...opts.env,
+        PM_BLEND_ROOT: canonicalWs,
+        PM_BLEND_INPUT: resolvedInput,
+        PM_BLEND_LEGACY_CHECKED: legacy && !opts.spawnSpec ? "1" : "0",
+        PM_GLB_OUT: tmpOut,
+      }),
       timeoutMs: Math.max(5_000, Math.min(300_000, opts.timeoutMs ?? 120_000)),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
@@ -402,11 +471,19 @@ export async function convertBlendToGlb(opts: ConvertBlendToGlbOptions): Promise
       throw new Error("Blender .blend -> .glb export timed out");
     }
     if (res.code !== 0) {
-      throw new Error(`Blender exited with code ${res.code}: ${(res.stderr || res.stdout).slice(-600)}`);
+      const output = `${res.stdout}\n${res.stderr}`.trim();
+      const exception = output.split("\n").findLast((line) => /^[\w.]+(?:Error|Exception):\s/.test(line.trim()));
+      throw new Error(`Blender exited with code ${res.code}: ${(exception?.trim().slice(0, 600) ?? output.slice(-600))}`);
     }
 
-    const inspection = await inspectGlbFile(tmpOut);
-    await renameWithWindowsRetry(tmpOut, resolvedOutput);
+    opts.signal?.throwIfAborted();
+    const inspection = await inspectGlbFile(tmpOut, opts.signal ? { signal: opts.signal } : undefined);
+    if (!inspection.valid || !inspection.selfContained) {
+      throw new Error("Blender output must be a valid, self-contained GLB");
+    }
+    await assertNoSymlinkPath(resolvedOutput, { leaf: "file", allowMissing: true });
+    opts.signal?.throwIfAborted();
+    await renameWithWindowsRetry(tmpOut, resolvedOutput, opts.signal);
     return {
       ok: true,
       inputPath: inRel,

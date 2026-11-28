@@ -37,6 +37,7 @@ export interface ZipFileInput {
  * POSIX `/` separators, deterministic DOS timestamps, and verified CRC-32 checksums.
  */
 export function buildDeterministicZip(entries: readonly ZipFileInput[]): Buffer {
+  if (entries.length > 0xffff) throw new Error("ZIP supports at most 65,535 entries");
   const sorted = [...entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];

@@ -1,6 +1,4 @@
-import { constants as fsConstants } from "node:fs";
-import { open } from "node:fs/promises";
-import { resolveWorkspacePath } from "./sandbox.js";
+import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";
 
 const GLB_MAGIC = 0x46546c67; // "glTF" little-endian
 const GLB_VERSION_2 = 2;
@@ -8,7 +6,7 @@ const CHUNK_TYPE_JSON = 0x4e4f534a; // "JSON"
 const CHUNK_TYPE_BIN = 0x004e4942; // "BIN\0"
 const MAX_GLB_JSON_CHUNK_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_GLB_FILE_BYTES = 256 * 1024 * 1024;
-const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const MAX_GLB_CHUNKS = 32;
 
 export interface GlbBounds {
   min: [number, number, number];
@@ -60,14 +58,16 @@ function isFiniteVec3(v: unknown): v is [number, number, number] {
 }
 
 function parseGlbJsonChunk(
-  jsonText: string,
+  json: Buffer,
   fileBytes: number,
-  jsonChunkBytes: number,
-  binChunkBytes: number,
+  binChunkBytes: number | undefined,
+  signal?: AbortSignal,
 ): GlbInspectionReport {
   let root: Record<string, unknown>;
   try {
-    const parsed = JSON.parse(jsonText);
+    if (json.includes(0)) throw new Error("JSON chunk contains NUL bytes; GLB padding must use spaces");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(json);
+    const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("glTF JSON root must be an object");
     }
@@ -78,8 +78,8 @@ function parseGlbJsonChunk(
 
   const asset = asRecord(root.asset);
   const assetVersion = typeof asset?.version === "string" ? asset.version : "";
-  if (!assetVersion.startsWith("2.")) {
-    throw new Error(`Unsupported glTF asset.version "${assetVersion || "missing"}" (expected 2.x)`);
+  if (assetVersion !== "2.0" || (asset?.minVersion !== undefined && asset.minVersion !== "2.0")) {
+    throw new Error(`Unsupported glTF asset version "${assetVersion || "missing"}" (expected 2.0)`);
   }
   const generator = typeof asset?.generator === "string" && asset.generator.trim()
     ? asset.generator.trim()
@@ -92,15 +92,53 @@ function parseGlbJsonChunk(
   const textures = asArray(root.textures);
   const animations = asArray(root.animations);
   const accessors = asArray(root.accessors).map((a) => asRecord(a));
-  const buffers = asArray(root.buffers);
-  const images = asArray(root.images);
-
+  const buffers = optionalArray(root, "buffers");
+  const views = optionalArray(root, "bufferViews");
+  const images = optionalArray(root, "images");
   const externalUris: string[] = [];
-  for (const item of [...buffers, ...images]) {
-    const rec = asRecord(item);
-    const uri = typeof rec?.uri === "string" ? rec.uri.trim() : "";
-    if (uri && !uri.toLowerCase().startsWith("data:")) {
-      externalUris.push(uri);
+  const resourceUri = (record: Record<string, unknown>, label: string): string | undefined => {
+    if (record.uri === undefined) return undefined;
+    if (typeof record.uri !== "string" || !record.uri.trim()) throw new Error(`Invalid ${label}.uri`);
+    const uri = record.uri.trim();
+    if (!uri.toLowerCase().startsWith("data:")) externalUris.push(uri);
+    return uri;
+  };
+
+  const bufferSizes = buffers.map((item, index) => {
+    signal?.throwIfAborted();
+    const label = `glTF buffers[${index}]`;
+    const buffer = asRecord(item);
+    if (!buffer) throw new Error(`Invalid ${label}`);
+    const size = nonnegativeInteger(buffer.byteLength, `${label}.byteLength`, 1);
+    if (resourceUri(buffer, label) === undefined &&
+        (index !== 0 || binChunkBytes === undefined || size > binChunkBytes || binChunkBytes - size > 3)) {
+      throw new Error(`${label} does not match the embedded GLB BIN chunk`);
+    }
+    return size;
+  });
+
+  for (const [index, item] of views.entries()) {
+    signal?.throwIfAborted();
+    const label = `glTF bufferViews[${index}]`;
+    const view = asRecord(item);
+    if (!view) throw new Error(`Invalid ${label}`);
+    const size = nonnegativeInteger(view.byteLength, `${label}.byteLength`, 1);
+    const offset = nonnegativeInteger(view.byteOffset === undefined ? 0 : view.byteOffset, `${label}.byteOffset`);
+    const bufferIndex = nonnegativeInteger(view.buffer, `${label}.buffer`);
+    const bufferSize = bufferSizes[bufferIndex];
+    if (bufferSize === undefined || size > bufferSize - offset) {
+      throw new Error(`${label} exceeds the referenced buffer's byte length`);
+    }
+  }
+
+  for (const [index, item] of images.entries()) {
+    signal?.throwIfAborted();
+    const image = asRecord(item);
+    const label = `glTF images[${index}]`;
+    if (!image) throw new Error(`Invalid ${label}`);
+    if (resourceUri(image, label) === undefined) {
+      const view = nonnegativeInteger(image.bufferView, `${label}.bufferView`);
+      if (view >= views.length) throw new Error(`${label} references a missing bufferView`);
     }
   }
 
@@ -115,6 +153,7 @@ function parseGlbJsonChunk(
   let maxZ = -Infinity;
 
   for (const rawMesh of meshes) {
+    signal?.throwIfAborted();
     const mesh = asRecord(rawMesh);
     const prims = asArray(mesh?.primitives);
     for (const rawPrim of prims) {
@@ -181,8 +220,8 @@ function parseGlbJsonChunk(
     valid: true,
     version: GLB_VERSION_2,
     fileBytes,
-    jsonChunkBytes,
-    binChunkBytes,
+    jsonChunkBytes: json.length,
+    binChunkBytes: binChunkBytes ?? 0,
     ...(generator ? { generator } : {}),
     sceneCount: scenes.length,
     nodeCount: nodes.length,
@@ -204,169 +243,128 @@ function meshCountIsEmpty(meshCount: number, primitiveCount: number): boolean {
   return meshCount === 0 || primitiveCount === 0;
 }
 
-/**
- * Pure-Node glTF 2.0 binary (`.glb`) buffer validator & metadata extractor.
- */
-export function inspectGlbBuffer(raw: Uint8Array): GlbInspectionReport {
-  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-  if (buf.byteLength < 20) {
-    throw new Error(`GLB truncated: expected at least 20 bytes, got ${buf.byteLength}`);
+function optionalArray(root: Record<string, unknown>, key: string): unknown[] {
+  if (root[key] !== undefined && !Array.isArray(root[key])) {
+    throw new Error(`glTF ${key} must be an array`);
   }
-  const magic = buf.readUInt32LE(0);
+  return asArray(root[key]);
+}
+
+function nonnegativeInteger(value: unknown, label: string, min = 0): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return value;
+}
+
+interface GlbReadOptions {
+  maxFileBytes?: number;
+  signal?: AbortSignal;
+}
+
+function checkGlbSize(bytes: number, max = DEFAULT_MAX_GLB_FILE_BYTES): void {
+  if (bytes < 20) throw new Error(`GLB truncated: expected at least 20 bytes, got ${bytes}`);
+  if (bytes > max) throw new Error(`GLB file exceeds maximum supported size (${bytes} > ${max})`);
+}
+
+/** Shared layout validation for the in-memory and random-access readers. */
+function* readGlbLayout(header: Buffer, size: number, signal?: AbortSignal): Generator<number, {
+  jsonBytes: number;
+  binBytes?: number;
+}, Buffer> {
+  const magic = header.readUInt32LE(0);
   if (magic !== GLB_MAGIC) {
     throw new Error(`Invalid GLB magic header (expected "glTF", got 0x${magic.toString(16)})`);
   }
-  const version = buf.readUInt32LE(4);
-  if (version !== GLB_VERSION_2) {
-    throw new Error(`Unsupported GLB version ${version} (expected 2)`);
-  }
-  const declaredLen = buf.readUInt32LE(8);
-  if (declaredLen !== buf.byteLength) {
-    throw new Error(`GLB header length mismatch: header=${declaredLen}, actual=${buf.byteLength}`);
-  }
+  const version = header.readUInt32LE(4);
+  if (version !== GLB_VERSION_2) throw new Error(`Unsupported GLB version ${version} (expected 2)`);
+  const declared = header.readUInt32LE(8);
+  if (declared !== size) throw new Error(`GLB header length mismatch: header=${declared}, actual=${size}`);
 
-  const jsonChunkLen = buf.readUInt32LE(12);
-  const jsonChunkType = buf.readUInt32LE(16);
-  if (jsonChunkType !== CHUNK_TYPE_JSON) {
-    throw new Error("GLB first chunk must be JSON (0x4E4F534A)");
-  }
-  if (jsonChunkLen === 0 || jsonChunkLen > MAX_GLB_JSON_CHUNK_BYTES || jsonChunkLen % 4 !== 0) {
-    throw new Error(`Invalid GLB JSON chunk length: ${jsonChunkLen}`);
-  }
-  let offset = 20 + jsonChunkLen;
-  if (offset > buf.byteLength) {
-    throw new Error("GLB JSON chunk extends past end of file");
-  }
-  const jsonText = buf.subarray(20, offset).toString("utf8").replace(/\0+$/, "").trim();
-
-  let binChunkBytes = 0;
-  let seenBin = false;
-  while (offset < buf.byteLength) {
-    if (offset + 8 > buf.byteLength) {
-      throw new Error("GLB trailing truncated chunk header");
+  let offset = 12;
+  let jsonBytes = 0;
+  let binBytes: number | undefined;
+  for (let chunk = 0; offset < size; chunk++) {
+    signal?.throwIfAborted();
+    if (chunk >= MAX_GLB_CHUNKS) throw new Error(`GLB exceeds ${MAX_GLB_CHUNKS} chunks`);
+    if (size - offset < 8) throw new Error("GLB trailing truncated chunk header");
+    const chunkHeader: Buffer = yield offset;
+    const length = chunkHeader.readUInt32LE(0);
+    const type = chunkHeader.readUInt32LE(4);
+    if (length % 4 !== 0) throw new Error(`GLB chunk at offset ${offset} is not 4-byte aligned`);
+    if (length > size - offset - 8) throw new Error(`GLB chunk at offset ${offset} extends past end of file`);
+    if (chunk === 0) {
+      if (type !== CHUNK_TYPE_JSON) throw new Error("GLB first chunk must be JSON (0x4E4F534A)");
+      if (length === 0 || length > MAX_GLB_JSON_CHUNK_BYTES) throw new Error("Invalid GLB JSON chunk length");
+      jsonBytes = length;
+    } else if (type === CHUNK_TYPE_JSON) {
+      throw new Error("GLB contains multiple JSON chunks");
+    } else if (type === CHUNK_TYPE_BIN) {
+      if (chunk !== 1) throw new Error("GLB BIN chunk must be the second chunk");
+      binBytes = length;
     }
-    const cLen = buf.readUInt32LE(offset);
-    const cType = buf.readUInt32LE(offset + 4);
-    if (cLen % 4 !== 0) {
-      throw new Error(`GLB chunk at offset ${offset} is not 4-byte aligned (len=${cLen})`);
-    }
-    offset += 8;
-    if (offset + cLen > buf.byteLength) {
-      throw new Error(`GLB chunk at offset ${offset - 8} extends past end of file`);
-    }
-    if (cType === CHUNK_TYPE_BIN) {
-      if (seenBin) throw new Error("GLB contains multiple BIN chunks");
-      seenBin = true;
-      binChunkBytes = cLen;
-    }
-    offset += cLen;
+    offset += 8 + length;
   }
-
-  return parseGlbJsonChunk(jsonText, buf.byteLength, jsonChunkLen, binChunkBytes);
+  return { jsonBytes, ...(binBytes === undefined ? {} : { binBytes }) };
 }
 
-/**
- * Inspects a `.glb` file on disk using O(1) memory with respect to the BIN geometry buffer
- * (reads ONLY the 12-byte GLB header, chunk framing headers, and bounded JSON chunk!).
- */
-export async function inspectGlbFile(
-  filePath: string,
-  opts?: { maxFileBytes?: number },
-): Promise<GlbInspectionReport> {
-  const maxFileBytes = opts?.maxFileBytes ?? DEFAULT_MAX_GLB_FILE_BYTES;
-  const fh = await open(filePath, fsConstants.O_RDONLY | O_NOFOLLOW);
-  try {
-    const st = await fh.stat();
-    if (!st.isFile()) {
-      throw new Error("GLB target is not a regular file");
-    }
-    if (st.size < 20) {
-      throw new Error(`GLB file too small (${st.size} bytes)`);
-    }
-    if (st.size > maxFileBytes) {
-      throw new Error(`GLB file exceeds maximum supported size (${st.size} > ${maxFileBytes})`);
-    }
+/** Pure-Node glTF 2.0 binary validator and metadata extractor. */
+export function inspectGlbBuffer(raw: Uint8Array, opts?: GlbReadOptions): GlbInspectionReport {
+  const signal = opts?.signal;
+  signal?.throwIfAborted();
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  checkGlbSize(buf.length, opts?.maxFileBytes);
+  const layout = readGlbLayout(buf.subarray(0, 12), buf.length, signal);
+  let step = layout.next();
+  while (!step.done) step = layout.next(buf.subarray(step.value, step.value + 8));
+  const { jsonBytes, binBytes } = step.value;
+  return parseGlbJsonChunk(buf.subarray(20, 20 + jsonBytes), buf.length, binBytes, signal);
+}
 
+/** Reads only chunk headers and the bounded JSON chunk, regardless of geometry size. */
+export async function inspectGlbFile(filePath: string, opts?: GlbReadOptions): Promise<GlbInspectionReport> {
+  const signal = opts?.signal;
+  signal?.throwIfAborted();
+  const fh = await openVerifiedRegularFile(filePath);
+  try {
+    const before = await fh.stat();
+    checkGlbSize(before.size, opts?.maxFileBytes);
     const readExact = async (pos: number, len: number): Promise<Buffer> => {
       const out = Buffer.allocUnsafe(len);
-      let readTotal = 0;
-      while (readTotal < len) {
-        const { bytesRead } = await fh.read(out, readTotal, len - readTotal, pos + readTotal);
+      let total = 0;
+      while (total < len) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await fh.read(out, total, Math.min(64 * 1024, len - total), pos + total);
         if (bytesRead === 0) throw new Error("Unexpected EOF while reading GLB file");
-        readTotal += bytesRead;
+        total += bytesRead;
       }
       return out;
     };
-
-    const head = await readExact(0, 20);
-    const magic = head.readUInt32LE(0);
-    if (magic !== GLB_MAGIC) {
-      throw new Error(`Invalid GLB magic header (expected "glTF", got 0x${magic.toString(16)})`);
+    const layout = readGlbLayout(await readExact(0, 12), before.size, signal);
+    let step = layout.next();
+    while (!step.done) step = layout.next(await readExact(step.value, 8));
+    const { jsonBytes, binBytes } = step.value;
+    const json = await readExact(20, jsonBytes);
+    const after = await fh.stat();
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
+      throw new Error("GLB file changed during inspection");
     }
-    const version = head.readUInt32LE(4);
-    if (version !== GLB_VERSION_2) {
-      throw new Error(`Unsupported GLB version ${version} (expected 2)`);
-    }
-    const declaredLen = head.readUInt32LE(8);
-    if (declaredLen !== st.size) {
-      throw new Error(`GLB header length mismatch: header=${declaredLen}, fileSize=${st.size}`);
-    }
-
-    const jsonChunkLen = head.readUInt32LE(12);
-    const jsonChunkType = head.readUInt32LE(16);
-    if (jsonChunkType !== CHUNK_TYPE_JSON) {
-      throw new Error("GLB first chunk must be JSON (0x4E4F534A)");
-    }
-    if (jsonChunkLen === 0 || jsonChunkLen > MAX_GLB_JSON_CHUNK_BYTES || jsonChunkLen % 4 !== 0) {
-      throw new Error(`Invalid GLB JSON chunk length: ${jsonChunkLen}`);
-    }
-    let offset = 20 + jsonChunkLen;
-    if (offset > st.size) {
-      throw new Error("GLB JSON chunk extends past end of file");
-    }
-    const jsonBuf = await readExact(20, jsonChunkLen);
-    const jsonText = jsonBuf.toString("utf8").replace(/\0+$/, "").trim();
-
-    let binChunkBytes = 0;
-    let seenBin = false;
-    while (offset < st.size) {
-      if (offset + 8 > st.size) {
-        throw new Error("GLB trailing truncated chunk header");
-      }
-      const ch = await readExact(offset, 8);
-      const cLen = ch.readUInt32LE(0);
-      const cType = ch.readUInt32LE(4);
-      if (cLen % 4 !== 0) {
-        throw new Error(`GLB chunk at offset ${offset} is not 4-byte aligned (len=${cLen})`);
-      }
-      offset += 8;
-      if (offset + cLen > st.size) {
-        throw new Error(`GLB chunk at offset ${offset - 8} extends past end of file`);
-      }
-      if (cType === CHUNK_TYPE_BIN) {
-        if (seenBin) throw new Error("GLB contains multiple BIN chunks");
-        seenBin = true;
-        binChunkBytes = cLen;
-      }
-      offset += cLen;
-    }
-
-    return parseGlbJsonChunk(jsonText, st.size, jsonChunkLen, binChunkBytes);
+    signal?.throwIfAborted();
+    return parseGlbJsonChunk(json, before.size, binBytes, signal);
   } finally {
     await fh.close();
   }
 }
 
-/**
- * Inspects a `.glb` inside a Press Make workspace with strict path & symlink containment.
- */
+/** Inspects a GLB under the same workspace path checks as other asset reads. */
 export async function inspectGlbInWorkspace(
   workspaceDir: string,
   relPath: string,
+  opts?: GlbReadOptions,
 ): Promise<GlbInspectionReport & { path: string }> {
+  opts?.signal?.throwIfAborted();
   const fullPath = await resolveWorkspacePath(workspaceDir, relPath);
-  const report = await inspectGlbFile(fullPath);
-  return { path: relPath, ...report };
+  return { path: relPath, ...(await inspectGlbFile(fullPath, opts)) };
 }
 
 /**
@@ -428,7 +426,7 @@ export function buildMinimalValidGlb(opts?: {
   const jsonPad = (4 - (jsonRaw.byteLength % 4)) % 4;
   const jsonChunk = jsonPad ? Buffer.concat([jsonRaw, Buffer.alloc(jsonPad, 0x20)]) : jsonRaw;
 
-  const totalLen = 12 + 8 + jsonChunk.byteLength + 8 + binChunk.byteLength;
+  const totalLen = 12 + 8 + jsonChunk.byteLength + (opts?.externalUri ? 0 : 8 + binChunk.byteLength);
   const out = Buffer.alloc(totalLen);
   out.writeUInt32LE(GLB_MAGIC, 0);
   out.writeUInt32LE(GLB_VERSION_2, 4);
@@ -436,9 +434,11 @@ export function buildMinimalValidGlb(opts?: {
   out.writeUInt32LE(jsonChunk.byteLength, 12);
   out.writeUInt32LE(CHUNK_TYPE_JSON, 16);
   jsonChunk.copy(out, 20);
-  const binHeaderOffset = 20 + jsonChunk.byteLength;
-  out.writeUInt32LE(binChunk.byteLength, binHeaderOffset);
-  out.writeUInt32LE(CHUNK_TYPE_BIN, binHeaderOffset + 4);
-  binChunk.copy(out, binHeaderOffset + 8);
+  if (!opts?.externalUri) {
+    const binHeaderOffset = 20 + jsonChunk.byteLength;
+    out.writeUInt32LE(binChunk.byteLength, binHeaderOffset);
+    out.writeUInt32LE(CHUNK_TYPE_BIN, binHeaderOffset + 4);
+    binChunk.copy(out, binHeaderOffset + 8);
+  }
   return out;
 }
