@@ -71,12 +71,26 @@ function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unkno
 
   for (const exe of psCandidates) {
     try {
+      // CRITICAL on Windows GUI-subsystem processes (e.g. Electron UtilityProcess):
+      // PowerShell 5.1 hangs waiting for stdin unless BOTH `-InputFormat None` AND
+      // `stdio: ["ignore", "pipe", "pipe"]` are explicitly passed!
       const out = execFileSync(
         exe,
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCommand],
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-InputFormat",
+          "None",
+          "-OutputFormat",
+          "Text",
+          "-Command",
+          psCommand,
+        ],
         {
           encoding: "utf8",
-          timeout: 5000,
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 8000,
           windowsHide: true,
         },
       );
@@ -86,8 +100,12 @@ function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unkno
         return kind;
       }
       return "unknown";
-    } catch {
-      // Try next PowerShell candidate if binary wasn't found
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") {
+        continue;
+      }
+      // Binary existed but failed/timed out; try next candidate only if another binary exists
     }
   }
   return "unknown";
