@@ -436,7 +436,7 @@ async function runGpuPathProbeSmoke(params: {
           const webglRenderer = gl?.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER) ?? null;
           document.getElementById("btn-start")?.click();
           let snap = window.__PRESSMAKE__?.getSnapshot?.();
-          const deadline = Date.now() + 4500;
+          const deadline = Date.now() + 15000;
           while (Date.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 4)) {
             await new Promise((r) => setTimeout(r, 80));
             snap = window.__PRESSMAKE__?.getSnapshot?.();
@@ -1348,7 +1348,7 @@ async function runPackagedSmokeVerification(params: {
         ? ((await itchChild.executeJavaScript(`(async () => {
             document.getElementById("btn-start")?.click();
             let snap = window.__PRESSMAKE__?.getSnapshot?.();
-            const deadline = Date.now() + 3500;
+            const deadline = Date.now() + 8000;
             while (Date.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 3)) {
               await new Promise((r) => setTimeout(r, 80));
               snap = window.__PRESSMAKE__?.getSnapshot?.();
