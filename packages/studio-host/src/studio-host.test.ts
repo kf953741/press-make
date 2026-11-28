@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -2216,22 +2216,36 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const projectDir = path.join(tmpRoot, "m33-plan-proj");
     const externalStaging = path.join(tmpRoot, "m33-ext-staging");
     let planCallCount = 0;
+    const prompts: string[] = [];
+    const tokens: string[] = [];
+    const slowPlanStarted = latch();
+    const releaseSlowPlan = latch();
+    const slowFactoryStarted = latch();
+    const releaseSlowFactory = latch();
+    let failNextFactory = false;
 
     const host = new StudioHost({
       playtest: makePassingPlaytestExecutor(),
       externalStagingBaseDir: externalStaging,
-      codingSessionFactory: async (ctx) => ({
+      codingSessionFactory: async (ctx) => {
+        tokens.push(ctx.turnToken ?? "");
+        if (ctx.turnToken === "slow-approval") {
+          slowFactoryStarted.resolve();
+          await releaseSlowFactory.promise;
+        }
+        if (failNextFactory) {
+          failNextFactory = false;
+          throw new Error("temporary factory failure");
+        }
+        return {
         adapterKind: "pi-sdk",
         async run(req) {
           if (req.mode === "plan") {
             planCallCount++;
-            // Verify in-turn candidate playtest works inside Plan Mode without mutating candidate workspace!
-            if (ctx.playtestCandidate) {
-              const pt = await ctx.playtestCandidate({ candidateWorkspaceDir: req.workspaceDir });
-              expect(pt.ok).toBe(true);
-              expect(pt.promotable).toBe(true);
-              expect(pt.screenshotDataUrls.length).toBeGreaterThanOrEqual(1);
-              expect(pt.screenshotDataUrls[0]?.startsWith("data:image/png;base64,")).toBe(true);
+            expect(ctx.playtestCandidate).toBeUndefined();
+            if (req.userPrompt === "slow plan") {
+              slowPlanStarted.resolve();
+              await releaseSlowPlan.promise;
             }
             if (!req.questionnaireAnswers) {
               return {
@@ -2282,7 +2296,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               snapshot: await (await createDeterministicStudioSession()).exportSnapshot(),
             };
           }
-          // Execute mode: mutate turnRate
+          prompts.push(req.userPrompt);
           const cfgPath = path.join(req.workspaceDir, "src", "config.json");
           const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
           cfg.values.turnRate = 3.9;
@@ -2308,7 +2322,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         async exportSnapshot() {
           return (await createDeterministicStudioSession()).exportSnapshot();
         },
-      }),
+        };
+      },
     });
 
     try {
@@ -2323,11 +2338,32 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(boot?.committed).toBe(true);
       const snapV1 = await host.getProjectState();
 
-      // 1. Standalone playtestCandidateWorkspace leaves pointers untouched
+      const main = path.join(projectDir, "src", "main.ts");
+      const pristine = await readFile(main, "utf8");
+      await mkdir(path.join(projectDir, "src", "Library"));
+      await mkdir(path.join(projectDir, "src", "Obj"));
+      await writeFile(path.join(projectDir, "src", "Library", "library.ts"), "export const a = 1;");
+      await writeFile(path.join(projectDir, "src", "Obj", "object.ts"), "export const b = 2;");
+      await writeFile(main, 'import "./Library/library"; import "./Obj/object";\n' + pristine);
       const ptDirect = await host.playtestCandidateWorkspace({ candidateWorkspaceDir: projectDir });
-      expect(ptDirect.ok).toBe(true);
+      expect(ptDirect.ok, ptDirect.summary).toBe(true);
       expect(ptDirect.screenshotDataUrls[0]?.startsWith("data:image/png;base64,")).toBe(true);
       expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+      await writeFile(main, pristine);
+
+      const orphan = path.join(externalStaging, "run-stale");
+      await mkdir(orphan, { recursive: true });
+      const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await utimes(orphan, old, old);
+      await host.pruneProjectCache({ ...base });
+      await expect(lstat(orphan)).rejects.toMatchObject({ code: "ENOENT" });
+
+      for (const [expectedRevision, expectedCasVersion] of [[0, snapV1.pointers.casVersion], [1, 0]]) {
+        await expect(host.submitPlanTurn({
+          ...base, prompt: "invalid baseline", expectedRevision: expectedRevision!, expectedCasVersion: expectedCasVersion!,
+        })).rejects.toMatchObject({ code: "PLAN_STALE" });
+      }
+      expect(planCallCount).toBe(0);
 
       // 2. Plan Mode round 1 -> Questionnaire, zero revision committed
       const qRes = await host.submitPlanTurn({
@@ -2353,6 +2389,17 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(pRes.plan?.baseSourceRev).toBe(pRes.baseSourceRev);
       expect((await host.getProjectState()).pointers.previewRev).toBe(1);
 
+      const slowApproval = host.submitAgentTurn({
+        ...base,
+        prompt: "client prompt",
+        expectedRevision: 1,
+        expectedCasVersion: snapV1.pointers.casVersion,
+        approvedPlanId: pRes.plan!.planId,
+        turnToken: "slow-approval",
+      });
+      const slowApprovalRejected = expect(slowApproval).rejects.toMatchObject({ code: "PLAN_STALE" });
+      await slowFactoryStarted.promise;
+
       // 4. Advance project via tuning save to v2 -> approving stale v1 plan MUST reject with PLAN_STALE!
       const tuneRes = await host.submitTuningSave({
         ...base,
@@ -2362,6 +2409,9 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(tuneRes.committed).toBe(true);
       const snapV2 = await host.getProjectState();
+      releaseSlowFactory.resolve();
+      await slowApprovalRejected;
+      expect(prompts).toHaveLength(0);
       await expect(
         host.submitAgentTurn({
           ...base,
@@ -2380,20 +2430,73 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         expectedRevision: 2,
         expectedCasVersion: snapV2.pointers.casVersion,
         questionnaireAnswers: { diff: "硬核" },
+        questionnaireQuestions: { diff: "希望难度如何？" },
+        turnToken: "plan-v2",
       });
       expect(pRes2.plan?.baseRevision).toBe(2);
-      const execRes = await host.submitAgentTurn({
+      const approval = {
         ...base,
-        prompt: "提升操控手感",
+        prompt: "forged replacement prompt",
         expectedRevision: 2,
         expectedCasVersion: snapV2.pointers.casVersion,
         approvedPlanId: pRes2.plan!.planId,
-        expectedBaseSourceRev: pRes2.plan!.baseSourceRev,
-      });
+      };
+      const validSource = pRes2.plan!.baseSourceRev;
+      for (const mismatch of [
+        { approvedPlanId: "made-up-plan", expectedBaseSourceRev: validSource },
+        { projectId: "another-project" },
+        { projectSessionId: "00000000-0000-4000-8000-000000000001" },
+        { expectedBaseSourceRev: "forged-source" },
+        { expectedCasVersion: 1 },
+      ]) {
+        await expect(host.submitAgentTurn({ ...approval, ...mismatch })).rejects.toMatchObject({ code: "PLAN_STALE" });
+      }
+      failNextFactory = true;
+      await expect(host.submitAgentTurn(approval)).rejects.toThrow("temporary factory failure");
+      pRes2.plan!.title = "tampered client title";
+      const results = await Promise.allSettled([
+        host.submitAgentTurn({ ...approval, turnToken: "approval-first" }),
+        host.submitAgentTurn({ ...approval, turnToken: "approval-concurrent" }),
+      ]);
+      const [success] = results.filter((result) => result.status === "fulfilled");
+      const [conflict] = results.filter((result) => result.status === "rejected");
+      expect(conflict?.reason).toMatchObject({ code: "PLAN_STALE" });
+      const execRes = success!.value;
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("提升操控手感");
+      expect(prompts[0]).toContain("调整舵向与难度");
+      expect(prompts[0]).toContain("更新 config.json");
+      expect(prompts[0]).toContain("提升 turnRate 到 3.9");
+      expect(prompts[0]).toContain("希望难度如何？");
+      expect(prompts[0]).toContain("硬核");
+      expect(prompts[0]).not.toContain("forged replacement prompt");
+      expect(prompts[0]).not.toContain("tampered client title");
+      expect(tokens).toContain("plan-v2");
       expect(execRes.committed, execRes.errorMessage).toBe(true);
       expect(execRes.revision?.revision).toBe(3);
       expect(execRes.usage?.cachedInputTokens).toBe(60);
+
+      const snapV3 = await host.getProjectState();
+      const slow = host.submitPlanTurn({
+        ...base, prompt: "slow plan",
+        expectedRevision: 3,
+        expectedCasVersion: snapV3.pointers.casVersion,
+        questionnaireAnswers: { diff: "轻松" },
+        turnToken: "plan-closing",
+      });
+      const aborted = expect(slow).rejects.toMatchObject({ name: "AbortError" });
+      await slowPlanStarted.promise;
+      let closed = false;
+      const close = host.closeProject().then(() => { closed = true; });
+      await Promise.resolve();
+      expect(closed).toBe(false);
+      releaseSlowPlan.resolve();
+      await aborted;
+      await close;
+      await expect(host.submitAgentTurn(approval)).rejects.toMatchObject({ code: "PLAN_STALE" });
     } finally {
+      releaseSlowFactory.resolve();
+      releaseSlowPlan.resolve();
       await host.closeProject();
     }
   }, 60_000);

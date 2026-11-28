@@ -28,6 +28,19 @@ import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
 import { isProcessAlive } from "./lock.js";
 import { assertLocalNonNetworkRoot, assertNoSymlinkPathSync } from "./sandbox.js";
 
+function alignSnapshotRevision(snapshot: SessionSnapshot, revision: number): SessionSnapshot {
+  if (snapshot.adapterKind !== "codex-cli") return snapshot;
+  try {
+    const payload = JSON.parse(snapshot.payloadJson);
+    if (payload && typeof payload === "object" && !Array.isArray(payload) && payload.revision !== revision) {
+      return { ...snapshot, payloadJson: JSON.stringify({ ...payload, revision }) };
+    }
+  } catch {
+    // Older snapshots with an unreadable payload still retain their CLI thread ID.
+  }
+  return snapshot;
+}
+
 export class LedgerConflictError extends Error {
   readonly code = "CAS_CONFLICT" as const;
   constructor(message: string) {
@@ -1428,10 +1441,8 @@ export class LocalLedger {
         );
       }
 
-      const maxRow = this.db
-        .prepare(`SELECT COALESCE(MAX(revision), 0) AS max_rev FROM revisions WHERE project_id = ?`)
-        .get(params.projectId) as { max_rev: number };
-      const nextRev = Number(maxRow.max_rev) + 1;
+      const nextRev = this.getNextRevision(params.projectId);
+      const storedSnapshot = alignSnapshotRevision(snapshot, nextRev);
       const parentRev = sync.previewRev;
       const now = new Date().toISOString();
 
@@ -1486,7 +1497,7 @@ export class LocalLedger {
           snapshot.provider,
           snapshot.modelId,
           snapshot.activeLeafId,
-          JSON.stringify(snapshot),
+          JSON.stringify(storedSnapshot),
           snapshot.savedAt,
         );
 
@@ -1710,12 +1721,19 @@ export class LocalLedger {
     return rows.map(mapRevisionRow);
   }
 
+  getNextRevision(projectId: string): number {
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(revision), 0) AS max_rev FROM revisions WHERE project_id = ?`)
+      .get(projectId) as { max_rev: number };
+    return Number(row.max_rev) + 1;
+  }
+
   getSessionSnapshot(projectId: string, revision: number): SessionSnapshot | null {
     const row = this.db
       .prepare(`SELECT snapshot_json FROM session_snapshots WHERE project_id = ? AND revision = ?`)
       .get(projectId, revision) as { snapshot_json: string } | undefined;
     if (!row) return null;
-    return SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json));
+    return alignSnapshotRevision(SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json)), revision);
   }
 
   getEvidence(evidenceId: string): PlaytestEvidence | null {

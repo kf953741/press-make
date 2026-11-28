@@ -271,9 +271,13 @@ export function registerDesktopIpc(params: {
 
   const switchProject = async (load: () => Promise<StudioProjectSnapshot>) => {
     const prevOrigin = activePreviewOrigin;
+    const previous = activeProject;
     activeProject = null;
     clearPreview();
     try {
+      if (previous && params.aiRuntime) {
+        await params.aiRuntime.invalidateCodexProject(previous.project.projectId, previous.workspaceDir);
+      }
       const snap = await load();
       const canonicalWorkspace = await canonicalize(snap.workspaceDir).catch(() =>
         normalizePathKey(snap.workspaceDir),
@@ -431,8 +435,8 @@ export function registerDesktopIpc(params: {
         const editorDir = await canonicalizeRealFs(closingDir).catch(() => closingDir);
         await params.godotService.stopEditorsForProject(editorDir);
       }
-      if (closingProjectId && params.aiRuntime) {
-        await params.aiRuntime.invalidateCodexProject(closingProjectId).catch(() => {});
+      if (closingProjectId && closingDir && params.aiRuntime) {
+        await params.aiRuntime.invalidateCodexProject(closingProjectId, closingDir).catch(() => {});
       }
       activeProject = null;
       clearPreview();
@@ -492,7 +496,13 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.submitAgentTurn, (_ev, rawReq) => {
     const req = SubmitAgentTurnRequestSchema.parse(rawReq);
-    const projectSessionId = currentSessionFor(req);
+    let projectSessionId: string;
+    try {
+      projectSessionId = currentSessionFor(req);
+    } catch (err) {
+      if (req.approvedPlanId) throw new Error("PLAN_STALE: 当前项目会话已切换，请重新规划。");
+      throw err;
+    }
     return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 1_860_000);
   });
 
@@ -916,7 +926,7 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.saveAiSettings, (_ev, rawReq) => {
     if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
-    return params.aiRuntime.saveSettings(rawReq);
+    return params.aiRuntime.saveSettings(rawReq, activeProject?.project.projectId);
   });
 
   handle(IPC_CHANNELS.getByokPresets, () => {

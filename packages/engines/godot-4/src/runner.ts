@@ -1,6 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { isIgnoredSourceEntry } from "@pressmake/protocol";
+import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -558,13 +560,13 @@ async function assertNoSymlinkSegments(projectDir: string, relPath: string): Pro
   }
 }
 
-async function copyWorkspaceNoSymlinks(src: string, dest: string): Promise<void> {
-  const ignoredTop = new Set([".git", ".pressmake", "node_modules", "build", "dist", "out"]);
+async function copyWorkspaceNoSymlinks(src: string, dest: string, signal?: AbortSignal): Promise<void> {
   async function walk(curSrc: string, curDest: string, depth: number): Promise<void> {
     await mkdir(curDest, { recursive: true });
     const entries = await readdir(curSrc, { withFileTypes: true });
     for (const ent of entries) {
-      if (depth === 0 && ignoredTop.has(ent.name.toLowerCase())) continue;
+      signal?.throwIfAborted();
+      if (isIgnoredSourceEntry(ent.name, depth)) continue;
       const s = path.join(curSrc, ent.name);
       const d = path.join(curDest, ent.name);
       const st = await lstat(s);
@@ -785,7 +787,7 @@ export async function runGodotHeadless(
   const ephemeralDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-headless-"));
   const totalBudgetMs = opts.timeoutMs ?? 90_000;
   try {
-    await copyWorkspaceNoSymlinks(projectDir, ephemeralDir);
+    await copyWorkspaceNoSymlinks(projectDir, ephemeralDir, opts.signal);
     const importRes = await runIsolatedGodotImport(executable, ephemeralDir, {
       writableDirs: [ephemeralDir],
       ...(opts.signal ? { signal: opts.signal } : {}),
@@ -1059,26 +1061,26 @@ export async function exportGodotWeb(
     onProgress?: (line: string) => void;
     templatesFolder?: string;
   } = {},
-): Promise<GodotProcessResult> {
+): Promise<GodotProcessResult & { builtFromSourceRev: string }> {
   const key = path.resolve(projectDir);
   const prev = exportQueues.get(key) ?? Promise.resolve();
   const task = prev
     .catch(() => {})
     .then(async () => {
       opts.signal?.throwIfAborted();
-      const unsafe = await scanGodotScriptsForUnsafeApis(projectDir);
-      if (unsafe.length > 0) {
-        throw new Error(
-          `Blocked unsafe GDScript API before Godot export:\n${unsafe.map((u) => `- ${u.file}: ${u.message}`).join("\n")}`,
-        );
-      }
-
       await rm(outDir, { recursive: true, force: true });
       await mkdir(outDir, { recursive: true });
 
       const buildWorkDir = await mkdtemp(path.join(os.tmpdir(), `pm-godot-build-${randomUUID().slice(0, 8)}-`));
       try {
-        await copyWorkspaceNoSymlinks(projectDir, buildWorkDir);
+        await copyWorkspaceNoSymlinks(projectDir, buildWorkDir, opts.signal);
+        const builtFromSourceRev = await computeTrackedSourceDigest(buildWorkDir, opts.signal);
+        const unsafe = await scanGodotScriptsForUnsafeApis(buildWorkDir);
+        if (unsafe.length > 0) {
+          throw new Error(
+            `Blocked unsafe GDScript API before Godot export:\n${unsafe.map((u) => `- ${u.file}: ${u.message}`).join("\n")}`,
+          );
+        }
         const presetName = await configureWebExportPreset(buildWorkDir, true);
 
         const importRes = await runIsolatedGodotImport(executable, buildWorkDir, {
@@ -1130,7 +1132,7 @@ export async function exportGodotWeb(
             : `${html}\n<script src="./pm-godot-bridge.js"></script>\n`;
           await writeFile(outHtml, injected, "utf8");
         }
-        return res;
+        return { ...res, builtFromSourceRev };
       } finally {
         await rm(buildWorkDir, { recursive: true, force: true }).catch(() => {});
       }

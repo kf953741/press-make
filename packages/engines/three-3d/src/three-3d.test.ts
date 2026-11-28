@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
 
 describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Three.js build & sim propagation", () => {
@@ -35,6 +36,16 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(built1.manifest.files.some((f) => f.path === "index.html")).toBe(true);
     expect(built1.manifest.files.some((f) => f.path === "assets/main.js")).toBe(true);
     expect(built1.manifest.files.some((f) => f.path === "assets/hero-glider.png")).toBe(true);
+
+    const bigPath = path.join(ws, "assets", "fixture.glb");
+    await writeFile(bigPath, "glTF");
+    await truncate(bigPath, 65 * 1024 * 1024);
+    const bigBuilt = await engine.build(ws, path.join(root, "out-large"), { timeoutMs: 30_000 });
+    expect(bigBuilt.builtFromSourceRev).toBe(await computeTrackedSourceDigest(ws));
+    expect(bigBuilt.manifest.files.find((file) => file.path === "assets/fixture.glb")).toMatchObject(
+      await sha256FileStreaming(bigPath),
+    );
+    await rm(bigPath);
 
     // Mutating sim.ts MUST propagate into built artifact digest!
     const simPath = path.join(ws, "src", "game", "sim.ts");

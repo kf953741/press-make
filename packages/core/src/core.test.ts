@@ -1,10 +1,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BuiltArtifact,
   type CodingRunRequest,
@@ -35,6 +36,8 @@ import {
   extractEvidenceRetentionTopDir,
   generateCandidateAsset,
   probeImageBytes,
+  pruneOrphanedExternalStaging,
+  readPlaytestScreenshotDataUrls,
   resolveWorkspacePath,
   type PlaytestExecutor,
 } from "./index.js";
@@ -2647,6 +2650,106 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     }
   });
 
+  it("preflights every restored file before changing the workspace and cleans failed external staging", async () => {
+    const root = await makeTempDir();
+    const source = path.join(root, "source");
+    const workspace = path.join(root, "workspace");
+    const external = path.join(root, "candidate-staging");
+    const store = new LocalCasStore(path.join(root, "cas"));
+    try {
+      await mkdir(path.join(source, "src", "..art"), { recursive: true });
+      await mkdir(path.join(workspace, "src", ".git"), { recursive: true });
+      await writeFile(path.join(source, "..sprite.txt"), "snapshot sprite");
+      await writeFile(path.join(source, "src", "..art", "title.txt"), "snapshot art");
+      await writeFile(path.join(source, "zzz-second.txt"), "second file");
+      await writeFile(path.join(workspace, "keep-original.txt"), "old user edit");
+      await writeFile(path.join(workspace, "src", ".git", "keep"), "ignored nested data");
+      await store.init();
+      const { sourceRev } = await store.snapshotSource(source);
+      await expect(store.assertSourceRecoverable(sourceRev)).resolves.toBeUndefined();
+      const verified = await store.verifySealedSource(sourceRev);
+      const entry = verified.files.find((file) => file.path === "zzz-second.txt")!;
+      const blob = path.join(store.blobsDir, entry.sha256Hex.slice(0, 2), entry.sha256Hex);
+      const temporaryBlob = path.join(root, "away.blob");
+      const realVerify = store.verifySealedSource.bind(store);
+      const withMissingBlob = async (operation: () => Promise<unknown>) => {
+        const spy = vi.spyOn(store, "verifySealedSource").mockImplementationOnce(async (revision) => {
+          const manifest = await realVerify(revision);
+          await rename(blob, temporaryBlob);
+          return manifest;
+        });
+        try {
+          await expect(operation()).rejects.toMatchObject({ code: "ENOENT" });
+        } finally {
+          spy.mockRestore();
+          await rename(temporaryBlob, blob);
+        }
+      };
+      await withMissingBlob(() => store.restoreSource(sourceRev, workspace));
+      expect((await readdir(workspace)).sort()).toEqual(["keep-original.txt", "src"]);
+      expect(await readFile(path.join(workspace, "keep-original.txt"), "utf8")).toBe("old user edit");
+
+      await withMissingBlob(() => store.createIsolatedStagingFromSourceRev(sourceRev, { externalBaseDir: external }));
+      expect(await readdir(external)).toEqual([]);
+
+      const bad = path.join(workspace, "zzz-symlink");
+      await symlink(source, bad, process.platform === "win32" ? "junction" : "dir");
+      await expect(store.restoreSource(sourceRev, workspace)).rejects.toThrow(/symlink/i);
+      expect(await readFile(path.join(workspace, "keep-original.txt"), "utf8")).toBe("old user edit");
+      await rm(bad, { force: true });
+      await store.restoreSource(sourceRev, workspace);
+      await expect(store.verifyWorkspaceMatchesSourceRev(workspace, sourceRev)).resolves.toBeUndefined();
+      expect(await createRestrictedWorkspaceOps(workspace).readText("..sprite.txt")).toBe("snapshot sprite");
+      expect(await createRestrictedWorkspaceOps(workspace).readText("src/..art/title.txt")).toBe("snapshot art");
+      expect(await readFile(path.join(workspace, "src", ".git", "keep"), "utf8")).toBe("ignored nested data");
+      await expect(resolveWorkspacePath(workspace, "src/../secret")).rejects.toThrow(SandboxViolationError);
+
+      const live = await store.createIsolatedStagingFromSourceRev(sourceRev, { externalBaseDir: external });
+      const legacy = path.join(external, "run-stale");
+      const fresh = path.join(external, "run-fresh");
+      const other = path.join(external, "unrelated");
+      await Promise.all([mkdir(legacy), mkdir(fresh), mkdir(other)]);
+      const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      await Promise.all([legacy, other, path.dirname(live.stagingWorkspace)].map((dir) => utimes(dir, old, old)));
+      await pruneOrphanedExternalStaging(external);
+      await expect(lstat(legacy)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(lstat(fresh)).resolves.toBeDefined();
+      await expect(lstat(other)).resolves.toBeDefined();
+      await expect(lstat(live.stagingWorkspace)).resolves.toBeDefined();
+      await live.cleanup();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads bounded screenshots from both evidence path formats and refuses linked or sibling evidence", async () => {
+    const root = await makeTempDir();
+    try {
+      const current = path.join(root, "evidence", "attempt");
+      const sibling = path.join(root, "evidence", "other");
+      await mkdir(path.join(current, "frames"), { recursive: true });
+      await mkdir(sibling, { recursive: true });
+      const desktop = makeRealValidPng(16, 16);
+      const mobile = makeRealValidPng(8, 8);
+      await writeFile(path.join(sibling, "other.png"), desktop);
+      await symlink(sibling, path.join(current, "alias"), process.platform === "win32" ? "junction" : "dir");
+      await writeFile(path.join(current, "oversize.png"), desktop);
+      await truncate(path.join(current, "oversize.png"), 1_500_001);
+      await writeFile(path.join(current, "frames", "desktop.png"), desktop);
+      await writeFile(path.join(current, "frames", "mobile.png"), mobile);
+      const evidence = makeEvidence("a".repeat(64), false);
+      evidence.contactSheetPaths = [
+        "alias/other.png", "evidence/other/other.png", "oversize.png",
+        "frames/desktop.png", "evidence/attempt/frames/mobile.png",
+      ];
+      expect(await readPlaytestScreenshotDataUrls(evidence, current, root)).toEqual(
+        [desktop, mobile].map((buffer) => `data:image/png;base64,${buffer.toString("base64")}`),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("M3.3: streams >64 MiB binary assets with O(1) CAS, APFS CoW staging, cache filtering, and multimodal repair feedback", async () => {
     const root = await makeTempDir();
     const ws = path.join(root, "ws-large");
@@ -2659,7 +2762,8 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await mkdir(path.join(ws, ".godot", "imported"), { recursive: true });
       await mkdir(path.join(ws, "Library"), { recursive: true });
       await mkdir(path.join(ws, "Temp"), { recursive: true });
-      await mkdir(path.join(ws, "Obj"), { recursive: true });
+      await mkdir(path.join(ws, "src", "Obj"), { recursive: true });
+      await mkdir(path.join(ws, "src", "Library"), { recursive: true });
       await mkdir(path.join(ws, "Logs"), { recursive: true });
 
       // 68 MiB synthetic GLB (> old 64 MiB binary restore cap!) + .uid/.meta preserved + engine caches excluded
@@ -2681,7 +2785,8 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await writeFile(path.join(ws, ".godot", "imported", "cached.scn"), "cache", "utf8");
       await writeFile(path.join(ws, "Library", "artifact.bin"), "unity-cache", "utf8");
       await writeFile(path.join(ws, "Temp", "scratch.dat"), "temp", "utf8");
-      await writeFile(path.join(ws, "Obj", "x.o"), "obj", "utf8");
+      await writeFile(path.join(ws, "src", "Obj", "enemy.txt"), "game object asset", "utf8");
+      await writeFile(path.join(ws, "src", "Library", "game.ts"), "export const game = true;", "utf8");
       await writeFile(path.join(ws, "Logs", "run.log"), "log", "utf8");
 
       const store = new LocalCasStore(casDir);
@@ -2695,10 +2800,11 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       expect(byPath.get("assets/boss.glb.uid")).toBeDefined();
       expect(byPath.get("assets/boss.glb.meta")).toBeDefined();
       expect(manifest.files.some((f) => f.path.startsWith(".godot/"))).toBe(false);
-      expect(manifest.files.some((f) => f.path.startsWith("Library/"))).toBe(false);
-      expect(manifest.files.some((f) => f.path.startsWith("Temp/"))).toBe(false);
-      expect(manifest.files.some((f) => f.path.startsWith("Obj/"))).toBe(false);
-      expect(manifest.files.some((f) => f.path.startsWith("Logs/"))).toBe(false);
+      expect(byPath.has("Library/artifact.bin")).toBe(true);
+      expect(byPath.has("Temp/scratch.dat")).toBe(true);
+      expect(byPath.has("src/Obj/enemy.txt")).toBe(true);
+      expect(byPath.has("src/Library/game.ts")).toBe(true);
+      expect(byPath.has("Logs/run.log")).toBe(true);
 
       // Verify & restore >64 MiB binary cleanly!
       await store.verifySealedSource(snap.sourceRev);
@@ -2748,10 +2854,12 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       const fakePng = makeRealValidPng(16, 16);
 
       const receivedFeedbacks: CodingRunRequest["repairFeedback"][] = [];
+      const nextRevisions: Array<number | undefined> = [];
       const repairSession: CodingSession = {
-        adapterKind: "mock",
+        adapterKind: "codex-cli",
         async run(req) {
           if (req.command.kind === "edit") {
+            nextRevisions.push(req.nextRevision);
             receivedFeedbacks.push(req.repairFeedback);
             await writeFile(
               path.join(req.workspaceDir, "src", "main.ts"),
@@ -2773,11 +2881,12 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             costUsd: 0.001,
             snapshot: {
               formatVersion: 1,
-              adapterKind: "mock",
+              adapterKind: "codex-cli",
               provider: "fake",
               modelId: "fake-v1",
-              headerJson: "{}",
-              entriesJson: "[]",
+              cliSessionId: "fake-thread",
+              restoreCapability: "full",
+              payloadJson: JSON.stringify({ revision: (req.baseRevision ?? 0) + 1 }),
               activeLeafId: null,
               savedAt: new Date().toISOString(),
             },
@@ -2806,11 +2915,13 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         suiteVersion: "1.0.0",
         async run(opts) {
           await mkdir(path.join(opts.evidenceOutputDir, "frames"), { recursive: true });
-          const shotRel = "frames/desktop.png";
-          await writeFile(path.join(opts.evidenceOutputDir, shotRel), fakePng);
+          const frame = path.join(opts.evidenceOutputDir, "frames", "desktop.png");
+          const shotRel = path.relative(opts.evidenceBaseDir!, frame).split(path.sep).join("/");
+          await writeFile(frame, fakePng);
           const isFailEdit = editPtCalls === 1;
           const ev = makeEvidence(opts.artifact.artifactDigestHex, !isFailEdit);
           ev.contactSheetPaths = [shotRel];
+          ev.assertions = ev.assertions.map((assertion) => ({ ...assertion, screenshotPath: shotRel }));
           if (isFailEdit) {
             ev.assertions = [
               {
@@ -2867,12 +2978,47 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         undefined,
         { maxAiRepairRounds: 1 },
       );
-      ledger.close();
       expect(turnRes.committed, turnRes.errorMessage).toBe(true);
       expect(turnRes.repairAttempts).toBe(1);
       expect(receivedFeedbacks.length).toBe(2);
       expect(receivedFeedbacks[1]?.stage).toBe("playtest");
       expect(receivedFeedbacks[1]?.screenshotDataUrls?.length).toBe(1);
+      const commandFields = (id: string) => {
+        const pointers = ledger.getProject(meta.projectId)!.pointers;
+        return {
+          commandId: id, projectId: meta.projectId, expectedRevision: pointers.previewRev!,
+          expectedCasVersion: pointers.casVersion, workerEpoch: pointers.workerEpoch,
+          createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        };
+      };
+      try {
+        for (const revision of [3, 4]) {
+          const committed = await orch.execute({
+            ...commandFields(`commit-${revision}`), kind: "edit", prompt: `Edit v${revision}`,
+          });
+          expect(committed.revision?.revision).toBe(revision);
+        }
+        const rolledBack = await orch.execute({
+          ...commandFields("rollback-to-2"), kind: "rollback", rollbackTargetRevision: 2,
+        });
+        expect(rolledBack.revision?.revision).toBe(2);
+        const committed = await orch.execute({ ...commandFields("commit-5"), kind: "edit", prompt: "Edit after rollback" });
+        expect(committed.revision).toMatchObject({ revision: 5, parentRevision: 2 });
+        expect(nextRevisions.at(-1)).toBe(5);
+        const snapshot = ledger.getSessionSnapshot(meta.projectId, 5);
+        expect(snapshot?.adapterKind === "codex-cli" && JSON.parse(snapshot.payloadJson).revision).toBe(5);
+        const sqlite = new DatabaseSync(path.join(projDir, ".pressmake", "ledger.sqlite"), { readOnly: true });
+        try {
+          const row = sqlite.prepare("SELECT snapshot_json FROM session_snapshots WHERE project_id = ? AND revision = 5")
+            .get(meta.projectId) as { snapshot_json: string };
+          expect(JSON.parse(JSON.parse(row.snapshot_json).payloadJson).revision).toBe(5);
+        } finally {
+          sqlite.close();
+        }
+      } finally {
+        ledger.close();
+      }
+
       expect(receivedFeedbacks[1]?.screenshotDataUrls?.[0]?.startsWith("data:image/png;base64,")).toBe(true);
       expect(receivedFeedbacks[1]?.seed).toBe(profile.defaultSeed);
       expect(receivedFeedbacks[1]?.startSceneId).toBe(profile.defaultSceneId);

@@ -1,10 +1,13 @@
 import { renameSync } from "node:fs";
-import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
   DesignConstraintsSchema,
+  ExecutionPlanProposalSchema,
+  formatQuestionnaireAnswers,
   type AssetsManifest,
   type BuiltArtifact,
   type CodingSession,
@@ -28,6 +31,7 @@ import {
   TurnOrchestrator,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  copyTrackedWorkspace,
   createRestrictedWorkspaceOps,
   ensureSealedArtifactForRevision,
   extractEvidenceRetentionTopDir,
@@ -35,6 +39,8 @@ import {
   importLocalCandidateAsset,
   isProcessAlive,
   probeImageBytes,
+  pruneOrphanedExternalStaging,
+  readPlaytestScreenshotDataUrls,
   resolveWorkspacePath,
   type CasPruneResult,
   type CasStorageUsage,
@@ -207,6 +213,7 @@ export interface StudioCodingSessionFactoryParams {
   project: ProjectMeta;
   workspaceDir: string;
   skillPaths: string[];
+  turnToken?: string;
   initialSnapshot?: SessionSnapshot;
   playtestCandidate?: (opts?: {
     candidateWorkspaceDir?: string;
@@ -275,6 +282,24 @@ interface PendingProjectWrite {
   settledPromise: Promise<unknown>;
 }
 
+interface PendingPlan {
+  projectId: string;
+  projectSessionId: string;
+  baseCasVersion: number;
+  plan: ExecutionPlanProposal;
+  selectedObject?: SubmitPlanTurnRequest["selectedObject"];
+  questionnaireAnswers?: SubmitPlanTurnRequest["questionnaireAnswers"];
+  questionnaireQuestions?: SubmitPlanTurnRequest["questionnaireQuestions"];
+}
+
+class PlanStaleError extends Error {
+  readonly code = "PLAN_STALE";
+  constructor() {
+    super("PLAN_STALE: 规划方案或项目基线已变更，请基于当前版本重新规划。");
+    this.name = "PlanStaleError";
+  }
+}
+
 const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
 
 /**
@@ -299,7 +324,7 @@ export class StudioHost {
   private readonly prebuiltSampleArtifact?: BuiltArtifact;
   private readonly externalStagingBaseDir?: string;
   private readonly studioSkillsDir?: string;
-  private readonly pendingPlans = new Map<string, { projectId: string; plan: ExecutionPlanProposal }>();
+  private readonly pendingPlans = new Map<string, PendingPlan>();
 
   private activeProject: OpenProjectSession | null = null;
   private readonly pendingWrites = new Set<PendingProjectWrite>();
@@ -418,13 +443,6 @@ export class StudioHost {
     }
   }
 
-  getActiveTurnToken(): string | null {
-    if (this.activeTurnCtx?.turnToken) return this.activeTurnCtx.turnToken;
-    for (const pw of this.pendingWrites) {
-      if (pw.turnToken) return pw.turnToken;
-    }
-    return null;
-  }
 
   subscribe(listener: (ev: SequencedStudioEvent) => void): () => void {
     this.listeners.add(listener);
@@ -930,6 +948,9 @@ export class StudioHost {
         const keepStagingBasenames = ctx.draftPreview
           ? new Set([path.basename(ctx.draftPreview.outDir)])
           : undefined;
+        if (this.externalStagingBaseDir) {
+          await pruneOrphanedExternalStaging(this.externalStagingBaseDir);
+        }
         return await ctx.store.pruneCache({
           ...refs,
           ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
@@ -1463,36 +1484,18 @@ export class StudioHost {
     seed?: number;
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
+    turnToken?: string;
     signal?: AbortSignal;
   }): Promise<StudioCandidatePlaytestResult> {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    const { cp: cpFs, lstat: lstatFs, mkdir: mkDir, mkdtemp: mkTmp, readdir: rdDir, readFile: rf, rm: rmDir } =
-      await import("node:fs/promises");
-    const osMod = await import("node:os");
-    const tmpBase = await mkTmp(path.join(osMod.tmpdir(), "pm-inturn-pt-"));
+    params.signal?.throwIfAborted();
+    const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-"));
     const workCopy = path.join(tmpBase, "work");
     const outDir = path.join(tmpBase, "out");
     const evDir = path.join(tmpBase, "evidence");
-    const SKIP_DIRS = new Set([".git", ".pressmake", "node_modules", ".godot", "library", "temp", "obj", "logs"]);
-    const copyClean = async (src: string, dst: string): Promise<void> => {
-      await mkDir(dst, { recursive: true });
-      const entries = await rdDir(src, { withFileTypes: true });
-      for (const e of entries) {
-        if (SKIP_DIRS.has(e.name.toLowerCase())) continue;
-        const s = path.join(src, e.name);
-        const d = path.join(dst, e.name);
-        const st = await lstatFs(s);
-        if (st.isSymbolicLink()) continue;
-        if (st.isDirectory()) {
-          await copyClean(s, d);
-        } else if (st.isFile()) {
-          await cpFs(s, d);
-        }
-      }
-    };
     try {
-      await copyClean(params.candidateWorkspaceDir, workCopy);
+      await copyTrackedWorkspace(params.candidateWorkspaceDir, workCopy, params.signal);
       if (ctx.engine.prepareCandidateWorkspace) {
         await ctx.engine.prepareCandidateWorkspace(workCopy);
       }
@@ -1534,6 +1537,8 @@ export class StudioHost {
         seed: params.seed ?? profile.defaultSeed,
         startSceneId: params.sceneId ?? profile.defaultSceneId,
         evidenceOutputDir: evDir,
+        evidenceBaseDir: tmpBase,
+        ...(params.turnToken ? { turnToken: params.turnToken } : {}),
         ...(params.signal ? { signal: params.signal } : {}),
       });
 
@@ -1542,36 +1547,8 @@ export class StudioHost {
         .map((a) => `${a.name}: ${a.message ?? "failed"}`);
       const passedCount = evidence.assertions.filter((a) => a.passed).length;
 
-      const framePaths = new Set<string>();
-      for (const a of evidence.assertions) {
-        if (!a.passed && a.screenshotPath) framePaths.add(a.screenshotPath);
-      }
-      for (const p of evidence.contactSheetPaths ?? []) {
-        if (framePaths.size >= 2) break;
-        framePaths.add(p);
-      }
-      const screenshotDataUrls: string[] = [];
-      const resolvedEvRoot = path.resolve(evDir);
-      for (const fp of framePaths) {
-        if (screenshotDataUrls.length >= 2) break;
-        try {
-          const fullFramePath = path.isAbsolute(fp) ? path.resolve(fp) : path.resolve(resolvedEvRoot, fp);
-          const relCheck = path.relative(resolvedEvRoot, fullFramePath);
-          if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-            continue;
-          }
-          const buf = await rf(fullFramePath);
-          if (
-            buf.byteLength > 16 &&
-            buf.byteLength <= 1_500_000 &&
-            buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-          ) {
-            screenshotDataUrls.push(`data:image/png;base64,${buf.toString("base64")}`);
-          }
-        } catch {
-          // ignore unreadable frame
-        }
-      }
+      const screenshotDataUrls = await readPlaytestScreenshotDataUrls(evidence, evDir, tmpBase);
+      params.signal?.throwIfAborted();
 
       return {
         ok: true,
@@ -1597,8 +1574,36 @@ export class StudioHost {
         screenshotDataUrls: [],
       };
     } finally {
-      await rmDir(tmpBase, { recursive: true, force: true }).catch(() => {});
+      await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  private assertPlanBaseline(
+    ctx: OpenProjectSession,
+    expectedRevision: number,
+    expectedCasVersion: number,
+  ): { revision: number; sourceRev: string } {
+    const current = this.resolveCurrentSourceRev(ctx);
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (current.revision !== expectedRevision || sync?.casVersion !== expectedCasVersion) {
+      throw new PlanStaleError();
+    }
+    return current;
+  }
+
+  private requireApprovedPlan(ctx: OpenProjectSession, req: SubmitAgentTurnRequest): PendingPlan {
+    const stored = req.approvedPlanId ? this.pendingPlans.get(req.approvedPlanId) : undefined;
+    if (!stored ||
+        stored.projectId !== ctx.project.projectId || stored.projectId !== req.projectId ||
+        stored.projectSessionId !== ctx.projectSessionId || stored.projectSessionId !== req.projectSessionId ||
+        stored.baseCasVersion !== req.expectedCasVersion ||
+        stored.plan.baseRevision !== req.expectedRevision ||
+        (req.expectedBaseSourceRev !== undefined && stored.plan.baseSourceRev !== req.expectedBaseSourceRev)) {
+      throw new PlanStaleError();
+    }
+    const current = this.assertPlanBaseline(ctx, req.expectedRevision, req.expectedCasVersion);
+    if (stored.plan.baseSourceRev !== current.sourceRev || this.activeTurnCtx) throw new PlanStaleError();
+    return stored;
   }
 
   /**
@@ -1619,40 +1624,39 @@ export class StudioHost {
     }
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
     return this.trackProjectWrite<StudioPlanTurnResult>(ctx, turnToken, async (abortController) => {
-      const { revision: baseRevision, sourceRev: baseSourceRev } = this.resolveCurrentSourceRev(ctx);
+      const { revision: baseRevision, sourceRev: baseSourceRev } = this.assertPlanBaseline(
+        ctx, req.expectedRevision, req.expectedCasVersion,
+      );
       const attemptId = `plan-${randomUUID().slice(0, 8)}`;
 
       const staging = await ctx.store.createIsolatedStagingFromSourceRev(
         baseSourceRev,
         this.externalStagingBaseDir ? { externalBaseDir: this.externalStagingBaseDir } : undefined,
       );
+      let res: Awaited<ReturnType<CodingSession["run"]>>;
       try {
-        const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
-        const existingSnap =
-          sync && sync.previewRev !== null
-            ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
-            : undefined;
+        abortController.signal.throwIfAborted();
+        this.assertNotClosing(ctx);
+        const existingSnap = baseRevision > 0
+          ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, baseRevision) ?? undefined)
+          : undefined;
         const session = await this.codingSessionFactory!({
           project: ctx.project,
           workspaceDir: ctx.canonicalWorkspaceDir,
           skillPaths: this.collectSkillPathsForProject(ctx),
+          ...(turnToken ? { turnToken } : {}),
           ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
-          playtestCandidate: (opts) =>
-            this.playtestCandidateWorkspace({
-              candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? staging.stagingWorkspace,
-              ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
-              ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
-              ...(opts?.viewports ? { viewports: opts.viewports } : {}),
-              signal: abortController.signal,
-            }),
         });
-        const res = await session.run(
+        abortController.signal.throwIfAborted();
+        this.assertNotClosing(ctx);
+        res = await session.run(
           {
             attemptId,
             mode: "plan",
             baseRevision,
             baseSourceRev,
             ...(req.questionnaireAnswers ? { questionnaireAnswers: req.questionnaireAnswers } : {}),
+            ...(req.questionnaireQuestions ? { questionnaireQuestions: req.questionnaireQuestions } : {}),
             workspaceDir: staging.stagingWorkspace,
             privateTmpDir: staging.privateTmpDir,
             systemPrompt:
@@ -1678,45 +1682,58 @@ export class StudioHost {
         );
         await session.awaitSettled(attemptId);
 
-        // Verify Plan Mode did NOT mutate candidate source files!
+        abortController.signal.throwIfAborted();
+        this.assertNotClosing(ctx);
         await ctx.store.verifyWorkspaceMatchesSourceRev(staging.stagingWorkspace, baseSourceRev);
-
-        const boundPlan = res.plan
-          ? { ...res.plan, baseSourceRev, baseRevision, prompt: req.prompt }
-          : undefined;
-        if (boundPlan) {
-          this.pendingPlans.set(boundPlan.planId, {
-            projectId: ctx.project.projectId,
-            plan: boundPlan,
-          });
-          if (this.pendingPlans.size > 16) {
-            const oldest = this.pendingPlans.keys().next().value;
-            if (oldest) this.pendingPlans.delete(oldest);
-          }
-        }
-
-        return {
-          attemptId,
-          ok: res.settled && !res.cancelled && !res.errorMessage,
-          ...(res.cancelled ? { cancelled: true } : {}),
-          baseRevision,
-          baseSourceRev,
-          finalText: res.finalText,
-          ...(boundPlan ? { plan: boundPlan } : {}),
-          ...(res.questionnaire ? { questionnaire: { ...res.questionnaire, baseSourceRev } } : {}),
-          usage: {
-            provider: res.provider,
-            modelId: res.modelId,
-            inputTokens: res.inputTokens,
-            ...(res.cachedInputTokens ? { cachedInputTokens: res.cachedInputTokens } : {}),
-            outputTokens: res.outputTokens,
-            costUsd: res.costUsd,
-          },
-          ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
-        };
       } finally {
         await staging.cleanup().catch(() => {});
       }
+
+      // Publish only after all I/O and teardown, so a cancellation or project switch cannot race registration.
+      abortController.signal.throwIfAborted();
+      this.assertNotClosing(ctx);
+      this.assertPlanBaseline(ctx, req.expectedRevision, req.expectedCasVersion);
+      const ok = res.settled && !res.cancelled && !res.errorMessage;
+      const boundPlan = ok && res.plan
+        ? ExecutionPlanProposalSchema.parse({
+            ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
+          })
+        : undefined;
+      if (boundPlan) {
+        this.pendingPlans.set(boundPlan.planId, {
+          projectId: ctx.project.projectId,
+          projectSessionId: ctx.projectSessionId,
+          baseCasVersion: req.expectedCasVersion,
+          plan: structuredClone(boundPlan),
+          selectedObject: req.selectedObject,
+          questionnaireAnswers: req.questionnaireAnswers,
+          questionnaireQuestions: req.questionnaireQuestions,
+        });
+        if (this.pendingPlans.size > 16) {
+          const oldest = this.pendingPlans.keys().next().value;
+          if (oldest) this.pendingPlans.delete(oldest);
+        }
+      }
+
+      return {
+        attemptId,
+        ok,
+        ...(res.cancelled ? { cancelled: true } : {}),
+        baseRevision,
+        baseSourceRev,
+        finalText: res.finalText,
+        ...(boundPlan ? { plan: boundPlan } : {}),
+        ...(ok && res.questionnaire ? { questionnaire: { ...res.questionnaire, baseSourceRev } } : {}),
+        usage: {
+          provider: res.provider,
+          modelId: res.modelId,
+          inputTokens: res.inputTokens,
+          ...(res.cachedInputTokens ? { cachedInputTokens: res.cachedInputTokens } : {}),
+          outputTokens: res.outputTokens,
+          costUsd: res.costUsd,
+        },
+        ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+      };
     });
   }
 
@@ -1725,41 +1742,27 @@ export class StudioHost {
     turnOpts?: { turnToken?: string },
   ): Promise<TurnExecutionResult> {
     const req = SubmitAgentTurnRequestSchema.parse(rawReq);
+    if (req.approvedPlanId && !this.activeProject) throw new PlanStaleError();
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    if (ctx.needsRepair) {
-      throw new Error(`Project needs repair before AI edit: ${ctx.repairReason ?? "unknown"}`);
-    }
-    if (!this.codingSessionFactory) {
-      throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex 或填写模型 API Key。");
-    }
-    const proj = ctx.ledger.getProject(ctx.project.projectId);
-    if (!proj) throw new Error("Project missing from ledger");
-
+    if (!req.approvedPlanId) this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    if (req.approvedPlanId && turnToken &&
+        [...this.pendingWrites].some((write) => write.turnToken === turnToken)) {
+      throw new PlanStaleError();
+    }
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
-      // M3.3-4: Verify Plan Mode `baseSourceRev` binding inside tracked write turn (zero TOCTOU)!
-      const currentBase = this.resolveCurrentSourceRev(ctx);
       if (req.approvedPlanId) {
-        const stored = this.pendingPlans.get(req.approvedPlanId);
-        if (stored && stored.projectId !== ctx.project.projectId) {
-          throw new Error("PLAN_STALE: 规划方案不属于当前项目，请重新规划。");
-        }
-        const requiredRev = req.expectedBaseSourceRev ?? stored?.plan.baseSourceRev;
-        if (!requiredRev) {
-          throw new Error("PLAN_STALE: 规划方案已过期或不存在，请基于当前版本重新规划。");
-        }
-        if (requiredRev !== currentBase.sourceRev) {
-          throw new Error(
-            `PLAN_STALE: 项目源码已在规划后发生变更（计划基于 ${requiredRev.slice(0, 10)}，当前为 ${currentBase.sourceRev.slice(0, 10)}），请重新规划或确认最新状态。`,
-          );
-        }
-        if (stored) this.pendingPlans.delete(req.approvedPlanId);
-      } else if (req.expectedBaseSourceRev && req.expectedBaseSourceRev !== currentBase.sourceRev) {
-        throw new Error(
-          `PLAN_STALE: 项目源码已变更（期望 ${req.expectedBaseSourceRev.slice(0, 10)}，当前 ${currentBase.sourceRev.slice(0, 10)}）。`,
-        );
+        this.requireApprovedPlan(ctx, req);
+      } else if (req.expectedBaseSourceRev &&
+                 req.expectedBaseSourceRev !== this.resolveCurrentSourceRev(ctx).sourceRev) {
+        throw new PlanStaleError();
+      }
+      if (ctx.needsRepair) {
+        throw new Error(`Project needs repair before AI edit: ${ctx.repairReason ?? "unknown"}`);
+      }
+      if (!this.codingSessionFactory) {
+        throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex 或填写模型 API Key。");
       }
 
       const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
@@ -1771,6 +1774,7 @@ export class StudioHost {
         project: ctx.project,
         workspaceDir: ctx.canonicalWorkspaceDir,
         skillPaths: this.collectSkillPathsForProject(ctx),
+        ...(turnToken ? { turnToken } : {}),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
         playtestCandidate: (opts) =>
           this.playtestCandidateWorkspace({
@@ -1778,15 +1782,31 @@ export class StudioHost {
             ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
             ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
             ...(opts?.viewports ? { viewports: opts.viewports } : {}),
+            ...(turnToken ? { turnToken } : {}),
             signal: abortController.signal,
           }),
       });
+      abortController.signal.throwIfAborted();
+      this.assertNotClosing(ctx);
+      const approved = req.approvedPlanId ? this.requireApprovedPlan(ctx, req) : undefined;
+      const selectedObject = approved ? approved.selectedObject : req.selectedObject;
+      const approvedPlanContext = approved
+        ? [
+            "Implement this creator-approved plan.",
+            approved.plan.title,
+            approved.plan.summary,
+            ...approved.plan.steps.map((step, index) => `${index + 1}. ${step.title} — ${step.detail}`),
+            formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
+          ].filter(Boolean).join("\n")
+        : undefined;
       const res = await this.runOrchestratedTurn({
         ctx,
         kind: "edit",
         turnToken,
         abortController,
         sessionOverride: session,
+        ...(approvedPlanContext ? { approvedPlanContext } : {}),
+        ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
         ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
         maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
@@ -1795,14 +1815,22 @@ export class StudioHost {
           projectId: ctx.project.projectId,
           expectedRevision: req.expectedRevision,
           expectedCasVersion: req.expectedCasVersion,
-          workerEpoch: proj.pointers.workerEpoch,
+          workerEpoch: ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch,
           kind: "edit",
-          prompt: req.prompt,
-          ...(req.selectedObject ? { selectedObject: req.selectedObject } : {}),
+          prompt: approved?.plan.prompt ?? req.prompt,
+          ...(selectedObject ? { selectedObject } : {}),
           createdAt: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
         },
+      }).catch((err) => {
+        if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();
+        throw err;
       });
+      if (approved && res.errorCode === "LOCKED_RULE_VIOLATION" &&
+          this.activeProject === ctx && !this.closingProjects.has(ctx) &&
+          ctx.ledger.getProjectSyncState(ctx.project.projectId)?.casVersion === approved.baseCasVersion) {
+        this.pendingPlans.set(approved.plan.planId, approved);
+      }
       if (res.generatedImages?.length) {
         for (const img of res.generatedImages) {
           const clean = img.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
@@ -2245,6 +2273,8 @@ export class StudioHost {
     authorizedRuleChangeIds?: readonly string[];
     stageScreenshotDataUrl?: string;
     maxAiRepairRounds?: number;
+    approvedPlanContext?: string;
+    consumePlanId?: string;
     command: Parameters<TurnOrchestrator["execute"]>[0];
   }): Promise<TurnExecutionResult> {
     const { ctx, abortController } = params;
@@ -2288,8 +2318,7 @@ export class StudioHost {
         run: (p) =>
           this.playtest.run({
             ...p,
-            // Pass storeRoot so new PlaytestEvidence paths stay portable across OS/directory moves!
-            evidenceBaseDir: ctx.store.storeRoot,
+            ...(params.turnToken ? { turnToken: params.turnToken } : {}),
           }),
       },
       onPhaseHook: (phase) => {
@@ -2307,6 +2336,9 @@ export class StudioHost {
         params.command,
         (ev) => {
           if (ev.type === "turn_started") {
+            if (params.consumePlanId && !abortController.signal.aborted) {
+              this.pendingPlans.delete(params.consumePlanId);
+            }
             turnState.attemptId = ev.attemptId;
             turnState.phase = "running";
           } else if (ev.type === "ai_repair_started") {
@@ -2322,6 +2354,7 @@ export class StudioHost {
         },
         {
           signal: abortController.signal,
+          ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
           ...(params.authorizedRuleChangeIds
             ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }
             : {}),

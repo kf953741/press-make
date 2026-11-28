@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -25,7 +26,7 @@ import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
 import { LedgerConflictError, LocalLedger } from "./ledger.js";
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
-import { createRestrictedWorkspaceOps } from "./sandbox.js";
+import { assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
 import { LocalCasStore } from "./store.js";
 
 export class LockedRuleViolationError extends Error {
@@ -103,8 +104,78 @@ export interface PlaytestExecutor {
     evidenceOutputDir: string;
     /** Optional base dir for storing portable relative POSIX frame paths in PlaytestEvidence. */
     evidenceBaseDir?: string;
+    turnToken?: string;
     signal?: AbortSignal;
   }): Promise<PlaytestEvidence>;
+}
+
+const MAX_REPAIR_SCREENSHOT_BYTES = 1_500_000;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Reads up to two bounded PNGs from this playtest's own evidence directory. */
+export async function readPlaytestScreenshotDataUrls(
+  evidence: PlaytestEvidence,
+  evidenceOutDir: string,
+  evidenceBaseDir?: string,
+): Promise<string[]> {
+  const candidates = new Set(evidence.assertions.flatMap((a) =>
+    !a.passed && a.screenshotPath ? [a.screenshotPath] : [],
+  ));
+  for (const framePath of evidence.contactSheetPaths ?? []) candidates.add(framePath);
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  let root: string;
+  try {
+    await assertNoSymlinkPath(evidenceOutDir, { leaf: "directory" });
+    root = await realpath(evidenceOutDir);
+  } catch {
+    return result;
+  }
+
+  for (const raw of candidates) {
+    if (result.length === 2) break;
+    const paths = path.isAbsolute(raw)
+      ? [raw]
+      : [path.resolve(evidenceOutDir, raw), ...(evidenceBaseDir ? [path.resolve(evidenceBaseDir, raw)] : [])];
+    for (const candidate of paths) {
+      try {
+        const relative = path.relative(evidenceOutDir, candidate);
+        const canonicalRelative = path.relative(root, candidate);
+        if (isOutsideRoot(relative) && isOutsideRoot(canonicalRelative)) continue;
+        await assertNoSymlinkPath(candidate, { leaf: "file" });
+        const checked = await realpath(candidate);
+        const fromRoot = path.relative(root, checked);
+        if (!fromRoot || isOutsideRoot(fromRoot) || seen.has(checked)) continue;
+        seen.add(checked);
+        const st = await lstat(checked);
+        if (!st.isFile() || st.size <= 16 || st.size > MAX_REPAIR_SCREENSHOT_BYTES) continue;
+        const handle = await open(
+          checked, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+        );
+        try {
+          const opened = await handle.stat();
+          if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size !== st.size) continue;
+          const bytes = Buffer.alloc(st.size + 1);
+          let offset = 0;
+          while (offset < bytes.length) {
+            const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+            if (bytesRead === 0) break;
+            offset += bytesRead;
+          }
+          if (offset === st.size && bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+            result.push(`data:image/png;base64,${bytes.subarray(0, offset).toString("base64")}`);
+            break;
+          }
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        // Evidence can be absent or unreadable without blocking repair.
+      }
+    }
+  }
+  return result;
 }
 
 export interface TurnExecutionResult {
@@ -165,6 +236,7 @@ export interface ExecuteTurnOptions {
   stageScreenshotDataUrl?: string;
   /** Maximum automatic in-turn AI self-repair rounds on validation/build/playtest failure (default 0). */
   maxAiRepairRounds?: number;
+  approvedPlanContext?: string;
   signal?: AbortSignal;
 }
 
@@ -449,6 +521,7 @@ export class TurnOrchestrator {
           baselineSourceRev,
         );
 
+        const nextRevision = this.deps.ledger.getNextRevision(command.projectId);
         let summary = `${command.kind} update`;
         let nextSessionSnapshot: SessionSnapshot;
 
@@ -489,9 +562,10 @@ export class TurnOrchestrator {
               ? formatDesignConstraintsPromptBlock(baselineConstraints)
               : "";
             const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext);
-            const userPrompt = repairFeedback
-              ? buildRepairPrompt(command, repairFeedback)
-              : buildUserPrompt(command);
+            const userPrompt = [
+              repairFeedback ? buildRepairPrompt(command, repairFeedback) : buildUserPrompt(command),
+              options?.approvedPlanContext,
+            ].filter(Boolean).join("\n\n");
 
             const runResult = await this.deps.session.run(
               {
@@ -501,6 +575,7 @@ export class TurnOrchestrator {
                 privateTmpDir: attemptWork.privateTmpDir,
                 mode: "execute",
                 baseRevision: attempt.baseRevision,
+                nextRevision,
                 baseSourceRev: baselineSourceRev,
                 systemPrompt,
                 userPrompt,
@@ -756,6 +831,7 @@ export class TurnOrchestrator {
             seed,
             startSceneId,
             evidenceOutputDir: evidenceOutDir,
+            evidenceBaseDir: this.deps.store.storeRoot,
             ...(options?.signal ? { signal: options.signal } : {}),
           });
 
@@ -789,39 +865,9 @@ export class TurnOrchestrator {
                 .slice(0, 5)
                 .map((e) => `console: ${e}`);
               const details = [...gate.reasons, ...failedAssertions, ...consoleErrors];
-              // M3.3 Multimodal Repair: attach up to 2 failed keyframe PNG screenshots so Codex/Pi sees what broke!
-              const candidateFramePaths = new Set<string>();
-              for (const a of evidence.assertions) {
-                if (!a.passed && a.screenshotPath) candidateFramePaths.add(a.screenshotPath);
-              }
-              for (const p of evidence.contactSheetPaths ?? []) {
-                if (candidateFramePaths.size >= 2) break;
-                candidateFramePaths.add(p);
-              }
-              const screenshotDataUrls: string[] = [];
-              const resolvedEvRoot = path.resolve(evidenceOutDir);
-              for (const rawFramePath of candidateFramePaths) {
-                if (screenshotDataUrls.length >= 2) break;
-                try {
-                  const fullFramePath = path.isAbsolute(rawFramePath)
-                    ? path.resolve(rawFramePath)
-                    : path.resolve(resolvedEvRoot, rawFramePath);
-                  const relCheck = path.relative(resolvedEvRoot, fullFramePath);
-                  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-                    continue;
-                  }
-                  const frameBuf = await readFile(fullFramePath);
-                  if (
-                    frameBuf.byteLength > 16 &&
-                    frameBuf.byteLength <= 1_500_000 &&
-                    frameBuf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-                  ) {
-                    screenshotDataUrls.push(`data:image/png;base64,${frameBuf.toString("base64")}`);
-                  }
-                } catch {
-                  // ignore missing/unreadable frame
-                }
-              }
+              const screenshotDataUrls = await readPlaytestScreenshotDataUrls(
+                evidence, evidenceOutDir, this.deps.store.storeRoot,
+              );
               repairAttempts = round + 1;
               repairFeedback = {
                 round: repairAttempts,

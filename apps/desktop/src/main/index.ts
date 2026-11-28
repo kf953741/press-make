@@ -2084,6 +2084,11 @@ async function bootstrapDesktopApp(): Promise<void> {
     path.join(app.getPath("userData"), "engine-settings.json"),
   );
   const aiRuntime = new DesktopAiRuntime(secretStore, {
+    libraryRoots: [
+      path.join(paths.enginesOptions.phaser!.templatesDir!, "sunlit-cove", "assets"),
+      path.join(paths.enginesOptions.three!.templatesDir!, "skyward-drift", "assets"),
+      path.join(paths.enginesOptions.godot!.templatesDir!, "lantern-hopper", "assets"),
+    ],
     godotToolsProvider: (workspaceDir, signal) => ({
       probeStatus: () => godotService.probeStatus(),
       runHeadless: async (opts) => {
@@ -2098,7 +2103,7 @@ async function bootstrapDesktopApp(): Promise<void> {
           };
         }
         return runGodotHeadless(status.executablePath, workspaceDir, {
-          ...(opts?.quitAfterFrames !== undefined ? { quitAfterFrames: opts.quitAfterFrames } : {}),
+          ...(opts?.quitAfterFrames !== undefined ? { frames: opts.quitAfterFrames } : {}),
           ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...(signal ? { signal } : {}),
         });
@@ -2153,11 +2158,13 @@ async function bootstrapDesktopApp(): Promise<void> {
       "playtestCandidateWorkspace",
       {
         candidateWorkspaceDir: req.candidateWorkspaceDir,
+        ...(req.turnToken ? { turnToken: req.turnToken } : {}),
         ...(req.seed !== undefined ? { seed: req.seed } : {}),
         ...(req.sceneId ? { sceneId: req.sceneId } : {}),
         ...(req.viewports ? { viewports: req.viewports } : {}),
       },
       180_000,
+      req.signal,
     ),
   );
   workerBridge = worker;

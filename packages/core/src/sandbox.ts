@@ -248,6 +248,10 @@ function assertCleanNormalizedPath(
   return { normalized, segments };
 }
 
+export function isOutsideRoot(relativePath: string): boolean {
+  return relativePath === ".." || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath);
+}
+
 /**
  * Resolves a workspace-relative POSIX path strictly inside `workspaceRoot`.
  * - Case-folds reserved directory names (`.git`, `.pressmake`, `node_modules`) to defeat APFS bypasses
@@ -265,7 +269,7 @@ export async function resolveWorkspacePath(
   assertLocalNonNetworkRoot(canonicalRoot);
   const candidate = path.resolve(canonicalRoot, normalized);
   const relFromRoot = path.relative(canonicalRoot, candidate);
-  if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+  if (isOutsideRoot(relFromRoot)) {
     throw new SandboxViolationError(`Path escapes workspace root: ${relativePosixPath}`);
   }
 
@@ -304,7 +308,7 @@ export async function resolveWorkspacePath(
 
   const realDeepest = await realpath(deepestExisting);
   const deepestRel = path.relative(canonicalRoot, realDeepest);
-  if (deepestRel.startsWith("..") || path.isAbsolute(deepestRel)) {
+  if (isOutsideRoot(deepestRel)) {
     throw new SandboxViolationError(`Resolved path escapes workspace root: ${relativePosixPath}`);
   }
   if (deepestRel) {
@@ -355,8 +359,9 @@ export async function ensureParentDirsNoSymlink(
 }
 
 export interface RestrictedWorkspaceOps {
-  readBytes(relPath: string): Promise<Buffer>;
-  writeBytes(relPath: string, bytes: Uint8Array): Promise<{ bytes: number }>;
+  readBytes(relPath: string, options?: { maxFileBytes: number }): Promise<Buffer>;
+  writeBytes(relPath: string, bytes: Uint8Array, options?: { maxFileBytes: number }): Promise<{ bytes: number }>;
+  statFile(relPath: string): Promise<{ bytes: number }>;
   readText(relPath: string): Promise<string>;
   writeText(relPath: string, content: string): Promise<{ bytes: number }>;
   editText(
@@ -382,9 +387,9 @@ export function createRestrictedWorkspaceOps(
   workspaceRoot: string,
   options?: { maxFileBytes?: number },
 ): RestrictedWorkspaceOps {
-  const maxBytes = options?.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  const defaultMaxBytes = options?.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
 
-  async function readBytesUnlocked(relPath: string): Promise<Buffer> {
+  async function readBytesUnlocked(relPath: string, maxBytes = defaultMaxBytes): Promise<Buffer> {
     const abs = await resolveWorkspacePath(workspaceRoot, relPath);
     const fh = await open(abs, fsConstants.O_RDONLY | O_NOFOLLOW);
     try {
@@ -395,7 +400,11 @@ export function createRestrictedWorkspaceOps(
       if (st.size > maxBytes) {
         throw new SandboxViolationError(`File exceeds read limit (${maxBytes} bytes): ${relPath}`);
       }
-      return await fh.readFile();
+      const data = await fh.readFile();
+      if (data.byteLength > maxBytes) {
+        throw new SandboxViolationError(`File exceeds read limit (${maxBytes} bytes): ${relPath}`);
+      }
+      return data;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ELOOP") {
@@ -407,7 +416,9 @@ export function createRestrictedWorkspaceOps(
     }
   }
 
-  async function writeBytesUnlocked(relPath: string, bytes: Uint8Array): Promise<{ bytes: number }> {
+  async function writeBytesUnlocked(
+    relPath: string, bytes: Uint8Array, maxBytes = defaultMaxBytes,
+  ): Promise<{ bytes: number }> {
     if (bytes.byteLength > maxBytes) {
       throw new SandboxViolationError(`Write exceeds size limit (${maxBytes} bytes): ${relPath}`);
     }
@@ -448,7 +459,7 @@ export function createRestrictedWorkspaceOps(
       // Re-verify parent and target non-symlink right before rename
       const realParent = await realpath(parentDir);
       const relParent = path.relative(canonicalRoot, realParent);
-      if (relParent.startsWith("..") || path.isAbsolute(relParent)) {
+      if (isOutsideRoot(relParent)) {
         throw new SandboxViolationError(`Parent directory escaped workspace root: ${relPath}`);
       }
       await renameWithWindowsRetry(tmpPath, abs);
@@ -467,13 +478,19 @@ export function createRestrictedWorkspaceOps(
   }
 
   return {
-    async readBytes(relPath: string): Promise<Buffer> {
-      return readBytesUnlocked(relPath);
+    async readBytes(relPath, opts) {
+      return readBytesUnlocked(relPath, opts?.maxFileBytes);
     },
 
-    async writeBytes(relPath: string, bytes: Uint8Array): Promise<{ bytes: number }> {
+    async writeBytes(relPath, bytes, opts) {
       const key = await lockKeyFor(relPath);
-      return withFileLock(key, () => writeBytesUnlocked(relPath, bytes));
+      return withFileLock(key, () => writeBytesUnlocked(relPath, bytes, opts?.maxFileBytes));
+    },
+
+    async statFile(relPath) {
+      const st = await lstat(await resolveWorkspacePath(workspaceRoot, relPath));
+      if (!st.isFile()) throw new SandboxViolationError(`Expected regular file: ${relPath}`);
+      return { bytes: st.size };
     },
 
     async readText(relPath: string): Promise<string> {
@@ -583,7 +600,7 @@ export async function clearTrackedWorkspaceFiles(
   async function cleanDir(dir: string, depth: number): Promise<void> {
     const realDir = await realpath(dir);
     const relDir = path.relative(canonicalRoot, realDir);
-    if (relDir.startsWith("..") || path.isAbsolute(relDir)) {
+    if (isOutsideRoot(relDir)) {
       throw new SandboxViolationError(`Directory escaped workspace root during cleanup: ${dir}`);
     }
     const entries = await readdir(realDir, { withFileTypes: true });

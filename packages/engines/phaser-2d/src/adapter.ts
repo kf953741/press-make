@@ -18,7 +18,13 @@ import {
   type ValidationIssue,
   type ValidationReport,
 } from "@pressmake/protocol";
-import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import {
+  captureBuildSource,
+  normalizeAndHashManifest,
+  readVerifiedBuildSource,
+  sha256FileStreaming,
+  type BuildSourceEntry,
+} from "@pressmake/protocol/node";
 
 const RAW_PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** When running inside packaged Electron ASAR, prefer unpacked resources for templates, skills & phaser. */
@@ -70,15 +76,14 @@ const REQUIRED_FILES = [
  * Restricts esbuild module resolution strictly to:
  * 1) Relative source files inside the canonical build/workspace root (rejecting symlinks & escapes!)
  * 2) Explicitly whitelisted engine runtime packages (`phaser`) inside the adapter's fixed node_modules!
- * When `immutableSourceFiles` is supplied (in `build()`), EVERY user source file is loaded strictly
- * from the immutable in-memory buffer snapshot (eliminating mid-build file-tampering TOCTOU windows!).
+ * When the source index is supplied, each loaded module's bytes must match its captured digest.
  */
 function createConstrainedResolverPlugin(
   canonicalSourceRoot: string,
   canonicalPhaserRoot: string,
   engineNodeModulesDir: string,
   resolveBaseDir: string,
-  immutableSourceFiles?: ReadonlyMap<string, Buffer>,
+  immutableSourceFiles?: ReadonlyMap<string, BuildSourceEntry>,
 ): esbuild.Plugin {
   return {
     name: "pressmake-constrained-resolver",
@@ -183,10 +188,10 @@ function createConstrainedResolverPlugin(
       });
 
       if (immutableSourceFiles) {
-        build.onLoad({ filter: /.*/, namespace: "pressmake-immutable-src" }, (args) => {
+        build.onLoad({ filter: /.*/, namespace: "pressmake-immutable-src" }, async (args) => {
           const rel = path.relative(canonicalSourceRoot, args.path).split(path.sep).join("/");
-          const buf = immutableSourceFiles.get(rel);
-          if (!buf) {
+          const entry = immutableSourceFiles.get(rel);
+          if (!entry) {
             return { errors: [{ text: `Immutable snapshot missing file: ${rel}` }] };
           }
           const ext = path.extname(rel).toLowerCase();
@@ -201,7 +206,7 @@ function createConstrainedResolverPlugin(
                     ? "css"
                     : "js";
           return {
-            contents: buf,
+            contents: await readVerifiedBuildSource(entry),
             loader,
             resolveDir: path.dirname(args.path),
           };
@@ -400,37 +405,19 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     const canonicalStaging = await realpath(stagingDir);
     const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
 
-    // P0-3: Read ALL tracked staging files ONCE into an immutable in-memory snapshot and compute
-    // `builtFromSourceRev` from THESE EXACT BYTES so transient mid-build disk tampering CANNOT
-    // smuggle un-committed bytes into the output bundle, HTML, CSS, or static assets!
-    const stagedRelFiles = await listTrackedSourceFilesNoSymlinks(canonicalStaging);
-    const immutableSourceFiles = new Map<string, Buffer>();
-    const sourceIndex: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
-    for (const rel of stagedRelFiles) {
-      const buf = await readFile(path.join(canonicalStaging, rel));
-      immutableSourceFiles.set(rel, buf);
-      sourceIndex.push({ path: rel, sha256Hex: sha256Hex(buf), bytes: buf.byteLength });
-    }
-    const { canonicalJson } = await import("@pressmake/protocol");
-    const builtFromSourceRev = sha256Hex(canonicalJson({ schemaVersion: 1, files: sourceIndex }));
+    const { entries: immutableSourceFiles, sourceRev: builtFromSourceRev } =
+      await captureBuildSource(canonicalStaging, (relative) => {
+        if (!relative.startsWith("assets/")) return undefined;
+        const assetRel = relative.slice("assets/".length);
+        if (RESERVED_STATIC_ASSET_NAMES_LOWER.has(assetRel.toLowerCase())) {
+          throw new Error(`Static asset "assets/${assetRel}" conflicts with reserved generated bundle filename`);
+        }
+        return path.join(assetsOut, assetRel);
+      }, limits.signal);
 
-    // P0-6: Write optional static assets/ FIRST from immutable snapshot & reject reserved bundle names!
-    for (const [rel, buf] of immutableSourceFiles) {
-      if (!rel.startsWith("assets/")) continue;
-      const assetRel = rel.slice("assets/".length);
-      if (RESERVED_STATIC_ASSET_NAMES_LOWER.has(assetRel.toLowerCase())) {
-        throw new Error(
-          `Static asset "assets/${assetRel}" conflicts with reserved generated bundle filename`,
-        );
-      }
-      const dest = path.join(assetsOut, assetRel);
-      await mkdir(path.dirname(dest), { recursive: true });
-      await writeFile(dest, buf);
-    }
-
-    const indexHtmlBuf = immutableSourceFiles.get("index.html");
-    const styleCssBuf = immutableSourceFiles.get("src/style.css");
-    if (!indexHtmlBuf || !styleCssBuf) {
+    const indexHtml = immutableSourceFiles.get("index.html");
+    const styleCss = immutableSourceFiles.get("src/style.css");
+    if (!indexHtml || !styleCss) {
       throw new Error("Staging snapshot missing required index.html or src/style.css");
     }
 
@@ -477,21 +464,16 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       warnings.push(w.text);
     }
 
-    await writeFile(path.join(outDir, "index.html"), indexHtmlBuf);
-    await writeFile(path.join(assetsOut, "style.css"), styleCssBuf);
+    await writeFile(path.join(outDir, "index.html"), await readVerifiedBuildSource(indexHtml));
+    await writeFile(path.join(assetsOut, "style.css"), await readVerifiedBuildSource(styleCss));
 
     const relFiles = await listRelativeFilesNoSymlinks(outDir);
     const files: ArtifactFileEntry[] = [];
     let totalBytes = 0;
     for (const rel of relFiles) {
-      const buf = await readFile(path.join(outDir, rel));
-      totalBytes += buf.byteLength;
-      files.push({
-        path: rel,
-        bytes: buf.byteLength,
-        sha256Hex: sha256Hex(buf),
-        contentType: inferArtifactContentType(rel),
-      });
+      const hash = await sha256FileStreaming(path.join(outDir, rel), limits.signal);
+      totalBytes += hash.bytes;
+      files.push({ path: rel, ...hash, contentType: inferArtifactContentType(rel) });
     }
 
     const hashed = normalizeAndHashManifest({
@@ -542,7 +524,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
 function resolveImmutableRelativePath(
   candidate: string,
   canonicalRoot: string,
-  immutableSourceFiles: ReadonlyMap<string, Buffer>,
+  immutableSourceFiles: ReadonlyMap<string, BuildSourceEntry>,
 ): string {
   const resolved = path.resolve(candidate);
   if (!isInsideDir(resolved, canonicalRoot)) {
@@ -570,40 +552,9 @@ function resolveImmutableRelativePath(
   throw new Error(`Cannot resolve module "${baseRel}" inside immutable source snapshot`);
 }
 
-const IGNORED_TRACKED_DIRS_LOWER = new Set([
-  ".git",
-  ".pressmake",
-  "node_modules",
-  "dist",
-  "build",
-  "out",
-]);
-
-async function listTrackedSourceFilesNoSymlinks(rootDir: string): Promise<string[]> {
-  const out: string[] = [];
-  async function walk(dir: string, depth: number): Promise<void> {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (depth === 0 && IGNORED_TRACKED_DIRS_LOWER.has(entry.name.toLowerCase())) continue;
-      const full = path.join(dir, entry.name);
-      const st = await lstat(full);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Symlink forbidden inside build source tree: ${full}`);
-      }
-      if (st.isDirectory()) {
-        await walk(full, depth + 1);
-      } else if (st.isFile()) {
-        out.push(path.relative(rootDir, full).split(path.sep).join("/"));
-      }
-    }
-  }
-  await walk(rootDir, 0);
-  return out.sort();
-}
-
 function isInsideDir(target: string, root: string): boolean {
   const rel = path.relative(root, target);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 async function verifyInsideRootNoSymlink(filePath: string, canonicalRoot: string): Promise<string> {

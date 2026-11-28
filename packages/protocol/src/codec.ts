@@ -199,6 +199,23 @@ export function assertSafeRelativePosixPath(relPath: string): string {
   return relPath;
 }
 
+const GENERATED_SOURCE_ROOT_ENTRIES = new Set(["node_modules", "dist", "build", "out", ".godot"]);
+
+/** Source tree exclusions. Godot's .godot cache is reserved only at the project root. */
+export function isIgnoredSourceEntry(segment: string, depth: number): boolean {
+  const name = segment.replace(/[. ]+$/, "").toLowerCase();
+  return name === ".pressmake" || name === ".git" ||
+    (depth === 0 && GENERATED_SOURCE_ROOT_ENTRIES.has(name));
+}
+
+export function assertTrackedSourcePath(relPath: string): string {
+  const safe = assertSafeRelativePosixPath(relPath);
+  if (safe.split("/").some(isIgnoredSourceEntry)) {
+    throw new Error(`Ignored path cannot be restored as tracked source: ${safe}`);
+  }
+  return safe;
+}
+
 /**
  * Returns the canonical served URL route for an artifact path (verified 1:1 with WHATWG URL).
  */

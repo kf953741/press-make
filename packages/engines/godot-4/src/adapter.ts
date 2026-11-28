@@ -6,7 +6,6 @@ import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
-  canonicalJson,
   inferArtifactContentType,
   type ArtifactFileEntry,
   type BuiltArtifact,
@@ -18,7 +17,7 @@ import {
   type ValidationIssue,
   type ValidationReport,
 } from "@pressmake/protocol";
-import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import { normalizeAndHashManifest, sha256FileStreaming } from "@pressmake/protocol/node";
 import {
   diagnoseGodotBuild,
   findGodotExecutable,
@@ -315,14 +314,6 @@ export class Godot4EngineAdapter implements EngineAdapter {
     }
 
     const canonicalStaging = await realpath(stagingDir);
-    const stagedRelFiles = await listTrackedSourceFilesNoSymlinks(canonicalStaging);
-    const sourceIndex: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
-    for (const rel of stagedRelFiles) {
-      const buf = await readFile(path.join(canonicalStaging, rel));
-      sourceIndex.push({ path: rel, sha256Hex: sha256Hex(buf), bytes: buf.byteLength });
-    }
-    const builtFromSourceRev = sha256Hex(canonicalJson({ schemaVersion: 1, files: sourceIndex }));
-
     const exportRes = await exportGodotWeb(env.executablePath, canonicalStaging, outDir, {
       ...(limits.signal ? { signal: limits.signal } : {}),
       timeoutMs: Math.max(limits.timeoutMs, 240_000),
@@ -333,14 +324,9 @@ export class Godot4EngineAdapter implements EngineAdapter {
     const files: ArtifactFileEntry[] = [];
     let totalBytes = 0;
     for (const rel of relFiles) {
-      const buf = await readFile(path.join(outDir, rel));
-      totalBytes += buf.byteLength;
-      files.push({
-        path: rel,
-        bytes: buf.byteLength,
-        sha256Hex: sha256Hex(buf),
-        contentType: inferArtifactContentType(rel),
-      });
+      const hash = await sha256FileStreaming(path.join(outDir, rel), limits.signal);
+      totalBytes += hash.bytes;
+      files.push({ path: rel, ...hash, contentType: inferArtifactContentType(rel) });
     }
 
     const hashed = normalizeAndHashManifest({
@@ -359,7 +345,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
       outDir,
       durationMs: Date.now() - start,
       warnings: exportRes.errors,
-      builtFromSourceRev,
+      builtFromSourceRev: exportRes.builtFromSourceRev,
     };
   }
 
@@ -393,26 +379,6 @@ export class Godot4EngineAdapter implements EngineAdapter {
       await ensureWebExportPreset(workspaceDir);
     }
   }
-}
-
-const IGNORED_DIRS = new Set([".git", ".godot", ".pressmake", "node_modules", "dist", "build", "out"]);
-
-async function listTrackedSourceFilesNoSymlinks(rootDir: string): Promise<string[]> {
-  const out: string[] = [];
-  async function walk(dir: string, depth: number): Promise<void> {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (depth === 0 && IGNORED_DIRS.has(entry.name.toLowerCase())) continue;
-      if (entry.name === ".DS_Store") continue;
-      const full = path.join(dir, entry.name);
-      const st = await lstat(full);
-      if (st.isSymbolicLink()) throw new Error(`Symlink forbidden inside Godot workspace: ${full}`);
-      if (st.isDirectory()) await walk(full, depth + 1);
-      else if (st.isFile()) out.push(path.relative(rootDir, full).split(path.sep).join("/"));
-    }
-  }
-  await walk(rootDir, 0);
-  return out.sort();
 }
 
 async function listRelativeFilesNoSymlinks(rootDir: string): Promise<string[]> {

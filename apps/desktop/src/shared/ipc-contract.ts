@@ -291,8 +291,14 @@ export interface MainToWorkerImageGenError {
   message: string;
 }
 
+export interface MainToWorkerCandidatePlaytestCancel {
+  type: "cancel_candidate_playtest";
+  playtestRunId: string;
+}
+
 export type MainToWorkerMessage =
   | MainToWorkerRpcRequest
+  | MainToWorkerCandidatePlaytestCancel
   | MainToWorkerPlaytestResult
   | MainToWorkerPlaytestError
   | MainToWorkerAgentEvent

@@ -94,8 +94,7 @@ const DEFAULT_AI_SETTINGS: AiSettings = {
     enabled: false,
     imageGenerationEnabled: true,
     webSearchMode: "cached",
-    shellNetworkMode: "disabled",
-    allowedMcpServers: [],
+    projectPermissions: {},
   },
 };
 
@@ -136,6 +135,9 @@ const state = {
   configuredProviders: [] as string[],
   codexStatus: null as CodexDiscoveryStatus | null,
   aiModalTab: "codex-cli" as SettingsModalTab,
+  aiModalProjectId: null as string | null,
+  codexProbeSequence: 0,
+  codexModelEdited: false,
   openAssetGenSlotId: null as string | null,
   engineCatalog: [] as StudioEngineCatalogItem[],
   storageUsage: null as CasStorageUsage | null,
@@ -2138,6 +2140,12 @@ function renderStream(): void {
           void runAiPlanTurn(note.planPrompt ?? note.text, {
             ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
             questionnaireAnswers: { ...answers! },
+            questionnaireQuestions: Object.fromEntries(q.questions.map((item) => [item.id, item.question])),
+          }).then((submitted) => {
+            if (!submitted) {
+              state.submittedQuestionnaireIds.delete(q.questionnaireId);
+              renderStream();
+            }
           });
         });
         qActions.appendChild(submitQBtn);
@@ -2190,7 +2198,6 @@ function renderStream(): void {
           void runAiAgentTurn(plan.prompt, {
             ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
             approvedPlanId: plan.planId,
-            expectedBaseSourceRev: plan.baseSourceRev,
           });
         });
         pActions.appendChild(approveBtn);
@@ -2362,13 +2369,16 @@ async function mountPreviewRequest(request: DeferredMountRequest): Promise<Previ
   return preview;
 }
 
-async function refreshSnapshot(): Promise<StudioProjectSnapshot | null> {
+async function refreshSnapshot(expectedSessionId?: string): Promise<StudioProjectSnapshot | null> {
   try {
     const snap = await desktop.getProjectState();
+    if (expectedSessionId && (snap.projectSessionId !== expectedSessionId ||
+        state.snapshot?.projectSessionId !== expectedSessionId)) return null;
     state.snapshot = snap;
     state.workspaceSyncPending = snap.syncState.syncedCasVersion < snap.pointers.casVersion;
     return snap;
   } catch {
+    if (expectedSessionId) return null;
     state.snapshot = null;
     state.workspaceSyncPending = false;
     return null;
@@ -3197,21 +3207,55 @@ function setComposerMode(mode: "execute" | "plan"): void {
       : "说说你想怎么改这个游戏（点右侧画面可选中具体对象），例如“把小船改灵巧并加上浪花拖尾”…";
 }
 
+function showPlanConnectionPrompt(): void {
+  addNote("agent", "请先连接本机 Codex 或填写 API Key，再使用规划模式。", {
+    actionLabel: "打开 AI 设置",
+    onAction: () => void openAiSettingsModal("codex-cli"),
+  });
+}
+
+async function showStalePlan(
+  prompt: string,
+  projectSessionId: string,
+  opts?: { selectedObject?: StableObjectRef },
+): Promise<void> {
+  if (state.snapshot?.projectSessionId !== projectSessionId) return;
+  const latest = await refreshSnapshot(projectSessionId);
+  if (latest?.projectSessionId !== projectSessionId) return;
+  addNote("agent", "该方案已过期。请基于当前版本重新规划。", {
+    actionLabel: "基于最新版重新规划",
+    onAction: () => {
+      if (state.snapshot?.projectSessionId !== projectSessionId) return;
+      setComposerMode("plan");
+      void refreshSnapshot(projectSessionId).then((fresh) => {
+        if (fresh?.projectSessionId === projectSessionId) {
+          void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+        }
+      });
+    },
+  });
+}
+
 async function runAiPlanTurn(
   prompt: string,
   opts?: {
     selectedObject?: StableObjectRef;
     questionnaireAnswers?: Record<string, string | string[]>;
+    questionnaireQuestions?: Record<string, string>;
   },
-): Promise<void> {
+): Promise<boolean> {
+  if (!isAiReady()) {
+    showPlanConnectionPrompt();
+    return false;
+  }
   const snap = state.snapshot;
   if (!snap || snap.pointers.previewRev === null) {
     addNote("agent", "请等待初始版本 v1 准备完成后再进入规划模式。");
-    return;
+    return false;
   }
   if (isAnyWriteRunning()) {
     showToast("当前已有任务正在执行，请稍候或先点击取消");
-    return;
+    return false;
   }
 
   const turnToken = makeTurnToken("plan");
@@ -3233,7 +3277,7 @@ async function runAiPlanTurn(
       state.snapshot?.projectSessionId !== origSessionId
     ) {
       addNote("agent", "已取消本轮规划。");
-      return;
+      return false;
     }
     const res = await desktop.submitPlanTurn({
       projectId: snap.project.projectId,
@@ -3244,17 +3288,18 @@ async function runAiPlanTurn(
       ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
       ...(opts?.questionnaireAnswers ? { questionnaireAnswers: opts.questionnaireAnswers } : {}),
+      ...(opts?.questionnaireQuestions ? { questionnaireQuestions: opts.questionnaireQuestions } : {}),
       turnToken,
     });
-    if (state.snapshot?.projectSessionId !== origSessionId) return;
+    if (state.snapshot?.projectSessionId !== origSessionId) return false;
 
     if (res.cancelled) {
       addNote("agent", "已取消本轮规划。");
-      return;
+      return false;
     }
     if (!res.ok) {
       addNote("agent", `规划未能完成：${res.errorMessage ?? "未知错误"}`);
-      return;
+      return false;
     }
     const usageNote = res.usage
       ? `规划消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${res.usage.cachedInputTokens ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）` : ""}`
@@ -3283,9 +3328,18 @@ async function runAiPlanTurn(
         },
       });
     }
+    return true;
   } catch (err) {
+    if (state.snapshot?.projectSessionId !== origSessionId) return false;
     const msg = err instanceof Error ? err.message : String(err);
-    addNote("agent", `规划请求失败：${msg}`);
+    if (state.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
+      addNote("agent", "已取消本轮规划。");
+    } else if (msg.includes("PLAN_STALE")) {
+      await showStalePlan(prompt, origSessionId, opts);
+    } else {
+      addNote("agent", `规划请求失败：${msg}`);
+    }
+    return false;
   } finally {
     if (state.activeTurnToken === turnToken) {
       state.isMutatingTurn = false;
@@ -3306,7 +3360,6 @@ async function runAiAgentTurn(
     selectedObject?: StableObjectRef;
     authorizedRuleChangeIds?: string[];
     approvedPlanId?: string;
-    expectedBaseSourceRev?: string;
   },
 ): Promise<void> {
   const snap = state.snapshot;
@@ -3354,12 +3407,15 @@ async function runAiAgentTurn(
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
       ...(opts?.authorizedRuleChangeIds ? { authorizedRuleChangeIds: opts.authorizedRuleChangeIds } : {}),
       ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
-      ...(opts?.expectedBaseSourceRev ? { expectedBaseSourceRev: opts.expectedBaseSourceRev } : {}),
       maxAiRepairRounds: 2,
       turnToken,
     });
 
     if (state.snapshot?.projectSessionId !== origSessionId) {
+      return;
+    }
+    if (res.errorCode === "PLAN_STALE") {
+      await showStalePlan(prompt, origSessionId, opts);
       return;
     }
     await refreshSnapshot();
@@ -3392,14 +3448,6 @@ async function runAiAgentTurn(
       );
       await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
       showToast(`已更新至 v${res.revision.revision}`);
-    } else if (res.errorCode === "PLAN_STALE") {
-      addNote("agent", "该方案已过期（项目代码在你确认前发生了新变动），已安全取消执行。", {
-        subtext: "你可以基于最新版本重新生成规划方案。",
-        actionLabel: "基于最新版重新规划",
-        onAction: () => {
-          void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
-        },
-      });
     } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length) {
       const ruleNames = res.violatedRuleIds
         .map((id) => state.snapshot?.constraints?.lockedRules.find((r) => r.id === id)?.statement ?? id)
@@ -3411,6 +3459,7 @@ async function runAiAgentTurn(
           void runAiAgentTurn(prompt, {
             ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
             authorizedRuleChangeIds: res.violatedRuleIds!,
+            ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
           });
         },
       });
@@ -3430,13 +3479,7 @@ async function runAiAgentTurn(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("PLAN_STALE")) {
-      addNote("agent", "该方案已过期（项目代码在你确认前发生了新变动），已安全取消执行。", {
-        subtext: "你可以基于最新版本重新生成规划方案。",
-        actionLabel: "基于最新版重新规划",
-        onAction: () => {
-          void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
-        },
-      });
+      await showStalePlan(prompt, origSessionId, opts);
     } else {
       addNote("agent", `AI 执行失败：${msg}`, {
         actionLabel: "打开 AI 设置",
@@ -3655,14 +3698,16 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
   dom.byokKeyBadge.textContent = hasKey ? "已加密保存" : "未保存";
 }
 
-function renderCodexStatusBox(): void {
+function renderCodexStatusBox(initial?: { modelId: string; allowedMcpServers: readonly string[] }): void {
+  const modelId = initial?.modelId ??
+    (state.codexModelEdited ? dom.selCodexModel.value : state.aiSettings.codex.modelId ?? "");
+  const renderedMcp = initial ? [] : [...dom.codexMcpList.querySelectorAll<HTMLInputElement>("input")];
+  const selectedMcp = new Set(initial?.allowedMcpServers ?? renderedMcp.filter((el) => el.checked).map((el) => el.value));
   const st = state.codexStatus;
   if (!st) {
     dom.codexStatusTitle.textContent = "正在检测本机 Codex CLI…";
     dom.codexStatusDetail.textContent = "自动复用本机已登录的 Codex / ChatGPT 订阅，绝不读取或复制凭据。";
-    return;
-  }
-  if (!st.found) {
+  } else if (!st.found) {
     dom.codexStatusTitle.textContent = "未检测到本机 Codex CLI";
     dom.codexStatusDetail.textContent = st.diagnostic ?? "请先安装 Codex 桌面端或 npm i -g @openai/codex。";
   } else if (!st.compatible) {
@@ -3677,29 +3722,29 @@ function renderCodexStatusBox(): void {
   }
 
   dom.selCodexModel.innerHTML = "";
-  const models = st.models.length
-    ? st.models
-    : [{ id: state.aiSettings.codex.modelId || "gpt-6.2-sol", displayName: state.aiSettings.codex.modelId || "默认模型", reasoningEfforts: [] }];
+  const models = [...(st?.models ?? [])];
+  if (modelId && !models.some((model) => model.id === modelId)) {
+    models.unshift({ id: modelId, displayName: modelId, reasoningEfforts: [] });
+  }
+  if (!models.length) models.push({ id: "gpt-6.2-sol", displayName: "默认模型", reasoningEfforts: [] });
   for (const m of models) {
     const opt = document.createElement("option");
     opt.value = m.id;
     opt.textContent = `${m.displayName} (${m.id})`;
     dom.selCodexModel.appendChild(opt);
   }
-  if (state.aiSettings.codex.modelId) {
-    dom.selCodexModel.value = state.aiSettings.codex.modelId;
-  }
+  if (modelId) dom.selCodexModel.value = modelId;
 
-  const caps = st.capabilities;
+  const caps = st?.capabilities;
   const capLabels: string[] = [];
   if (caps?.apps) capLabels.push("Apps");
   if (caps?.hooks) capLabels.push("Hooks");
   if (caps?.multiAgent) capLabels.push("Multi-Agent");
   dom.codexCapabilitiesBadge.textContent = capLabels.length ? capLabels.join(" · ") : "标准能力";
 
-  const discovered = st.discoveredMcpServers ?? [];
-  const allowedSet = new Set(state.aiSettings.codex.allowedMcpServers ?? []);
-  const allNames = Array.from(new Set([...discovered, ...allowedSet]));
+  const allNames = Array.from(new Set([
+    ...(st?.discoveredMcpServers ?? []), ...renderedMcp.map((el) => el.value), ...selectedMcp,
+  ]));
   dom.codexMcpList.innerHTML = "";
   if (allNames.length === 0) {
     const empty = document.createElement("span");
@@ -3713,12 +3758,34 @@ function renderCodexStatusBox(): void {
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.value = name;
-      cb.checked = allowedSet.has(name);
+      cb.checked = selectedMcp.has(name);
+      cb.disabled = state.aiModalProjectId === null;
       const txt = document.createElement("span");
       txt.textContent = name;
       lbl.append(cb, txt);
       dom.codexMcpList.appendChild(lbl);
     }
+  }
+}
+
+async function probeCodexSettings(forceRefresh = false): Promise<void> {
+  const sequence = ++state.codexProbeSequence;
+  const binaryPath = dom.inpCodexBinary.value.trim();
+  dom.codexStatusTitle.textContent = "正在检测本机 Codex CLI…";
+  const isCurrent = () => sequence === state.codexProbeSequence &&
+    dom.aiSettingsModal.classList.contains("open") && dom.inpCodexBinary.value.trim() === binaryPath;
+  try {
+    const status = await desktop.probeCodexStatus({
+      ...(binaryPath ? { binaryPath } : {}),
+      ...(forceRefresh ? { forceRefresh: true } : {}),
+    });
+    if (!isCurrent()) return;
+    state.codexStatus = status;
+    renderCodexStatusBox();
+  } catch (err) {
+    if (!isCurrent()) return;
+    dom.codexStatusTitle.textContent = "检测失败";
+    dom.codexStatusDetail.textContent = err instanceof Error ? err.message : String(err);
   }
 }
 
@@ -3744,25 +3811,28 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   dom.selCodexEffort.value = state.aiSettings.codex.reasoningEffort ?? "";
   dom.inpCodexBinary.value = state.aiSettings.codex.binaryPath ?? "";
   dom.selCodexWebSearch.value = state.aiSettings.codex.webSearchMode ?? "cached";
-  dom.selCodexNetwork.value = state.aiSettings.codex.shellNetworkMode ?? "disabled";
+  const projectId = state.snapshot?.project.projectId ?? null;
+  state.aiModalProjectId = projectId;
+  state.codexModelEdited = false;
+  const projectPermissions = projectId && Object.hasOwn(state.aiSettings.codex.projectPermissions, projectId)
+    ? state.aiSettings.codex.projectPermissions[projectId]
+    : undefined;
+  dom.selCodexNetwork.value = projectPermissions?.shellNetworkMode ?? "disabled";
+  dom.selCodexNetwork.disabled = projectId === null;
 
   setAiModalTab(preferredTab ?? (state.aiSettings.codex.enabled ? "codex-cli" : state.aiSettings.activeEngine));
   dom.aiSettingsModal.classList.add("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "false");
-  renderCodexStatusBox();
-
-  void desktop
-    .probeCodexStatus({
-      ...(dom.inpCodexBinary.value.trim() ? { binaryPath: dom.inpCodexBinary.value.trim() } : {}),
-    })
-    .then((st) => {
-      state.codexStatus = st;
-      renderCodexStatusBox();
-    })
-    .catch(() => {});
+  renderCodexStatusBox({
+    modelId: state.aiSettings.codex.modelId ?? "",
+    allowedMcpServers: projectPermissions?.allowedMcpServers ?? [],
+  });
+  void probeCodexSettings();
 }
 
 function closeAiSettingsModal(): void {
+  state.codexProbeSequence++;
+  state.aiModalProjectId = null;
   dom.aiSettingsModal.classList.remove("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "true");
   dom.inpByokSecret.value = "";
@@ -3811,6 +3881,11 @@ async function handleComposerSubmit(): Promise<void> {
     } else {
       await runAiAgentTurn(raw, selectedRef ? { selectedObject: selectedRef } : undefined);
     }
+    return;
+  }
+
+  if (state.composerMode === "plan") {
+    showPlanConnectionPrompt();
     return;
   }
 
@@ -4117,19 +4192,8 @@ function wireEvents(): void {
       dom.byokTestStatus.textContent = `测试异常：${err instanceof Error ? err.message : String(err)}`;
     }
   });
-  dom.btnCodexRecheck.addEventListener("click", async () => {
-    dom.codexStatusTitle.textContent = "正在重新检测 Codex CLI…";
-    try {
-      state.codexStatus = await desktop.probeCodexStatus({
-        ...(dom.inpCodexBinary.value.trim() ? { binaryPath: dom.inpCodexBinary.value.trim() } : {}),
-        forceRefresh: true,
-      });
-      renderCodexStatusBox();
-    } catch (err) {
-      dom.codexStatusTitle.textContent = "检测失败";
-      dom.codexStatusDetail.textContent = err instanceof Error ? err.message : String(err);
-    }
-  });
+  dom.selCodexModel.addEventListener("change", () => { state.codexModelEdited = true; });
+  dom.btnCodexRecheck.addEventListener("click", () => void probeCodexSettings(true));
   dom.btnAiSaveApply.addEventListener("click", async () => {
     if (state.aiModalTab === "godot-4") {
       try {
@@ -4163,10 +4227,13 @@ function wireEvents(): void {
         enabled: state.aiModalTab === "codex-cli" ? true : dom.chkCodexEnabled.checked,
         imageGenerationEnabled: dom.chkCodexImage.checked,
         webSearchMode: (dom.selCodexWebSearch.value as "cached" | "live" | "disabled") || "cached",
-        shellNetworkMode: (dom.selCodexNetwork.value as "disabled" | "project-allowed") || "disabled",
-        allowedMcpServers: Array.from(
-          dom.codexMcpList.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked'),
-        ).map((el) => el.value),
+        projectPermissions: state.aiModalProjectId ? {
+          [state.aiModalProjectId]: {
+            shellNetworkMode: dom.selCodexNetwork.value === "project-allowed" ? "project-allowed" : "disabled",
+            allowedMcpServers: [...dom.codexMcpList.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')]
+              .map((el) => el.value),
+          },
+        } : {},
         ...(dom.inpCodexBinary.value.trim() ? { binaryPath: dom.inpCodexBinary.value.trim() } : {}),
         ...(dom.selCodexModel.value ? { modelId: dom.selCodexModel.value } : {}),
         ...(dom.selCodexEffort.value ? { reasoningEffort: dom.selCodexEffort.value } : {}),

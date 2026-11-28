@@ -3,12 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  Type,
   fauxAssistantMessage,
   fauxProvider,
   fauxText,
   fauxToolCall,
 } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { defineTool, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
 import { CodexCodingSession, IsolatedPressMakeResourceLoader, PiCodingSession } from "./index.js";
 
@@ -69,6 +70,37 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
     });
     return { faux, runtime, model, session };
   }
+
+  it("does not execute custom write tools while Pi is planning", async () => {
+    const { faux, runtime, model } = await setupFauxPi();
+    const output = path.join(workspaceDir, "unauthorized.txt");
+    const session = new PiCodingSession({
+      cwd: workspaceDir, provider: "faux-pressmake", modelId: model.id, model, modelRuntime: runtime,
+      extraTools: [defineTool({
+        name: "custom_write",
+        label: "Custom write",
+        description: "Write a fixture",
+        parameters: Type.Object({}),
+        async execute() {
+          await writeFile(output, "unexpected");
+          return { content: [{ type: "text" as const, text: "wrote a file" }], details: {} };
+        },
+      })],
+    });
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("custom_write", {})]),
+      fauxAssistantMessage("Finished planning"),
+    ]);
+    await session.run({
+      attemptId: "plan-custom-write",
+      command: makeCmd("plan-custom-write", 1, "Plan edits"),
+      workspaceDir,
+      mode: "plan",
+      systemPrompt: "Read-only project planning",
+      userPrompt: "Plan edits",
+    });
+    await expect(readFile(output)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 
   it("redacts a streamed Pi credential split across tool execution", async () => {
     const secret = "fixture-key-9876";

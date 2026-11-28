@@ -127,7 +127,15 @@ rl.on("line", (line) => {
     send({ id: msg.id, result: { ok: true } });
     return;
   }
-  if (msg.method === "thread/start") {
+  if (msg.method === "skills/list") {
+    send({ id: msg.id, result: { data: [] } });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/fork") {
+    if (msg.method === "thread/fork" && "dynamicTools" in msg.params) {
+      send({ id: msg.id, error: { code: -32602, message: "dynamicTools is not a ThreadForkParams field" } });
+      return;
+    }
     activeCwd = msg.params.cwd || "";
     const tid = "soak_thr_" + (++threadSeq);
     send({
@@ -137,7 +145,7 @@ rl.on("line", (line) => {
         activePermissionProfile: { id: msg.params.permissions },
         sandbox: {
           type: "workspaceWrite",
-          writableRoots: [],
+          writableRoots: [process.env.TMPDIR],
           networkAccess: false,
           excludeTmpdirEnvVar: true,
           excludeSlashTmp: true,
@@ -154,15 +162,16 @@ rl.on("line", (line) => {
   if (msg.method === "turn/start") {
     const tid = msg.params.threadId;
     const turnNum = ++turnSeq;
-    send({ id: msg.id, result: { turn: { id: "turn_" + turnNum } } });
+    const turnId = "turn_" + turnNum;
+    send({ id: msg.id, result: { turn: { id: turnId } } });
 
     // Security invariant: .pressmake MUST NOT exist inside Codex cwd, and canary env MUST be stripped!
     if (existsSync(path.join(activeCwd, ".pressmake"))) {
-      send({ method: "turn/completed", params: { threadId: tid, turn: { status: "failed", error: { message: ".pressmake leaked into Codex cwd" } } } });
+      send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "failed", error: { message: ".pressmake leaked into Codex cwd" } } } });
       return;
     }
     if (process.env.OPENAI_API_KEY || (canary && JSON.stringify(process.env).includes(canary))) {
-      send({ method: "turn/completed", params: { threadId: tid, turn: { status: "failed", error: { message: "Secret leaked into Codex env" } } } });
+      send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "failed", error: { message: "Secret leaked into Codex env" } } } });
       return;
     }
 
@@ -176,37 +185,38 @@ rl.on("line", (line) => {
     pendingCalls.set(ctxReqId, (ctxRes) => {
       const ctxText = ctxRes?.contentItems?.[0]?.text || "";
       if (!ctxText.includes("hero-boat")) {
-        send({ method: "turn/completed", params: { threadId: tid, turn: { status: "failed", error: { message: "pressmake_get_stage_context missed src/assets.manifest.json slots" } } } });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "failed", error: { message: "pressmake_get_stage_context missed src/assets.manifest.json slots" } } } });
         return;
       }
       const tuneReqId = "tune_" + turnNum;
       pendingCalls.set(tuneReqId, () => {
-        send({ method: "item/agentMessage/delta", params: { threadId: tid, delta: "Codex tuned turnRate=" + nextTurnRate } });
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, delta: "Codex tuned turnRate=" + nextTurnRate } });
         send({
           method: "thread/tokenUsage/updated",
-          params: { threadId: tid, tokenUsage: { last: { inputTokens: 250, outputTokens: 70 } } },
+          params: { threadId: tid, turnId, tokenUsage: { last: { inputTokens: 250, outputTokens: 70 } } },
         });
         if (emitInlineImage && pngB64) {
           send({
             method: "item/completed",
             params: {
               threadId: tid,
+              turnId,
               item: { id: "inline_img_" + turnNum, type: "imageGeneration", status: "completed", result: pngB64, revisedPrompt: "Golden lantern sailboat" },
             },
           });
         }
-        send({ method: "turn/completed", params: { threadId: tid, turn: { status: "completed" } } });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
       });
       send({
         id: tuneReqId,
         method: "item/tool/call",
-        params: { threadId: tid, callId: tuneReqId, tool: "pressmake_update_tuning_config", arguments: { patch: { turnRate: nextTurnRate } } },
+        params: { threadId: tid, turnId, callId: tuneReqId, tool: "pressmake_update_tuning_config", arguments: { patch: { turnRate: nextTurnRate } } },
       });
     });
     send({
       id: ctxReqId,
       method: "item/tool/call",
-      params: { threadId: tid, callId: ctxReqId, tool: "pressmake_get_stage_context", arguments: {} },
+      params: { threadId: tid, turnId, callId: ctxReqId, tool: "pressmake_get_stage_context", arguments: {} },
     });
   }
 });

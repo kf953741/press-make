@@ -123,7 +123,7 @@ function startWorker(): void {
   });
 }
 
-function attachStudioHost(
+export function attachStudioHost(
   port: MessagePortLike,
   engineOptions?: Phaser2DEngineOptions,
   enginesOptions?: StudioEnginesOptions,
@@ -159,7 +159,7 @@ function attachStudioHost(
     }
   >();
 
-  let hostRef: StudioHost | null = null;
+  const candidatePlaytests = new Map<string, AbortController>();
   const proxyPlaytest: PlaytestExecutor = {
     suiteVersion: "1.0.0",
     run(params) {
@@ -169,7 +169,7 @@ function attachStudioHost(
         return Promise.reject(err);
       }
       const runId = randomUUID();
-      const turnToken = hostRef?.getActiveTurnToken() ?? undefined;
+      const { turnToken } = params;
       return new Promise<PlaytestEvidence>((resolve, reject) => {
         const onAbort = () => {
           post({ type: "cancel_playtest", runId });
@@ -206,7 +206,7 @@ function attachStudioHost(
 
   const host = new StudioHost({
     playtest: proxyPlaytest,
-    codingSessionFactory: ({ project, workspaceDir, skillPaths, initialSnapshot }) => {
+    codingSessionFactory: ({ project, workspaceDir, skillPaths, initialSnapshot, turnToken }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
       const proxySession: CodingSession = {
@@ -229,7 +229,6 @@ function attachStudioHost(
           }
           const runId = randomUUID();
           activeRunIds.set(req.attemptId, runId);
-          const turnToken = hostRef?.getActiveTurnToken() ?? undefined;
           const { signal: reqSignal, ...serializableReq } = req;
           return new Promise<CodingRunResult>((resolve, reject) => {
             const onAbort = () => {
@@ -339,8 +338,6 @@ function attachStudioHost(
     ...(externalStagingBaseDir ? { externalStagingBaseDir } : {}),
     ...(studioSkillsDir ? { studioSkillsDir } : {}),
   });
-  hostRef = host;
-
   host.subscribe((ev) => {
     post({ type: "studio_event", payload: ev });
   });
@@ -393,10 +390,18 @@ function attachStudioHost(
           req.params as Parameters<StudioHost["submitPlanTurn"]>[0],
           { turnToken: req.id },
         );
-      case "playtestCandidateWorkspace":
-        return host.playtestCandidateWorkspace(
-          req.params as Parameters<StudioHost["playtestCandidateWorkspace"]>[0],
-        );
+      case "playtestCandidateWorkspace": {
+        const controller = new AbortController();
+        candidatePlaytests.set(req.id, controller);
+        try {
+          return await host.playtestCandidateWorkspace({
+            ...(req.params as Omit<Parameters<StudioHost["playtestCandidateWorkspace"]>[0], "signal">),
+            signal: controller.signal,
+          });
+        } finally {
+          candidatePlaytests.delete(req.id);
+        }
+      }
       case "generateAndAdoptAsset":
         return host.generateAndAdoptAsset(
           req.params as Parameters<StudioHost["generateAndAdoptAsset"]>[0],
@@ -451,6 +456,11 @@ function attachStudioHost(
   port.on("message", (event) => {
     const msg = event.data as MainToWorkerMessage;
     if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "cancel_candidate_playtest") {
+      candidatePlaytests.get(msg.playtestRunId)?.abort();
+      return;
+    }
 
     if (msg.type === "playtest_result") {
       const p = pendingPlaytests.get(msg.runId);
@@ -549,4 +559,4 @@ function attachStudioHost(
   post({ type: "worker_ready", pid: process.pid });
 }
 
-startWorker();
+if ((process as unknown as { parentPort?: ParentPortLike }).parentPort) startWorker();

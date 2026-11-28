@@ -198,6 +198,12 @@ export const ByokApiProtocolSchema = z.enum([
 ]);
 export type ByokApiProtocol = z.infer<typeof ByokApiProtocolSchema>;
 
+export const CodexProjectPermissionsSchema = z.object({
+  shellNetworkMode: z.enum(["disabled", "project-allowed"]).default("disabled"),
+  allowedMcpServers: z.array(z.string().min(1).max(128)).default([]),
+});
+export type CodexProjectPermissions = z.infer<typeof CodexProjectPermissionsSchema>;
+
 export const AiSettingsSchema = z.object({
   activeEngine: AiEngineModeSchema.default("pi-byok"),
   byok: z
@@ -217,8 +223,7 @@ export const AiSettingsSchema = z.object({
       reasoningEffort: z.string().trim().optional(),
       imageGenerationEnabled: z.boolean().default(true),
       webSearchMode: z.enum(["cached", "live", "disabled"]).default("cached"),
-      shellNetworkMode: z.enum(["disabled", "project-allowed"]).default("disabled"),
-      allowedMcpServers: z.array(z.string().min(1).max(128)).default([]),
+      projectPermissions: z.record(z.string().min(1).max(128), CodexProjectPermissionsSchema).default({}),
     })
     .default({}),
 });
@@ -759,14 +764,27 @@ export interface CodingRunRequest {
   mode?: "execute" | "plan";
   /** Committed base revision & sealed sourceRev this turn starts from (binds Plan Mode & Codex thread/fork!). */
   baseRevision?: number;
+  nextRevision?: number;
   baseSourceRev?: string;
   /** Creator answers supplied when resuming after a short Plan Mode questionnaire. */
   questionnaireAnswers?: Record<string, string | string[]>;
+  questionnaireQuestions?: Record<string, string>;
   systemPrompt: string;
   userPrompt: string;
   stageScreenshotDataUrl?: string;
   repairFeedback?: AiRepairFeedback;
   signal?: AbortSignal;
+}
+
+export function formatQuestionnaireAnswers(
+  answers?: Record<string, string | string[]>,
+  questions?: Record<string, string>,
+): string {
+  const entries = Object.entries(answers ?? {}).map(([id, answer]) => ({
+    question: questions && Object.hasOwn(questions, id) ? questions[id] : id,
+    answer,
+  }));
+  return entries.length ? `Creator questionnaire answers\n${JSON.stringify(entries, null, 2)}` : "";
 }
 
 export type CodingRunDisposition =

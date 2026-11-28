@@ -66,6 +66,7 @@ export function requireCodexIsolatedWorkspaceSandbox(
   expectedProfile: string,
   opts?: {
     allowedWritableRoots?: readonly string[];
+    requiredWritableRoots?: readonly string[];
     expectedNetworkAccess?: boolean;
   },
 ): void {
@@ -94,12 +95,35 @@ export function requireCodexIsolatedWorkspaceSandbox(
     throw new CodexCompatibilityError("Codex workspace sandbox missing writableRoots.");
   }
   const allowed = new Set((opts?.allowedWritableRoots ?? []).map((p) => path.resolve(p)));
+  const reported = new Set<string>();
   for (const root of sb.writableRoots) {
-    if (typeof root !== "string" || !allowed.has(path.resolve(root))) {
+    if (typeof root !== "string" || !path.isAbsolute(root) || !allowed.has(path.resolve(root))) {
       throw new CodexCompatibilityError(
         `Codex workspace sandbox exposed unexpected writableRoot (${String(root)}).`,
       );
     }
+    reported.add(path.resolve(root));
+  }
+  for (const required of opts?.requiredWritableRoots ?? []) {
+    if (!reported.has(path.resolve(required))) {
+      throw new CodexCompatibilityError(`Codex workspace sandbox is missing required writableRoot (${required}).`);
+    }
+  }
+}
+
+export function requireCodexReadOnlySandbox(
+  response: {
+    activePermissionProfile?: { id?: string } | null;
+    sandbox?: { type?: string; networkAccess?: boolean } | null;
+  },
+  profile: string,
+): void {
+  requireCodexPermissionProfile(
+    { ...(response.activePermissionProfile ? { activePermissionProfile: response.activePermissionProfile } : {}) },
+    profile,
+  );
+  if (response.sandbox?.type !== "readOnly" || response.sandbox.networkAccess !== false) {
+    throw new CodexCompatibilityError("Codex did not activate a read-only sandbox with network access disabled.");
   }
 }
 

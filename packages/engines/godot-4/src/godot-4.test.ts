@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateRawSync } from "node:zlib";
+import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   Godot4EngineAdapter,
@@ -592,6 +593,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
         fakeGodot,
         [
           "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then echo "4.5.1.stable.official"; exit 0; fi',
           'PROJ=""',
           'OUT=""',
           'MODE=""',
@@ -611,6 +613,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
           'if [ "$MODE" = "export" ]; then',
           '  mkdir -p "$(dirname "$OUT")"',
           '  echo "<!doctype html><html><head></head><body><canvas></canvas></body></html>" > "$OUT"',
+          '  cp "$PROJ/assets/test-large.glb" "$(dirname "$OUT")/index.pck" || exit 1',
           '  exit 0',
           'fi',
           'exit 0',
@@ -619,8 +622,19 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
       );
       await chmod(fakeGodot, 0o755);
       const outDir = path.join(root, "isolated-web-out");
-      const exported = await exportGodotWeb(fakeGodot, projDir, outDir);
-      expect(exported.exitCode).toBe(0);
+      const input = path.join(projDir, "assets", "test-large.glb");
+      await writeFile(input, "glTF");
+      await truncate(input, 65 * 1024 * 1024);
+      const templatesFolder = path.join(root, "fixture-godot-templates");
+      await mkdir(templatesFolder);
+      await writeFile(path.join(templatesFolder, "web_nothreads_release.zip"), "fixture");
+      await writeFile(path.join(templatesFolder, "web_nothreads_debug.zip"), "fixture");
+      const exported = await new Godot4EngineAdapter({ godotPath: fakeGodot, templatesFolder })
+        .build(projDir, outDir, { timeoutMs: 30_000 });
+      expect(exported.builtFromSourceRev).toBe(await computeTrackedSourceDigest(projDir));
+      expect(exported.manifest.files.find((file) => file.path === "index.pck")).toMatchObject(
+        await sha256FileStreaming(input),
+      );
       const exportedHtml = await readFile(path.join(outDir, "index.html"), "utf8");
       expect(exportedHtml).toContain("pm-godot-bridge.js");
       // Original projDir MUST NOT contain .import or .uid created by `--import`!

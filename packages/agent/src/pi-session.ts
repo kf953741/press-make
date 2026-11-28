@@ -20,6 +20,7 @@ import {
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   PiSessionSnapshotSchema,
+  formatQuestionnaireAnswers,
   type ByokApiProtocol,
   type ByokPresetId,
   type CodingRunRequest,
@@ -31,7 +32,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime } from "./byok-presets.js";
-import { createUnifiedPiHostTools, type UnifiedHostToolCallbacks } from "./host-tools.js";
+import { createUnifiedPiHostTools, READ_ONLY_TOOLS, type UnifiedHostToolCallbacks } from "./host-tools.js";
 import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
@@ -309,10 +310,9 @@ export class PiCodingSession implements CodingSession {
       let requestedQuestionnaire: TurnQuestionnaire | undefined;
 
       const stage1Tools = createStage1WorkspaceTools(request.workspaceDir);
-      const readOnlyStage1Names = new Set(["list_files", "read_file", "get_stage_context"]);
       const filteredStage1Tools =
         mode === "plan"
-          ? stage1Tools.filter((t) => readOnlyStage1Names.has(t.name))
+          ? stage1Tools.filter((t) => READ_ONLY_TOOLS.has(t.name))
           : stage1Tools;
 
       const unifiedPiTools =
@@ -325,6 +325,7 @@ export class PiCodingSession implements CodingSession {
               ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
               ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
               userPrompt: request.userPrompt,
+              ...(request.signal ? { signal: request.signal } : {}),
               callbacks: {
                 ...(this.options.hostToolCallbacks ?? {}),
                 onQuestionnaire: (q) => {
@@ -356,7 +357,7 @@ export class PiCodingSession implements CodingSession {
 
       const existingNames = new Set(filteredStage1Tools.map((t) => t.name));
       const dedupedExtra = [...unifiedPiTools, ...(this.options.extraTools ?? [])].filter((t) => {
-        if (existingNames.has(t.name)) return false;
+        if ((mode === "plan" && !READ_ONLY_TOOLS.has(t.name)) || existingNames.has(t.name)) return false;
         existingNames.add(t.name);
         return true;
       });
@@ -491,11 +492,9 @@ export class PiCodingSession implements CodingSession {
         }
       }
 
-      const answersBlock =
-        request.questionnaireAnswers && Object.keys(request.questionnaireAnswers).length > 0
-          ? `\n\nCreator questionnaire answers:\n${JSON.stringify(request.questionnaireAnswers, null, 2)}`
-          : "";
-      const effectivePrompt = `${this.pendingCrossEngineHandoff ? `${this.pendingCrossEngineHandoff}${request.userPrompt}` : request.userPrompt}${answersBlock}`;
+      const answersBlock = formatQuestionnaireAnswers(request.questionnaireAnswers, request.questionnaireQuestions);
+      const effectivePrompt = [`${this.pendingCrossEngineHandoff ?? ""}${request.userPrompt}`, answersBlock]
+        .filter(Boolean).join("\n\n");
       try {
         await session.prompt(effectivePrompt, {
           expandPromptTemplates: false,

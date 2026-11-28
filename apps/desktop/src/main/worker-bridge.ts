@@ -8,7 +8,7 @@ import {
   type MessagePortMain,
   type UtilityProcess,
 } from "electron";
-import type { PlaytestExecutor } from "@pressmake/core";
+import { pruneOrphanedExternalStaging, type PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   buildMinimalChildEnv,
@@ -78,7 +78,8 @@ export class StudioWorkerBridge {
     const workerTempDir = path.join(app.getPath("userData"), "worker-tmp");
     const externalStagingBaseDir = path.join(app.getPath("userData"), "candidate-staging");
     await mkdir(workerTempDir, { recursive: true });
-    await mkdir(externalStagingBaseDir, { recursive: true });
+    await mkdir(externalStagingBaseDir, { recursive: true, mode: 0o700 });
+    await pruneOrphanedExternalStaging(externalStagingBaseDir);
 
     const minimalEnv = buildMinimalChildEnv({
       controlledTempDir: workerTempDir,
@@ -338,7 +339,9 @@ export class StudioWorkerBridge {
     method: MainToWorkerRpcRequest["method"],
     params?: unknown,
     timeoutMs = 120_000,
+    signal?: AbortSignal,
   ): Promise<T> {
+    signal?.throwIfAborted();
     if (!this.port || !this.child) {
       throw new Error("Studio UtilityProcess is not running");
     }
@@ -366,8 +369,15 @@ export class StudioWorkerBridge {
         : params;
 
     return new Promise<T>((resolve, reject) => {
+      const cancelCandidate = () => {
+        if (method === "playtestCandidateWorkspace") {
+          this.safePost({ type: "cancel_candidate_playtest", playtestRunId: id });
+        }
+      };
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
+        signal?.removeEventListener("abort", cancelCandidate);
+        cancelCandidate();
         // On turn RPC timeout, abort playtests/agents/images scoped to the EXACT unified `effectiveTurnToken`!
         if (isTurnMethod && effectiveTurnToken) {
           this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
@@ -393,17 +403,27 @@ export class StudioWorkerBridge {
       this.pendingRpc.set(id, {
         resolve: (val) => {
           clearTimeout(timer);
+          signal?.removeEventListener("abort", cancelCandidate);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
-          resolve(val as T);
+          if (signal?.aborted) reject(signal.reason);
+          else resolve(val as T);
         },
         reject: (err) => {
           clearTimeout(timer);
+          signal?.removeEventListener("abort", cancelCandidate);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
           reject(err);
         },
       });
 
-      this.post({ type: "rpc_request", id, method, params: outboundParams });
+      try {
+        signal?.addEventListener("abort", cancelCandidate, { once: true });
+        this.post({ type: "rpc_request", id, method, params: outboundParams });
+      } catch (err) {
+        const pending = this.pendingRpc.get(id);
+        this.pendingRpc.delete(id);
+        pending?.reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 

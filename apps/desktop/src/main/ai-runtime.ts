@@ -1,10 +1,12 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { app } from "electron";
 import {
   BYOK_PRESETS,
   CodexCodingSession,
   CodexServerPool,
+  codexProjectPoolKey,
   PiCodingSession,
   StreamingSecretRedactor,
   generateImageWithCodex,
@@ -21,6 +23,7 @@ import {
 } from "@pressmake/agent";
 import {
   AiSettingsSchema,
+  CodexProjectPermissionsSchema,
   type AiSettings,
   type ByokApiProtocol,
   type ByokPresetId,
@@ -50,15 +53,24 @@ export interface MainImageGenResult {
   costUsd: number;
 }
 
+function redactStructuredStrings<T>(value: T, secrets: readonly string[]): T {
+  return JSON.parse(JSON.stringify(value), (_key, field: unknown) =>
+    typeof field === "string" ? redactSecrets(field, secrets) : field,
+  ) as T;
+}
+
 function redactRuntimeEvent(
   event: RuntimeEvent,
-  secrets: readonly (string | null | undefined)[],
+  secrets: readonly string[],
 ): RuntimeEvent {
   if (event.type === "assistant_delta") {
     return { ...event, text: redactSecrets(event.text, secrets) };
   }
   if (event.type === "tool_finished" && event.errorMessage) {
     return { ...event, errorMessage: redactSecrets(event.errorMessage, secrets) };
+  }
+  if (event.type === "plan_proposed" || event.type === "questionnaire_requested") {
+    return redactStructuredStrings(event, secrets);
   }
   return event;
 }
@@ -81,6 +93,7 @@ export type DesktopGodotToolsProvider = (
 
 export type DesktopCandidatePlaytestProvider = (params: {
   candidateWorkspaceDir: string;
+  turnToken?: string;
   seed?: number;
   sceneId?: string;
   viewports?: Array<"desktop" | "mobile">;
@@ -91,9 +104,12 @@ export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
   private cachedCodexStatus: CodexDiscoveryStatus | null = null;
-  private readonly pinnedTurnSettings = new Map<string, AiSettings>();
+  private settingsWrites: Promise<void> = Promise.resolve();
+  private readonly pinnedTurnSettings = new Map<string, { projectKey: string; settings: AiSettings }>();
+  private readonly codexAttempts = new Map<string, { session: CodexCodingSession; turnToken?: string }>();
   private readonly codexPool = new CodexServerPool();
 
+  private readonly libraryRoots: readonly string[];
   private readonly godotToolsProvider?: DesktopGodotToolsProvider | undefined;
   private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
 
@@ -101,12 +117,14 @@ export class DesktopAiRuntime {
     private readonly secretStore: SecretStore,
     opts?: {
       settingsFilePath?: string;
+      libraryRoots?: readonly string[];
       godotToolsProvider?: DesktopGodotToolsProvider;
       candidatePlaytestProvider?: DesktopCandidatePlaytestProvider;
     },
   ) {
     this.settingsPath =
       opts?.settingsFilePath ?? path.join(app.getPath("userData"), "ai-settings.json");
+    this.libraryRoots = opts?.libraryRoots ?? [];
     this.godotToolsProvider = opts?.godotToolsProvider;
     this.candidatePlaytestProvider = opts?.candidatePlaytestProvider;
   }
@@ -115,12 +133,15 @@ export class DesktopAiRuntime {
     this.candidatePlaytestProvider = provider;
   }
 
-  async invalidateCodexProject(projectKey: string): Promise<void> {
-    await this.codexPool.invalidateProject(projectKey);
+  async invalidateCodexProject(projectId: string, workspaceDir: string): Promise<void> {
+    const canonical = await realpath(workspaceDir).catch(() => path.resolve(workspaceDir));
+    await this.codexPool.invalidateProject(codexProjectPoolKey(projectId, canonical));
   }
 
   async disposeAll(): Promise<void> {
     await this.codexPool.disposeAll();
+    this.pinnedTurnSettings.clear();
+    this.codexAttempts.clear();
   }
 
   getByokPresets(): readonly ByokPresetDefinition[] {
@@ -158,15 +179,32 @@ export class DesktopAiRuntime {
     return this.cachedSettings;
   }
 
-  async saveSettings(raw: unknown): Promise<AiSettings> {
+  async saveSettings(raw: unknown, activeProjectId?: string): Promise<AiSettings> {
     const parsed = this.normalizeSettings(AiSettingsSchema.parse(raw ?? {}));
-    await mkdir(path.dirname(this.settingsPath), { recursive: true });
-    const tmpPath = `${this.settingsPath}.${Date.now()}.tmp`;
-    await writeFile(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
-    await rename(tmpPath, this.settingsPath);
-    this.cachedSettings = parsed;
-    await this.codexPool.disposeAll().catch(() => {});
-    return parsed;
+    const write = this.settingsWrites.then(async () => {
+      const saved = await this.getSettings();
+      const projectPermissions = { ...saved.codex.projectPermissions };
+      if (activeProjectId && Object.hasOwn(parsed.codex.projectPermissions, activeProjectId)) {
+        Object.defineProperty(projectPermissions, activeProjectId, {
+          value: parsed.codex.projectPermissions[activeProjectId], enumerable: true, configurable: true, writable: true,
+        });
+      }
+      const next = { ...parsed, codex: { ...parsed.codex, projectPermissions } };
+      await mkdir(path.dirname(this.settingsPath), { recursive: true });
+      const tmpPath = `${this.settingsPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+        await rename(tmpPath, this.settingsPath);
+      } finally {
+        await rm(tmpPath, { force: true }).catch(() => {});
+      }
+      this.cachedSettings = next;
+      this.cachedCodexStatus = null;
+      await this.codexPool.retireAll();
+      return next;
+    });
+    this.settingsWrites = write.then(() => undefined, () => undefined);
+    return write;
   }
 
   private async collectAllStoredSecrets(extra?: string | null): Promise<string[]> {
@@ -256,7 +294,11 @@ export class DesktopAiRuntime {
   }
 
   releaseTurnPin(turnToken?: string): void {
-    if (turnToken) this.pinnedTurnSettings.delete(turnToken);
+    if (!turnToken) return;
+    this.pinnedTurnSettings.delete(turnToken);
+    for (const [key, attempt] of this.codexAttempts) {
+      if (attempt.turnToken === turnToken) this.codexAttempts.delete(key);
+    }
   }
 
   async runAgentTurn(
@@ -264,19 +306,12 @@ export class DesktopAiRuntime {
     onEvent: (event: RuntimeEvent) => void,
     signal: AbortSignal,
   ): Promise<CodingRunResult> {
-    // Pin settings per turnToken so mid-turn Settings modal edits cannot switch engines mid-self-repair!
-    let settings: AiSettings;
-    if (params.turnToken && this.pinnedTurnSettings.has(params.turnToken)) {
-      settings = this.pinnedTurnSettings.get(params.turnToken)!;
-    } else {
-      settings = await this.getSettings();
-      if (params.turnToken) {
-        this.pinnedTurnSettings.set(params.turnToken, settings);
-        if (this.pinnedTurnSettings.size > 32) {
-          const oldest = this.pinnedTurnSettings.keys().next().value;
-          if (oldest) this.pinnedTurnSettings.delete(oldest);
-        }
-      }
+    const projectKey = codexProjectPoolKey(params.project.projectId, params.workspaceDir ?? params.request.workspaceDir);
+    const token = params.turnToken;
+    const pinned = token ? this.pinnedTurnSettings.get(token) : undefined;
+    const settings = pinned?.projectKey === projectKey ? pinned.settings : await this.getSettings();
+    if (token && pinned?.projectKey !== projectKey) {
+      this.pinnedTurnSettings.set(token, { projectKey, settings });
     }
 
     const allSecrets = await this.collectAllStoredSecrets();
@@ -327,6 +362,7 @@ export class DesktopAiRuntime {
 
     try {
       const hostToolCallbacks: UnifiedHostToolCallbacks = {
+        libraryRoots: this.libraryRoots,
         ...(params.project.engineId === "godot-4" && this.godotToolsProvider
           ? { godot: this.godotToolsProvider(params.request.workspaceDir, signal) }
           : {}),
@@ -334,11 +370,12 @@ export class DesktopAiRuntime {
           ? {
               playtestCandidate: (opts) =>
                 this.candidatePlaytestProvider!({
-                  candidateWorkspaceDir: params.request.workspaceDir,
+                  candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? params.request.workspaceDir,
+                  ...(token ? { turnToken: token } : {}),
                   ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
                   ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
                   ...(opts?.viewports ? { viewports: opts.viewports } : {}),
-                  signal,
+                  signal: opts?.signal ?? signal,
                 }),
             }
           : {}),
@@ -350,24 +387,42 @@ export class DesktopAiRuntime {
           throw new Error("本机 Codex CLI 尚未启用，请在「AI 设置 → 本机 Codex」中先开启连接。");
         }
         const sandboxBaseDir = path.join(app.getPath("userData"), "codex-work");
-        const session = new CodexCodingSession({
+        const allPermissions = settings.codex.projectPermissions;
+        const permissions = CodexProjectPermissionsSchema.parse(
+          params.request.mode !== "plan" && Object.hasOwn(allPermissions, params.project.projectId)
+            ? allPermissions[params.project.projectId]
+            : {},
+        );
+        const attemptKey = JSON.stringify([projectKey, params.request.attemptId]);
+        const previousAttempt = this.codexAttempts.get(attemptKey);
+        const session = params.request.repairFeedback && previousAttempt?.turnToken === token
+          ? previousAttempt?.session
+          : undefined;
+        const activeSession = session ?? new CodexCodingSession({
           ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
           ...(settings.codex.modelId ? { modelId: settings.codex.modelId } : {}),
           ...(settings.codex.reasoningEffort ? { reasoningEffort: settings.codex.reasoningEffort } : {}),
           imageGenerationEnabled: settings.codex.imageGenerationEnabled,
           webSearchMode: settings.codex.webSearchMode,
-          shellNetworkMode: settings.codex.shellNetworkMode,
-          allowedMcpServers: settings.codex.allowedMcpServers,
+          shellNetworkMode: permissions.shellNetworkMode,
+          allowedMcpServers: permissions.allowedMcpServers,
           serverPool: this.codexPool,
           projectKey: params.project.projectId,
           engineId: params.project.engineId,
           sandboxBaseDir,
           ...(params.workspaceDir ? { projectDir: params.workspaceDir } : {}),
           skillPaths: params.skillPaths,
-          hostToolCallbacks,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
-        result = await session.run({ ...params.request, signal }, safeOnEvent);
+        if (params.request.mode !== "plan") {
+          this.codexAttempts.delete(attemptKey);
+          this.codexAttempts.set(attemptKey, { session: activeSession, ...(token ? { turnToken: token } : {}) });
+          if (this.codexAttempts.size > 32) {
+            const oldest = this.codexAttempts.keys().next().value;
+            if (oldest) this.codexAttempts.delete(oldest);
+          }
+        }
+        result = await activeSession.run({ ...params.request, signal }, safeOnEvent, hostToolCallbacks);
       } else {
         const session = new PiCodingSession({
           cwd: params.request.workspaceDir,
@@ -390,6 +445,8 @@ export class DesktopAiRuntime {
         ...result,
         finalText: redactSecrets(result.finalText, allSecrets),
         snapshot: redactSessionSnapshot(result.snapshot, allSecrets),
+        ...(result.plan ? { plan: redactStructuredStrings(result.plan, allSecrets) } : {}),
+        ...(result.questionnaire ? { questionnaire: redactStructuredStrings(result.questionnaire, allSecrets) } : {}),
         ...(result.errorMessage
           ? { errorMessage: redactSecrets(result.errorMessage, allSecrets) }
           : {}),

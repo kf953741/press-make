@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, truncate, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { BuiltArtifactSchema, isValidBase32Digest } from "@pressmake/protocol";
 import { Phaser2DEngineAdapter } from "./adapter.js";
 import {
@@ -66,6 +67,16 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
       timeoutMs: 30_000,
     });
     expect(built2.artifactDigestHex).toBe(built.artifactDigestHex);
+
+    const bigPath = path.join(workspaceDir, "assets", "..large.glb");
+    await writeFile(bigPath, "glTF");
+    await truncate(bigPath, 65 * 1024 * 1024);
+    const bigBuilt = await adapter.build(workspaceDir, path.join(tmpRoot, "out-large"), { timeoutMs: 30_000 });
+    expect(bigBuilt.builtFromSourceRev).toBe(await computeTrackedSourceDigest(workspaceDir));
+    expect(bigBuilt.manifest.files.find((file) => file.path === "assets/..large.glb")).toMatchObject(
+      await sha256FileStreaming(bigPath),
+    );
+    await rm(bigPath);
 
     // P0-6 regression: modifying src/game/sim.ts MUST change the built artifact digest!
     const simPath = path.join(workspaceDir, "src/game/sim.ts");

@@ -10,6 +10,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import {
+  AUDIO_PRESETS,
   generateProceduralWavAudio,
   processImageInWorkspace,
   searchAssetLibrary,
@@ -34,6 +35,8 @@ export interface UnifiedHostToolCallbacks {
     exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
   };
   playtestCandidate?: (opts?: {
+    candidateWorkspaceDir?: string;
+    signal?: AbortSignal;
     seed?: number;
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
@@ -51,6 +54,7 @@ export interface UnifiedHostToolContext {
   baseSourceRev?: string;
   baseRevision?: number;
   userPrompt?: string;
+  signal?: AbortSignal;
   callbacks?: UnifiedHostToolCallbacks;
 }
 
@@ -68,12 +72,15 @@ export interface CodexDynamicToolSpec {
   inputSchema: Record<string, unknown>;
 }
 
-const WRITE_TOOLS = new Set([
-  "pressmake_update_tuning_config",
-  "pressmake_image_process",
-  "pressmake_library_use",
-  "pressmake_generate_audio",
-  "godot_export_web",
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "list_files",
+  "read_file",
+  "get_stage_context",
+  "pressmake_get_stage_context",
+  "pressmake_library_search",
+  "godot_status",
+  "pressmake_ask_questionnaire",
+  "pressmake_submit_plan",
 ]);
 
 function asRecord(val: unknown): Record<string, unknown> | undefined {
@@ -220,7 +227,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
         },
       },
     );
-    return tools;
+    return tools.filter((tool) => READ_ONLY_TOOLS.has(tool.name));
   }
 
   // Execute-mode write & media tools
@@ -291,7 +298,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
         properties: {
           preset: {
             type: "string",
-            enum: ["jump", "coin", "laser", "hit", "explosion", "click", "powerup", "win", "bgm_chiptune", "bgm_ambient"],
+            enum: [...AUDIO_PRESETS],
           },
           outputPath: { type: "string" },
           durationSec: { type: "number" },
@@ -330,7 +337,7 @@ export async function executeUnifiedHostTool(
   toolName: string,
   rawArgs: Record<string, unknown>,
 ): Promise<UnifiedHostToolResult> {
-  if (ctx.mode === "plan" && WRITE_TOOLS.has(toolName)) {
+  if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
     return {
       ok: false,
       text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
@@ -380,6 +387,8 @@ export async function executeUnifiedHostTool(
         ? (rawArgs.viewports.filter((v) => v === "desktop" || v === "mobile") as Array<"desktop" | "mobile">)
         : undefined;
       const out = await ctx.callbacks.playtestCandidate({
+        candidateWorkspaceDir: ctx.workspaceDir,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
         ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
         ...(typeof rawArgs.sceneId === "string" && rawArgs.sceneId.trim() ? { sceneId: rawArgs.sceneId.trim() } : {}),
         ...(viewports && viewports.length > 0 ? { viewports } : {}),
@@ -400,7 +409,7 @@ export async function executeUnifiedHostTool(
         attachedScreenshots: images.length,
       };
       return {
-        ok: true,
+        ok: out.ok,
         text: JSON.stringify(summaryObj, null, 2),
         ...(images.length ? { images } : {}),
         details: summaryObj,

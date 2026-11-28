@@ -1,17 +1,29 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
-import type { RestrictedWorkspaceOps } from "@pressmake/core";
+import { assertNoSymlinkPath, type RestrictedWorkspaceOps } from "@pressmake/core";
+import { assertSafeRelativePosixPath } from "@pressmake/protocol";
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_IMAGE_DIM = 4096;
+const MAX_IMAGE_PIXELS = 4 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024;
+const MEDIA_FILE_LIMIT = { maxFileBytes: MAX_IMAGE_FILE_BYTES };
 const ASSET_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ".wav", ".ogg", ".mp3", ".glb", ".gltf"]);
 
 export interface DecodedRgbaImage {
   width: number;
   height: number;
   rgba: Uint8Array;
+}
+
+function assertImageDimensions(width: number, height: number): void {
+  if (!Number.isInteger(width) || !Number.isInteger(height) ||
+      width < 1 || height < 1 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM ||
+      width * height > MAX_IMAGE_PIXELS) {
+    throw new Error(`Unsupported image dimensions: ${width}x${height}`);
+  }
 }
 
 function paethPredictor(a: number, b: number, c: number): number {
@@ -32,6 +44,9 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
   if (buf.byteLength < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) {
     throw new Error("Invalid PNG signature");
   }
+  if (buf.byteLength > MAX_IMAGE_FILE_BYTES) {
+    throw new Error(`PNG exceeds max image processing size (${MAX_IMAGE_FILE_BYTES} bytes)`);
+  }
   let width = 0;
   let height = 0;
   let bitDepth = 0;
@@ -39,6 +54,7 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
   let interlace = 0;
   let plte: Buffer | null = null;
   let trns: Buffer | null = null;
+  let hasIend = false;
   const idatChunks: Buffer[] = [];
 
   let offset = 8;
@@ -56,8 +72,9 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
       throw new Error(`PNG CRC-32 mismatch in chunk "${type}"`);
     }
     const data = buf.subarray(dataStart, dataEnd);
+    if (offset === 8 && type !== "IHDR") throw new Error("PNG must begin with IHDR");
     if (type === "IHDR") {
-      if (len !== 13) throw new Error("Invalid PNG IHDR length");
+      if (offset !== 8 || len !== 13) throw new Error("Invalid PNG IHDR");
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
       bitDepth = data[8]!;
@@ -65,9 +82,7 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
       const compression = data[10]!;
       const filterMethod = data[11]!;
       interlace = data[12]!;
-      if (width <= 0 || height <= 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM) {
-        throw new Error(`Unsupported PNG dimensions: ${width}x${height}`);
-      }
+      assertImageDimensions(width, height);
       if (bitDepth !== 8 || compression !== 0 || filterMethod !== 0 || interlace !== 0) {
         throw new Error(
           `Unsupported PNG format (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace}); requires 8-bit non-interlaced PNG`,
@@ -80,13 +95,23 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
     } else if (type === "IDAT") {
       idatChunks.push(data);
     } else if (type === "IEND") {
+      if (len !== 0 || dataEnd + 4 !== buf.byteLength) throw new Error("Invalid PNG IEND");
+      hasIend = true;
       break;
     }
     offset = dataEnd + 4;
   }
 
-  if (width <= 0 || height <= 0 || idatChunks.length === 0) {
-    throw new Error("Incomplete PNG image (missing IHDR or IDAT)");
+  if (!hasIend || width <= 0 || height <= 0 || idatChunks.length === 0) {
+    throw new Error("Incomplete PNG image (missing IHDR, IDAT or IEND)");
+  }
+  if (trns && (
+    (colorType === 0 && trns.byteLength !== 2) ||
+    (colorType === 2 && trns.byteLength !== 6) ||
+    (colorType === 3 && (trns.byteLength === 0 || trns.byteLength > (plte?.byteLength ?? 0) / 3)) ||
+    (colorType !== 0 && colorType !== 2 && colorType !== 3)
+  )) {
+    throw new Error("Invalid PNG transparency chunk (tRNS)");
   }
   const channels =
     colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 || colorType === 3 ? 1 : 0;
@@ -95,9 +120,9 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
   }
   const stride = width * channels;
   const expectedRawLen = height * (stride + 1);
-  const raw = inflateSync(Buffer.concat(idatChunks), { maxOutputLength: expectedRawLen + 64 });
-  if (raw.byteLength < expectedRawLen) {
-    throw new Error(`Truncated PNG pixel stream: got ${raw.byteLength}, expected ${expectedRawLen}`);
+  const raw = inflateSync(Buffer.concat(idatChunks), { maxOutputLength: expectedRawLen });
+  if (raw.byteLength !== expectedRawLen) {
+    throw new Error(`Invalid PNG pixel stream: got ${raw.byteLength}, expected ${expectedRawLen}`);
   }
 
   const recon = new Uint8Array(height * stride);
@@ -124,11 +149,13 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
   if (colorType === 6) {
     rgba.set(recon);
   } else if (colorType === 2) {
+    const transparentRgb = trns ? [trns.readUInt16BE(0), trns.readUInt16BE(2), trns.readUInt16BE(4)] : undefined;
     for (let i = 0, j = 0; i < recon.length; i += 3, j += 4) {
       rgba[j] = recon[i]!;
       rgba[j + 1] = recon[i + 1]!;
       rgba[j + 2] = recon[i + 2]!;
-      rgba[j + 3] = 255;
+      rgba[j + 3] = transparentRgb &&
+        recon[i] === transparentRgb[0] && recon[i + 1] === transparentRgb[1] && recon[i + 2] === transparentRgb[2] ? 0 : 255;
     }
   } else if (colorType === 4) {
     for (let i = 0, j = 0; i < recon.length; i += 2, j += 4) {
@@ -139,20 +166,22 @@ export function decodePngRgba(buf: Buffer): DecodedRgbaImage {
       rgba[j + 3] = recon[i + 1]!;
     }
   } else if (colorType === 0) {
+    const transparentGray = trns?.readUInt16BE(0);
     for (let i = 0, j = 0; i < recon.length; i++, j += 4) {
       const g = recon[i]!;
       rgba[j] = g;
       rgba[j + 1] = g;
       rgba[j + 2] = g;
-      rgba[j + 3] = 255;
+      rgba[j + 3] = g === transparentGray ? 0 : 255;
     }
   } else if (colorType === 3) {
-    if (!plte || plte.byteLength < 3) {
-      throw new Error("Indexed PNG missing PLTE chunk");
+    if (!plte || plte.byteLength < 3 || plte.byteLength > 768 || plte.byteLength % 3 !== 0) {
+      throw new Error("Indexed PNG missing or invalid PLTE chunk");
     }
-    const maxIndex = Math.floor(plte.byteLength / 3) - 1;
+    const maxIndex = plte.byteLength / 3 - 1;
     for (let i = 0, j = 0; i < recon.length; i++, j += 4) {
-      const idx = Math.min(recon[i]!, maxIndex);
+      const idx = recon[i]!;
+      if (idx > maxIndex) throw new Error(`PNG palette index out of bounds: ${idx}`);
       rgba[j] = plte[idx * 3]!;
       rgba[j + 1] = plte[idx * 3 + 1]!;
       rgba[j + 2] = plte[idx * 3 + 2]!;
@@ -175,7 +204,8 @@ function makePngChunk(type: string, data: Buffer): Buffer {
 
 export function encodePngRgba(img: DecodedRgbaImage): Buffer {
   const { width, height, rgba } = img;
-  if (width <= 0 || height <= 0 || rgba.byteLength !== width * height * 4) {
+  assertImageDimensions(width, height);
+  if (rgba.byteLength !== width * height * 4) {
     throw new Error(`Invalid RGBA buffer for ${width}x${height}`);
   }
   const ihdr = Buffer.alloc(13);
@@ -202,23 +232,22 @@ export function encodePngRgba(img: DecodedRgbaImage): Buffer {
   ]);
 }
 
-function parseHexColor(hex?: string): [number, number, number] | null {
-  if (!hex) return null;
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!m) return null;
+function parseHexColor(hex: string): [number, number, number] {
+  const m = typeof hex === "string" && /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) throw new Error("Invalid keyColorHex. Expected a six-digit RGB hex color.");
   const v = parseInt(m[1]!, 16);
   return [(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
 }
 
 function removeBackgroundRgba(
   img: DecodedRgbaImage,
-  opts: { tolerance?: number; keyColorHex?: string; feather?: number },
+  opts: { tolerance?: number; keyColor?: [number, number, number]; feather?: number },
 ): DecodedRgbaImage {
   const { width, height } = img;
   const out = new Uint8Array(img.rgba);
   const tol = Math.max(0, Math.min(200, opts.tolerance ?? 28));
   const feather = Math.max(0, Math.min(64, opts.feather ?? 8));
-  const explicitKey = parseHexColor(opts.keyColorHex);
+  const explicitKey = opts.keyColor;
 
   // Sample 4 corner pixels as background seed colors (or explicit hex key color)
   const seeds: Array<[number, number, number]> = [];
@@ -361,8 +390,9 @@ function resizeRgba(
   targetH: number,
   interpolation: "nearest" | "bilinear" = "bilinear",
 ): DecodedRgbaImage {
-  const w = Math.max(1, Math.min(MAX_IMAGE_DIM, Math.round(targetW)));
-  const h = Math.max(1, Math.min(MAX_IMAGE_DIM, Math.round(targetH)));
+  const w = Math.round(targetW);
+  const h = Math.round(targetH);
+  assertImageDimensions(w, h);
   const out = new Uint8Array(w * h * 4);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -423,24 +453,24 @@ export async function processImageInWorkspace(
   ops: RestrictedWorkspaceOps,
   args: ImageProcessArgs,
 ): Promise<Record<string, unknown>> {
-  const srcBytes = await ops.readBytes(args.inputPath);
-  if (srcBytes.byteLength > MAX_IMAGE_FILE_BYTES) {
-    throw new Error(`Input PNG exceeds max image processing size (${MAX_IMAGE_FILE_BYTES} bytes)`);
-  }
-  const decoded = decodePngRgba(srcBytes);
+  const keyColor = args.keyColorHex === undefined ? undefined : parseHexColor(args.keyColorHex);
+  const decoded = decodePngRgba(await ops.readBytes(args.inputPath, MEDIA_FILE_LIMIT));
 
   if (args.op === "grid_split") {
-    const cols = Math.max(1, Math.min(32, Math.round(args.cols ?? 1)));
-    const rows = Math.max(1, Math.min(32, Math.round(args.rows ?? 1)));
-    const frameW = Math.floor(decoded.width / cols);
-    const frameH = Math.floor(decoded.height / rows);
-    if (frameW <= 0 || frameH <= 0) {
-      throw new Error(`Grid ${cols}x${rows} too fine for ${decoded.width}x${decoded.height} image`);
+    const cols = args.cols ?? 1;
+    const rows = args.rows ?? 1;
+    if (![cols, rows].every((n) => Number.isInteger(n) && n >= 1 && n <= 32)) {
+      throw new Error("Grid rows and columns must be integers from 1 through 32");
     }
+    if (decoded.width % cols !== 0 || decoded.height % rows !== 0) {
+      throw new Error(`Grid ${cols}x${rows} must evenly divide the ${decoded.width}x${decoded.height} image`);
+    }
+    const frameW = decoded.width / cols;
+    const frameH = decoded.height / rows;
     const baseDir = (args.outputDir ?? path.posix.dirname(args.inputPath)).replace(/\/+$/, "");
     const prefix = (args.prefix ?? path.posix.basename(args.inputPath, ".png")).replace(/[^a-zA-Z0-9_-]/g, "_");
     const frames: string[] = [];
-    let frameIndex = 0;
+    const framePositions: Array<{ path: string; row: number; column: number; index: number }> = [];
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const tile = cropRgba(decoded, c * frameW, r * frameH, frameW, frameH);
@@ -454,10 +484,11 @@ export async function processImageInWorkspace(
           }
           if (!anyOpaque) continue;
         }
+        const frameIndex = r * cols + c;
         const rel = `${baseDir && baseDir !== "." ? `${baseDir}/` : ""}${prefix}_${String(frameIndex).padStart(2, "0")}.png`;
-        await ops.writeBytes(rel, encodePngRgba(tile));
+        await ops.writeBytes(rel, encodePngRgba(tile), MEDIA_FILE_LIMIT);
         frames.push(rel);
-        frameIndex++;
+        framePositions.push({ path: rel, row: r, column: c, index: frameIndex });
       }
     }
     return {
@@ -469,6 +500,7 @@ export async function processImageInWorkspace(
       frameHeight: frameH,
       frameCount: frames.length,
       frames,
+      framePositions,
     };
   }
 
@@ -478,7 +510,7 @@ export async function processImageInWorkspace(
   if (args.op === "bg_remove") {
     resultImg = removeBackgroundRgba(decoded, {
       ...(args.tolerance !== undefined ? { tolerance: args.tolerance } : {}),
-      ...(args.keyColorHex ? { keyColorHex: args.keyColorHex } : {}),
+      ...(keyColor ? { keyColor } : {}),
       ...(args.feather !== undefined ? { feather: args.feather } : {}),
     });
   } else if (args.op === "trim") {
@@ -500,7 +532,7 @@ export async function processImageInWorkspace(
   }
 
   const encoded = encodePngRgba(resultImg);
-  await ops.writeBytes(outPath, encoded);
+  await ops.writeBytes(outPath, encoded, MEDIA_FILE_LIMIT);
   return {
     op: args.op,
     inputPath: args.inputPath,
@@ -545,7 +577,7 @@ export async function searchAssetLibrary(
     if (kindFilter !== "all" && kind !== kindFilter) continue;
     if (q && !rel.toLowerCase().includes(q)) continue;
     try {
-      const bytes = (await ops.readBytes(rel)).byteLength;
+      const { bytes } = await ops.statFile(rel);
       out.push({ id: `ws:${rel}`, path: rel, source: "workspace", kind, bytes });
     } catch {
       // skip unreadable
@@ -554,10 +586,13 @@ export async function searchAssetLibrary(
 
   for (let rootIdx = 0; rootIdx < (opts.libraryRoots ?? []).length; rootIdx++) {
     const rootDir = path.resolve(opts.libraryRoots![rootIdx]!);
+    const safeRoot = await assertNoSymlinkPath(rootDir, { leaf: "directory" }).then(() => true, () => false);
+    if (!safeRoot) continue;
     const walk = async (dir: string, depth: number): Promise<void> => {
       if (depth > 4 || out.length >= 100) return;
       const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const ent of entries) {
+        if (out.length >= 100) break;
         if (ent.name.startsWith(".")) continue;
         const full = path.join(dir, ent.name);
         const st = await lstat(full).catch(() => null);
@@ -587,7 +622,7 @@ export async function useAssetFromLibrary(
   let bytes: Buffer;
   if (opts.assetId.startsWith("ws:")) {
     const rel = opts.assetId.slice(3);
-    bytes = await ops.readBytes(rel);
+    bytes = await ops.readBytes(rel, MEDIA_FILE_LIMIT);
   } else {
     const m = /^lib(\d+):(.+)$/.exec(opts.assetId);
     if (!m) {
@@ -599,33 +634,27 @@ export async function useAssetFromLibrary(
     if (!rootDir) {
       throw new Error(`Unknown asset library root index ${rootIdx}`);
     }
-    const resolvedRoot = path.resolve(rootDir);
-    const full = path.resolve(resolvedRoot, rel);
-    const checkRel = path.relative(resolvedRoot, full);
-    if (!checkRel || checkRel.startsWith("..") || path.isAbsolute(checkRel)) {
-      throw new Error(`Library path escapes root: ${rel}`);
+    const safe = assertSafeRelativePosixPath(rel);
+    if (!classifyAssetKind(safe)) throw new Error(`Unsupported library asset: ${safe}`);
+    const full = path.resolve(rootDir, safe);
+    await assertNoSymlinkPath(full, { leaf: "file" });
+    const handle = await open(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const st = await handle.stat();
+      if (!st.isFile() || st.size > MAX_IMAGE_FILE_BYTES) throw new Error(`Invalid library file: ${rel}`);
+      bytes = await handle.readFile();
+    } finally {
+      await handle.close();
     }
-    const st = await lstat(full);
-    if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_IMAGE_FILE_BYTES) {
-      throw new Error(`Invalid library file: ${rel}`);
-    }
-    bytes = await readFile(full);
   }
-  const written = await ops.writeBytes(opts.targetPath, bytes);
+  const written = await ops.writeBytes(opts.targetPath, bytes, MEDIA_FILE_LIMIT);
   return { assetId: opts.assetId, targetPath: opts.targetPath, bytes: written.bytes };
 }
 
-export type AudioPresetId =
-  | "jump"
-  | "coin"
-  | "laser"
-  | "hit"
-  | "explosion"
-  | "click"
-  | "powerup"
-  | "win"
-  | "bgm_chiptune"
-  | "bgm_ambient";
+export const AUDIO_PRESETS = [
+  "jump", "coin", "laser", "hit", "explosion", "click", "powerup", "win", "bgm_chiptune", "bgm_ambient",
+] as const;
+export type AudioPresetId = (typeof AUDIO_PRESETS)[number];
 
 export interface GenerateAudioArgs {
   preset: AudioPresetId;
@@ -677,6 +706,7 @@ export async function generateProceduralWavAudio(
   ops: RestrictedWorkspaceOps,
   args: GenerateAudioArgs,
 ): Promise<{ outputPath: string; preset: AudioPresetId; durationSec: number; sampleRate: number; bytes: number }> {
+  if (!AUDIO_PRESETS.includes(args.preset)) throw new Error(`Unknown audio preset: ${String(args.preset)}`);
   const sampleRate = 44100;
   const isBgm = args.preset === "bgm_chiptune" || args.preset === "bgm_ambient";
   const defaultDur = isBgm ? 4.0 : args.preset === "explosion" ? 0.55 : args.preset === "win" ? 0.65 : 0.22;

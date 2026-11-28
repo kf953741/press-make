@@ -6,6 +6,7 @@ import {
   link,
   lstat,
   mkdir,
+  mkdtemp,
   open,
   readdir,
   readFile,
@@ -13,6 +14,8 @@ import {
   rename,
   rm,
   rmdir,
+  stat,
+  statfs,
 } from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -23,6 +26,8 @@ const execFileAsync = promisify(execFile);
 import {
   ArtifactManifestSchema,
   assertSafeRelativePosixPath,
+  assertTrackedSourcePath,
+  isIgnoredSourceEntry,
   canonicalJson,
   inferArtifactContentType,
   isValidSha256Hex,
@@ -33,6 +38,7 @@ import {
   type ServingProfile,
 } from "@pressmake/protocol";
 import {
+  listTrackedSourceFiles,
   normalizeAndHashManifest,
   sha256FileStreaming,
   sha256Hex,
@@ -42,27 +48,17 @@ import {
   SandboxViolationError,
   assertLocalNonNetworkRoot,
   assertNoSymlinkPath,
-  clearTrackedWorkspaceFiles,
   ensureParentDirsNoSymlink,
-  isForbiddenWorkspaceSegment,
+  isOutsideRoot,
   renameWithWindowsRetry,
   resolveWorkspacePath,
 } from "./sandbox.js";
 
-const IGNORED_SOURCE_DIRS_LOWER = new Set([
-  ".git",
-  ".godot",
-  ".pressmake",
-  "node_modules",
-  "dist",
-  "build",
-  "out",
-  // Unity / Blender / native engine derived caches (preserves .uid, .meta & source assets!)
-  "library",
-  "temp",
-  "obj",
-  "logs",
-]);
+import { isProcessAlive } from "./lock.js";
+
+// Darwin statfs(2) filesystem type for locally mounted APFS volumes.
+const DARWIN_APFS_TYPE = 26;
+const EXTERNAL_STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
 interface SourceSnapshotManifest {
@@ -222,55 +218,81 @@ async function hashRegularFileStreamingNoFollow(
   }
 }
 
-/**
- * Materializes an independent writable copy of `srcPath` into `destPath`:
- * - On macOS APFS same-volume for files >= 1 MiB (or unknown size), uses `/bin/cp -c` (kernel `clonefile(2)`
- *   instant Copy-on-Write with 0 extra disk blocks!)
- * - On Linux Btrfs/XFS, uses `COPYFILE_FICLONE_FORCE` in-process ioctl
- * - Cleanly falls back to `copyFile` when cross-volume or unsupported
- * - Ensures destination file is writable on POSIX (`0o644`) and NEVER hardlinks immutable CAS blobs!
- */
+/** Materializes an independent writable file, using a same-volume CoW clone when supported. */
 export async function copyFileCowOrStream(
   srcPath: string,
   destPath: string,
   bytesHint?: number,
 ): Promise<"cow" | "copy"> {
-  await mkdir(path.dirname(destPath), { recursive: true });
+  const parent = path.dirname(destPath);
+  await mkdir(parent, { recursive: true });
+  let mode: "cow" | "copy" = "copy";
   if (process.platform === "darwin" && (bytesHint === undefined || bytesHint >= 1024 * 1024)) {
-    try {
-      await execFileAsync("/bin/cp", ["-c", "--", srcPath, destPath], { timeout: 15_000 });
-      await chmod(destPath, 0o644).catch(() => {});
-      return "cow";
-    } catch {
-      await rm(destPath, { force: true }).catch(() => {});
-    }
-  } else if (process.platform === "linux") {
-    const ficloneForce = fsConstants.COPYFILE_FICLONE_FORCE;
-    if (typeof ficloneForce === "number" && ficloneForce > 0) {
+    const [source, destinationVolume, filesystem] = await Promise.all([
+      lstat(srcPath), stat(parent), statfs(parent),
+    ]);
+    if (source.isFile() && source.dev === destinationVolume.dev && filesystem.type === DARWIN_APFS_TYPE) {
+      // cp -c falls back to a full copy on cross-volume or non-cloning filesystems.
+      // Use it only for a regular file on the same APFS volume and a new destination.
       try {
-        await copyFile(srcPath, destPath, ficloneForce);
-        await chmod(destPath, 0o644).catch(() => {});
-        return "cow";
+        await lstat(destPath);
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (
-          code !== "EXDEV" &&
-          code !== "ENOTSUP" &&
-          code !== "EOPNOTSUPP" &&
-          code !== "EPERM" &&
-          code !== "EINVAL" &&
-          code !== "ENOSYS"
-        ) {
-          throw err;
-        }
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        await execFileAsync("/bin/cp", ["-c", "--", srcPath, destPath], { timeout: 15_000 });
+        mode = "cow";
+      }
+    }
+  } else if (process.platform === "linux" && fsConstants.COPYFILE_FICLONE_FORCE) {
+    try {
+      await copyFile(srcPath, destPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+      mode = "cow";
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (!code || !["EXDEV", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EINVAL", "ENOSYS"].includes(code)) {
+        throw err;
       }
     }
   }
-  await copyFile(srcPath, destPath);
-  if (process.platform !== "win32") {
-    await chmod(destPath, 0o644).catch(() => {});
+  if (mode === "copy") await copyFile(srcPath, destPath, fsConstants.COPYFILE_EXCL);
+  if (process.platform !== "win32") await chmod(destPath, 0o644);
+  return mode;
+}
+
+export async function copyTrackedWorkspace(src: string, dest: string, signal?: AbortSignal): Promise<void> {
+  await assertNoSymlinkPath(src, { leaf: "directory" });
+  const paths = await listTrackedSourceFiles(src, signal);
+  await mkdir(dest, { recursive: true });
+  for (const rel of paths) {
+    signal?.throwIfAborted();
+    const input = await resolveWorkspacePath(src, rel);
+    await copyFileCowOrStream(input, path.join(dest, rel), (await lstat(input)).size);
   }
-  return "copy";
+  signal?.throwIfAborted();
+}
+
+/** Removes expired external candidates left by a dead worker, including older unowned runs. */
+export async function pruneOrphanedExternalStaging(
+  root: string,
+  minAgeMs = EXTERNAL_STAGING_MAX_AGE_MS,
+): Promise<void> {
+  await assertNoSymlinkPath(root, { leaf: "directory", allowMissing: true });
+  const entries = await readdir(root, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return [];
+    throw err;
+  });
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
+    const ownerPid = /^run-(\d+)-[0-9a-f]{8}-/.exec(entry.name)?.[1];
+    if (ownerPid && isProcessAlive(Number(ownerPid))) continue;
+    const full = path.join(root, entry.name);
+    const st = await lstat(full).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (st?.isDirectory() && Date.now() - st.mtimeMs >= minAgeMs) {
+      await rm(full, { recursive: true, force: true });
+    }
+  }
 }
 
 /**
@@ -286,29 +308,32 @@ async function streamVerifiedCopyDurable(
   const hash = createHash("sha256");
   let written = 0;
   const srcFh = await open(srcPath, fsConstants.O_RDONLY | O_NOFOLLOW);
-  const dstFh = await open(
-    destPath,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | O_NOFOLLOW,
-    0o644,
-  );
   try {
-    const buf = Buffer.allocUnsafe(1024 * 1024);
-    while (true) {
-      const { bytesRead } = await srcFh.read(buf, 0, buf.byteLength, null);
-      if (bytesRead === 0) break;
-      const slice = buf.subarray(0, bytesRead);
-      hash.update(slice);
-      let offset = 0;
-      while (offset < slice.byteLength) {
-        const res = await dstFh.write(slice, offset, slice.byteLength - offset);
-        offset += res.bytesWritten;
+    const dstFh = await open(
+      destPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | O_NOFOLLOW,
+      0o644,
+    );
+    try {
+      const buf = Buffer.allocUnsafe(1024 * 1024);
+      while (true) {
+        const { bytesRead } = await srcFh.read(buf, 0, buf.byteLength, null);
+        if (bytesRead === 0) break;
+        const slice = buf.subarray(0, bytesRead);
+        hash.update(slice);
+        let offset = 0;
+        while (offset < slice.byteLength) {
+          const res = await dstFh.write(slice, offset, slice.byteLength - offset);
+          offset += res.bytesWritten;
+        }
+        written += bytesRead;
       }
-      written += bytesRead;
+      await dstFh.sync();
+    } finally {
+      await dstFh.close();
     }
-    await dstFh.sync();
   } finally {
     await srcFh.close();
-    await dstFh.close();
   }
   const actualHex = hash.digest("hex");
   if (written !== expectedBytes || actualHex !== expectedDigestHex) {
@@ -319,44 +344,85 @@ async function streamVerifiedCopyDurable(
   }
 }
 
-async function collectTrackedFilesStrict(
-  rootDir: string,
-  skipIgnored: boolean,
-  rejectSymlinks: boolean,
-): Promise<string[]> {
+async function collectTrackedFilesStrict(rootDir: string, trackedSource: boolean): Promise<string[]> {
+  if (trackedSource) return listTrackedSourceFiles(rootDir);
+
   const results: string[] = [];
-  async function walk(dir: string, depth: number): Promise<void> {
-    const entries = await readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const lower = entry.name.toLowerCase();
-      if (skipIgnored && depth === 0 && IGNORED_SOURCE_DIRS_LOWER.has(lower)) {
-        continue;
+  async function walk(dir: string): Promise<void> {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      const st = await lstat(full);
+      if (st.isDirectory()) {
+        await walk(full);
+      } else if (st.isFile()) {
+        results.push(assertSafeRelativePosixPath(path.relative(rootDir, full).split(path.sep).join("/")));
+      } else {
+        throw new SandboxViolationError(`Symlink or special file forbidden inside tracked tree: ${full}`);
       }
-      if (skipIgnored && isForbiddenWorkspaceSegment(entry.name, depth === 0)) {
+    }
+  }
+  await walk(rootDir);
+  return results.sort();
+}
+
+type FileMove = { from: string; to: string };
+
+/**
+ * Prepare a reversible move list before modifying the live workspace. Keep directories containing
+ * ignored descendants in place, so nested Git metadata and project metadata survive restoration.
+ */
+async function prepareRestoreMoves(target: string, staged: string, backup: string): Promise<FileMove[]> {
+  const backups: FileMove[] = [];
+  const installs: FileMove[] = [];
+  const retained = new Set<string>();
+
+  async function inspectExisting(dir: string, depth: number): Promise<boolean> {
+    const firstBackup = backups.length;
+    let keepDir = false;
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (isIgnoredSourceEntry(entry.name, depth)) {
+        keepDir = true;
         continue;
       }
       const full = path.join(dir, entry.name);
       const st = await lstat(full);
-      if (st.isSymbolicLink()) {
-        if (rejectSymlinks) {
-          throw new SandboxViolationError(`Symlink forbidden inside tracked tree: ${full}`);
-        }
-        continue;
+      if (!st.isFile() && !st.isDirectory()) {
+        throw new SandboxViolationError(`Refusing to restore over symlink or special file: ${full}`);
       }
-      if (st.isDirectory()) {
-        await walk(full, depth + 1);
-      } else if (st.isFile()) {
-        const rel = path.relative(rootDir, full).split(path.sep).join("/");
-        assertSafeRelativePosixPath(rel);
-        results.push(rel);
+      if (st.isDirectory() && await inspectExisting(full, depth + 1)) {
+        keepDir = true;
+      } else {
+        backups.push({ from: full, to: path.join(backup, path.relative(target, full)) });
+      }
+    }
+    if (keepDir) {
+      retained.add(dir);
+    } else if (depth !== 0) {
+      // The entire subtree can be moved as a unit.
+      backups.length = firstBackup;
+    }
+    return keepDir;
+  }
+
+  async function inspectReplacement(dir: string): Promise<void> {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const from = path.join(dir, entry.name);
+      const to = path.join(target, path.relative(staged, from));
+      if (!retained.has(to)) {
+        installs.push({ from, to });
+      } else if (entry.isDirectory()) {
+        await inspectReplacement(from);
+      } else {
+        throw new SandboxViolationError(`Cannot replace directory containing ignored files: ${to}`);
       }
     }
   }
-  await walk(rootDir, 0);
-  return results.sort();
-}
 
-// Tracked tree cleanup delegated to shared hardened `clearTrackedWorkspaceFiles` in sandbox.ts
+  await inspectExisting(target, 0);
+  await inspectReplacement(staged);
+  for (const move of backups) await mkdir(path.dirname(move.to), { recursive: true });
+  return [...backups, ...installs];
+}
 
 /**
  * Local content-addressed store for immutable source snapshots, sealed artifacts, and playtest evidence.
@@ -514,7 +580,7 @@ export class LocalCasStore {
     const canonicalRoot = this.canonicalStoreRoot ?? this.storeRoot;
     const relativeChild = (root: string): string | undefined => {
       const rel = path.relative(root, target);
-      if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      if (!rel || isOutsideRoot(rel)) {
         return undefined;
       }
       return rel;
@@ -534,7 +600,7 @@ export class LocalCasStore {
    * Computes canonical sourceRev digest of a directory via streaming SHA-256 without buffering files in RAM!
    */
   async computeSourceDigest(workspaceDir: string): Promise<string> {
-    const relFiles = await collectTrackedFilesStrict(workspaceDir, true, true);
+    const relFiles = await collectTrackedFilesStrict(workspaceDir, true);
     const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
     for (const rel of relFiles) {
       const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel));
@@ -563,7 +629,7 @@ export class LocalCasStore {
    * keyed by `sourceRev` via streaming SHA-256 & streaming blob dedup (handles >64 MiB .glb/.blend cleanly!).
    */
   async snapshotSource(workspaceDir: string): Promise<{ sourceRev: string; fileCount: number }> {
-    const relFiles = await collectTrackedFilesStrict(workspaceDir, true, true);
+    const relFiles = await collectTrackedFilesStrict(workspaceDir, true);
     const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
 
     for (const rel of relFiles) {
@@ -676,9 +742,17 @@ export class LocalCasStore {
       throw new Error(`Source manifest digest mismatch for sourceRev ${sourceRev}`);
     }
 
+    const paths = new Set(manifest.files.map((entry) => assertTrackedSourcePath(entry.path)));
+    if (paths.size !== manifest.files.length) throw new Error("Duplicate paths in source manifest");
+    for (const rel of paths) {
+      for (let end = rel.indexOf("/"); end !== -1; end = rel.indexOf("/", end + 1)) {
+        if (paths.has(rel.slice(0, end))) {
+          throw new Error(`Conflicting file and directory in source manifest: ${rel}`);
+        }
+      }
+    }
     if (isBlobBacked) {
       for (const entry of manifest.files) {
-        assertSafeRelativePosixPath(entry.path);
         await this.verifyBlobFileStreaming(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
       }
       return manifest;
@@ -686,7 +760,7 @@ export class LocalCasStore {
 
     const treeDir = path.join(srcDir, "tree");
     const safeTree = await this.checkStorePath(treeDir, "directory");
-    const diskFiles = await collectTrackedFilesStrict(safeTree, false, true);
+    const diskFiles = await collectTrackedFilesStrict(safeTree, false);
     if (diskFiles.length !== manifest.files.length) {
       throw new Error(
         `Source snapshot file count mismatch for ${sourceRev}: disk=${diskFiles.length}, manifest=${manifest.files.length}`,
@@ -759,41 +833,76 @@ export class LocalCasStore {
     return buf.toString("utf8");
   }
 
-  /**
-   * Restores a workspace directory to match a previously sealed `sourceRev` cleanly via streaming/CoW:
-   * - Verifies complete sealed snapshot integrity via streaming SHA-256 BEFORE touching workspace
-   * - Cleans stale tracked files AND stale/conflicting tracked directories while preserving ignored dirs
-   * - Materializes independent writable copies (APFS CoW on macOS, streaming copy elsewhere — NEVER
-   *   hardlinking CAS blobs into workspace and with ZERO 64 MiB single-file cap for large .glb/.blend!)
-   */
+  private async materializeSource(
+    sourceRev: string,
+    manifest: SourceSnapshotManifest,
+    target: string,
+  ): Promise<"cow" | "copy"> {
+    const blobBacked = await this.isBlobBackedSource(sourceRev);
+    let mode: "cow" | "copy" = "copy";
+    for (const entry of manifest.files) {
+      const dest = await resolveWorkspacePath(target, entry.path, { allowMissingLeaf: true });
+      await ensureParentDirsNoSymlink(target, entry.path.split("/"));
+      const src = blobBacked
+        ? await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file")
+        : await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "tree", entry.path), "file");
+      if (await copyFileCowOrStream(src, dest, entry.bytes) === "cow") mode = "cow";
+    }
+    return mode;
+  }
+
+  /** Stages and verifies the full replacement before moving any existing tracked files. */
   async restoreSource(sourceRev: string, targetWorkspaceDir: string): Promise<void> {
     const manifest = await this.verifySealedSource(sourceRev);
-    const blobBacked = await this.isBlobBackedSource(sourceRev);
-    const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
-
-    const sourceFiles: Array<{ rel: string; srcPath: string; bytes: number }> = [];
-    for (const entry of manifest.files) {
-      assertSafeRelativePosixPath(entry.path);
-      const srcPath = blobBacked
-        ? await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file")
-        : await this.checkStorePath(path.join(treeDir, entry.path), "file");
-      sourceFiles.push({ rel: entry.path, srcPath, bytes: entry.bytes });
-    }
-
+    await assertNoSymlinkPath(targetWorkspaceDir, { leaf: "directory", allowMissing: true });
     await mkdir(targetWorkspaceDir, { recursive: true });
-    await clearTrackedWorkspaceFiles(targetWorkspaceDir, IGNORED_SOURCE_DIRS_LOWER);
     const canonicalTarget = await realpath(targetWorkspaceDir);
+    const metadata = path.join(canonicalTarget, ".pressmake");
+    const createdMetadata = await mkdir(metadata, { recursive: true });
+    await assertNoSymlinkPath(metadata, { leaf: "directory" });
 
-    for (const { rel, srcPath, bytes } of sourceFiles) {
-      const dest = await resolveWorkspacePath(canonicalTarget, rel, { allowMissingLeaf: true });
-      await ensureParentDirsNoSymlink(canonicalTarget, rel.split("/"));
-      const tmp = path.join(path.dirname(dest), `.pm-restore-${randomUUID()}`);
-      try {
-        await copyFileCowOrStream(srcPath, tmp, bytes);
-        await renameWithWindowsRetry(tmp, dest);
-      } catch (err) {
-        await rm(tmp, { force: true }).catch(() => {});
-        throw err;
+    const transaction = await mkdtemp(path.join(metadata, "restore-"));
+    const staged = path.join(transaction, "work");
+    const backup = path.join(transaction, "backup");
+    const applied: FileMove[] = [];
+    let preserveBackup = false;
+    try {
+      await mkdir(staged);
+      await this.materializeSource(sourceRev, manifest, staged);
+      await this.verifyWorkspaceMatchesSourceRev(staged, sourceRev);
+      const moves = await prepareRestoreMoves(canonicalTarget, staged, backup);
+      for (const move of moves) {
+        await assertNoSymlinkPath(move.from);
+        await assertNoSymlinkPath(path.dirname(move.to), { leaf: "directory" });
+        // Refuse to overwrite an ignored entry, case alias or a concurrently created path.
+        const occupied = await lstat(move.to).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return null;
+          throw err;
+        });
+        if (occupied) {
+          throw new SandboxViolationError(`Restore destination already exists: ${move.to}`);
+        }
+        await renameWithWindowsRetry(move.from, move.to);
+        applied.push(move);
+      }
+    } catch (err) {
+      const rollbackErrors: unknown[] = [];
+      for (const move of applied.reverse()) {
+        try {
+          await renameWithWindowsRetry(move.to, move.from);
+        } catch (rollbackError) {
+          rollbackErrors.push(rollbackError);
+        }
+      }
+      if (rollbackErrors.length) {
+        preserveBackup = true;
+        throw new AggregateError([err, ...rollbackErrors], `Restore interrupted. Workspace backup retained at ${backup}`);
+      }
+      throw err;
+    } finally {
+      if (!preserveBackup) {
+        await rm(transaction, { recursive: true, force: true }).catch(() => {});
+        if (createdMetadata) await rmdir(createdMetadata).catch(() => {});
       }
     }
   }
@@ -815,9 +924,6 @@ export class LocalCasStore {
     cleanup: () => Promise<void>;
   }> {
     const manifest = await this.verifySealedSource(sourceRev);
-    const blobBacked = await this.isBlobBackedSource(sourceRev);
-    const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
-
     const id = randomUUID();
     let base: string;
     if (opts?.externalBaseDir) {
@@ -825,33 +931,30 @@ export class LocalCasStore {
       assertLocalNonNetworkRoot(extRoot);
       await assertNoSymlinkPath(extRoot, { leaf: "directory", allowMissing: true });
       await mkdir(extRoot, { recursive: true });
-      base = path.join(await realpath(extRoot), `run-${id}`);
+      base = path.join(await realpath(extRoot), `run-${process.pid}-${id}`);
     } else {
       base = await this.checkStorePath(path.join(this.stagingDir, `build-${id}`), "directory", true);
     }
     const stagingWorkspace = path.join(base, "work");
     const stagingOutDir = path.join(base, "out");
     const privateTmpDir = path.join(base, "tmp");
-    await mkdir(stagingWorkspace, { recursive: true });
-    await mkdir(stagingOutDir, { recursive: true });
-    await mkdir(privateTmpDir, { recursive: true });
-
-    let usedCow = false;
-    for (const entry of manifest.files) {
-      const dest = path.join(stagingWorkspace, entry.path);
-      await mkdir(path.dirname(dest), { recursive: true });
-      const src = blobBacked
-        ? await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file")
-        : await this.checkStorePath(path.join(treeDir, entry.path), "file");
-      const mode = await copyFileCowOrStream(src, dest, entry.bytes);
-      if (mode === "cow") usedCow = true;
+    let materializationMode: "cow" | "copy";
+    try {
+      await mkdir(base, { recursive: true, mode: 0o700 });
+      await mkdir(stagingWorkspace);
+      await mkdir(stagingOutDir);
+      await mkdir(privateTmpDir, { mode: 0o700 });
+      materializationMode = await this.materializeSource(sourceRev, manifest, stagingWorkspace);
+    } catch (err) {
+      await rm(base, { recursive: true, force: true }).catch(() => {});
+      throw err;
     }
 
     return {
       stagingWorkspace,
       stagingOutDir,
       privateTmpDir,
-      materializationMode: usedCow ? "cow" : "copy",
+      materializationMode,
       cleanup: async () => {
         await rm(base, { recursive: true, force: true });
       },
@@ -884,7 +987,7 @@ export class LocalCasStore {
     /** When supplied, strictly binds sealed artifact bytes to the digest computed by the engine builder. */
     expectedArtifactDigestHex?: string;
   }): Promise<BuiltArtifact> {
-    const relFiles = await collectTrackedFilesStrict(params.rawOutDir, false, true);
+    const relFiles = await collectTrackedFilesStrict(params.rawOutDir, false);
     const files: ArtifactFileEntry[] = [];
     let totalBytes = 0;
 

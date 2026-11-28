@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
+import { constants as fsConstants, createReadStream } from "node:fs";
+import { copyFile, lstat, mkdir, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
   ArtifactManifestSchema,
@@ -10,6 +10,8 @@ import {
 } from "./artifact.js";
 import {
   assertSafeRelativePosixPath,
+  assertTrackedSourcePath,
+  isIgnoredSourceEntry,
   canonicalJson,
   encodeBase32Lower,
   hexToBase32Digest,
@@ -63,6 +65,91 @@ export async function sha256FileStreaming(
       resolve({ sha256Hex: hash.digest("hex"), bytes });
     });
   });
+}
+
+/** Walks the same tracked tree used for building, snapshotting and verification. */
+export async function listTrackedSourceFiles(rootDir: string, signal?: AbortSignal): Promise<string[]> {
+  const paths: string[] = [];
+  async function walk(dir: string, depth: number): Promise<void> {
+    signal?.throwIfAborted();
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      signal?.throwIfAborted();
+      if (isIgnoredSourceEntry(entry.name, depth)) continue;
+      const full = path.join(dir, entry.name);
+      const st = await lstat(full);
+      if (st.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (st.isFile()) {
+        paths.push(assertTrackedSourcePath(path.relative(rootDir, full).split(path.sep).join("/")));
+      } else {
+        throw new Error(`Symlink or special file forbidden inside tracked tree: ${full}`);
+      }
+    }
+  }
+  await walk(rootDir, 0);
+  return paths.sort();
+}
+
+export async function computeTrackedSourceDigest(
+  rootDir: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const files = [];
+  for (const relative of await listTrackedSourceFiles(rootDir, signal)) {
+    files.push({ path: relative, ...(await sha256FileStreaming(path.join(rootDir, relative), signal)) });
+  }
+  return sha256Hex(canonicalJson({ schemaVersion: 1, files }));
+}
+
+export interface BuildSourceEntry {
+  filePath: string;
+  sha256Hex: string;
+  bytes: number;
+}
+
+/**
+ * Capture a source index without retaining binary assets in memory. The hash for
+ * a copied asset comes from the installed output, i.e. the exact bytes the game serves.
+ */
+export async function captureBuildSource(
+  rootDir: string,
+  outputPathFor: (relative: string) => string | undefined,
+  signal?: AbortSignal,
+): Promise<{ entries: ReadonlyMap<string, BuildSourceEntry>; sourceRev: string }> {
+  const entries = new Map<string, BuildSourceEntry>();
+  const files = [];
+  for (const relative of await listTrackedSourceFiles(rootDir, signal)) {
+    signal?.throwIfAborted();
+    const source = path.join(rootDir, relative);
+    const output = outputPathFor(relative);
+    if (output) {
+      await mkdir(path.dirname(output), { recursive: true });
+      await copyFile(source, output);
+    }
+    const filePath = output ?? source;
+    const hash = await sha256FileStreaming(filePath, signal);
+    entries.set(relative, { filePath, ...hash });
+    files.push({ path: relative, ...hash });
+  }
+  return { entries, sourceRev: sha256Hex(canonicalJson({ schemaVersion: 1, files })) };
+}
+
+/** esbuild consumes code on demand. Verify these exact bytes against the captured source index. */
+export async function readVerifiedBuildSource(entry: BuildSourceEntry): Promise<Buffer> {
+  const handle = await open(entry.filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.size !== entry.bytes) {
+      throw new Error(`Build source changed after capture: ${entry.filePath}`);
+    }
+    const bytes = await handle.readFile();
+    if (bytes.byteLength !== entry.bytes || sha256Hex(bytes) !== entry.sha256Hex) {
+      throw new Error(`Build source changed after capture: ${entry.filePath}`);
+    }
+    return bytes;
+  } finally {
+    await handle.close();
+  }
 }
 
 /**

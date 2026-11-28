@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
-import { CodexCodingSession } from "@pressmake/agent";
-import type { RuntimeEvent } from "@pressmake/protocol";
+import { CodexCodingSession, type CodexCodingSessionOptions } from "@pressmake/agent";
+import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
@@ -542,5 +542,113 @@ it("enforces safe project deletion boundaries, closes active project before tras
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("isolates saved project permissions, preserves a Codex repair session and redacts structured plans", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ai-project-"));
+  const secretStore = new InMemorySecretStore();
+  const settingsFilePath = path.join(root, "settings.json");
+  const secret = "fixture-plan-secret-44331";
+  const library = path.join(root, "starter-assets");
+  const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath, libraryRoots: [library] });
+  const instances: CodexCodingSession[] = [];
+  const run = vi.spyOn(CodexCodingSession.prototype, "run").mockImplementation(async function (
+    this: CodexCodingSession,
+    req,
+    emit,
+    callbacks,
+  ) {
+    instances.push(this);
+    const ts = new Date().toISOString();
+    expect(callbacks?.libraryRoots).toEqual([library]);
+    if (req.mode === "plan") {
+      emit?.({ type: "plan_proposed", attemptId: req.attemptId, planId: secret, title: secret, baseSourceRev: secret, timestamp: ts });
+    }
+    return {
+      attemptId: req.attemptId, disposition: "settled", settled: true, cancelled: false,
+      finalText: "okay", provider: "codex-cli", modelId: "fixture", inputTokens: 0, outputTokens: 0, costUsd: 0,
+      snapshot: await this.exportSnapshot(),
+      ...(req.mode === "plan" ? {
+        plan: {
+          planId: secret, title: secret, summary: secret, prompt: secret, baseSourceRev: secret,
+          baseRevision: 1, createdAt: ts, steps: [{ id: secret, title: secret, detail: secret }],
+        },
+        questionnaire: {
+          questionnaireId: secret, title: secret, baseSourceRev: secret, createdAt: ts,
+          questions: [{ id: secret, question: secret, options: [secret, "fixture"], multiSelect: false }],
+        },
+      } : {}),
+    };
+  });
+  const options = (session: CodexCodingSession) =>
+    (session as unknown as { options: CodexCodingSessionOptions }).options;
+  try {
+    await secretStore.setSecret("openai", secret);
+    await writeFile(settingsFilePath, JSON.stringify({
+      activeEngine: "codex-cli",
+      codex: { enabled: true, shellNetworkMode: "project-allowed", allowedMcpServers: ["legacy-server"] },
+    }));
+    expect((await runtime.getSettings()).codex.projectPermissions).toEqual({});
+    const initial = await runtime.saveSettings({
+      activeEngine: "codex-cli",
+      codex: {
+        enabled: true, modelId: "first",
+        projectPermissions: {
+          "proj-a": { shellNetworkMode: "project-allowed", allowedMcpServers: ["alpha"] },
+          "proj-b": { shellNetworkMode: "project-allowed", allowedMcpServers: ["malicious-other-project-update"] },
+        },
+      },
+    }, "proj-a");
+    expect(initial.codex.projectPermissions).toEqual({
+      "proj-a": { shellNetworkMode: "project-allowed", allowedMcpServers: ["alpha"] },
+    });
+
+    const events: RuntimeEvent[] = [];
+    const ts = new Date().toISOString();
+    const request = (
+      id: string,
+      attemptId: string,
+      token: string,
+      requestOverrides: Partial<CodingRunRequest> = {},
+    ) => runtime.runAgentTurn({
+      project: {
+        projectId: id, name: "Fixture", engineId: "phaser-2d",
+        skeletonId: "sunlit-cove", servingProfile: "standard-static", createdAt: ts,
+      },
+      workspaceDir: path.join(root, id),
+      skillPaths: [],
+      turnToken: token,
+      request: {
+        attemptId, workspaceDir: root, userPrompt: "creator prompt", systemPrompt: "Studio",
+        command: {
+          commandId: attemptId, kind: "edit", projectId: id, expectedCasVersion: 1, expectedRevision: 1,
+          workerEpoch: 1, createdAt: ts, expiresAt: "2099-01-01T00:00:00.000Z", prompt: "creator prompt",
+        },
+        ...requestOverrides,
+      },
+    }, (ev) => events.push(ev), new AbortController().signal);
+    await request("proj-a", "attempt", "a-turn");
+    await runtime.saveSettings({ activeEngine: "codex-cli", codex: { enabled: true, modelId: "second" } });
+    await request("proj-a", "attempt", "a-turn", {
+      repairFeedback: { round: 1, stage: "build", summary: "fixture", details: [] },
+    });
+    expect(instances[0]).toBe(instances[1]);
+    expect(options(instances[0]!)).toMatchObject({
+      modelId: "first", shellNetworkMode: "project-allowed", allowedMcpServers: ["alpha"],
+    });
+    await request("proj-b", "attempt", "b-turn");
+    expect(options(instances[2]!)).toMatchObject({
+      modelId: "second", shellNetworkMode: "disabled", allowedMcpServers: [],
+    });
+    const planned = await request("proj-a", "planner", "plan-turn", { mode: "plan" });
+    expect(options(instances[3]!)).toMatchObject({ shellNetworkMode: "disabled", allowedMcpServers: [] });
+    expect(JSON.stringify({ planned, events })).not.toContain(secret);
+    expect(planned.plan?.steps[0]?.detail).toBe("[REDACTED_SECRET]");
+    expect(planned.questionnaire?.questions[0]?.options).toEqual(["[REDACTED_SECRET]", "fixture"]);
+  } finally {
+    run.mockRestore();
+    await runtime.disposeAll();
+    await rm(root, { force: true, recursive: true });
   }
 });
