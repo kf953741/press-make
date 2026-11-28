@@ -290,7 +290,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     // Strict HTTP + WebSocket egress isolation BEFORE handshake!
     sess.webRequest.onBeforeRequest((details, callback) => {
       if (String(details.resourceType) === "serviceWorker") {
-        params.consoleErrors.push(`[${vp.id}] Blocked ServiceWorker registration: ${details.url}`);
+        const msg = `[${vp.id}] Blocked ServiceWorker registration: ${details.url}`;
+        tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
+        params.consoleErrors.push(msg);
         callback({ cancel: true });
         return;
       }
@@ -298,7 +300,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         callback({ cancel: false });
         return;
       }
-      params.consoleErrors.push(`[${vp.id}] Blocked external network request: ${details.url}`);
+      const msg = `[${vp.id}] Blocked external network request: ${details.url}`;
+      tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
+      params.consoleErrors.push(msg);
       callback({ cancel: true });
     });
 
@@ -335,6 +339,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       },
     });
     win.webContents.setFrameRate(60);
+    win.webContents.setAudioMuted(true);
 
     let paintSeq = 0;
     let latestPaintImage: Electron.NativeImage | null = null;
@@ -508,11 +513,12 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
       tracePt(params.startMs, params.tag, "openIsolatedPage: ready");
 
-      const recordConsoleError = (rawText: string) => {
+      const recordConsoleError = (source: string, rawText: string) => {
         const text = `[${vp.id}] ${rawText}`;
         if (isConsoleErrorWaived(text, params.profile.waivedConsolePatterns)) {
           params.waivedConsoleErrors.push(text);
         } else {
+          tracePt(params.startMs, params.tag, `consoleError (${source}): ${rawText}`);
           params.consoleErrors.push(text);
         }
       };
@@ -523,6 +529,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             payload?.exceptionDetails?.exception?.description ||
             payload?.exceptionDetails?.text ||
             "Uncaught exception";
+          tracePt(params.startMs, params.tag, `pageError: ${String(desc)}`);
           params.pageErrors.push(`[${vp.id}] ${String(desc)}`);
         } else if (method === "Runtime.consoleAPICalled" && payload?.type === "error") {
           const args = Array.isArray(payload.args)
@@ -533,9 +540,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                 .filter(Boolean)
                 .join(" ")
             : "console.error";
-          recordConsoleError(args || "console.error");
+          recordConsoleError("console.error", args || "console.error");
         } else if (method === "Log.entryAdded" && payload?.entry?.level === "error") {
-          recordConsoleError(String(payload.entry.text ?? "Browser log error"));
+          const entrySource = String(payload.entry.source ?? "browser");
+          recordConsoleError(`Log:${entrySource}`, String(payload.entry.text ?? "Browser log error"));
         }
       });
 

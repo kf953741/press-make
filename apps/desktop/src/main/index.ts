@@ -48,6 +48,7 @@ if (IS_SMOKE_TEST) {
   process.on("uncaughtException", (err) => reportFatalSmokeError("uncaughtException", err));
   process.on("unhandledRejection", (err) => reportFatalSmokeError("unhandledRejection", err));
   app.commandLine.appendSwitch("mute-audio");
+  app.commandLine.appendSwitch("disable-audio-output");
   // Keep hardware compositor active (do NOT call `app.disableHardwareAcceleration()`, which
   // forces Electron 45 Windows onto a broken software OSR path that rejects `CreateFrameSink`!).
   // Disable WebGL only on Windows CI smoke so Phaser.AUTO picks 60 FPS Canvas2D cleanly.
@@ -308,7 +309,7 @@ async function runPackagedSmokeVerification(params: {
     record(
       "zero_key_v1_electron_playtest",
       Boolean(v1Res.committed && v1Res.revision?.revision === 1 && stateAfterV1.pointers.previewRev === 1),
-      `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, err=${v1Res.errorMessage ?? "none"}`,
+      `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, err=${v1Res.errorMessage ?? "none"}, consoleErrors=${JSON.stringify(v1Res.evidence?.consoleErrors ?? [])}`,
     );
 
     // 5. Desktop preview server (`frame-ancestors pressmake://workbench`) + real cross-origin iframe mount + subframe IPC isolation!

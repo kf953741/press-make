@@ -17,7 +17,7 @@ export class CoastalAudio {
         this.ctx = new AudioContext();
       }
       if (this.ctx && this.ctx.state === "suspended") {
-        void this.ctx.resume();
+        void this.ctx.resume().catch(() => {});
       }
     } catch {
       // Ignore blocked audio contexts
