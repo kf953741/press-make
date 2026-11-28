@@ -1,4 +1,9 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
+import {
+  InMemoryCredentialStore,
+  InMemoryModelsStore,
+  type Api,
+  type Model,
+} from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ByokApiProtocol, ByokPresetId } from "@pressmake/protocol";
 import { redactSecrets } from "./redact.js";
@@ -137,7 +142,12 @@ export function resolveByokEndpointConfig(params: {
 export async function createConfiguredModelRuntime(
   params: CreateConfiguredRuntimeParams,
 ): Promise<{ runtime: ModelRuntime; model: Model<Api> }> {
+  // Strictly isolate from user ambient ~/.pi/agent/models.json and ~/.pi/agent/auth.json
+  // so local Pi config files can NEVER hijack official BYOK preset endpoints!
   const runtime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsPath: null,
+    modelsStore: new InMemoryModelsStore(),
     allowModelNetwork: false,
     refreshOnCreate: false,
   });
@@ -178,16 +188,16 @@ export async function createConfiguredModelRuntime(
     throw new Error(`Invalid Base URL "${effectiveBaseUrl}": must start with http:// or https://`);
   }
 
-  const customProviderId = `pressmake-byok-${params.providerId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const customProviderId = `pressmake-byok-${resolvedCfg.providerId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
   const providerConfig: ProviderConfigInput = {
-    name: preset?.displayName ?? params.providerId,
+    name: preset?.displayName ?? resolvedCfg.providerId,
     baseUrl: effectiveBaseUrl,
     api: effectiveProtocol,
     ...(params.apiKey ? { apiKey: params.apiKey } : {}),
     models: [
       {
-        id: params.modelId,
-        name: params.modelId,
+        id: resolvedCfg.modelId,
+        name: resolvedCfg.modelId,
         api: effectiveProtocol,
         baseUrl: effectiveBaseUrl,
         input: ["text", "image"],
@@ -204,9 +214,9 @@ export async function createConfiguredModelRuntime(
     await runtime.setRuntimeApiKey(customProviderId, params.apiKey);
   }
 
-  const resolved = runtime.getModel(customProviderId, params.modelId);
+  const resolved = runtime.getModel(customProviderId, resolvedCfg.modelId);
   if (!resolved) {
-    throw new Error(`Failed to register model "${params.modelId}" on provider "${customProviderId}"`);
+    throw new Error(`Failed to register model "${resolvedCfg.modelId}" on provider "${customProviderId}"`);
   }
   return { runtime, model: resolved };
 }

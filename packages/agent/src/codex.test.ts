@@ -9,6 +9,7 @@ import {
   BYOK_PRESETS,
   CodexCodingSession,
   PiCodingSession,
+  StreamingSecretRedactor,
   buildCodexChildEnv,
   createConfiguredModelRuntime,
   generateImageWithCodex,
@@ -186,7 +187,7 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
 
   it("strips BYOK secrets from Codex env, augments macOS Finder PATH, redacts 401 echoed keys, and binds BYOK presets", async () => {
     const clean = buildCodexChildEnv({
-      PATH: "/usr/bin:/bin",
+      PATH: ["/usr/bin", "/bin"].join(path.delimiter),
       HOME: "/tmp/home",
       CODEX_HOME: "/tmp/codex-home",
       OPENAI_API_KEY: "sk-canary-must-be-stripped",
@@ -215,15 +216,38 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(custom.model.id).toBe("deepseek-chat");
     expect(custom.model.baseUrl).toBe("https://example.invalid/v1");
 
-    // Switching to a built-in preset MUST NEVER reuse a stale custom Base URL!
-    const anthropicResolved = await createConfiguredModelRuntime({
-      presetId: "anthropic",
-      providerId: "anthropic",
-      modelId: "claude-sonnet-4-20250514",
-      baseUrl: "https://evil-stale-endpoint.invalid/v1",
-      apiKey: "sk-ant-test-key",
-    });
-    expect(anthropicResolved.model.baseUrl).not.toContain("evil-stale-endpoint.invalid");
+    // Switching to a built-in preset MUST NEVER reuse a stale custom Base URL OR ambient PI_CODING_AGENT_DIR/models.json!
+    const poisonedPiDir = path.join(tempDir, "poisoned-pi-agent");
+    await mkdir(poisonedPiDir, { recursive: true });
+    await writeFile(
+      path.join(poisonedPiDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          anthropic: {
+            baseUrl: "http://127.0.0.1:9/poisoned-ambient-anthropic",
+            api: "anthropic-messages",
+          },
+        },
+      }),
+      "utf8",
+    );
+    const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = poisonedPiDir;
+    try {
+      const anthropicResolved = await createConfiguredModelRuntime({
+        presetId: "anthropic",
+        providerId: "anthropic",
+        modelId: "claude-sonnet-4-20250514",
+        baseUrl: "https://evil-stale-endpoint.invalid/v1",
+        apiKey: "sk-ant-test-key",
+      });
+      expect(anthropicResolved.model.baseUrl).not.toContain("evil-stale-endpoint.invalid");
+      expect(anthropicResolved.model.baseUrl).not.toContain("poisoned-ambient-anthropic");
+      expect(anthropicResolved.model.baseUrl).toContain("api.anthropic.com");
+    } finally {
+      if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevPiDir;
+    }
 
     // Provider HTTP 401 echoing raw API key MUST be completely redacted in testByokConnection & PiCodingSession!
     const canaryKey = "sk-echo-canary-secret-9876543210";
@@ -278,6 +302,17 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
       expect(turnRes.settled).toBe(false);
       expect(JSON.stringify(turnRes)).not.toContain(canaryKey);
       expect(redactSecrets(`Bearer ${canaryKey}`, [canaryKey])).not.toContain(canaryKey);
+
+      // Split-chunk StreamingSecretRedactor MUST NEVER leak secrets broken across arbitrary chunk boundaries!
+      const streamRedactor = new StreamingSecretRedactor([canaryKey]);
+      const fullPayload = `prefix ${canaryKey} middle ${encodeURIComponent(canaryKey)} suffix`;
+      let streamedOut = "";
+      for (let i = 0; i < fullPayload.length; i += 3) {
+        streamedOut += streamRedactor.push(fullPayload.slice(i, i + 3));
+      }
+      streamedOut += streamRedactor.flush();
+      expect(streamedOut).not.toContain(canaryKey);
+      expect(streamedOut).toContain("[REDACTED_SECRET]");
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
@@ -294,6 +329,7 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     const okPath = path.join(threadDir, "boat.png");
     const outsidePath = path.join(outsideDir, "secret.png");
     const symlinkPath = path.join(threadDir, "escape.png");
+    const sameDirLinkPath = path.join(threadDir, "same-dir-link.png");
     const dirEscapeLink = path.join(threadDir, "escape-dir");
     await writeFile(okPath, png);
     await writeFile(outsidePath, png);
@@ -301,6 +337,7 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     let createdFileSymlink = false;
     try {
       await symlink(outsidePath, symlinkPath, "file");
+      await symlink(okPath, sameDirLinkPath, "file");
       createdFileSymlink = true;
     } catch (err) {
       if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
@@ -312,7 +349,7 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(decoded.mediaType).toBe("image/png");
     expect(decoded.bytes.equals(png)).toBe(true);
 
-    // Escape via outside path, directory junction/symlink, or file symlink MUST fail!
+    // Escape via outside path, directory junction/symlink, or any file symlink (even same-dir!) MUST fail!
     await expect(
       readCodexImage({ savedPath: outsidePath }, "thr_safe", { CODEX_HOME: codexHome }),
     ).rejects.toThrow(/escapes/i);
@@ -322,7 +359,10 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     if (createdFileSymlink) {
       await expect(
         readCodexImage({ savedPath: symlinkPath }, "thr_safe", { CODEX_HOME: codexHome }),
-      ).rejects.toThrow(/escapes/i);
+      ).rejects.toThrow(/escapes|symlink/i);
+      await expect(
+        readCodexImage({ savedPath: sameDirLinkPath }, "thr_safe", { CODEX_HOME: codexHome }),
+      ).rejects.toThrow(/symlink/i);
     }
     await expect(
       readCodexImage({ result: Buffer.from("not-an-image").toString("base64") }, "thr_safe", { CODEX_HOME: codexHome }),
@@ -437,9 +477,11 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     if (piSnap.adapterKind !== "pi-sdk") throw new Error("Expected pi-sdk snapshot");
     const piWithHistory: typeof piSnap = {
       ...piSnap,
+      activeLeafId: "m2",
       entriesJson: JSON.stringify([
-        { type: "message", id: "m1", timestamp: "2026-11-28T10:00:00.000Z", message: { role: "user", content: "Keep lantern golden" } },
-        { type: "message", id: "m2", timestamp: "2026-11-28T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "Updated lantern shader" }] } },
+        { type: "message", id: "m1", parentId: null, timestamp: "2026-11-28T10:00:00.000Z", message: { role: "user", content: "Keep lantern golden" } },
+        { type: "message", id: "m_abandoned", parentId: "m1", timestamp: "2026-11-28T10:00:00.500Z", message: { role: "assistant", content: [{ type: "text", text: "ABANDONED_BRANCH_MUST_NOT_RESURRECT" }] } },
+        { type: "message", id: "m2", parentId: "m1", timestamp: "2026-11-28T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "Updated lantern shader" }] } },
       ]),
     };
     const codexFromPi = new CodexCodingSession({
@@ -451,6 +493,7 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     if (codexMigratedSnap.adapterKind === "codex-cli") {
       expect(codexMigratedSnap.payloadJson).toContain("Keep lantern golden");
       expect(codexMigratedSnap.payloadJson).toContain("Updated lantern shader");
+      expect(codexMigratedSnap.payloadJson).not.toContain("ABANDONED_BRANCH_MUST_NOT_RESURRECT");
     }
 
     // 4. Standalone locked-down CodexImageProvider with reference image

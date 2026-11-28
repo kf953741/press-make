@@ -99,12 +99,13 @@ export async function readCodexImage(
       throw new Error("Codex generated_images thread directory resolved via symlink outside home");
     }
 
-    // Resolve savedPath relative to realRoot WITHOUT following symlinks!
+    // Resolve savedPath relative to realRoot WITHOUT following ANY symlink under realRoot!
+    // Only normalize the codexHome ancestor prefix (e.g. macOS /var -> /private/var).
+    const rawCodexHome = path.resolve(codexHome);
     const rawCandidate = path.resolve(item.savedPath);
-    const realParentCheck = await realpath(path.dirname(rawCandidate)).catch(() => null);
     const candidateNormalized =
-      realParentCheck && (realParentCheck === realRoot || isPathInsideRoot(realParentCheck, realRoot))
-        ? path.join(realParentCheck, path.basename(rawCandidate))
+      rawCodexHome !== realCodexHome && isPathInsideRoot(rawCandidate, rawCodexHome)
+        ? path.join(realCodexHome, path.relative(rawCodexHome, rawCandidate))
         : rawCandidate;
     if (!isPathInsideRoot(candidateNormalized, realRoot)) {
       throw new Error("Codex saved image escapes the active thread's generated_images directory");

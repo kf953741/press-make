@@ -310,6 +310,50 @@ export class LocalLedger {
     if (!cols.some((c) => c.name === "fetch_owner_pid")) {
       this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
     }
+
+    // Upgrade pre-M2 databases so `cost_ledger` also enforces composite FK `(project_id, attempt_id)`!
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_proj_attempt ON attempts(project_id, attempt_id)`,
+    );
+    const fkRows = this.db
+      .prepare(`PRAGMA foreign_key_list(cost_ledger)`)
+      .all() as Array<{ table: string; from: string; to: string }>;
+    const hasCompositeAttemptFk =
+      fkRows.some((r) => r.table === "attempts" && r.from === "project_id" && r.to === "project_id") &&
+      fkRows.some((r) => r.table === "attempts" && r.from === "attempt_id" && r.to === "attempt_id");
+    if (!hasCompositeAttemptFk) {
+      this.db.exec(`PRAGMA foreign_keys = OFF`);
+      try {
+        this.runTransaction(() => {
+          this.db.exec(`
+            CREATE TABLE cost_ledger_v2 (
+              entry_id TEXT PRIMARY KEY,
+              project_id TEXT NOT NULL REFERENCES projects(project_id),
+              attempt_id TEXT NOT NULL,
+              category TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              model TEXT NOT NULL,
+              input_tokens INTEGER NOT NULL DEFAULT 0,
+              output_tokens INTEGER NOT NULL DEFAULT 0,
+              cost_usd REAL NOT NULL,
+              succeeded INTEGER NOT NULL,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, attempt_id)
+            );
+            INSERT INTO cost_ledger_v2
+              SELECT c.entry_id, c.project_id, c.attempt_id, c.category, c.provider, c.model,
+                     c.input_tokens, c.output_tokens, c.cost_usd, c.succeeded, c.created_at
+              FROM cost_ledger c
+              INNER JOIN attempts a ON a.project_id = c.project_id AND a.attempt_id = c.attempt_id;
+            DROP TABLE cost_ledger;
+            ALTER TABLE cost_ledger_v2 RENAME TO cost_ledger;
+            CREATE INDEX IF NOT EXISTS idx_cost_project ON cost_ledger(project_id, created_at DESC);
+          `);
+        });
+      } finally {
+        this.db.exec(`PRAGMA foreign_keys = ON`);
+      }
+    }
   }
 
   private runTransaction<T>(fn: () => T): T {
@@ -1465,6 +1509,127 @@ export class LocalLedger {
             params.model ?? null,
             params.costUsd ?? 0,
             params.costRecorded ? 1 : 0,
+            params.completedResultJson ?? null,
+            now,
+            now,
+          );
+      }
+    });
+  }
+
+  /**
+   * Atomically records image cost (exactly once) and persists the completed idempotent
+   * asset operation receipt inside a single SQLite transaction so crash/write failures can
+   * NEVER leave cost recorded without marking `cost_recorded = 1` + `completed_result_json`.
+   */
+  recordAssetOpCompletion(params: {
+    projectId: string;
+    providerAccountId: string;
+    idempotencyKey: string;
+    logicalFingerprint: string;
+    slotId: string;
+    candidateId: string;
+    provider: string;
+    model: string;
+    costUsd: number;
+    costEntry: CostLedgerEntry;
+    completedResultJson?: string | null;
+  }): void {
+    const now = new Date().toISOString();
+    this.runTransaction(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT logical_fingerprint, cost_recorded FROM asset_generation_ops
+           WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
+        )
+        .get(params.projectId, params.providerAccountId, params.idempotencyKey) as
+        | { logical_fingerprint: string; cost_recorded: number }
+        | undefined;
+      if (existing && existing.logical_fingerprint !== params.logicalFingerprint) {
+        throw new CommandPayloadMismatchError(
+          `Asset generation idempotencyKey "${params.idempotencyKey}" already registered with different payload fingerprint`,
+        );
+      }
+
+      const alreadyBilledForAttempt = this.db
+        .prepare(
+          `SELECT 1 FROM cost_ledger WHERE project_id = ? AND attempt_id = ? AND category = 'image' LIMIT 1`,
+        )
+        .get(params.costEntry.projectId, params.costEntry.attemptId);
+      if ((!existing || existing.cost_recorded !== 1) && !alreadyBilledForAttempt) {
+        const attemptRow = this.db
+          .prepare(`SELECT project_id FROM attempts WHERE attempt_id = ?`)
+          .get(params.costEntry.attemptId) as { project_id: string } | undefined;
+        if (!attemptRow || attemptRow.project_id !== params.costEntry.projectId) {
+          throw new Error(
+            `Attempt "${params.costEntry.attemptId}" does not belong to project "${params.costEntry.projectId}"`,
+          );
+        }
+        this.db
+          .prepare(
+            `INSERT INTO cost_ledger (
+              entry_id, project_id, attempt_id, category, provider, model,
+              input_tokens, output_tokens, cost_usd, succeeded, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            params.costEntry.entryId,
+            params.costEntry.projectId,
+            params.costEntry.attemptId,
+            params.costEntry.category,
+            params.costEntry.provider,
+            params.costEntry.model,
+            params.costEntry.inputTokens,
+            params.costEntry.outputTokens,
+            params.costEntry.costUsd,
+            params.costEntry.succeeded ? 1 : 0,
+            params.costEntry.createdAt,
+          );
+      }
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE asset_generation_ops
+             SET candidate_id = COALESCE(?, candidate_id),
+                 provider = COALESCE(?, provider),
+                 model = COALESCE(?, model),
+                 cost_usd = ?,
+                 cost_recorded = 1,
+                 completed_result_json = COALESCE(?, completed_result_json),
+                 updated_at = ?
+             WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
+          )
+          .run(
+            params.candidateId,
+            params.provider,
+            params.model,
+            params.costUsd,
+            params.completedResultJson ?? null,
+            now,
+            params.projectId,
+            params.providerAccountId,
+            params.idempotencyKey,
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO asset_generation_ops (
+               project_id, provider_account_id, idempotency_key, logical_fingerprint,
+               slot_id, reference_digest, candidate_id, provider, model, cost_usd,
+               cost_recorded, completed_result_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?, ?)`,
+          )
+          .run(
+            params.projectId,
+            params.providerAccountId,
+            params.idempotencyKey,
+            params.logicalFingerprint,
+            params.slotId,
+            params.candidateId,
+            params.provider,
+            params.model,
+            params.costUsd,
             params.completedResultJson ?? null,
             now,
             now,

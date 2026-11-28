@@ -327,7 +327,11 @@ export class StudioHost {
   }
 
   getActiveTurnToken(): string | null {
-    return this.activeTurnCtx?.turnToken ?? null;
+    if (this.activeTurnCtx?.turnToken) return this.activeTurnCtx.turnToken;
+    for (const pw of this.pendingWrites) {
+      if (pw.turnToken) return pw.turnToken;
+    }
+    return null;
   }
 
   subscribe(listener: (ev: SequencedStudioEvent) => void): () => void {
@@ -1251,6 +1255,10 @@ export class StudioHost {
         }),
       );
 
+      const adoptCommandBase = `studio-genadopt-${sha256Hex(
+        `${ctx.project.projectId}:${handle.providerAccountId}:${idempotencyKey}`,
+      ).slice(0, 24)}`;
+
       // 1. Check persisted idempotent operation record BEFORE calling external provider or re-reading mutated slot!
       const existingOp = ctx.ledger.getAssetGenerationOp(
         ctx.project.projectId,
@@ -1267,6 +1275,65 @@ export class StudioHost {
           candidateId = existingOp.candidateId;
           return JSON.parse(existingOp.completedResultJson) as TurnExecutionResult;
         }
+      }
+
+      // 1b. Crash-recovery guard: if a prior adopt_asset turn already committed in SQLite for this
+      // exact idempotencyKey (e.g. process died right after commitVerifiedRevision before op receipt
+      // was persisted), atomically backfill cost_ledger + completed_result_json and return it without
+      // rejecting on stale CAS, committing a duplicate revision, or double-billing!
+      const priorCommittedAdopt = ctx.ledger
+        .listAttempts(ctx.project.projectId, 200)
+        .find(
+          (a) =>
+            (a.commandId === adoptCommandBase || a.commandId.startsWith(`${adoptCommandBase}-r`)) &&
+            a.status === "committed" &&
+            a.committedRevision !== undefined,
+        );
+      if (priorCommittedAdopt && priorCommittedAdopt.committedRevision !== undefined) {
+        const rev = ctx.ledger.getRevision(ctx.project.projectId, priorCommittedAdopt.committedRevision);
+        const cand =
+          (existingOp?.candidateId ? ctx.ledger.getAssetCandidate(existingOp.candidateId) : null) ??
+          ctx.ledger.getAssetCandidateByKey(
+            ctx.project.projectId,
+            handle.providerAccountId,
+            idempotencyKey,
+          );
+        candidateId = cand?.candidateId ?? existingOp?.candidateId ?? "";
+        const recoveredRes: TurnExecutionResult = {
+          attemptId: priorCommittedAdopt.attemptId,
+          committed: true,
+          replayed: true,
+          keptRevision: priorCommittedAdopt.committedRevision,
+          ...(rev ? { revision: rev } : {}),
+        };
+        if (candidateId) {
+          ctx.ledger.recordAssetOpCompletion({
+            projectId: ctx.project.projectId,
+            providerAccountId: handle.providerAccountId,
+            idempotencyKey,
+            logicalFingerprint,
+            slotId: req.slotId,
+            candidateId,
+            provider: existingOp?.provider ?? cand?.provider ?? handle.provider.id,
+            model: existingOp?.model ?? cand?.model ?? handle.modelName,
+            costUsd: existingOp?.costUsd ?? cand?.costUsd ?? 0,
+            costEntry: {
+              entryId: randomUUID(),
+              projectId: ctx.project.projectId,
+              attemptId: priorCommittedAdopt.attemptId,
+              category: "image",
+              provider: existingOp?.provider ?? cand?.provider ?? handle.provider.id,
+              model: existingOp?.model ?? cand?.model ?? handle.modelName,
+              inputTokens: 0,
+              outputTokens: 0,
+              costUsd: existingOp?.costUsd ?? cand?.costUsd ?? 0,
+              succeeded: true,
+              createdAt: new Date().toISOString(),
+            },
+            completedResultJson: JSON.stringify(recoveredRes),
+          });
+        }
+        return recoveredRes;
       }
 
       // 2. Pre-validate CAS version, expected revision, and target slot BEFORE invoking any billed provider!
@@ -1359,13 +1426,17 @@ export class StudioHost {
       }
       candidateId = candidate.candidateId;
 
+      const adoptCommandId = ctx.ledger.getAttemptByCommandId(adoptCommandBase)
+        ? `${adoptCommandBase}-r${randomUUID().slice(0, 8)}`
+        : adoptCommandBase;
+
       const res = await this.runOrchestratedTurn({
         ctx,
         kind: "adopt_asset",
         turnToken,
         abortController,
         command: {
-          commandId: `studio-genadopt-${randomUUID().slice(0, 8)}`,
+          commandId: adoptCommandId,
           projectId: ctx.project.projectId,
           expectedRevision: req.expectedRevision,
           expectedCasVersion: req.expectedCasVersion,
@@ -1380,14 +1451,18 @@ export class StudioHost {
         },
       });
 
-      // Record image cost bound to the real SQLite attempt_id exactly once
-      const opAfter = ctx.ledger.getAssetGenerationOp(
-        ctx.project.projectId,
-        handle.providerAccountId,
+      // Atomically record image cost (at most once) + completed op receipt in ONE SQLite transaction
+      ctx.ledger.recordAssetOpCompletion({
+        projectId: ctx.project.projectId,
+        providerAccountId: handle.providerAccountId,
         idempotencyKey,
-      );
-      if (!opAfter?.costRecorded) {
-        ctx.ledger.recordCost({
+        logicalFingerprint,
+        slotId: req.slotId,
+        candidateId: candidate.candidateId,
+        provider: handle.provider.id,
+        model: handle.modelName,
+        costUsd: candidate.costUsd ?? 0,
+        costEntry: {
           entryId: randomUUID(),
           projectId: ctx.project.projectId,
           attemptId: res.attemptId,
@@ -1399,20 +1474,8 @@ export class StudioHost {
           costUsd: candidate.costUsd ?? 0,
           succeeded: res.committed,
           createdAt: new Date().toISOString(),
-        });
-      }
-      ctx.ledger.upsertAssetGenerationOp({
-        projectId: ctx.project.projectId,
-        providerAccountId: handle.providerAccountId,
-        idempotencyKey,
-        logicalFingerprint,
-        slotId: req.slotId,
-        candidateId: candidate.candidateId,
-        provider: handle.provider.id,
-        model: handle.modelName,
-        costUsd: candidate.costUsd ?? 0,
-        costRecorded: true,
-        ...(res.committed ? { completedResultJson: JSON.stringify(res) } : {}),
+        },
+        completedResultJson: res.committed ? JSON.stringify(res) : null,
       });
 
       return res;
@@ -1445,14 +1508,19 @@ export class StudioHost {
       }
       signal.throwIfAborted();
       const verified = this.verifiedInlineImages.get(sha256Hex(bytes));
+      if (!verified) {
+        throw new Error(
+          "Inline image digest was not produced by a verified AI turn in this session; use local asset import for user-supplied files",
+        );
+      }
       const candidate = await importLocalCandidateAsset({
         projectId: ctx.project.projectId,
         slotId: req.slotId,
         bytes,
         provenanceSource: {
           providerAccountId: "codex-inline",
-          provider: verified?.provider ?? "codex-cli",
-          model: verified?.model ?? "codex-image",
+          provider: verified.provider,
+          model: verified.model,
         },
         ledger: ctx.ledger,
         store: ctx.store,

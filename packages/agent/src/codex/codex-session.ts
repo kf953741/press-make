@@ -190,16 +190,42 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
     }
   }
   if (snapshot.adapterKind === "pi-sdk") {
-    // Preserve conversation continuity when switching from Pi BYOK -> Codex CLI!
+    // Preserve conversation continuity along ONLY the active branch (`activeLeafId` -> root),
+    // never resurrecting rolled-back or abandoned sibling branches!
     try {
-      const entries = JSON.parse(snapshot.entriesJson) as Array<{
+      type RawPiEntry = {
+        id?: string;
+        parentId?: string | null;
         type?: string;
         timestamp?: string;
         message?: { role?: string; content?: unknown };
-      }>;
+      };
+      const entries = JSON.parse(snapshot.entriesJson) as RawPiEntry[];
       const transcript: CodexTranscriptEntry[] = [];
-      if (Array.isArray(entries)) {
-        for (const entry of entries) {
+      if (Array.isArray(entries) && entries.length > 0) {
+        let activeChain: RawPiEntry[] = [];
+        if (snapshot.activeLeafId) {
+          const byId = new Map<string, RawPiEntry>();
+          for (const e of entries) {
+            if (typeof e?.id === "string" && e.id) byId.set(e.id, e);
+          }
+          const visited = new Set<string>();
+          let curId: string | null | undefined = snapshot.activeLeafId;
+          while (curId && !visited.has(curId)) {
+            visited.add(curId);
+            const node = byId.get(curId);
+            if (!node) break;
+            activeChain.push(node);
+            curId = node.parentId ?? null;
+          }
+          activeChain.reverse();
+        } else if (snapshot.activeLeafId === null) {
+          // Explicit null activeLeafId means root-reset empty branch (unless entries lack parent links)
+          const hasAnyParentLinks = entries.some((e) => typeof e?.parentId === "string");
+          activeChain = hasAnyParentLinks ? [] : entries;
+        }
+
+        for (const entry of activeChain) {
           if (entry?.type !== "message" || !entry.message) continue;
           const role = entry.message.role;
           if (role !== "user" && role !== "assistant") continue;
@@ -256,6 +282,7 @@ export class CodexCodingSession implements CodingSession {
     threadId: string | null;
     turnId: string | null;
     aborted: boolean;
+    settleAbort: (() => void) | null;
     settledPromise: Promise<void>;
     resolveSettled: () => void;
   } | null = null;
@@ -286,6 +313,7 @@ export class CodexCodingSession implements CodingSession {
       threadId: null as string | null,
       turnId: null as string | null,
       aborted: Boolean(request.signal?.aborted),
+      settleAbort: null as (() => void) | null,
       settledPromise,
       resolveSettled,
     };
@@ -298,6 +326,7 @@ export class CodexCodingSession implements CodingSession {
     const onAbort = () => {
       attempt.aborted = true;
       attemptAbort.abort();
+      attempt.settleAbort?.();
       if (attempt.server && attempt.threadId && attempt.turnId) {
         void attempt.server
           .request("turn/interrupt", { threadId: attempt.threadId, turnId: attempt.turnId }, 3_000)
@@ -368,6 +397,7 @@ export class CodexCodingSession implements CodingSession {
       let activeThreadId: string | null = null;
       const toolStarts = new Map<string, number>();
       const imageImports = new Map<string, Promise<GeneratedTurnImage>>();
+      let imageImportChain: Promise<void> = Promise.resolve();
       let totalImportedImageBytes = 0;
       let idleTimer: NodeJS.Timeout | null = null;
       const touchActivity = () => {
@@ -395,6 +425,7 @@ export class CodexCodingSession implements CodingSession {
         }
         resolveTurn(status);
       };
+      attempt.settleAbort = () => settleTurn({ ok: false, errorMessage: "Turn cancelled" });
 
       const executable = process.platform === "darwin" ? resolved.realPath : resolved.path;
       const server = new CodexAppServer(
@@ -540,7 +571,11 @@ export class CodexCodingSession implements CodingSession {
               ) {
                 const startMs = toolStarts.get(itemId) ?? Date.now();
                 toolStarts.delete(itemId);
-                const importTask = (async (): Promise<GeneratedTurnImage> => {
+                const threadIdForImage = activeThreadId;
+                // Serialize inline image reads so total byte budget across concurrent items is strictly enforced!
+                const prevChain = imageImportChain;
+                const importTask = prevChain.then(async (): Promise<GeneratedTurnImage> => {
+                  attemptAbort.signal.throwIfAborted();
                   if (item?.status !== "completed" || item?.failure) {
                     throw new Error("Codex built-in image generation failed");
                   }
@@ -548,14 +583,14 @@ export class CodexCodingSession implements CodingSession {
                   if (remainingBudget < 1024) {
                     throw new Error("Codex inline image byte budget exceeded for this turn");
                   }
-                  const decoded = await readCodexImage(item, activeThreadId, env, {
+                  const decoded = await readCodexImage(item, threadIdForImage, env, {
                     signal: attemptAbort.signal,
                     maxBytes: remainingBudget,
                   });
                   totalImportedImageBytes += decoded.bytes.length;
                   const ext = decoded.mediaType === "image/jpeg" ? "jpg" : decoded.mediaType.slice(6);
                   const hash = createHash("sha256")
-                    .update(activeThreadId)
+                    .update(threadIdForImage)
                     .update("\0")
                     .update(itemId)
                     .update("\0")
@@ -581,7 +616,8 @@ export class CodexCodingSession implements CodingSession {
                     ...(revisedPrompt ? { prompt: revisedPrompt } : {}),
                     source: "codex-inline",
                   };
-                })();
+                });
+                imageImportChain = importTask.then(() => {}, () => {});
                 void importTask.catch(() => {});
                 imageImports.set(itemId, importTask);
                 return;
@@ -797,8 +833,18 @@ export class CodexCodingSession implements CodingSession {
         };
       }
 
+      const abortGate = new Promise<never>((_resolve, reject) => {
+        if (attemptAbort.signal.aborted) {
+          reject(new Error("Turn cancelled"));
+          return;
+        }
+        attemptAbort.signal.addEventListener("abort", () => reject(new Error("Turn cancelled")), {
+          once: true,
+        });
+      });
+      void abortGate.catch(() => {});
       const generatedImages = imageImports.size
-        ? await Promise.all(imageImports.values())
+        ? await Promise.race([Promise.all(imageImports.values()), abortGate])
         : [];
 
       // Sync verified clean edits back from isolated sandbox into orchestrator candidate staging dir!
@@ -864,6 +910,7 @@ export class CodexCodingSession implements CodingSession {
   async cancel(attemptId: string): Promise<void> {
     if (this.activeAttempt && this.activeAttempt.attemptId === attemptId) {
       this.activeAttempt.aborted = true;
+      this.activeAttempt.settleAbort?.();
       if (this.activeAttempt.server && this.activeAttempt.threadId && this.activeAttempt.turnId) {
         await this.activeAttempt.server
           .request(

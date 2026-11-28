@@ -1066,6 +1066,15 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               costUsd: 0.004,
               provider: "openai",
               modelId: "gpt-4.1",
+              generatedImages: [
+                {
+                  id: "img-inline-verified-1",
+                  filename: "boat.png",
+                  mediaType: "image/png",
+                  dataBase64: png64.toString("base64"),
+                  source: "codex-inline",
+                },
+              ],
               snapshot: snap,
             };
           },
@@ -1219,8 +1228,20 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       ).rejects.toThrow(/different payload fingerprint/i);
       expect(providerGenCalls).toBe(1);
 
-      // 4. Inline generated image adoption preserves `generated` provenance (NOT `user-upload`) + explicit user rule pinning
+      // 4. Inline generated image adoption MUST reject arbitrary unverified bytes and preserve `generated` provenance for verified AI output
       const st5 = await host.getProjectState();
+      const unverifiedPng = makeRealPng(32, 32, [10, 20, 30]);
+      await expect(
+        host.adoptInlineGeneratedImage({
+          projectId: st5.project.projectId,
+          projectSessionId: st5.projectSessionId,
+          slotId: "hero-boat",
+          dataBase64: unverifiedPng.toString("base64"),
+          expectedRevision: st5.pointers.previewRev!,
+          expectedCasVersion: st5.pointers.casVersion,
+        }),
+      ).rejects.toThrow(/verified AI turn/i);
+
       const inlineAdopted = await host.adoptInlineGeneratedImage({
         projectId: st5.project.projectId,
         projectSessionId: st5.projectSessionId,

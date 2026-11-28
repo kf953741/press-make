@@ -68,3 +68,44 @@ export function redactSessionSnapshot(
     payloadJson: redactSecrets(snapshot.payloadJson, secrets),
   };
 }
+
+/**
+ * Sliding-window streaming secret redactor: holds back a tail window across chunks so even
+ * secrets split across arbitrary 1-char `assistant_delta` boundaries can NEVER leak!
+ */
+export class StreamingSecretRedactor {
+  private readonly secrets: string[];
+  private readonly holdbackLen: number;
+  private pending = "";
+
+  constructor(secrets: readonly (string | null | undefined)[] = []) {
+    this.secrets = secrets
+      .map((s) => s?.trim() ?? "")
+      .filter((s) => s.length >= 4);
+    let maxLen = 96;
+    for (const s of this.secrets) {
+      maxLen = Math.max(maxLen, s.length * 3 + 16);
+    }
+    this.holdbackLen = Math.min(2048, maxLen);
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    const redacted = redactSecrets(this.pending + chunk, this.secrets);
+    if (redacted.length <= this.holdbackLen) {
+      this.pending = redacted;
+      return "";
+    }
+    const splitAt = redacted.length - this.holdbackLen;
+    const emit = redacted.slice(0, splitAt);
+    this.pending = redacted.slice(splitAt);
+    return emit;
+  }
+
+  flush(): string {
+    if (!this.pending) return "";
+    const out = redactSecrets(this.pending, this.secrets);
+    this.pending = "";
+    return out;
+  }
+}

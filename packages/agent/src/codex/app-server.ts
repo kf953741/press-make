@@ -83,9 +83,9 @@ export function requireCodexIsolatedWorkspaceSandbox(
       "Codex workspace sandbox did not exclude shared temporary directories (/tmp / $TMPDIR).",
     );
   }
-  if (Array.isArray(sb.writableRoots) && sb.writableRoots.length > 0) {
+  if (!Array.isArray(sb.writableRoots) || sb.writableRoots.length > 0) {
     throw new CodexCompatibilityError(
-      `Codex workspace sandbox exposed unexpected extra writableRoots (${sb.writableRoots.length}).`,
+      `Codex workspace sandbox exposed missing or non-empty writableRoots (${Array.isArray(sb.writableRoots) ? sb.writableRoots.length : "missing"}).`,
     );
   }
 }

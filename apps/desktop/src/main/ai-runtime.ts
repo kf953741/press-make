@@ -5,6 +5,7 @@ import {
   BYOK_PRESETS,
   CodexCodingSession,
   PiCodingSession,
+  StreamingSecretRedactor,
   generateImageWithCodex,
   probeCodexStatus,
   redactSecrets,
@@ -237,7 +238,50 @@ export class DesktopAiRuntime {
     }
 
     const allSecrets = await this.collectAllStoredSecrets();
-    const safeOnEvent = (ev: RuntimeEvent) => onEvent(redactRuntimeEvent(ev, allSecrets));
+    let byokEffective: ReturnType<typeof resolveByokEndpointConfig> | null = null;
+    let byokApiKey: string | null = null;
+    if (settings.activeEngine !== "codex-cli") {
+      byokEffective = resolveByokEndpointConfig({
+        presetId: settings.byok.presetId,
+        providerId: settings.byok.providerId,
+        modelId: settings.byok.modelId,
+        ...(settings.byok.baseUrl ? { baseUrl: settings.byok.baseUrl } : {}),
+        ...(settings.byok.apiProtocol ? { apiProtocol: settings.byok.apiProtocol } : {}),
+      });
+      byokApiKey = await this.secretStore.getSecret(byokEffective.providerId);
+      if (!byokApiKey) {
+        throw new Error(
+          `尚未配置 "${byokEffective.providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex」。`,
+        );
+      }
+      if (!allSecrets.includes(byokApiKey)) allSecrets.push(byokApiKey);
+    }
+
+    const streamRedactor = new StreamingSecretRedactor(allSecrets);
+    let lastDeltaAttemptId = params.request.attemptId;
+    const flushStreamRedactor = () => {
+      const tail = streamRedactor.flush();
+      if (tail) {
+        onEvent({
+          type: "assistant_delta",
+          attemptId: lastDeltaAttemptId,
+          timestamp: new Date().toISOString(),
+          text: tail,
+        });
+      }
+    };
+    const safeOnEvent = (ev: RuntimeEvent) => {
+      if (ev.type === "assistant_delta") {
+        lastDeltaAttemptId = ev.attemptId;
+        const safeText = streamRedactor.push(ev.text);
+        if (safeText) {
+          onEvent({ ...ev, text: safeText });
+        }
+        return;
+      }
+      flushStreamRedactor();
+      onEvent(redactRuntimeEvent(ev, allSecrets));
+    };
 
     try {
       let result: CodingRunResult;
@@ -258,35 +302,21 @@ export class DesktopAiRuntime {
         });
         result = await session.run({ ...params.request, signal }, safeOnEvent);
       } else {
-        const effective = resolveByokEndpointConfig({
-          presetId: settings.byok.presetId,
-          providerId: settings.byok.providerId,
-          modelId: settings.byok.modelId,
-          ...(settings.byok.baseUrl ? { baseUrl: settings.byok.baseUrl } : {}),
-          ...(settings.byok.apiProtocol ? { apiProtocol: settings.byok.apiProtocol } : {}),
-        });
-        const apiKey = await this.secretStore.getSecret(effective.providerId);
-        if (!apiKey) {
-          throw new Error(
-            `尚未配置 "${effective.providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex」。`,
-          );
-        }
-        if (!allSecrets.includes(apiKey)) allSecrets.push(apiKey);
-
         const session = new PiCodingSession({
           cwd: params.request.workspaceDir,
-          presetId: effective.presetId,
-          provider: effective.providerId,
-          modelId: effective.modelId,
-          ...(effective.baseUrl ? { baseUrl: effective.baseUrl } : {}),
-          apiProtocol: effective.apiProtocol,
-          apiKey,
+          presetId: byokEffective!.presetId,
+          provider: byokEffective!.providerId,
+          modelId: byokEffective!.modelId,
+          ...(byokEffective!.baseUrl ? { baseUrl: byokEffective!.baseUrl } : {}),
+          apiProtocol: byokEffective!.apiProtocol,
+          apiKey: byokApiKey!,
           skillPaths: params.skillPaths,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         result = await session.run({ ...params.request, signal }, safeOnEvent);
       }
 
+      flushStreamRedactor();
       return {
         ...result,
         finalText: redactSecrets(result.finalText, allSecrets),
@@ -296,6 +326,7 @@ export class DesktopAiRuntime {
           : {}),
       };
     } catch (err) {
+      flushStreamRedactor();
       const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
       const sanitized = new Error(msg);
       if (err instanceof Error && err.name) sanitized.name = err.name;

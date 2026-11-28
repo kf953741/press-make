@@ -28,7 +28,7 @@ import {
   type SessionSnapshot,
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime } from "./byok-presets.js";
-import { redactSecrets, redactSessionSnapshot } from "./redact.js";
+import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
 const MAX_STAGE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -347,24 +347,40 @@ export class PiCodingSession implements CodingSession {
       const baselineStats = session.getSessionStats();
 
       const secretValues = [this.options.apiKey];
+      const deltaRedactor = new StreamingSecretRedactor(secretValues);
+      const flushDeltaRedactor = (ts: string) => {
+        const tail = deltaRedactor.flush();
+        if (tail) {
+          streamedText += tail;
+          emit({
+            type: "assistant_delta",
+            attemptId: request.attemptId,
+            text: tail,
+            timestamp: ts,
+          });
+        }
+      };
       unsubscribe = session.subscribe((event: AgentSessionEvent) => {
         const ts = new Date().toISOString();
         switch (event.type) {
           case "message_update": {
             const ame = event.assistantMessageEvent;
             if (ame.type === "text_delta" && ame.delta) {
-              const safeDelta = redactSecrets(ame.delta, secretValues);
-              streamedText += safeDelta;
-              emit({
-                type: "assistant_delta",
-                attemptId: request.attemptId,
-                text: safeDelta,
-                timestamp: ts,
-              });
+              const safeChunk = deltaRedactor.push(ame.delta);
+              if (safeChunk) {
+                streamedText += safeChunk;
+                emit({
+                  type: "assistant_delta",
+                  attemptId: request.attemptId,
+                  text: safeChunk,
+                  timestamp: ts,
+                });
+              }
             }
             break;
           }
           case "tool_execution_start": {
+            flushDeltaRedactor(ts);
             toolStartTimes.set(event.toolCallId, Date.now());
             emit({
               type: "tool_started",
@@ -376,6 +392,7 @@ export class PiCodingSession implements CodingSession {
             break;
           }
           case "tool_execution_end": {
+            flushDeltaRedactor(ts);
             const startedAt = toolStartTimes.get(event.toolCallId) ?? Date.now();
             toolStartTimes.delete(event.toolCallId);
             emit({
@@ -393,6 +410,7 @@ export class PiCodingSession implements CodingSession {
             break;
           }
           case "agent_settled": {
+            flushDeltaRedactor(ts);
             agentSettledFired = true;
             agentSettledAborted = event.aborted;
             resolveAgentSettled();
@@ -432,6 +450,8 @@ export class PiCodingSession implements CodingSession {
         }
       } catch (err) {
         runError = redactSecrets(err instanceof Error ? err.message : String(err), secretValues);
+      } finally {
+        flushDeltaRedactor(new Date().toISOString());
       }
 
       const afterStats = session.getSessionStats();

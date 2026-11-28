@@ -386,7 +386,7 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.submitAgentTurn, (_ev, rawReq) => {
     const req = SubmitAgentTurnRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 660_000);
+    return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 1_860_000);
   });
 
   handle(IPC_CHANNELS.generateAndAdoptAsset, (_ev, rawReq) => {
