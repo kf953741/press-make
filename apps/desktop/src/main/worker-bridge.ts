@@ -221,7 +221,7 @@ export class StudioWorkerBridge {
           });
           void this.opts.aiRuntime
             .runAgentTurn(
-              msg.params,
+              { ...msg.params, ...(msg.turnToken ? { turnToken: msg.turnToken } : {}) },
               (ev) => {
                 this.safePost({ type: "agent_event", runId: msg.runId, event: ev });
               },
@@ -342,15 +342,26 @@ export class StudioWorkerBridge {
       "updateLockedRules",
     ]);
     const id = randomUUID();
+    const isTurnMethod = TURN_METHODS.has(method);
+    const suppliedTurnToken =
+      params && typeof params === "object" && "turnToken" in params && typeof (params as { turnToken?: unknown }).turnToken === "string"
+        ? (params as { turnToken: string }).turnToken
+        : undefined;
+    const effectiveTurnToken = isTurnMethod ? (suppliedTurnToken ?? id) : undefined;
+    const outboundParams =
+      isTurnMethod && params && typeof params === "object" && !suppliedTurnToken
+        ? { ...(params as Record<string, unknown>), turnToken: effectiveTurnToken }
+        : params;
+
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
-        // On turn RPC timeout, ONLY abort playtests/agents/images scoped to this exact RPC request `id`
-        // so an unrelated subsequent turn can NEVER be cancelled by a stale timeout!
-        if (TURN_METHODS.has(method)) {
+        // On turn RPC timeout, abort playtests/agents/images scoped to the EXACT unified `effectiveTurnToken`!
+        if (isTurnMethod && effectiveTurnToken) {
+          this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
           for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns]) {
             for (const [, entry] of map) {
-              if (entry.turnToken === id) {
+              if (entry.turnToken === effectiveTurnToken) {
                 entry.ac.abort();
               }
             }
@@ -360,7 +371,7 @@ export class StudioWorkerBridge {
               type: "rpc_request",
               id: `timeout-cancel-${randomUUID()}`,
               method: "cancelActiveTurn",
-              params: { turnToken: id },
+              params: { turnToken: effectiveTurnToken },
             });
           }
         }
@@ -370,15 +381,17 @@ export class StudioWorkerBridge {
       this.pendingRpc.set(id, {
         resolve: (val) => {
           clearTimeout(timer);
+          if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
           resolve(val as T);
         },
         reject: (err) => {
           clearTimeout(timer);
+          if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
           reject(err);
         },
       });
 
-      this.post({ type: "rpc_request", id, method, params });
+      this.post({ type: "rpc_request", id, method, params: outboundParams });
     });
   }
 

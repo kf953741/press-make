@@ -103,6 +103,7 @@ const state = {
   lastRollbackBadge: "",
   activeTurnPhase: null as string | null,
   activeTurnToken: null as string | null,
+  activeTurnCancelledLocally: false,
   liveStreamText: "",
   liveStreamSteps: [] as string[],
   isBootstrapping: false,
@@ -2179,8 +2180,10 @@ async function runAiAgentTurn(
   }
 
   const turnToken = makeTurnToken("ai");
+  const origSessionId = snap.projectSessionId;
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
+  state.activeTurnCancelledLocally = false;
   state.activeTurnPhase = "思考与修改代码";
   state.liveStreamText = "";
   state.liveStreamSteps = ["准备隔离候选环境"];
@@ -2192,6 +2195,15 @@ async function runAiAgentTurn(
   try {
     // Capture current stage screenshot so multimodal models & Codex can visually inspect the game!
     const screenshot = hasUsableStageBox() ? await captureStageFreezeUrl().catch(() => null) : null;
+    // If the user clicked Cancel or switched projects while capturing screenshot, abort BEFORE submitting!
+    if (
+      state.activeTurnCancelledLocally ||
+      state.activeTurnToken !== turnToken ||
+      state.snapshot?.projectSessionId !== origSessionId
+    ) {
+      addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。");
+      return;
+    }
     const res = await desktop.submitAgentTurn({
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
@@ -2205,8 +2217,14 @@ async function runAiAgentTurn(
       turnToken,
     });
 
+    if (state.snapshot?.projectSessionId !== origSessionId) {
+      return;
+    }
     await refreshSnapshot();
-    syncDraftFromSnapshot();
+    // ONLY reset unsaved tuning slider drafts when a new revision actually committed!
+    if (res.committed && res.revision) {
+      syncDraftFromSnapshot();
+    }
     renderTuningPanel();
     renderAssetsPanel();
     renderVersionPopover();
@@ -2244,10 +2262,16 @@ async function runAiAgentTurn(
         },
       });
     } else if (res.errorCode === "CANCELLED" || res.errorCode === "TURN_CANCELLED") {
-      addNote("agent", "已取消本轮 AI 修改，当前可玩版本未受影响。");
+      addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。");
     } else {
-      addNote("agent", `本轮修改未通过试玩检查，已安全保留当前可玩版本：${res.errorMessage ?? "未知错误"}`, {
-        subtext: "你可以补充细节再试一次，或点击左下角切换引擎/模型。",
+      const errText = res.errorMessage ?? "未知错误";
+      const isPlaytestFailure =
+        res.errorCode === "PLAYTEST_FAILED" || /playtest|assertion/i.test(errText);
+      const heading = isPlaytestFailure
+        ? `本轮修改未通过试玩检查，已安全保留当前可玩版本：${errText}`
+        : `本轮 AI 修改未能完成，已安全保留当前可玩版本：${errText}`;
+      addNote("agent", heading, {
+        subtext: "你可以补充细节再试一次，或点击左下角调整模型与推理力度。",
       });
     }
   } catch (err) {
@@ -2257,11 +2281,14 @@ async function runAiAgentTurn(
       onAction: () => void openAiSettingsModal(),
     });
   } finally {
-    state.isMutatingTurn = false;
-    state.activeTurnToken = null;
-    state.activeTurnPhase = null;
-    state.liveStreamText = "";
-    state.liveStreamSteps = [];
+    if (state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnCancelledLocally = false;
+      state.activeTurnPhase = null;
+      state.liveStreamText = "";
+      state.liveStreamSteps = [];
+    }
     updateStatusChrome();
     renderTuningPanel();
     renderAssetsPanel();
@@ -2746,14 +2773,19 @@ function wireEvents(): void {
     const presetId = dom.selByokPreset.value as ByokPresetId;
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
+    const isCustom = presetId === "custom-openai";
     dom.byokTestStatus.textContent = "正在测试连接…";
     try {
       const res = await desktop.testByokConnection({
         presetId,
         providerId,
         modelId: dom.inpByokModel.value.trim() || preset?.defaultModelId || "gpt-4.1",
-        ...(dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
-        ...(dom.selByokProtocol.value ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol } : {}),
+        ...(isCustom && dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
+        ...(isCustom && dom.selByokProtocol.value
+          ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol }
+          : preset?.defaultApiProtocol
+            ? { apiProtocol: preset.defaultApiProtocol }
+            : {}),
       });
       dom.byokTestStatus.textContent = res.ok
         ? `连接成功（${res.latencyMs}ms）`
@@ -2779,14 +2811,19 @@ function wireEvents(): void {
     const presetId = dom.selByokPreset.value as ByokPresetId;
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
+    const isCustom = presetId === "custom-openai";
     const nextSettings: AiSettings = {
       activeEngine: state.aiModalTab,
       byok: {
         presetId,
         providerId,
         modelId: dom.inpByokModel.value.trim() || preset?.defaultModelId || "gpt-4.1",
-        ...(dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
-        ...(dom.selByokProtocol.value ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol } : {}),
+        ...(isCustom && dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
+        ...(isCustom && dom.selByokProtocol.value
+          ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol }
+          : preset?.defaultApiProtocol
+            ? { apiProtocol: preset.defaultApiProtocol }
+            : {}),
       },
       codex: {
         enabled: state.aiModalTab === "codex-cli" ? true : dom.chkCodexEnabled.checked,
@@ -2870,6 +2907,7 @@ function wireEvents(): void {
   dom.btnExportZip.addEventListener("click", () => void handleExportZip());
 
   dom.btnCancelTurn.addEventListener("click", () => {
+    state.activeTurnCancelledLocally = true;
     const snap = state.snapshot;
     if (!snap) return;
     void desktop

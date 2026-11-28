@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { CodexDiscoveryStatus, CodexModelInfo } from "@pressmake/protocol";
 import {
+  augmentPosixCodexPath,
   buildCodexChildEnv,
   probeCodexLoginStatus,
   resolveCodexBinary,
@@ -51,6 +52,44 @@ export function requireCodexPermissionProfile(
   }
 }
 
+export function requireCodexIsolatedWorkspaceSandbox(
+  response: {
+    activePermissionProfile?: { id?: string } | null;
+    sandbox?: {
+      type?: string;
+      writableRoots?: unknown[];
+      networkAccess?: boolean;
+      excludeTmpdirEnvVar?: boolean;
+      excludeSlashTmp?: boolean;
+    } | null;
+  },
+  expectedProfile: string,
+): void {
+  requireCodexPermissionProfile(
+    { ...(response.activePermissionProfile ? { activePermissionProfile: response.activePermissionProfile } : {}) },
+    expectedProfile,
+  );
+  const sb = response.sandbox;
+  if (!sb || sb.type !== "workspaceWrite") {
+    throw new CodexCompatibilityError(
+      `Codex did not activate workspaceWrite sandbox (got "${sb?.type ?? "none"}").`,
+    );
+  }
+  if (sb.networkAccess !== false) {
+    throw new CodexCompatibilityError("Codex workspace sandbox unexpectedly enabled network access.");
+  }
+  if (sb.excludeTmpdirEnvVar !== true || sb.excludeSlashTmp !== true) {
+    throw new CodexCompatibilityError(
+      "Codex workspace sandbox did not exclude shared temporary directories (/tmp / $TMPDIR).",
+    );
+  }
+  if (Array.isArray(sb.writableRoots) && sb.writableRoots.length > 0) {
+    throw new CodexCompatibilityError(
+      `Codex workspace sandbox exposed unexpected extra writableRoots (${sb.writableRoots.length}).`,
+    );
+  }
+}
+
 export class CodexAppServer {
   private readonly child: ChildProcessWithoutNullStreams;
   private nextId = 1;
@@ -61,6 +100,7 @@ export class CodexAppServer {
   private stdoutBuffer = "";
   private stderrTail = "";
   private closed = false;
+  private stopPromise: Promise<void> | null = null;
 
   constructor(
     binaryPath: string,
@@ -71,9 +111,19 @@ export class CodexAppServer {
   ) {
     const cmd = spawnSpec?.command ?? binaryPath;
     const args = spawnSpec?.args ?? ["app-server"];
+    const spawnEnv =
+      !spawnSpec && process.platform !== "win32" && binaryPath
+        ? {
+            ...env,
+            PATH: augmentPosixCodexPath(env.PATH ?? "", {
+              home: env.HOME || os.homedir(),
+              extraDirs: [path.dirname(binaryPath)],
+            }),
+          }
+        : env;
     this.child = spawn(cmd, args, {
       cwd,
-      env,
+      env: spawnEnv,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -242,52 +292,61 @@ export class CodexAppServer {
     });
   }
 
-  async stop(): Promise<void> {
-    if (this.closed) return;
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
     this.closed = true;
-    for (const [, waiter] of this.pending) {
-      clearTimeout(waiter.timer);
-      waiter.reject(new Error("Codex app-server stopped"));
-    }
-    this.pending.clear();
-    try {
-      this.child.stdin.end();
-    } catch {
-      // ignore
-    }
-    const pid = this.child.pid;
-    const waitExit = new Promise<void>((resolve) => {
-      if (this.child.exitCode !== null || this.child.killed) {
-        resolve();
-        return;
+    this.stopPromise = (async () => {
+      for (const [, waiter] of this.pending) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error("Codex app-server stopped"));
       }
-      const timer = setTimeout(resolve, 1_200);
-      this.child.once("close", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-    try {
-      if (process.platform !== "win32" && pid) {
-        process.kill(-pid, "SIGTERM");
-      } else {
-        this.child.kill("SIGTERM");
+      this.pending.clear();
+      try {
+        this.child.stdin.end();
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
-    }
-    await waitExit;
-    if (this.child.exitCode === null) {
+      const pid = this.child.pid;
+      const waitForClose = (timeoutMs: number) =>
+        new Promise<boolean>((resolve) => {
+          if (this.child.exitCode !== null || this.child.signalCode !== null) {
+            resolve(true);
+            return;
+          }
+          const onClose = () => {
+            clearTimeout(timer);
+            resolve(true);
+          };
+          const timer = setTimeout(() => {
+            this.child.off("close", onClose);
+            resolve(false);
+          }, timeoutMs);
+          this.child.once("close", onClose);
+        });
       try {
         if (process.platform !== "win32" && pid) {
-          process.kill(-pid, "SIGKILL");
+          process.kill(-pid, "SIGTERM");
         } else {
-          this.child.kill("SIGKILL");
+          this.child.kill("SIGTERM");
         }
       } catch {
         // ignore
       }
-    }
+      const exitedGracefully = await waitForClose(1_200);
+      if (!exitedGracefully && this.child.exitCode === null && this.child.signalCode === null) {
+        try {
+          if (process.platform !== "win32" && pid) {
+            process.kill(-pid, "SIGKILL");
+          } else {
+            this.child.kill("SIGKILL");
+          }
+        } catch {
+          // ignore
+        }
+        await waitForClose(1_000);
+      }
+    })();
+    return this.stopPromise;
   }
 }
 
@@ -414,13 +473,33 @@ export async function probeCodexStatus(opts?: {
     const [models, accountRes] = await Promise.all([
       listCodexModels(server, 15_000).catch(() => [] as CodexModelInfo[]),
       server
-        .request<{ account?: { email?: unknown } | null }>("account/read", {}, 10_000)
+        .request<{
+          account?: {
+            email?: unknown;
+            id?: unknown;
+            planType?: unknown;
+            authMode?: unknown;
+            type?: unknown;
+          } | null;
+        }>("account/read", {}, 10_000)
         .catch(() => null),
     ]);
 
-    const email =
-      typeof accountRes?.account?.email === "string" ? accountRes.account.email : null;
-    const signedIn = login.status === "signed-in" || Boolean(email) || models.length > 0;
+    const acct = accountRes?.account ?? null;
+    const email = typeof acct?.email === "string" && acct.email.trim() ? acct.email.trim() : null;
+    const hasVerifiedAccount = Boolean(
+      acct &&
+        (email ||
+          (typeof acct.id === "string" && acct.id.trim()) ||
+          (typeof acct.planType === "string" && acct.planType.trim()) ||
+          (typeof acct.authMode === "string" && acct.authMode.trim()) ||
+          (typeof acct.type === "string" && acct.type.trim())),
+    );
+    // NEVER infer signed-in state from `models.length > 0` (blank CODEX_HOME still returns catalog models!)
+    const signedIn =
+      login.status === "signed-out"
+        ? false
+        : login.status === "signed-in" || hasVerifiedAccount;
     const diagnostic = !signedIn
       ? "检测到 Codex CLI，但尚未登录；请在终端运行 `codex login` 登录后点击重新检测。"
       : null;
@@ -435,7 +514,7 @@ export async function probeCodexStatus(opts?: {
       signedIn,
       accountEmail: email,
       models,
-      imageGenerationAvailable: signedIn,
+      imageGenerationAvailable: signedIn && login.billing !== "api-key",
       diagnostic,
       checkedAt,
     };

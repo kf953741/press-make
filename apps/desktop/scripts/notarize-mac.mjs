@@ -1,53 +1,133 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
+function scrubSecrets(text, secrets) {
+  let out = String(text ?? "");
+  for (const s of secrets) {
+    if (s && s.length >= 4) {
+      out = out.split(s).join("[REDACTED_SECRET]");
+    }
+  }
+  return out;
+}
 
 /**
- * Env-gated macOS notarization hook for `electron-builder` (`afterSign`).
- * - No-ops cleanly in unsigned local / daily CI builds when Apple notarization credentials are absent.
- * - When `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` are set, zips the signed
- *   `.app`, submits via `xcrun notarytool submit --wait`, and staples the ticket via `xcrun stapler`.
+ * Runs a subprocess via `spawn` (NEVER `execFile`, which embeds raw argv `--password` into `err.cmd` / `err.message`)
+ * and scrubs all secrets from stderr/stdout before throwing a sanitized Error on non-zero exit.
+ */
+function runRedactedCommand(command, args, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 180_000;
+  const secrets = opts.secrets ?? [];
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      reject(new Error(`[notarize] ${command} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      stdout = (stdout + chunk).slice(-8000);
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-8000);
+    });
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(new Error(`[notarize] Failed to launch ${command}: ${scrubSecrets(err.message, secrets)}`));
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ stdout: scrubSecrets(stdout, secrets), stderr: scrubSecrets(stderr, secrets) });
+        return;
+      }
+      const tail = scrubSecrets(`${stderr}\n${stdout}`.trim().slice(-600), secrets);
+      const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+      reject(
+        new Error(
+          `[notarize] ${command} failed (${reason})${tail ? `: ${tail}` : ""}`,
+        ),
+      );
+    });
+  });
+}
+
+/**
+ * Single authoritative env-gated macOS notarization hook for `electron-builder` (`afterSign`).
+ * (`mac.notarize: false` is set in `electron-builder.yml` so electron-builder never runs a duplicate pass.)
+ *
+ * Preferred credential path (zero secrets in argv):
+ *   - `APPLE_NOTARY_KEYCHAIN_PROFILE` (stored via `xcrun notarytool store-credentials`)
+ * Fallback credential path (for CI environments without pre-stored Keychain profile):
+ *   - `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID` (strictly redacted on failure; never exposed in Error.cmd/Error.message)
  */
 export default async function notarizeMacApp(context) {
   if (context.electronPlatformName !== "darwin") return;
 
+  const keychainProfile = process.env.APPLE_NOTARY_KEYCHAIN_PROFILE?.trim();
   const appleId = process.env.APPLE_ID?.trim();
   const password = process.env.APPLE_APP_SPECIFIC_PASSWORD?.trim();
   const teamId = process.env.APPLE_TEAM_ID?.trim();
-  if (!appleId || !password || !teamId) {
-    console.log("[notarize] Skipping macOS notarization (APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID not set)");
+
+  if (!keychainProfile && (!appleId || !password || !teamId)) {
+    console.log(
+      "[notarize] Skipping macOS notarization (APPLE_NOTARY_KEYCHAIN_PROFILE or APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID not set)",
+    );
     return;
   }
 
+  const secrets = [password, appleId].filter(Boolean);
   const appName = context.packager.appInfo.productFilename;
   const appPath = path.join(context.appOutDir, `${appName}.app`);
   const tmpZip = path.join(os.tmpdir(), `${appName}-${Date.now()}.notarize.zip`);
   try {
     console.log(`[notarize] Archiving ${appPath} for Apple notarization...`);
-    await execFileAsync("ditto", ["-c", "-k", "--keepParent", appPath, tmpZip], { timeout: 180_000 });
-    console.log(`[notarize] Submitting to Apple notarytool (team=${teamId})...`);
-    await execFileAsync(
-      "xcrun",
-      [
-        "notarytool",
-        "submit",
-        tmpZip,
-        "--apple-id",
-        appleId,
-        "--password",
-        password,
-        "--team-id",
-        teamId,
-        "--wait",
-      ],
-      { timeout: 900_000 },
+    await runRedactedCommand("ditto", ["-c", "-k", "--keepParent", appPath, tmpZip], {
+      timeoutMs: 180_000,
+      secrets,
+    });
+    const notaryArgs = keychainProfile
+      ? ["notarytool", "submit", tmpZip, "--keychain-profile", keychainProfile, "--wait"]
+      : [
+          "notarytool",
+          "submit",
+          tmpZip,
+          "--apple-id",
+          appleId,
+          "--password",
+          password,
+          "--team-id",
+          teamId,
+          "--wait",
+        ];
+    console.log(
+      keychainProfile
+        ? `[notarize] Submitting to Apple notarytool (keychain-profile=${keychainProfile})...`
+        : `[notarize] Submitting to Apple notarytool (team=${teamId})...`,
     );
+    await runRedactedCommand("xcrun", notaryArgs, {
+      timeoutMs: 900_000,
+      secrets,
+    });
     console.log(`[notarize] Stapling ticket to ${appPath}...`);
-    await execFileAsync("xcrun", ["stapler", "staple", appPath], { timeout: 120_000 });
+    await runRedactedCommand("xcrun", ["stapler", "staple", appPath], {
+      timeoutMs: 120_000,
+      secrets,
+    });
     console.log("[notarize] macOS notarization & stapling succeeded.");
   } finally {
     await rm(tmpZip, { force: true }).catch(() => {});

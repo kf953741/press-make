@@ -382,17 +382,27 @@ export async function importLocalCandidateAsset(params: {
   slotId: string;
   bytes: Uint8Array;
   idempotencyKey?: string;
+  provenanceSource?: {
+    providerAccountId?: string;
+    provider: string;
+    model: string;
+  };
   ledger: LocalLedger;
   store: LocalCasStore;
 }): Promise<AssetCandidate> {
   const probed = probeImageBytes(params.bytes);
   const contentHash = sha256Hex(params.bytes);
+  const provider = params.provenanceSource?.provider ?? "local-import";
+  const model = params.provenanceSource?.model ?? "user-upload";
+  const providerAccountId = params.provenanceSource?.providerAccountId ?? "local-user";
   const idempotencyKey =
-    params.idempotencyKey ?? `local-import:${params.slotId}:${contentHash.slice(0, 16)}`;
+    params.idempotencyKey ?? `${provider}:${params.slotId}:${contentHash.slice(0, 16)}`;
   const requestFingerprint = computeCanonicalFingerprint({
     projectId: params.projectId,
     slotId: params.slotId,
-    kind: "local-import",
+    kind: provider === "local-import" ? "local-import" : "inline-generated",
+    provider,
+    model,
     contentHash,
     mediaType: probed.mediaType,
     width: probed.width,
@@ -402,11 +412,11 @@ export async function importLocalCandidateAsset(params: {
   const claimed = params.ledger.claimAssetCandidateSubmission({
     projectId: params.projectId,
     slotId: params.slotId,
-    providerAccountId: "local-user",
+    providerAccountId,
     idempotencyKey,
     requestFingerprint,
-    provider: "local-import",
-    model: "user-upload",
+    provider,
+    model,
     allowResubmit: true,
   });
 

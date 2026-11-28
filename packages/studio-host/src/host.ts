@@ -20,6 +20,8 @@ import {
   type TurnCommandKind,
 } from "@pressmake/protocol";
 import {
+  CommandPayloadMismatchError,
+  LedgerConflictError,
   TurnOrchestrator,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
@@ -33,6 +35,7 @@ import {
   type ProjectSyncState,
   type TurnExecutionResult,
 } from "@pressmake/core";
+import { sha256Hex } from "@pressmake/protocol/node";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   startSealedArtifactServer,
@@ -248,6 +251,10 @@ export class StudioHost {
   } | null = null;
   private bootstrapPromise: Promise<TurnExecutionResult> | null = null;
   private lifecycleChain: Promise<void> | null = null;
+  private readonly verifiedInlineImages = new Map<
+    string,
+    { provider: string; model: string; prompt?: string }
+  >();
   private previewChain: Promise<void> = Promise.resolve();
   private previewGeneration = 0;
 
@@ -1160,7 +1167,7 @@ export class StudioHost {
         skillPaths: [ctx.engine.skillsDir()],
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
       });
-      return this.runOrchestratedTurn({
+      const res = await this.runOrchestratedTurn({
         ctx,
         kind: "edit",
         turnToken,
@@ -1168,7 +1175,7 @@ export class StudioHost {
         sessionOverride: session,
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
         ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
-        maxAiRepairRounds: req.maxAiRepairRounds ?? 2,
+        maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
         command: {
           commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
           projectId: ctx.project.projectId,
@@ -1182,6 +1189,22 @@ export class StudioHost {
           expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
         },
       });
+      if (res.generatedImages?.length) {
+        for (const img of res.generatedImages) {
+          const clean = img.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
+          const hash = sha256Hex(Buffer.from(clean, "base64"));
+          this.verifiedInlineImages.set(hash, {
+            provider: img.source === "codex-inline" ? "codex-cli" : "ai-inline",
+            model: img.source === "codex-inline" ? "codex-image" : "inline-image",
+            ...(img.prompt ? { prompt: img.prompt } : {}),
+          });
+          if (this.verifiedInlineImages.size > 64) {
+            const first = this.verifiedInlineImages.keys().next().value;
+            if (first) this.verifiedInlineImages.delete(first);
+          }
+        }
+      }
+      return res;
     });
   }
 
@@ -1214,61 +1237,128 @@ export class StudioHost {
       }
       signal.throwIfAborted();
 
-      const references: Array<{
-        role: "style-reference" | "concept-mockup" | "character-sheet" | "edit-source";
-        mediaType: "image/png" | "image/jpeg" | "image/webp";
-        bytesBase64: string;
-      }> = [];
-      if (req.referenceImageBase64) {
-        const clean = req.referenceImageBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
-        const buf = Buffer.from(clean, "base64");
-        const probed = probeImageBytes(buf);
-        references.push({ role: "edit-source", mediaType: probed.mediaType, bytesBase64: clean });
-      } else if (req.useCurrentSlotAsReference) {
-        const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-        const slot = meta.assetsManifest?.slots.find((s) => s.slotId === req.slotId);
-        if (slot?.adoptedPath) {
+      const explicitRefClean = req.referenceImageBase64
+        ? req.referenceImageBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "")
+        : null;
+      const explicitRefHash = explicitRefClean ? sha256Hex(Buffer.from(explicitRefClean, "base64")) : null;
+      const logicalFingerprint = sha256Hex(
+        JSON.stringify({
+          projectId: ctx.project.projectId,
+          slotId: req.slotId,
+          prompt: req.prompt,
+          useCurrentSlotAsReference: req.useCurrentSlotAsReference,
+          explicitRefHash,
+        }),
+      );
+
+      // 1. Check persisted idempotent operation record BEFORE calling external provider or re-reading mutated slot!
+      const existingOp = ctx.ledger.getAssetGenerationOp(
+        ctx.project.projectId,
+        handle.providerAccountId,
+        idempotencyKey,
+      );
+      if (existingOp) {
+        if (existingOp.logicalFingerprint !== logicalFingerprint) {
+          throw new CommandPayloadMismatchError(
+            `Asset generation idempotencyKey "${idempotencyKey}" already registered with different payload fingerprint`,
+          );
+        }
+        if (existingOp.completedResultJson && existingOp.candidateId) {
+          candidateId = existingOp.candidateId;
+          return JSON.parse(existingOp.completedResultJson) as TurnExecutionResult;
+        }
+      }
+
+      // 2. Pre-validate CAS version, expected revision, and target slot BEFORE invoking any billed provider!
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      if (
+        latestProj.pointers.previewRev !== req.expectedRevision ||
+        latestProj.pointers.casVersion !== req.expectedCasVersion
+      ) {
+        throw new LedgerConflictError(
+          `Stale revision/CAS before asset generation (expected rev=${req.expectedRevision}/cas=${req.expectedCasVersion}, current rev=${String(latestProj.pointers.previewRev)}/cas=${latestProj.pointers.casVersion})`,
+        );
+      }
+      const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+      const slot = meta.assetsManifest?.slots.find((s) => s.slotId === req.slotId);
+      if (!slot) {
+        throw new Error(`Unknown asset slot "${req.slotId}" in src/assets.manifest.json`);
+      }
+
+      // 3. Reuse existing ready candidate if already generated for this idempotencyKey, else generate once!
+      let candidate =
+        existingOp?.candidateId ? ctx.ledger.getAssetCandidate(existingOp.candidateId) : null;
+      if (!candidate || candidate.status !== "ready") {
+        const references: Array<{
+          role: "style-reference" | "concept-mockup" | "character-sheet" | "edit-source";
+          mediaType: "image/png" | "image/jpeg" | "image/webp";
+          bytesBase64: string;
+        }> = [];
+        let referenceDigest: string | null = existingOp?.referenceDigest ?? null;
+        if (explicitRefClean) {
+          const buf = Buffer.from(explicitRefClean, "base64");
+          const probed = probeImageBytes(buf);
+          referenceDigest = explicitRefHash;
+          references.push({ role: "edit-source", mediaType: probed.mediaType, bytesBase64: explicitRefClean });
+        } else if (req.useCurrentSlotAsReference && slot.adoptedPath) {
           const resolvedPath = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, slot.adoptedPath);
           const curBytes = await readFile(resolvedPath, { signal });
           const probed = probeImageBytes(curBytes);
+          referenceDigest = sha256Hex(curBytes);
           references.push({
             role: "edit-source",
             mediaType: probed.mediaType,
             bytesBase64: curBytes.toString("base64"),
           });
         }
-      }
 
-      const prevCandidate = ctx.ledger.getAssetCandidateByKey(
-        ctx.project.projectId,
-        handle.providerAccountId,
-        idempotencyKey,
-      );
-      const candidate = await generateCandidateAsset({
-        projectId: ctx.project.projectId,
-        provider: handle.provider,
-        modelName: handle.modelName,
-        request: {
-          slotId: req.slotId,
-          prompt: req.prompt,
-          aspectRatio: "1:1",
-          transparentBackground: true,
-          references,
+        ctx.ledger.upsertAssetGenerationOp({
+          projectId: ctx.project.projectId,
           providerAccountId: handle.providerAccountId,
           idempotencyKey,
-        },
-        ledger: ctx.ledger,
-        store: ctx.store,
-        signal,
-      });
-      signal.throwIfAborted();
+          logicalFingerprint,
+          slotId: req.slotId,
+          referenceDigest,
+          provider: handle.provider.id,
+          model: handle.modelName,
+        });
+
+        candidate = await generateCandidateAsset({
+          projectId: ctx.project.projectId,
+          provider: handle.provider,
+          modelName: handle.modelName,
+          request: {
+            slotId: req.slotId,
+            prompt: req.prompt,
+            aspectRatio: "1:1",
+            transparentBackground: true,
+            references,
+            providerAccountId: handle.providerAccountId,
+            idempotencyKey,
+          },
+          ledger: ctx.ledger,
+          store: ctx.store,
+          signal,
+        });
+        signal.throwIfAborted();
+        if (candidate.status !== "ready") {
+          throw new Error(candidate.errorMessage ?? `Asset generation ended with status="${candidate.status}"`);
+        }
+        ctx.ledger.upsertAssetGenerationOp({
+          projectId: ctx.project.projectId,
+          providerAccountId: handle.providerAccountId,
+          idempotencyKey,
+          logicalFingerprint,
+          slotId: req.slotId,
+          candidateId: candidate.candidateId,
+          provider: handle.provider.id,
+          model: handle.modelName,
+          costUsd: candidate.costUsd ?? 0,
+        });
+      }
       candidateId = candidate.candidateId;
 
-      if (candidate.status !== "ready") {
-        throw new Error(candidate.errorMessage ?? `Asset generation ended with status="${candidate.status}"`);
-      }
-
-      const newlyGenerated = !prevCandidate || prevCandidate.status !== "ready";
       const res = await this.runOrchestratedTurn({
         ctx,
         kind: "adopt_asset",
@@ -1279,7 +1369,7 @@ export class StudioHost {
           projectId: ctx.project.projectId,
           expectedRevision: req.expectedRevision,
           expectedCasVersion: req.expectedCasVersion,
-          workerEpoch: proj.pointers.workerEpoch,
+          workerEpoch: latestProj.pointers.workerEpoch,
           kind: "adopt_asset",
           adoptAsset: {
             slotId: req.slotId,
@@ -1290,8 +1380,13 @@ export class StudioHost {
         },
       });
 
-      // Record image cost bound to the real SQLite attempt_id once when newly generated (never on idempotent reuse!)
-      if (newlyGenerated) {
+      // Record image cost bound to the real SQLite attempt_id exactly once
+      const opAfter = ctx.ledger.getAssetGenerationOp(
+        ctx.project.projectId,
+        handle.providerAccountId,
+        idempotencyKey,
+      );
+      if (!opAfter?.costRecorded) {
         ctx.ledger.recordCost({
           entryId: randomUUID(),
           projectId: ctx.project.projectId,
@@ -1306,6 +1401,19 @@ export class StudioHost {
           createdAt: new Date().toISOString(),
         });
       }
+      ctx.ledger.upsertAssetGenerationOp({
+        projectId: ctx.project.projectId,
+        providerAccountId: handle.providerAccountId,
+        idempotencyKey,
+        logicalFingerprint,
+        slotId: req.slotId,
+        candidateId: candidate.candidateId,
+        provider: handle.provider.id,
+        model: handle.modelName,
+        costUsd: candidate.costUsd ?? 0,
+        costRecorded: true,
+        ...(res.committed ? { completedResultJson: JSON.stringify(res) } : {}),
+      });
 
       return res;
     });
@@ -1336,10 +1444,16 @@ export class StudioHost {
         throw new Error(`Generated image size (${bytes.length}B) outside allowed 1B..${MAX_LOCAL_IMPORT_BYTES}B`);
       }
       signal.throwIfAborted();
+      const verified = this.verifiedInlineImages.get(sha256Hex(bytes));
       const candidate = await importLocalCandidateAsset({
         projectId: ctx.project.projectId,
         slotId: req.slotId,
         bytes,
+        provenanceSource: {
+          providerAccountId: "codex-inline",
+          provider: verified?.provider ?? "codex-cli",
+          model: verified?.model ?? "codex-image",
+        },
         ledger: ctx.ledger,
         store: ctx.store,
       });
@@ -1430,7 +1544,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: ruleUpdaterSession,
-        authorizedRuleChangeIds: baselineIds,
+        authorizedRuleChangeIds: [...new Set([...baselineIds, ...req.lockedRules.map((r) => r.id)])],
         maxAiRepairRounds: 0,
         command: {
           commandId: `studio-rules-${randomUUID().slice(0, 8)}`,

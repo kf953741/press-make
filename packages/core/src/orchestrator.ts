@@ -389,7 +389,7 @@ export class TurnOrchestrator {
 
         const maxAiRepairRounds =
           command.kind === "create" || command.kind === "edit"
-            ? Math.max(0, Math.min(3, Math.trunc(options?.maxAiRepairRounds ?? 0)))
+            ? Math.max(0, Math.min(2, Math.trunc(options?.maxAiRepairRounds ?? 0)))
             : 0;
         let repairFeedback: AiRepairFeedback | undefined;
         let sourceRev!: string;
@@ -1012,6 +1012,7 @@ async function verifyDesignConstraintsPreserved(params: {
   }
 
   const authorized = new Set(params.authorizedRuleChangeIds ?? []);
+  const baselineById = new Map(params.baseline.lockedRules.map((r) => [r.id, r]));
   const candidateById = new Map(candidate.lockedRules.map((r) => [r.id, r]));
   const violatedIds: string[] = [];
   const messages: string[] = [];
@@ -1036,8 +1037,18 @@ async function verifyDesignConstraintsPreserved(params: {
     }
   }
 
+  // Also forbid AI from silently adding unauthorized locked rules!
+  for (const candRule of candidate.lockedRules) {
+    if (baselineById.has(candRule.id)) continue;
+    if (authorized.has(candRule.id)) continue;
+    violatedIds.push(candRule.id);
+    messages.push(
+      `Locked rule "${candRule.id}" ("${candRule.statement}") was added without explicit user authorization`,
+    );
+  }
+
   if (violatedIds.length > 0) {
-    throw new LockedRuleViolationError(messages.join("; "), violatedIds);
+    throw new LockedRuleViolationError(messages.join("; "), [...new Set(violatedIds)]);
   }
 }
 

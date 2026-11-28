@@ -28,6 +28,7 @@ import {
   type SessionSnapshot,
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime } from "./byok-presets.js";
+import { redactSecrets, redactSessionSnapshot } from "./redact.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
 const MAX_STAGE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -160,12 +161,15 @@ export class PiCodingSession implements CodingSession {
   private activeSession: AgentSession | null = null;
 
   private resolvedModel: Model<Api> | null = null;
+  private pendingCrossEngineHandoff: string | null = null;
 
   constructor(private readonly options: PiCodingSessionOptions) {
-    this.sessionManager =
-      options.initialSnapshot && options.initialSnapshot.adapterKind === "pi-sdk"
-        ? buildSessionManagerFromSnapshot(options.cwd, options.initialSnapshot)
-        : SessionManager.inMemory(options.cwd);
+    if (options.initialSnapshot && options.initialSnapshot.adapterKind === "pi-sdk") {
+      this.sessionManager = buildSessionManagerFromSnapshot(options.cwd, options.initialSnapshot);
+    } else {
+      this.sessionManager = SessionManager.inMemory(options.cwd);
+      this.pendingCrossEngineHandoff = extractExternalHandoffPrefix(options.initialSnapshot);
+    }
   }
 
   /** Exposed strictly for internal diagnostics & unit tests. */
@@ -342,17 +346,19 @@ export class PiCodingSession implements CodingSession {
       let streamedText = "";
       const baselineStats = session.getSessionStats();
 
+      const secretValues = [this.options.apiKey];
       unsubscribe = session.subscribe((event: AgentSessionEvent) => {
         const ts = new Date().toISOString();
         switch (event.type) {
           case "message_update": {
             const ame = event.assistantMessageEvent;
             if (ame.type === "text_delta" && ame.delta) {
-              streamedText += ame.delta;
+              const safeDelta = redactSecrets(ame.delta, secretValues);
+              streamedText += safeDelta;
               emit({
                 type: "assistant_delta",
                 attemptId: request.attemptId,
-                text: ame.delta,
+                text: safeDelta,
                 timestamp: ts,
               });
             }
@@ -379,7 +385,9 @@ export class PiCodingSession implements CodingSession {
               toolName: event.toolName,
               ok: !event.isError,
               durationMs: Math.max(0, Date.now() - startedAt),
-              ...(event.isError ? { errorMessage: extractErrorText(event.result) } : {}),
+              ...(event.isError
+                ? { errorMessage: redactSecrets(extractErrorText(event.result), secretValues) }
+                : {}),
               timestamp: ts,
             });
             break;
@@ -401,14 +409,18 @@ export class PiCodingSession implements CodingSession {
       const stageImage =
         model.input?.includes("image") ? parseStageScreenshotImage(request.stageScreenshotDataUrl) : null;
 
+      const effectivePrompt = this.pendingCrossEngineHandoff
+        ? `${this.pendingCrossEngineHandoff}${request.userPrompt}`
+        : request.userPrompt;
       try {
-        await session.prompt(request.userPrompt, {
+        await session.prompt(effectivePrompt, {
           expandPromptTemplates: false,
           ...(stageImage ? { images: [stageImage] } : {}),
           preflightResult: (disposition) => {
             preflightDisposition = disposition;
           },
         });
+        this.pendingCrossEngineHandoff = null;
 
         if (preflightDisposition === "started") {
           if (!agentSettledFired) {
@@ -419,13 +431,16 @@ export class PiCodingSession implements CodingSession {
           await session.waitForIdle();
         }
       } catch (err) {
-        runError = err instanceof Error ? err.message : String(err);
+        runError = redactSecrets(err instanceof Error ? err.message : String(err), secretValues);
       }
 
       const afterStats = session.getSessionStats();
       const lastAssistant = findLastAssistantMessage(session.messages);
       if (!runError && lastAssistant?.stopReason === "error") {
-        runError = lastAssistant.errorMessage ?? "Assistant returned stopReason='error'";
+        runError = redactSecrets(
+          lastAssistant.errorMessage ?? "Assistant returned stopReason='error'",
+          secretValues,
+        );
       }
 
       const cancelled =
@@ -438,7 +453,7 @@ export class PiCodingSession implements CodingSession {
         runError = "Pi session prompt returned without observing authoritative agent_settled event";
       }
 
-      const finalText = extractAssistantText(lastAssistant) || streamedText;
+      const finalText = redactSecrets(extractAssistantText(lastAssistant) || streamedText, secretValues);
       const snapshot = await this.exportSnapshot();
 
       const disposition = cancelled
@@ -461,7 +476,7 @@ export class PiCodingSession implements CodingSession {
         provider: this.options.provider,
         modelId: this.options.modelId,
         snapshot,
-        ...(runError ? { errorMessage: runError } : {}),
+        ...(runError ? { errorMessage: redactSecrets(runError, secretValues) } : {}),
       };
     } finally {
       request.signal?.removeEventListener("abort", onAbortSignal);
@@ -504,7 +519,7 @@ export class PiCodingSession implements CodingSession {
     const entries: SessionEntry[] = this.sessionManager.getEntries();
     const activeLeafId = this.sessionManager.getLeafId();
 
-    return PiSessionSnapshotSchema.parse({
+    const rawSnap = PiSessionSnapshotSchema.parse({
       formatVersion: 1,
       adapterKind: "pi-sdk",
       provider: this.options.provider,
@@ -514,6 +529,7 @@ export class PiCodingSession implements CodingSession {
       activeLeafId,
       savedAt: new Date().toISOString(),
     });
+    return redactSessionSnapshot(rawSnap, [this.options.apiKey]);
   }
 
   async restore(snapshot: SessionSnapshot): Promise<void> {
@@ -526,10 +542,36 @@ export class PiCodingSession implements CodingSession {
     this.activeSession = null;
     if (snapshot.adapterKind === "pi-sdk") {
       this.sessionManager = buildSessionManagerFromSnapshot(this.options.cwd, snapshot);
+      this.pendingCrossEngineHandoff = null;
     } else {
-      // Clean migration when rolling back to a zero-key M1 mock snapshot or external CLI snapshot
+      // Preserve transcript continuity when switching from Codex CLI / external CLI snapshot -> Pi SDK!
       this.sessionManager = SessionManager.inMemory(this.options.cwd);
+      this.pendingCrossEngineHandoff = extractExternalHandoffPrefix(snapshot);
     }
+  }
+}
+
+function extractExternalHandoffPrefix(snapshot?: SessionSnapshot): string | null {
+  if (!snapshot || snapshot.adapterKind !== "codex-cli") return null;
+  try {
+    const parsed = JSON.parse(snapshot.payloadJson) as {
+      transcript?: Array<{ role?: string; text?: string }>;
+    };
+    const entries = Array.isArray(parsed.transcript)
+      ? parsed.transcript
+          .filter(
+            (e): e is { role: "user" | "assistant"; text: string } =>
+              Boolean(e && (e.role === "user" || e.role === "assistant") && typeof e.text === "string" && e.text.trim()),
+          )
+          .slice(-8)
+      : [];
+    if (entries.length === 0) return null;
+    const lines = entries.map(
+      (e) => `[${e.role === "user" ? "Creator" : "Assistant"}]: ${redactSecrets(e.text.slice(0, 400))}`,
+    );
+    return `Recent verified project conversation summary from previous engine (for continuity):\n${lines.join("\n")}\n\nCurrent creator request:\n`;
+  } catch {
+    return null;
   }
 }
 

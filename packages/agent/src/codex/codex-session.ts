@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
@@ -13,16 +13,22 @@ import {
   type RuntimeEvent,
   type SessionSnapshot,
 } from "@pressmake/protocol";
+import { redactSecrets } from "../redact.js";
 import {
   CodexAppServer,
   asRecord,
-  requireCodexPermissionProfile,
+  requireCodexIsolatedWorkspaceSandbox,
   type CodexSpawnSpec,
 } from "./app-server.js";
 import { buildCodexChildEnv, resolveCodexBinary } from "./discovery.js";
-import { readCodexImage } from "./images.js";
+import { MAX_CODEX_IMAGE_BYTES, readCodexImage } from "./images.js";
 
-const TURN_TIMEOUT_MS = 180_000;
+/** Idle/inactivity timeout: resets on every Codex stream/tool/progress notification so long edits + image gen never die mid-flight! */
+const IDLE_TIMEOUT_MS = 180_000;
+/** Hard safety ceiling for a single Codex turn (10 minutes). User can cancel anytime via AbortSignal. */
+const MAX_TURN_TIMEOUT_MS = 600_000;
+const MAX_INLINE_IMAGES_PER_TURN = 4;
+const SKIP_SYNC_NAMES = new Set([".pressmake", ".git", "node_modules"]);
 
 interface CodexTranscriptEntry {
   role: "user" | "assistant";
@@ -41,25 +47,86 @@ export interface CodexCodingSessionOptions {
   imageGenerationEnabled?: boolean;
   skillPaths?: string[];
   initialSnapshot?: SessionSnapshot;
+  /** Controlled non-/tmp base directory for isolated Codex candidate sandboxes (e.g. Electron userData/codex-work). */
+  sandboxBaseDir?: string;
+  /** Optional real project directory whose `.pressmake` metadata dir is explicitly denied in Codex permissions. */
+  projectDir?: string;
   env?: Record<string, string>;
   /** Internal test hook to run a fake JSON-RPC server process. */
   spawnSpec?: CodexSpawnSpec;
 }
 
-async function copyDirectoryWithoutSymlinks(srcDir: string, dstDir: string): Promise<void> {
+async function copyDirectoryWithoutSymlinks(
+  srcDir: string,
+  dstDir: string,
+  skipNames: ReadonlySet<string> = SKIP_SYNC_NAMES,
+): Promise<void> {
   await mkdir(dstDir, { recursive: true });
   const entries = await readdir(srcDir, { withFileTypes: true });
   for (const ent of entries) {
+    if (skipNames.has(ent.name)) continue;
     const src = path.join(srcDir, ent.name);
     const dst = path.join(dstDir, ent.name);
     const st = await lstat(src);
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
-      await copyDirectoryWithoutSymlinks(src, dst);
+      await copyDirectoryWithoutSymlinks(src, dst, skipNames);
     } else if (st.isFile()) {
       await cp(src, dst);
     }
   }
+}
+
+async function listRelativeRegularFiles(
+  rootDir: string,
+  relBase = "",
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  const curDir = relBase ? path.join(rootDir, relBase) : rootDir;
+  const entries = await readdir(curDir, { withFileTypes: true }).catch(() => []);
+  for (const ent of entries) {
+    if (SKIP_SYNC_NAMES.has(ent.name)) continue;
+    const rel = relBase ? path.join(relBase, ent.name) : ent.name;
+    const full = path.join(rootDir, rel);
+    const st = await lstat(full);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      for (const child of await listRelativeRegularFiles(rootDir, rel)) {
+        out.add(child);
+      }
+    } else if (st.isFile()) {
+      out.add(rel);
+    }
+  }
+  return out;
+}
+
+/** Syncs ONLY regular non-symlink source files back from Codex's isolated sandbox into the staging candidate dir. */
+async function syncIsolatedWorkspaceBack(isolatedDir: string, targetDir: string): Promise<void> {
+  const beforeFiles = await listRelativeRegularFiles(targetDir);
+  const afterFiles = await listRelativeRegularFiles(isolatedDir);
+  for (const rel of beforeFiles) {
+    if (!afterFiles.has(rel)) {
+      await rm(path.join(targetDir, rel), { force: true });
+    }
+  }
+  for (const rel of afterFiles) {
+    const src = path.join(isolatedDir, rel);
+    const dst = path.join(targetDir, rel);
+    await mkdir(path.dirname(dst), { recursive: true });
+    await cp(src, dst);
+  }
+}
+
+function findParentPressMakeDir(candidateWorkspaceDir: string): string | null {
+  let cur = path.resolve(candidateWorkspaceDir);
+  for (let i = 0; i < 8; i++) {
+    if (path.basename(cur) === ".pressmake") return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
 }
 
 async function stageSkillsOutsideWorkspace(
@@ -103,23 +170,65 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
   threadId: string | null;
   transcript: CodexTranscriptEntry[];
 } {
-  if (!snapshot || snapshot.adapterKind !== "codex-cli") {
+  if (!snapshot) {
     return { threadId: null, transcript: [] };
   }
-  try {
-    const parsed = JSON.parse(snapshot.payloadJson) as Partial<CodexStoredPayload>;
-    const transcript = Array.isArray(parsed.transcript)
-      ? parsed.transcript
-          .filter(
-            (e): e is CodexTranscriptEntry =>
-              Boolean(e && (e.role === "user" || e.role === "assistant") && typeof e.text === "string"),
-          )
-          .slice(-16)
-      : [];
-    return { threadId: snapshot.cliSessionId, transcript };
-  } catch {
-    return { threadId: null, transcript: [] };
+  if (snapshot.adapterKind === "codex-cli") {
+    try {
+      const parsed = JSON.parse(snapshot.payloadJson) as Partial<CodexStoredPayload>;
+      const transcript = Array.isArray(parsed.transcript)
+        ? parsed.transcript
+            .filter(
+              (e): e is CodexTranscriptEntry =>
+                Boolean(e && (e.role === "user" || e.role === "assistant") && typeof e.text === "string"),
+            )
+            .slice(-16)
+        : [];
+      return { threadId: snapshot.cliSessionId, transcript };
+    } catch {
+      return { threadId: null, transcript: [] };
+    }
   }
+  if (snapshot.adapterKind === "pi-sdk") {
+    // Preserve conversation continuity when switching from Pi BYOK -> Codex CLI!
+    try {
+      const entries = JSON.parse(snapshot.entriesJson) as Array<{
+        type?: string;
+        timestamp?: string;
+        message?: { role?: string; content?: unknown };
+      }>;
+      const transcript: CodexTranscriptEntry[] = [];
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (entry?.type !== "message" || !entry.message) continue;
+          const role = entry.message.role;
+          if (role !== "user" && role !== "assistant") continue;
+          let text = "";
+          const content = entry.message.content;
+          if (typeof content === "string") {
+            text = content;
+          } else if (Array.isArray(content)) {
+            text = content
+              .filter((b): b is { type: string; text: string } => Boolean(b && b.type === "text" && typeof b.text === "string"))
+              .map((b) => b.text)
+              .join("");
+          }
+          const clean = redactSecrets(text.trim());
+          if (clean) {
+            transcript.push({
+              role,
+              text: clean.slice(0, 600),
+              at: typeof entry.timestamp === "string" ? entry.timestamp : snapshot.savedAt,
+            });
+          }
+        }
+      }
+      return { threadId: null, transcript: transcript.slice(-16) };
+    } catch {
+      return { threadId: null, transcript: [] };
+    }
+  }
+  return { threadId: null, transcript: [] };
 }
 
 function buildHandoffPrefix(transcript: readonly CodexTranscriptEntry[]): string {
@@ -183,10 +292,12 @@ export class CodexCodingSession implements CodingSession {
     this.activeAttempt = attempt;
     this.settledPromises.set(request.attemptId, settledPromise);
 
-    const env = this.options.env ?? buildCodexChildEnv();
+    const attemptAbort = new AbortController();
+    const baseEnv = this.options.env ?? buildCodexChildEnv();
     const modelId = this.options.modelId?.trim() || "gpt-6.2-sol";
     const onAbort = () => {
       attempt.aborted = true;
+      attemptAbort.abort();
       if (attempt.server && attempt.threadId && attempt.turnId) {
         void attempt.server
           .request("turn/interrupt", { threadId: attempt.threadId, turnId: attempt.turnId }, 3_000)
@@ -196,10 +307,12 @@ export class CodexCodingSession implements CodingSession {
     };
     if (!attempt.aborted) {
       request.signal?.addEventListener("abort", onAbort, { once: true });
+    } else {
+      attemptAbort.abort();
     }
 
     let stagedSkills: { root: string; cleanup: () => Promise<void> } | null = null;
-    const ops = createRestrictedWorkspaceOps(request.workspaceDir);
+    let attemptSandboxRoot: string | null = null;
     const emit = (ev: RuntimeEvent) => onEvent?.(ev);
 
     try {
@@ -223,11 +336,29 @@ export class CodexCodingSession implements CodingSession {
         ? { path: this.options.spawnSpec.command, realPath: this.options.spawnSpec.command }
         : await resolveCodexBinary({
             ...(this.options.binaryPath ? { overridePath: this.options.binaryPath } : {}),
-            env,
+            env: baseEnv,
           });
       if (!resolved) {
         throw new Error("本机未找到可用的 Codex CLI，请在设置中检查 Codex 路径或改用 API Key 模式。");
       }
+
+      // Stage an isolated candidate workspace completely OUTSIDE the project's `.pressmake` dir and OUTSIDE shared `/tmp`!
+      const sandboxBase =
+        this.options.sandboxBaseDir ?? path.join(os.homedir(), ".pressmake-runtime", "codex-work");
+      await mkdir(sandboxBase, { recursive: true });
+      attemptSandboxRoot = await mkdtemp(path.join(sandboxBase, "run-"));
+      const isolatedWorkspace = path.join(attemptSandboxRoot, "workspace");
+      const privateTmpDir = path.join(attemptSandboxRoot, "tmp");
+      await mkdir(privateTmpDir, { recursive: true });
+      await copyDirectoryWithoutSymlinks(request.workspaceDir, isolatedWorkspace);
+      const realIsolatedWs = await realpath(isolatedWorkspace);
+      const env: Record<string, string> = {
+        ...baseEnv,
+        TMPDIR: privateTmpDir,
+        TEMP: privateTmpDir,
+        TMP: privateTmpDir,
+      };
+      const ops = createRestrictedWorkspaceOps(realIsolatedWs);
 
       stagedSkills = await stageSkillsOutsideWorkspace(this.options.skillPaths ?? []);
 
@@ -237,6 +368,18 @@ export class CodexCodingSession implements CodingSession {
       let activeThreadId: string | null = null;
       const toolStarts = new Map<string, number>();
       const imageImports = new Map<string, Promise<GeneratedTurnImage>>();
+      let totalImportedImageBytes = 0;
+      let idleTimer: NodeJS.Timeout | null = null;
+      const touchActivity = () => {
+        if (!idleTimer || turnFinished) return;
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          settleTurn({
+            ok: false,
+            errorMessage: `Codex turn became unresponsive (no activity for ${Math.round(IDLE_TIMEOUT_MS / 1000)}s)`,
+          });
+        }, IDLE_TIMEOUT_MS);
+      };
 
       let resolveTurn!: (status: { ok: boolean; errorMessage?: string }) => void;
       const turnDone = new Promise<{ ok: boolean; errorMessage?: string }>((resolve) => {
@@ -246,17 +389,22 @@ export class CodexCodingSession implements CodingSession {
       const settleTurn = (status: { ok: boolean; errorMessage?: string }) => {
         if (turnFinished) return;
         turnFinished = true;
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
         resolveTurn(status);
       };
 
       const executable = process.platform === "darwin" ? resolved.realPath : resolved.path;
       const server = new CodexAppServer(
         executable,
-        request.workspaceDir,
+        realIsolatedWs,
         env,
         {
           onExit: (msg) => settleTurn({ ok: false, errorMessage: msg }),
           onServerRequest: async (_id, method, params) => {
+            touchActivity();
             if (method === "item/tool/call") {
               const toolName = String(params.tool ?? params.name ?? "");
               const rawArgs = asRecord(params.arguments) ?? {};
@@ -339,6 +487,7 @@ export class CodexCodingSession implements CodingSession {
             if (activeThreadId && params.threadId && params.threadId !== activeThreadId) {
               return;
             }
+            touchActivity();
             const ts = new Date().toISOString();
             if (method === "item/agentMessage/delta" || method === "agentMessage/delta") {
               const delta = typeof params.delta === "string" ? params.delta : "";
@@ -382,14 +531,28 @@ export class CodexCodingSession implements CodingSession {
               if (itemType === "agentMessage" && typeof item?.text === "string" && !streamedText) {
                 streamedText = item.text;
               }
-              if (itemType === "imageGeneration" && itemId && activeThreadId && !imageImports.has(itemId)) {
+              if (
+                itemType === "imageGeneration" &&
+                itemId &&
+                activeThreadId &&
+                !imageImports.has(itemId) &&
+                imageImports.size < MAX_INLINE_IMAGES_PER_TURN
+              ) {
                 const startMs = toolStarts.get(itemId) ?? Date.now();
                 toolStarts.delete(itemId);
                 const importTask = (async (): Promise<GeneratedTurnImage> => {
                   if (item?.status !== "completed" || item?.failure) {
                     throw new Error("Codex built-in image generation failed");
                   }
-                  const decoded = await readCodexImage(item, activeThreadId, env);
+                  const remainingBudget = Math.max(0, MAX_CODEX_IMAGE_BYTES - totalImportedImageBytes);
+                  if (remainingBudget < 1024) {
+                    throw new Error("Codex inline image byte budget exceeded for this turn");
+                  }
+                  const decoded = await readCodexImage(item, activeThreadId, env, {
+                    signal: attemptAbort.signal,
+                    maxBytes: remainingBudget,
+                  });
+                  totalImportedImageBytes += decoded.bytes.length;
                   const ext = decoded.mediaType === "image/jpeg" ? "jpg" : decoded.mediaType.slice(6);
                   const hash = createHash("sha256")
                     .update(activeThreadId)
@@ -462,12 +625,40 @@ export class CodexCodingSession implements CodingSession {
 
       const readCfg = await server.request<{ config?: Record<string, unknown> }>(
         "config/read",
-        { cwd: request.workspaceDir },
+        { cwd: realIsolatedWs },
         15_000,
       );
+      const profile = "pressmake-workspace";
+      const fsPerm: Record<string, unknown> = {
+        ":root": "read",
+        [realIsolatedWs]: "write",
+      };
+      const denyDirs = new Set<string>();
+      if (this.options.projectDir) {
+        denyDirs.add(path.resolve(this.options.projectDir, ".pressmake"));
+      }
+      const parentMeta = findParentPressMakeDir(request.workspaceDir);
+      if (parentMeta) denyDirs.add(parentMeta);
+      for (const deny of denyDirs) {
+        const realDeny = await realpath(deny).catch(() => deny);
+        fsPerm[realDeny] = "none";
+      }
+
       const config: Record<string, unknown> = {
         notify: [],
+        default_permissions: profile,
+        permissions: {
+          [profile]: {
+            filesystem: fsPerm,
+            network: { enabled: false },
+          },
+        },
+        project_root_markers: [],
         "features.image_generation": this.options.imageGenerationEnabled !== false,
+        "features.plugins": false,
+        "features.multi_agent": false,
+        "features.code_mode": false,
+        web_search: "disabled",
       };
       for (const name of Object.keys(asRecord(readCfg?.config?.mcp_servers) ?? {})) {
         config[`mcp_servers.${name}.enabled`] = false;
@@ -481,14 +672,21 @@ export class CodexCodingSession implements CodingSession {
 
       const started = await server.request<{
         thread?: { id?: string };
-        activePermissionProfile?: { id?: string };
+        activePermissionProfile?: { id?: string } | null;
+        sandbox?: {
+          type?: string;
+          writableRoots?: unknown[];
+          networkAccess?: boolean;
+          excludeTmpdirEnvVar?: boolean;
+          excludeSlashTmp?: boolean;
+        } | null;
       }>(
         "thread/start",
         {
-          cwd: request.workspaceDir,
+          cwd: realIsolatedWs,
           ephemeral: true,
           approvalPolicy: "never",
-          permissions: ":workspace",
+          permissions: profile,
           ...(this.options.modelId ? { model: this.options.modelId } : {}),
           config,
           developerInstructions: request.systemPrompt,
@@ -517,7 +715,7 @@ export class CodexCodingSession implements CodingSession {
         },
         20_000,
       );
-      requireCodexPermissionProfile(started, ":workspace");
+      requireCodexIsolatedWorkspaceSandbox(started, profile);
       activeThreadId = started.thread?.id ?? null;
       if (!activeThreadId) {
         throw new Error("Codex app-server did not return a thread ID");
@@ -533,27 +731,38 @@ export class CodexCodingSession implements CodingSession {
         inputItems.push({ type: "image", url: stageImg });
       }
 
+      // Default to "medium" so a user's global ~/.codex/config.toml `xhigh` does not cause multi-minute stalls!
+      const effectiveEffort = this.options.reasoningEffort?.trim() || "medium";
       const turnStart = await server.request<{ turn?: { id?: string } }>(
         "turn/start",
         {
           threadId: activeThreadId,
           input: inputItems,
-          ...(this.options.reasoningEffort ? { effort: this.options.reasoningEffort } : {}),
+          effort: effectiveEffort,
         },
         20_000,
       );
       attempt.turnId = turnStart?.turn?.id ?? null;
 
-      const timer = setTimeout(() => {
-        settleTurn({ ok: false, errorMessage: `Codex turn timed out after ${TURN_TIMEOUT_MS}ms` });
-      }, TURN_TIMEOUT_MS);
+      idleTimer = setTimeout(() => {
+        settleTurn({
+          ok: false,
+          errorMessage: `Codex turn became unresponsive (no activity for ${Math.round(IDLE_TIMEOUT_MS / 1000)}s)`,
+        });
+      }, IDLE_TIMEOUT_MS);
+      const maxTimer = setTimeout(() => {
+        settleTurn({
+          ok: false,
+          errorMessage: `Codex turn exceeded maximum duration (${Math.round(MAX_TURN_TIMEOUT_MS / 1000)}s)`,
+        });
+      }, MAX_TURN_TIMEOUT_MS);
 
       const outcome = await turnDone;
-      clearTimeout(timer);
-
-      const generatedImages = imageImports.size
-        ? await Promise.all(imageImports.values())
-        : [];
+      clearTimeout(maxTimer);
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
 
       if (attempt.aborted) {
         return {
@@ -587,6 +796,13 @@ export class CodexCodingSession implements CodingSession {
           errorMessage: outcome.errorMessage ?? "Codex turn failed",
         };
       }
+
+      const generatedImages = imageImports.size
+        ? await Promise.all(imageImports.values())
+        : [];
+
+      // Sync verified clean edits back from isolated sandbox into orchestrator candidate staging dir!
+      await syncIsolatedWorkspaceBack(realIsolatedWs, request.workspaceDir);
 
       this.threadId = activeThreadId;
       const now = new Date().toISOString();
@@ -632,8 +848,12 @@ export class CodexCodingSession implements CodingSession {
       };
     } finally {
       request.signal?.removeEventListener("abort", onAbort);
+      attemptAbort.abort();
       await attempt.server?.stop();
       await stagedSkills?.cleanup();
+      if (attemptSandboxRoot) {
+        await rm(attemptSandboxRoot, { recursive: true, force: true }).catch(() => {});
+      }
       if (this.activeAttempt === attempt) {
         this.activeAttempt = null;
       }

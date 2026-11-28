@@ -1572,6 +1572,158 @@ async function runPackagedSmokeVerification(params: {
       await new Promise<void>((resolve) => untrustedParentServer.close(() => resolve()));
     }
 
+    // 9b. M2 Credential Leak Canary (live 401 echo + cross-preset isolation + SQLite attempts audit!):
+    // Stores BYOK canary via OS safeStorage (Keychain/DPAPI), hits a local HTTP 401 server echoing
+    // the raw canary key via BOTH testByokConnection AND submitAgentTurn, verifies preset switching
+    // NEVER forwards a new preset's key to a stale custom Base URL, and proves 0 canary leaks in
+    // IPC responses, SQLite attempts.error_message, credentials.enc.json, ai-settings.json, worker env, & ZIP!
+    const canarySecret = `sk-pressmake-canary-${Date.now().toString(36)}-DO-NOT-LEAK`;
+    const crossPresetCanary = `sk-ant-cross-preset-${Date.now().toString(36)}-NEVER-FORWARD`;
+    let echo401SawCrossPresetKey = false;
+    let echo401HitCount = 0;
+    const echo401Server = createServer((req, res) => {
+      echo401HitCount++;
+      const authHeader = String(req.headers.authorization ?? "");
+      const apiKeyHeader = String(req.headers["x-api-key"] ?? "");
+      if (authHeader.includes(crossPresetCanary) || apiKeyHeader.includes(crossPresetCanary)) {
+        echo401SawCrossPresetKey = true;
+      }
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${canarySecret}` } }));
+    });
+    await new Promise<void>((resolve) => echo401Server.listen(0, "127.0.0.1", resolve));
+    const echo401Port = (echo401Server.address() as { port: number }).port;
+    const echo401BaseUrl = `http://127.0.0.1:${echo401Port}/v1`;
+    let canaryRes: {
+      savedJson: string;
+      listedJson: string;
+      settingsJson: string;
+      byokTestJson: string;
+      agentTurnJson: string;
+      crossPresetTestJson: string;
+      hasCustomConfigured: boolean;
+      presetCount: number;
+    };
+    try {
+      const stateForCanary = (await params.win.webContents.executeJavaScript(
+        `window.pressmakeDesktop.getProjectState()`,
+      )) as StudioProjectSnapshot;
+      canaryRes = (await params.win.webContents.executeJavaScript(`(async () => {
+        const saved = await window.pressmakeDesktop.setProviderSecret({
+          providerId: "custom-openai",
+          secret: ${JSON.stringify(canarySecret)},
+        });
+        await window.pressmakeDesktop.setProviderSecret({
+          providerId: "anthropic",
+          secret: ${JSON.stringify(crossPresetCanary)},
+        });
+        const listed = await window.pressmakeDesktop.listConfiguredProviders();
+        const presets = await window.pressmakeDesktop.getByokPresets();
+        const settings = await window.pressmakeDesktop.getAiSettings();
+        const updated = await window.pressmakeDesktop.saveAiSettings({
+          ...settings,
+          activeEngine: "pi-byok",
+          byok: {
+            presetId: "custom-openai",
+            providerId: "custom-openai",
+            modelId: "gpt-4o-mini",
+            baseUrl: ${JSON.stringify(echo401BaseUrl)},
+            apiProtocol: "openai-completions",
+          },
+        });
+        const byokTest = await window.pressmakeDesktop.testByokConnection({
+          presetId: "custom-openai",
+          providerId: "custom-openai",
+          modelId: "gpt-4o-mini",
+          baseUrl: ${JSON.stringify(echo401BaseUrl)},
+          apiProtocol: "openai-completions",
+        });
+        const agentTurn = await window.pressmakeDesktop.submitAgentTurn({
+          projectId: ${JSON.stringify(stateForCanary.project.projectId)},
+          projectSessionId: ${JSON.stringify(stateForCanary.projectSessionId)},
+          prompt: "canary 401 redaction probe",
+          expectedRevision: ${stateForCanary.pointers.previewRev!},
+          expectedCasVersion: ${stateForCanary.pointers.casVersion},
+          maxAiRepairRounds: 0,
+        });
+        // Switching to built-in preset while saved settings still point to custom-openai MUST NOT send anthropic key to echo401Server!
+        const crossPresetTest = await window.pressmakeDesktop.testByokConnection({
+          presetId: "anthropic",
+          providerId: "anthropic",
+          modelId: "claude-sonnet-4-20250514",
+        }).catch((e) => ({ ok: false, errorMessage: String(e) }));
+        return {
+          savedJson: JSON.stringify(saved),
+          listedJson: JSON.stringify(listed),
+          settingsJson: JSON.stringify(updated),
+          byokTestJson: JSON.stringify(byokTest),
+          agentTurnJson: JSON.stringify(agentTurn),
+          crossPresetTestJson: JSON.stringify(crossPresetTest),
+          hasCustomConfigured: Array.isArray(listed) && listed.includes("custom-openai"),
+          presetCount: Array.isArray(presets) ? presets.length : 0,
+        };
+      })()`)) as typeof canaryRes;
+    } finally {
+      await new Promise<void>((resolve) => echo401Server.close(() => resolve()));
+    }
+    const encFileRaw = await readFile(
+      path.join(app.getPath("userData"), "credentials.enc.json"),
+      "utf8",
+    ).catch(() => "");
+    const aiSettingsRaw = await readFile(
+      path.join(app.getPath("userData"), "ai-settings.json"),
+      "utf8",
+    ).catch(() => "");
+    const sqliteRawBytes = await readFile(
+      path.join(createdSnap.workspaceDir, ".pressmake", "ledger.sqlite"),
+    );
+    const sqliteText = sqliteRawBytes.toString("latin1");
+    const workerAuditAfterSecret = await params.worker.call<WorkerEnvAudit>("auditEnvironment");
+    const zipTextAfter = (await readFile(outZip)).toString("latin1");
+    await params.win.webContents.executeJavaScript(`(async () => {
+      await window.pressmakeDesktop.deleteProviderSecret({ providerId: "custom-openai" });
+      await window.pressmakeDesktop.deleteProviderSecret({ providerId: "anthropic" });
+    })()`);
+    const listedAfterDelete = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.listConfiguredProviders()`,
+    )) as string[];
+    const allOutputText = [
+      canaryRes.savedJson,
+      canaryRes.listedJson,
+      canaryRes.settingsJson,
+      canaryRes.byokTestJson,
+      canaryRes.agentTurnJson,
+      canaryRes.crossPresetTestJson,
+      encFileRaw,
+      aiSettingsRaw,
+      sqliteText,
+      zipTextAfter,
+    ].join("\n");
+    const canaryLeaked =
+      allOutputText.includes(canarySecret) ||
+      allOutputText.includes(crossPresetCanary) ||
+      echo401SawCrossPresetKey ||
+      workerAuditAfterSecret.hasLeakedVars;
+    record(
+      "safe_storage_byok_canary_zero_leak",
+      canaryRes.hasCustomConfigured &&
+        canaryRes.presetCount >= 5 &&
+        echo401HitCount >= 2 &&
+        !canaryLeaked &&
+        !listedAfterDelete.includes("custom-openai") &&
+        !listedAfterDelete.includes("anthropic"),
+      JSON.stringify({
+        hasCustomConfigured: canaryRes.hasCustomConfigured,
+        presetCount: canaryRes.presetCount,
+        echo401HitCount,
+        echo401SawCrossPresetKey,
+        encryptedFilePresent: encFileRaw.length > 0,
+        canaryLeaked,
+        deletedCleanly:
+          !listedAfterDelete.includes("custom-openai") && !listedAfterDelete.includes("anthropic"),
+      }),
+    );
+
     // 10. Unauthorized path rejection + authorized reopen + managed canonical reopen + corrupted CAS `needs_repair` detection!
     const existingCliProj = path.join(smokeTempRoot, "existing-stage1-proj");
     await params.worker.call("createProject", {
@@ -1617,76 +1769,6 @@ async function runPackagedSmokeVerification(params: {
       "existing_project_auth_and_repair_detection",
       unauthBlocked && !openedExisting.needsRepair && repairSnap.needsRepair && repairSnap.bootstrapState === "needs_repair",
       `unauthBlocked=${unauthBlocked}, existingOk=${!openedExisting.needsRepair}, repair=${repairSnap.bootstrapState}`,
-    );
-
-    // 10b. M2 Credential Leak Canary (runs BEFORE params.ipc.dispose()): store BYOK secret via OS safeStorage (Keychain/DPAPI),
-    // verify raw secret NEVER echoes over IPC, NEVER leaks to UtilityProcess env, project workspace,
-    // SQLite ledger, exported itch.io ZIP, or Codex child env, and deletes cleanly!
-    const canarySecret = `sk-pressmake-canary-${Date.now().toString(36)}-DO-NOT-LEAK`;
-    const canaryRes = (await params.win.webContents.executeJavaScript(`(async () => {
-      const saved = await window.pressmakeDesktop.setProviderSecret({
-        providerId: "openai",
-        secret: ${JSON.stringify(canarySecret)},
-      });
-      const listed = await window.pressmakeDesktop.listConfiguredProviders();
-      const presets = await window.pressmakeDesktop.getByokPresets();
-      const settings = await window.pressmakeDesktop.getAiSettings();
-      const updated = await window.pressmakeDesktop.saveAiSettings({
-        ...settings,
-        activeEngine: "pi-byok",
-        byok: { ...settings.byok, presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
-      });
-      return {
-        savedJson: JSON.stringify(saved),
-        listedJson: JSON.stringify(listed),
-        settingsJson: JSON.stringify(updated),
-        hasOpenAiConfigured: Array.isArray(listed) && listed.includes("openai"),
-        presetCount: Array.isArray(presets) ? presets.length : 0,
-      };
-    })()`)) as {
-      savedJson: string;
-      listedJson: string;
-      settingsJson: string;
-      hasOpenAiConfigured: boolean;
-      presetCount: number;
-    };
-    const encFileRaw = await readFile(
-      path.join(app.getPath("userData"), "credentials.enc.json"),
-      "utf8",
-    ).catch(() => "");
-    const aiSettingsRaw = await readFile(
-      path.join(app.getPath("userData"), "ai-settings.json"),
-      "utf8",
-    ).catch(() => "");
-    const workerAuditAfterSecret = await params.worker.call<WorkerEnvAudit>("auditEnvironment");
-    const zipTextAfter = (await readFile(outZip)).toString("latin1");
-    await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.deleteProviderSecret({ providerId: "openai" })`,
-    );
-    const listedAfterDelete = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.listConfiguredProviders()`,
-    )) as string[];
-    const canaryLeaked =
-      canaryRes.savedJson.includes(canarySecret) ||
-      canaryRes.listedJson.includes(canarySecret) ||
-      canaryRes.settingsJson.includes(canarySecret) ||
-      encFileRaw.includes(canarySecret) ||
-      aiSettingsRaw.includes(canarySecret) ||
-      zipTextAfter.includes(canarySecret) ||
-      workerAuditAfterSecret.hasLeakedVars;
-    record(
-      "safe_storage_byok_canary_zero_leak",
-      canaryRes.hasOpenAiConfigured &&
-        canaryRes.presetCount >= 5 &&
-        !canaryLeaked &&
-        !listedAfterDelete.includes("openai"),
-      JSON.stringify({
-        hasOpenAiConfigured: canaryRes.hasOpenAiConfigured,
-        presetCount: canaryRes.presetCount,
-        encryptedFilePresent: encFileRaw.length > 0,
-        canaryLeaked,
-        deletedCleanly: !listedAfterDelete.includes("openai"),
-      }),
     );
 
     // 11. Same-WebContents subframe `senderFrame !== mainFrame` real IPC negative test!

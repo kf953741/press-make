@@ -11,9 +11,8 @@ Press Make 的桌面打包脚本（`apps/desktop/scripts/run-builder.mjs`、`app
 在打包前配置以下环境变量（严禁写入仓库或日志）：
 - `CSC_LINK`：Base64 编码的 Developer ID Application `.p12` 证书（或文件路径）
 - `CSC_KEY_PASSWORD`：`.p12` 证书密码
-- `APPLE_ID`：Apple Developer 账号邮箱
-- `APPLE_APP_SPECIFIC_PASSWORD`：App 专用密码
-- `APPLE_TEAM_ID`：10 位 Apple Team ID
+- **推荐公证方式（Keychain Profile，命令行零密码暴露）**：先通过 `xcrun notarytool store-credentials "pressmake-notary" --apple-id ... --team-id ... --password ...` 存入系统钥匙串，再配置 `APPLE_NOTARY_KEYCHAIN_PROFILE=pressmake-notary`
+- **CI 备用方式**：配置 `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`（`apps/desktop/electron-builder.yml` 已设 `mac.notarize: false` 确保仅走 `afterSign` 单通道，且失败日志自动脱敏）
 
 权限声明文件位于 `apps/desktop/packaging/entitlements.mac.plist`（已启用 `hardenedRuntime: true`）。构建命令：
 ```bash

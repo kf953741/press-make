@@ -7,6 +7,9 @@ import {
   PiCodingSession,
   generateImageWithCodex,
   probeCodexStatus,
+  redactSecrets,
+  redactSessionSnapshot,
+  resolveByokEndpointConfig,
   testByokConnection,
   type ByokConnectionTestResult,
   type ByokPresetDefinition,
@@ -27,9 +30,11 @@ import type { SecretStore } from "@pressmake/studio-host/main";
 
 export interface MainAgentTurnRequest {
   project: ProjectMeta;
+  workspaceDir?: string;
   skillPaths: string[];
   initialSnapshot?: SessionSnapshot;
   request: Omit<CodingRunRequest, "signal">;
+  turnToken?: string;
 }
 
 export interface MainImageGenResult {
@@ -40,19 +45,33 @@ export interface MainImageGenResult {
   costUsd: number;
 }
 
+function redactRuntimeEvent(
+  event: RuntimeEvent,
+  secrets: readonly (string | null | undefined)[],
+): RuntimeEvent {
+  if (event.type === "assistant_delta") {
+    return { ...event, text: redactSecrets(event.text, secrets) };
+  }
+  if (event.type === "tool_finished" && event.errorMessage) {
+    return { ...event, errorMessage: redactSecrets(event.errorMessage, secrets) };
+  }
+  return event;
+}
+
 /**
  * Main-process-only AI runtime supervisor:
  * - Persists non-secret AI settings in `userData/ai-settings.json`
  * - Reads BYOK API keys exclusively from OS `safeStorage` (`SecretStore`) in Main memory;
- *   raw keys NEVER cross into UtilityProcess (`studio-worker`), Renderer, workspace, logs, or Codex env!
- * - Executes either `PiCodingSession` (universal BYOK) or `CodexCodingSession` (`codex app-server`)
- *   against the Worker's isolated candidate workspace (`attemptWork.stagingWorkspace`).
- * - Executes standalone locked-down `CodexImageProvider` (`generateImageWithCodex`) on demand.
+ *   raw keys NEVER cross into UtilityProcess (`studio-worker`), Renderer, workspace, logs, SQLite, or Codex env!
+ * - Strictly binds BYOK presets to their canonical endpoints (custom Base URL ONLY on `custom-openai`)
+ * - Pins engine & settings per `turnToken` across all self-repair rounds of a single turn
+ * - Redacts every outgoing event, result, snapshot, and thrown error before crossing IPC / MessagePort
  */
 export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
   private cachedCodexStatus: CodexDiscoveryStatus | null = null;
+  private readonly pinnedTurnSettings = new Map<string, AiSettings>();
 
   constructor(
     private readonly secretStore: SecretStore,
@@ -66,25 +85,60 @@ export class DesktopAiRuntime {
     return BYOK_PRESETS;
   }
 
+  private normalizeSettings(parsed: AiSettings): AiSettings {
+    const resolved = resolveByokEndpointConfig({
+      presetId: parsed.byok.presetId,
+      providerId: parsed.byok.providerId,
+      modelId: parsed.byok.modelId,
+      ...(parsed.byok.baseUrl ? { baseUrl: parsed.byok.baseUrl } : {}),
+      ...(parsed.byok.apiProtocol ? { apiProtocol: parsed.byok.apiProtocol } : {}),
+    });
+    return {
+      ...parsed,
+      byok: {
+        presetId: resolved.presetId,
+        providerId: resolved.providerId,
+        modelId: resolved.modelId,
+        ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+        apiProtocol: resolved.apiProtocol,
+      },
+    };
+  }
+
   async getSettings(): Promise<AiSettings> {
     if (this.cachedSettings) return this.cachedSettings;
     try {
       const raw = await readFile(this.settingsPath, "utf8");
-      this.cachedSettings = AiSettingsSchema.parse(JSON.parse(raw));
+      this.cachedSettings = this.normalizeSettings(AiSettingsSchema.parse(JSON.parse(raw)));
     } catch {
-      this.cachedSettings = AiSettingsSchema.parse({});
+      this.cachedSettings = this.normalizeSettings(AiSettingsSchema.parse({}));
     }
     return this.cachedSettings;
   }
 
   async saveSettings(raw: unknown): Promise<AiSettings> {
-    const parsed = AiSettingsSchema.parse(raw ?? {});
+    const parsed = this.normalizeSettings(AiSettingsSchema.parse(raw ?? {}));
     await mkdir(path.dirname(this.settingsPath), { recursive: true });
     const tmpPath = `${this.settingsPath}.${Date.now()}.tmp`;
     await writeFile(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
     await rename(tmpPath, this.settingsPath);
     this.cachedSettings = parsed;
     return parsed;
+  }
+
+  private async collectAllStoredSecrets(extra?: string | null): Promise<string[]> {
+    const out: string[] = [];
+    if (extra) out.push(extra);
+    try {
+      const providers = await this.secretStore.listConfiguredProviders();
+      for (const p of providers) {
+        const s = await this.secretStore.getSecret(p).catch(() => null);
+        if (s) out.push(s);
+      }
+    } catch {
+      // ignore listing errors
+    }
+    return out;
   }
 
   async probeCodex(opts?: { binaryPath?: string; forceRefresh?: boolean }): Promise<CodexDiscoveryStatus> {
@@ -106,31 +160,60 @@ export class DesktopAiRuntime {
     apiProtocol?: ByokApiProtocol;
   }): Promise<ByokConnectionTestResult> {
     const settings = await this.getSettings();
-    const providerId = overrides?.providerId ?? settings.byok.providerId;
-    const presetId = overrides?.presetId ?? settings.byok.presetId;
-    const modelId = overrides?.modelId ?? settings.byok.modelId;
-    const baseUrl = overrides?.baseUrl ?? settings.byok.baseUrl;
-    const apiProtocol = overrides?.apiProtocol ?? settings.byok.apiProtocol;
+    const requestedPresetId = overrides?.presetId ?? settings.byok.presetId;
+    const samePresetAsSaved = requestedPresetId === settings.byok.presetId;
+    const effectiveModelId =
+      overrides?.modelId ?? (samePresetAsSaved ? settings.byok.modelId : undefined);
+    const effectiveBaseUrl =
+      overrides?.baseUrl !== undefined
+        ? overrides.baseUrl
+        : samePresetAsSaved
+          ? settings.byok.baseUrl
+          : undefined;
+    const effectiveProtocol =
+      overrides?.apiProtocol !== undefined
+        ? overrides.apiProtocol
+        : samePresetAsSaved
+          ? settings.byok.apiProtocol
+          : undefined;
+    // NEVER inherit saved custom baseUrl/apiProtocol when switching presets!
+    const effective = resolveByokEndpointConfig({
+      presetId: requestedPresetId,
+      ...(overrides?.providerId ? { providerId: overrides.providerId } : {}),
+      ...(effectiveModelId !== undefined ? { modelId: effectiveModelId } : {}),
+      ...(effectiveBaseUrl !== undefined ? { baseUrl: effectiveBaseUrl } : {}),
+      ...(effectiveProtocol !== undefined ? { apiProtocol: effectiveProtocol } : {}),
+    });
 
-    const apiKey = await this.secretStore.getSecret(providerId);
+    const apiKey = await this.secretStore.getSecret(effective.providerId);
     if (!apiKey) {
       return {
         ok: false,
         latencyMs: 0,
-        providerId,
-        modelId,
-        errorMessage: `尚未保存 "${providerId}" 的 API Key，请先填写并保存。`,
+        providerId: effective.providerId,
+        modelId: effective.modelId,
+        errorMessage: `尚未保存 "${effective.providerId}" 的 API Key，请先填写并保存。`,
       };
     }
 
-    return testByokConnection({
-      presetId,
-      providerId,
-      modelId,
+    const secrets = await this.collectAllStoredSecrets(apiKey);
+    const res = await testByokConnection({
+      presetId: effective.presetId,
+      providerId: effective.providerId,
+      modelId: effective.modelId,
       apiKey,
-      ...(baseUrl ? { baseUrl } : {}),
-      ...(apiProtocol ? { apiProtocol } : {}),
+      ...(effective.baseUrl ? { baseUrl: effective.baseUrl } : {}),
+      apiProtocol: effective.apiProtocol,
     });
+    return {
+      ...res,
+      ...(res.errorMessage ? { errorMessage: redactSecrets(res.errorMessage, secrets) } : {}),
+      ...(res.replyPreview ? { replyPreview: redactSecrets(res.replyPreview, secrets) } : {}),
+    };
+  }
+
+  releaseTurnPin(turnToken?: string): void {
+    if (turnToken) this.pinnedTurnSettings.delete(turnToken);
   }
 
   async runAgentTurn(
@@ -138,47 +221,90 @@ export class DesktopAiRuntime {
     onEvent: (event: RuntimeEvent) => void,
     signal: AbortSignal,
   ): Promise<CodingRunResult> {
-    const settings = await this.getSettings();
-
-    if (settings.activeEngine === "codex-cli") {
-      if (!settings.codex.enabled) {
-        throw new Error("本机 Codex CLI 尚未启用，请在「AI 设置 → 本机 Codex」中先开启连接。");
+    // Pin settings per turnToken so mid-turn Settings modal edits cannot switch engines mid-self-repair!
+    let settings: AiSettings;
+    if (params.turnToken && this.pinnedTurnSettings.has(params.turnToken)) {
+      settings = this.pinnedTurnSettings.get(params.turnToken)!;
+    } else {
+      settings = await this.getSettings();
+      if (params.turnToken) {
+        this.pinnedTurnSettings.set(params.turnToken, settings);
+        if (this.pinnedTurnSettings.size > 32) {
+          const oldest = this.pinnedTurnSettings.keys().next().value;
+          if (oldest) this.pinnedTurnSettings.delete(oldest);
+        }
       }
-      const session = new CodexCodingSession({
-        ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
-        ...(settings.codex.modelId ? { modelId: settings.codex.modelId } : {}),
-        ...(settings.codex.reasoningEffort ? { reasoningEffort: settings.codex.reasoningEffort } : {}),
-        imageGenerationEnabled: settings.codex.imageGenerationEnabled,
-        skillPaths: params.skillPaths,
-        ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
-      });
-      return session.run({ ...params.request, signal }, onEvent);
     }
 
-    const providerId = settings.byok.providerId;
-    const apiKey = await this.secretStore.getSecret(providerId);
-    if (!apiKey) {
-      throw new Error(
-        `尚未配置 "${providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex」。`,
-      );
-    }
+    const allSecrets = await this.collectAllStoredSecrets();
+    const safeOnEvent = (ev: RuntimeEvent) => onEvent(redactRuntimeEvent(ev, allSecrets));
 
-    const session = new PiCodingSession({
-      cwd: params.request.workspaceDir,
-      presetId: settings.byok.presetId,
-      provider: providerId,
-      modelId: settings.byok.modelId,
-      ...(settings.byok.baseUrl ? { baseUrl: settings.byok.baseUrl } : {}),
-      ...(settings.byok.apiProtocol ? { apiProtocol: settings.byok.apiProtocol } : {}),
-      apiKey,
-      skillPaths: params.skillPaths,
-      ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
-    });
-    return session.run({ ...params.request, signal }, onEvent);
+    try {
+      let result: CodingRunResult;
+      if (settings.activeEngine === "codex-cli") {
+        if (!settings.codex.enabled) {
+          throw new Error("本机 Codex CLI 尚未启用，请在「AI 设置 → 本机 Codex」中先开启连接。");
+        }
+        const sandboxBaseDir = path.join(app.getPath("userData"), "codex-work");
+        const session = new CodexCodingSession({
+          ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
+          ...(settings.codex.modelId ? { modelId: settings.codex.modelId } : {}),
+          ...(settings.codex.reasoningEffort ? { reasoningEffort: settings.codex.reasoningEffort } : {}),
+          imageGenerationEnabled: settings.codex.imageGenerationEnabled,
+          sandboxBaseDir,
+          ...(params.workspaceDir ? { projectDir: params.workspaceDir } : {}),
+          skillPaths: params.skillPaths,
+          ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
+        });
+        result = await session.run({ ...params.request, signal }, safeOnEvent);
+      } else {
+        const effective = resolveByokEndpointConfig({
+          presetId: settings.byok.presetId,
+          providerId: settings.byok.providerId,
+          modelId: settings.byok.modelId,
+          ...(settings.byok.baseUrl ? { baseUrl: settings.byok.baseUrl } : {}),
+          ...(settings.byok.apiProtocol ? { apiProtocol: settings.byok.apiProtocol } : {}),
+        });
+        const apiKey = await this.secretStore.getSecret(effective.providerId);
+        if (!apiKey) {
+          throw new Error(
+            `尚未配置 "${effective.providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex」。`,
+          );
+        }
+        if (!allSecrets.includes(apiKey)) allSecrets.push(apiKey);
+
+        const session = new PiCodingSession({
+          cwd: params.request.workspaceDir,
+          presetId: effective.presetId,
+          provider: effective.providerId,
+          modelId: effective.modelId,
+          ...(effective.baseUrl ? { baseUrl: effective.baseUrl } : {}),
+          apiProtocol: effective.apiProtocol,
+          apiKey,
+          skillPaths: params.skillPaths,
+          ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
+        });
+        result = await session.run({ ...params.request, signal }, safeOnEvent);
+      }
+
+      return {
+        ...result,
+        finalText: redactSecrets(result.finalText, allSecrets),
+        snapshot: redactSessionSnapshot(result.snapshot, allSecrets),
+        ...(result.errorMessage
+          ? { errorMessage: redactSecrets(result.errorMessage, allSecrets) }
+          : {}),
+      };
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
+      const sanitized = new Error(msg);
+      if (err instanceof Error && err.name) sanitized.name = err.name;
+      throw sanitized;
+    }
   }
 
   async generateImage(
-    params: { prompt: string; referenceImages?: Array<{ dataBase64: string }> },
+    params: { prompt: string; referenceImages?: Array<{ dataBase64: string }>; idempotencyKey?: string },
     signal: AbortSignal,
   ): Promise<MainImageGenResult> {
     const settings = await this.getSettings();

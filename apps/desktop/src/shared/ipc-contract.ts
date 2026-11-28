@@ -277,6 +277,7 @@ export interface WorkerToMainAgentRun {
   turnToken?: string;
   params: {
     project: ProjectMeta;
+    workspaceDir?: string;
     skillPaths: string[];
     initialSnapshot?: SessionSnapshot;
     request: Omit<CodingRunRequest, "signal">;
@@ -295,6 +296,7 @@ export interface WorkerToMainImageGenRun {
   params: {
     prompt: string;
     referenceImages?: Array<{ dataBase64: string }>;
+    idempotencyKey?: string;
   };
 }
 

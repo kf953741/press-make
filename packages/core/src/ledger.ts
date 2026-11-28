@@ -197,7 +197,8 @@ export class LocalLedger {
         error_message TEXT,
         committed_revision INTEGER,
         started_at TEXT NOT NULL,
-        finished_at TEXT
+        finished_at TEXT,
+        UNIQUE (project_id, attempt_id)
       );
 
       CREATE TABLE IF NOT EXISTS playtest_evidence (
@@ -268,7 +269,7 @@ export class LocalLedger {
       CREATE TABLE IF NOT EXISTS cost_ledger (
         entry_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(project_id),
-        attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+        attempt_id TEXT NOT NULL,
         category TEXT NOT NULL,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -276,7 +277,26 @@ export class LocalLedger {
         output_tokens INTEGER NOT NULL DEFAULT 0,
         cost_usd REAL NOT NULL,
         succeeded INTEGER NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, attempt_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS asset_generation_ops (
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        provider_account_id TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        logical_fingerprint TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        reference_digest TEXT,
+        candidate_id TEXT,
+        provider TEXT,
+        model TEXT,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        cost_recorded INTEGER NOT NULL DEFAULT 0,
+        completed_result_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, provider_account_id, idempotency_key)
       );
 
       CREATE INDEX IF NOT EXISTS idx_attempts_project ON attempts(project_id, started_at DESC);
@@ -1290,26 +1310,167 @@ export class LocalLedger {
   }
 
   recordCost(entry: CostLedgerEntry): void {
-    this.db
+    this.runTransaction(() => {
+      const attemptRow = this.db
+        .prepare(`SELECT project_id FROM attempts WHERE attempt_id = ?`)
+        .get(entry.attemptId) as { project_id: string } | undefined;
+      if (!attemptRow || attemptRow.project_id !== entry.projectId) {
+        throw new Error(
+          `Attempt "${entry.attemptId}" does not belong to project "${entry.projectId}"`,
+        );
+      }
+      this.db
+        .prepare(
+          `INSERT INTO cost_ledger (
+            entry_id, project_id, attempt_id, category, provider, model,
+            input_tokens, output_tokens, cost_usd, succeeded, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          entry.entryId,
+          entry.projectId,
+          entry.attemptId,
+          entry.category,
+          entry.provider,
+          entry.model,
+          entry.inputTokens,
+          entry.outputTokens,
+          entry.costUsd,
+          entry.succeeded ? 1 : 0,
+          entry.createdAt,
+        );
+    });
+  }
+
+  getAssetGenerationOp(
+    projectId: string,
+    providerAccountId: string,
+    idempotencyKey: string,
+  ): {
+    projectId: string;
+    providerAccountId: string;
+    idempotencyKey: string;
+    logicalFingerprint: string;
+    slotId: string;
+    referenceDigest: string | null;
+    candidateId: string | null;
+    provider: string | null;
+    model: string | null;
+    costUsd: number;
+    costRecorded: boolean;
+    completedResultJson: string | null;
+    createdAt: string;
+    updatedAt: string;
+  } | null {
+    const row = this.db
       .prepare(
-        `INSERT INTO cost_ledger (
-          entry_id, project_id, attempt_id, category, provider, model,
-          input_tokens, output_tokens, cost_usd, succeeded, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `SELECT * FROM asset_generation_ops
+         WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
       )
-      .run(
-        entry.entryId,
-        entry.projectId,
-        entry.attemptId,
-        entry.category,
-        entry.provider,
-        entry.model,
-        entry.inputTokens,
-        entry.outputTokens,
-        entry.costUsd,
-        entry.succeeded ? 1 : 0,
-        entry.createdAt,
-      );
+      .get(projectId, providerAccountId, idempotencyKey) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      projectId: String(row.project_id),
+      providerAccountId: String(row.provider_account_id),
+      idempotencyKey: String(row.idempotency_key),
+      logicalFingerprint: String(row.logical_fingerprint),
+      slotId: String(row.slot_id),
+      referenceDigest: row.reference_digest === null ? null : String(row.reference_digest),
+      candidateId: row.candidate_id === null ? null : String(row.candidate_id),
+      provider: row.provider === null ? null : String(row.provider),
+      model: row.model === null ? null : String(row.model),
+      costUsd: Number(row.cost_usd ?? 0),
+      costRecorded: Number(row.cost_recorded ?? 0) === 1,
+      completedResultJson:
+        row.completed_result_json === null ? null : String(row.completed_result_json),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertAssetGenerationOp(params: {
+    projectId: string;
+    providerAccountId: string;
+    idempotencyKey: string;
+    logicalFingerprint: string;
+    slotId: string;
+    referenceDigest?: string | null;
+    candidateId?: string | null;
+    provider?: string | null;
+    model?: string | null;
+    costUsd?: number;
+    costRecorded?: boolean;
+    completedResultJson?: string | null;
+  }): void {
+    const now = new Date().toISOString();
+    this.runTransaction(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT logical_fingerprint FROM asset_generation_ops
+           WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
+        )
+        .get(params.projectId, params.providerAccountId, params.idempotencyKey) as
+        | { logical_fingerprint: string }
+        | undefined;
+      if (existing) {
+        if (existing.logical_fingerprint !== params.logicalFingerprint) {
+          throw new CommandPayloadMismatchError(
+            `Asset generation idempotencyKey "${params.idempotencyKey}" already registered with different payload fingerprint`,
+          );
+        }
+        this.db
+          .prepare(
+            `UPDATE asset_generation_ops
+             SET reference_digest = COALESCE(?, reference_digest),
+                 candidate_id = COALESCE(?, candidate_id),
+                 provider = COALESCE(?, provider),
+                 model = COALESCE(?, model),
+                 cost_usd = COALESCE(?, cost_usd),
+                 cost_recorded = CASE WHEN ? = 1 THEN 1 ELSE cost_recorded END,
+                 completed_result_json = COALESCE(?, completed_result_json),
+                 updated_at = ?
+             WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
+          )
+          .run(
+            params.referenceDigest ?? null,
+            params.candidateId ?? null,
+            params.provider ?? null,
+            params.model ?? null,
+            params.costUsd ?? null,
+            params.costRecorded ? 1 : 0,
+            params.completedResultJson ?? null,
+            now,
+            params.projectId,
+            params.providerAccountId,
+            params.idempotencyKey,
+          );
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO asset_generation_ops (
+               project_id, provider_account_id, idempotency_key, logical_fingerprint,
+               slot_id, reference_digest, candidate_id, provider, model, cost_usd,
+               cost_recorded, completed_result_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            params.projectId,
+            params.providerAccountId,
+            params.idempotencyKey,
+            params.logicalFingerprint,
+            params.slotId,
+            params.referenceDigest ?? null,
+            params.candidateId ?? null,
+            params.provider ?? null,
+            params.model ?? null,
+            params.costUsd ?? 0,
+            params.costRecorded ? 1 : 0,
+            params.completedResultJson ?? null,
+            now,
+            now,
+          );
+      }
+    });
   }
 
   getProjectTotalCost(projectId: string): {

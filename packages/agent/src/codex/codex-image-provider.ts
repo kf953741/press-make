@@ -117,7 +117,7 @@ export async function generateImageWithCodex(
           ) {
             const p =
               item.status === "completed" && !item.failure
-                ? readCodexImage(item, threadId, env)
+                ? readCodexImage(item, threadId, env, { signal: abort })
                 : Promise.reject(
                     new Error("Codex image generation failed. Check Codex login and quota."),
                   );
@@ -220,7 +220,9 @@ export async function generateImageWithCodex(
     finished = true;
     abort.removeEventListener("abort", onAbort);
     await server?.stop();
-    await Promise.allSettled(images.values());
+    if (!abort.aborted) {
+      await Promise.allSettled(images.values());
+    }
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }

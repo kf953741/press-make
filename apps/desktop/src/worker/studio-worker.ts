@@ -189,7 +189,7 @@ function attachStudioHost(
 
   const host = new StudioHost({
     playtest: proxyPlaytest,
-    codingSessionFactory: ({ project, skillPaths, initialSnapshot }) => {
+    codingSessionFactory: ({ project, workspaceDir, skillPaths, initialSnapshot }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
       const proxySession: CodingSession = {
@@ -239,6 +239,7 @@ function attachStudioHost(
               ...(turnToken ? { turnToken } : {}),
               params: {
                 project,
+                workspaceDir,
                 skillPaths,
                 initialSnapshot: currentSnapshot,
                 request: serializableReq,
@@ -267,7 +268,7 @@ function attachStudioHost(
         id: "codex-cli",
         displayName: "Codex Image",
         kind: "local-cli",
-        guaranteesIdempotencyKeyDedup: true,
+        guaranteesIdempotencyKeyDedup: false,
         async isAvailable() {
           return true;
         },
@@ -306,6 +307,7 @@ function attachStudioHost(
               ...(turnToken ? { turnToken } : {}),
               params: {
                 prompt: req.prompt,
+                idempotencyKey: req.idempotencyKey,
                 ...(req.references.length
                   ? { referenceImages: req.references.map((r) => ({ dataBase64: r.bytesBase64 })) }
                   : {}),

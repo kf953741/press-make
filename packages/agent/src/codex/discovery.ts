@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { access, lstat, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -52,6 +53,61 @@ const ALLOWED_ENV_EXACT = new Set([
   "XDG_CACHE_HOME",
 ]);
 
+function collectVersionedBinDirs(baseDir: string, suffixParts: string[]): string[] {
+  try {
+    const entries = readdirSync(baseDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+    entries.sort((a, b) => compareSemver(b, a));
+    return entries.map((name) => path.join(baseDir, name, ...suffixParts));
+  } catch {
+    return [];
+  }
+}
+
+export function augmentPosixCodexPath(
+  existingPath: string,
+  opts?: { home?: string; extraDirs?: string[] },
+): string {
+  const home = opts?.home || os.homedir();
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  const add = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    parts.push(trimmed);
+  };
+
+  for (const seg of existingPath.split(path.delimiter)) {
+    add(seg);
+  }
+  for (const extra of opts?.extraDirs ?? []) {
+    add(extra);
+  }
+  // GUI-launched macOS/Linux apps (e.g. Finder) inherit a minimal PATH (/usr/bin:/bin:...)
+  // lacking Homebrew / Node managers, breaking `#!/usr/bin/env node` Codex shims!
+  add("/opt/homebrew/bin");
+  add("/opt/homebrew/sbin");
+  add("/usr/local/bin");
+  add(path.join(home, ".volta", "bin"));
+  add(path.join(home, ".mise", "shims"));
+  add(path.join(home, ".asdf", "shims"));
+  add(path.join(home, ".nodenv", "shims"));
+  add(path.join(home, ".local", "bin"));
+  add(path.join(home, ".npm-global", "bin"));
+  if (process.platform === "darwin") {
+    add(path.join(home, "Library", "pnpm"));
+  }
+  for (const dir of collectVersionedBinDirs(path.join(home, ".nvm", "versions", "node"), ["bin"])) {
+    add(dir);
+  }
+  for (const dir of collectVersionedBinDirs(path.join(home, ".fnm", "node-versions"), ["installation", "bin"])) {
+    add(dir);
+  }
+  return parts.join(path.delimiter);
+}
+
 /**
  * Builds a strict allowlist environment for Codex CLI child processes.
  * Intentionally omits OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, PRESSMAKE_*,
@@ -60,6 +116,7 @@ const ALLOWED_ENV_EXACT = new Set([
  */
 export function buildCodexChildEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
+  opts?: { extraPathDirs?: string[] },
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -76,6 +133,12 @@ export function buildCodexChildEnv(
     if (ALLOWED_ENV_EXACT.has(key) || ALLOWED_ENV_EXACT.has(upper) || upper.startsWith("LC_")) {
       out[key] = value;
     }
+  }
+  if (process.platform !== "win32") {
+    out.PATH = augmentPosixCodexPath(out.PATH ?? "", {
+      home: out.HOME || os.homedir(),
+      ...(opts?.extraPathDirs ? { extraDirs: opts.extraPathDirs } : {}),
+    });
   }
   return out;
 }

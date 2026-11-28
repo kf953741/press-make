@@ -142,7 +142,7 @@ export const SubmitAgentTurnRequestSchema = z
     selectedObject: StableObjectRefSchema.optional(),
     stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
     authorizedRuleChangeIds: z.array(z.string().min(1).max(128)).max(32).optional(),
-    maxAiRepairRounds: z.number().int().min(0).max(3).optional(),
+    maxAiRepairRounds: z.number().int().min(0).max(2).optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();

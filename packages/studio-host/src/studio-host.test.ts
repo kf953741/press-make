@@ -1157,14 +1157,30 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(unlocked.committed, unlocked.errorMessage).toBe(true);
 
-      // 3. Idempotent generateAndAdoptAsset: reusing same idempotencyKey + payload invokes provider ONLY ONCE!
+      // 3. Stale CAS on generateAndAdoptAsset MUST reject BEFORE invoking external media provider!
       const st3 = await host.getProjectState();
+      await expect(
+        host.generateAndAdoptAsset({
+          projectId: st3.project.projectId,
+          projectSessionId: st3.projectSessionId,
+          slotId: "hero-boat",
+          prompt: "Stale CAS request must never bill provider",
+          useCurrentSlotAsReference: true,
+          idempotencyKey: "idem-stale-cas",
+          expectedRevision: st3.pointers.previewRev!,
+          expectedCasVersion: st3.pointers.casVersion + 99,
+        }),
+      ).rejects.toThrow(/Stale revision\/CAS/i);
+      expect(providerGenCalls).toBe(0);
+
+      // 3b. Idempotent generateAndAdoptAsset with useCurrentSlotAsReference=true:
+      // exact replay after adoption replaces slot image MUST still return persisted result without MISMATCH or double billing!
       const gen1 = await host.generateAndAdoptAsset({
         projectId: st3.project.projectId,
         projectSessionId: st3.projectSessionId,
         slotId: "hero-boat",
         prompt: "Golden steampunk lantern sailboat",
-        useCurrentSlotAsReference: false,
+        useCurrentSlotAsReference: true,
         idempotencyKey: "idem-boat-001",
         expectedRevision: st3.pointers.previewRev!,
         expectedCasVersion: st3.pointers.casVersion,
@@ -1178,12 +1194,13 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         projectSessionId: st4.projectSessionId,
         slotId: "hero-boat",
         prompt: "Golden steampunk lantern sailboat",
-        useCurrentSlotAsReference: false,
+        useCurrentSlotAsReference: true,
         idempotencyKey: "idem-boat-001",
         expectedRevision: st4.pointers.previewRev!,
         expectedCasVersion: st4.pointers.casVersion,
       });
       expect(gen2.committed, gen2.errorMessage).toBe(true);
+      expect(gen2.revision?.revision).toBe(gen1.revision?.revision);
       expect(providerGenCalls).toBe(1); // Idempotency prevented double generation!
 
       // Reusing same idempotencyKey with different prompt MUST reject with payload mismatch!
@@ -1194,7 +1211,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           projectSessionId: st4b.projectSessionId,
           slotId: "hero-boat",
           prompt: "Different prompt reusing old key",
-          useCurrentSlotAsReference: false,
+          useCurrentSlotAsReference: true,
           idempotencyKey: "idem-boat-001",
           expectedRevision: st4b.pointers.previewRev!,
           expectedCasVersion: st4b.pointers.casVersion,
@@ -1202,7 +1219,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       ).rejects.toThrow(/different payload fingerprint/i);
       expect(providerGenCalls).toBe(1);
 
-      // 4. Inline generated image adoption + explicit user rule pinning
+      // 4. Inline generated image adoption preserves `generated` provenance (NOT `user-upload`) + explicit user rule pinning
       const st5 = await host.getProjectState();
       const inlineAdopted = await host.adoptInlineGeneratedImage({
         projectId: st5.project.projectId,
@@ -1215,6 +1232,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(inlineAdopted.committed, inlineAdopted.errorMessage).toBe(true);
 
       const st6 = await host.getProjectState();
+      const boatSlotAfterInline = st6.assetsManifest?.slots.find((s) => s.slotId === "hero-boat");
+      expect(boatSlotAfterInline?.provenance.source).toBe("generated");
       const rulePin = await host.updateLockedRules({
         projectId: st6.project.projectId,
         projectSessionId: st6.projectSessionId,

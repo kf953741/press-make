@@ -1,6 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ByokApiProtocol, ByokPresetId } from "@pressmake/protocol";
+import { redactSecrets } from "./redact.js";
 
 type ProviderConfigInput = Parameters<ModelRuntime["registerProvider"]>[1];
 
@@ -91,6 +92,48 @@ export interface CreateConfiguredRuntimeParams {
   apiProtocol?: ByokApiProtocol;
 }
 
+export interface ResolvedByokEndpoint {
+  presetId: ByokPresetId;
+  providerId: string;
+  modelId: string;
+  baseUrl?: string;
+  apiProtocol: ByokApiProtocol;
+}
+
+/**
+ * Resolves a BYOK endpoint strictly bound to the chosen preset so switching presets can NEVER
+ * send a newly selected provider's API key to a stale custom Base URL from another preset!
+ * Built-in presets always bind to their canonical provider & official endpoint; custom endpoints
+ * are exclusively allowed on `custom-openai`.
+ */
+export function resolveByokEndpointConfig(params: {
+  presetId?: ByokPresetId;
+  providerId?: string;
+  modelId?: string;
+  baseUrl?: string;
+  apiProtocol?: ByokApiProtocol;
+}): ResolvedByokEndpoint {
+  const presetId: ByokPresetId = params.presetId ?? "openai";
+  const preset = getByokPreset(presetId);
+  const modelId = params.modelId?.trim() || preset.defaultModelId;
+  if (presetId !== "custom-openai") {
+    return {
+      presetId,
+      providerId: preset.providerId,
+      modelId,
+      apiProtocol: preset.defaultApiProtocol,
+    };
+  }
+  const trimmedBaseUrl = params.baseUrl?.trim() || undefined;
+  return {
+    presetId: "custom-openai",
+    providerId: "custom-openai",
+    modelId,
+    ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
+    apiProtocol: params.apiProtocol ?? preset.defaultApiProtocol,
+  };
+}
+
 export async function createConfiguredModelRuntime(
   params: CreateConfiguredRuntimeParams,
 ): Promise<{ runtime: ModelRuntime; model: Model<Api> }> {
@@ -99,20 +142,28 @@ export async function createConfiguredModelRuntime(
     refreshOnCreate: false,
   });
 
-  const preset = params.presetId ? getByokPreset(params.presetId) : undefined;
-  const trimmedBaseUrl = params.baseUrl?.trim() || undefined;
-  const effectiveProtocol: Api =
-    (params.apiProtocol ?? preset?.defaultApiProtocol ?? "openai-completions") as Api;
+  const resolvedCfg = params.presetId
+    ? resolveByokEndpointConfig(params)
+    : {
+        presetId: undefined,
+        providerId: params.providerId,
+        modelId: params.modelId,
+        ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+        apiProtocol: params.apiProtocol ?? ("openai-completions" as ByokApiProtocol),
+      };
+  const preset = resolvedCfg.presetId ? getByokPreset(resolvedCfg.presetId) : undefined;
+  const trimmedBaseUrl = resolvedCfg.baseUrl?.trim() || undefined;
+  const effectiveProtocol: Api = resolvedCfg.apiProtocol as Api;
 
-  // Check if built-in model exists AND user is NOT overriding baseUrl/protocol
+  // Check if built-in model exists AND user is NOT using a custom Base URL
   const builtinModel =
-    !trimmedBaseUrl && !params.apiProtocol
-      ? runtime.getModel(params.providerId, params.modelId)
+    !trimmedBaseUrl && (!params.presetId || params.presetId !== "custom-openai")
+      ? runtime.getModel(resolvedCfg.providerId, resolvedCfg.modelId)
       : undefined;
 
   if (builtinModel) {
     if (params.apiKey) {
-      await runtime.setRuntimeApiKey(params.providerId, params.apiKey);
+      await runtime.setRuntimeApiKey(resolvedCfg.providerId, params.apiKey);
     }
     return { runtime, model: builtinModel };
   }
@@ -120,7 +171,7 @@ export async function createConfiguredModelRuntime(
   const effectiveBaseUrl = trimmedBaseUrl || preset?.defaultBaseUrl;
   if (!effectiveBaseUrl) {
     throw new Error(
-      `Provider "${params.providerId}" requires a Base URL (e.g. https://api.openai.com/v1)`,
+      `Provider "${resolvedCfg.providerId}" requires a Base URL (e.g. https://api.openai.com/v1)`,
     );
   }
   if (!/^https?:\/\//i.test(effectiveBaseUrl)) {
@@ -196,15 +247,20 @@ export async function testByokConnection(
         latencyMs: Date.now() - startedAt,
         providerId: params.providerId,
         modelId: params.modelId,
-        errorMessage: msg.errorMessage || "Model returned an error response",
+        errorMessage: redactSecrets(msg.errorMessage || "Model returned an error response", [
+          params.apiKey,
+        ]),
       };
     }
-    const text = msg.content
-      .filter((c): c is { type: "text"; text: string } => c.type === "text")
-      .map((c) => c.text)
-      .join("")
-      .trim()
-      .slice(0, 80);
+    const text = redactSecrets(
+      msg.content
+        .filter((c): c is { type: "text"; text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("")
+        .trim()
+        .slice(0, 80),
+      [params.apiKey],
+    );
     return {
       ok: true,
       latencyMs: Date.now() - startedAt,
@@ -218,7 +274,9 @@ export async function testByokConnection(
       latencyMs: Date.now() - startedAt,
       providerId: params.providerId,
       modelId: params.modelId,
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: redactSecrets(err instanceof Error ? err.message : String(err), [
+        params.apiKey,
+      ]),
     };
   } finally {
     clearTimeout(timer);

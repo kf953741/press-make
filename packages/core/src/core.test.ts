@@ -1906,6 +1906,17 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             const raw = JSON.parse(await readFile(path.join(req.workspaceDir, "design-constraints.json"), "utf8"));
             raw.lockedRules = [];
             await writeFile(path.join(req.workspaceDir, "design-constraints.json"), JSON.stringify(raw), "utf8");
+          } else if (req.command.kind === "edit" && req.command.prompt.includes("add-unauth-lock")) {
+            const raw = JSON.parse(await readFile(path.join(req.workspaceDir, "design-constraints.json"), "utf8"));
+            raw.lockedRules.push({
+              id: "ai-sneaky-rule",
+              statement: "Unauthorized AI-injected lock",
+              lockedAtRevision: 2,
+              category: "rule",
+            });
+            await writeFile(path.join(req.workspaceDir, "design-constraints.json"), JSON.stringify(raw), "utf8");
+          } else if (req.command.kind === "edit" && req.command.prompt.includes("always-broken")) {
+            await writeFile(path.join(req.workspaceDir, "src", "main.ts"), "export const mode = 'SYNTAX_BROKEN';\n", "utf8");
           }
           return {
             attemptId: req.attemptId,
@@ -2011,10 +2022,70 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       expect(lockedFail.violatedRuleIds).toEqual(["rule-fixed-step"]);
       expect(runCalls).toBe(callsBeforeLock + 1);
 
+      // AI attempting to silently ADD an unauthorized locked rule MUST ALSO be blocked!
+      const p3 = ledger.getProject(project.projectId)!.pointers;
+      const addLockFail = await orch.execute(
+        {
+          commandId: "cmd-r-add-lock",
+          projectId: project.projectId,
+          expectedRevision: p3.previewRev!,
+          expectedCasVersion: p3.casVersion,
+          workerEpoch: p3.workerEpoch,
+          kind: "edit",
+          prompt: "add-unauth-lock",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T00:00:04.000Z",
+        },
+        undefined,
+        { maxAiRepairRounds: 2 },
+      );
+      expect(addLockFail.committed).toBe(false);
+      expect(addLockFail.errorCode).toBe("LOCKED_RULE_VIOLATION");
+      expect(addLockFail.violatedRuleIds).toEqual(["ai-sneaky-rule"]);
+
+      // maxAiRepairRounds is hard-capped at 2 (so even passing 5 only invokes the model 1 + 2 = 3 times!)
+      const callsBeforeCap = runCalls;
+      const p4 = ledger.getProject(project.projectId)!.pointers;
+      const cappedFail = await orch.execute(
+        {
+          commandId: "cmd-r-cap",
+          projectId: project.projectId,
+          expectedRevision: p4.previewRev!,
+          expectedCasVersion: p4.casVersion,
+          workerEpoch: p4.workerEpoch,
+          kind: "edit",
+          prompt: "always-broken",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T00:00:05.000Z",
+        },
+        undefined,
+        { maxAiRepairRounds: 5 },
+      );
+      expect(cappedFail.committed).toBe(false);
+      expect(runCalls).toBe(callsBeforeCap + 3);
+
+      // Cross-project cost_ledger attribution MUST be rejected by composite FK / ownership check!
+      ledger.createProject({ ...project, projectId: "proj-other", name: "Other Project" });
+      expect(() =>
+        ledger.recordCost({
+          entryId: "cross-project-cost",
+          projectId: "proj-other",
+          attemptId: v2.attemptId,
+          category: "llm",
+          provider: "openai",
+          model: "gpt-4.1",
+          inputTokens: 1,
+          outputTokens: 1,
+          costUsd: 0.001,
+          succeeded: true,
+          createdAt: "2026-11-28T00:00:06.000Z",
+        }),
+      ).toThrow(/does not belong|FOREIGN KEY/i);
+
       const costSummary = ledger.getProjectCostSummary(project.projectId);
-      expect(costSummary.llmTurns).toBe(4);
-      expect(costSummary.totalInputTokens).toBe(480);
-      expect(costSummary.totalOutputTokens).toBe(240);
+      expect(costSummary.llmTurns).toBe(8);
+      expect(costSummary.totalInputTokens).toBe(960);
+      expect(costSummary.totalOutputTokens).toBe(480);
       ledger.close();
     } finally {
       await rm(root, { recursive: true, force: true });

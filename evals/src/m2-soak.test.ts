@@ -130,7 +130,20 @@ rl.on("line", (line) => {
   if (msg.method === "thread/start") {
     activeCwd = msg.params.cwd || "";
     const tid = "soak_thr_" + (++threadSeq);
-    send({ id: msg.id, result: { thread: { id: tid }, activePermissionProfile: { id: msg.params.permissions } } });
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: tid },
+        activePermissionProfile: { id: msg.params.permissions },
+        sandbox: {
+          type: "workspaceWrite",
+          writableRoots: [],
+          networkAccess: false,
+          excludeTmpdirEnvVar: true,
+          excludeSlashTmp: true,
+        },
+      },
+    });
     return;
   }
   if (msg.method === "thread/resume") {

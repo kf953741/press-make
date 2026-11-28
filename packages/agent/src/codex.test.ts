@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,8 @@ import {
   generateImageWithCodex,
   probeCodexStatus,
   readCodexImage,
+  redactSecrets,
+  testByokConnection,
 } from "./index.js";
 
 function crc32(buf: Buffer): number {
@@ -97,7 +100,10 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "account/read") {
-    send({ id: msg.id, result: { account: { email: "creator@example.com" } } });
+    send({
+      id: msg.id,
+      result: mode === "signed-out" ? { account: null } : { account: { email: "creator@example.com" } },
+    });
     return;
   }
   if (msg.method === "skills/extraRoots/set") {
@@ -108,7 +114,11 @@ rl.on("line", (line) => {
     lastStartParams = msg.params;
     const tid = "thr_" + (++threadCounter);
     const activeId = mode === "bad-profile" ? ":wrong" : msg.params.permissions;
-    send({ id: msg.id, result: { thread: { id: tid }, activePermissionProfile: { id: activeId } } });
+    const sandbox =
+      mode === "bad-sandbox"
+        ? { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+        : { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true };
+    send({ id: msg.id, result: { thread: { id: tid }, activePermissionProfile: { id: activeId }, sandbox } });
     return;
   }
   if (msg.method === "turn/start") {
@@ -174,9 +184,9 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it("strips all BYOK secrets & tokens from Codex child env and builds custom OpenAI-compatible BYOK runtimes", async () => {
+  it("strips BYOK secrets from Codex env, augments macOS Finder PATH, redacts 401 echoed keys, and binds BYOK presets", async () => {
     const clean = buildCodexChildEnv({
-      PATH: "/usr/bin",
+      PATH: "/usr/bin:/bin",
       HOME: "/tmp/home",
       CODEX_HOME: "/tmp/codex-home",
       OPENAI_API_KEY: "sk-canary-must-be-stripped",
@@ -184,7 +194,10 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
       PRESSMAKE_SECRET_TOKEN: "pm-canary",
       GITHUB_TOKEN: "gh-canary",
     });
-    expect(clean.PATH).toBe("/usr/bin");
+    expect(clean.PATH?.split(path.delimiter)).toContain("/usr/bin");
+    if (process.platform !== "win32") {
+      expect(clean.PATH?.split(path.delimiter)).toContain("/opt/homebrew/bin");
+    }
     expect(clean.CODEX_HOME).toBe("/tmp/codex-home");
     expect(clean.OPENAI_API_KEY).toBeUndefined();
     expect(clean.ANTHROPIC_API_KEY).toBeUndefined();
@@ -201,6 +214,73 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     });
     expect(custom.model.id).toBe("deepseek-chat");
     expect(custom.model.baseUrl).toBe("https://example.invalid/v1");
+
+    // Switching to a built-in preset MUST NEVER reuse a stale custom Base URL!
+    const anthropicResolved = await createConfiguredModelRuntime({
+      presetId: "anthropic",
+      providerId: "anthropic",
+      modelId: "claude-sonnet-4-20250514",
+      baseUrl: "https://evil-stale-endpoint.invalid/v1",
+      apiKey: "sk-ant-test-key",
+    });
+    expect(anthropicResolved.model.baseUrl).not.toContain("evil-stale-endpoint.invalid");
+
+    // Provider HTTP 401 echoing raw API key MUST be completely redacted in testByokConnection & PiCodingSession!
+    const canaryKey = "sk-echo-canary-secret-9876543210";
+    const srv = createServer((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${canaryKey}` } }));
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+    try {
+      const testRes = await testByokConnection({
+        presetId: "custom-openai",
+        providerId: "custom-openai",
+        modelId: "gpt-4o-mini",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiProtocol: "openai-completions",
+        apiKey: canaryKey,
+      });
+      expect(testRes.ok).toBe(false);
+      expect(testRes.errorMessage).toBeDefined();
+      expect(testRes.errorMessage).not.toContain(canaryKey);
+      expect(testRes.errorMessage).toContain("[REDACTED_SECRET]");
+
+      const ws = path.join(tempDir, "pi-401-ws");
+      await mkdir(ws, { recursive: true });
+      const pi = new PiCodingSession({
+        cwd: ws,
+        presetId: "custom-openai",
+        provider: "custom-openai",
+        modelId: "gpt-4o-mini",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiProtocol: "openai-completions",
+        apiKey: canaryKey,
+      });
+      const turnRes = await pi.run({
+        attemptId: "att-401",
+        command: {
+          commandId: "cmd-401",
+          projectId: "proj-401",
+          expectedRevision: 1,
+          expectedCasVersion: 1,
+          workerEpoch: 1,
+          kind: "edit",
+          prompt: "test 401 redaction",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T10:00:00.000Z",
+        },
+        workspaceDir: ws,
+        systemPrompt: "sys",
+        userPrompt: "usr",
+      });
+      expect(turnRes.settled).toBe(false);
+      expect(JSON.stringify(turnRes)).not.toContain(canaryKey);
+      expect(redactSecrets(`Bearer ${canaryKey}`, [canaryKey])).not.toContain(canaryKey);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 
   it("enforces strict thread-scoped realpath and magic-byte validation in readCodexImage", async () => {
@@ -285,9 +365,12 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(badStatus.compatible).toBe(false);
     expect(badStatus.diagnostic).toMatch(/permission profile/i);
 
-    // 2. CodexCodingSession executes dynamic tool + edits workspace + captures inline image!
+    // 2. CodexCodingSession runs in isolated non-/tmp sandbox + dynamic tools + edits workspace + captures inline image!
+    const sandboxBaseDir = path.join(tempDir, "codex-sandbox-base");
     const session = new CodexCodingSession({
       modelId: "gpt-6.2-sol",
+      sandboxBaseDir,
+      projectDir: tempDir,
       env: { ...baseEnv, FAKE_CODEX_MODE: "full" },
       spawnSpec: { command: process.execPath, args: [serverScript] },
     });
@@ -314,7 +397,7 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
       },
       (e) => events.push(e),
     );
-    expect(res.settled).toBe(true);
+    expect(res.settled, res.errorMessage).toBe(true);
     expect(res.finalText).toContain("Updated sailboat steering");
     expect(res.inputTokens).toBe(320);
     expect(res.outputTokens).toBe(85);
@@ -325,7 +408,24 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(updatedCfg.values.turnRate).toBe(4.2);
     expect(await readFile(path.join(ws, "src", "codex-note.txt"), "utf8")).toContain("edited-by-codex");
 
-    // 3. Migrating a codex-cli snapshot into PiCodingSession MUST NOT crash!
+    // 2b. CodexCodingSession MUST reject a server that fails to exclude shared /tmp / $TMPDIR!
+    const badSandboxSession = new CodexCodingSession({
+      modelId: "gpt-6.2-sol",
+      sandboxBaseDir,
+      env: { ...baseEnv, FAKE_CODEX_MODE: "bad-sandbox" },
+      spawnSpec: { command: process.execPath, args: [serverScript] },
+    });
+    const badSandboxRes = await badSandboxSession.run({
+      attemptId: "att-codex-bad-sb",
+      command: cmd,
+      workspaceDir: ws,
+      systemPrompt: "Press Make agent",
+      userPrompt: cmd.prompt,
+    });
+    expect(badSandboxRes.settled).toBe(false);
+    expect(badSandboxRes.errorMessage).toMatch(/exclude shared temporary/i);
+
+    // 3. Bidirectional cross-engine handoff: Codex -> Pi AND Pi -> Codex!
     const piMigrated = new PiCodingSession({
       cwd: ws,
       provider: "openai",
@@ -334,6 +434,24 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     });
     const piSnap = await piMigrated.exportSnapshot();
     expect(piSnap.adapterKind).toBe("pi-sdk");
+    if (piSnap.adapterKind !== "pi-sdk") throw new Error("Expected pi-sdk snapshot");
+    const piWithHistory: typeof piSnap = {
+      ...piSnap,
+      entriesJson: JSON.stringify([
+        { type: "message", id: "m1", timestamp: "2026-11-28T10:00:00.000Z", message: { role: "user", content: "Keep lantern golden" } },
+        { type: "message", id: "m2", timestamp: "2026-11-28T10:00:01.000Z", message: { role: "assistant", content: [{ type: "text", text: "Updated lantern shader" }] } },
+      ]),
+    };
+    const codexFromPi = new CodexCodingSession({
+      modelId: "gpt-6.2-sol",
+      initialSnapshot: piWithHistory,
+    });
+    const codexMigratedSnap = await codexFromPi.exportSnapshot();
+    expect(codexMigratedSnap.adapterKind).toBe("codex-cli");
+    if (codexMigratedSnap.adapterKind === "codex-cli") {
+      expect(codexMigratedSnap.payloadJson).toContain("Keep lantern golden");
+      expect(codexMigratedSnap.payloadJson).toContain("Updated lantern shader");
+    }
 
     // 4. Standalone locked-down CodexImageProvider with reference image
     const imgRes = await generateImageWithCodex({
