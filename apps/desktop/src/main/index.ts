@@ -48,8 +48,10 @@ if (IS_SMOKE_TEST) {
   process.on("uncaughtException", (err) => reportFatalSmokeError("uncaughtException", err));
   process.on("unhandledRejection", (err) => reportFatalSmokeError("unhandledRejection", err));
   app.commandLine.appendSwitch("mute-audio");
+  // Keep hardware compositor active (do NOT call `app.disableHardwareAcceleration()`, which
+  // forces Electron 45 Windows onto a broken software OSR path that rejects `CreateFrameSink`!).
+  // Disable WebGL only on Windows CI smoke so Phaser.AUTO picks 60 FPS Canvas2D cleanly.
   if (process.platform === "win32" && process.env.CI === "true") {
-    app.disableHardwareAcceleration();
     app.commandLine.appendSwitch("disable-webgl");
     app.commandLine.appendSwitch("disable-webgl2");
   }

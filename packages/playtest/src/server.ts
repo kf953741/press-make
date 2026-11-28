@@ -231,6 +231,8 @@ export async function startSealedArtifactServer(
     getBlockedEgress: () => [...blockedEgress],
     close: () =>
       new Promise<void>((resolve, reject) => {
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

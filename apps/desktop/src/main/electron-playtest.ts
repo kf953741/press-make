@@ -37,8 +37,18 @@ interface ElectronPlaytestPageHandle {
   win: BrowserWindow;
   sess: Session;
   cdp: Electron.Debugger;
+  tag: string;
+  getPaintSeq(): number;
   getLatestPaintImage(): Electron.NativeImage | null;
+  resetPaintCache(): void;
+  waitForNextPaint(sinceSeq: number, timeoutMs: number, signal?: AbortSignal): Promise<Electron.NativeImage | null>;
   close(): Promise<void>;
+}
+
+const TRACE_PLAYTEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
+function tracePt(startMs: number, tag: string, msg: string): void {
+  if (!TRACE_PLAYTEST) return;
+  console.log(`[playtest +${Date.now() - startMs}ms] [${tag}] ${msg}`);
 }
 
 interface ElementCenterResult {
@@ -120,10 +130,24 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       throw makeAbortError();
     }
     const startMs = Date.now();
+    tracePt(startMs, "runner", `start seed=${params.seed} scene=${params.startSceneId} viewports=${params.profile.viewports.map((v) => v.id).join(",")}`);
     await verifyBuiltArtifactOnDisk(params.artifact);
 
     const framesDir = path.join(params.evidenceOutputDir, "frames");
     await mkdir(framesDir, { recursive: true });
+
+    // Internal 90-second runner deadline so a stuck viewport always aborts, cleans up,
+    // and reports the exact failing stage BEFORE the outer 120s worker RPC deadline!
+    const runnerAc = new AbortController();
+    let timedOutInternal = false;
+    const internalTimer = setTimeout(() => {
+      timedOutInternal = true;
+      tracePt(startMs, "runner", "INTERNAL 90s DEADLINE REACHED — aborting active playtest");
+      runnerAc.abort();
+    }, 90_000);
+    const onExternalAbort = () => runnerAc.abort();
+    params.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    const effectiveSignal = runnerAc.signal;
 
     let server: SealedArtifactServer | null = null;
     const activeHandles = new Set<ElectronPlaytestPageHandle>();
@@ -135,11 +159,15 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       activeHandles.clear();
       void server?.close().catch(() => {});
     };
-    params.signal?.addEventListener("abort", onAbort, { once: true });
+    effectiveSignal.addEventListener("abort", onAbort, { once: true });
 
     try {
       server = await startSealedArtifactServer(params.artifact, { mode: "playtest" });
-      if (params.signal?.aborted) throw makeAbortError();
+      if (effectiveSignal.aborted) {
+        throw timedOutInternal
+          ? new Error("ElectronPlaytestRunner timed out after 90s before viewport loop")
+          : makeAbortError();
+      }
 
       const browserVersion = process.versions.chrome || "unknown";
       const environments: RuntimeEnvironmentInfo[] = [];
@@ -152,8 +180,13 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       let allViewportsDetectedHook = true;
 
       for (const vp of params.profile.viewports) {
-        if (params.signal?.aborted) throw makeAbortError();
+        if (effectiveSignal.aborted) {
+          throw timedOutInternal
+            ? new Error(`ElectronPlaytestRunner timed out after 90s before viewport "${vp.id}"`)
+            : makeAbortError();
+        }
         const vpResult = await this.runViewport({
+          startMs,
           browserVersion,
           baseUrl: server.baseUrl,
           viewport: vp,
@@ -162,7 +195,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           startSceneId: params.startSceneId,
           framesDir,
           activeHandles,
-          ...(params.signal ? { signal: params.signal } : {}),
+          signal: effectiveSignal,
         });
         environments.push(vpResult.env);
         assertions.push(...vpResult.assertions);
@@ -174,7 +207,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if (!vpResult.hookDetected) allViewportsDetectedHook = false;
       }
 
-      if (params.signal?.aborted) throw makeAbortError();
+      if (effectiveSignal.aborted) {
+        throw timedOutInternal
+          ? new Error("ElectronPlaytestRunner timed out after 90s before finalizing evidence")
+          : makeAbortError();
+      }
 
       const tracePath = path.join(params.evidenceOutputDir, "trace.json");
       await writeFile(tracePath, JSON.stringify(allTrace, null, 2), "utf8");
@@ -204,18 +241,35 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         "utf8",
       );
 
+      tracePt(startMs, "runner", `done promotable=${finalEvidence.promotable} frames=${contactSheetPaths.length}`);
       return finalEvidence;
+    } catch (err) {
+      if (timedOutInternal) {
+        throw new Error(
+          `ElectronPlaytestRunner hit 90s internal deadline (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
+      throw err;
     } finally {
-      params.signal?.removeEventListener("abort", onAbort);
+      clearTimeout(internalTimer);
+      params.signal?.removeEventListener("abort", onExternalAbort);
+      effectiveSignal.removeEventListener("abort", onAbort);
       for (const handle of activeHandles) {
         await handle.close().catch(() => {});
       }
       activeHandles.clear();
-      await server?.close().catch(() => {});
+      if (server) {
+        await Promise.race([
+          server.close().catch(() => {}),
+          new Promise<void>((r) => setTimeout(r, 2000)),
+        ]);
+      }
     }
   }
 
   private async openIsolatedPage(params: {
+    startMs: number;
+    tag: string;
     viewport: ViewportPreset;
     allowedOrigin: string;
     profile: PlaytestProfile;
@@ -248,6 +302,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       callback({ cancel: true });
     });
 
+    const disableWebglForCi =
+      process.platform === "win32" &&
+      process.env.CI === "true" &&
+      !params.profile.requiresWebGL;
+
     const win = new BrowserWindow({
       show: false,
       width: vp.width,
@@ -257,10 +316,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       backgroundColor: "#0c131d",
       webPreferences: {
         session: sess,
-        // Offscreen rendering (OSR) with explicit 60Hz frame pacing guarantees deterministic
-        // `requestAnimationFrame` ticks and non-blocking `paint` frame capture on hidden
-        // windows across macOS AND headless Windows (where hidden non-OSR HWNDs stall rAF at <1 FPS!).
-        offscreen: true,
+        // Offscreen rendering (OSR) with non-shared CPU bitmap (`useSharedTexture: false`) + 60Hz
+        // frame pacing keeps compositor frame-sink creation reliable on headless Windows while
+        // preserving full OS sandbox isolation (`sandbox: true`) and deterministic 60Hz rAF ticks.
+        offscreen: {
+          useSharedTexture: false,
+          deviceScaleFactor: 1,
+        },
+        webgl: !disableWebglForCi,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -272,11 +335,26 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       },
     });
     win.webContents.setFrameRate(60);
+
+    let paintSeq = 0;
     let latestPaintImage: Electron.NativeImage | null = null;
+    const paintWaiters = new Set<(img: Electron.NativeImage) => void>();
     win.webContents.on("paint", (_ev, _dirty, image) => {
       if (image && !image.isEmpty()) {
+        paintSeq += 1;
         latestPaintImage = image;
+        if (paintSeq === 1) {
+          const sz = image.getSize();
+          tracePt(params.startMs, params.tag, `first paint (${sz.width}x${sz.height})`);
+        }
+        for (const fn of paintWaiters) {
+          fn(image);
+        }
+        paintWaiters.clear();
       }
+    });
+    win.webContents.on("render-process-gone", (_ev, details) => {
+      tracePt(params.startMs, params.tag, `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
     });
 
     // Restrict WebRTC IP/UDP leak paths at the Chromium network layer
@@ -291,16 +369,48 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     });
 
     const cdp = win.webContents.debugger;
+    cdp.on("detach", (_ev, reason) => {
+      tracePt(params.startMs, params.tag, `cdp detached reason=${reason}`);
+    });
     let closed = false;
     const handle: ElectronPlaytestPageHandle = {
       win,
       sess,
       cdp,
+      tag: params.tag,
+      getPaintSeq: () => paintSeq,
       getLatestPaintImage: () => latestPaintImage,
+      resetPaintCache: () => {
+        latestPaintImage = null;
+      },
+      waitForNextPaint(sinceSeq, timeoutMs, signal) {
+        if (paintSeq > sinceSeq && latestPaintImage && !latestPaintImage.isEmpty()) {
+          return Promise.resolve(latestPaintImage);
+        }
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = (img: Electron.NativeImage | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            paintWaiters.delete(onPaint);
+            signal?.removeEventListener("abort", onAbort);
+            resolve(img);
+          };
+          const onPaint = (img: Electron.NativeImage) => {
+            if (paintSeq > sinceSeq) finish(img);
+          };
+          const onAbort = () => finish(null);
+          const timer = setTimeout(() => finish(latestPaintImage), timeoutMs);
+          paintWaiters.add(onPaint);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      },
       async close() {
         if (closed) return;
         closed = true;
         params.activeHandles.delete(handle);
+        paintWaiters.clear();
         try {
           if (!win.isDestroyed() && cdp.isAttached()) {
             cdp.detach();
@@ -319,7 +429,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           sess.webRequest.onBeforeRequest(null);
           await Promise.race([
             Promise.allSettled([sess.clearStorageData(), sess.clearCache()]),
-            new Promise<void>((r) => setTimeout(r, 2500)),
+            new Promise<void>((r) => setTimeout(r, 2000)),
           ]);
         } catch {
           // ignore
@@ -331,10 +441,12 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     params.activeHandles.add(handle);
 
     try {
+      tracePt(params.startMs, params.tag, "openIsolatedPage: load about:blank");
       // Commit an initial blank document first (with bounded timeout) so the sandboxed
       // RenderFrameHost exists before attaching CDP and enabling domains!
       await navigateWithTimeout(handle, "about:blank", 8_000, params.signal);
 
+      tracePt(params.startMs, params.tag, "openIsolatedPage: cdp attach & enable");
       cdp.attach("1.3");
       await cdpSendWithTimeout(handle, "Page.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(handle, "Runtime.enable", undefined, 8_000, params.signal);
@@ -394,6 +506,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           params.signal,
         );
       }
+      tracePt(params.startMs, params.tag, "openIsolatedPage: ready");
 
       const recordConsoleError = (rawText: string) => {
         const text = `[${vp.id}] ${rawText}`;
@@ -434,6 +547,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
   }
 
   private async runViewport(params: {
+    startMs: number;
     browserVersion: string;
     baseUrl: string;
     viewport: ViewportPreset;
@@ -484,7 +598,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     // =========================================================================
     // Phase A: Cold-Start Zero-Input Control Run in Isolated Partition A
     // =========================================================================
+    const ctrlTag = `${vp.id}:ctrl`;
     const ctrlHandle = await this.openIsolatedPage({
+      startMs: params.startMs,
+      tag: ctrlTag,
       viewport: vp,
       allowedOrigin,
       profile: params.profile,
@@ -497,6 +614,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     try {
       let navigationError: string | undefined;
       try {
+        ctrlHandle.resetPaintCache();
+        tracePt(params.startMs, ctrlTag, `load game url`);
         await navigateWithTimeout(ctrlHandle, url, params.profile.bootTimeoutMs, params.signal);
       } catch (err) {
         if ((err as Error).name === "AbortError") throw err;
@@ -507,18 +626,23 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       if (!navigationError) {
         await waitForBootReady(ctrlHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
         await sleep(180, params.signal);
+        tracePt(params.startMs, ctrlTag, `boot ready (paintSeq=${ctrlHandle.getPaintSeq()})`);
       }
 
       const probe: RuntimeProbeResult = await evalJson<RuntimeProbeResult>(
         ctrlHandle,
         IN_PAGE_PROBE_RUNTIME_FN,
-      ).catch(() => ({
-        webgl2Available: false,
-        scrollW: 0,
-        clientW: 0,
-        hasCanvas: false,
-        hasHook: false,
-      }));
+        params.signal,
+      ).catch((err) => {
+        if ((err as Error).name === "AbortError") throw err;
+        return {
+          webgl2Available: false,
+          scrollW: 0,
+          clientW: 0,
+          hasCanvas: false,
+          hasHook: false,
+        };
+      });
 
       hookDetected = probe.hasHook;
       env = {
@@ -539,8 +663,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       };
 
       const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
-      await capturePng(ctrlHandle, frameMenu);
-      frames.push(frameMenu);
+      if (await capturePng(ctrlHandle, frameMenu, params.startMs, "01-menu", params.signal)) {
+        frames.push(frameMenu);
+      }
 
       // Assertion 1: boot_no_errors
       const bootOk =
@@ -580,7 +705,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       });
 
       const menuSnapRes = probe.hasHook
-        ? await readSnapshotSafe(ctrlHandle)
+        ? await readSnapshotSafe(ctrlHandle, params.signal)
         : { ok: false as const, error: "Hook missing" };
       if (!menuSnapRes.ok && probe.hasHook) {
         pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${menuSnapRes.error}`);
@@ -592,7 +717,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError && probe.hasHook) {
-        await evalVoid(ctrlHandle, IN_PAGE_INSTALL_RECORDER_FN);
+        await evalVoid(ctrlHandle, IN_PAGE_INSTALL_RECORDER_FN, params.signal);
       }
 
       let startInteractionError: string | undefined;
@@ -606,7 +731,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
       }
 
-      const snapCtrlStartRes = probe.hasHook ? await readSnapshotSafe(ctrlHandle) : null;
+      const snapCtrlStartRes = probe.hasHook ? await readSnapshotSafe(ctrlHandle, params.signal) : null;
       snapCtrlStart = snapCtrlStartRes?.ok ? snapCtrlStartRes.snapshot : null;
       if (snapCtrlStartRes && !snapCtrlStartRes.ok) {
         ctrlDrained.violations.push(`start snapshot malformed: ${snapCtrlStartRes.error}`);
@@ -642,8 +767,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
 
       if (startOk && probe.hasHook) {
-        await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
-        const drained = await drainRecordedTrajectory(ctrlHandle);
+        const reached = await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
+        const drained = await drainRecordedTrajectory(ctrlHandle, params.signal);
+        tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
         ctrlDrained = {
           points: drained.points,
           violations: [...ctrlDrained.violations, ...drained.violations],
@@ -651,8 +777,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
-      await capturePng(ctrlHandle, framePlaying);
-      frames.push(framePlaying);
+      if (await capturePng(ctrlHandle, framePlaying, params.startMs, "02-playing", params.signal)) {
+        frames.push(framePlaying);
+      }
 
       assertions.push({
         id: "start_transitions_to_playing",
@@ -673,13 +800,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             }),
       });
     } finally {
+      tracePt(params.startMs, ctrlTag, "closing ctrlHandle");
       await ctrlHandle.close();
     }
 
     // =========================================================================
     // Phase B & C: Identical Cold-Start Real-Input Run + Restart Cleanliness
     // =========================================================================
+    const inputTag = `${vp.id}:input`;
     const inputHandle = await this.openIsolatedPage({
+      startMs: params.startMs,
+      tag: inputTag,
       viewport: vp,
       allowedOrigin,
       profile: params.profile,
@@ -700,15 +831,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       if (startOk && hookDetected) {
         try {
+          inputHandle.resetPaintCache();
+          tracePt(params.startMs, inputTag, "load game url");
           await navigateWithTimeout(inputHandle, url, params.profile.bootTimeoutMs, params.signal);
           await waitForBootReady(inputHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
           await sleep(160, params.signal);
-          await evalVoid(inputHandle, IN_PAGE_INSTALL_RECORDER_FN);
+          await evalVoid(inputHandle, IN_PAGE_INSTALL_RECORDER_FN, params.signal);
 
           await triggerRealStart(inputHandle, vp, trace, params.signal);
           await sleep(60, params.signal);
 
-          const snapInStartRes = await readSnapshotSafe(inputHandle);
+          const snapInStartRes = await readSnapshotSafe(inputHandle, params.signal);
           snapInputStart = snapInStartRes.ok ? snapInStartRes.snapshot : null;
           if (!snapInStartRes.ok) {
             inputDrained.violations.push(`input-run start snapshot malformed: ${snapInStartRes.error}`);
@@ -753,8 +886,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                 params.signal,
               );
             }
-            await waitForRecordedTick(inputHandle, 28, 3000, params.signal);
-            const drained = await drainRecordedTrajectory(inputHandle);
+            const reachedIn = await waitForRecordedTick(inputHandle, 28, 3000, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+            tracePt(params.startMs, inputTag, `mobile input trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
             inputDrained = {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
@@ -764,10 +898,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
             await cdpKeyEvent(inputHandle, "rawKeyDown", "Space", params.signal);
             await cdpKeyEvent(inputHandle, "rawKeyDown", "ArrowRight", params.signal);
-            await waitForRecordedTick(inputHandle, 28, 3500, params.signal);
+            const reachedIn = await waitForRecordedTick(inputHandle, 28, 3500, params.signal);
             await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight", params.signal);
             await cdpKeyEvent(inputHandle, "keyUp", "Space", params.signal);
-            const drained = await drainRecordedTrajectory(inputHandle);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+            tracePt(params.startMs, inputTag, `desktop input trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
             inputDrained = {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
@@ -781,13 +916,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
       }
 
-      const fallbackEndRes = !inputDrained.points.at(-1) && hookDetected ? await readSnapshotSafe(inputHandle) : null;
+      const fallbackEndRes = !inputDrained.points.at(-1) && hookDetected ? await readSnapshotSafe(inputHandle, params.signal) : null;
       snapInputEnd =
         inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
 
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
-      await capturePng(inputHandle, frameAction);
-      frames.push(frameAction);
+      if (await capturePng(inputHandle, frameAction, params.startMs, "03-action", params.signal)) {
+        frames.push(frameAction);
+      }
 
       const inputCheck = inputInteractionError
         ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
@@ -806,21 +942,21 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       if (startOk && hookDetected && !inputInteractionError) {
         try {
-          await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN);
+          await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
           await triggerRealRestart(inputHandle, vp.hasTouch, trace, snapInputEnd?.tick ?? 26, params.signal);
-          await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN);
+          await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
           await sleep(80, params.signal);
 
-          const snapAfterRes = await readSnapshotSafe(inputHandle);
+          const snapAfterRes = await readSnapshotSafe(inputHandle, params.signal);
           snapAfterRestart = snapAfterRes.ok ? snapAfterRes.snapshot : null;
           if (!snapAfterRes.ok) {
             postRestartDrained.violations.push(`post-restart snapshot malformed: ${snapAfterRes.error}`);
           }
           if (snapAfterRestart && snapAfterRestart.phase === "menu") {
-            await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN);
+            await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
             await triggerRealStart(inputHandle, vp, trace, params.signal);
             await sleep(80, params.signal);
-            const afterMenuStartRes = await readSnapshotSafe(inputHandle);
+            const afterMenuStartRes = await readSnapshotSafe(inputHandle, params.signal);
             if (!afterMenuStartRes.ok) {
               postRestartDrained.violations.push(
                 `post-restart start snapshot malformed: ${afterMenuStartRes.error}`,
@@ -838,16 +974,18 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                   `post-restart start changed seed/scene: got (seed=${afterMenuStartRes.snapshot.seed}, scene=${afterMenuStartRes.snapshot.sceneId}), expected (seed=${params.seed}, scene=${params.startSceneId})`,
                 );
               }
-              await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
-              const drained = await drainRecordedTrajectory(inputHandle);
+              const reachedRb = await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
+              const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+              tracePt(params.startMs, inputTag, `post-restart trajectory reachedTick=${reachedRb} samples=${drained.points.length}`);
               postRestartDrained = {
                 points: drained.points,
                 violations: [...postRestartDrained.violations, ...drained.violations],
               };
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
-            await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
-            const drained = await drainRecordedTrajectory(inputHandle);
+            const reachedRb = await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+            tracePt(params.startMs, inputTag, `post-restart trajectory reachedTick=${reachedRb} samples=${drained.points.length}`);
             postRestartDrained = {
               points: drained.points,
               violations: [...postRestartDrained.violations, ...drained.violations],
@@ -860,8 +998,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
-      await capturePng(inputHandle, frameRestart);
-      frames.push(frameRestart);
+      if (await capturePng(inputHandle, frameRestart, params.startMs, "04-restarted", params.signal)) {
+        frames.push(frameRestart);
+      }
 
       const restartCheck = finalRestartError
         ? { ok: false, reason: `Restart interaction failed: ${finalRestartError}` }
@@ -896,6 +1035,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         hookDetected,
       };
     } finally {
+      tracePt(params.startMs, inputTag, "closing inputHandle");
       await inputHandle.close();
     }
   }
@@ -974,6 +1114,7 @@ async function evalJson<T>(
   handle: ElectronPlaytestPageHandle,
   expression: string,
   signal?: AbortSignal,
+  timeoutMs = 8_000,
 ): Promise<T> {
   const res = await cdpSendWithTimeout<{
     exceptionDetails?: { exception?: { description?: string }; text?: string };
@@ -986,7 +1127,7 @@ async function evalJson<T>(
       returnByValue: true,
       awaitPromise: true,
     },
-    10_000,
+    timeoutMs,
     signal,
   );
   if (res?.exceptionDetails) {
@@ -999,8 +1140,12 @@ async function evalJson<T>(
   return res?.result?.value as T;
 }
 
-async function evalVoid(handle: ElectronPlaytestPageHandle, expression: string): Promise<void> {
-  await evalJson(handle, expression);
+async function evalVoid(
+  handle: ElectronPlaytestPageHandle,
+  expression: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  await evalJson(handle, expression, signal);
 }
 
 async function waitForBootReady(
@@ -1011,10 +1156,16 @@ async function waitForBootReady(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw makeAbortError();
+    const remaining = Math.max(250, Math.min(3_000, deadline - Date.now()));
     const ready = await evalJson<boolean>(
       handle,
       `Boolean(window.__PRESSMAKE__ || document.querySelector("canvas"))`,
-    ).catch(() => false);
+      signal,
+      remaining,
+    ).catch((err) => {
+      if ((err as Error).name === "AbortError") throw err;
+      return false;
+    });
     if (ready) return;
     await sleep(40, signal);
   }
@@ -1022,11 +1173,15 @@ async function waitForBootReady(
 
 async function readSnapshotSafe(
   handle: ElectronPlaytestPageHandle,
+  signal?: AbortSignal,
+  timeoutMs = 5_000,
 ): Promise<{ ok: true; snapshot: GameSnapshot } | { ok: false; error: string }> {
   try {
     const raw = await evalJson<unknown>(
       handle,
       `(() => (window.__PRESSMAKE__ && window.__PRESSMAKE__.getSnapshot ? window.__PRESSMAKE__.getSnapshot() : null))()`,
+      signal,
+      timeoutMs,
     );
     if (raw === null || raw === undefined) {
       return { ok: false, error: "window.__PRESSMAKE__.getSnapshot() returned null/undefined" };
@@ -1040,6 +1195,7 @@ async function readSnapshotSafe(
     }
     return { ok: true, snapshot: parsed.data };
   } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
@@ -1049,29 +1205,43 @@ async function waitForRecordedTick(
   targetTick: number,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<number> {
   const deadline = Date.now() + timeoutMs;
+  let lastTick = 0;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw makeAbortError();
+    const remaining = Math.max(250, Math.min(2_500, deadline - Date.now()));
     const maxTick = await evalJson<number>(
       handle,
       `(() => {
         const arr = window.__pmSamples || [];
         return arr.length ? arr[arr.length - 1].tick : 0;
       })()`,
-    ).catch(() => 0);
-    if (maxTick >= targetTick) return;
+      signal,
+      remaining,
+    ).catch((err) => {
+      if ((err as Error).name === "AbortError") throw err;
+      return lastTick;
+    });
+    lastTick = maxTick;
+    if (maxTick >= targetTick) return maxTick;
     await sleep(30, signal);
   }
+  return lastTick;
 }
 
 async function drainRecordedTrajectory(
   handle: ElectronPlaytestPageHandle,
+  signal?: AbortSignal,
 ): Promise<DrainedTrajectory> {
   const raw = await evalJson<{ samples: unknown[]; errors: string[] }>(
     handle,
     IN_PAGE_DRAIN_RECORDER_FN,
-  ).catch(() => ({ samples: [], errors: ["Failed to drain recorder"] }));
+    signal,
+  ).catch((err) => {
+    if ((err as Error).name === "AbortError") throw err;
+    return { samples: [], errors: ["Failed to drain recorder"] };
+  });
   return parseDrainedTrajectory(raw.samples, raw.errors);
 }
 
@@ -1171,7 +1341,8 @@ async function cdpTouchHoldUntilTick(
     const deadline = Date.now() + maxMs;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw makeAbortError();
-      const snap = await readSnapshotSafe(handle);
+      const remaining = Math.max(250, Math.min(2_000, deadline - Date.now()));
+      const snap = await readSnapshotSafe(handle, signal, remaining);
       if (snap.ok && snap.snapshot.tick >= targetTick && Date.now() >= minHoldEnd) {
         break;
       }
@@ -1271,34 +1442,73 @@ async function triggerRealRestart(
   trace.push({ tick, action: "key_up", key: "KeyR" });
 }
 
-async function capturePng(handle: ElectronPlaytestPageHandle, outPath: string): Promise<void> {
+async function capturePng(
+  handle: ElectronPlaytestPageHandle,
+  outPath: string,
+  startMs: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
   try {
-    if (handle.win.isDestroyed()) return;
-    // Trigger an OSR paint tick if needed and prefer the non-blocking OSR `paint` bitmap
-    // so headless Windows software rendering never deadlocks inside `capturePage()`.
-    let image = handle.getLatestPaintImage();
-    if (!image || image.isEmpty()) {
-      try {
-        handle.win.webContents.invalidate();
-      } catch {
-        // ignore
-      }
-      await new Promise((r) => setTimeout(r, 90));
-      image = handle.getLatestPaintImage();
+    if (handle.win.isDestroyed()) return false;
+    const beforeSeq = handle.getPaintSeq();
+    try {
+      handle.win.webContents.invalidate();
+    } catch {
+      // ignore
     }
-    if (!image || image.isEmpty()) {
-      image = await Promise.race([
-        handle.win.webContents.capturePage(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-      ]);
-    }
+    let image = await handle.waitForNextPaint(beforeSeq, 350, signal);
+    let source = "osr-paint";
+
     if (image && !image.isEmpty()) {
       const png = image.toPNG();
       if (png.byteLength > 0) {
         await writeFile(outPath, png);
+        tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
+        return true;
       }
     }
-  } catch {
-    // Best-effort capture (never masks primary assertion result)
+
+    // Fallback 1: bounded CDP surface screenshot
+    try {
+      const cdpShot = await cdpSendWithTimeout<{ data?: string }>(
+        handle,
+        "Page.captureScreenshot",
+        { format: "png", fromSurface: true },
+        2_500,
+        signal,
+      );
+      if (cdpShot?.data) {
+        const png = Buffer.from(cdpShot.data, "base64");
+        if (png.byteLength > 0) {
+          await writeFile(outPath, png);
+          source = "cdp-surface";
+          tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to capturePage
+    }
+
+    // Fallback 2: bounded capturePage
+    image = await Promise.race([
+      handle.win.webContents.capturePage(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2_500)),
+    ]);
+    if (image && !image.isEmpty()) {
+      const png = image.toPNG();
+      if (png.byteLength > 0) {
+        await writeFile(outPath, png);
+        source = "capturePage";
+        tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
+        return true;
+      }
+    }
+    tracePt(startMs, handle.tag, `capture ${label} FAILED (empty frame)`);
+    return false;
+  } catch (err) {
+    tracePt(startMs, handle.tag, `capture ${label} ERROR (${err instanceof Error ? err.message : String(err)})`);
+    return false;
   }
 }
