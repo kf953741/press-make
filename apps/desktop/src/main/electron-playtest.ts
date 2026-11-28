@@ -629,7 +629,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
 
       if (startOk && probe.hasHook) {
-        await waitForRecordedTick(ctrlHandle, 36, 1300, params.signal);
+        await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
         const drained = await drainRecordedTrajectory(ctrlHandle);
         ctrlDrained = {
           points: drained.points,
@@ -709,21 +709,38 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           }
 
           if (vp.hasTouch) {
+            const startTick = snapInputStart?.tick ?? 1;
             const boostEl = await locateElementCenter(inputHandle, "#touch-boost");
             if (boostEl.found && boostEl.visible && boostEl.enabled) {
-              trace.push({ tick: snapInputStart?.tick ?? 1, action: "click_selector", selector: "#touch-boost" });
-              await cdpTouchHold(inputHandle, boostEl.x, boostEl.y, 220, params.signal);
+              trace.push({ tick: startTick, action: "click_selector", selector: "#touch-boost" });
+              await cdpTouchHoldUntilTick(
+                inputHandle,
+                boostEl.x,
+                boostEl.y,
+                startTick + 10,
+                2200,
+                params.signal,
+              );
             }
+            const midSnap = await readSnapshotSafe(inputHandle);
+            const midTick = midSnap.ok ? midSnap.snapshot.tick : startTick + 10;
             const rightEl = await locateElementCenter(inputHandle, "#touch-right");
             if (rightEl.found && rightEl.visible && rightEl.enabled) {
               trace.push({
-                tick: (snapInputStart?.tick ?? 1) + 12,
+                tick: midTick,
                 action: "click_selector",
                 selector: "#touch-right",
               });
-              await cdpTouchHold(inputHandle, rightEl.x, rightEl.y, 260, params.signal);
+              await cdpTouchHoldUntilTick(
+                inputHandle,
+                rightEl.x,
+                rightEl.y,
+                midTick + 14,
+                2500,
+                params.signal,
+              );
             }
-            await waitForRecordedTick(inputHandle, 28, 900, params.signal);
+            await waitForRecordedTick(inputHandle, 28, 3000, params.signal);
             const drained = await drainRecordedTrajectory(inputHandle);
             inputDrained = {
               points: drained.points,
@@ -732,11 +749,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           } else {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "Space" });
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
-            await cdpKeyEvent(inputHandle, "rawKeyDown", "Space");
-            await cdpKeyEvent(inputHandle, "rawKeyDown", "ArrowRight");
-            await waitForRecordedTick(inputHandle, 28, 1000, params.signal);
-            await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight");
-            await cdpKeyEvent(inputHandle, "keyUp", "Space");
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "Space", params.signal);
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "ArrowRight", params.signal);
+            await waitForRecordedTick(inputHandle, 28, 3500, params.signal);
+            await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight", params.signal);
+            await cdpKeyEvent(inputHandle, "keyUp", "Space", params.signal);
             const drained = await drainRecordedTrajectory(inputHandle);
             inputDrained = {
               points: drained.points,
@@ -808,7 +825,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                   `post-restart start changed seed/scene: got (seed=${afterMenuStartRes.snapshot.seed}, scene=${afterMenuStartRes.snapshot.sceneId}), expected (seed=${params.seed}, scene=${params.startSceneId})`,
                 );
               }
-              await waitForRecordedTick(inputHandle, 22, 1000, params.signal);
+              await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
               const drained = await drainRecordedTrajectory(inputHandle);
               postRestartDrained = {
                 points: drained.points,
@@ -816,7 +833,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
               };
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
-            await waitForRecordedTick(inputHandle, 22, 1000, params.signal);
+            await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
             const drained = await drainRecordedTrajectory(inputHandle);
             postRestartDrained = {
               points: drained.points,
@@ -1119,6 +1136,43 @@ async function cdpTouchHold(
     8000,
     signal,
   );
+}
+
+async function cdpTouchHoldUntilTick(
+  handle: ElectronPlaytestPageHandle,
+  x: number,
+  y: number,
+  targetTick: number,
+  maxMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchTouchEvent",
+    { type: "touchStart", touchPoints: [{ x, y, id: 1, radiusX: 12, radiusY: 12, force: 1 }] },
+    8000,
+    signal,
+  );
+  try {
+    const minHoldEnd = Date.now() + 180;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw makeAbortError();
+      const snap = await readSnapshotSafe(handle);
+      if (snap.ok && snap.snapshot.tick >= targetTick && Date.now() >= minHoldEnd) {
+        break;
+      }
+      await sleep(25, signal);
+    }
+  } finally {
+    await cdpSendWithTimeout(
+      handle,
+      "Input.dispatchTouchEvent",
+      { type: "touchEnd", touchPoints: [] },
+      8000,
+      signal,
+    ).catch(() => {});
+  }
 }
 
 async function cdpKeyEvent(

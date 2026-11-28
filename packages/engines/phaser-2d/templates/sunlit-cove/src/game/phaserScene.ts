@@ -100,6 +100,11 @@ export class SunlitCoveScene extends Phaser.Scene {
   }
 
   override update(_time: number, deltaMs: number): void {
+    if (this.sim.state.phase !== "playing") {
+      this.accumulator = 0;
+      this.drawDynamicWorld();
+      return;
+    }
     const clampedDt = Math.min(0.05, deltaMs / 1000);
     this.accumulator += clampedDt;
     while (this.accumulator >= FIXED_DT) {
@@ -153,6 +158,7 @@ export class SunlitCoveScene extends Phaser.Scene {
       } else if (ev.event === "run_clear") {
         this.spawnBurst(p.x, p.y, 24, 0xffd43b, 170);
       } else if (ev.event === "game_restart") {
+        this.accumulator = 0;
         this.particles = [];
         this.ripples = [];
         this.boatScaleSpring = 1;

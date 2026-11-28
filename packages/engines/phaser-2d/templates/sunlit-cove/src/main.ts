@@ -227,6 +227,9 @@ function bindTouch(id: string, key: keyof SimInput): void {
   el.addEventListener("pointerup", off);
   el.addEventListener("pointercancel", off);
   el.addEventListener("pointerleave", off);
+  el.addEventListener("touchstart", on, { passive: false });
+  el.addEventListener("touchend", off, { passive: false });
+  el.addEventListener("touchcancel", off, { passive: false });
 }
 bindTouch("touch-left", "left");
 bindTouch("touch-right", "right");

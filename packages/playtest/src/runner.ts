@@ -572,7 +572,7 @@ export class PlaywrightPlaytestRunner {
       startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
 
       if (startOk && probe.hasHook) {
-        await waitForRecordedTick(page, 36, 1100);
+        await waitForRecordedTick(page, 36, 3500);
         const drained = await drainRecordedTrajectory(page);
         ctrlDrained = {
           points: drained.points,
@@ -669,15 +669,18 @@ export class PlaywrightPlaytestRunner {
           if (vp.hasTouch) {
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
+            const startTick = snapInputStart?.tick ?? 1;
             if ((await touchBoost.count()) > 0 && (await touchBoost.isVisible())) {
-              trace.push({ tick: snapInputStart?.tick ?? 1, action: "click_selector", selector: "#touch-boost" });
-              await nativeTouchHoldWithSampling(inputContext, page, touchBoost.first(), 220, []);
+              trace.push({ tick: startTick, action: "click_selector", selector: "#touch-boost" });
+              await nativeTouchHoldUntilTick(inputContext, page, touchBoost.first(), startTick + 10, 2200);
             }
+            const midSnapRes = await readSnapshotSafe(page);
+            const midTick = midSnapRes.ok ? midSnapRes.snapshot.tick : startTick + 10;
             if ((await touchRight.count()) > 0 && (await touchRight.isVisible())) {
-              trace.push({ tick: (snapInputStart?.tick ?? 1) + 12, action: "click_selector", selector: "#touch-right" });
-              await nativeTouchHoldWithSampling(inputContext, page, touchRight.first(), 260, []);
+              trace.push({ tick: midTick, action: "click_selector", selector: "#touch-right" });
+              await nativeTouchHoldUntilTick(inputContext, page, touchRight.first(), midTick + 14, 2500);
             }
-            await waitForRecordedTick(page, 28, 700);
+            await waitForRecordedTick(page, 28, 3000);
             const drained = await drainRecordedTrajectory(page);
             inputDrained = {
               points: drained.points,
@@ -688,7 +691,7 @@ export class PlaywrightPlaytestRunner {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
             await page.keyboard.down("Space");
             await page.keyboard.down("ArrowRight");
-            await waitForRecordedTick(page, 28, 900);
+            await waitForRecordedTick(page, 28, 3500);
             await page.keyboard.up("ArrowRight");
             await page.keyboard.up("Space");
             const drained = await drainRecordedTrajectory(page);
@@ -769,7 +772,7 @@ export class PlaywrightPlaytestRunner {
                   `post-restart start changed seed/scene: got (seed=${afterMenuStartRes.snapshot.seed}, scene=${afterMenuStartRes.snapshot.sceneId}), expected (seed=${params.seed}, scene=${params.startSceneId})`,
                 );
               }
-              await waitForRecordedTick(page, 22, 900);
+              await waitForRecordedTick(page, 22, 3000);
               const drained = await drainRecordedTrajectory(page);
               postRestartDrained = {
                 points: drained.points,
@@ -777,7 +780,7 @@ export class PlaywrightPlaytestRunner {
               };
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
-            await waitForRecordedTick(page, 22, 900);
+            await waitForRecordedTick(page, 22, 3000);
             const drained = await drainRecordedTrajectory(page);
             postRestartDrained = {
               points: drained.points,
@@ -883,12 +886,12 @@ async function nativeTouchTap(
   }
 }
 
-async function nativeTouchHoldWithSampling(
+async function nativeTouchHoldUntilTick(
   context: BrowserContext,
   page: Page,
   locator: Locator,
-  holdMs: number,
-  trajectory: TrajectoryPoint[],
+  targetTick: number,
+  maxMs: number,
 ): Promise<void> {
   const box = await locator.boundingBox({ timeout: 8000 });
   if (!box) return;
@@ -900,10 +903,14 @@ async function nativeTouchHoldWithSampling(
       type: "touchStart",
       touchPoints: [{ x, y, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
     });
-    const end = Date.now() + holdMs;
-    while (Date.now() < end) {
-      await sampleOnce(page, trajectory);
-      await page.waitForTimeout(18);
+    const minHoldEnd = Date.now() + 180;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      const snap = await readSnapshotSafe(page);
+      if (snap.ok && snap.snapshot.tick >= targetTick && Date.now() >= minHoldEnd) {
+        break;
+      }
+      await page.waitForTimeout(25);
     }
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchEnd",

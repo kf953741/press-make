@@ -204,9 +204,10 @@ export function evaluateSameTickDifferential(
     }
   }
 
-  // If both runs captured matching pre-input early ticks (tick <= 3), require identical X/Y!
+  // If both runs captured matching strictly pre-input early ticks (tick <= min start tick), require identical X/Y!
+  const maxPreInputTick = Math.min(snapCtrlStart.tick, snapInputStart.tick);
   for (const pt of input.points) {
-    if (pt.tick > 3) continue;
+    if (pt.tick > maxPreInputTick) continue;
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
     const earlyDx = Math.abs(pt.x - baseline.x);
