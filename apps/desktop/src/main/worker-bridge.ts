@@ -65,6 +65,19 @@ export class StudioWorkerBridge {
       env: minimalEnv,
       serviceName: "PressMakeStudioHost",
       execArgv: [],
+      stdio: "pipe",
+    });
+    // Always drain UtilityProcess pipes so child binaries (`esbuild.exe`, etc.) on Windows
+    // GUI-subsystem builds can NEVER deadlock waiting on an unread OS stdio pipe buffer!
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (process.env.PRESSMAKE_SMOKE_TEST === "1") {
+        process.stdout.write(chunk);
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (process.env.PRESSMAKE_SMOKE_TEST === "1") {
+        process.stderr.write(chunk);
+      }
     });
 
     const channel = new MessageChannelMain();

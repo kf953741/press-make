@@ -37,6 +37,7 @@ interface ElectronPlaytestPageHandle {
   win: BrowserWindow;
   sess: Session;
   cdp: Electron.Debugger;
+  getLatestPaintImage(): Electron.NativeImage | null;
   close(): Promise<void>;
 }
 
@@ -256,6 +257,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       backgroundColor: "#0c131d",
       webPreferences: {
         session: sess,
+        // Offscreen rendering (OSR) with explicit 60Hz frame pacing guarantees deterministic
+        // `requestAnimationFrame` ticks and non-blocking `paint` frame capture on hidden
+        // windows across macOS AND headless Windows (where hidden non-OSR HWNDs stall rAF at <1 FPS!).
+        offscreen: true,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -265,6 +270,13 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         allowRunningInsecureContent: false,
         spellcheck: false,
       },
+    });
+    win.webContents.setFrameRate(60);
+    let latestPaintImage: Electron.NativeImage | null = null;
+    win.webContents.on("paint", (_ev, _dirty, image) => {
+      if (image && !image.isEmpty()) {
+        latestPaintImage = image;
+      }
     });
 
     // Restrict WebRTC IP/UDP leak paths at the Chromium network layer
@@ -284,6 +296,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       win,
       sess,
       cdp,
+      getLatestPaintImage: () => latestPaintImage,
       async close() {
         if (closed) return;
         closed = true;
@@ -1261,10 +1274,24 @@ async function triggerRealRestart(
 async function capturePng(handle: ElectronPlaytestPageHandle, outPath: string): Promise<void> {
   try {
     if (handle.win.isDestroyed()) return;
-    const image = await Promise.race([
-      handle.win.webContents.capturePage(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-    ]);
+    // Trigger an OSR paint tick if needed and prefer the non-blocking OSR `paint` bitmap
+    // so headless Windows software rendering never deadlocks inside `capturePage()`.
+    let image = handle.getLatestPaintImage();
+    if (!image || image.isEmpty()) {
+      try {
+        handle.win.webContents.invalidate();
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => setTimeout(r, 90));
+      image = handle.getLatestPaintImage();
+    }
+    if (!image || image.isEmpty()) {
+      image = await Promise.race([
+        handle.win.webContents.capturePage(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+      ]);
+    }
     if (image && !image.isEmpty()) {
       const png = image.toPNG();
       if (png.byteLength > 0) {

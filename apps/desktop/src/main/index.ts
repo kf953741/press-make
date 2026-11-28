@@ -253,6 +253,10 @@ async function runPackagedSmokeVerification(params: {
     }
   };
 
+  const unsubSmokeEvents = params.worker.onEvent((ev) => {
+    traceStep(`[worker-event] ${ev.event.type}`);
+  });
+
   try {
     traceStep("Starting M0 desktop smoke suite");
     // 1. UtilityProcess environment isolation & native `node:sqlite` WAL health
@@ -652,6 +656,7 @@ async function runPackagedSmokeVerification(params: {
     console.error("PRESSMAKE_SMOKE_FAIL", JSON.stringify(summary));
     process.exitCode = 1;
   } finally {
+    unsubSmokeEvents();
     await rm(smokeTempRoot, { recursive: true, force: true }).catch(() => {});
   }
 }
