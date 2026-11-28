@@ -1,0 +1,247 @@
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  MessageChannelMain,
+  app,
+  utilityProcess,
+  type MessagePortMain,
+  type UtilityProcess,
+} from "electron";
+import type { PlaytestExecutor } from "@pressmake/core";
+import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+import { buildMinimalChildEnv, type SequencedStudioEvent } from "@pressmake/studio-host";
+import type {
+  MainToWorkerMessage,
+  MainToWorkerRpcRequest,
+  WorkerToMainMessage,
+} from "../shared/ipc-contract.js";
+
+/**
+ * Main-process supervisor for the trusted Press Make Studio UtilityProcess:
+ * - Spawns the worker with `buildMinimalChildEnv()` so NO API keys, `NODE_OPTIONS`,
+ *   `ESBUILD_BINARY_PATH`, or proxy env vars ever leak into build/ledger child processes!
+ * - Communicates exclusively over a dedicated `MessageChannelMain`
+ * - Bridges `run_playtest` / `cancel_playtest` callbacks to Main's `ElectronPlaytestRunner`
+ */
+export class StudioWorkerBridge {
+  private child: UtilityProcess | null = null;
+  private port: MessagePortMain | null = null;
+  private readonly pendingRpc = new Map<
+    string,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  private readonly activePlaytests = new Map<string, AbortController>();
+  private readonly eventListeners = new Set<(ev: SequencedStudioEvent) => void>();
+
+  constructor(
+    private readonly opts: {
+      workerEntryPath: string;
+      engineOptions: Phaser2DEngineOptions;
+      playtest: PlaytestExecutor;
+    },
+  ) {}
+
+  onEvent(listener: (ev: SequencedStudioEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  async start(): Promise<{ pid: number }> {
+    if (this.child && this.port) {
+      return { pid: this.child.pid ?? 0 };
+    }
+
+    const workerTempDir = path.join(app.getPath("userData"), "worker-tmp");
+    await mkdir(workerTempDir, { recursive: true });
+
+    const minimalEnv = buildMinimalChildEnv({
+      controlledTempDir: workerTempDir,
+    });
+
+    const child = utilityProcess.fork(this.opts.workerEntryPath, [], {
+      env: minimalEnv,
+      serviceName: "PressMakeStudioHost",
+      execArgv: [],
+    });
+
+    const channel = new MessageChannelMain();
+    const mainPort = channel.port1;
+    const workerPort = channel.port2;
+
+    this.child = child;
+    this.port = mainPort;
+
+    const readyPromise = new Promise<{ pid: number }>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error("Studio UtilityProcess failed to report ready within 15s"));
+      }, 15_000);
+
+      child.once("exit", (code) => {
+        clearTimeout(timeout);
+        const exitErr = new Error(`Studio UtilityProcess exited unexpectedly (code=${code})`);
+        for (const [, p] of this.pendingRpc) p.reject(exitErr);
+        this.pendingRpc.clear();
+        for (const [, ac] of this.activePlaytests) ac.abort();
+        this.activePlaytests.clear();
+        this.child = null;
+        this.port = null;
+        reject(exitErr);
+      });
+
+      mainPort.on("message", (event) => {
+        const msg = event.data as WorkerToMainMessage;
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "worker_ready") {
+          clearTimeout(timeout);
+          resolve({ pid: msg.pid });
+          return;
+        }
+
+        if (msg.type === "studio_event") {
+          for (const fn of this.eventListeners) {
+            try {
+              fn(msg.payload);
+            } catch {
+              // isolate subscriber failure
+            }
+          }
+          return;
+        }
+
+        if (msg.type === "rpc_response") {
+          const pending = this.pendingRpc.get(msg.id);
+          if (!pending) return;
+          this.pendingRpc.delete(msg.id);
+          if (msg.ok) {
+            pending.resolve(msg.result);
+          } else {
+            const err = new Error(msg.error?.message ?? "Worker RPC failed");
+            err.name = msg.error?.name ?? "Error";
+            if (msg.error?.code) {
+              (err as { code?: string }).code = msg.error.code;
+            }
+            pending.reject(err);
+          }
+          return;
+        }
+
+        if (msg.type === "run_playtest") {
+          const ac = new AbortController();
+          this.activePlaytests.set(msg.runId, ac);
+          void this.opts.playtest
+            .run({
+              ...msg.params,
+              signal: ac.signal,
+            })
+            .then((evidence) => {
+              this.activePlaytests.delete(msg.runId);
+              this.safePost({
+                type: "playtest_result",
+                runId: msg.runId,
+                ok: true,
+                evidence,
+              });
+            })
+            .catch((err) => {
+              this.activePlaytests.delete(msg.runId);
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({
+                type: "playtest_error",
+                runId: msg.runId,
+                ok: false,
+                name: e.name,
+                message: e.message,
+              });
+            });
+          return;
+        }
+
+        if (msg.type === "cancel_playtest") {
+          const ac = this.activePlaytests.get(msg.runId);
+          if (ac) {
+            ac.abort();
+          }
+        }
+      });
+
+      mainPort.start();
+      child.postMessage({ type: "init", engineOptions: this.opts.engineOptions }, [workerPort]);
+    });
+
+    return readyPromise;
+  }
+
+  private safePost(msg: MainToWorkerMessage): void {
+    if (!this.port) return;
+    try {
+      this.port.postMessage(msg);
+    } catch {
+      // Ignore post failures during worker teardown
+    }
+  }
+
+  private post(msg: MainToWorkerMessage): void {
+    if (!this.port) {
+      throw new Error("Studio UtilityProcess is not running");
+    }
+    this.port.postMessage(msg);
+  }
+
+  async call<T>(
+    method: MainToWorkerRpcRequest["method"],
+    params?: unknown,
+    timeoutMs = 120_000,
+  ): Promise<T> {
+    if (!this.port || !this.child) {
+      throw new Error("Studio UtilityProcess is not running");
+    }
+    const id = randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpc.delete(id);
+        reject(new Error(`Studio worker RPC "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pendingRpc.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.post({ type: "rpc_request", id, method, params });
+    });
+  }
+
+  async stop(): Promise<void> {
+    for (const [, ac] of this.activePlaytests) ac.abort();
+    this.activePlaytests.clear();
+    if (this.port && this.child) {
+      await this.call("closeProject", undefined, 5000).catch(() => {});
+    }
+    if (this.port) {
+      try {
+        this.port.close();
+      } catch {
+        // ignore
+      }
+      this.port = null;
+    }
+    if (this.child) {
+      try {
+        this.child.kill();
+      } catch {
+        // ignore
+      }
+      this.child = null;
+    }
+  }
+}

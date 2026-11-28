@@ -1,0 +1,34 @@
+{
+  "name": "@pressmake/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Press Make local-first desktop shell (Electron 45.5.0)",
+  "main": "./dist/main/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-preload.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "stage": "node scripts/stage-app.mjs",
+    "pack:dir": "pnpm build && pnpm stage && node scripts/run-builder.mjs --dir",
+    "pack:dist": "pnpm build && pnpm stage && node scripts/run-builder.mjs",
+    "smoke:dev": "node scripts/run-smoke.mjs --mode dev",
+    "smoke:packaged": "node scripts/run-smoke.mjs --mode packaged",
+    "start": "electron .",
+    "clean": "rm -rf dist build-stage release"
+  },
+  "dependencies": {
+    "@pressmake/core": "workspace:*",
+    "@pressmake/engine-phaser-2d": "workspace:*",
+    "@pressmake/playtest": "workspace:*",
+    "@pressmake/protocol": "workspace:*",
+    "@pressmake/studio-host": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
+  }
+}

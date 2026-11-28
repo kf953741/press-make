@@ -1,0 +1,46 @@
+import { contextBridge, ipcRenderer } from "electron";
+import { IPC_CHANNELS } from "../shared/ipc-contract.js";
+
+/**
+ * Hardened sandboxed preload bridge for Press Make Workbench (`pressmake://workbench`).
+ * Exposes ONLY narrow typed IPC methods — zero Node APIs, zero raw `ipcRenderer`.
+ * Main process additionally enforces `event.senderFrame === mainWindow.webContents.mainFrame`
+ * and exact `pressmake://workbench` origin on every single channel.
+ */
+const api = {
+  getDesktopInfo: () => ipcRenderer.invoke(IPC_CHANNELS.getDesktopInfo),
+  getHostStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getHostStatus),
+  getProjectState: () => ipcRenderer.invoke(IPC_CHANNELS.getProjectState),
+  createManagedProject: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.createManagedProject, req ?? {}),
+  createProjectAtAuthorizedDir: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.createProjectAtAuthorizedDir, req),
+  openProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openProject, req),
+  closeProject: () => ipcRenderer.invoke(IPC_CHANNELS.closeProject),
+  ensureV1Bootstrapped: () => ipcRenderer.invoke(IPC_CHANNELS.ensureV1Bootstrapped),
+  startPreview: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startPreview, req ?? {}),
+  stopPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopPreview),
+  submitTuningSave: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitTuningSave, req),
+  submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
+  importAndAdoptLocalAsset: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
+  cancelActiveTurn: () => ipcRenderer.invoke(IPC_CHANNELS.cancelActiveTurn),
+  getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
+  exportRevisionZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportRevisionZip, req),
+  listConfiguredProviders: () => ipcRenderer.invoke(IPC_CHANNELS.listConfiguredProviders),
+  setProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setProviderSecret, req),
+  deleteProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProviderSecret, req),
+  pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),
+  pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
+  pickExportZipPath: (defaultFileName?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.pickExportZipPath, defaultFileName),
+  onStudioEvent: (callback: (ev: unknown) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.studioEventPush, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.studioEventPush, handler);
+    };
+  },
+};
+
+contextBridge.exposeInMainWorld("pressmakeDesktop", Object.freeze(api));

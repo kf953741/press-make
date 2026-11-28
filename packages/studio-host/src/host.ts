@@ -23,10 +23,9 @@ import {
 } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
-  PlaywrightPlaytestRunner,
   startSealedArtifactServer,
   type SealedArtifactServer,
-} from "@pressmake/playtest";
+} from "@pressmake/playtest/kernel";
 import { InMemorySecretStore, type SecretStore } from "./credentials.js";
 import {
   createDeterministicStudioSession,
@@ -122,8 +121,8 @@ export interface SequencedStudioEvent {
 }
 
 export interface StudioHostOptions {
-  /** Pluggable Playtest executor: CLI/tests use PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
-  playtest?: PlaytestExecutor;
+  /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
+  playtest: PlaytestExecutor;
   /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
   prebuiltSampleArtifact?: BuiltArtifact;
   engineOptions?: Phaser2DEngineOptions;
@@ -164,11 +163,11 @@ export class StudioHost {
   private eventSeq = 0;
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
 
-  constructor(options?: StudioHostOptions) {
-    this.playtest = options?.playtest ?? new PlaywrightPlaytestRunner();
-    this.secretStore = options?.secretStore ?? new InMemorySecretStore();
-    if (options?.engineOptions) this.engineOptions = options.engineOptions;
-    if (options?.prebuiltSampleArtifact) {
+  constructor(options: StudioHostOptions) {
+    this.playtest = options.playtest;
+    this.secretStore = options.secretStore ?? new InMemorySecretStore();
+    if (options.engineOptions) this.engineOptions = options.engineOptions;
+    if (options.prebuiltSampleArtifact) {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
     }
   }
@@ -250,7 +249,7 @@ export class StudioHost {
       activeProjectId: this.activeProject?.project.projectId ?? null,
       activeWorkspaceDir: this.activeProject?.canonicalWorkspaceDir ?? null,
       playtestSuiteVersion: this.playtest.suiteVersion,
-      encryptionAvailable: this.secretStore.isEncryptionAvailable(),
+      encryptionAvailable: await this.secretStore.isEncryptionAvailable(),
       configuredProviders: await this.secretStore.listConfiguredProviders(),
     };
   }

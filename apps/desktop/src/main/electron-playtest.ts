@@ -1,0 +1,1098 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { BrowserWindow, session, type Session } from "electron";
+import {
+  GameSnapshotSchema,
+  isConsoleErrorWaived,
+  type AssertionResult,
+  type BuiltArtifact,
+  type GameSnapshot,
+  type InputTraceStep,
+  type PlaytestEvidence,
+  type PlaytestProfile,
+  type RuntimeEnvironmentInfo,
+  type ViewportPreset,
+} from "@pressmake/protocol";
+import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
+import type { PlaytestExecutor } from "@pressmake/core";
+import {
+  IN_PAGE_CLEAR_RECORDER_FN,
+  IN_PAGE_DRAIN_RECORDER_FN,
+  IN_PAGE_INSTALL_RECORDER_FN,
+  IN_PAGE_PROBE_RUNTIME_FN,
+  classifyRenderMode,
+  evaluateRestartCleanliness,
+  evaluateSameTickDifferential,
+  finalizeGatedEvidence,
+  missingRequiredMetrics,
+  parseDrainedTrajectory,
+  startSealedArtifactServer,
+  type DrainedTrajectory,
+  type RuntimeProbeResult,
+  type SealedArtifactServer,
+} from "@pressmake/playtest/kernel";
+
+interface ElectronPlaytestPageHandle {
+  win: BrowserWindow;
+  sess: Session;
+  cdp: Electron.Debugger;
+  close(): Promise<void>;
+}
+
+interface ElementCenterResult {
+  found: boolean;
+  visible: boolean;
+  enabled: boolean;
+  x: number;
+  y: number;
+  reason?: string;
+}
+
+const CDP_KEY_MAP: Record<string, { key: string; code: string; vk: number; text?: string }> = {
+  Space: { key: " ", code: "Space", vk: 32, text: " " },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  KeyR: { key: "r", code: "KeyR", vk: 82, text: "r" },
+};
+
+function makeAbortError(msg = "Playtest cancelled"): Error {
+  const err = new Error(msg);
+  err.name = "AbortError";
+  return err;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isAllowedEgressUrl(rawUrl: string, allowedOrigin: string): boolean {
+  if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:") || rawUrl === "about:blank") {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+      const equiv = `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`;
+      return equiv === allowedOrigin;
+    }
+    return parsed.origin === allowedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Native Offline Desktop Playtest Runner powered by Electron's own bundled Chromium!
+ * - Zero `playwright-core` or extra browser download in macOS `.dmg` or Windows NSIS installers
+ * - Works natively on macOS arm64/x64, Windows x64, AND Windows arm64
+ * - Shares `@pressmake/playtest/kernel` with `PlaywrightPlaytestRunner`, enforcing the exact same
+ *   dual-viewport same-tick differential, native CDP keyboard/touch input, WebSocket/HTTP egress
+ *   blocking, `seed=0` binding, restart cleanliness, and 4-frame PNG evidence gate!
+ */
+export class ElectronPlaytestRunner implements PlaytestExecutor {
+  readonly suiteVersion = "1.0.0";
+
+  async run(params: {
+    artifact: BuiltArtifact;
+    profile: PlaytestProfile;
+    seed: number;
+    startSceneId: string;
+    evidenceOutputDir: string;
+    evidenceBaseDir?: string;
+    signal?: AbortSignal;
+  }): Promise<PlaytestEvidence> {
+    if (params.signal?.aborted) {
+      throw makeAbortError();
+    }
+    const startMs = Date.now();
+    await verifyBuiltArtifactOnDisk(params.artifact);
+
+    const framesDir = path.join(params.evidenceOutputDir, "frames");
+    await mkdir(framesDir, { recursive: true });
+
+    let server: SealedArtifactServer | null = null;
+    const activeHandles = new Set<ElectronPlaytestPageHandle>();
+
+    const onAbort = () => {
+      for (const handle of activeHandles) {
+        void handle.close().catch(() => {});
+      }
+      activeHandles.clear();
+      void server?.close().catch(() => {});
+    };
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      server = await startSealedArtifactServer(params.artifact, { mode: "playtest" });
+      if (params.signal?.aborted) throw makeAbortError();
+
+      const browserVersion = process.versions.chrome || "unknown";
+      const environments: RuntimeEnvironmentInfo[] = [];
+      const assertions: AssertionResult[] = [];
+      const contactSheetPaths: string[] = [];
+      const allConsoleErrors: string[] = [];
+      const allWaivedConsoleErrors: string[] = [];
+      const allPageErrors: string[] = [];
+      const allTrace: InputTraceStep[] = [];
+      let allViewportsDetectedHook = true;
+
+      for (const vp of params.profile.viewports) {
+        if (params.signal?.aborted) throw makeAbortError();
+        const vpResult = await this.runViewport({
+          browserVersion,
+          baseUrl: server.baseUrl,
+          viewport: vp,
+          profile: params.profile,
+          seed: params.seed,
+          startSceneId: params.startSceneId,
+          framesDir,
+          activeHandles,
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        environments.push(vpResult.env);
+        assertions.push(...vpResult.assertions);
+        contactSheetPaths.push(...vpResult.frames);
+        allConsoleErrors.push(...vpResult.consoleErrors);
+        allWaivedConsoleErrors.push(...vpResult.waivedConsoleErrors);
+        allPageErrors.push(...vpResult.pageErrors);
+        allTrace.push(...vpResult.trace);
+        if (!vpResult.hookDetected) allViewportsDetectedHook = false;
+      }
+
+      if (params.signal?.aborted) throw makeAbortError();
+
+      const tracePath = path.join(params.evidenceOutputDir, "trace.json");
+      await writeFile(tracePath, JSON.stringify(allTrace, null, 2), "utf8");
+
+      const finalEvidence = finalizeGatedEvidence({
+        evidenceId: `ev-${randomUUID()}`,
+        artifactDigestHex: params.artifact.artifactDigestHex,
+        suiteVersion: this.suiteVersion,
+        profile: params.profile,
+        seed: params.seed,
+        startSceneId: params.startSceneId,
+        environments,
+        assertions,
+        contactSheetPaths,
+        tracePath,
+        consoleErrors: allConsoleErrors,
+        waivedConsoleErrors: allWaivedConsoleErrors,
+        pageErrors: allPageErrors,
+        allViewportsDetectedHook,
+        durationMs: Math.max(0, Date.now() - startMs),
+        ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
+      });
+
+      await writeFile(
+        path.join(params.evidenceOutputDir, "evidence.json"),
+        JSON.stringify(finalEvidence, null, 2),
+        "utf8",
+      );
+
+      return finalEvidence;
+    } finally {
+      params.signal?.removeEventListener("abort", onAbort);
+      for (const handle of activeHandles) {
+        await handle.close().catch(() => {});
+      }
+      activeHandles.clear();
+      await server?.close().catch(() => {});
+    }
+  }
+
+  private async openIsolatedPage(params: {
+    viewport: ViewportPreset;
+    allowedOrigin: string;
+    profile: PlaytestProfile;
+    consoleErrors: string[];
+    waivedConsoleErrors: string[];
+    pageErrors: string[];
+    activeHandles: Set<ElectronPlaytestPageHandle>;
+  }): Promise<ElectronPlaytestPageHandle> {
+    const vp = params.viewport;
+    // Non-persistent partition (no `persist:` prefix): zero disk state, zero cookies/cache shared!
+    const partition = `pm-playtest-${randomUUID()}`;
+    const sess = session.fromPartition(partition, { cache: false });
+
+    sess.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+    sess.setPermissionCheckHandler(() => false);
+
+    // Strict HTTP + WebSocket egress isolation BEFORE handshake!
+    sess.webRequest.onBeforeRequest((details, callback) => {
+      if (String(details.resourceType) === "serviceWorker") {
+        params.consoleErrors.push(`[${vp.id}] Blocked ServiceWorker registration: ${details.url}`);
+        callback({ cancel: true });
+        return;
+      }
+      if (isAllowedEgressUrl(details.url, params.allowedOrigin)) {
+        callback({ cancel: false });
+        return;
+      }
+      params.consoleErrors.push(`[${vp.id}] Blocked external network request: ${details.url}`);
+      callback({ cancel: true });
+    });
+
+    const win = new BrowserWindow({
+      show: false,
+      width: vp.width,
+      height: vp.height,
+      useContentSize: true,
+      paintWhenInitiallyHidden: true,
+      backgroundColor: "#0c131d",
+      webPreferences: {
+        session: sess,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        webviewTag: false,
+        backgroundThrottling: false,
+        allowRunningInsecureContent: false,
+        spellcheck: false,
+      },
+    });
+
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-attach-webview", (ev) => ev.preventDefault());
+    win.webContents.on("will-navigate", (ev, navUrl) => {
+      if (!isAllowedEgressUrl(navUrl, params.allowedOrigin)) {
+        ev.preventDefault();
+        params.pageErrors.push(`[${vp.id}] Forbidden main-frame navigation outside sealed origin: ${navUrl}`);
+      }
+    });
+
+    // Commit an initial blank document first so the sandboxed RenderFrameHost exists
+    // before attaching CDP and enabling Page/Runtime/Log/Emulation domains!
+    await win.loadURL("about:blank");
+
+    const cdp = win.webContents.debugger;
+    cdp.attach("1.3");
+    await cdp.sendCommand("Page.enable");
+    await cdp.sendCommand("Runtime.enable");
+    await cdp.sendCommand("Log.enable");
+    await cdp.sendCommand("Emulation.setDeviceMetricsOverride", {
+      width: vp.width,
+      height: vp.height,
+      deviceScaleFactor: 1,
+      mobile: vp.isMobile,
+      screenWidth: vp.width,
+      screenHeight: vp.height,
+    });
+    if (vp.hasTouch) {
+      await cdp.sendCommand("Emulation.setTouchEmulationEnabled", {
+        enabled: true,
+        maxTouchPoints: 5,
+      });
+    }
+
+    const recordConsoleError = (rawText: string) => {
+      const text = `[${vp.id}] ${rawText}`;
+      if (isConsoleErrorWaived(text, params.profile.waivedConsolePatterns)) {
+        params.waivedConsoleErrors.push(text);
+      } else {
+        params.consoleErrors.push(text);
+      }
+    };
+
+    cdp.on("message", (_event, method, payload) => {
+      if (method === "Runtime.exceptionThrown") {
+        const desc =
+          payload?.exceptionDetails?.exception?.description ||
+          payload?.exceptionDetails?.text ||
+          "Uncaught exception";
+        params.pageErrors.push(`[${vp.id}] ${String(desc)}`);
+      } else if (method === "Runtime.consoleAPICalled" && payload?.type === "error") {
+        const args = Array.isArray(payload.args)
+          ? payload.args
+              .map((a: { value?: unknown; description?: string }) =>
+                a.value !== undefined ? String(a.value) : (a.description ?? ""),
+              )
+              .filter(Boolean)
+              .join(" ")
+          : "console.error";
+        recordConsoleError(args || "console.error");
+      } else if (method === "Log.entryAdded" && payload?.entry?.level === "error") {
+        recordConsoleError(String(payload.entry.text ?? "Browser log error"));
+      }
+    });
+
+    let closed = false;
+    const handle: ElectronPlaytestPageHandle = {
+      win,
+      sess,
+      cdp,
+      async close() {
+        if (closed) return;
+        closed = true;
+        params.activeHandles.delete(handle);
+        try {
+          if (!win.isDestroyed() && cdp.isAttached()) {
+            cdp.detach();
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          if (!win.isDestroyed()) {
+            win.destroy();
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          sess.webRequest.onBeforeRequest(null);
+          await sess.clearStorageData();
+          await sess.clearCache();
+        } catch {
+          // ignore
+        }
+      },
+    };
+    params.activeHandles.add(handle);
+    return handle;
+  }
+
+  private async runViewport(params: {
+    browserVersion: string;
+    baseUrl: string;
+    viewport: ViewportPreset;
+    profile: PlaytestProfile;
+    seed: number;
+    startSceneId: string;
+    framesDir: string;
+    activeHandles: Set<ElectronPlaytestPageHandle>;
+    signal?: AbortSignal;
+  }): Promise<{
+    env: RuntimeEnvironmentInfo;
+    assertions: AssertionResult[];
+    frames: string[];
+    consoleErrors: string[];
+    waivedConsoleErrors: string[];
+    pageErrors: string[];
+    trace: InputTraceStep[];
+    hookDetected: boolean;
+  }> {
+    const vp = params.viewport;
+    const allowedOrigin = new URL(params.baseUrl).origin;
+    const consoleErrors: string[] = [];
+    const waivedConsoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const assertions: AssertionResult[] = [];
+    const frames: string[] = [];
+    const trace: InputTraceStep[] = [];
+    const mandatorySet = new Set(params.profile.mandatoryAssertions);
+    const isMandatory = (id: string) => mandatorySet.has(id);
+
+    const url = `${params.baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
+
+    let env: RuntimeEnvironmentInfo = {
+      browserName: "chromium",
+      browserVersion: params.browserVersion,
+      gpuBackend: "unknown",
+      renderMode: "unknown",
+      webgl2Available: false,
+      viewportId: vp.id,
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    };
+    let hookDetected = false;
+    let startOk = false;
+    let snapCtrlStart: GameSnapshot | null = null;
+    let ctrlDrained: DrainedTrajectory = { points: [], violations: [] };
+
+    // =========================================================================
+    // Phase A: Cold-Start Zero-Input Control Run in Isolated Partition A
+    // =========================================================================
+    const ctrlHandle = await this.openIsolatedPage({
+      viewport: vp,
+      allowedOrigin,
+      profile: params.profile,
+      consoleErrors,
+      waivedConsoleErrors,
+      pageErrors,
+      activeHandles: params.activeHandles,
+    });
+    try {
+      let navigationError: string | undefined;
+      try {
+        await navigateWithTimeout(ctrlHandle, url, params.profile.bootTimeoutMs, params.signal);
+      } catch (err) {
+        if ((err as Error).name === "AbortError") throw err;
+        navigationError = err instanceof Error ? err.message : String(err);
+        pageErrors.push(`[${vp.id}] Navigation failed: ${navigationError}`);
+      }
+
+      if (!navigationError) {
+        await waitForBootReady(ctrlHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
+        await sleep(180, params.signal);
+      }
+
+      const probe: RuntimeProbeResult = await evalJson<RuntimeProbeResult>(
+        ctrlHandle,
+        IN_PAGE_PROBE_RUNTIME_FN,
+      ).catch(() => ({
+        webgl2Available: false,
+        scrollW: 0,
+        clientW: 0,
+        hasCanvas: false,
+        hasHook: false,
+      }));
+
+      hookDetected = probe.hasHook;
+      env = {
+        browserName: "chromium",
+        browserVersion: params.browserVersion,
+        gpuBackend: probe.renderer
+          ? probe.renderer.slice(0, 80)
+          : probe.webgl2Available
+            ? "webgl2"
+            : "canvas2d",
+        ...(probe.vendor ? { gpuVendor: probe.vendor } : {}),
+        ...(probe.renderer ? { gpuRenderer: probe.renderer } : {}),
+        renderMode: classifyRenderMode(probe.renderer),
+        webgl2Available: probe.webgl2Available,
+        viewportId: vp.id,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      };
+
+      const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
+      await capturePng(ctrlHandle, frameMenu);
+      frames.push(frameMenu);
+
+      // Assertion 1: boot_no_errors
+      const bootOk =
+        !navigationError &&
+        pageErrors.length === 0 &&
+        consoleErrors.length === 0 &&
+        probe.hasCanvas;
+      assertions.push({
+        id: "boot_no_errors",
+        viewportId: vp.id,
+        name: "Boot cleanly without errors and render canvas",
+        mandatory: isMandatory("boot_no_errors"),
+        passed: bootOk,
+        screenshotPath: frameMenu,
+        ...(bootOk
+          ? {}
+          : {
+              message: !probe.hasCanvas
+                ? "No <canvas> element rendered on boot"
+                : `Runtime errors on boot: ${[...pageErrors, ...consoleErrors].join(" | ")}`,
+            }),
+      });
+
+      // Assertion 2: no_horizontal_overflow
+      const overflowOk = !navigationError && probe.scrollW <= probe.clientW + 1;
+      assertions.push({
+        id: "no_horizontal_overflow",
+        viewportId: vp.id,
+        name: "No horizontal layout overflow",
+        mandatory: isMandatory("no_horizontal_overflow"),
+        passed: overflowOk,
+        ...(overflowOk
+          ? {}
+          : {
+              message: `Horizontal overflow detected: scrollWidth=${probe.scrollW} > clientWidth=${probe.clientW}`,
+            }),
+      });
+
+      const menuSnapRes = probe.hasHook
+        ? await readSnapshotSafe(ctrlHandle)
+        : { ok: false as const, error: "Hook missing" };
+      if (!menuSnapRes.ok && probe.hasHook) {
+        pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${menuSnapRes.error}`);
+      } else if (menuSnapRes.ok) {
+        const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot);
+        if (missingMenu.length > 0) {
+          ctrlDrained.violations.push(`boot/menu snapshot missing metrics: ${missingMenu.join(", ")}`);
+        }
+      }
+
+      if (!navigationError && probe.hasHook) {
+        await evalVoid(ctrlHandle, IN_PAGE_INSTALL_RECORDER_FN);
+      }
+
+      let startInteractionError: string | undefined;
+      if (!navigationError) {
+        try {
+          await triggerRealStart(ctrlHandle, vp, trace, params.signal);
+          await sleep(80, params.signal);
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          startInteractionError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const snapCtrlStartRes = probe.hasHook ? await readSnapshotSafe(ctrlHandle) : null;
+      snapCtrlStart = snapCtrlStartRes?.ok ? snapCtrlStartRes.snapshot : null;
+      if (snapCtrlStartRes && !snapCtrlStartRes.ok) {
+        ctrlDrained.violations.push(`start snapshot malformed: ${snapCtrlStartRes.error}`);
+      } else if (snapCtrlStart) {
+        const missingStart = missingRequiredMetrics(snapCtrlStart);
+        if (missingStart.length > 0) {
+          ctrlDrained.violations.push(`start snapshot missing metrics: ${missingStart.join(", ")}`);
+        }
+      }
+
+      // Assertion 3: seed_and_scene_bound
+      const seedSceneOk = Boolean(
+        snapCtrlStart &&
+          snapCtrlStart.seed === params.seed &&
+          snapCtrlStart.sceneId === params.startSceneId,
+      );
+      assertions.push({
+        id: "seed_and_scene_bound",
+        viewportId: vp.id,
+        name: "Runtime honors exact requested seed and startSceneId",
+        mandatory: isMandatory("seed_and_scene_bound"),
+        passed: seedSceneOk,
+        ...(seedSceneOk
+          ? {}
+          : {
+              message: snapCtrlStart
+                ? `Seed/scene mismatch: runtime=(seed=${snapCtrlStart.seed}, scene=${snapCtrlStart.sceneId}), expected=(seed=${params.seed}, scene=${params.startSceneId})`
+                : "Snapshot unavailable to verify seed & scene binding",
+            }),
+      });
+
+      // Assertion 4: start_transitions_to_playing
+      startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
+
+      if (startOk && probe.hasHook) {
+        await waitForRecordedTick(ctrlHandle, 36, 1300, params.signal);
+        const drained = await drainRecordedTrajectory(ctrlHandle);
+        ctrlDrained = {
+          points: drained.points,
+          violations: [...ctrlDrained.violations, ...drained.violations],
+        };
+      }
+
+      const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
+      await capturePng(ctrlHandle, framePlaying);
+      frames.push(framePlaying);
+
+      assertions.push({
+        id: "start_transitions_to_playing",
+        viewportId: vp.id,
+        name: "Real start interaction transitions game to playing phase",
+        mandatory: isMandatory("start_transitions_to_playing"),
+        passed: startOk,
+        screenshotPath: framePlaying,
+        ...(snapCtrlStart ? { tick: snapCtrlStart.tick } : {}),
+        ...(startOk
+          ? {}
+          : {
+              message: startInteractionError
+                ? `Start interaction failed: ${startInteractionError}`
+                : snapCtrlStart
+                  ? `Expected phase='playing' after start, got '${snapCtrlStart.phase}'`
+                  : "Could not confirm playing phase transition via __PRESSMAKE__",
+            }),
+      });
+    } finally {
+      await ctrlHandle.close();
+    }
+
+    // =========================================================================
+    // Phase B & C: Identical Cold-Start Real-Input Run + Restart Cleanliness
+    // =========================================================================
+    const inputHandle = await this.openIsolatedPage({
+      viewport: vp,
+      allowedOrigin,
+      profile: params.profile,
+      consoleErrors,
+      waivedConsoleErrors,
+      pageErrors,
+      activeHandles: params.activeHandles,
+    });
+    try {
+      let inputDrained: DrainedTrajectory = { points: [], violations: [] };
+      let inputInteractionError: string | undefined;
+      let snapInputStart: GameSnapshot | null = null;
+      let snapInputEnd: GameSnapshot | null = null;
+      let snapAfterRestart: GameSnapshot | null = null;
+      let postRestartDrained: DrainedTrajectory = { points: [], violations: [] };
+      let finalRestartError: string | undefined;
+
+      if (startOk && hookDetected) {
+        try {
+          await navigateWithTimeout(inputHandle, url, params.profile.bootTimeoutMs, params.signal);
+          await waitForBootReady(inputHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
+          await sleep(160, params.signal);
+          await evalVoid(inputHandle, IN_PAGE_INSTALL_RECORDER_FN);
+
+          await triggerRealStart(inputHandle, vp, trace, params.signal);
+          await sleep(60, params.signal);
+
+          const snapInStartRes = await readSnapshotSafe(inputHandle);
+          snapInputStart = snapInStartRes.ok ? snapInStartRes.snapshot : null;
+          if (!snapInStartRes.ok) {
+            inputDrained.violations.push(`input-run start snapshot malformed: ${snapInStartRes.error}`);
+          } else {
+            const missingInStart = missingRequiredMetrics(snapInStartRes.snapshot);
+            if (missingInStart.length > 0) {
+              inputDrained.violations.push(
+                `input-run start snapshot missing metrics: ${missingInStart.join(", ")}`,
+              );
+            }
+          }
+
+          if (vp.hasTouch) {
+            const boostEl = await locateElementCenter(inputHandle, "#touch-boost");
+            if (boostEl.found && boostEl.visible && boostEl.enabled) {
+              trace.push({ tick: snapInputStart?.tick ?? 1, action: "click_selector", selector: "#touch-boost" });
+              await cdpTouchHold(inputHandle, boostEl.x, boostEl.y, 220, params.signal);
+            }
+            const rightEl = await locateElementCenter(inputHandle, "#touch-right");
+            if (rightEl.found && rightEl.visible && rightEl.enabled) {
+              trace.push({
+                tick: (snapInputStart?.tick ?? 1) + 12,
+                action: "click_selector",
+                selector: "#touch-right",
+              });
+              await cdpTouchHold(inputHandle, rightEl.x, rightEl.y, 260, params.signal);
+            }
+            await waitForRecordedTick(inputHandle, 28, 900, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
+          } else {
+            trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "Space" });
+            trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "Space");
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "ArrowRight");
+            await waitForRecordedTick(inputHandle, 28, 1000, params.signal);
+            await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight");
+            await cdpKeyEvent(inputHandle, "keyUp", "Space");
+            const drained = await drainRecordedTrajectory(inputHandle);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
+            trace.push({ tick: inputDrained.points.at(-1)?.tick ?? 28, action: "key_up", key: "ArrowRight" });
+            trace.push({ tick: inputDrained.points.at(-1)?.tick ?? 28, action: "key_up", key: "Space" });
+          }
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          inputInteractionError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const fallbackEndRes = !inputDrained.points.at(-1) && hookDetected ? await readSnapshotSafe(inputHandle) : null;
+      snapInputEnd =
+        inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
+
+      const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
+      await capturePng(inputHandle, frameAction);
+      frames.push(frameAction);
+
+      const inputCheck = inputInteractionError
+        ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
+        : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart);
+
+      assertions.push({
+        id: "real_input_moves_player",
+        viewportId: vp.id,
+        name: "Real player input demonstrably diverges from identical cold-start baseline at matched simulation tick",
+        mandatory: isMandatory("real_input_moves_player"),
+        passed: inputCheck.ok,
+        screenshotPath: frameAction,
+        ...(snapInputEnd ? { tick: snapInputEnd.tick } : {}),
+        ...(inputCheck.reason ? { message: inputCheck.reason } : {}),
+      });
+
+      if (startOk && hookDetected && !inputInteractionError) {
+        try {
+          await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN);
+          await triggerRealRestart(inputHandle, vp.hasTouch, trace, snapInputEnd?.tick ?? 26, params.signal);
+          await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN);
+          await sleep(80, params.signal);
+
+          const snapAfterRes = await readSnapshotSafe(inputHandle);
+          snapAfterRestart = snapAfterRes.ok ? snapAfterRes.snapshot : null;
+          if (!snapAfterRes.ok) {
+            postRestartDrained.violations.push(`post-restart snapshot malformed: ${snapAfterRes.error}`);
+          }
+          if (snapAfterRestart && snapAfterRestart.phase === "menu") {
+            await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN);
+            await triggerRealStart(inputHandle, vp, trace, params.signal);
+            await sleep(80, params.signal);
+            const afterMenuStartRes = await readSnapshotSafe(inputHandle);
+            if (!afterMenuStartRes.ok) {
+              postRestartDrained.violations.push(
+                `post-restart start snapshot malformed: ${afterMenuStartRes.error}`,
+              );
+            } else if (afterMenuStartRes.snapshot.phase !== "playing") {
+              postRestartDrained.violations.push(
+                `post-restart start did not enter playing phase (got '${afterMenuStartRes.snapshot.phase}')`,
+              );
+            } else {
+              if (
+                afterMenuStartRes.snapshot.seed !== params.seed ||
+                afterMenuStartRes.snapshot.sceneId !== params.startSceneId
+              ) {
+                postRestartDrained.violations.push(
+                  `post-restart start changed seed/scene: got (seed=${afterMenuStartRes.snapshot.seed}, scene=${afterMenuStartRes.snapshot.sceneId}), expected (seed=${params.seed}, scene=${params.startSceneId})`,
+                );
+              }
+              await waitForRecordedTick(inputHandle, 22, 1000, params.signal);
+              const drained = await drainRecordedTrajectory(inputHandle);
+              postRestartDrained = {
+                points: drained.points,
+                violations: [...postRestartDrained.violations, ...drained.violations],
+              };
+            }
+          } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
+            await waitForRecordedTick(inputHandle, 22, 1000, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle);
+            postRestartDrained = {
+              points: drained.points,
+              violations: [...postRestartDrained.violations, ...drained.violations],
+            };
+          }
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          finalRestartError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
+      await capturePng(inputHandle, frameRestart);
+      frames.push(frameRestart);
+
+      const restartCheck = finalRestartError
+        ? { ok: false, reason: `Restart interaction failed: ${finalRestartError}` }
+        : evaluateRestartCleanliness(
+            snapInputStart,
+            snapInputEnd,
+            snapAfterRestart,
+            ctrlDrained.points,
+            postRestartDrained,
+            params.seed,
+            params.startSceneId,
+          );
+      assertions.push({
+        id: "restart_resets_state_cleanly",
+        viewportId: vp.id,
+        name: "Real restart resets score, hull, progress, boost, upgrades, tick, position, and baseline dynamics cleanly",
+        mandatory: isMandatory("restart_resets_state_cleanly"),
+        passed: restartCheck.ok,
+        screenshotPath: frameRestart,
+        ...(snapAfterRestart ? { tick: snapAfterRestart.tick } : {}),
+        ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
+      });
+
+      return {
+        env,
+        assertions,
+        frames,
+        consoleErrors,
+        waivedConsoleErrors,
+        pageErrors,
+        trace,
+        hookDetected,
+      };
+    } finally {
+      await inputHandle.close();
+    }
+  }
+}
+
+async function navigateWithTimeout(
+  handle: ElectronPlaytestPageHandle,
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw makeAbortError();
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error(`Navigation timeout after ${timeoutMs}ms`)), timeoutMs);
+    const onAbort = () => finish(makeAbortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    handle.win
+      .loadURL(url)
+      .then(() => finish())
+      .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
+  });
+}
+
+async function evalJson<T>(handle: ElectronPlaytestPageHandle, expression: string): Promise<T> {
+  const res = await handle.cdp.sendCommand("Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (res.exceptionDetails) {
+    throw new Error(
+      res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "Runtime.evaluate exception",
+    );
+  }
+  return res.result?.value as T;
+}
+
+async function evalVoid(handle: ElectronPlaytestPageHandle, expression: string): Promise<void> {
+  await evalJson(handle, expression);
+}
+
+async function waitForBootReady(
+  handle: ElectronPlaytestPageHandle,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw makeAbortError();
+    const ready = await evalJson<boolean>(
+      handle,
+      `Boolean(window.__PRESSMAKE__ || document.querySelector("canvas"))`,
+    ).catch(() => false);
+    if (ready) return;
+    await sleep(40, signal);
+  }
+}
+
+async function readSnapshotSafe(
+  handle: ElectronPlaytestPageHandle,
+): Promise<{ ok: true; snapshot: GameSnapshot } | { ok: false; error: string }> {
+  try {
+    const raw = await evalJson<unknown>(
+      handle,
+      `(() => (window.__PRESSMAKE__ && window.__PRESSMAKE__.getSnapshot ? window.__PRESSMAKE__.getSnapshot() : null))()`,
+    );
+    if (raw === null || raw === undefined) {
+      return { ok: false, error: "window.__PRESSMAKE__.getSnapshot() returned null/undefined" };
+    }
+    const parsed = GameSnapshotSchema.safeParse(raw);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      };
+    }
+    return { ok: true, snapshot: parsed.data };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function waitForRecordedTick(
+  handle: ElectronPlaytestPageHandle,
+  targetTick: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw makeAbortError();
+    const maxTick = await evalJson<number>(
+      handle,
+      `(() => {
+        const arr = window.__pmSamples || [];
+        return arr.length ? arr[arr.length - 1].tick : 0;
+      })()`,
+    ).catch(() => 0);
+    if (maxTick >= targetTick) return;
+    await sleep(30, signal);
+  }
+}
+
+async function drainRecordedTrajectory(
+  handle: ElectronPlaytestPageHandle,
+): Promise<DrainedTrajectory> {
+  const raw = await evalJson<{ samples: unknown[]; errors: string[] }>(
+    handle,
+    IN_PAGE_DRAIN_RECORDER_FN,
+  ).catch(() => ({ samples: [], errors: ["Failed to drain recorder"] }));
+  return parseDrainedTrajectory(raw.samples, raw.errors);
+}
+
+async function locateElementCenter(
+  handle: ElectronPlaytestPageHandle,
+  selector: string,
+): Promise<ElementCenterResult> {
+  return evalJson<ElementCenterResult>(
+    handle,
+    `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { found: false, visible: false, enabled: false, x: 0, y: 0, reason: "Element not found" };
+      const style = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const visible = style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0 && rect.width > 1 && rect.height > 1;
+      const cx = Math.round(rect.left + rect.width / 2);
+      const cy = Math.round(rect.top + rect.height / 2);
+      const hit = visible ? document.elementFromPoint(cx, cy) : null;
+      const unobscured = Boolean(hit && (hit === el || el.contains(hit)));
+      const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || style.pointerEvents === "none";
+      return {
+        found: true,
+        visible: visible && unobscured,
+        enabled: !disabled,
+        x: cx,
+        y: cy,
+        reason: !visible ? "Element is hidden" : !unobscured ? "Element is obscured" : disabled ? "Element is disabled" : undefined,
+      };
+    })()`,
+  );
+}
+
+async function cdpMouseClick(handle: ElectronPlaytestPageHandle, x: number, y: number): Promise<void> {
+  await handle.cdp.sendCommand("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x,
+    y,
+  });
+  await handle.cdp.sendCommand("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x,
+    y,
+    button: "left",
+    clickCount: 1,
+  });
+  await handle.cdp.sendCommand("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x,
+    y,
+    button: "left",
+    clickCount: 1,
+  });
+}
+
+async function cdpTouchHold(
+  handle: ElectronPlaytestPageHandle,
+  x: number,
+  y: number,
+  holdMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  await handle.cdp.sendCommand("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x, y, id: 1, radiusX: 8, radiusY: 8, force: 1 }],
+  });
+  await sleep(holdMs, signal);
+  await handle.cdp.sendCommand("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+}
+
+async function cdpKeyEvent(
+  handle: ElectronPlaytestPageHandle,
+  type: "rawKeyDown" | "char" | "keyUp",
+  codeKey: string,
+): Promise<void> {
+  const spec = CDP_KEY_MAP[codeKey] ?? { key: codeKey, code: codeKey, vk: 0 };
+  await handle.cdp.sendCommand("Input.dispatchKeyEvent", {
+    type,
+    key: spec.key,
+    code: spec.code,
+    windowsVirtualKeyCode: spec.vk,
+    nativeVirtualKeyCode: spec.vk,
+    ...(type === "char" && spec.text ? { text: spec.text } : {}),
+  });
+}
+
+async function triggerRealStart(
+  handle: ElectronPlaytestPageHandle,
+  vp: ViewportPreset,
+  trace: InputTraceStep[],
+  signal?: AbortSignal,
+): Promise<void> {
+  const selectors = ["#btn-start", "[data-pressmake-start]", "button"];
+  for (const sel of selectors) {
+    const loc = await locateElementCenter(handle, sel);
+    if (loc.found && loc.visible) {
+      if (!loc.enabled) {
+        throw new Error(`Start control "${sel}" is visible but disabled`);
+      }
+      trace.push({ tick: 0, action: "click_selector", selector: sel });
+      if (vp.hasTouch) {
+        await cdpTouchHold(handle, loc.x, loc.y, 45, signal);
+      } else {
+        await cdpMouseClick(handle, loc.x, loc.y);
+      }
+      return;
+    }
+  }
+  // Fallback: press Space if no visible start button exists
+  trace.push({ tick: 0, action: "key_down", key: "Space" });
+  await cdpKeyEvent(handle, "rawKeyDown", "Space");
+  await sleep(50, signal);
+  await cdpKeyEvent(handle, "keyUp", "Space");
+  trace.push({ tick: 0, action: "key_up", key: "Space" });
+}
+
+async function triggerRealRestart(
+  handle: ElectronPlaytestPageHandle,
+  hasTouch: boolean,
+  trace: InputTraceStep[],
+  tick: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const sel of ["#btn-hud-restart", "#btn-restart"]) {
+    const loc = await locateElementCenter(handle, sel);
+    if (loc.found && loc.visible) {
+      if (!loc.enabled) {
+        throw new Error(`Restart control "${sel}" is visible but disabled`);
+      }
+      trace.push({ tick, action: "click_selector", selector: sel });
+      if (hasTouch) {
+        await cdpTouchHold(handle, loc.x, loc.y, 45, signal);
+      } else {
+        await cdpMouseClick(handle, loc.x, loc.y);
+      }
+      return;
+    }
+  }
+  trace.push({ tick, action: "key_down", key: "KeyR" });
+  await cdpKeyEvent(handle, "rawKeyDown", "KeyR");
+  await cdpKeyEvent(handle, "char", "KeyR");
+  await sleep(50, signal);
+  await cdpKeyEvent(handle, "keyUp", "KeyR");
+  trace.push({ tick, action: "key_up", key: "KeyR" });
+}
+
+async function capturePng(handle: ElectronPlaytestPageHandle, outPath: string): Promise<void> {
+  try {
+    if (handle.win.isDestroyed()) return;
+    const image = await Promise.race([
+      handle.win.webContents.capturePage(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
+    if (image && !image.isEmpty()) {
+      const png = image.toPNG();
+      if (png.byteLength > 0) {
+        await writeFile(outPath, png);
+      }
+    }
+  } catch {
+    // Best-effort capture (never masks primary assertion result)
+  }
+}

@@ -1,0 +1,46 @@
+appId: com.pressmake.desktop
+productName: Press Make
+copyright: Copyright © Press Make
+asar: true
+npmRebuild: false
+
+directories:
+  output: ../release
+
+files:
+  - dist/**/*
+  - renderer/**/*
+  - package.json
+  - "!extra-runtime/**/*"
+  - "!electron-builder.yml"
+
+extraResources:
+  - from: extra-runtime
+    to: pressmake-runtime
+    filter:
+      - "**/*"
+
+mac:
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  artifactName: PressMake-${version}-mac-${arch}.${ext}
+  target:
+    - dmg
+    - zip
+
+win:
+  artifactName: PressMake-${version}-win-${arch}.${ext}
+  target:
+    - nsis
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Press Make
+  installerLanguages:
+    - en_US
+    - zh_CN

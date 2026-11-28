@@ -915,6 +915,22 @@ async function nativeTouchHoldWithSampling(
   }
 }
 
+async function isLocatorUnobscured(locator: Locator): Promise<boolean> {
+  try {
+    if ((await locator.count()) === 0 || !(await locator.first().isVisible())) return false;
+    return await locator.first().evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) return false;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    });
+  } catch {
+    return false;
+  }
+}
+
 async function triggerRealRestart(
   context: BrowserContext,
   page: Page,
@@ -924,14 +940,14 @@ async function triggerRealRestart(
 ): Promise<void> {
   const hudRestart = page.locator("#btn-hud-restart");
   const endRestart = page.locator("#btn-restart");
-  if ((await hudRestart.count()) > 0 && (await hudRestart.first().isVisible())) {
+  if (await isLocatorUnobscured(hudRestart)) {
     trace.push({ tick, action: "click_selector", selector: "#btn-hud-restart" });
     if (hasTouch) {
       await nativeTouchTap(context, page, hudRestart.first());
     } else {
       await hudRestart.first().click({ timeout: 2500 });
     }
-  } else if ((await endRestart.count()) > 0 && (await endRestart.first().isVisible())) {
+  } else if (await isLocatorUnobscured(endRestart)) {
     trace.push({ tick, action: "click_selector", selector: "#btn-restart" });
     if (hasTouch) {
       await nativeTouchTap(context, page, endRestart.first());

@@ -2,8 +2,32 @@ import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
+const WINDOWS_RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+async function atomicRenameFile(src: string, dst: string): Promise<void> {
+  const maxAttempts = process.platform === "win32" ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await rename(src, dst);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (
+        process.platform === "win32" &&
+        code &&
+        WINDOWS_RETRYABLE_RENAME_CODES.has(code) &&
+        attempt < maxAttempts
+      ) {
+        await new Promise((r) => setTimeout(r, 25 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export interface SecretCipherBackend {
-  isAvailable(): boolean;
+  isAvailable(): Promise<boolean> | boolean;
   encryptString(plaintext: string): Promise<Buffer>;
   decryptString(ciphertext: Buffer): Promise<string>;
 }
@@ -14,7 +38,7 @@ export interface SecretCipherBackend {
  * raw secrets are passed strictly in-memory to the chosen Provider client.
  */
 export interface SecretStore {
-  isEncryptionAvailable(): boolean;
+  isEncryptionAvailable(): Promise<boolean> | boolean;
   setSecret(providerId: string, secret: string): Promise<void>;
   getSecret(providerId: string): Promise<string | null>;
   deleteSecret(providerId: string): Promise<void>;
@@ -75,7 +99,7 @@ export class EncryptedFileSecretStore implements SecretStore {
     private readonly backend: SecretCipherBackend,
   ) {}
 
-  isEncryptionAvailable(): boolean {
+  isEncryptionAvailable(): Promise<boolean> | boolean {
     return this.backend.isAvailable();
   }
 
@@ -113,7 +137,7 @@ export class EncryptedFileSecretStore implements SecretStore {
       } finally {
         await fh.close();
       }
-      await rename(tmp, this.secretsFilePath);
+      await atomicRenameFile(tmp, this.secretsFilePath);
     } catch (err) {
       await rm(tmp, { force: true }).catch(() => {});
       throw err;
@@ -121,7 +145,7 @@ export class EncryptedFileSecretStore implements SecretStore {
   }
 
   async setSecret(providerId: string, secret: string): Promise<void> {
-    if (!this.backend.isAvailable()) {
+    if (!(await this.backend.isAvailable())) {
       throw new Error("OS secret encryption (Keychain/DPAPI) is unavailable on this session");
     }
     const id = assertValidProviderId(providerId);
@@ -135,7 +159,7 @@ export class EncryptedFileSecretStore implements SecretStore {
   }
 
   async getSecret(providerId: string): Promise<string | null> {
-    if (!this.backend.isAvailable()) return null;
+    if (!(await this.backend.isAvailable())) return null;
     const id = assertValidProviderId(providerId);
     const env = await this.readEnvelope();
     const b64 = env.entries[id];

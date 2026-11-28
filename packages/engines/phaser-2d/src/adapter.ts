@@ -361,6 +361,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
           format: "esm",
           platform: "browser",
           target: ["es2022"],
+          nodePaths: [this.engineNodeModules],
           plugins: [
             createConstrainedResolverPlugin(
               canonicalRoot,
@@ -458,6 +459,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
         format: "esm",
         platform: "browser",
         target: ["es2022"],
+        nodePaths: [this.engineNodeModules],
         plugins: [
           createConstrainedResolverPlugin(
             canonicalStaging,

@@ -15,7 +15,7 @@
     "clean": "pnpm -r --if-present clean"
   },
   "pnpm": {
-    "onlyBuiltDependencies": ["esbuild"]
+    "onlyBuiltDependencies": ["esbuild", "electron"]
   },
   "devDependencies": {
     "@types/node": "^22.15.3",

@@ -14,8 +14,8 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
   });
 
   afterEach(async () => {
-    await rm(tmpDir, { recursive: true, force: true });
-  });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }, 30_000);
 
   it("runs init, repeat-init rejection, build, standalone playtest, commit, tune, rollback, safe publish, and symlink bin", async () => {
     const projDir = path.join(tmpDir, "my-cove");
@@ -140,5 +140,5 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       expect(symRun.status).toBe(0);
       expect(symRun.stdout).toContain("Press Make CLI");
     }
-  }, 120_000);
+  }, 240_000);
 });

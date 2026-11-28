@@ -2,6 +2,8 @@ node_modules/
 dist/
 build/
 out/
+build-stage/
+release/
 .pressmake/
 *.tsbuildinfo
 *.log

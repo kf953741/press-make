@@ -5,26 +5,30 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test-matrix:
-    name: Build, Typecheck & Stage 1 Gates (${{ matrix.label }})
+  test-and-package:
+    name: Build, Gates & Packaged Smoke (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: macOS arm64
             os: macos-latest
+            platform: macos
           - label: Windows x64
             os: windows-latest
+            platform: windows
           - label: Windows arm64
             os: windows-11-arm
+            platform: windows
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,10 +51,10 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ] && [ "${{ runner.arch }}" = "ARM64" ]; then
-            echo "Windows arm64 uses system Chromium/Edge or Electron runtime for Playtest; skipping x64-only playwright download if unsupported."
-            pnpm exec playwright-core install chromium --only-shell || true
+            echo "Windows arm64 uses system Edge/Chromium for Playwright CLI/CI tests (Electron uses bundled Chromium)."
+            pnpm --filter @pressmake/playtest exec playwright-core install chromium --only-shell || true
           else
-            pnpm exec playwright-core install chromium --only-shell
+            pnpm --filter @pressmake/playtest exec playwright-core install chromium --only-shell
           fi
 
       - name: Build all packages
@@ -59,5 +63,59 @@ jobs:
       - name: Typecheck all packages
         run: pnpm typecheck
 
-      - name: Run full test suite (including Stage 1 hard gates)
+      - name: Run full unit, core, playtest, studio-host & Stage 1 gate suite
         run: pnpm test
+
+      - name: Build Desktop Installer (${{ matrix.label }})
+        run: pnpm --filter @pressmake/desktop pack:dist
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Verify installed macOS .dmg app (zero playwright + 10 packaged smoke checks)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg=$(ls apps/desktop/release/*.dmg | head -n 1)
+          test -f "$dmg"
+          mount="$RUNNER_TEMP/pressmake-dmg"
+          installed="$RUNNER_TEMP/pressmake-installed/Press Make.app"
+          mkdir -p "$mount" "$(dirname "$installed")"
+          hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -readonly
+          trap 'hdiutil detach "$mount" || true' EXIT
+          ditto "$mount/Press Make.app" "$installed"
+          if find "$installed" -iname "*playwright*" | grep -q .; then
+            echo "ERROR: playwright leaked into macOS .app bundle!"
+            exit 1
+          fi
+          node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$installed/Contents/MacOS/Press Make"
+
+      - name: Verify Windows NSIS silent install, 10 packaged smoke checks, overwrite upgrade & silent uninstall
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installers = @(Get-ChildItem apps/desktop/release -Filter '*.exe')
+          if ($installers.Count -ne 1) { throw "Expected exactly one Windows NSIS installer, found $($installers.Count)" }
+          $installer = $installers[0].FullName
+          $installed = Join-Path $env:RUNNER_TEMP 'pressmake-installed'
+          $setup = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$installed") -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($setup.ExitCode)" }
+          try {
+            $exe = Join-Path $installed 'Press Make.exe'
+            if (-not (Test-Path $exe)) { throw "Installed executable missing at $exe" }
+            $leakedPlaywright = @(Get-ChildItem -Path $installed -Recurse -Filter '*playwright*' -ErrorAction SilentlyContinue)
+            if ($leakedPlaywright.Count -gt 0) { throw "Playwright leaked into Windows installer!" }
+            # Run full 10-check smoke suite against the real installed Windows app!
+            node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$exe"
+            if ($LASTEXITCODE -ne 0) { throw "Installed Windows smoke verification failed with exit code $LASTEXITCODE" }
+            # Verify overwrite upgrade succeeds cleanly without file-lock errors
+            $upgrade = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$installed") -Wait -PassThru
+            if ($upgrade.ExitCode -ne 0) { throw "NSIS overwrite install failed with exit code $($upgrade.ExitCode)" }
+          } finally {
+            $uninstaller = Join-Path $installed 'Uninstall Press Make.exe'
+            if (Test-Path $uninstaller) {
+              $removed = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
+              if ($removed.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($removed.ExitCode)" }
+            }
+          }

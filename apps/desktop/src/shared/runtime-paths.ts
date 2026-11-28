@@ -1,0 +1,82 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+
+export interface DesktopRuntimePaths {
+  isPackaged: boolean;
+  appRootDir: string;
+  rendererDir: string;
+  preloadPath: string;
+  workerEntryPath: string;
+  engineOptions: Phaser2DEngineOptions;
+}
+
+/**
+ * Resolves Press Make Desktop runtime paths cleanly across:
+ * 1) Monorepo development (`apps/desktop/dist/...`)
+ * 2) Packaged Electron apps (`.app/Contents/Resources/...` on macOS, `resources/...` on Windows)
+ *
+ * All templates, skills, and Phaser runtime modules live outside `app.asar` in
+ * `resources/pressmake-runtime/` when packaged so `esbuild` and scaffold file copies work
+ * identically on macOS arm64/x64 and Windows x64/arm64 with zero symlink or ASAR traps.
+ */
+export function resolveDesktopRuntimePaths(opts?: {
+  moduleUrl?: string;
+  isPackaged?: boolean;
+  resourcesPath?: string;
+}): DesktopRuntimePaths {
+  const currentFile = fileURLToPath(opts?.moduleUrl ?? import.meta.url);
+  const currentDir = path.dirname(currentFile);
+  // In dist/main/*.js or dist/shared/*.js, `..` is `dist`, `../..` is app root.
+  // When bundled by stage-app into `build-stage/dist/main.mjs`, `..` is `build-stage`.
+  const appRootDir = currentDir.endsWith(path.sep + "dist")
+    ? path.resolve(currentDir, "..")
+    : path.resolve(currentDir, "../..");
+
+  const resourcesPath =
+    opts?.resourcesPath ?? (process as unknown as { resourcesPath?: string }).resourcesPath;
+  const packagedRuntimeRoot = resourcesPath
+    ? path.join(resourcesPath, "pressmake-runtime")
+    : null;
+  const isPackaged =
+    opts?.isPackaged ??
+    Boolean(packagedRuntimeRoot && existsSync(path.join(packagedRuntimeRoot, "templates")));
+
+  if (isPackaged && packagedRuntimeRoot) {
+    const rendererDir = path.join(appRootDir, "renderer");
+    const preloadPath = path.join(appRootDir, "dist", "preload.cjs");
+    // Studio UtilityProcess worker lives in unpacked `pressmake-runtime/worker/` alongside its
+    // platform `esbuild` binary so child_process.spawn never sees an `app.asar` path on macOS/Windows!
+    const workerEntryPath = path.join(packagedRuntimeRoot, "worker", "studio-worker.mjs");
+    return {
+      isPackaged: true,
+      appRootDir,
+      rendererDir,
+      preloadPath,
+      workerEntryPath,
+      engineOptions: {
+        templatesDir: path.join(packagedRuntimeRoot, "templates"),
+        skillsDir: path.join(packagedRuntimeRoot, "skills"),
+        // Placed under `engine-libs` (not `node_modules`) so electron-builder never auto-prunes extraResources!
+        nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
+      },
+    };
+  }
+
+  // Monorepo dev layout (`apps/desktop`)
+  const repoRoot = path.resolve(appRootDir, "../..");
+  const phaserPkgRoot = path.join(repoRoot, "packages", "engines", "phaser-2d");
+  return {
+    isPackaged: false,
+    appRootDir,
+    rendererDir: path.join(appRootDir, "renderer"),
+    preloadPath: path.join(appRootDir, "dist", "preload", "index.cjs"),
+    workerEntryPath: path.join(appRootDir, "dist", "worker", "studio-worker.js"),
+    engineOptions: {
+      templatesDir: path.join(phaserPkgRoot, "templates"),
+      skillsDir: path.join(phaserPkgRoot, "skills"),
+      nodeModulesDir: path.join(phaserPkgRoot, "node_modules"),
+    },
+  };
+}
