@@ -8,22 +8,27 @@ import {
   assertNoSymlinkPath,
 } from "@pressmake/core";
 import {
+  AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
+  GenerateAndAdoptAssetRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   OpenProjectRequestSchema,
   SetProviderSecretRequestSchema,
+  SubmitAgentTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
+  UpdateLockedRulesRequestSchema,
   type PreviewSessionInfo,
   type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
+import { AiSettingsSchema, ByokApiProtocolSchema, ByokPresetIdSchema } from "@pressmake/protocol";
 import {
   CaptureStageFrameRequestSchema,
   CreateManagedProjectRequestSchema,
@@ -35,9 +40,27 @@ import {
   type DesktopInfo,
   type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
+import type { DesktopAiRuntime } from "./ai-runtime.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 const OptionalFileNameSchema = z.string().trim().min(1).max(120).optional();
+const TestByokRequestSchema = z
+  .object({
+    presetId: ByokPresetIdSchema.optional(),
+    providerId: z.string().min(1).max(64).optional(),
+    modelId: z.string().min(1).max(128).optional(),
+    baseUrl: z.string().trim().max(512).optional(),
+    apiProtocol: ByokApiProtocolSchema.optional(),
+  })
+  .strict()
+  .optional();
+const ProbeCodexRequestSchema = z
+  .object({
+    binaryPath: z.string().trim().max(1024).optional(),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
 
 export interface DesktopIpcController {
   getActivePreviewOrigin(): string | null;
@@ -117,6 +140,7 @@ export function registerDesktopIpc(params: {
   mainWindow: BrowserWindow;
   worker: StudioWorkerBridge;
   secretStore: SecretStore;
+  aiRuntime?: DesktopAiRuntime;
   managedProjectsRoot: string;
   isPackaged: boolean;
   driveHelperPath?: string;
@@ -359,6 +383,30 @@ export function registerDesktopIpc(params: {
     return params.worker.call("importAndAdoptLocalAsset", { ...req, projectSessionId });
   });
 
+  handle(IPC_CHANNELS.submitAgentTurn, (_ev, rawReq) => {
+    const req = SubmitAgentTurnRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 240_000);
+  });
+
+  handle(IPC_CHANNELS.generateAndAdoptAsset, (_ev, rawReq) => {
+    const req = GenerateAndAdoptAssetRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("generateAndAdoptAsset", { ...req, projectSessionId }, 240_000);
+  });
+
+  handle(IPC_CHANNELS.adoptInlineGeneratedImage, (_ev, rawReq) => {
+    const req = AdoptInlineGeneratedImageRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("adoptInlineGeneratedImage", { ...req, projectSessionId }, 180_000);
+  });
+
+  handle(IPC_CHANNELS.updateLockedRules, (_ev, rawReq) => {
+    const req = UpdateLockedRulesRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("updateLockedRules", { ...req, projectSessionId }, 120_000);
+  });
+
   handle(IPC_CHANNELS.cancelActiveTurn, (_ev, rawReq) => {
     if (!activeProject) {
       return { outcome: "no_active_turn" as const };
@@ -519,6 +567,48 @@ export function registerDesktopIpc(params: {
     const req = DeleteProviderSecretRequestSchema.parse(rawReq);
     await params.secretStore.deleteSecret(req.providerId);
     return { configuredProviders: await params.secretStore.listConfiguredProviders() };
+  });
+
+  handle(IPC_CHANNELS.getAiSettings, () => {
+    if (!params.aiRuntime) return AiSettingsSchema.parse({});
+    return params.aiRuntime.getSettings();
+  });
+
+  handle(IPC_CHANNELS.saveAiSettings, (_ev, rawReq) => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    return params.aiRuntime.saveSettings(rawReq);
+  });
+
+  handle(IPC_CHANNELS.getByokPresets, () => {
+    if (!params.aiRuntime) return [];
+    return params.aiRuntime.getByokPresets();
+  });
+
+  handle(IPC_CHANNELS.testByokConnection, (_ev, rawReq) => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    const parsed = TestByokRequestSchema.parse(rawReq);
+    const opts = parsed
+      ? {
+          ...(parsed.presetId !== undefined ? { presetId: parsed.presetId } : {}),
+          ...(parsed.providerId !== undefined ? { providerId: parsed.providerId } : {}),
+          ...(parsed.modelId !== undefined ? { modelId: parsed.modelId } : {}),
+          ...(parsed.baseUrl !== undefined ? { baseUrl: parsed.baseUrl } : {}),
+          ...(parsed.apiProtocol !== undefined ? { apiProtocol: parsed.apiProtocol } : {}),
+        }
+      : undefined;
+    return params.aiRuntime.testByok(opts);
+  });
+
+  handle(IPC_CHANNELS.probeCodexStatus, (_ev, rawReq) => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    const parsed = ProbeCodexRequestSchema.parse(rawReq);
+    const opts = parsed
+      ? {
+          ...(parsed.binaryPath !== undefined ? { binaryPath: parsed.binaryPath } : {}),
+          ...(parsed.forceRefresh !== undefined ? { forceRefresh: parsed.forceRefresh } : {}),
+        }
+      : undefined;
+    return params.aiRuntime.probeCodex(opts);
   });
 
   handle(IPC_CHANNELS.pickProjectDirectory, async () => {

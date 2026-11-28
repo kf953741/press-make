@@ -1,4 +1,4 @@
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import {
   ModelRuntime,
   SessionManager,
@@ -19,18 +19,36 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   PiSessionSnapshotSchema,
+  type ByokApiProtocol,
+  type ByokPresetId,
   type CodingRunRequest,
   type CodingRunResult,
   type CodingSession,
   type RuntimeEvent,
   type SessionSnapshot,
 } from "@pressmake/protocol";
+import { createConfiguredModelRuntime } from "./byok-presets.js";
 import { createStage1WorkspaceTools } from "./tools.js";
+
+const MAX_STAGE_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function parseStageScreenshotImage(dataUrl?: string): ImageContent | null {
+  if (!dataUrl || typeof dataUrl !== "string") return null;
+  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
+  if (!match) return null;
+  const mimeType = match[1]!;
+  const data = match[2]!;
+  if (data.length > Math.ceil(MAX_STAGE_IMAGE_BYTES / 3) * 4) return null;
+  return { type: "image", data, mimeType };
+}
 
 export interface PiCodingSessionOptions {
   cwd: string;
   provider: string;
   modelId: string;
+  presetId?: ByokPresetId;
+  baseUrl?: string;
+  apiProtocol?: ByokApiProtocol;
   apiKey?: string;
   model?: Model<Api>;
   modelRuntime?: ModelRuntime;
@@ -141,10 +159,13 @@ export class PiCodingSession implements CodingSession {
   private readonly settledPromises = new Map<string, Promise<void>>();
   private activeSession: AgentSession | null = null;
 
+  private resolvedModel: Model<Api> | null = null;
+
   constructor(private readonly options: PiCodingSessionOptions) {
-    this.sessionManager = options.initialSnapshot
-      ? buildSessionManagerFromSnapshot(options.cwd, options.initialSnapshot)
-      : SessionManager.inMemory(options.cwd);
+    this.sessionManager =
+      options.initialSnapshot && options.initialSnapshot.adapterKind === "pi-sdk"
+        ? buildSessionManagerFromSnapshot(options.cwd, options.initialSnapshot)
+        : SessionManager.inMemory(options.cwd);
   }
 
   /** Exposed strictly for internal diagnostics & unit tests. */
@@ -156,19 +177,26 @@ export class PiCodingSession implements CodingSession {
     if (!this.modelRuntime) {
       if (this.options.modelRuntime) {
         this.modelRuntime = this.options.modelRuntime;
+        if (this.options.apiKey) {
+          await this.modelRuntime.setRuntimeApiKey(this.options.provider, this.options.apiKey);
+        }
       } else {
-        this.modelRuntime = await ModelRuntime.create({
-          allowModelNetwork: false,
-          refreshOnCreate: false,
+        const configured = await createConfiguredModelRuntime({
+          providerId: this.options.provider,
+          modelId: this.options.modelId,
+          ...(this.options.presetId ? { presetId: this.options.presetId } : {}),
+          ...(this.options.baseUrl ? { baseUrl: this.options.baseUrl } : {}),
+          ...(this.options.apiProtocol ? { apiProtocol: this.options.apiProtocol } : {}),
+          ...(this.options.apiKey ? { apiKey: this.options.apiKey } : {}),
         });
-      }
-      if (this.options.apiKey) {
-        await this.modelRuntime.setRuntimeApiKey(this.options.provider, this.options.apiKey);
+        this.modelRuntime = configured.runtime;
+        this.resolvedModel = configured.model;
       }
     }
 
     const model =
       this.options.model ??
+      this.resolvedModel ??
       this.modelRuntime.getModel(this.options.provider, this.options.modelId);
     if (!model) {
       throw new Error(
@@ -370,9 +398,13 @@ export class PiCodingSession implements CodingSession {
       let preflightDisposition: "started" | "handled" | "queued" | undefined;
       let runError: string | undefined;
 
+      const stageImage =
+        model.input?.includes("image") ? parseStageScreenshotImage(request.stageScreenshotDataUrl) : null;
+
       try {
         await session.prompt(request.userPrompt, {
           expandPromptTemplates: false,
+          ...(stageImage ? { images: [stageImage] } : {}),
           preflightResult: (disposition) => {
             preflightDisposition = disposition;
           },
@@ -492,7 +524,12 @@ export class PiCodingSession implements CodingSession {
     }
     this.activeSession?.dispose();
     this.activeSession = null;
-    this.sessionManager = buildSessionManagerFromSnapshot(this.options.cwd, snapshot);
+    if (snapshot.adapterKind === "pi-sdk") {
+      this.sessionManager = buildSessionManagerFromSnapshot(this.options.cwd, snapshot);
+    } else {
+      // Clean migration when rolling back to a zero-key M1 mock snapshot or external CLI snapshot
+      this.sessionManager = SessionManager.inMemory(this.options.cwd);
+    }
   }
 }
 

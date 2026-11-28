@@ -5,8 +5,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
-import type { PlaytestEvidence } from "@pressmake/protocol";
-import { StudioHost } from "@pressmake/studio-host";
+import type {
+  CodingRunResult,
+  CodingSession,
+  PlaytestEvidence,
+  RuntimeEvent,
+  SessionSnapshot,
+} from "@pressmake/protocol";
+import { StudioHost, makeInitialEmptySessionSnapshot } from "@pressmake/studio-host";
 import type {
   MainToWorkerMessage,
   MainToWorkerRpcRequest,
@@ -114,6 +120,27 @@ function attachStudioHost(
     string,
     { resolve: (ev: PlaytestEvidence) => void; reject: (err: Error) => void }
   >();
+  const pendingAgents = new Map<
+    string,
+    {
+      resolve: (res: CodingRunResult) => void;
+      reject: (err: Error) => void;
+      onEvent?: (ev: RuntimeEvent) => void;
+    }
+  >();
+  const pendingImages = new Map<
+    string,
+    {
+      resolve: (res: {
+        bytesBase64: string;
+        mediaType: "image/png" | "image/jpeg" | "image/webp";
+        provider: string;
+        model: string;
+        costUsd: number;
+      }) => void;
+      reject: (err: Error) => void;
+    }
+  >();
 
   let hostRef: StudioHost | null = null;
   const proxyPlaytest: PlaytestExecutor = {
@@ -162,6 +189,132 @@ function attachStudioHost(
 
   const host = new StudioHost({
     playtest: proxyPlaytest,
+    codingSessionFactory: ({ project, skillPaths, initialSnapshot }) => {
+      let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
+      const activeRunIds = new Map<string, string>();
+      const proxySession: CodingSession = {
+        adapterKind: currentSnapshot.adapterKind,
+        run(req, onEvent) {
+          if (req.signal?.aborted) {
+            return Promise.resolve({
+              attemptId: req.attemptId,
+              disposition: "cancelled",
+              settled: false,
+              cancelled: true,
+              finalText: "",
+              inputTokens: 0,
+              outputTokens: 0,
+              costUsd: 0,
+              provider: currentSnapshot.provider,
+              modelId: currentSnapshot.modelId,
+              snapshot: currentSnapshot,
+            });
+          }
+          const runId = randomUUID();
+          activeRunIds.set(req.attemptId, runId);
+          const turnToken = hostRef?.getActiveTurnToken() ?? undefined;
+          const { signal: reqSignal, ...serializableReq } = req;
+          return new Promise<CodingRunResult>((resolve, reject) => {
+            const onAbort = () => {
+              post({ type: "cancel_agent_turn", runId });
+            };
+            reqSignal?.addEventListener("abort", onAbort, { once: true });
+            pendingAgents.set(runId, {
+              ...(onEvent ? { onEvent } : {}),
+              resolve: (result) => {
+                reqSignal?.removeEventListener("abort", onAbort);
+                activeRunIds.delete(req.attemptId);
+                currentSnapshot = result.snapshot;
+                resolve(result);
+              },
+              reject: (err) => {
+                reqSignal?.removeEventListener("abort", onAbort);
+                activeRunIds.delete(req.attemptId);
+                reject(err);
+              },
+            });
+            post({
+              type: "run_agent_turn",
+              runId,
+              ...(turnToken ? { turnToken } : {}),
+              params: {
+                project,
+                skillPaths,
+                initialSnapshot: currentSnapshot,
+                request: serializableReq,
+              },
+            });
+          });
+        },
+        async cancel(attemptId) {
+          const runId = activeRunIds.get(attemptId);
+          if (runId) post({ type: "cancel_agent_turn", runId });
+        },
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return currentSnapshot;
+        },
+        async restore(next) {
+          currentSnapshot = next;
+        },
+      };
+      return proxySession;
+    },
+    mediaProviderFactory: () => ({
+      providerAccountId: "codex-default",
+      modelName: "codex-image",
+      provider: {
+        id: "codex-cli",
+        displayName: "Codex Image",
+        kind: "local-cli",
+        guaranteesIdempotencyKeyDedup: true,
+        async isAvailable() {
+          return true;
+        },
+        generateImage(req, signal) {
+          if (signal?.aborted) {
+            const err = new Error("Image generation cancelled");
+            err.name = "AbortError";
+            return Promise.reject(err);
+          }
+          const runId = randomUUID();
+          const turnToken = hostRef?.getActiveTurnToken() ?? undefined;
+          return new Promise((resolve, reject) => {
+            const onAbort = () => post({ type: "cancel_image_gen", runId });
+            signal?.addEventListener("abort", onAbort, { once: true });
+            pendingImages.set(runId, {
+              resolve: (res) => {
+                signal?.removeEventListener("abort", onAbort);
+                resolve({
+                  outcome: "completed",
+                  bytes: Buffer.from(res.bytesBase64, "base64"),
+                  mediaType: res.mediaType,
+                  provider: res.provider,
+                  model: res.model,
+                  providerJobId: runId,
+                  costUsd: res.costUsd,
+                });
+              },
+              reject: (err) => {
+                signal?.removeEventListener("abort", onAbort);
+                reject(err);
+              },
+            });
+            post({
+              type: "run_image_gen",
+              runId,
+              ...(turnToken ? { turnToken } : {}),
+              params: {
+                prompt: req.prompt,
+                ...(req.references.length
+                  ? { referenceImages: req.references.map((r) => ({ dataBase64: r.bytesBase64 })) }
+                  : {}),
+              },
+            });
+          });
+        },
+      },
+    }),
     ...(engineOptions ? { engineOptions } : {}),
     ...(driveHelperPath ? { driveHelperPath } : {}),
   });
@@ -209,6 +362,26 @@ function attachStudioHost(
           req.params as Parameters<StudioHost["importAndAdoptLocalAsset"]>[0],
           { turnToken: req.id },
         );
+      case "submitAgentTurn":
+        return host.submitAgentTurn(
+          req.params as Parameters<StudioHost["submitAgentTurn"]>[0],
+          { turnToken: req.id },
+        );
+      case "generateAndAdoptAsset":
+        return host.generateAndAdoptAsset(
+          req.params as Parameters<StudioHost["generateAndAdoptAsset"]>[0],
+          { turnToken: req.id },
+        );
+      case "adoptInlineGeneratedImage":
+        return host.adoptInlineGeneratedImage(
+          req.params as Parameters<StudioHost["adoptInlineGeneratedImage"]>[0],
+          { turnToken: req.id },
+        );
+      case "updateLockedRules":
+        return host.updateLockedRules(
+          req.params as Parameters<StudioHost["updateLockedRules"]>[0],
+          { turnToken: req.id },
+        );
       case "cancelActiveTurn":
         return host.cancelActiveTurn(
           req.params as Parameters<StudioHost["cancelActiveTurn"]>[0],
@@ -247,6 +420,57 @@ function attachStudioHost(
       const p = pendingPlaytests.get(msg.runId);
       if (p) {
         pendingPlaytests.delete(msg.runId);
+        const err = new Error(msg.message);
+        err.name = msg.name || "Error";
+        p.reject(err);
+      }
+      return;
+    }
+
+    if (msg.type === "agent_event") {
+      pendingAgents.get(msg.runId)?.onEvent?.(msg.event);
+      return;
+    }
+
+    if (msg.type === "agent_result") {
+      const p = pendingAgents.get(msg.runId);
+      if (p) {
+        pendingAgents.delete(msg.runId);
+        p.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.type === "agent_error") {
+      const p = pendingAgents.get(msg.runId);
+      if (p) {
+        pendingAgents.delete(msg.runId);
+        const err = new Error(msg.message);
+        err.name = msg.name || "Error";
+        p.reject(err);
+      }
+      return;
+    }
+
+    if (msg.type === "image_gen_result") {
+      const p = pendingImages.get(msg.runId);
+      if (p) {
+        pendingImages.delete(msg.runId);
+        p.resolve({
+          bytesBase64: msg.bytesBase64,
+          mediaType: msg.mediaType,
+          provider: msg.provider,
+          model: msg.model,
+          costUsd: msg.costUsd,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "image_gen_error") {
+      const p = pendingImages.get(msg.runId);
+      if (p) {
+        pendingImages.delete(msg.runId);
         const err = new Error(msg.message);
         err.name = msg.name || "Error";
         p.reject(err);

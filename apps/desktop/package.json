@@ -17,6 +17,7 @@
     "clean": "rm -rf dist build-stage release"
   },
   "dependencies": {
+    "@pressmake/agent": "workspace:*",
     "@pressmake/core": "workspace:*",
     "@pressmake/engine-phaser-2d": "workspace:*",
     "@pressmake/playtest": "workspace:*",

@@ -1336,6 +1336,77 @@ export class LocalLedger {
     };
   }
 
+  getProjectCostSummary(projectId: string): {
+    totalUsd: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    llmTurns: number;
+    imageGenerations: number;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(cost_usd), 0) AS total_usd,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(CASE WHEN category = 'llm' THEN 1 ELSE 0 END), 0) AS llm_turns,
+           COALESCE(SUM(CASE WHEN category = 'image' THEN 1 ELSE 0 END), 0) AS image_gens
+         FROM cost_ledger WHERE project_id = ?`,
+      )
+      .get(projectId) as {
+      total_usd: number;
+      input_tokens: number;
+      output_tokens: number;
+      llm_turns: number;
+      image_gens: number;
+    };
+    return {
+      totalUsd: Number(row.total_usd),
+      totalInputTokens: Number(row.input_tokens),
+      totalOutputTokens: Number(row.output_tokens),
+      llmTurns: Number(row.llm_turns),
+      imageGenerations: Number(row.image_gens),
+    };
+  }
+
+  listProjectCosts(projectId: string, limit = 30): CostLedgerEntry[] {
+    const rows = this.db
+      .prepare(
+        `SELECT entry_id, project_id, attempt_id, category, provider, model,
+                input_tokens, output_tokens, cost_usd, succeeded, created_at
+         FROM cost_ledger
+         WHERE project_id = ?
+         ORDER BY rowid DESC
+         LIMIT ?`,
+      )
+      .all(projectId, limit) as Array<{
+      entry_id: string;
+      project_id: string;
+      attempt_id: string;
+      category: CostLedgerEntry["category"];
+      provider: string;
+      model: string;
+      input_tokens: number;
+      output_tokens: number;
+      cost_usd: number;
+      succeeded: number;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      entryId: r.entry_id,
+      projectId: r.project_id,
+      attemptId: r.attempt_id,
+      category: r.category,
+      provider: r.provider,
+      model: r.model,
+      inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens),
+      costUsd: Number(r.cost_usd),
+      succeeded: r.succeeded === 1,
+      createdAt: r.created_at,
+    }));
+  }
+
   getAssetCandidateByKey(
     projectId: string,
     providerAccountId: string,

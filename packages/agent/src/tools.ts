@@ -124,6 +124,34 @@ export function createStage1WorkspaceTools(workspaceDir: string): ToolDefinition
     },
   });
 
+  const getStageContextTool = defineTool({
+    name: "get_stage_context",
+    label: "Get Stage Context",
+    description:
+      "Read src/config.json, src/assets.manifest.json, and design-constraints.json in one safe call to inspect live parameters, asset slots, and locked rules.",
+    promptSnippet:
+      "Inspect live tuning parameters, asset slots, and locked design rules for the current game.",
+    parameters: Type.Object({}),
+    async execute() {
+      const readOpt = async (rel: string): Promise<unknown> => {
+        try {
+          return JSON.parse(await ops.readText(rel));
+        } catch {
+          return null;
+        }
+      };
+      const [config, assets, constraints] = await Promise.all([
+        readOpt("src/config.json"),
+        readOpt("src/assets.manifest.json"),
+        readOpt("design-constraints.json"),
+      ]);
+      return textResult(
+        JSON.stringify({ config, assets, constraints }, null, 2),
+        { hasConfig: Boolean(config), hasAssets: Boolean(assets), hasConstraints: Boolean(constraints) },
+      );
+    },
+  });
+
   return [
     listFilesTool,
     readFileTool,
@@ -131,5 +159,6 @@ export function createStage1WorkspaceTools(workspaceDir: string): ToolDefinition
     editFileTool,
     deleteFileTool,
     updateTuningConfigTool,
+    getStageContextTool,
   ];
 }

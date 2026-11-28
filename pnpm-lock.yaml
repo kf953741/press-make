@@ -20,6 +20,9 @@ importers:
 
   apps/desktop:
     dependencies:
+      '@pressmake/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
       '@pressmake/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -115,6 +118,9 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../packages/protocol
+      '@pressmake/studio-host':
+        specifier: workspace:*
+        version: link:../packages/studio-host
 
   packages/agent:
     dependencies:

@@ -80,12 +80,124 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     timestamp: z.string().datetime(),
   }),
   z.object({
+    type: z.literal("ai_repair_started"),
+    attemptId: z.string().min(1),
+    repairAttempt: z.number().int().positive(),
+    stage: z.enum(["validation", "build", "playtest"]),
+    reason: z.string().min(1),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("asset_generated"),
+    attemptId: z.string().min(1),
+    assetId: z.string().min(1),
+    filename: z.string().min(1),
+    mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+    source: z.enum(["codex-inline", "codex-image", "byok-image"]),
+    prompt: z.string().optional(),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
     type: z.literal("turn_cancelled"),
     attemptId: z.string().min(1),
     timestamp: z.string().datetime(),
   }),
 ]);
 export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
+
+export const GeneratedTurnImageSchema = z.object({
+  id: z.string().min(1),
+  filename: z.string().min(1),
+  mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  dataBase64: z.string().min(1),
+  prompt: z.string().optional(),
+  source: z.enum(["codex-inline", "codex-image", "byok-image"]),
+});
+export type GeneratedTurnImage = z.infer<typeof GeneratedTurnImageSchema>;
+
+export const AiRepairFeedbackSchema = z.object({
+  round: z.number().int().positive(),
+  stage: z.enum(["validation", "build", "playtest"]),
+  summary: z.string().min(1),
+  details: z.array(z.string()),
+});
+export type AiRepairFeedback = z.infer<typeof AiRepairFeedbackSchema>;
+
+export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli"]);
+export type AiEngineMode = z.infer<typeof AiEngineModeSchema>;
+
+export const ByokPresetIdSchema = z.enum([
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "openrouter",
+  "custom-openai",
+]);
+export type ByokPresetId = z.infer<typeof ByokPresetIdSchema>;
+
+export const ByokApiProtocolSchema = z.enum([
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+  "google-generative-ai",
+]);
+export type ByokApiProtocol = z.infer<typeof ByokApiProtocolSchema>;
+
+export const AiSettingsSchema = z.object({
+  activeEngine: AiEngineModeSchema.default("pi-byok"),
+  byok: z
+    .object({
+      presetId: ByokPresetIdSchema.default("openai"),
+      providerId: z.string().min(1).default("openai"),
+      modelId: z.string().min(1).default("gpt-4.1"),
+      baseUrl: z.string().trim().optional(),
+      apiProtocol: ByokApiProtocolSchema.optional(),
+    })
+    .default({}),
+  codex: z
+    .object({
+      enabled: z.boolean().default(false),
+      binaryPath: z.string().trim().optional(),
+      modelId: z.string().trim().optional(),
+      reasoningEffort: z.string().trim().optional(),
+      imageGenerationEnabled: z.boolean().default(true),
+    })
+    .default({}),
+});
+export type AiSettings = z.infer<typeof AiSettingsSchema>;
+
+export const CodexModelInfoSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  reasoningEfforts: z.array(z.string()).default([]),
+});
+export type CodexModelInfo = z.infer<typeof CodexModelInfoSchema>;
+
+export const CodexDiscoveryStatusSchema = z.object({
+  found: z.boolean(),
+  binaryPath: z.string().nullable(),
+  realPath: z.string().nullable(),
+  source: z.enum(["manual", "bundled", "path", "login-shell", "common", "none"]),
+  version: z.string().nullable(),
+  compatible: z.boolean(),
+  signedIn: z.boolean(),
+  accountEmail: z.string().nullable(),
+  models: z.array(CodexModelInfoSchema).default([]),
+  imageGenerationAvailable: z.boolean(),
+  diagnostic: z.string().nullable(),
+  checkedAt: z.string().datetime(),
+});
+export type CodexDiscoveryStatus = z.infer<typeof CodexDiscoveryStatusSchema>;
+
+export const ProjectCostSummarySchema = z.object({
+  totalUsd: z.number().finite().nonnegative(),
+  totalInputTokens: SafeNonNegativeIntSchema,
+  totalOutputTokens: SafeNonNegativeIntSchema,
+  llmTurns: SafeNonNegativeIntSchema,
+  imageGenerations: SafeNonNegativeIntSchema,
+});
+export type ProjectCostSummary = z.infer<typeof ProjectCostSummarySchema>;
 
 /**
  * Validated Pi SDK 1.3.0 in-memory session snapshot.
@@ -578,6 +690,8 @@ export interface CodingRunRequest {
   workspaceDir: string;
   systemPrompt: string;
   userPrompt: string;
+  stageScreenshotDataUrl?: string;
+  repairFeedback?: AiRepairFeedback;
   signal?: AbortSignal;
 }
 
@@ -599,6 +713,7 @@ export interface CodingRunResult {
   provider: string;
   modelId: string;
   snapshot: SessionSnapshot;
+  generatedImages?: GeneratedTurnImage[];
   errorMessage?: string;
 }
 

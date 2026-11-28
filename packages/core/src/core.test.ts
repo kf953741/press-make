@@ -1856,4 +1856,168 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await writeFile(v1ArtIndex, v1ArtBackup);
     }
   });
+
+  it("supports M2 in-turn AI self-repair on build/playtest failure, structured violatedRuleIds, and aggregated cost summary", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-m2-repair-"));
+    try {
+      const ws = path.join(root, "ws");
+      const meta = path.join(ws, ".pressmake");
+      await mkdir(ws, { recursive: true });
+      const engine = makeFakeEngine();
+      await engine.scaffold(ws, "sunlit-cove", "Repair Test");
+
+      const store = new LocalCasStore(path.join(meta, "cas"));
+      await store.init();
+      const ledger = new LocalLedger(path.join(meta, "ledger.sqlite"));
+      const project: ProjectMeta = {
+        projectId: "proj-repair",
+        name: "Repair Test",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: "2026-11-28T00:00:00.000Z",
+      };
+      ledger.createProject(project);
+
+      let runCalls = 0;
+      let snap: SessionSnapshot = {
+        formatVersion: 1,
+        adapterKind: "mock",
+        provider: "openai",
+        modelId: "gpt-4.1",
+        headerJson: "{}",
+        entriesJson: "[]",
+        activeLeafId: null,
+        savedAt: "2026-11-28T00:00:00.000Z",
+      };
+      const session: CodingSession = {
+        adapterKind: "mock",
+        async run(req) {
+          runCalls++;
+          if (req.command.kind === "edit" && req.command.prompt.includes("trigger-repair")) {
+            if (!req.repairFeedback) {
+              await writeFile(path.join(req.workspaceDir, "src", "main.ts"), "export const mode = 'SYNTAX_BROKEN';\n", "utf8");
+            } else {
+              expect(req.repairFeedback.stage).toBe("validation");
+              expect(req.repairFeedback.round).toBe(1);
+              await writeFile(path.join(req.workspaceDir, "src", "main.ts"), "export const mode = 'repaired-v2';\n", "utf8");
+            }
+          } else if (req.command.kind === "edit" && req.command.prompt.includes("delete-lock")) {
+            const raw = JSON.parse(await readFile(path.join(req.workspaceDir, "design-constraints.json"), "utf8"));
+            raw.lockedRules = [];
+            await writeFile(path.join(req.workspaceDir, "design-constraints.json"), JSON.stringify(raw), "utf8");
+          }
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: req.repairFeedback ? "Repaired syntax issue" : "Initial edit",
+            inputTokens: 120,
+            outputTokens: 60,
+            costUsd: 0.003,
+            provider: "openai",
+            modelId: "gpt-4.1",
+            snapshot: snap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return snap;
+        },
+        async restore(s) {
+          snap = s;
+        },
+      };
+
+      const orch = new TurnOrchestrator({
+        project,
+        workspaceDir: ws,
+        ledger,
+        store,
+        engine,
+        session,
+        playtest: {
+          suiteVersion: "1.0.0",
+          async run({ artifact }) {
+            return makeEvidence(artifact.artifactDigestHex, true);
+          },
+        },
+      });
+
+      const v1 = await orch.execute({
+        commandId: "cmd-r-v1",
+        projectId: project.projectId,
+        expectedRevision: 0,
+        expectedCasVersion: 0,
+        workerEpoch: 1,
+        kind: "create",
+        prompt: "Bootstrap v1",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        createdAt: "2026-11-28T00:00:01.000Z",
+      });
+      expect(v1.committed, v1.errorMessage).toBe(true);
+
+      const events: string[] = [];
+      const p1 = ledger.getProject(project.projectId)!.pointers;
+      const v2 = await orch.execute(
+        {
+          commandId: "cmd-r-v2",
+          projectId: project.projectId,
+          expectedRevision: p1.previewRev!,
+          expectedCasVersion: p1.casVersion,
+          workerEpoch: p1.workerEpoch,
+          kind: "edit",
+          prompt: "trigger-repair",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T00:00:02.000Z",
+        },
+        (ev) => events.push(ev.type),
+        { maxAiRepairRounds: 2 },
+      );
+      expect(v2.committed, v2.errorMessage).toBe(true);
+      expect(v2.repairAttempts).toBe(1);
+      expect(events).toContain("ai_repair_started");
+      expect(v2.usage).toEqual({
+        provider: "openai",
+        modelId: "gpt-4.1",
+        inputTokens: 240,
+        outputTokens: 120,
+        costUsd: 0.006,
+      });
+      expect(await readFile(path.join(ws, "src", "main.ts"), "utf8")).toContain("repaired-v2");
+
+      // Locked rules NEVER auto-repair and MUST return exact violatedRuleIds!
+      const callsBeforeLock = runCalls;
+      const p2 = ledger.getProject(project.projectId)!.pointers;
+      const lockedFail = await orch.execute(
+        {
+          commandId: "cmd-r-lock",
+          projectId: project.projectId,
+          expectedRevision: p2.previewRev!,
+          expectedCasVersion: p2.casVersion,
+          workerEpoch: p2.workerEpoch,
+          kind: "edit",
+          prompt: "delete-lock",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-28T00:00:03.000Z",
+        },
+        undefined,
+        { maxAiRepairRounds: 2 },
+      );
+      expect(lockedFail.committed).toBe(false);
+      expect(lockedFail.errorCode).toBe("LOCKED_RULE_VIOLATION");
+      expect(lockedFail.violatedRuleIds).toEqual(["rule-fixed-step"]);
+      expect(runCalls).toBe(callsBeforeLock + 1);
+
+      const costSummary = ledger.getProjectCostSummary(project.projectId);
+      expect(costSummary.llmTurns).toBe(4);
+      expect(costSummary.totalInputTokens).toBe(480);
+      expect(costSummary.totalOutputTokens).toBe(240);
+      ledger.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -16,13 +16,15 @@ import type {
   MainToWorkerRpcRequest,
   WorkerToMainMessage,
 } from "../shared/ipc-contract.js";
+import type { DesktopAiRuntime } from "./ai-runtime.js";
 
 /**
  * Main-process supervisor for the trusted Press Make Studio UtilityProcess:
  * - Spawns the worker with `buildMinimalChildEnv()` so NO API keys, `NODE_OPTIONS`,
  *   `ESBUILD_BINARY_PATH`, or proxy env vars ever leak into build/ledger child processes!
  * - Communicates exclusively over a dedicated `MessageChannelMain`
- * - Bridges `run_playtest` / `cancel_playtest` callbacks to Main's `ElectronPlaytestRunner`
+ * - Bridges `run_playtest` / `cancel_playtest` AND `run_agent_turn` / `run_image_gen`
+ *   so secrets (`safeStorage`) & external CLI processes stay strictly in Main!
  */
 export class StudioWorkerBridge {
   private child: UtilityProcess | null = null;
@@ -35,6 +37,14 @@ export class StudioWorkerBridge {
     string,
     { ac: AbortController; turnToken?: string }
   >();
+  private readonly activeAgentRuns = new Map<
+    string,
+    { ac: AbortController; turnToken?: string }
+  >();
+  private readonly activeImageRuns = new Map<
+    string,
+    { ac: AbortController; turnToken?: string }
+  >();
   private readonly eventListeners = new Set<(ev: SequencedStudioEvent) => void>();
 
   constructor(
@@ -43,6 +53,7 @@ export class StudioWorkerBridge {
       driveHelperPath?: string;
       engineOptions: Phaser2DEngineOptions;
       playtest: PlaytestExecutor;
+      aiRuntime?: DesktopAiRuntime;
     },
   ) {}
 
@@ -103,6 +114,10 @@ export class StudioWorkerBridge {
         this.pendingRpc.clear();
         for (const [, entry] of this.activePlaytests) entry.ac.abort();
         this.activePlaytests.clear();
+        for (const [, entry] of this.activeAgentRuns) entry.ac.abort();
+        this.activeAgentRuns.clear();
+        for (const [, entry] of this.activeImageRuns) entry.ac.abort();
+        this.activeImageRuns.clear();
         this.child = null;
         this.port = null;
         reject(exitErr);
@@ -185,6 +200,99 @@ export class StudioWorkerBridge {
           if (entry) {
             entry.ac.abort();
           }
+          return;
+        }
+
+        if (msg.type === "run_agent_turn") {
+          if (!this.opts.aiRuntime) {
+            this.safePost({
+              type: "agent_error",
+              runId: msg.runId,
+              ok: false,
+              name: "Error",
+              message: "Main AI runtime is not configured",
+            });
+            return;
+          }
+          const ac = new AbortController();
+          this.activeAgentRuns.set(msg.runId, {
+            ac,
+            ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
+          });
+          void this.opts.aiRuntime
+            .runAgentTurn(
+              msg.params,
+              (ev) => {
+                this.safePost({ type: "agent_event", runId: msg.runId, event: ev });
+              },
+              ac.signal,
+            )
+            .then((result) => {
+              this.activeAgentRuns.delete(msg.runId);
+              this.safePost({ type: "agent_result", runId: msg.runId, ok: true, result });
+            })
+            .catch((err) => {
+              this.activeAgentRuns.delete(msg.runId);
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({
+                type: "agent_error",
+                runId: msg.runId,
+                ok: false,
+                name: e.name,
+                message: e.message,
+              });
+            });
+          return;
+        }
+
+        if (msg.type === "cancel_agent_turn") {
+          this.activeAgentRuns.get(msg.runId)?.ac.abort();
+          return;
+        }
+
+        if (msg.type === "run_image_gen") {
+          if (!this.opts.aiRuntime) {
+            this.safePost({
+              type: "image_gen_error",
+              runId: msg.runId,
+              ok: false,
+              name: "Error",
+              message: "Main image generator is not configured",
+            });
+            return;
+          }
+          const ac = new AbortController();
+          this.activeImageRuns.set(msg.runId, {
+            ac,
+            ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
+          });
+          void this.opts.aiRuntime
+            .generateImage(msg.params, ac.signal)
+            .then((res) => {
+              this.activeImageRuns.delete(msg.runId);
+              this.safePost({
+                type: "image_gen_result",
+                runId: msg.runId,
+                ok: true,
+                ...res,
+              });
+            })
+            .catch((err) => {
+              this.activeImageRuns.delete(msg.runId);
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({
+                type: "image_gen_error",
+                runId: msg.runId,
+                ok: false,
+                name: e.name,
+                message: e.message,
+              });
+            });
+          return;
+        }
+
+        if (msg.type === "cancel_image_gen") {
+          this.activeImageRuns.get(msg.runId)?.ac.abort();
         }
       });
 
@@ -228,17 +336,23 @@ export class StudioWorkerBridge {
       "submitTuningSave",
       "submitRollback",
       "importAndAdoptLocalAsset",
+      "submitAgentTurn",
+      "generateAndAdoptAsset",
+      "adoptInlineGeneratedImage",
+      "updateLockedRules",
     ]);
     const id = randomUUID();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
-        // On turn RPC timeout, ONLY abort playtests & turns scoped to this exact RPC request `id`
+        // On turn RPC timeout, ONLY abort playtests/agents/images scoped to this exact RPC request `id`
         // so an unrelated subsequent turn can NEVER be cancelled by a stale timeout!
         if (TURN_METHODS.has(method)) {
-          for (const [, entry] of this.activePlaytests) {
-            if (entry.turnToken === id) {
-              entry.ac.abort();
+          for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns]) {
+            for (const [, entry] of map) {
+              if (entry.turnToken === id) {
+                entry.ac.abort();
+              }
             }
           }
           if (this.port && this.child) {
@@ -271,6 +385,10 @@ export class StudioWorkerBridge {
   async stop(): Promise<void> {
     for (const [, entry] of this.activePlaytests) entry.ac.abort();
     this.activePlaytests.clear();
+    for (const [, entry] of this.activeAgentRuns) entry.ac.abort();
+    this.activeAgentRuns.clear();
+    for (const [, entry] of this.activeImageRuns) entry.ac.abort();
+    this.activeImageRuns.clear();
     if (this.port && this.child) {
       await this.call("closeProject", undefined, 5000).catch(() => {});
     }

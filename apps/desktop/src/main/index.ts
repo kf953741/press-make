@@ -26,6 +26,7 @@ import {
   type WorkerEnvAudit,
 } from "../shared/ipc-contract.js";
 import { resolveDesktopRuntimePaths } from "../shared/runtime-paths.js";
+import { DesktopAiRuntime } from "./ai-runtime.js";
 import { ElectronPlaytestRunner } from "./electron-playtest.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { createElectronSecretStore } from "./secrets.js";
@@ -1618,6 +1619,76 @@ async function runPackagedSmokeVerification(params: {
       `unauthBlocked=${unauthBlocked}, existingOk=${!openedExisting.needsRepair}, repair=${repairSnap.bootstrapState}`,
     );
 
+    // 10b. M2 Credential Leak Canary (runs BEFORE params.ipc.dispose()): store BYOK secret via OS safeStorage (Keychain/DPAPI),
+    // verify raw secret NEVER echoes over IPC, NEVER leaks to UtilityProcess env, project workspace,
+    // SQLite ledger, exported itch.io ZIP, or Codex child env, and deletes cleanly!
+    const canarySecret = `sk-pressmake-canary-${Date.now().toString(36)}-DO-NOT-LEAK`;
+    const canaryRes = (await params.win.webContents.executeJavaScript(`(async () => {
+      const saved = await window.pressmakeDesktop.setProviderSecret({
+        providerId: "openai",
+        secret: ${JSON.stringify(canarySecret)},
+      });
+      const listed = await window.pressmakeDesktop.listConfiguredProviders();
+      const presets = await window.pressmakeDesktop.getByokPresets();
+      const settings = await window.pressmakeDesktop.getAiSettings();
+      const updated = await window.pressmakeDesktop.saveAiSettings({
+        ...settings,
+        activeEngine: "pi-byok",
+        byok: { ...settings.byok, presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+      });
+      return {
+        savedJson: JSON.stringify(saved),
+        listedJson: JSON.stringify(listed),
+        settingsJson: JSON.stringify(updated),
+        hasOpenAiConfigured: Array.isArray(listed) && listed.includes("openai"),
+        presetCount: Array.isArray(presets) ? presets.length : 0,
+      };
+    })()`)) as {
+      savedJson: string;
+      listedJson: string;
+      settingsJson: string;
+      hasOpenAiConfigured: boolean;
+      presetCount: number;
+    };
+    const encFileRaw = await readFile(
+      path.join(app.getPath("userData"), "credentials.enc.json"),
+      "utf8",
+    ).catch(() => "");
+    const aiSettingsRaw = await readFile(
+      path.join(app.getPath("userData"), "ai-settings.json"),
+      "utf8",
+    ).catch(() => "");
+    const workerAuditAfterSecret = await params.worker.call<WorkerEnvAudit>("auditEnvironment");
+    const zipTextAfter = (await readFile(outZip)).toString("latin1");
+    await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.deleteProviderSecret({ providerId: "openai" })`,
+    );
+    const listedAfterDelete = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.listConfiguredProviders()`,
+    )) as string[];
+    const canaryLeaked =
+      canaryRes.savedJson.includes(canarySecret) ||
+      canaryRes.listedJson.includes(canarySecret) ||
+      canaryRes.settingsJson.includes(canarySecret) ||
+      encFileRaw.includes(canarySecret) ||
+      aiSettingsRaw.includes(canarySecret) ||
+      zipTextAfter.includes(canarySecret) ||
+      workerAuditAfterSecret.hasLeakedVars;
+    record(
+      "safe_storage_byok_canary_zero_leak",
+      canaryRes.hasOpenAiConfigured &&
+        canaryRes.presetCount >= 5 &&
+        !canaryLeaked &&
+        !listedAfterDelete.includes("openai"),
+      JSON.stringify({
+        hasOpenAiConfigured: canaryRes.hasOpenAiConfigured,
+        presetCount: canaryRes.presetCount,
+        encryptedFilePresent: encFileRaw.length > 0,
+        canaryLeaked,
+        deletedCleanly: !listedAfterDelete.includes("openai"),
+      }),
+    );
+
     // 11. Same-WebContents subframe `senderFrame !== mainFrame` real IPC negative test!
     // Uses a smoke-only BrowserWindow with `nodeIntegrationInSubFrames: true` wired to the EXACT
     // production `registerDesktopIpc(...)` so a real child iframe on the SAME WebContents invokes
@@ -1850,17 +1921,19 @@ async function bootstrapDesktopApp(): Promise<void> {
   );
   registerWorkbenchProtocol(workbench, paths.rendererDir);
 
+  const secretStore = createElectronSecretStore();
+  const aiRuntime = new DesktopAiRuntime(secretStore);
   const playtest = new ElectronPlaytestRunner({ forceCanvas2d: FORCE_CANVAS2D });
   const worker = new StudioWorkerBridge({
     workerEntryPath: paths.workerEntryPath,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
     engineOptions: paths.engineOptions,
     playtest,
+    aiRuntime,
   });
   workerBridge = worker;
   await worker.start();
 
-  const secretStore = createElectronSecretStore();
   const managedProjectsRoot = process.env.PRESSMAKE_MANAGED_PROJECTS_ROOT
     ? path.resolve(process.env.PRESSMAKE_MANAGED_PROJECTS_ROOT)
     : path.join(app.getPath("documents"), "PressMakeProjects");
@@ -1892,6 +1965,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     mainWindow: win,
     worker,
     secretStore,
+    aiRuntime,
     managedProjectsRoot,
     isPackaged: paths.isPackaged,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),

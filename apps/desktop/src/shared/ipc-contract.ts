@@ -1,8 +1,13 @@
 import { z } from "zod";
 import type {
   BuiltArtifact,
+  CodingRunRequest,
+  CodingRunResult,
   PlaytestEvidence,
   PlaytestProfile,
+  ProjectMeta,
+  RuntimeEvent,
+  SessionSnapshot,
 } from "@pressmake/protocol";
 import type { SequencedStudioEvent } from "@pressmake/studio-host";
 
@@ -44,6 +49,10 @@ export const IPC_CHANNELS = {
   submitTuningSave: "pressmake:submitTuningSave",
   submitRollback: "pressmake:submitRollback",
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
+  submitAgentTurn: "pressmake:submitAgentTurn",
+  generateAndAdoptAsset: "pressmake:generateAndAdoptAsset",
+  adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
+  updateLockedRules: "pressmake:updateLockedRules",
   cancelActiveTurn: "pressmake:cancelActiveTurn",
   getRevisionEvidence: "pressmake:getRevisionEvidence",
   getRevisionSummary: "pressmake:getRevisionSummary",
@@ -54,6 +63,11 @@ export const IPC_CHANNELS = {
   listConfiguredProviders: "pressmake:listConfiguredProviders",
   setProviderSecret: "pressmake:setProviderSecret",
   deleteProviderSecret: "pressmake:deleteProviderSecret",
+  getAiSettings: "pressmake:getAiSettings",
+  saveAiSettings: "pressmake:saveAiSettings",
+  getByokPresets: "pressmake:getByokPresets",
+  testByokConnection: "pressmake:testByokConnection",
+  probeCodexStatus: "pressmake:probeCodexStatus",
   pickProjectDirectory: "pressmake:dialog:pickProjectDirectory",
   pickLocalImage: "pressmake:dialog:pickLocalImage",
   pickExportZipPath: "pressmake:dialog:pickExportZipPath",
@@ -148,6 +162,10 @@ export interface MainToWorkerRpcRequest {
     | "submitTuningSave"
     | "submitRollback"
     | "importAndAdoptLocalAsset"
+    | "submitAgentTurn"
+    | "generateAndAdoptAsset"
+    | "adoptInlineGeneratedImage"
+    | "updateLockedRules"
     | "cancelActiveTurn"
     | "getRevisionEvidence"
     | "getRevisionSummary"
@@ -171,10 +189,55 @@ export interface MainToWorkerPlaytestError {
   message: string;
 }
 
+export interface MainToWorkerAgentEvent {
+  type: "agent_event";
+  runId: string;
+  event: RuntimeEvent;
+}
+
+export interface MainToWorkerAgentResult {
+  type: "agent_result";
+  runId: string;
+  ok: true;
+  result: CodingRunResult;
+}
+
+export interface MainToWorkerAgentError {
+  type: "agent_error";
+  runId: string;
+  ok: false;
+  name: string;
+  message: string;
+}
+
+export interface MainToWorkerImageGenResult {
+  type: "image_gen_result";
+  runId: string;
+  ok: true;
+  bytesBase64: string;
+  mediaType: "image/png" | "image/jpeg" | "image/webp";
+  provider: string;
+  model: string;
+  costUsd: number;
+}
+
+export interface MainToWorkerImageGenError {
+  type: "image_gen_error";
+  runId: string;
+  ok: false;
+  name: string;
+  message: string;
+}
+
 export type MainToWorkerMessage =
   | MainToWorkerRpcRequest
   | MainToWorkerPlaytestResult
-  | MainToWorkerPlaytestError;
+  | MainToWorkerPlaytestError
+  | MainToWorkerAgentEvent
+  | MainToWorkerAgentResult
+  | MainToWorkerAgentError
+  | MainToWorkerImageGenResult
+  | MainToWorkerImageGenError;
 
 export interface WorkerToMainRpcResponse {
   type: "rpc_response";
@@ -208,6 +271,38 @@ export interface WorkerToMainPlaytestCancel {
   runId: string;
 }
 
+export interface WorkerToMainAgentRun {
+  type: "run_agent_turn";
+  runId: string;
+  turnToken?: string;
+  params: {
+    project: ProjectMeta;
+    skillPaths: string[];
+    initialSnapshot?: SessionSnapshot;
+    request: Omit<CodingRunRequest, "signal">;
+  };
+}
+
+export interface WorkerToMainAgentCancel {
+  type: "cancel_agent_turn";
+  runId: string;
+}
+
+export interface WorkerToMainImageGenRun {
+  type: "run_image_gen";
+  runId: string;
+  turnToken?: string;
+  params: {
+    prompt: string;
+    referenceImages?: Array<{ dataBase64: string }>;
+  };
+}
+
+export interface WorkerToMainImageGenCancel {
+  type: "cancel_image_gen";
+  runId: string;
+}
+
 export interface WorkerToMainReady {
   type: "worker_ready";
   pid: number;
@@ -218,4 +313,8 @@ export type WorkerToMainMessage =
   | WorkerToMainRpcResponse
   | WorkerToMainEventPush
   | WorkerToMainPlaytestRun
-  | WorkerToMainPlaytestCancel;
+  | WorkerToMainPlaytestCancel
+  | WorkerToMainAgentRun
+  | WorkerToMainAgentCancel
+  | WorkerToMainImageGenRun
+  | WorkerToMainImageGenCancel;

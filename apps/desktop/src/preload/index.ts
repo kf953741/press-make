@@ -25,6 +25,12 @@ const api = {
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
+  submitAgentTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitAgentTurn, req),
+  generateAndAdoptAsset: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.generateAndAdoptAsset, req),
+  adoptInlineGeneratedImage: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.adoptInlineGeneratedImage, req),
+  updateLockedRules: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateLockedRules, req),
   cancelActiveTurn: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.cancelActiveTurn, req),
   getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),
@@ -35,6 +41,11 @@ const api = {
   listConfiguredProviders: () => ipcRenderer.invoke(IPC_CHANNELS.listConfiguredProviders),
   setProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setProviderSecret, req),
   deleteProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProviderSecret, req),
+  getAiSettings: () => ipcRenderer.invoke(IPC_CHANNELS.getAiSettings),
+  saveAiSettings: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveAiSettings, req),
+  getByokPresets: () => ipcRenderer.invoke(IPC_CHANNELS.getByokPresets),
+  testByokConnection: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.testByokConnection, req),
+  probeCodexStatus: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.probeCodexStatus, req),
   pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),
   pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
   pickExportZipPath: (defaultFileName?: string) =>

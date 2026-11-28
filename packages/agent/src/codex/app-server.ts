@@ -1,0 +1,461 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { CodexDiscoveryStatus, CodexModelInfo } from "@pressmake/protocol";
+import {
+  buildCodexChildEnv,
+  probeCodexLoginStatus,
+  resolveCodexBinary,
+} from "./discovery.js";
+
+const DEFAULT_RPC_TIMEOUT_MS = 45_000;
+
+export class CodexCompatibilityError extends Error {
+  readonly code = "CODEX_INCOMPATIBLE" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "CodexCompatibilityError";
+  }
+}
+
+export interface CodexAppServerHandlers {
+  onNotification?: (method: string, params: Record<string, unknown>) => void;
+  onServerRequest?: (
+    id: string | number,
+    method: string,
+    params: Record<string, unknown>,
+  ) => Promise<unknown> | unknown;
+  onExit?: (message: string) => void;
+}
+
+export interface CodexSpawnSpec {
+  command: string;
+  args: string[];
+}
+
+export function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+export function requireCodexPermissionProfile(
+  response: { activePermissionProfile?: { id?: string } },
+  expectedProfile: string,
+): void {
+  if (response.activePermissionProfile?.id !== expectedProfile) {
+    throw new CodexCompatibilityError(
+      `Codex did not activate permission profile "${expectedProfile}" (got "${response.activePermissionProfile?.id ?? "none"}"). Please update Codex CLI.`,
+    );
+  }
+}
+
+export class CodexAppServer {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private nextId = 1;
+  private readonly pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+  >();
+  private stdoutBuffer = "";
+  private stderrTail = "";
+  private closed = false;
+
+  constructor(
+    binaryPath: string,
+    cwd: string,
+    env: Record<string, string>,
+    private readonly handlers: CodexAppServerHandlers = {},
+    spawnSpec?: CodexSpawnSpec,
+  ) {
+    const cmd = spawnSpec?.command ?? binaryPath;
+    const args = spawnSpec?.args ?? ["app-server"];
+    this.child = spawn(cmd, args, {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => {
+      this.stdoutBuffer += chunk;
+      const lines = this.stdoutBuffer.split("\n");
+      this.stdoutBuffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        this.handleLine(line);
+      }
+    });
+
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-2000);
+    });
+
+    this.child.once("error", (err) => {
+      this.failAll(`Codex app-server spawn error: ${err.message}`);
+    });
+
+    this.child.once("close", (code, signal) => {
+      const detail = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+      const suffix = this.stderrTail.trim() ? ` (${this.stderrTail.trim().slice(-240)})` : "";
+      this.failAll(`Codex app-server exited with ${detail}${suffix}`);
+    });
+  }
+
+  private handleLine(line: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      const rec = asRecord(parsed);
+      if (!rec) return;
+      msg = rec;
+    } catch {
+      return;
+    }
+
+    const hasId = typeof msg.id === "number" || typeof msg.id === "string";
+    const hasMethod = typeof msg.method === "string";
+
+    if (hasId && !hasMethod) {
+      const numId = typeof msg.id === "number" ? msg.id : Number(msg.id);
+      const waiter = this.pending.get(numId);
+      if (!waiter) return;
+      this.pending.delete(numId);
+      clearTimeout(waiter.timer);
+      if (msg.error !== undefined && msg.error !== null) {
+        const errObj = asRecord(msg.error);
+        const errMsg =
+          typeof errObj?.message === "string"
+            ? errObj.message
+            : JSON.stringify(msg.error);
+        waiter.reject(new Error(errMsg));
+      } else {
+        waiter.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (hasMethod && hasId) {
+      const id = msg.id as string | number;
+      const method = msg.method as string;
+      const params = asRecord(msg.params) ?? {};
+      if (!this.handlers.onServerRequest) {
+        this.sendRaw({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Unhandled server request: ${method}` },
+        });
+        return;
+      }
+      void Promise.resolve(this.handlers.onServerRequest(id, method, params))
+        .then((result) => {
+          this.sendRaw({ jsonrpc: "2.0", id, result: result ?? {} });
+        })
+        .catch((err) => {
+          this.sendRaw({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32000,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        });
+      return;
+    }
+
+    if (hasMethod) {
+      this.handlers.onNotification?.(msg.method as string, asRecord(msg.params) ?? {});
+    }
+  }
+
+  private sendRaw(payload: Record<string, unknown>): void {
+    if (this.closed || this.child.killed || !this.child.stdin.writable) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // Pipe already closed
+    }
+  }
+
+  private failAll(message: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [, waiter] of this.pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error(message));
+    }
+    this.pending.clear();
+    this.handlers.onExit?.(message);
+  }
+
+  async initialize(timeoutMs = DEFAULT_RPC_TIMEOUT_MS): Promise<Record<string, unknown>> {
+    const res = await this.request<Record<string, unknown>>(
+      "initialize",
+      {
+        clientInfo: {
+          name: "pressmake",
+          title: "Press Make",
+          version: "0.1.0",
+        },
+        capabilities: { experimentalApi: true },
+      },
+      timeoutMs,
+    );
+    this.notify("initialized");
+    return res ?? {};
+  }
+
+  request<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  ): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error(`Codex app-server is closed (cannot call ${method})`));
+    }
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+      this.sendRaw({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  notify(method: string, params?: Record<string, unknown>): void {
+    this.sendRaw({
+      jsonrpc: "2.0",
+      method,
+      ...(params ? { params } : {}),
+    });
+  }
+
+  async stop(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [, waiter] of this.pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("Codex app-server stopped"));
+    }
+    this.pending.clear();
+    try {
+      this.child.stdin.end();
+    } catch {
+      // ignore
+    }
+    const pid = this.child.pid;
+    const waitExit = new Promise<void>((resolve) => {
+      if (this.child.exitCode !== null || this.child.killed) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 1_200);
+      this.child.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    try {
+      if (process.platform !== "win32" && pid) {
+        process.kill(-pid, "SIGTERM");
+      } else {
+        this.child.kill("SIGTERM");
+      }
+    } catch {
+      // ignore
+    }
+    await waitExit;
+    if (this.child.exitCode === null) {
+      try {
+        if (process.platform !== "win32" && pid) {
+          process.kill(-pid, "SIGKILL");
+        } else {
+          this.child.kill("SIGKILL");
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export async function checkCodexCompatibility(
+  server: CodexAppServer,
+  probeDir: string,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const read = await server.request<{ config?: Record<string, unknown> }>(
+    "config/read",
+    { cwd: probeDir },
+    timeoutMs,
+  );
+  const config: Record<string, unknown> = { notify: [] };
+  for (const name of Object.keys(asRecord(read?.config?.mcp_servers) ?? {})) {
+    config[`mcp_servers.${name}.enabled`] = false;
+  }
+  const response = await server.request<{
+    thread?: { id?: string };
+    activePermissionProfile?: { id?: string };
+  }>(
+    "thread/start",
+    {
+      cwd: probeDir,
+      ephemeral: true,
+      approvalPolicy: "never",
+      permissions: ":read-only",
+      config,
+      dynamicTools: [
+        {
+          type: "function",
+          name: "pressmake_compatibility_probe",
+          description: "Compatibility probe only; no turn is sent.",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    },
+    timeoutMs,
+  );
+  requireCodexPermissionProfile(response, ":read-only");
+  if (!response.thread?.id) {
+    throw new CodexCompatibilityError("Codex did not return a thread ID for compatibility probe");
+  }
+}
+
+export async function listCodexModels(
+  server: CodexAppServer,
+  timeoutMs = 15_000,
+): Promise<CodexModelInfo[]> {
+  const res = await server.request<{ data?: unknown[] }>("model/list", {}, timeoutMs);
+  const items = Array.isArray(res?.data) ? res.data : [];
+  const models: CodexModelInfo[] = [];
+  for (const raw of items) {
+    const rec = asRecord(raw);
+    if (!rec || rec.hidden === true) continue;
+    const id = typeof rec.id === "string" ? rec.id : typeof rec.model === "string" ? rec.model : null;
+    if (!id) continue;
+    const displayName =
+      typeof rec.displayName === "string" && rec.displayName.trim() ? rec.displayName.trim() : id;
+    const efforts: string[] = [];
+    if (Array.isArray(rec.supportedReasoningEfforts)) {
+      for (const eff of rec.supportedReasoningEfforts) {
+        const er = asRecord(eff);
+        if (typeof er?.reasoningEffort === "string") {
+          efforts.push(er.reasoningEffort);
+        }
+      }
+    }
+    models.push({ id, displayName, reasoningEfforts: [...new Set(efforts)] });
+  }
+  return models;
+}
+
+export async function probeCodexStatus(opts?: {
+  binaryPath?: string;
+  env?: Record<string, string>;
+  spawnSpec?: CodexSpawnSpec;
+}): Promise<CodexDiscoveryStatus> {
+  const checkedAt = new Date().toISOString();
+  const env = opts?.env ?? buildCodexChildEnv();
+  const resolved = opts?.spawnSpec
+    ? {
+        path: opts.spawnSpec.command,
+        realPath: opts.spawnSpec.command,
+        source: "manual" as const,
+        version: "test-fixture",
+      }
+    : await resolveCodexBinary({
+        ...(opts?.binaryPath ? { overridePath: opts.binaryPath } : {}),
+        env,
+      });
+
+  if (!resolved) {
+    return {
+      found: false,
+      binaryPath: null,
+      realPath: null,
+      source: "none",
+      version: null,
+      compatible: false,
+      signedIn: false,
+      accountEmail: null,
+      models: [],
+      imageGenerationAvailable: false,
+      diagnostic: opts?.binaryPath
+        ? `指定的 Codex 路径不可用：${opts.binaryPath}`
+        : "未检测到本机 Codex CLI（可安装 Codex / ChatGPT 桌面端或运行 npm i -g @openai/codex 后点击重新检测）",
+      checkedAt,
+    };
+  }
+
+  const login = opts?.spawnSpec
+    ? { status: "signed-in" as const, billing: "subscription" as const }
+    : await probeCodexLoginStatus(resolved.path, env);
+
+  const probeDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-codex-probe-"));
+  const executable = process.platform === "darwin" ? resolved.realPath : resolved.path;
+  let server: CodexAppServer | null = null;
+  try {
+    server = new CodexAppServer(executable, probeDir, env, {}, opts?.spawnSpec);
+    await server.initialize(15_000);
+    await checkCodexCompatibility(server, probeDir, 15_000);
+
+    const [models, accountRes] = await Promise.all([
+      listCodexModels(server, 15_000).catch(() => [] as CodexModelInfo[]),
+      server
+        .request<{ account?: { email?: unknown } | null }>("account/read", {}, 10_000)
+        .catch(() => null),
+    ]);
+
+    const email =
+      typeof accountRes?.account?.email === "string" ? accountRes.account.email : null;
+    const signedIn = login.status === "signed-in" || Boolean(email) || models.length > 0;
+    const diagnostic = !signedIn
+      ? "检测到 Codex CLI，但尚未登录；请在终端运行 `codex login` 登录后点击重新检测。"
+      : null;
+
+    return {
+      found: true,
+      binaryPath: resolved.path,
+      realPath: resolved.realPath,
+      source: resolved.source,
+      version: resolved.version,
+      compatible: true,
+      signedIn,
+      accountEmail: email,
+      models,
+      imageGenerationAvailable: signedIn,
+      diagnostic,
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      found: true,
+      binaryPath: resolved.path,
+      realPath: resolved.realPath,
+      source: resolved.source,
+      version: resolved.version,
+      compatible: false,
+      signedIn: login.status === "signed-in",
+      accountEmail: null,
+      models: [],
+      imageGenerationAvailable: false,
+      diagnostic: err instanceof Error ? err.message : String(err),
+      checkedAt,
+    };
+  } finally {
+    await server?.stop();
+    await rm(probeDir, { recursive: true, force: true }).catch(() => {});
+  }
+}

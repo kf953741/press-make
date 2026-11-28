@@ -1022,4 +1022,219 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     ]);
     expect(verifyItchHtml5Zip(zip).referencedLocalAssets).toEqual(["assets/boat.png", "assets/retina.png"]);
   });
+
+  it("M2: executes AI turns with self-repair, rule unlock, idempotent generated asset adoption, inline image adoption & cost tracking", async () => {
+    const projectDir = path.join(tmpRoot, "m2-studio-proj");
+    let providerGenCalls = 0;
+    const png64 = makeRealPng(64, 64, [240, 180, 60]);
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: ({ initialSnapshot }) => {
+        let snap = initialSnapshot ?? {
+          formatVersion: 1 as const,
+          adapterKind: "mock" as const,
+          provider: "test-ai",
+          modelId: "test-model-1",
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: new Date().toISOString(),
+        };
+        return {
+          adapterKind: snap.adapterKind,
+          async run(req) {
+            const cfgPath = path.join(req.workspaceDir, "src", "config.json");
+            const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+            if (req.command.kind === "edit" && req.command.prompt.includes("unlock-rule")) {
+              const dcPath = path.join(req.workspaceDir, "design-constraints.json");
+              const dc = JSON.parse(await readFile(dcPath, "utf8"));
+              dc.lockedRules = dc.lockedRules.filter((r: { id: string }) => r.id !== "lock-steering-feel");
+              await writeFile(dcPath, JSON.stringify(dc, null, 2), "utf8");
+            } else {
+              cfg.values.turnRate = 4.4;
+              await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+            }
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled",
+              settled: true,
+              cancelled: false,
+              finalText: "Applied AI gameplay improvement",
+              inputTokens: 210,
+              outputTokens: 90,
+              costUsd: 0.004,
+              provider: "openai",
+              modelId: "gpt-4.1",
+              snapshot: snap,
+            };
+          },
+          async cancel() {},
+          async awaitSettled() {},
+          async exportSnapshot() {
+            return snap;
+          },
+          async restore(next) {
+            snap = next;
+          },
+        };
+      },
+      mediaProviderFactory: () => ({
+        providerAccountId: "codex-default",
+        modelName: "codex-image",
+        provider: {
+          id: "codex-cli",
+          displayName: "Codex Image",
+          kind: "local-cli",
+          guaranteesIdempotencyKeyDedup: true,
+          async isAvailable() {
+            return true;
+          },
+          async generateImage() {
+            providerGenCalls++;
+            return {
+              outcome: "completed",
+              bytes: png64,
+              mediaType: "image/png",
+              provider: "codex-cli",
+              model: "codex-image",
+              providerJobId: "codex-job-1",
+              costUsd: 0,
+            };
+          },
+        },
+      }),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "M2 Studio Test",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const v1 = await host.ensureV1Bootstrapped({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      });
+      expect(v1?.committed).toBe(true);
+
+      // 1. AI edit turn -> commits v2 and records costSummary
+      const st1 = await host.getProjectState();
+      const v2 = await host.submitAgentTurn({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+        prompt: "Make steering snappier",
+        expectedRevision: 1,
+        expectedCasVersion: st1.pointers.casVersion,
+      });
+      expect(v2.committed, v2.errorMessage).toBe(true);
+      expect(v2.assistantMessage).toContain("Applied AI gameplay improvement");
+
+      // 2. AI edit tripping locked rule returns violatedRuleIds, then succeeds with explicit unlock!
+      const st2 = await host.getProjectState();
+      expect(st2.costSummary.llmTurns).toBeGreaterThanOrEqual(1);
+      expect(st2.costSummary.totalInputTokens).toBeGreaterThanOrEqual(210);
+      const blocked = await host.submitAgentTurn({
+        projectId: st2.project.projectId,
+        projectSessionId: st2.projectSessionId,
+        prompt: "unlock-rule change steering feel",
+        expectedRevision: st2.pointers.previewRev!,
+        expectedCasVersion: st2.pointers.casVersion,
+      });
+      expect(blocked.committed).toBe(false);
+      expect(blocked.errorCode).toBe("LOCKED_RULE_VIOLATION");
+      expect(blocked.violatedRuleIds).toContain("lock-steering-feel");
+
+      const st2After = await host.getProjectState();
+      const unlocked = await host.submitAgentTurn({
+        projectId: st2After.project.projectId,
+        projectSessionId: st2After.projectSessionId,
+        prompt: "unlock-rule change steering feel",
+        expectedRevision: st2After.pointers.previewRev!,
+        expectedCasVersion: st2After.pointers.casVersion,
+        authorizedRuleChangeIds: blocked.violatedRuleIds,
+      });
+      expect(unlocked.committed, unlocked.errorMessage).toBe(true);
+
+      // 3. Idempotent generateAndAdoptAsset: reusing same idempotencyKey + payload invokes provider ONLY ONCE!
+      const st3 = await host.getProjectState();
+      const gen1 = await host.generateAndAdoptAsset({
+        projectId: st3.project.projectId,
+        projectSessionId: st3.projectSessionId,
+        slotId: "hero-boat",
+        prompt: "Golden steampunk lantern sailboat",
+        useCurrentSlotAsReference: false,
+        idempotencyKey: "idem-boat-001",
+        expectedRevision: st3.pointers.previewRev!,
+        expectedCasVersion: st3.pointers.casVersion,
+      });
+      expect(gen1.committed, gen1.errorMessage).toBe(true);
+      expect(providerGenCalls).toBe(1);
+
+      const st4 = await host.getProjectState();
+      const gen2 = await host.generateAndAdoptAsset({
+        projectId: st4.project.projectId,
+        projectSessionId: st4.projectSessionId,
+        slotId: "hero-boat",
+        prompt: "Golden steampunk lantern sailboat",
+        useCurrentSlotAsReference: false,
+        idempotencyKey: "idem-boat-001",
+        expectedRevision: st4.pointers.previewRev!,
+        expectedCasVersion: st4.pointers.casVersion,
+      });
+      expect(gen2.committed, gen2.errorMessage).toBe(true);
+      expect(providerGenCalls).toBe(1); // Idempotency prevented double generation!
+
+      // Reusing same idempotencyKey with different prompt MUST reject with payload mismatch!
+      const st4b = await host.getProjectState();
+      await expect(
+        host.generateAndAdoptAsset({
+          projectId: st4b.project.projectId,
+          projectSessionId: st4b.projectSessionId,
+          slotId: "hero-boat",
+          prompt: "Different prompt reusing old key",
+          useCurrentSlotAsReference: false,
+          idempotencyKey: "idem-boat-001",
+          expectedRevision: st4b.pointers.previewRev!,
+          expectedCasVersion: st4b.pointers.casVersion,
+        }),
+      ).rejects.toThrow(/different payload fingerprint/i);
+      expect(providerGenCalls).toBe(1);
+
+      // 4. Inline generated image adoption + explicit user rule pinning
+      const st5 = await host.getProjectState();
+      const inlineAdopted = await host.adoptInlineGeneratedImage({
+        projectId: st5.project.projectId,
+        projectSessionId: st5.projectSessionId,
+        slotId: "hero-boat",
+        dataBase64: png64.toString("base64"),
+        expectedRevision: st5.pointers.previewRev!,
+        expectedCasVersion: st5.pointers.casVersion,
+      });
+      expect(inlineAdopted.committed, inlineAdopted.errorMessage).toBe(true);
+
+      const st6 = await host.getProjectState();
+      const rulePin = await host.updateLockedRules({
+        projectId: st6.project.projectId,
+        projectSessionId: st6.projectSessionId,
+        lockedRules: [
+          {
+            id: "user-pin-cozy",
+            statement: "Keep cozy golden-hour lighting",
+            lockedAtRevision: st6.pointers.previewRev!,
+            category: "visual",
+          },
+        ],
+        expectedRevision: st6.pointers.previewRev!,
+        expectedCasVersion: st6.pointers.casVersion,
+      });
+      expect(rulePin.committed, rulePin.errorMessage).toBe(true);
+      const st7 = await host.getProjectState();
+      expect(st7.constraints?.lockedRules.map((r) => r.id)).toEqual(["user-pin-cozy"]);
+      expect(st7.costSummary.imageGenerations).toBe(1);
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
 });

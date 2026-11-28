@@ -6,10 +6,12 @@ import {
   GameConfigSchema,
   TurnCommandSchema,
   evaluatePromotionGate,
+  type AiRepairFeedback,
   type BuiltArtifact,
   type CodingSession,
   type DesignConstraints,
   type EngineAdapter,
+  type GeneratedTurnImage,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
@@ -27,9 +29,11 @@ import { LocalCasStore } from "./store.js";
 
 export class LockedRuleViolationError extends Error {
   readonly code = "LOCKED_RULE_VIOLATION" as const;
-  constructor(message: string) {
+  readonly violatedRuleIds: readonly string[];
+  constructor(message: string, violatedRuleIds: readonly string[] = []) {
     super(message);
     this.name = "LockedRuleViolationError";
+    this.violatedRuleIds = violatedRuleIds;
   }
 }
 
@@ -67,6 +71,22 @@ export interface TurnExecutionResult {
   workspaceSyncPending?: boolean;
   /** Exact synchronous SQLite commit duration in milliseconds (measured for warm rollback SLA). */
   sqlCommitMs?: number;
+  /** Locked rule IDs tripped by the candidate edit (enables explicit 1-click user unlock + retry). */
+  violatedRuleIds?: string[];
+  /** Number of in-turn automatic AI self-repair rounds executed before settling. */
+  repairAttempts?: number;
+  /** Final concise assistant reply text for agent turns. */
+  assistantMessage?: string;
+  /** Images produced natively during the turn (e.g., Codex built-in imageGeneration). */
+  generatedImages?: GeneratedTurnImage[];
+  /** Aggregated token & cost metrics for this turn (including any in-turn repair rounds). */
+  usage?: {
+    provider: string;
+    modelId: string;
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number;
+  };
   errorCode?: string;
   errorMessage?: string;
 }
@@ -88,6 +108,10 @@ export interface TurnOrchestratorDeps {
 export interface ExecuteTurnOptions {
   /** Explicit app-layer authorization allowing specific locked rule IDs to be modified/removed. */
   authorizedRuleChangeIds?: readonly string[];
+  /** Optional live stage screenshot data URL passed to multimodal / Codex coding agents. */
+  stageScreenshotDataUrl?: string;
+  /** Maximum automatic in-turn AI self-repair rounds on validation/build/playtest failure (default 0). */
+  maxAiRepairRounds?: number;
   signal?: AbortSignal;
 }
 
@@ -266,6 +290,10 @@ export class TurnOrchestrator {
     let committedSummary = `${command.kind} update`;
     let sqlCommitted = false;
     let sqlCommitMs: number | undefined;
+    let repairAttempts = 0;
+    let assistantMessage: string | undefined;
+    const generatedImages: GeneratedTurnImage[] = [];
+    let turnUsage: TurnExecutionResult["usage"] | undefined;
 
     try {
       safeEmit({
@@ -359,61 +387,356 @@ export class TurnOrchestrator {
         let summary = `${command.kind} update`;
         let nextSessionSnapshot: SessionSnapshot;
 
-        if (command.kind === "tune_apply") {
-          await applyTuningPatch(workDir, command.tuningPatch);
-          summary = `Apply tuning: ${Object.entries(command.tuningPatch)
-            .map(([k, v]) => `${k}=${String(v)}`)
-            .join(", ")}`;
-          nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
-        } else if (command.kind === "adopt_asset") {
-          const cand = this.deps.ledger.getAssetCandidate(command.adoptAsset.candidateId);
-          if (!cand) {
-            throw new Error(`Candidate not found: ${command.adoptAsset.candidateId}`);
-          }
-          const adopted = await adoptCandidateIntoSlot({
-            projectId: command.projectId,
-            workspaceDir: workDir,
-            slotId: command.adoptAsset.slotId,
-            candidate: cand,
-          });
-          summary = `Adopt asset ${adopted.adoptedHash.slice(0, 8)} into slot ${adopted.slotId}`;
-          nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
-        } else {
-          summary = command.prompt.slice(0, 120);
-          const constraintsContext = baselineConstraints
-            ? formatDesignConstraintsPromptBlock(baselineConstraints)
-            : "";
-          const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext);
-          const userPrompt = buildUserPrompt(command);
+        const maxAiRepairRounds =
+          command.kind === "create" || command.kind === "edit"
+            ? Math.max(0, Math.min(3, Math.trunc(options?.maxAiRepairRounds ?? 0)))
+            : 0;
+        let repairFeedback: AiRepairFeedback | undefined;
+        let sourceRev!: string;
+        let sealedArtifact!: BuiltArtifact;
+        let evidence!: PlaytestEvidence;
 
-          const runResult = await this.deps.session.run(
-            {
-              attemptId,
-              command,
+        for (let round = 0; ; round++) {
+          if (command.kind === "tune_apply") {
+            await applyTuningPatch(workDir, command.tuningPatch);
+            summary = `Apply tuning: ${Object.entries(command.tuningPatch)
+              .map(([k, v]) => `${k}=${String(v)}`)
+              .join(", ")}`;
+            nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
+          } else if (command.kind === "adopt_asset") {
+            const cand = this.deps.ledger.getAssetCandidate(command.adoptAsset.candidateId);
+            if (!cand) {
+              throw new Error(`Candidate not found: ${command.adoptAsset.candidateId}`);
+            }
+            const adopted = await adoptCandidateIntoSlot({
+              projectId: command.projectId,
               workspaceDir: workDir,
-              systemPrompt,
-              userPrompt,
-              ...(options?.signal ? { signal: options.signal } : {}),
-            },
-            safeEmit,
-          );
-          await this.deps.session.awaitSettled(attemptId);
+              slotId: command.adoptAsset.slotId,
+              candidate: cand,
+            });
+            summary = `Adopt asset ${adopted.adoptedHash.slice(0, 8)} into slot ${adopted.slotId}`;
+            nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
+          } else {
+            if (round === 0) {
+              summary = command.prompt.slice(0, 120);
+            }
+            const constraintsContext = baselineConstraints
+              ? formatDesignConstraintsPromptBlock(baselineConstraints)
+              : "";
+            const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext);
+            const userPrompt = repairFeedback
+              ? buildRepairPrompt(command, repairFeedback)
+              : buildUserPrompt(command);
 
-          this.deps.ledger.recordCost({
-            entryId: randomUUID(),
+            const runResult = await this.deps.session.run(
+              {
+                attemptId,
+                command,
+                workspaceDir: workDir,
+                systemPrompt,
+                userPrompt,
+                ...(round === 0 && options?.stageScreenshotDataUrl
+                  ? { stageScreenshotDataUrl: options.stageScreenshotDataUrl }
+                  : {}),
+                ...(repairFeedback ? { repairFeedback } : {}),
+                ...(options?.signal ? { signal: options.signal } : {}),
+              },
+              safeEmit,
+            );
+            await this.deps.session.awaitSettled(attemptId);
+
+            this.deps.ledger.recordCost({
+              entryId: randomUUID(),
+              projectId: command.projectId,
+              attemptId,
+              category: "llm",
+              provider: runResult.provider,
+              model: runResult.modelId,
+              inputTokens: runResult.inputTokens,
+              outputTokens: runResult.outputTokens,
+              costUsd: runResult.costUsd,
+              succeeded: runResult.settled && !runResult.cancelled && !runResult.errorMessage,
+              createdAt: new Date().toISOString(),
+            });
+
+            turnUsage = {
+              provider: runResult.provider,
+              modelId: runResult.modelId,
+              inputTokens: (turnUsage?.inputTokens ?? 0) + runResult.inputTokens,
+              outputTokens: (turnUsage?.outputTokens ?? 0) + runResult.outputTokens,
+              costUsd: Number(((turnUsage?.costUsd ?? 0) + runResult.costUsd).toFixed(6)),
+            };
+
+            if (runResult.generatedImages?.length) {
+              for (const img of runResult.generatedImages) {
+                generatedImages.push(img);
+                safeEmit({
+                  type: "asset_generated",
+                  attemptId,
+                  assetId: img.id,
+                  filename: img.filename,
+                  mediaType: img.mediaType,
+                  source: img.source,
+                  ...(img.prompt ? { prompt: img.prompt } : {}),
+                  timestamp: new Date().toISOString(),
+                });
+              }
+            }
+
+            if (runResult.cancelled) {
+              if (baselineSnapshot) {
+                await this.deps.session.restore(baselineSnapshot);
+              }
+              this.deps.ledger.finishAttemptUnsuccessful({
+                projectId: command.projectId,
+                attemptId,
+                commandId: command.commandId,
+                expectedRevision: command.expectedRevision,
+                expectedCasVersion: command.expectedCasVersion,
+                expectedWorkerEpoch: command.workerEpoch,
+                status: "cancelled",
+                errorCode: "CANCELLED",
+                errorMessage: "Turn was cancelled",
+              });
+              safeEmit({ type: "turn_cancelled", attemptId, timestamp: new Date().toISOString() });
+              return {
+                attemptId,
+                committed: false,
+                keptRevision: priorRev?.revision ?? null,
+                ...(repairAttempts > 0 ? { repairAttempts } : {}),
+                ...(turnUsage ? { usage: turnUsage } : {}),
+                errorCode: "CANCELLED",
+                errorMessage: "Turn was cancelled",
+              };
+            }
+
+            if (!runResult.settled || runResult.errorMessage) {
+              throw new Error(runResult.errorMessage ?? "Agent session did not settle cleanly");
+            }
+
+            nextSessionSnapshot = runResult.snapshot;
+            if (runResult.finalText.trim()) {
+              assistantMessage = runResult.finalText.trim();
+              summary = assistantMessage.split("\n")[0]!.slice(0, 140);
+            }
+            if (round === 0) {
+              await this.deps.onPhaseHook?.("after_agent");
+            }
+          }
+
+          // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
+          // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
+          sourceRev = (await this.deps.store.snapshotSource(workDir)).sourceRev;
+          const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
+          let buildStageFailure: { stage: "validation" | "build"; message: string; details: string[] } | null = null;
+          try {
+            // Locked rules NEVER auto-bypass via repair; they ALWAYS require explicit user authorization!
+            await verifyDesignConstraintsPreserved({
+              workspaceDir: buildStaging.stagingWorkspace,
+              baseline: baselineConstraints,
+              ...(options?.authorizedRuleChangeIds
+                ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
+                : {}),
+            });
+
+            safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
+            const buildStart = Date.now();
+            const validation = await this.deps.engine.validate(buildStaging.stagingWorkspace, {
+              timeoutMs: this.buildTimeoutMs,
+              ...(options?.signal ? { signal: options.signal } : {}),
+            });
+            if (!validation.ok) {
+              const details = validation.issues
+                .filter((i) => i.severity === "error")
+                .map((i) => `${i.code}: ${i.message}`);
+              const msg = details.join("; ");
+              safeEmit({
+                type: "build_finished",
+                attemptId,
+                ok: false,
+                durationMs: Date.now() - buildStart,
+                timestamp: new Date().toISOString(),
+              });
+              buildStageFailure = {
+                stage: "validation",
+                message: `Validation failed: ${msg || "unknown error"}`,
+                details: details.length ? details : ["unknown validation error"],
+              };
+            } else {
+              try {
+                const rawBuilt = await this.deps.engine.build(
+                  buildStaging.stagingWorkspace,
+                  buildStaging.stagingOutDir,
+                  {
+                    timeoutMs: this.buildTimeoutMs,
+                    ...(options?.signal ? { signal: options.signal } : {}),
+                  },
+                );
+                // P0-3: Verify BOTH the actual in-memory bytes built by the engine AND post-build staging match `sourceRev`!
+                if (
+                  rawBuilt.builtFromSourceRev !== undefined &&
+                  rawBuilt.builtFromSourceRev !== sourceRev
+                ) {
+                  throw new Error(
+                    `Built artifact sourceRev mismatch: builtFromSourceRev=${rawBuilt.builtFromSourceRev}, expected=${sourceRev}`,
+                  );
+                }
+                await this.deps.store.verifyWorkspaceMatchesSourceRev(
+                  buildStaging.stagingWorkspace,
+                  sourceRev,
+                );
+                sealedArtifact = await this.deps.store.sealBuiltOutput({
+                  rawOutDir: rawBuilt.outDir,
+                  engineId: this.deps.engine.id,
+                  entry: rawBuilt.manifest.entry,
+                  servingProfile: rawBuilt.manifest.servingProfile,
+                  durationMs: rawBuilt.durationMs,
+                  warnings: rawBuilt.warnings,
+                  expectedArtifactDigestHex: rawBuilt.artifactDigestHex,
+                });
+                if (sealedArtifact.artifactDigestHex !== rawBuilt.artifactDigestHex) {
+                  throw new Error(
+                    `Sealed artifact digest mismatch: sealed=${sealedArtifact.artifactDigestHex}, builder=${rawBuilt.artifactDigestHex}`,
+                  );
+                }
+                await verifyBuiltArtifactOnDisk(sealedArtifact);
+              } catch (buildErr) {
+                assertNotAborted(options?.signal, "during build");
+                if (round < maxAiRepairRounds) {
+                  const errText = buildErr instanceof Error ? buildErr.message : String(buildErr);
+                  safeEmit({
+                    type: "build_finished",
+                    attemptId,
+                    ok: false,
+                    durationMs: Date.now() - buildStart,
+                    timestamp: new Date().toISOString(),
+                  });
+                  buildStageFailure = {
+                    stage: "build",
+                    message: `Build failed: ${errText}`,
+                    details: [errText],
+                  };
+                } else {
+                  throw buildErr;
+                }
+              }
+            }
+          } finally {
+            await buildStaging.cleanup();
+          }
+
+          if (buildStageFailure) {
+            if (round < maxAiRepairRounds && !options?.signal?.aborted) {
+              repairAttempts = round + 1;
+              repairFeedback = {
+                round: repairAttempts,
+                stage: buildStageFailure.stage,
+                summary: buildStageFailure.message,
+                details: buildStageFailure.details,
+              };
+              safeEmit({
+                type: "ai_repair_started",
+                attemptId,
+                repairAttempt: repairAttempts,
+                stage: buildStageFailure.stage,
+                reason: buildStageFailure.message,
+                timestamp: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw new Error(buildStageFailure.message);
+          }
+
+          safeEmit({
+            type: "build_finished",
+            attemptId,
+            ok: true,
+            artifactDigestLabel: sealedArtifact.artifactDigestLabel,
+            durationMs: sealedArtifact.durationMs,
+            timestamp: new Date().toISOString(),
+          });
+
+          // Bind sealed `(sourceRev, artifactDigestHex, seed, startSceneId)` onto DB attempt BEFORE playtest!
+          const policy = this.deps.ledger.getProjectPolicy(command.projectId)!;
+          const profile = policy.profile;
+          const seed = command.abScenario?.seed ?? profile.defaultSeed;
+          const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
+
+          this.deps.ledger.recordAttemptBuildCandidate({
             projectId: command.projectId,
             attemptId,
-            category: "llm",
-            provider: runResult.provider,
-            model: runResult.modelId,
-            inputTokens: runResult.inputTokens,
-            outputTokens: runResult.outputTokens,
-            costUsd: runResult.costUsd,
-            succeeded: runResult.settled && !runResult.cancelled && !runResult.errorMessage,
-            createdAt: new Date().toISOString(),
+            expectedWorkerEpoch: command.workerEpoch,
+            sourceRev,
+            artifactDigestHex: sealedArtifact.artifactDigestHex,
+            seed,
+            startSceneId,
           });
 
-          if (runResult.cancelled) {
+          safeEmit({ type: "playtest_started", attemptId, timestamp: new Date().toISOString() });
+          const evidenceOutDir = path.join(
+            this.deps.store.evidenceDir,
+            round === 0 ? attemptId : `${attemptId}-r${round}`,
+          );
+
+          evidence = await this.deps.playtest.run({
+            artifact: sealedArtifact,
+            profile,
+            seed,
+            startSceneId,
+            evidenceOutputDir: evidenceOutDir,
+            ...(options?.signal ? { signal: options.signal } : {}),
+          });
+
+          const gate = evaluatePromotionGate(evidence, profile, {
+            artifactDigestHex: sealedArtifact.artifactDigestHex,
+            testSuiteVersion: policy.expectedSuiteVersion,
+            seed,
+            startSceneId,
+          });
+
+          const passedCount = evidence.assertions.filter((a) => a.passed).length;
+          safeEmit({
+            type: "playtest_finished",
+            attemptId,
+            promotable: gate.promotable,
+            passedCount,
+            totalCount: evidence.assertions.length,
+            durationMs: evidence.durationMs,
+            timestamp: new Date().toISOString(),
+          });
+
+          await this.deps.store.saveEvidenceBundle(evidence);
+          assertNotAborted(options?.signal, "after evidence save");
+
+          if (!gate.promotable) {
+            if (round < maxAiRepairRounds && !options?.signal?.aborted) {
+              const failedAssertions = evidence.assertions
+                .filter((a) => !a.passed)
+                .map((a) => `${a.name}: ${a.message ?? "failed"}`);
+              const consoleErrors = evidence.consoleErrors
+                .slice(0, 5)
+                .map((e) => `console: ${e}`);
+              const details = [...gate.reasons, ...failedAssertions, ...consoleErrors];
+              repairAttempts = round + 1;
+              repairFeedback = {
+                round: repairAttempts,
+                stage: "playtest",
+                summary: `Playtest rejected candidate: ${gate.reasons.join("; ")}`,
+                details,
+              };
+              safeEmit({
+                type: "ai_repair_started",
+                attemptId,
+                repairAttempt: repairAttempts,
+                stage: "playtest",
+                reason: repairFeedback.summary,
+                timestamp: new Date().toISOString(),
+              });
+              continue;
+            }
+
+            const errMsg = `Playtest gate rejected candidate (${evidence.verificationLevel}): ${gate.reasons.join("; ")}`;
+            // Only restore in-memory session; live workspaceDir was NEVER mutated!
             if (baselineSnapshot) {
               await this.deps.session.restore(baselineSnapshot);
             }
@@ -424,200 +747,36 @@ export class TurnOrchestrator {
               expectedRevision: command.expectedRevision,
               expectedCasVersion: command.expectedCasVersion,
               expectedWorkerEpoch: command.workerEpoch,
-              status: "cancelled",
-              errorCode: "CANCELLED",
-              errorMessage: "Turn was cancelled",
+              status: "rejected",
+              candidateDigestHex: sealedArtifact.artifactDigestHex,
+              evidence: { ...evidence, promotable: false },
+              errorCode: "PLAYTEST_REJECTED",
+              errorMessage: errMsg,
             });
-            safeEmit({ type: "turn_cancelled", attemptId, timestamp: new Date().toISOString() });
+            safeEmit({
+              type: "turn_failed",
+              attemptId,
+              code: "PLAYTEST_REJECTED",
+              message: errMsg,
+              keptRevision: priorRev?.revision ?? null,
+              timestamp: new Date().toISOString(),
+            });
             return {
               attemptId,
               committed: false,
+              artifact: sealedArtifact,
+              evidence,
               keptRevision: priorRev?.revision ?? null,
-              errorCode: "CANCELLED",
-              errorMessage: "Turn was cancelled",
+              ...(repairAttempts > 0 ? { repairAttempts } : {}),
+              ...(assistantMessage ? { assistantMessage } : {}),
+              ...(generatedImages.length ? { generatedImages } : {}),
+              ...(turnUsage ? { usage: turnUsage } : {}),
+              errorCode: "PLAYTEST_REJECTED",
+              errorMessage: errMsg,
             };
           }
 
-          if (!runResult.settled || runResult.errorMessage) {
-            throw new Error(runResult.errorMessage ?? "Agent session did not settle cleanly");
-          }
-
-          nextSessionSnapshot = runResult.snapshot;
-          if (runResult.finalText.trim()) {
-            summary = runResult.finalText.trim().split("\n")[0]!.slice(0, 140);
-          }
-          await this.deps.onPhaseHook?.("after_agent");
-        }
-
-        // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
-        // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
-        const { sourceRev } = await this.deps.store.snapshotSource(workDir);
-        const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
-        let sealedArtifact: BuiltArtifact;
-        try {
-          await verifyDesignConstraintsPreserved({
-            workspaceDir: buildStaging.stagingWorkspace,
-            baseline: baselineConstraints,
-            ...(options?.authorizedRuleChangeIds
-              ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
-              : {}),
-          });
-
-          safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
-          const buildStart = Date.now();
-          const validation = await this.deps.engine.validate(buildStaging.stagingWorkspace, {
-            timeoutMs: this.buildTimeoutMs,
-            ...(options?.signal ? { signal: options.signal } : {}),
-          });
-          if (!validation.ok) {
-            const msg = validation.issues
-              .filter((i) => i.severity === "error")
-              .map((i) => `${i.code}: ${i.message}`)
-              .join("; ");
-            safeEmit({
-              type: "build_finished",
-              attemptId,
-              ok: false,
-              durationMs: Date.now() - buildStart,
-              timestamp: new Date().toISOString(),
-            });
-            throw new Error(`Validation failed: ${msg || "unknown error"}`);
-          }
-
-          const rawBuilt = await this.deps.engine.build(
-            buildStaging.stagingWorkspace,
-            buildStaging.stagingOutDir,
-            {
-              timeoutMs: this.buildTimeoutMs,
-              ...(options?.signal ? { signal: options.signal } : {}),
-            },
-          );
-          // P0-3: Verify BOTH the actual in-memory bytes built by the engine AND post-build staging match `sourceRev`!
-          if (
-            rawBuilt.builtFromSourceRev !== undefined &&
-            rawBuilt.builtFromSourceRev !== sourceRev
-          ) {
-            throw new Error(
-              `Built artifact sourceRev mismatch: builtFromSourceRev=${rawBuilt.builtFromSourceRev}, expected=${sourceRev}`,
-            );
-          }
-          await this.deps.store.verifyWorkspaceMatchesSourceRev(
-            buildStaging.stagingWorkspace,
-            sourceRev,
-          );
-          sealedArtifact = await this.deps.store.sealBuiltOutput({
-            rawOutDir: rawBuilt.outDir,
-            engineId: this.deps.engine.id,
-            entry: rawBuilt.manifest.entry,
-            servingProfile: rawBuilt.manifest.servingProfile,
-            durationMs: rawBuilt.durationMs,
-            warnings: rawBuilt.warnings,
-            expectedArtifactDigestHex: rawBuilt.artifactDigestHex,
-          });
-          if (sealedArtifact.artifactDigestHex !== rawBuilt.artifactDigestHex) {
-            throw new Error(
-              `Sealed artifact digest mismatch: sealed=${sealedArtifact.artifactDigestHex}, builder=${rawBuilt.artifactDigestHex}`,
-            );
-          }
-          await verifyBuiltArtifactOnDisk(sealedArtifact);
-        } finally {
-          await buildStaging.cleanup();
-        }
-
-        safeEmit({
-          type: "build_finished",
-          attemptId,
-          ok: true,
-          artifactDigestLabel: sealedArtifact.artifactDigestLabel,
-          durationMs: sealedArtifact.durationMs,
-          timestamp: new Date().toISOString(),
-        });
-
-        // Bind sealed `(sourceRev, artifactDigestHex, seed, startSceneId)` onto DB attempt BEFORE playtest!
-        const policy = this.deps.ledger.getProjectPolicy(command.projectId)!;
-        const profile = policy.profile;
-        const seed = command.abScenario?.seed ?? profile.defaultSeed;
-        const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
-
-        this.deps.ledger.recordAttemptBuildCandidate({
-          projectId: command.projectId,
-          attemptId,
-          expectedWorkerEpoch: command.workerEpoch,
-          sourceRev,
-          artifactDigestHex: sealedArtifact.artifactDigestHex,
-          seed,
-          startSceneId,
-        });
-
-        safeEmit({ type: "playtest_started", attemptId, timestamp: new Date().toISOString() });
-        const evidenceOutDir = path.join(this.deps.store.evidenceDir, attemptId);
-
-        const evidence = await this.deps.playtest.run({
-          artifact: sealedArtifact,
-          profile,
-          seed,
-          startSceneId,
-          evidenceOutputDir: evidenceOutDir,
-          ...(options?.signal ? { signal: options.signal } : {}),
-        });
-
-        const gate = evaluatePromotionGate(evidence, profile, {
-          artifactDigestHex: sealedArtifact.artifactDigestHex,
-          testSuiteVersion: policy.expectedSuiteVersion,
-          seed,
-          startSceneId,
-        });
-
-        const passedCount = evidence.assertions.filter((a) => a.passed).length;
-        safeEmit({
-          type: "playtest_finished",
-          attemptId,
-          promotable: gate.promotable,
-          passedCount,
-          totalCount: evidence.assertions.length,
-          durationMs: evidence.durationMs,
-          timestamp: new Date().toISOString(),
-        });
-
-        await this.deps.store.saveEvidenceBundle(evidence);
-        assertNotAborted(options?.signal, "after evidence save");
-
-        if (!gate.promotable) {
-          const errMsg = `Playtest gate rejected candidate (${evidence.verificationLevel}): ${gate.reasons.join("; ")}`;
-          // Only restore in-memory session; live workspaceDir was NEVER mutated!
-          if (baselineSnapshot) {
-            await this.deps.session.restore(baselineSnapshot);
-          }
-          this.deps.ledger.finishAttemptUnsuccessful({
-            projectId: command.projectId,
-            attemptId,
-            commandId: command.commandId,
-            expectedRevision: command.expectedRevision,
-            expectedCasVersion: command.expectedCasVersion,
-            expectedWorkerEpoch: command.workerEpoch,
-            status: "rejected",
-            candidateDigestHex: sealedArtifact.artifactDigestHex,
-            evidence: { ...evidence, promotable: false },
-            errorCode: "PLAYTEST_REJECTED",
-            errorMessage: errMsg,
-          });
-          safeEmit({
-            type: "turn_failed",
-            attemptId,
-            code: "PLAYTEST_REJECTED",
-            message: errMsg,
-            keptRevision: priorRev?.revision ?? null,
-            timestamp: new Date().toISOString(),
-          });
-          return {
-            attemptId,
-            committed: false,
-            artifact: sealedArtifact,
-            evidence,
-            keptRevision: priorRev?.revision ?? null,
-            errorCode: "PLAYTEST_REJECTED",
-            errorMessage: errMsg,
-          };
+          break;
         }
 
         await this.deps.onPhaseHook?.("after_disk_flush");
@@ -738,10 +897,17 @@ export class TurnOrchestrator {
         keptRevision: priorRev?.revision ?? null,
         timestamp: new Date().toISOString(),
       });
+      const violatedRuleIds =
+        err instanceof LockedRuleViolationError ? [...err.violatedRuleIds] : undefined;
       return {
         attemptId,
         committed: false,
         keptRevision: priorRev?.revision ?? null,
+        ...(violatedRuleIds?.length ? { violatedRuleIds } : {}),
+        ...(repairAttempts > 0 ? { repairAttempts } : {}),
+        ...(assistantMessage ? { assistantMessage } : {}),
+        ...(generatedImages.length ? { generatedImages } : {}),
+        ...(turnUsage ? { usage: turnUsage } : {}),
         errorCode: typedCode,
         errorMessage: message,
       };
@@ -772,6 +938,10 @@ export class TurnOrchestrator {
       ...(committedArtifact ? { artifact: committedArtifact } : {}),
       ...(committedEvidence ? { evidence: committedEvidence } : {}),
       ...(sqlCommitMs !== undefined ? { sqlCommitMs } : {}),
+      ...(repairAttempts > 0 ? { repairAttempts } : {}),
+      ...(assistantMessage ? { assistantMessage } : {}),
+      ...(generatedImages.length ? { generatedImages } : {}),
+      ...(turnUsage ? { usage: turnUsage } : {}),
       keptRevision: committedRevision.revision,
     };
   }
@@ -820,6 +990,7 @@ async function verifyDesignConstraintsPreserved(params: {
   if (params.baseline && candidateRaw === null) {
     throw new LockedRuleViolationError(
       "Agent deleted design-constraints.json containing locked creative rules",
+      params.baseline.lockedRules.map((r) => r.id),
     );
   }
   if (candidateRaw === null) {
@@ -832,6 +1003,7 @@ async function verifyDesignConstraintsPreserved(params: {
   } catch (err) {
     throw new LockedRuleViolationError(
       `Invalid or corrupted design-constraints.json blocks commit: ${err instanceof Error ? err.message : String(err)}`,
+      params.baseline?.lockedRules.map((r) => r.id) ?? [],
     );
   }
 
@@ -841,24 +1013,31 @@ async function verifyDesignConstraintsPreserved(params: {
 
   const authorized = new Set(params.authorizedRuleChangeIds ?? []);
   const candidateById = new Map(candidate.lockedRules.map((r) => [r.id, r]));
+  const violatedIds: string[] = [];
+  const messages: string[] = [];
 
   for (const baseRule of params.baseline.lockedRules) {
     if (authorized.has(baseRule.id)) continue;
     const current = candidateById.get(baseRule.id);
     if (!current) {
-      throw new LockedRuleViolationError(
+      violatedIds.push(baseRule.id);
+      messages.push(
         `Locked rule "${baseRule.id}" ("${baseRule.statement}") was deleted without app authorization`,
       );
+      continue;
     }
     if (
       current.statement !== baseRule.statement ||
       current.lockedAtRevision !== baseRule.lockedAtRevision ||
       current.category !== baseRule.category
     ) {
-      throw new LockedRuleViolationError(
-        `Locked rule "${baseRule.id}" was mutated without app authorization`,
-      );
+      violatedIds.push(baseRule.id);
+      messages.push(`Locked rule "${baseRule.id}" was mutated without app authorization`);
     }
+  }
+
+  if (violatedIds.length > 0) {
+    throw new LockedRuleViolationError(messages.join("; "), violatedIds);
   }
 }
 
@@ -908,4 +1087,20 @@ function buildUserPrompt(command: Extract<TurnCommand, { kind: "create" | "edit"
     parts.push(`\n[Canvas Annotations]\n${notes}`);
   }
   return parts.join("\n");
+}
+
+function buildRepairPrompt(
+  command: Extract<TurnCommand, { kind: "create" | "edit" }>,
+  feedback: AiRepairFeedback,
+): string {
+  const detailsBlock = feedback.details.slice(0, 12).map((d) => `- ${d}`).join("\n");
+  return [
+    `Automatic self-repair attempt #${feedback.round} for your previous change ("${command.prompt}").`,
+    `Stage failed: ${feedback.stage}`,
+    `Summary: ${feedback.summary}`,
+    detailsBlock ? `Diagnostics:\n${detailsBlock}` : "",
+    "Inspect the workspace files, fix the root cause without weakening safety or breaking restart/determinism, and keep locked rules in design-constraints.json intact.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }

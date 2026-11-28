@@ -3,23 +3,32 @@ import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
+  DesignConstraintsSchema,
   type AssetsManifest,
   type BuiltArtifact,
+  type CodingSession,
   type DesignConstraints,
   type GameConfig,
+  type MediaProvider,
   type PlaytestEvidence,
+  type ProjectCostSummary,
   type ProjectMeta,
   type ProjectPointers,
   type RevisionRecord,
   type RuntimeEvent,
+  type SessionSnapshot,
   type TurnCommandKind,
 } from "@pressmake/protocol";
 import {
   TurnOrchestrator,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  createRestrictedWorkspaceOps,
+  generateCandidateAsset,
   importLocalCandidateAsset,
   isProcessAlive,
+  probeImageBytes,
+  resolveWorkspacePath,
   type PlaytestExecutor,
   type ProjectSyncState,
   type TurnExecutionResult,
@@ -38,32 +47,40 @@ import {
   type OpenedStudioProject,
 } from "./project-lifecycle.js";
 import {
+  AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
+  GenerateAndAdoptAssetRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   OpenProjectRequestSchema,
   SetProviderSecretRequestSchema,
   StartPreviewRequestSchema,
+  SubmitAgentTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
+  UpdateLockedRulesRequestSchema,
+  type AdoptInlineGeneratedImageRequest,
   type CancelActiveTurnRequest,
   type CreateProjectRequest,
   type DeleteProviderSecretRequest,
   type EnsureV1BootstrappedRequest,
   type ExportRevisionZipRequest,
+  type GenerateAndAdoptAssetRequest,
   type GetRevisionEvidenceRequest,
   type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
   type OpenProjectRequest,
   type SetProviderSecretRequest,
   type StartPreviewRequest,
+  type SubmitAgentTurnRequest,
   type SubmitRollbackRequest,
   type SubmitTuningSaveRequest,
+  type UpdateLockedRulesRequest,
 } from "./rpc.js";
 import { exportSealedArtifactToZip, type ExportArtifactZipResult } from "./zip-export.js";
 
@@ -73,7 +90,7 @@ export interface ActiveTurnState {
   attemptId: string;
   commandId: string;
   kind: TurnCommandKind;
-  phase: "starting" | "running" | "building" | "playtesting" | "committing" | "syncing";
+  phase: "starting" | "running" | "repairing" | "building" | "playtesting" | "committing" | "syncing";
   startedAt: string;
   sqlCommitted: boolean;
   cancellable: boolean;
@@ -109,6 +126,7 @@ export interface StudioProjectSnapshot {
   constraints: DesignConstraints | null;
   assetsManifest: AssetsManifest | null;
   preview: PreviewSessionInfo | null;
+  costSummary: ProjectCostSummary;
 }
 
 export interface SequencedStudioEvent {
@@ -132,9 +150,31 @@ export interface SequencedStudioEvent {
       };
 }
 
+export interface StudioCodingSessionFactoryParams {
+  project: ProjectMeta;
+  workspaceDir: string;
+  skillPaths: string[];
+  initialSnapshot?: SessionSnapshot;
+}
+
+export interface StudioMediaProviderHandle {
+  provider: MediaProvider;
+  modelName: string;
+  providerAccountId: string;
+}
+
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
+  /** Pluggable AI CodingSession factory (Main-proxied in Desktop so secrets never enter UtilityProcess!). */
+  codingSessionFactory?: (
+    params: StudioCodingSessionFactoryParams,
+  ) => Promise<CodingSession> | CodingSession;
+  /** Pluggable MediaProvider factory for idempotent AI asset generation (e.g., CodexImageProvider). */
+  mediaProviderFactory?: () =>
+    | Promise<StudioMediaProviderHandle | null>
+    | StudioMediaProviderHandle
+    | null;
   /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
   prebuiltSampleArtifact?: BuiltArtifact;
   engineOptions?: Phaser2DEngineOptions;
@@ -186,6 +226,8 @@ const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
  */
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
+  private readonly codingSessionFactory?: StudioHostOptions["codingSessionFactory"];
+  private readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];
   private readonly secretStore: SecretStore;
   private readonly driveHelperPath?: string;
   private readonly engineOptions?: Phaser2DEngineOptions;
@@ -214,6 +256,8 @@ export class StudioHost {
 
   constructor(options: StudioHostOptions) {
     this.playtest = options.playtest;
+    if (options.codingSessionFactory) this.codingSessionFactory = options.codingSessionFactory;
+    if (options.mediaProviderFactory) this.mediaProviderFactory = options.mediaProviderFactory;
     this.secretStore = options.secretStore ?? new InMemorySecretStore();
     if (options.engineOptions) this.engineOptions = options.engineOptions;
     if (options.driveHelperPath) this.driveHelperPath = options.driveHelperPath;
@@ -586,6 +630,7 @@ export class StudioHost {
     const bootstrapState = this.computeBootstrapState(ctx);
 
     const { pointers, ...projectMeta } = proj;
+    const costSummary = ctx.ledger.getProjectCostSummary(ctx.project.projectId);
     return {
       projectSessionId: ctx.projectSessionId,
       project: projectMeta,
@@ -602,6 +647,7 @@ export class StudioHost {
       constraints: meta.constraints,
       assetsManifest: meta.assetsManifest,
       preview: this.activePreview ? { ...this.activePreview.info } : null,
+      costSummary,
     };
   }
 
@@ -1084,12 +1130,333 @@ export class StudioHost {
     return { configuredProviders: await this.secretStore.listConfiguredProviders() };
   }
 
+  async submitAgentTurn(
+    rawReq: SubmitAgentTurnRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
+    const req = SubmitAgentTurnRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before AI edit: ${ctx.repairReason ?? "unknown"}`);
+    }
+    if (!this.codingSessionFactory) {
+      throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex 或填写模型 API Key。");
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const existingSnap =
+        sync && sync.previewRev !== null
+          ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
+          : undefined;
+      const session = await this.codingSessionFactory!({
+        project: ctx.project,
+        workspaceDir: ctx.canonicalWorkspaceDir,
+        skillPaths: [ctx.engine.skillsDir()],
+        ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+      });
+      return this.runOrchestratedTurn({
+        ctx,
+        kind: "edit",
+        turnToken,
+        abortController,
+        sessionOverride: session,
+        ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
+        ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
+        maxAiRepairRounds: req.maxAiRepairRounds ?? 2,
+        command: {
+          commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: proj.pointers.workerEpoch,
+          kind: "edit",
+          prompt: req.prompt,
+          ...(req.selectedObject ? { selectedObject: req.selectedObject } : {}),
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
+    });
+  }
+
+  async generateAndAdoptAsset(
+    rawReq: GenerateAndAdoptAssetRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult & { candidateId: string; idempotencyKey: string }> {
+    const req = GenerateAndAdoptAssetRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before generating asset: ${ctx.repairReason ?? "unknown"}`);
+    }
+    if (!this.mediaProviderFactory) {
+      throw new Error("未配置生图引擎：请在设置中连接本机 Codex 后即可一键生成游戏贴图。");
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    const idempotencyKey = req.idempotencyKey ?? `gen-${randomUUID().slice(0, 12)}`;
+    let candidateId = "";
+
+    const turnRes = await this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const { signal } = abortController;
+      const handle = await this.mediaProviderFactory!();
+      if (!handle) {
+        throw new Error("当前未启用生图引擎：请先在设置中启用本机 Codex 生图。");
+      }
+      signal.throwIfAborted();
+
+      const references: Array<{
+        role: "style-reference" | "concept-mockup" | "character-sheet" | "edit-source";
+        mediaType: "image/png" | "image/jpeg" | "image/webp";
+        bytesBase64: string;
+      }> = [];
+      if (req.referenceImageBase64) {
+        const clean = req.referenceImageBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
+        const buf = Buffer.from(clean, "base64");
+        const probed = probeImageBytes(buf);
+        references.push({ role: "edit-source", mediaType: probed.mediaType, bytesBase64: clean });
+      } else if (req.useCurrentSlotAsReference) {
+        const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+        const slot = meta.assetsManifest?.slots.find((s) => s.slotId === req.slotId);
+        if (slot?.adoptedPath) {
+          const resolvedPath = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, slot.adoptedPath);
+          const curBytes = await readFile(resolvedPath, { signal });
+          const probed = probeImageBytes(curBytes);
+          references.push({
+            role: "edit-source",
+            mediaType: probed.mediaType,
+            bytesBase64: curBytes.toString("base64"),
+          });
+        }
+      }
+
+      const prevCandidate = ctx.ledger.getAssetCandidateByKey(
+        ctx.project.projectId,
+        handle.providerAccountId,
+        idempotencyKey,
+      );
+      const candidate = await generateCandidateAsset({
+        projectId: ctx.project.projectId,
+        provider: handle.provider,
+        modelName: handle.modelName,
+        request: {
+          slotId: req.slotId,
+          prompt: req.prompt,
+          aspectRatio: "1:1",
+          transparentBackground: true,
+          references,
+          providerAccountId: handle.providerAccountId,
+          idempotencyKey,
+        },
+        ledger: ctx.ledger,
+        store: ctx.store,
+        signal,
+      });
+      signal.throwIfAborted();
+      candidateId = candidate.candidateId;
+
+      if (candidate.status !== "ready") {
+        throw new Error(candidate.errorMessage ?? `Asset generation ended with status="${candidate.status}"`);
+      }
+
+      const newlyGenerated = !prevCandidate || prevCandidate.status !== "ready";
+      const res = await this.runOrchestratedTurn({
+        ctx,
+        kind: "adopt_asset",
+        turnToken,
+        abortController,
+        command: {
+          commandId: `studio-genadopt-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: proj.pointers.workerEpoch,
+          kind: "adopt_asset",
+          adoptAsset: {
+            slotId: req.slotId,
+            candidateId: candidate.candidateId,
+          },
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
+
+      // Record image cost bound to the real SQLite attempt_id once when newly generated (never on idempotent reuse!)
+      if (newlyGenerated) {
+        ctx.ledger.recordCost({
+          entryId: randomUUID(),
+          projectId: ctx.project.projectId,
+          attemptId: res.attemptId,
+          category: "image",
+          provider: handle.provider.id,
+          model: handle.modelName,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: candidate.costUsd ?? 0,
+          succeeded: res.committed,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      return res;
+    });
+
+    return { ...turnRes, candidateId, idempotencyKey };
+  }
+
+  async adoptInlineGeneratedImage(
+    rawReq: AdoptInlineGeneratedImageRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
+    const req = AdoptInlineGeneratedImageRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before adopting image: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const { signal } = abortController;
+      const cleanB64 = req.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
+      const bytes = Buffer.from(cleanB64, "base64");
+      if (bytes.length <= 0 || bytes.length > MAX_LOCAL_IMPORT_BYTES) {
+        throw new Error(`Generated image size (${bytes.length}B) outside allowed 1B..${MAX_LOCAL_IMPORT_BYTES}B`);
+      }
+      signal.throwIfAborted();
+      const candidate = await importLocalCandidateAsset({
+        projectId: ctx.project.projectId,
+        slotId: req.slotId,
+        bytes,
+        ledger: ctx.ledger,
+        store: ctx.store,
+      });
+      signal.throwIfAborted();
+
+      return this.runOrchestratedTurn({
+        ctx,
+        kind: "adopt_asset",
+        turnToken,
+        abortController,
+        command: {
+          commandId: `studio-inline-adopt-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: proj.pointers.workerEpoch,
+          kind: "adopt_asset",
+          adoptAsset: {
+            slotId: req.slotId,
+            candidateId: candidate.candidateId,
+          },
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
+    });
+  }
+
+  async updateLockedRules(
+    rawReq: UpdateLockedRulesRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
+    const req = UpdateLockedRulesRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before updating rules: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+    const baselineIds = meta.constraints?.lockedRules.map((r) => r.id) ?? [];
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const existingSnap =
+        sync && sync.previewRev !== null
+          ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
+          : undefined;
+      const baseSession = createDeterministicStudioSession(existingSnap);
+      const ruleUpdaterSession: CodingSession = {
+        adapterKind: baseSession.adapterKind,
+        async run(runReq) {
+          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+          await ops.updateJsonFile("design-constraints.json", (parsed) => {
+            const current = DesignConstraintsSchema.parse(parsed);
+            return DesignConstraintsSchema.parse({
+              ...current,
+              lockedRules: req.lockedRules,
+            });
+          });
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: `Updated locked design rules (${req.lockedRules.length} pinned)`,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: "pressmake-local",
+            modelId: "rule-pin",
+            snapshot: await baseSession.exportSnapshot(),
+          };
+        },
+        cancel: (id) => baseSession.cancel(id),
+        awaitSettled: (id) => baseSession.awaitSettled(id),
+        exportSnapshot: () => baseSession.exportSnapshot(),
+        restore: (s) => baseSession.restore(s),
+      };
+
+      return this.runOrchestratedTurn({
+        ctx,
+        kind: "edit",
+        turnToken,
+        abortController,
+        sessionOverride: ruleUpdaterSession,
+        authorizedRuleChangeIds: baselineIds,
+        maxAiRepairRounds: 0,
+        command: {
+          commandId: `studio-rules-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: proj.pointers.workerEpoch,
+          kind: "edit",
+          prompt: `Update pinned rules (${req.lockedRules.length})`,
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
+    });
+  }
+
   private async runOrchestratedTurn(params: {
     ctx: OpenProjectSession;
     kind: TurnCommandKind;
     turnToken: string | undefined;
     abortController: AbortController;
     onSqlCommitted?: () => void;
+    sessionOverride?: CodingSession;
+    authorizedRuleChangeIds?: readonly string[];
+    stageScreenshotDataUrl?: string;
+    maxAiRepairRounds?: number;
     command: Parameters<TurnOrchestrator["execute"]>[0];
   }): Promise<TurnExecutionResult> {
     const { ctx, abortController } = params;
@@ -1126,7 +1493,7 @@ export class StudioHost {
       ledger: ctx.ledger,
       store: ctx.store,
       engine: ctx.engine,
-      session: createDeterministicStudioSession(existingSnap),
+      session: params.sessionOverride ?? createDeterministicStudioSession(existingSnap),
       playtest: {
         suiteVersion: this.playtest.suiteVersion,
         run: (p) =>
@@ -1153,6 +1520,8 @@ export class StudioHost {
           if (ev.type === "turn_started") {
             turnState.attemptId = ev.attemptId;
             turnState.phase = "running";
+          } else if (ev.type === "ai_repair_started") {
+            turnState.phase = "repairing";
           } else if (ev.type === "build_started") {
             turnState.phase = "building";
           } else if (ev.type === "playtest_started") {
@@ -1162,7 +1531,18 @@ export class StudioHost {
           }
           this.emit(ev, ev.attemptId);
         },
-        { signal: abortController.signal },
+        {
+          signal: abortController.signal,
+          ...(params.authorizedRuleChangeIds
+            ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }
+            : {}),
+          ...(params.stageScreenshotDataUrl
+            ? { stageScreenshotDataUrl: params.stageScreenshotDataUrl }
+            : {}),
+          ...(params.maxAiRepairRounds !== undefined
+            ? { maxAiRepairRounds: params.maxAiRepairRounds }
+            : {}),
+        },
       )
       .then((res) => {
         if (res.committed && res.workspaceSyncPending && res.revision) {

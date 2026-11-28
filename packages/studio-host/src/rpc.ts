@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { SafeNonNegativeIntSchema } from "@pressmake/protocol";
+import {
+  LockedRuleSchema,
+  SafeNonNegativeIntSchema,
+  StableObjectRefSchema,
+} from "@pressmake/protocol";
 
 const TuningValueSchema = z.union([z.number().finite(), z.boolean()]);
 const ProjectSessionFields = {
@@ -128,3 +132,57 @@ export const DeleteProviderSecretRequestSchema = z
   })
   .strict();
 export type DeleteProviderSecretRequest = z.infer<typeof DeleteProviderSecretRequestSchema>;
+
+export const SubmitAgentTurnRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    prompt: z.string().trim().min(1).max(12_000),
+    expectedRevision: z.number().int().positive(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    selectedObject: StableObjectRefSchema.optional(),
+    stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
+    authorizedRuleChangeIds: z.array(z.string().min(1).max(128)).max(32).optional(),
+    maxAiRepairRounds: z.number().int().min(0).max(3).optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type SubmitAgentTurnRequest = z.infer<typeof SubmitAgentTurnRequestSchema>;
+
+export const GenerateAndAdoptAssetRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    slotId: z.string().min(1).max(128),
+    prompt: z.string().trim().min(1).max(4000),
+    useCurrentSlotAsReference: z.boolean().default(false),
+    referenceImageBase64: z.string().max(16 * 1024 * 1024).optional(),
+    idempotencyKey: z.string().min(1).max(128).optional(),
+    expectedRevision: z.number().int().positive(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type GenerateAndAdoptAssetRequest = z.infer<typeof GenerateAndAdoptAssetRequestSchema>;
+
+export const AdoptInlineGeneratedImageRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    slotId: z.string().min(1).max(128),
+    dataBase64: z.string().min(16).max(24 * 1024 * 1024),
+    prompt: z.string().max(4000).optional(),
+    expectedRevision: z.number().int().positive(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type AdoptInlineGeneratedImageRequest = z.infer<typeof AdoptInlineGeneratedImageRequestSchema>;
+
+export const UpdateLockedRulesRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    lockedRules: z.array(LockedRuleSchema).max(32),
+    expectedRevision: z.number().int().positive(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type UpdateLockedRulesRequest = z.infer<typeof UpdateLockedRulesRequestSchema>;

@@ -1,14 +1,43 @@
 import type {
+  AiSettings,
   AssetsManifest,
+  ByokApiProtocol,
+  ByokPresetId,
+  CodexDiscoveryStatus,
+  DesignConstraints,
   GameConfig,
+  GeneratedTurnImage,
+  LockedRule,
   PlaytestEvidence,
+  ProjectCostSummary,
   ProjectMeta,
   ProjectPointers,
   RevisionRecord,
+  StableObjectRef,
 } from "@pressmake/protocol";
 
 export type WorkbenchTheme = "dark" | "light";
 export type WorkbenchTab = "game" | "tuning" | "assets" | "diff";
+
+export interface ByokPresetDefinition {
+  id: ByokPresetId;
+  displayName: string;
+  providerId: string;
+  defaultModelId: string;
+  suggestedModels: readonly string[];
+  defaultBaseUrl: string;
+  defaultApiProtocol: ByokApiProtocol;
+  requiresBaseUrl: boolean;
+}
+
+export interface ByokConnectionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  providerId: string;
+  modelId: string;
+  replyPreview?: string;
+  errorMessage?: string;
+}
 
 export interface DesktopInfo {
   appVersion: string;
@@ -50,7 +79,7 @@ export interface ActiveTurnState {
   attemptId: string;
   commandId: string;
   kind: string;
-  phase: "starting" | "running" | "building" | "playtesting" | "committing" | "syncing";
+  phase: "starting" | "running" | "repairing" | "building" | "playtesting" | "committing" | "syncing";
   startedAt: string;
   sqlCommitted: boolean;
   cancellable: boolean;
@@ -76,8 +105,10 @@ export interface StudioProjectSnapshot {
   activeTurn: ActiveTurnState | null;
   revisions: RevisionRecord[];
   config: GameConfig | null;
+  constraints?: DesignConstraints | null;
   assetsManifest: AssetsManifest | null;
   preview: PreviewSessionInfo | null;
+  costSummary?: ProjectCostSummary;
 }
 
 export interface TurnExecutionResult {
@@ -89,6 +120,17 @@ export interface TurnExecutionResult {
   keptRevision: number | null;
   workspaceSyncPending?: boolean;
   sqlCommitMs?: number;
+  violatedRuleIds?: string[];
+  repairAttempts?: number;
+  assistantMessage?: string;
+  generatedImages?: GeneratedTurnImage[];
+  usage?: {
+    provider: string;
+    modelId: string;
+    inputTokens: number;
+    outputTokens: number;
+    costUsd: number;
+  };
   errorCode?: string;
   errorMessage?: string;
   rollbackTimingMs?: {
@@ -215,6 +257,48 @@ export interface PressMakeDesktopBridge {
     expectedCasVersion: number;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
+  submitAgentTurn(req: {
+    projectId: string;
+    projectSessionId: string;
+    prompt: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    selectedObject?: StableObjectRef;
+    stageScreenshotDataUrl?: string;
+    authorizedRuleChangeIds?: string[];
+    maxAiRepairRounds?: number;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult>;
+  generateAndAdoptAsset(req: {
+    projectId: string;
+    projectSessionId: string;
+    slotId: string;
+    prompt: string;
+    useCurrentSlotAsReference?: boolean;
+    referenceImageBase64?: string;
+    idempotencyKey?: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult & { candidateId?: string; idempotencyKey?: string }>;
+  adoptInlineGeneratedImage(req: {
+    projectId: string;
+    projectSessionId: string;
+    slotId: string;
+    dataBase64: string;
+    prompt?: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult>;
+  updateLockedRules(req: {
+    projectId: string;
+    projectSessionId: string;
+    lockedRules: LockedRule[];
+    expectedRevision: number;
+    expectedCasVersion: number;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult>;
   cancelActiveTurn(req?: {
     projectId?: string;
     projectSessionId?: string;
@@ -246,6 +330,28 @@ export interface PressMakeDesktopBridge {
   captureStageFrame(req: {
     rect: { x: number; y: number; width: number; height: number };
   }): Promise<{ dataUrl: string | null }>;
+  listConfiguredProviders(): Promise<string[]>;
+  setProviderSecret(req: {
+    providerId: string;
+    secret: string;
+  }): Promise<{ configuredProviders: string[] }>;
+  deleteProviderSecret(req: {
+    providerId: string;
+  }): Promise<{ configuredProviders: string[] }>;
+  getAiSettings(): Promise<AiSettings>;
+  saveAiSettings(req: AiSettings): Promise<AiSettings>;
+  getByokPresets(): Promise<ByokPresetDefinition[]>;
+  testByokConnection(req?: {
+    presetId?: ByokPresetId;
+    providerId?: string;
+    modelId?: string;
+    baseUrl?: string;
+    apiProtocol?: ByokApiProtocol;
+  }): Promise<ByokConnectionTestResult>;
+  probeCodexStatus(req?: {
+    binaryPath?: string;
+    forceRefresh?: boolean;
+  }): Promise<CodexDiscoveryStatus>;
   pickProjectDirectory(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickLocalImage(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickExportZipPath(

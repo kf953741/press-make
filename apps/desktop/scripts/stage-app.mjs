@@ -2,7 +2,7 @@ import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
+import { createRequire, isBuiltin } from "node:module";
 import { build } from "esbuild";
 import { buildWindowsDriveHelper } from "../../../packages/core/scripts/build-win-drive-helper.mjs";
 
@@ -53,7 +53,7 @@ const [mainBuild, preloadBuild, workerBuild] = await Promise.all([
     platform: "node",
     format: "esm",
     target: "node22",
-    external: ["electron"],
+    external: ["electron", "bufferutil", "utf-8-validate"],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -94,7 +94,7 @@ function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) 
   for (const outMeta of Object.values(metafile.outputs)) {
     for (const imp of outMeta.imports) {
       if (!imp.external) continue;
-      if (imp.path.startsWith("node:")) continue;
+      if (imp.path.startsWith("node:") || isBuiltin(imp.path)) continue;
       externalImports.add(imp.path);
     }
   }
@@ -114,7 +114,11 @@ function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) 
   }
 }
 
-assertAllowedMetafileBundle("main.mjs", mainBuild, new Set(["electron"]));
+assertAllowedMetafileBundle(
+  "main.mjs",
+  mainBuild,
+  new Set(["electron", "bufferutil", "utf-8-validate"]),
+);
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
 assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"]));
 
@@ -203,6 +207,16 @@ await writeFile(
   "utf8",
 );
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));
+await mkdir(path.join(stageDir, "packaging"), { recursive: true });
+await cp(
+  path.join(desktopDir, "packaging", "entitlements.mac.plist"),
+  path.join(stageDir, "packaging", "entitlements.mac.plist"),
+);
+await mkdir(path.join(stageDir, "scripts"), { recursive: true });
+await cp(
+  path.join(desktopDir, "scripts", "notarize-mac.mjs"),
+  path.join(stageDir, "scripts", "notarize-mac.mjs"),
+);
 
 console.log(
   `Staged self-contained Press Make Desktop app in ${stageDir} (target=${targetPlatform}/${targetArch}, esbuild=${subPkgName})`,
