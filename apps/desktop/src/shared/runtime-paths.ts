@@ -9,6 +9,7 @@ export interface DesktopRuntimePaths {
   rendererDir: string;
   preloadPath: string;
   workerEntryPath: string;
+  driveHelperPath?: string;
   engineOptions: Phaser2DEngineOptions;
 }
 
@@ -55,6 +56,9 @@ export function resolveDesktopRuntimePaths(opts?: {
       rendererDir,
       preloadPath,
       workerEntryPath,
+      ...(process.platform === "win32" ? {
+        driveHelperPath: path.join(packagedRuntimeRoot, "bin", "pressmake-drive-type.exe"),
+      } : {}),
       engineOptions: {
         templatesDir: path.join(packagedRuntimeRoot, "templates"),
         skillsDir: path.join(packagedRuntimeRoot, "skills"),
@@ -73,6 +77,9 @@ export function resolveDesktopRuntimePaths(opts?: {
     rendererDir: path.join(appRootDir, "renderer"),
     preloadPath: path.join(appRootDir, "dist", "preload", "index.cjs"),
     workerEntryPath: path.join(appRootDir, "dist", "worker", "studio-worker.js"),
+    ...(process.platform === "win32" ? {
+      driveHelperPath: path.join(repoRoot, "packages", "core", "dist", "bin", "pressmake-drive-type.exe"),
+    } : {}),
     engineOptions: {
       templatesDir: path.join(phaserPkgRoot, "templates"),
       skillsDir: path.join(phaserPkgRoot, "skills"),

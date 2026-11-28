@@ -300,12 +300,12 @@ describe("@pressmake/protocol — Playtest gate anti-bypass (P0-1)", () => {
       },
     ],
     assertions: [
-      { id: "boot", viewportId: "desktop", name: "Boot", mandatory: true, passed: true },
+      { id: "boot", viewportId: "desktop", name: "Boot", mandatory: true, passed: true, screenshotPath: "frames/desktop.png" },
       { id: "restart", viewportId: "desktop", name: "Restart", mandatory: true, passed: true },
-      { id: "boot", viewportId: "mobile", name: "Boot", mandatory: true, passed: true },
+      { id: "boot", viewportId: "mobile", name: "Boot", mandatory: true, passed: true, screenshotPath: "frames/mobile.png" },
       { id: "restart", viewportId: "mobile", name: "Restart", mandatory: true, passed: true },
     ],
-    contactSheetPaths: ["frames/desktop.png"],
+    contactSheetPaths: ["frames/desktop.png", "frames/mobile.png"],
     consoleErrors: [],
     waivedConsoleErrors: [],
     pageErrors: [],
@@ -368,6 +368,19 @@ describe("@pressmake/protocol — Playtest gate anti-bypass (P0-1)", () => {
     });
     expect(decision.promotable).toBe(false);
     expect(decision.reasons.some((r) => r.includes("mobile"))).toBe(true);
+
+    for (const paths of [[], ["", " "], ["frames/desktop.png", "frames/desktop.png"]]) {
+      const incomplete = { ...validEvidence, contactSheetPaths: paths };
+      expect(PlaytestEvidenceSchema.safeParse(incomplete).success).toBe(true);
+      const noFrames = evaluatePromotionGate(incomplete, profile, {
+        artifactDigestHex: digest,
+        testSuiteVersion: "1.0.0",
+        seed: 42,
+        startSceneId: "cove-main",
+      });
+      expect(noFrames.promotable).toBe(false);
+      expect(noFrames.reasons).toContain("Missing contact sheet frame for required viewport: mobile");
+    }
 
     // Gate rejects mismatched viewport dimensions
     const wrongSize: PlaytestEvidence = {

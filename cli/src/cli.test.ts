@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,17 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
   afterEach(async () => {
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }, 30_000);
+
+  it("rejects a linked project metadata directory before reading project.json", async () => {
+    const workspace = path.join(tmpDir, "project");
+    const externalMetadata = path.join(tmpDir, "metadata");
+    await mkdir(workspace);
+    await mkdir(externalMetadata);
+    await writeFile(path.join(externalMetadata, "project.json"), "not JSON");
+    await symlink(externalMetadata, path.join(workspace, ".pressmake"),
+      process.platform === "win32" ? "junction" : "dir");
+    await expect(openLocalProject(workspace)).rejects.toThrow(/symlink\/junction/i);
+  });
 
   it("runs init, repeat-init rejection, build, standalone playtest, commit, tune, rollback, safe publish, and symlink bin", async () => {
     const projDir = path.join(tmpDir, "my-cove");

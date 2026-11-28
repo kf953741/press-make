@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
@@ -39,13 +42,32 @@ function runEnvAndSqliteAudit(): WorkerEnvAudit {
     SENSITIVE_KEY_PATTERNS.some((re) => re.test(k)),
   );
   let sqliteNativeWorking = false;
+  let sqliteDiskJournalMode: string | null = null;
   try {
-    const db = new DatabaseSync(":memory:");
-    db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);");
-    db.prepare("INSERT INTO t (v) VALUES (?)").run("ok");
-    const row = db.prepare("SELECT v FROM t WHERE id = 1").get() as { v?: string } | undefined;
-    sqliteNativeWorking = row?.v === "ok";
-    db.close();
+    const memory = new DatabaseSync(":memory:");
+    try {
+      memory.exec("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok')");
+      sqliteNativeWorking = memory.prepare("SELECT v FROM t").get()?.v === "ok";
+    } finally {
+      memory.close();
+    }
+
+    // StudioWorkerBridge sets TMPDIR (POSIX) or TEMP/TMP (Windows) to its own temp directory.
+    const auditDir = mkdtempSync(path.join(os.tmpdir(), "sqlite-audit-"));
+    try {
+      const disk = new DatabaseSync(path.join(auditDir, "audit.sqlite"));
+      try {
+        disk.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok')");
+        const mode = disk.prepare("PRAGMA journal_mode").get()?.journal_mode;
+        sqliteDiskJournalMode = typeof mode === "string" ? mode : null;
+        sqliteNativeWorking &&= disk.prepare("SELECT v FROM t").get()?.v === "ok" &&
+          sqliteDiskJournalMode === "wal";
+      } finally {
+        disk.close();
+      }
+    } finally {
+      rmSync(auditDir, { recursive: true, force: true });
+    }
   } catch {
     sqliteNativeWorking = false;
   }
@@ -53,6 +75,7 @@ function runEnvAndSqliteAudit(): WorkerEnvAudit {
     hasLeakedVars: leakedKeys.length > 0,
     leakedKeys,
     sqliteNativeWorking,
+    sqliteDiskJournalMode,
     nodeVersion: process.versions.node,
     platform: process.platform,
     arch: process.arch,
@@ -68,15 +91,23 @@ function startWorker(): void {
   let initialized = false;
   parentPort.on("message", (event) => {
     if (initialized) return;
-    const msg = event.data as { type?: string; engineOptions?: Phaser2DEngineOptions } | undefined;
+    const msg = event.data as {
+      type?: string;
+      engineOptions?: Phaser2DEngineOptions;
+      driveHelperPath?: string;
+    } | undefined;
     const port = event.ports?.[0] as MessagePortLike | undefined;
     if (msg?.type !== "init" || !port) return;
     initialized = true;
-    attachStudioHost(port, msg.engineOptions);
+    attachStudioHost(port, msg.engineOptions, msg.driveHelperPath);
   });
 }
 
-function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineOptions): void {
+function attachStudioHost(
+  port: MessagePortLike,
+  engineOptions?: Phaser2DEngineOptions,
+  driveHelperPath?: string,
+): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
   const pendingPlaytests = new Map<
@@ -132,6 +163,7 @@ function attachStudioHost(port: MessagePortLike, engineOptions?: Phaser2DEngineO
   const host = new StudioHost({
     playtest: proxyPlaytest,
     ...(engineOptions ? { engineOptions } : {}),
+    ...(driveHelperPath ? { driveHelperPath } : {}),
   });
   hostRef = host;
 

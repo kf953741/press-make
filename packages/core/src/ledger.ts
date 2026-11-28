@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { lstatSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -26,7 +26,7 @@ import {
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
 import { isProcessAlive } from "./lock.js";
-import { SandboxViolationError, assertLocalNonNetworkRoot } from "./sandbox.js";
+import { assertLocalNonNetworkRoot, assertNoSymlinkPathSync } from "./sandbox.js";
 
 export class LedgerConflictError extends Error {
   readonly code = "CAS_CONFLICT" as const;
@@ -109,48 +109,36 @@ export type AssetCandidateClaimResult =
  */
 export class LocalLedger {
   private readonly db: DatabaseSync;
+  readonly dbPath: string;
 
-  constructor(readonly dbPath: string) {
+  constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
       assertLocalNonNetworkRoot(dbPath);
+      dbPath = path.resolve(dbPath);
       const dbDir = path.dirname(dbPath);
-      try {
-        const dirSt = lstatSync(dbDir);
-        if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
-          throw new SandboxViolationError(`Ledger directory is a symlink/junction or non-directory: ${dbDir}`);
-        }
-      } catch (err) {
-        if (err instanceof SandboxViolationError) throw err;
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          mkdirSync(dbDir, { recursive: true });
-        } else {
-          throw err;
-        }
-      }
-      for (const filePath of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-        try {
-          const st = lstatSync(filePath);
-          if (st.isSymbolicLink() || !st.isFile()) {
-            throw new SandboxViolationError(
-              `SQLite ledger file is a symlink/junction or non-regular file: ${filePath}`,
-            );
-          }
-        } catch (err) {
-          if (err instanceof SandboxViolationError) throw err;
-          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw err;
-          }
-        }
+      assertNoSymlinkPathSync(dbDir, { leaf: "directory", allowMissing: true });
+      mkdirSync(dbDir, { recursive: true });
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        assertNoSymlinkPathSync(dbPath + suffix, { leaf: "file", allowMissing: true });
       }
     }
+    this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
-    `);
-    this.migrate();
+    try {
+      const mode = this.db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode;
+      if (dbPath !== ":memory:" && mode !== "wal") {
+        throw new Error(`SQLite ledger requires WAL journal mode (got ${String(mode)}): ${dbPath}`);
+      }
+      this.db.exec(`
+        PRAGMA synchronous = FULL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+      `);
+      this.migrate();
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
   }
 
   private closed = false;

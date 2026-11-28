@@ -1,5 +1,5 @@
 import path from "node:path";
-import { inflateSync } from "node:zlib";
+import { crc32, inflateSync } from "node:zlib";
 import {
   GameSnapshotSchema,
   PlaytestEvidenceSchema,
@@ -107,6 +107,22 @@ export function parseDrainedTrajectory(
   return { points, violations };
 }
 
+export interface InputDeliveryBoundary {
+  tick: number;
+  recentEvents: readonly string[];
+}
+
+function appendedEvents(before: readonly string[], after: readonly string[]): readonly string[] {
+  // The telemetry event list retains a rolling tail. Match its surviving prefix before
+  // attributing newly appended events, including a second occurrence of the same event.
+  for (let overlap = Math.min(before.length, after.length); overlap > 0; overlap--) {
+    if (after.slice(0, overlap).every((event, i) => event === before[before.length - overlap + i])) {
+      return after.slice(overlap);
+    }
+  }
+  return after;
+}
+
 /**
  * Exact Same-Tick Matched Differential (IDENTICAL cold-start conditions, ZERO interpolation,
  * ZERO silently dropped telemetry frames, DISTINCT tick counting!).
@@ -116,6 +132,7 @@ export function evaluateSameTickDifferential(
   input: DrainedTrajectory,
   snapCtrlStart: GameSnapshot | null,
   snapInputStart: GameSnapshot | null,
+  inputDelivery: InputDeliveryBoundary | null,
 ): { ok: boolean; reason?: string } {
   const allViolations = [...ctrl.violations, ...input.violations];
   if (allViolations.length > 0) {
@@ -130,6 +147,12 @@ export function evaluateSameTickDifferential(
       reason: "Missing initial playing snapshot for control or input run",
     };
   }
+  if (!inputDelivery || !Number.isSafeInteger(inputDelivery.tick) || inputDelivery.tick < 0 ||
+      !Array.isArray(inputDelivery.recentEvents) ||
+      !inputDelivery.recentEvents.every((event) => typeof event === "string")) {
+    return { ok: false, reason: "Missing first trusted gameplay input delivery tick" };
+  }
+  const effectiveInputStartTick = Math.max(snapInputStart.tick, inputDelivery.tick);
   if (
     snapCtrlStart.seed !== snapInputStart.seed ||
     snapCtrlStart.sceneId !== snapInputStart.sceneId ||
@@ -295,16 +318,20 @@ export function evaluateSameTickDifferential(
     }
   }
 
-  // EVERY matched tick up to and including `snapInputStart.tick` occurred BEFORE real input began;
-  // require tight equivalence on all pre-input matched ticks so pre-input drift NEVER passes!
+  // Treat the delivery tick as part of the baseline. Only subsequent ticks can establish a response.
+  let previousInputEvents = inputDelivery.recentEvents;
   for (const pt of input.points) {
-    if (pt.tick > snapInputStart.tick) continue;
+    if (pt.tick > effectiveInputStartTick) continue;
+    if (pt.tick >= inputDelivery.tick) previousInputEvents = pt.recentEvents;
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
     const earlyDx = Math.abs(pt.x - baseline.x);
     const earlyDy = Math.abs(pt.y - baseline.y);
     const earlyDBoost = Math.abs(pt.boostCharge - baseline.boostCharge);
-    if (earlyDx > 4 || earlyDy > 6 || earlyDBoost > 0.06) {
+    const stateDiverged = ["score", "hull", "maxHull", "ringsPassed", "upgradeCount"].some(
+      (metric) => pt.snapshot.metrics[metric] !== baseline.snapshot.metrics[metric],
+    );
+    if (earlyDx > 4 || earlyDy > 6 || earlyDBoost > 0.06 || stateDiverged) {
       return {
         ok: false,
         reason: `Pre-input baseline diverged at matched pre-input tick ${pt.tick} (dx=${earlyDx.toFixed(2)}, dy=${earlyDy.toFixed(2)}, dBoost=${earlyDBoost.toFixed(2)})`,
@@ -317,10 +344,12 @@ export function evaluateSameTickDifferential(
   let bestDBoost = 0;
   const matchedTickSet = new Set<number>();
   let inputBoostEvent = false;
-  // Evaluate input effect STRICTLY on matched ticks AFTER real input began (`tick > snapInputStart.tick`).
-  const minPostInputTick = Math.max(8, snapInputStart.tick + 1);
+  const minPostInputTick = Math.max(8, effectiveInputStartTick + 1);
 
   for (const pt of input.points) {
+    if (pt.tick <= effectiveInputStartTick) continue;
+    const added = appendedEvents(previousInputEvents, pt.recentEvents);
+    previousInputEvents = pt.recentEvents;
     if (pt.tick < minPostInputTick) continue;
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
@@ -343,7 +372,7 @@ export function evaluateSameTickDifferential(
       bestDy = Math.max(bestDy, Math.abs(pt.y - baseline.y));
       bestDBoost = Math.max(bestDBoost, baseline.boostCharge - pt.boostCharge);
     }
-    if (pt.recentEvents.includes("boost") && !baseline.recentEvents.includes("boost")) {
+    if (added.includes("boost") && !baseline.recentEvents.includes("boost")) {
       inputBoostEvent = true;
     }
   }
@@ -601,41 +630,64 @@ export function finalizeGatedEvidence(params: {
 export function decodeStandardPngRgba(
   png: Buffer,
 ): { width: number; height: number; pixels: Uint8Array; channels: number } {
-  if (png.length < 33 || png.readUInt32BE(0) !== 0x89504e47) {
-    throw new Error("Invalid PNG screenshot buffer");
+  const signature = Buffer.from("89504e470d0a1a0a", "hex");
+  if (png.length < 45 || !png.subarray(0, 8).equals(signature)) {
+    throw new Error("Invalid PNG screenshot signature");
   }
-  let pos = 8;
   let width = 0;
   let height = 0;
-  let bitDepth = 0;
-  let colorType = 0;
+  let channels = 0;
+  let ended = false;
+  let idatClosed = false;
   const idats: Buffer[] = [];
-  while (pos + 12 <= png.length) {
+  let pos = 8;
+  while (pos < png.length) {
+    if (png.length - pos < 12) throw new Error("Truncated PNG chunk");
     const len = png.readUInt32BE(pos);
-    const type = png.subarray(pos + 4, pos + 8).toString("ascii");
-    const data = png.subarray(pos + 8, pos + 8 + len);
+    const end = pos + 12 + len;
+    if (end > png.length) throw new Error("Truncated PNG chunk payload");
+    const type = png.toString("ascii", pos + 4, pos + 8);
+    const data = png.subarray(pos + 8, end - 4);
+    if (crc32(png.subarray(pos + 4, end - 4)) !== png.readUInt32BE(end - 4)) {
+      throw new Error(`Invalid PNG ${type} checksum`);
+    }
+    if (pos === 8 && type !== "IHDR") throw new Error("PNG must begin with IHDR");
     if (type === "IHDR") {
+      if (pos !== 8 || len !== 13) throw new Error("Invalid PNG IHDR");
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
-      bitDepth = data[8]!;
-      colorType = data[9]!;
+      const colorType = data[9];
+      if (width === 0 || height === 0 || data[8] !== 8 ||
+          (colorType !== 2 && colorType !== 6) || data[10] || data[11] || data[12]) {
+        throw new Error("Unsupported screenshot PNG IHDR");
+      }
+      channels = colorType === 6 ? 4 : 3;
     } else if (type === "IDAT") {
+      if (idatClosed) throw new Error("PNG IDAT chunks must be contiguous");
       idats.push(data);
     } else if (type === "IEND") {
+      if (len !== 0 || end !== png.length) throw new Error("Invalid PNG IEND");
+      ended = true;
       break;
+    } else if (idats.length > 0) {
+      idatClosed = true;
     }
-    pos += 12 + len;
+    pos = end;
   }
-  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
-    throw new Error(`Unsupported screenshot PNG format (bitDepth=${bitDepth}, colorType=${colorType})`);
+
+  if (!ended || !idats.some((chunk) => chunk.length > 0)) {
+    throw new Error("Incomplete PNG: requires IDAT and IEND");
   }
-  const channels = colorType === 6 ? 4 : 3;
   const stride = width * channels;
-  const inflated = inflateSync(Buffer.concat(idats));
+  const decodedLength = (stride + 1) * height;
+  if (decodedLength > 64 * 1024 * 1024) throw new Error("Screenshot PNG exceeds decoded size limit");
+  const inflated = inflateSync(Buffer.concat(idats), { maxOutputLength: decodedLength });
+  if (inflated.length !== decodedLength) throw new Error("Invalid PNG scanline length");
   const pixels = new Uint8Array(width * height * channels);
   for (let y = 0; y < height; y++) {
     const srcRow = y * (stride + 1);
     const filter = inflated[srcRow]!;
+    if (filter > 4) throw new Error("Invalid PNG scanline filter");
     const dstRow = y * stride;
     for (let i = 0; i < stride; i++) {
       const raw = inflated[srcRow + 1 + i]!;
@@ -687,6 +739,24 @@ export const IN_PAGE_PROBE_RUNTIME_FN = `(() => {
     hasHook: Boolean(window.__PRESSMAKE__ && typeof window.__PRESSMAKE__.getSnapshot === "function"),
   };
 })()`;
+
+// Take the tick and event baseline in the trusted event's capture phase, before game input handlers.
+export const IN_PAGE_ARM_INPUT_DELIVERY_FN = `(() => {
+  window.__pmInputDelivery = null;
+  const record = (event) => {
+    if (!event.isTrusted) return;
+    window.removeEventListener("keydown", record, true);
+    window.removeEventListener("touchstart", record, true);
+    const snapshot = window.__PRESSMAKE__?.getSnapshot?.();
+    if (snapshot?.phase === "playing" && Array.isArray(snapshot.recentEvents)) {
+      window.__pmInputDelivery = { tick: snapshot.tick, recentEvents: [...snapshot.recentEvents] };
+    }
+  };
+  window.addEventListener("keydown", record, true);
+  window.addEventListener("touchstart", record, true);
+})()`;
+
+export const IN_PAGE_READ_INPUT_DELIVERY_FN = "window.__pmInputDelivery ?? null";
 
 export const IN_PAGE_INSTALL_RECORDER_FN = `(() => {
   if (window.__pmRecActive) return;

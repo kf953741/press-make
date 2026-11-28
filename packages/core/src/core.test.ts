@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -29,6 +30,7 @@ import {
   SandboxViolationError,
   TurnOrchestrator,
   adoptCandidateIntoSlot,
+  assertLocalNonNetworkRootAsync,
   createRestrictedWorkspaceOps,
   generateCandidateAsset,
   probeImageBytes,
@@ -269,6 +271,7 @@ function makeEvidence(
         name: "Boot clean",
         mandatory: true,
         passed: true,
+        screenshotPath: "frames/desktop.png",
       },
       {
         id: "restart",
@@ -279,7 +282,7 @@ function makeEvidence(
         ...(promotable ? {} : { message: "Health stayed at 0 after restart" }),
       },
     ],
-    contactSheetPaths: [],
+    contactSheetPaths: ["frames/desktop.png"],
     consoleErrors: [],
     waivedConsoleErrors: [],
     pageErrors: [],
@@ -287,6 +290,52 @@ function makeEvidence(
     createdAt: new Date().toISOString(),
   };
 }
+
+it.runIf(process.platform === "win32")("queries fixed drives with the built native helper and rechecks a changed SUBST mapping", async () => {
+  const exe = fileURLToPath(new URL("../dist/bin/pressmake-drive-type.exe", import.meta.url));
+  const systemRoot = process.env.SystemRoot || "C:\\Windows";
+  const probe = (root: string) => execFileSync(exe, [root], {
+    encoding: "utf8", env: { SystemRoot: systemRoot }, timeout: 5000, windowsHide: true,
+  });
+  expect(probe("C:\\")).toBe("3");
+  await expect(assertLocalNonNetworkRootAsync("C:\\PressMake")).resolves.toBe("C:\\PressMake");
+  const dType = probe("D:\\");
+  if (dType === "3") {
+    await expect(assertLocalNonNetworkRootAsync("D:\\PressMake")).resolves.toBe("D:\\PressMake");
+  } else if (dType === "0" || dType === "1") {
+    console.info(`Windows drive helper: D: unavailable (GetDriveTypeW=${dType}); C: fixed-drive check passed`);
+    await expect(assertLocalNonNetworkRootAsync("D:\\PressMake")).rejects.toThrow(/unable to verify/i);
+  } else {
+    throw new Error(`Unexpected D: drive type: ${dType}`);
+  }
+  expect(() => probe("C:\\invalid")).toThrow();
+
+  const unused = [..."ZYXWVUTSRQPONMLKJIHGFE"].find((letter) => /^[01]$/.test(probe(`${letter}:\\`)));
+  expect(unused).toBeDefined();
+  const volume = `${unused}:\\`;
+  await expect(assertLocalNonNetworkRootAsync(volume)).rejects.toThrow(/unable to verify/i);
+  await expect(assertLocalNonNetworkRootAsync("C:\\", { driveHelperPath: "pressmake-drive-type.exe" }))
+    .rejects.toThrow(/unable to verify/i);
+  await expect(assertLocalNonNetworkRootAsync("C:\\", { driveHelperPath: exe + ".missing" }))
+    .rejects.toThrow(/unable to verify/i);
+
+  const folder = await makeTempDir();
+  const subst = (arg: string) => execFileSync(path.join(systemRoot, "System32", "subst.exe"), [
+    `${unused}:`, arg,
+  ], { timeout: 5000, windowsHide: true });
+  try {
+    subst(folder);
+    try {
+      expect(probe(volume)).toBe("3");
+      await expect(assertLocalNonNetworkRootAsync(volume)).resolves.toBe(volume);
+    } finally {
+      subst("/D");
+    }
+    await expect(assertLocalNonNetworkRootAsync(volume)).rejects.toThrow(/unable to verify/i);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
 
 describe("@pressmake/core — hardened sandbox security & serialized edits", () => {
   let root: string;
@@ -301,6 +350,68 @@ describe("@pressmake/core — hardened sandbox security & serialized edits", () 
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
+  });
+
+  it("rejects non-DOS Windows paths before classifying any drive", async () => {
+    const { assertLocalNonNetworkRoot } = await import("./index.js");
+    for (const invalid of [
+      "\\\\server\\share", "//server/share", "\\\\?\\UNC\\server\\share",
+      "\\\\.\\pipe\\name", "\\\\?\\Volume{abc}\\file", "C:relative", "\\implicit-root",
+    ]) {
+      expect(() => assertLocalNonNetworkRoot(invalid, {
+        platform: "win32",
+        probeDriveType() { throw new Error("Drive probe must not run for this path"); },
+      })).toThrow(SandboxViolationError);
+    }
+  });
+
+  it("rejects SQLite ancestor junctions and CAS digest directories replaced after init", async () => {
+    const outside = path.join(root, "outside");
+    const junction = path.join(root, "junction");
+    await mkdir(outside);
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await symlink(outside, junction, linkType);
+    expect(() => new LocalLedger(path.join(junction, "nested", "ledger.sqlite")))
+      .toThrow(/symlink\/junction/i);
+
+    const store = new LocalCasStore(path.join(root, "cas"));
+    await store.init();
+    const workspace = path.join(root, "input");
+    await mkdir(workspace);
+    await writeFile(path.join(workspace, "index.html"), "<canvas></canvas>");
+    const { sourceRev } = await store.snapshotSource(workspace);
+    const artifact = await store.sealBuiltOutput({
+      rawOutDir: workspace, engineId: "phaser-2d", entry: "index.html",
+      servingProfile: "standard-static", durationMs: 0,
+    });
+    const source = path.join(store.sourcesDir, sourceRev);
+    const movedSource = path.join(outside, "source");
+    await rename(source, movedSource);
+    await symlink(movedSource, source, linkType);
+    await expect(store.verifySealedSource(sourceRev)).rejects.toThrow(/symlink\/junction/i);
+    await expect(store.readSourceFile(sourceRev, "index.html")).rejects.toThrow(/symlink\/junction/i);
+
+    const manifest = path.join(path.dirname(artifact.outDir), "manifest.json");
+    const movedManifest = path.join(outside, "artifact-manifest.json");
+    await rename(manifest, movedManifest);
+    let linkedManifest = false;
+    try {
+      await symlink(movedManifest, manifest, "file");
+      linkedManifest = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+      console.info("Skipped Windows CAS manifest file symlink: EPERM; digest and file-directory junctions are required");
+    }
+    if (linkedManifest) {
+      await expect(store.verifySealedArtifact(artifact.artifactDigestHex)).rejects.toThrow(/symlink\/junction/i);
+      await rm(manifest);
+    }
+    await rename(movedManifest, manifest);
+
+    const movedFiles = path.join(outside, "files");
+    await rename(artifact.outDir, movedFiles);
+    await symlink(movedFiles, artifact.outDir, linkType);
+    await expect(store.verifySealedArtifact(artifact.artifactDigestHex)).rejects.toThrow(/symlink\/junction/i);
   });
 
   it("blocks traversal, case-folded .GIT/.PressMake, Windows reserved names, UNC paths, internal symlink/junction aliases, and external links", async () => {
@@ -1062,10 +1173,10 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
               hookDetected: true, smokePromotionAuthorized: false, verificationLevel: "gameplay_verified", promotable: true,
               environments: [{ browserName: "chromium", browserVersion: "136", gpuBackend: "metal", renderMode: "hardware", webgl2Available: true, viewportId: "desktop", viewportWidth: 1280, viewportHeight: 720 }],
               assertions: [
-                { id: "boot", viewportId: "desktop", name: "Boot", mandatory: true, passed: true },
+                { id: "boot", viewportId: "desktop", name: "Boot", mandatory: true, passed: true, screenshotPath: "frames/desktop.png" },
                 { id: "restart", viewportId: "desktop", name: "Restart", mandatory: true, passed: true },
               ],
-              contactSheetPaths: [], consoleErrors: [], waivedConsoleErrors: [], pageErrors: [], durationMs: 10, createdAt: new Date().toISOString(),
+              contactSheetPaths: ["frames/desktop.png"], consoleErrors: [], waivedConsoleErrors: [], pageErrors: [], durationMs: 10, createdAt: new Date().toISOString(),
             };
           },
         };
@@ -1704,14 +1815,18 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     const outsideWal = path.join(tempRoot, "outside.wal");
     await fsMkdir(walSymDir, { recursive: true });
     await writeFile(outsideWal, "fake", "utf8");
-    try {
-      await fsSymlink(outsideWal, path.join(walSymDir, "ledger.sqlite-wal"), "file");
-      expect(() => new LocalLedger(path.join(walSymDir, "ledger.sqlite"))).toThrow(
-        /symlink\/junction/i,
-      );
-    } catch (err) {
-      // Non-admin Windows without Developer Mode may return EPERM on file symlinks; junction check above still ran!
-      if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      const sqlitePath = path.join(walSymDir, "ledger.sqlite");
+      const link = sqlitePath + suffix;
+      try {
+        await fsSymlink(outsideWal, link, "file");
+      } catch (err) {
+        if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+        console.info(`Skipped Windows file symlink ${suffix}: EPERM; directory junction coverage remains required`);
+        continue;
+      }
+      expect(() => new LocalLedger(sqlitePath)).toThrow(/symlink\/junction/i);
+      await rm(link);
     }
 
     // Stage 1.5 M0 (P1-5): Rollback MUST verify target artifact integrity (not only source) before flipping pointer!

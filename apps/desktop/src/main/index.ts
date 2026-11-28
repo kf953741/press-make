@@ -1,9 +1,10 @@
 import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BrowserWindow, app, protocol, session } from "electron";
-import type { BuiltArtifact, PlaytestProfile } from "@pressmake/protocol";
+import { BrowserWindow, app, protocol, session, type Session } from "electron";
+import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
   extractZipEntries,
@@ -11,7 +12,7 @@ import {
   type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
-import { decodeStandardPngRgba } from "@pressmake/playtest/kernel";
+import { decodeStandardPngRgba, startSealedArtifactServer } from "@pressmake/playtest/kernel";
 import type { TurnExecutionResult } from "@pressmake/core";
 import {
   IPC_CHANNELS,
@@ -118,9 +119,28 @@ let mainWindow: BrowserWindow | null = null;
 let workerBridge: StudioWorkerBridge | null = null;
 let ipcController: DesktopIpcController | null = null;
 
-function registerWorkbenchProtocol(rendererDir: string): void {
+function lockWorkbenchSession(
+  workbench: Session,
+  getActivePreviewOrigin: () => string | null,
+  onBlocked?: (url: string) => void,
+): void {
+  workbench.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  workbench.setPermissionCheckHandler(() => false);
+  workbench.webRequest.onBeforeRequest(({ url }, callback) => {
+    let allowed = isTrustedWorkbenchUrl(url) ||
+      url.startsWith("devtools://") || url.startsWith("data:") || url.startsWith("blob:");
+    if (!allowed) {
+      const previewOrigin = getActivePreviewOrigin();
+      allowed = previewOrigin !== null && URL.parse(url)?.origin === previewOrigin;
+    }
+    if (!allowed) onBlocked?.(url);
+    callback({ cancel: !allowed });
+  });
+}
+
+function registerWorkbenchProtocol(workbench: Session, rendererDir: string): void {
   const canonicalRendererDir = path.resolve(rendererDir);
-  protocol.handle(WORKBENCH_SCHEME, async (request) => {
+  workbench.protocol.handle(WORKBENCH_SCHEME, async (request) => {
     try {
       const url = new URL(request.url);
       if (url.hostname !== WORKBENCH_HOST || request.method !== "GET") {
@@ -161,6 +181,7 @@ function registerWorkbenchProtocol(rendererDir: string): void {
 }
 
 function createWorkbenchWindow(params: {
+  session: Session;
   preloadPath: string;
   showWindow: boolean;
   getAllowedPreviewOrigin: () => string | null;
@@ -193,6 +214,7 @@ function createWorkbenchWindow(params: {
     ...platformChrome,
     webPreferences: {
       preload: params.preloadPath,
+      session: params.session,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
@@ -232,6 +254,103 @@ function createWorkbenchWindow(params: {
   return win;
 }
 
+async function checkRealServiceWorkerRegistration(artifact: BuiltArtifact): Promise<{
+  rejected: boolean;
+  serverBlocked: boolean;
+}> {
+  const server = await startSealedArtifactServer(artifact, { mode: "playtest" });
+  let win: BrowserWindow | undefined;
+  try {
+    const script = await fetch(`${server.baseUrl}/sw.js`);
+    if (!script.ok) throw new Error(`Same-origin smoke worker script returned ${script.status}`);
+    await script.arrayBuffer();
+
+    win = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        session: session.fromPartition("pm-smoke-service-worker", { cache: false }),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    await win.loadURL(`${server.baseUrl}/sw-probe.html`);
+    const rejected = await win.webContents.executeJavaScript(`(async () => {
+      if (!navigator.serviceWorker) return false;
+      return Promise.race([
+        navigator.serviceWorker.register("/sw.js").then(() => false, () => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+      ]);
+    })()`) as boolean;
+    return {
+      rejected,
+      serverBlocked: server.getBlockedEgress().includes("Blocked ServiceWorker script fetch: /sw.js"),
+    };
+  } finally {
+    if (win && !win.isDestroyed()) win.destroy();
+    await server.close();
+  }
+}
+
+async function probeWorkbenchSessionEgress(
+  workbench: Session,
+  preview: PreviewSessionInfo,
+  trapOrigin: string,
+): Promise<string[]> {
+  const workbenchPage = `${WORKBENCH_ORIGIN}/index.html?egress-smoke=1`;
+  const previewPage = `${preview.baseUrl}/?seed=${preview.seed}&scene=${encodeURIComponent(preview.sceneId)}&egress-smoke=1`;
+  const targets = [`${trapOrigin}/workbench-session`, `${trapOrigin}/preview-session`];
+  const win = new BrowserWindow({
+    show: false,
+    webPreferences: { session: workbench, sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  try {
+    // Permit these two test documents to attempt the fetch past CSP. They still use
+    // the production Workbench session and its unmodified onBeforeRequest guard.
+    workbench.webRequest.onHeadersReceived((details, callback) => {
+      const headers = details.responseHeaders;
+      if (details.webContentsId !== win.webContents.id ||
+          (details.url !== workbenchPage && details.url !== previewPage) || !headers) {
+        callback({});
+        return;
+      }
+      const responseHeaders = { ...headers };
+      for (const [name, values] of Object.entries(responseHeaders)) {
+        if (name.toLowerCase() === "content-security-policy") {
+          responseHeaders[name] = values.map((value) =>
+            value.replace(/connect-src[^;]*/, `connect-src ${trapOrigin}`),
+          );
+        }
+      }
+      callback({ responseHeaders });
+    });
+
+    await win.loadURL(workbenchPage);
+    await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+      const frame = document.getElementById("stage-frame");
+      if (!frame) return reject(new Error("Missing preview frame"));
+      const timer = setTimeout(() => reject(new Error("Egress probe preview load timeout")), 10000);
+      frame.onload = () => { clearTimeout(timer); resolve(true); };
+      frame.src = ${JSON.stringify(previewPage)};
+    })`);
+    const frame = win.webContents.mainFrame.frames.find((child) => child.url === previewPage);
+    if (!frame) throw new Error("Egress probe preview frame did not load");
+
+    const fetchProbe = (url: string) => `fetch(${JSON.stringify(url)}, {
+      mode: "no-cors", signal: AbortSignal.timeout(3000)
+    }).then(() => false, () => true)`;
+    const [workbenchRejected, previewRejected] = await Promise.all([
+      win.webContents.executeJavaScript(fetchProbe(targets[0]!)),
+      frame.executeJavaScript(fetchProbe(targets[1]!)),
+    ]);
+    if (!workbenchRejected || !previewRejected) throw new Error("Workbench session egress probe escaped");
+    return targets;
+  } finally {
+    workbench.webRequest.onHeadersReceived(null);
+    if (!win.isDestroyed()) win.destroy();
+  }
+}
+
 async function runPackagedSmokeVerification(params: {
   win: BrowserWindow;
   worker: StudioWorkerBridge;
@@ -240,8 +359,10 @@ async function runPackagedSmokeVerification(params: {
   isPackaged: boolean;
   playtest: ElectronPlaytestRunner;
   preloadPath: string;
-  engineOptions: ReturnType<typeof resolveDesktopRuntimePaths>["engineOptions"];
+  rendererDir: string;
+  driveHelperPath?: string;
   managedProjectsRoot: string;
+  blockedWorkbenchRequests: ReadonlySet<string>;
 }): Promise<void> {
   const outPath = process.env.PRESSMAKE_SMOKE_OUT;
   const smokeTempRoot = path.join(os.tmpdir(), `pressmake-desktop-smoke-${Date.now().toString(36)}`);
@@ -270,8 +391,8 @@ async function runPackagedSmokeVerification(params: {
     const envAudit = await params.worker.call<WorkerEnvAudit>("auditEnvironment");
     record(
       "worker_env_and_sqlite",
-      !envAudit.hasLeakedVars && envAudit.sqliteNativeWorking,
-      `leaked=${JSON.stringify(envAudit.leakedKeys)}, sqlite=${envAudit.sqliteNativeWorking}, node=${envAudit.nodeVersion}`,
+      !envAudit.hasLeakedVars && envAudit.sqliteNativeWorking && envAudit.sqliteDiskJournalMode === "wal",
+      `leaked=${JSON.stringify(envAudit.leakedKeys)}, sqlite=${envAudit.sqliteNativeWorking}, diskJournalMode=${envAudit.sqliteDiskJournalMode}, node=${envAudit.nodeVersion}`,
     );
 
     // 2. Real Electron OS renderer sandbox verification via app.getAppMetrics()
@@ -304,6 +425,15 @@ async function runPackagedSmokeVerification(params: {
     const createdSnap = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: "Smoke Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
+    const projectDb = new DatabaseSync(path.join(createdSnap.workspaceDir, ".pressmake", "ledger.sqlite"), {
+      readOnly: true,
+    });
+    let projectJournalMode;
+    try {
+      projectJournalMode = projectDb.prepare("PRAGMA journal_mode").get()?.journal_mode;
+    } finally {
+      projectDb.close();
+    }
     const v1Res = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.ensureV1Bootstrapped({ projectId: ${JSON.stringify(createdSnap.project.projectId)} })`,
     )) as TurnExecutionResult;
@@ -312,8 +442,9 @@ async function runPackagedSmokeVerification(params: {
     )) as StudioProjectSnapshot;
     record(
       "zero_key_v1_electron_playtest",
-      Boolean(v1Res.committed && v1Res.revision?.revision === 1 && stateAfterV1.pointers.previewRev === 1),
-      `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, err=${v1Res.errorMessage ?? "none"}, consoleErrors=${JSON.stringify(v1Res.evidence?.consoleErrors ?? [])}`,
+      Boolean(v1Res.committed && v1Res.revision?.revision === 1 &&
+        stateAfterV1.pointers.previewRev === 1 && projectJournalMode === "wal"),
+      `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, projectJournalMode=${projectJournalMode}, err=${v1Res.errorMessage ?? "none"}, assertions=${JSON.stringify(v1Res.evidence?.assertions.filter((a) => !a.passed) ?? [])}`,
     );
 
     // 5. Desktop preview server (`frame-ancestors pressmake://workbench`) + real cross-origin iframe mount + subframe IPC isolation!
@@ -465,10 +596,6 @@ async function runPackagedSmokeVerification(params: {
       try {
         const pngBuf = Buffer.from(frame.dataUrl.slice("data:image/png;base64,".length), "base64");
         const decoded = decodeStandardPngRgba(pngBuf);
-        if (decoded.width <= 0 || decoded.height <= 0 || decoded.pixels.byteLength === 0) {
-          allFramesDecoded = false;
-          break;
-        }
         decodedDims.push(`${frame.name}:${decoded.width}x${decoded.height}`);
       } catch {
         allFramesDecoded = false;
@@ -499,39 +626,28 @@ async function runPackagedSmokeVerification(params: {
     try {
       const badOutDir = path.join(smokeTempRoot, "bad-egress-out");
       await mkdir(path.join(badOutDir, "assets"), { recursive: true });
-      const htmlBuf = Buffer.from(
-        `<!doctype html><html><body><canvas width="320" height="240"></canvas><script src="./assets/main.js"></script></body></html>`,
-        "utf8",
-      );
-      const jsBuf = Buffer.from(
-        `fetch("http://127.0.0.1:${trapPort}/leak").catch(() => {});\n` +
+      const badFiles = {
+        "index.html": `<!doctype html><html><body><canvas width="320" height="240"></canvas><script src="./assets/main.js"></script></body></html>`,
+        "assets/main.js":
+          `fetch("http://127.0.0.1:${trapPort}/leak").catch(() => {});\n` +
           `try { new WebSocket("ws://127.0.0.1:${trapPort}/ws"); } catch {}\n` +
           `try { new RTCPeerConnection(); } catch {}\n` +
           `try { navigator.serviceWorker?.register("/sw.js")?.catch(() => {}); } catch {}\n`,
-        "utf8",
-      );
-      await writeFile(path.join(badOutDir, "index.html"), htmlBuf);
-      await writeFile(path.join(badOutDir, "assets", "main.js"), jsBuf);
+        "sw-probe.html": "<!doctype html><title>Service Worker smoke probe</title>",
+        "sw.js": 'self.addEventListener("install", () => self.skipWaiting());',
+      };
+      const files = await Promise.all(Object.entries(badFiles).map(async ([file, content]) => {
+        const bytes = Buffer.from(content, "utf8");
+        await writeFile(path.join(badOutDir, file), bytes);
+        return { path: file, bytes: bytes.length, sha256Hex: sha256Hex(bytes), contentType: inferArtifactContentType(file) };
+      }));
       const hashed = normalizeAndHashManifest({
         schemaVersion: 1,
         engineId: "phaser-2d",
         entry: "index.html",
         servingProfile: "standard-static",
-        files: [
-          {
-            path: "index.html",
-            bytes: htmlBuf.byteLength,
-            sha256Hex: sha256Hex(htmlBuf),
-            contentType: "text/html; charset=utf-8",
-          },
-          {
-            path: "assets/main.js",
-            bytes: jsBuf.byteLength,
-            sha256Hex: sha256Hex(jsBuf),
-            contentType: "text/javascript; charset=utf-8",
-          },
-        ],
-        totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+        files,
+        totalBytes: files.reduce((sum, file) => sum + file.bytes, 0),
       });
       const badBuilt: BuiltArtifact = {
         manifest: hashed.canonicalManifest,
@@ -565,6 +681,21 @@ async function runPackagedSmokeVerification(params: {
         "electron_playtest_blocks_external_http_ws_webrtc_sw",
         !badEv.promotable && trapHits === 0 && sawRtcBlock && sawSwBlock,
         `promotable=${badEv.promotable}, trapHits=${trapHits}, rtcBlocked=${sawRtcBlock}, swBlocked=${sawSwBlock}, consoleErrors=${badEv.consoleErrors.length}`,
+      );
+      const swProbe = await checkRealServiceWorkerRegistration(badBuilt);
+      record(
+        "real_same_origin_service_worker_blocked",
+        swProbe.rejected && swProbe.serverBlocked,
+        `registerRejected=${swProbe.rejected}, scriptRequestBlockedByServer=${swProbe.serverBlocked}`,
+      );
+
+      const trapOrigin = `http://127.0.0.1:${trapPort}`;
+      const guardTargets = await probeWorkbenchSessionEgress(params.win.webContents.session, preview, trapOrigin);
+      const guardBlocked = guardTargets.every((target) => params.blockedWorkbenchRequests.has(target));
+      record(
+        "workbench_and_preview_session_egress_blocked",
+        guardBlocked && trapHits === 0,
+        `sessionBlocked=${guardTargets.filter((url) => params.blockedWorkbenchRequests.has(url)).length}/${guardTargets.length}, trapHits=${trapHits}`,
       );
     } finally {
       await new Promise<void>((resolve) => trapServer.close(() => resolve()));
@@ -688,11 +819,15 @@ async function runPackagedSmokeVerification(params: {
     await new Promise<void>((resolve) => subframeServer.listen(0, "127.0.0.1", resolve));
     const sfAddr = subframeServer.address();
     const sfPort = typeof sfAddr === "object" && sfAddr ? sfAddr.port : 0;
+    const subframeSession = session.fromPartition("pm-smoke-subframe", { cache: false });
+    lockWorkbenchSession(subframeSession, () => `http://127.0.0.1:${sfPort}`);
+    registerWorkbenchProtocol(subframeSession, params.rendererDir);
     const subframeWin = new BrowserWindow({
       show: false,
       width: 640,
       height: 480,
       webPreferences: {
+        session: subframeSession,
         preload: params.preloadPath,
         sandbox: true,
         contextIsolation: true,
@@ -706,6 +841,7 @@ async function runPackagedSmokeVerification(params: {
       secretStore: params.secretStore,
       managedProjectsRoot: params.managedProjectsRoot,
       isPackaged: params.isPackaged,
+      ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
     });
     try {
       await subframeWin.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
@@ -783,15 +919,19 @@ async function runPackagedSmokeVerification(params: {
 async function bootstrapDesktopApp(): Promise<void> {
   const paths = resolveDesktopRuntimePaths({ moduleUrl: import.meta.url });
 
-  // Deny all browser permissions globally on defaultSession
-  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
-
-  registerWorkbenchProtocol(paths.rendererDir);
+  const workbench = session.fromPartition("pressmake-workbench", { cache: false });
+  const blockedWorkbenchRequests = new Set<string>();
+  lockWorkbenchSession(
+    workbench,
+    () => ipcController?.getActivePreviewOrigin() ?? null,
+    IS_SMOKE_TEST ? (url) => { blockedWorkbenchRequests.add(url); } : undefined,
+  );
+  registerWorkbenchProtocol(workbench, paths.rendererDir);
 
   const playtest = new ElectronPlaytestRunner();
   const worker = new StudioWorkerBridge({
     workerEntryPath: paths.workerEntryPath,
+    ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
     engineOptions: paths.engineOptions,
     playtest,
   });
@@ -804,6 +944,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     : path.join(app.getPath("documents"), "PressMakeProjects");
 
   const win = createWorkbenchWindow({
+    session: workbench,
     preloadPath: paths.preloadPath,
     showWindow: !IS_SMOKE_TEST,
     getAllowedPreviewOrigin: () => ipcController?.getActivePreviewOrigin() ?? null,
@@ -816,6 +957,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     secretStore,
     managedProjectsRoot,
     isPackaged: paths.isPackaged,
+    ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
   });
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
@@ -829,8 +971,10 @@ async function bootstrapDesktopApp(): Promise<void> {
       isPackaged: paths.isPackaged,
       playtest,
       preloadPath: paths.preloadPath,
-      engineOptions: paths.engineOptions,
+      rendererDir: paths.rendererDir,
+      ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
       managedProjectsRoot,
+      blockedWorkbenchRequests,
     });
     await worker.stop();
     app.exit(process.exitCode ? 1 : 0);

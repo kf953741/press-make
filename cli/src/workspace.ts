@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, rm, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,7 +8,14 @@ import {
   type ProjectMeta,
   type SessionSnapshot,
 } from "@pressmake/protocol";
-import { LocalCasStore, LocalLedger, TurnOrchestrator } from "@pressmake/core";
+import {
+  LocalCasStore,
+  LocalLedger,
+  TurnOrchestrator,
+  assertLocalNonNetworkRoot,
+  assertLocalNonNetworkRootAsync,
+  assertNoSymlinkPath,
+} from "@pressmake/core";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
 
@@ -24,39 +31,15 @@ export interface LocalProjectContext {
 
 const META_DIR_NAME = ".pressmake";
 const PROJECT_JSON = "project.json";
-const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
-
-async function assertNoSymlinkAncestorsForInit(targetPath: string): Promise<void> {
-  let cur = path.resolve(targetPath);
-  while (true) {
-    try {
-      const st = await lstat(cur);
-      if (st.isSymbolicLink()) {
-        if (!(process.platform === "darwin" && DARWIN_SYSTEM_ROOT_LINKS.has(cur))) {
-          throw new Error(`Symlink ancestor forbidden for target path: ${cur}`);
-        }
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return;
-    cur = parent;
-  }
-}
 
 export async function initLocalProject(params: {
   targetDir: string;
   name: string;
   skeletonId?: string;
 }): Promise<{ project: ProjectMeta; workspaceDir: string }> {
-  const workspaceDir = path.resolve(params.targetDir);
+  const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir);
+  await assertNoSymlinkPath(workspaceDir, { leaf: "directory", allowMissing: true });
   const metaDir = path.join(workspaceDir, META_DIR_NAME);
-
-  // P0-7: Check ALL existing ancestors for symlinks BEFORE creating or touching anything!
-  await assertNoSymlinkAncestorsForInit(workspaceDir);
 
   let createdWorkspaceDir = false;
   try {
@@ -184,8 +167,11 @@ export async function initLocalProject(params: {
       await fh.close();
     }
 
-    const ledger = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
-    const store = new LocalCasStore(path.join(metaDir, "cas"));
+    const canonicalWorkspaceDir = await realpath(workspaceDir);
+    assertLocalNonNetworkRoot(canonicalWorkspaceDir);
+    const canonicalMetaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
+    const ledger = new LocalLedger(path.join(canonicalMetaDir, "ledger.sqlite"));
+    const store = new LocalCasStore(path.join(canonicalMetaDir, "cas"));
     try {
       await store.init();
       const policy = {
@@ -221,53 +207,63 @@ export async function openLocalProject(
   targetDir: string,
   opts?: { recoverOnOpen?: boolean },
 ): Promise<LocalProjectContext> {
-  const workspaceDir = path.resolve(targetDir);
+  const requestedDir = await assertLocalNonNetworkRootAsync(targetDir);
+  await assertNoSymlinkPath(requestedDir, { leaf: "directory" });
+  const workspaceDir = await realpath(requestedDir);
+  assertLocalNonNetworkRoot(workspaceDir);
   const metaDir = path.join(workspaceDir, META_DIR_NAME);
-  const raw = await readFile(path.join(metaDir, PROJECT_JSON), "utf8");
+  const projectJson = path.join(metaDir, PROJECT_JSON);
+  await assertNoSymlinkPath(projectJson, { leaf: "file" });
+  const raw = await readFile(projectJson, "utf8");
   const project = JSON.parse(raw) as ProjectMeta;
 
   const ledger = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
-  const store = new LocalCasStore(path.join(metaDir, "cas"));
-  await store.init();
+  try {
+    const store = new LocalCasStore(path.join(metaDir, "cas"));
+    await store.init();
 
-  const engine = new Phaser2DEngineAdapter();
-  const playtest = new PlaywrightPlaytestRunner();
+    const engine = new Phaser2DEngineAdapter();
+    const playtest = new PlaywrightPlaytestRunner();
 
-  // P1-1: Unified crash recovery on cold CLI process open (fences dead worker & reconciles pending sync!)
-  if (opts?.recoverOnOpen !== false) {
-    const sync = ledger.getProjectSyncState(project.projectId);
-    if (
-      sync &&
-      (sync.activeAttemptId !== null ||
-        sync.pendingSyncSourceRev !== null ||
-        sync.syncedCasVersion < sync.casVersion)
-    ) {
-      const existingSnap =
-        sync.previewRev !== null
-          ? (ledger.getSessionSnapshot(project.projectId, sync.previewRev) ?? undefined)
-          : undefined;
-      const recoveryOrch = new TurnOrchestrator({
-        project,
-        workspaceDir,
-        ledger,
-        store,
-        engine,
-        session: createPreservingCliSession(existingSnap),
-        playtest,
-      });
-      await recoveryOrch.recoverAfterProcessRestart();
+    // P1-1: Unified crash recovery on cold CLI process open (fences dead worker & reconciles pending sync!)
+    if (opts?.recoverOnOpen !== false) {
+      const sync = ledger.getProjectSyncState(project.projectId);
+      if (
+        sync &&
+        (sync.activeAttemptId !== null ||
+          sync.pendingSyncSourceRev !== null ||
+          sync.syncedCasVersion < sync.casVersion)
+      ) {
+        const existingSnap =
+          sync.previewRev !== null
+            ? (ledger.getSessionSnapshot(project.projectId, sync.previewRev) ?? undefined)
+            : undefined;
+        const recoveryOrch = new TurnOrchestrator({
+          project,
+          workspaceDir,
+          ledger,
+          store,
+          engine,
+          session: createPreservingCliSession(existingSnap),
+          playtest,
+        });
+        await recoveryOrch.recoverAfterProcessRestart();
+      }
     }
-  }
 
-  return {
-    workspaceDir,
-    metaDir,
-    project,
-    ledger,
-    store,
-    engine,
-    playtest,
-  };
+    return {
+      workspaceDir,
+      metaDir,
+      project,
+      ledger,
+      store,
+      engine,
+      playtest,
+    };
+  } catch (err) {
+    ledger.close();
+    throw err;
+  }
 }
 
 /**

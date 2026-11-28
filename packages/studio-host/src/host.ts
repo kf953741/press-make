@@ -1,4 +1,4 @@
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
@@ -15,6 +15,7 @@ import {
 } from "@pressmake/protocol";
 import {
   TurnOrchestrator,
+  assertNoSymlinkPath,
   importLocalCandidateAsset,
   isProcessAlive,
   type PlaytestExecutor,
@@ -75,6 +76,7 @@ export interface ActiveTurnState {
 }
 
 export interface PreviewSessionInfo {
+  projectSessionId: string;
   baseUrl: string;
   origin: string;
   revision: number | null;
@@ -88,6 +90,7 @@ export interface PreviewSessionInfo {
 }
 
 export interface StudioProjectSnapshot {
+  projectSessionId: string;
   project: ProjectMeta;
   workspaceDir: string;
   pointers: ProjectPointers;
@@ -107,6 +110,7 @@ export interface StudioProjectSnapshot {
 export interface SequencedStudioEvent {
   seq: number;
   projectId: string | null;
+  projectSessionId: string | null;
   attemptId?: string;
   timestamp: string;
   event:
@@ -130,7 +134,17 @@ export interface StudioHostOptions {
   /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
   prebuiltSampleArtifact?: BuiltArtifact;
   engineOptions?: Phaser2DEngineOptions;
+  driveHelperPath?: string;
   secretStore?: SecretStore;
+}
+
+type OpenProjectSession = OpenedStudioProject & { projectSessionId: string };
+
+interface PendingProjectWrite {
+  ctx: OpenProjectSession;
+  turnToken: string | undefined;
+  abortController: AbortController;
+  settledPromise: Promise<TurnExecutionResult>;
 }
 
 const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -149,11 +163,13 @@ const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
   private readonly secretStore: SecretStore;
+  private readonly driveHelperPath?: string;
   private readonly engineOptions?: Phaser2DEngineOptions;
   private readonly prebuiltSampleArtifact?: BuiltArtifact;
 
-  private activeProject: OpenedStudioProject | null = null;
-  private readonly closingProjects = new WeakSet<OpenedStudioProject>();
+  private activeProject: OpenProjectSession | null = null;
+  private readonly pendingWrites = new Set<PendingProjectWrite>();
+  private readonly closingProjects = new WeakSet<OpenProjectSession>();
   private activePreview: {
     server: SealedArtifactServer;
     info: PreviewSessionInfo;
@@ -176,6 +192,7 @@ export class StudioHost {
     this.playtest = options.playtest;
     this.secretStore = options.secretStore ?? new InMemorySecretStore();
     if (options.engineOptions) this.engineOptions = options.engineOptions;
+    if (options.driveHelperPath) this.driveHelperPath = options.driveHelperPath;
     if (options.prebuiltSampleArtifact) {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
     }
@@ -209,15 +226,22 @@ export class StudioHost {
     }
   }
 
-  private assertMatchingProjectId(ctx: OpenedStudioProject, requestedProjectId: string): void {
+  private assertMatchingProjectId(
+    ctx: OpenProjectSession,
+    requestedProjectId: string,
+    requestedSessionId?: string,
+  ): void {
     if (!requestedProjectId || requestedProjectId !== ctx.project.projectId) {
       throw new Error(
         `Project handle mismatch: requested "${requestedProjectId}", active project is "${ctx.project.projectId}"`,
       );
     }
+    if (requestedSessionId !== undefined && requestedSessionId !== ctx.projectSessionId) {
+      throw new Error(`Project session has changed for "${requestedProjectId}"`);
+    }
   }
 
-  private assertNotClosing(ctx: OpenedStudioProject): void {
+  private assertNotClosing(ctx: OpenProjectSession): void {
     if (this.activeProject !== ctx || this.closingProjects.has(ctx)) {
       throw new Error(
         `Project "${ctx.project.projectId}" is closing or switching; cannot start a new operation`,
@@ -243,6 +267,7 @@ export class StudioHost {
     const wrapped: SequencedStudioEvent = {
       seq: ++this.eventSeq,
       projectId: this.activeProject?.project.projectId ?? null,
+      projectSessionId: this.activeProject?.projectSessionId ?? null,
       ...(attemptId ? { attemptId } : {}),
       timestamp: new Date().toISOString(),
       event,
@@ -257,14 +282,14 @@ export class StudioHost {
     return wrapped;
   }
 
-  private requireProject(): OpenedStudioProject {
+  private requireProject(): OpenProjectSession {
     if (!this.activeProject) {
       throw new Error("No active Press Make project is open");
     }
     return this.activeProject;
   }
 
-  private computeBootstrapState(ctx: OpenedStudioProject): BootstrapState {
+  private computeBootstrapState(ctx: OpenProjectSession): BootstrapState {
     if (ctx.needsRepair) return "needs_repair";
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) return "needs_repair";
@@ -275,7 +300,7 @@ export class StudioHost {
     return "uninitialized";
   }
 
-  private refreshBusyFlag(ctx: OpenedStudioProject): boolean {
+  private refreshBusyFlag(ctx: OpenProjectSession): boolean {
     const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
     if (!sync || sync.activeAttemptId === null) {
       ctx.busyByOtherProcess = false;
@@ -325,6 +350,7 @@ export class StudioHost {
         name: req.name,
         skeletonId: req.skeletonId,
         playtestSuiteVersion: this.playtest.suiteVersion,
+        ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
         ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
       });
 
@@ -350,9 +376,10 @@ export class StudioHost {
     const opened = await openStudioProject({
       projectDir: req.projectDir,
       playtest: this.playtest,
+      ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
       ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
     });
-    this.activeProject = opened;
+    this.activeProject = { ...opened, projectSessionId: randomUUID() };
 
     const projRow = opened.ledger.getProject(opened.project.projectId);
     if (
@@ -387,38 +414,53 @@ export class StudioHost {
   }
 
   private async closeProjectUnlocked(): Promise<void> {
-    if (this.activeProject) {
-      this.closingProjects.add(this.activeProject);
-    }
-    const drainActiveWork = async () => {
-      while (this.activeTurnCtx || this.bootstrapPromise) {
-        if (this.activeTurnCtx) {
-          const active = this.activeTurnCtx;
-          await this.cancelActiveTurn().catch(() => {});
-          // CRITICAL: Even when SQLite already committed (already_committed_syncing), we MUST await
-          // `settledPromise` so post-commit workspace sync completes and releases the SQLite lease
-          // BEFORE closing `ledger`!
-          await active.settledPromise.catch(() => {});
-        }
-        if (this.bootstrapPromise) {
-          await this.bootstrapPromise.catch(() => {});
-          this.bootstrapPromise = null;
+    const ctx = this.activeProject;
+    if (ctx) {
+      this.closingProjects.add(ctx);
+      const active = this.activeTurnCtx;
+      const pending = [...this.pendingWrites].filter((write) => write.ctx === ctx);
+      for (const write of pending) {
+        if (active?.abortController !== write.abortController || !active.state.sqlCommitted) {
+          write.abortController.abort();
         }
       }
-    };
+      // A SQL-committed turn still holds the lease until workspace sync completes.
+      await Promise.allSettled([
+        ...pending.map((write) => write.settledPromise),
+        ...(active ? [active.settledPromise] : []),
+        ...(this.bootstrapPromise ? [this.bootstrapPromise] : []),
+      ]);
+    }
 
-    await drainActiveWork();
     await this.stopPreview();
-    await drainActiveWork();
-
-    if (this.activeProject) {
+    if (ctx) {
       try {
-        this.activeProject.ledger.close();
-      } catch {
-        // ignore double-close
+        ctx.ledger.close();
+      } finally {
+        this.activeProject = null;
       }
-      this.activeProject = null;
     }
+  }
+
+  private trackProjectWrite(
+    ctx: OpenProjectSession,
+    turnToken: string | undefined,
+    run: (controller: AbortController) => Promise<TurnExecutionResult>,
+  ): Promise<TurnExecutionResult> {
+    this.assertNotClosing(ctx);
+    if (turnToken && [...this.pendingWrites].some((write) => write.turnToken === turnToken)) {
+      throw new Error(`Turn token "${turnToken}" is already active`);
+    }
+    const abortController = new AbortController();
+    // Register the operation before running any I/O or emitting any turn events.
+    const settledPromise = Promise.resolve().then(() => {
+      abortController.signal.throwIfAborted();
+      this.assertNotClosing(ctx);
+      return run(abortController);
+    }).finally(() => this.pendingWrites.delete(write));
+    const write = { ctx, turnToken, abortController, settledPromise };
+    this.pendingWrites.add(write);
+    return settledPromise;
   }
 
   /**
@@ -432,7 +474,7 @@ export class StudioHost {
     const req = EnsureV1BootstrappedRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    this.assertMatchingProjectId(ctx, req.projectId);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     if (ctx.needsRepair) {
       throw new Error(`Cannot bootstrap v1: project needs repair (${ctx.repairReason ?? "unknown"})`);
     }
@@ -445,10 +487,12 @@ export class StudioHost {
       return this.bootstrapPromise;
     }
 
-    const promise = this.runOrchestratedTurn({
+    const turnToken = turnOpts?.turnToken;
+    const promise = this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "create",
-      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
+      turnToken,
+      abortController,
       command: {
         commandId: `studio-bootstrap-v1-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -460,7 +504,7 @@ export class StudioHost {
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
       },
-    }).finally(() => {
+    })).finally(() => {
       if (this.bootstrapPromise === promise) {
         this.bootstrapPromise = null;
       }
@@ -472,6 +516,7 @@ export class StudioHost {
 
   async getProjectState(): Promise<StudioProjectSnapshot> {
     const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
     const busyByOtherProcess = this.refreshBusyFlag(ctx);
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
@@ -480,10 +525,12 @@ export class StudioHost {
     }
     const revisions = ctx.ledger.listRevisions(ctx.project.projectId);
     const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+    this.assertNotClosing(ctx);
     const bootstrapState = this.computeBootstrapState(ctx);
 
     const { pointers, ...projectMeta } = proj;
     return {
+      projectSessionId: ctx.projectSessionId,
       project: projectMeta,
       workspaceDir: ctx.canonicalWorkspaceDir,
       pointers,
@@ -502,7 +549,7 @@ export class StudioHost {
   }
 
   private async loadVerifiedBuiltArtifact(
-    ctx: OpenedStudioProject,
+    ctx: OpenProjectSession,
     rev: RevisionRecord,
   ): Promise<BuiltArtifact> {
     const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
@@ -518,11 +565,12 @@ export class StudioHost {
 
   async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {
     const req = StartPreviewRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const myGen = ++this.previewGeneration;
     return this.withPreviewLock(async () => {
-      const ctx = this.requireProject();
       this.assertNotClosing(ctx);
-      this.assertMatchingProjectId(ctx, req.projectId);
       const proj = ctx.ledger.getProject(ctx.project.projectId);
       if (!proj) throw new Error("Project missing from ledger");
 
@@ -545,7 +593,9 @@ export class StudioHost {
         );
       }
 
+      this.assertNotClosing(ctx);
       await this.stopPreviewUnlocked();
+      this.assertNotClosing(ctx);
 
       const server = await startSealedArtifactServer(artifact, {
         mode: "desktop-preview",
@@ -554,13 +604,14 @@ export class StudioHost {
 
       // If another startPreview / stopPreview / closeProject superseded us while starting,
       // immediately close the server so zero leaked HTTP sockets ever remain open!
-      if (myGen !== this.previewGeneration || this.activeProject !== ctx) {
+      if (myGen !== this.previewGeneration || this.activeProject !== ctx || this.closingProjects.has(ctx)) {
         await server.close().catch(() => {});
         throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
       }
 
       const profile = ctx.engine.playtestProfile(ctx.project);
       const info: PreviewSessionInfo = {
+        projectSessionId: ctx.projectSessionId,
         baseUrl: server.baseUrl,
         origin: new URL(server.baseUrl).origin,
         revision: targetRevNum,
@@ -596,17 +647,19 @@ export class StudioHost {
     const req = SubmitTuningSaveRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    this.assertMatchingProjectId(ctx, req.projectId);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before saving changes: ${ctx.repairReason ?? "unknown"}`);
     }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    return this.runOrchestratedTurn({
+    const turnToken = turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "tune_apply",
-      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
+      turnToken,
+      abortController,
       command: {
         commandId: `studio-tune-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -618,7 +671,7 @@ export class StudioHost {
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
       },
-    });
+    }));
   }
 
   async submitRollback(
@@ -628,17 +681,19 @@ export class StudioHost {
     const req = SubmitRollbackRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    this.assertMatchingProjectId(ctx, req.projectId);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before rollback: ${ctx.repairReason ?? "unknown"}`);
     }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    return this.runOrchestratedTurn({
+    const turnToken = turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "rollback",
-      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
+      turnToken,
+      abortController,
       command: {
         commandId: `studio-rb-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
@@ -650,7 +705,7 @@ export class StudioHost {
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       },
-    });
+    }));
   }
 
   async importAndAdoptLocalAsset(
@@ -660,52 +715,59 @@ export class StudioHost {
     const req = ImportLocalAssetRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    this.assertMatchingProjectId(ctx, req.projectId);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
     }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    const absSrc = path.resolve(req.sourceFilePath);
-    const st = await stat(absSrc);
-    if (!st.isFile()) {
-      throw new Error(`Selected asset path is not a regular file: ${absSrc}`);
-    }
-    if (st.size <= 0 || st.size > MAX_LOCAL_IMPORT_BYTES) {
-      throw new Error(
-        `Selected asset file size (${st.size}B) exceeds allowed limit (1B..${MAX_LOCAL_IMPORT_BYTES}B)`,
-      );
-    }
-    const bytes = await readFile(absSrc);
-    this.assertNotClosing(ctx);
-    const candidate = await importLocalCandidateAsset({
-      projectId: ctx.project.projectId,
-      slotId: req.slotId,
-      bytes,
-      ledger: ctx.ledger,
-      store: ctx.store,
-    });
-    this.assertNotClosing(ctx);
-
-    return this.runOrchestratedTurn({
-      ctx,
-      kind: "adopt_asset",
-      ...(turnOpts?.turnToken ? { turnToken: turnOpts.turnToken } : {}),
-      command: {
-        commandId: `studio-adopt-${randomUUID().slice(0, 8)}`,
+    const turnToken = turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const { signal } = abortController;
+      const absSrc = path.resolve(req.sourceFilePath);
+      const st = await stat(absSrc);
+      signal.throwIfAborted();
+      if (!st.isFile()) {
+        throw new Error(`Selected asset path is not a regular file: ${absSrc}`);
+      }
+      if (st.size <= 0 || st.size > MAX_LOCAL_IMPORT_BYTES) {
+        throw new Error(
+          `Selected asset file size (${st.size}B) exceeds allowed limit (1B..${MAX_LOCAL_IMPORT_BYTES}B)`,
+        );
+      }
+      const bytes = await readFile(absSrc, { signal });
+      signal.throwIfAborted();
+      this.assertNotClosing(ctx);
+      const candidate = await importLocalCandidateAsset({
         projectId: ctx.project.projectId,
-        expectedRevision: req.expectedRevision,
-        expectedCasVersion: req.expectedCasVersion,
-        workerEpoch: proj.pointers.workerEpoch,
+        slotId: req.slotId,
+        bytes,
+        ledger: ctx.ledger,
+        store: ctx.store,
+      });
+      signal.throwIfAborted();
+
+      return this.runOrchestratedTurn({
+        ctx,
         kind: "adopt_asset",
-        adoptAsset: {
-          slotId: req.slotId,
-          candidateId: candidate.candidateId,
+        turnToken,
+        abortController,
+        command: {
+          commandId: `studio-adopt-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: proj.pointers.workerEpoch,
+          kind: "adopt_asset",
+          adoptAsset: {
+            slotId: req.slotId,
+            candidateId: candidate.candidateId,
+          },
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
         },
-        createdAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-      },
+      });
     });
   }
 
@@ -715,13 +777,15 @@ export class StudioHost {
   }> {
     const req = rawReq ? CancelActiveTurnRequestSchema.parse(rawReq) : undefined;
     const active = this.activeTurnCtx;
-    if (!active) {
-      return { outcome: "no_active_turn" };
-    }
-    // Scoped cancel: if a specific turnToken was requested (e.g. timed-out RPC cleanup),
-    // NEVER cancel a different/newer turn!
-    if (req?.turnToken !== undefined && active.turnToken !== req.turnToken) {
-      return { outcome: "no_active_turn" };
+    if (!active || (req?.turnToken !== undefined && active.turnToken !== req.turnToken)) {
+      const pending = [...this.pendingWrites].find((write) =>
+        write.ctx === this.activeProject &&
+        (req?.turnToken === undefined || write.turnToken === req.turnToken),
+      );
+      if (!pending) return { outcome: "no_active_turn" };
+      pending.abortController.abort();
+      await pending.settledPromise.catch(() => {});
+      return { outcome: "cancelled" };
     }
     if (active.state.sqlCommitted) {
       return {
@@ -750,7 +814,7 @@ export class StudioHost {
   }> {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
-    this.assertMatchingProjectId(ctx, req.projectId);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);
@@ -760,37 +824,23 @@ export class StudioHost {
       throw new Error(`Evidence "${rev.evidenceId}" missing for revision v${req.revision}`);
     }
 
-    const evidenceRoot = await realpath(ctx.store.evidenceDir).catch(() =>
-      path.resolve(ctx.store.evidenceDir),
-    );
+    await assertNoSymlinkPath(ctx.store.evidenceDir, { leaf: "directory" });
+    const evidenceRoot = await realpath(ctx.store.evidenceDir);
     const isInsideEvidenceRoot = (candidate: string): boolean => {
       const rel = path.relative(evidenceRoot, candidate);
       return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
     };
 
     const verifyNoSymlinksUnderEvidenceRoot = async (candidate: string): Promise<string> => {
-      const rel = path.relative(evidenceRoot, candidate);
-      const segs = rel.split(path.sep).filter(Boolean);
-      let cur = evidenceRoot;
-      for (const seg of segs) {
-        cur = path.join(cur, seg);
-        try {
-          const st = await lstat(cur);
-          if (st.isSymbolicLink()) {
-            throw new Error(`Evidence frame path traverses symlink/junction: "${candidate}"`);
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-            return candidate;
-          }
-          throw err;
-        }
+      await assertNoSymlinkPath(candidate, { allowMissing: true, leaf: "file" });
+      let real: string;
+      try {
+        real = await realpath(candidate);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        // A legacy evidence record can outlive its frame files.
+        return candidate;
       }
-      const st = await lstat(candidate);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error(`Evidence frame path is not a regular non-symlink file: "${candidate}"`);
-      }
-      const real = await realpath(candidate);
       if (!isInsideEvidenceRoot(real)) {
         throw new Error(`Evidence frame canonical path escapes evidence directory: "${candidate}"`);
       }
@@ -833,18 +883,20 @@ export class StudioHost {
       resolvedFramePaths.push(await verifyNoSymlinksUnderEvidenceRoot(chosen));
     }
 
+    this.assertNotClosing(ctx);
     return { revision: rev, evidence, resolvedFramePaths };
   }
 
   async exportRevisionZip(rawReq: ExportRevisionZipRequest): Promise<ExportArtifactZipResult> {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
-    this.assertMatchingProjectId(ctx, req.projectId);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);
     }
     const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
+    this.assertNotClosing(ctx);
     return exportSealedArtifactToZip(artifact, req.outZipPath);
   }
 
@@ -867,13 +919,15 @@ export class StudioHost {
   }
 
   private async runOrchestratedTurn(params: {
-    ctx: OpenedStudioProject;
+    ctx: OpenProjectSession;
     kind: TurnCommandKind;
-    turnToken?: string;
+    turnToken: string | undefined;
+    abortController: AbortController;
     command: Parameters<TurnOrchestrator["execute"]>[0];
   }): Promise<TurnExecutionResult> {
-    const ctx = params.ctx;
+    const { ctx, abortController } = params;
     this.assertNotClosing(ctx);
+    abortController.signal.throwIfAborted();
     if (this.activeTurnCtx) {
       throw new Error(`Another turn (${this.activeTurnCtx.state.attemptId}) is already in progress`);
     }
@@ -889,7 +943,6 @@ export class StudioHost {
         ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
         : undefined;
 
-    const abortController = new AbortController();
     const turnState: ActiveTurnState = {
       attemptId: "pending",
       commandId: params.command.commandId,

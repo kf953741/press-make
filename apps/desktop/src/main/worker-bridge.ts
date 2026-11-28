@@ -40,6 +40,7 @@ export class StudioWorkerBridge {
   constructor(
     private readonly opts: {
       workerEntryPath: string;
+      driveHelperPath?: string;
       engineOptions: Phaser2DEngineOptions;
       playtest: PlaytestExecutor;
     },
@@ -188,7 +189,11 @@ export class StudioWorkerBridge {
       });
 
       mainPort.start();
-      child.postMessage({ type: "init", engineOptions: this.opts.engineOptions }, [workerPort]);
+      child.postMessage({
+        type: "init",
+        engineOptions: this.opts.engineOptions,
+        driveHelperPath: this.opts.driveHelperPath,
+      }, [workerPort]);
     });
 
     return readyPromise;

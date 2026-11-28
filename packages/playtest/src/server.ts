@@ -27,6 +27,7 @@ export interface SealedArtifactServerOptions {
   mode?: "playtest" | "desktop-preview";
   /** Exact Workbench origin allowed to frame the entry HTML in `"desktop-preview"` mode (e.g. `pressmake://workbench`). */
   frameAncestorsOrigin?: string;
+  signal?: AbortSignal;
 }
 
 const BASE_CSP_NO_FRAME_ANCESTORS =
@@ -69,6 +70,8 @@ export async function startSealedArtifactServer(
   artifact: BuiltArtifact,
   options?: SealedArtifactServerOptions,
 ): Promise<SealedArtifactServer> {
+  const { signal } = options ?? {};
+  signal?.throwIfAborted();
   const mode = options?.mode ?? "playtest";
   let entryDocumentCsp = STRICT_OFFLINE_CSP;
   if (mode === "desktop-preview") {
@@ -79,12 +82,13 @@ export async function startSealedArtifactServer(
     entryDocumentCsp = `${BASE_CSP_NO_FRAME_ANCESTORS}; frame-ancestors ${safeOrigin}`;
   }
 
-  const verified = await verifyBuiltArtifactOnDisk(artifact);
+  const verified = await verifyBuiltArtifactOnDisk(artifact, signal);
+  signal?.throwIfAborted();
   const routeTable = new Map<string, VerifiedCachedRoute>();
 
   for (const file of verified.canonicalManifest.files) {
     const absPath = path.join(verified.canonicalOutDir, file.path);
-    const body = await readFile(absPath);
+    const body = await readFile(absPath, { signal });
     if (body.byteLength !== file.bytes || sha256Hex(body) !== file.sha256Hex) {
       throw new Error(`Artifact byte verification failed while buffering ${file.path}`);
     }
@@ -225,6 +229,13 @@ export async function startSealedArtifactServer(
     socket.destroy();
   });
 
+  let closePromise: Promise<void> | undefined;
+  const close = () => closePromise ??= new Promise<void>((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+    server.closeAllConnections();
+  });
+
+  signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -233,8 +244,14 @@ export async function startSealedArtifactServer(
     });
   });
 
+  if (signal?.aborted) {
+    await close().catch(() => {});
+    signal.throwIfAborted();
+  }
+
   const addr = server.address();
   if (!addr || typeof addr === "string") {
+    await close().catch(() => {});
     throw new Error("Failed to bind ephemeral 127.0.0.1 port");
   }
 
@@ -243,11 +260,6 @@ export async function startSealedArtifactServer(
     port: addr.port,
     mode,
     getBlockedEgress: () => [...blockedEgress],
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.closeIdleConnections?.();
-        server.closeAllConnections?.();
-        server.close((err) => (err ? reject(err) : resolve()));
-      }),
+    close,
   };
 }

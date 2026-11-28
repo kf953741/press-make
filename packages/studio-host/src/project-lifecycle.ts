@@ -20,6 +20,8 @@ import {
   LocalLedger,
   TurnOrchestrator,
   assertLocalNonNetworkRoot,
+  assertLocalNonNetworkRootAsync,
+  assertNoSymlinkPath,
   isProcessAlive,
   type PlaytestExecutor,
 } from "@pressmake/core";
@@ -27,28 +29,6 @@ import { Phaser2DEngineAdapter, type Phaser2DEngineOptions } from "@pressmake/en
 
 export const META_DIR_NAME = ".pressmake";
 export const PROJECT_JSON = "project.json";
-const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
-
-export async function assertNoSymlinkAncestors(targetPath: string): Promise<void> {
-  let cur = path.resolve(targetPath);
-  while (true) {
-    try {
-      const st = await lstat(cur);
-      if (st.isSymbolicLink()) {
-        if (!(process.platform === "darwin" && DARWIN_SYSTEM_ROOT_LINKS.has(cur))) {
-          throw new Error(`Symlink ancestor forbidden for target path: ${cur}`);
-        }
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return;
-    cur = parent;
-  }
-}
 
 const ProjectMetaFileSchema = z
   .object({
@@ -114,6 +94,7 @@ export interface InitStudioProjectParams {
   skeletonId?: string;
   engineOptions?: Phaser2DEngineOptions;
   playtestSuiteVersion: string;
+  driveHelperPath?: string;
 }
 
 /**
@@ -128,9 +109,10 @@ export interface InitStudioProjectParams {
 export async function initStudioProject(
   params: InitStudioProjectParams,
 ): Promise<{ project: ProjectMeta; workspaceDir: string; canonicalWorkspaceDir: string }> {
-  const workspaceDir = path.resolve(params.targetDir);
-  assertLocalNonNetworkRoot(workspaceDir);
-  await assertNoSymlinkAncestors(workspaceDir);
+  const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir, {
+    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+  });
+  await assertNoSymlinkPath(workspaceDir, { leaf: "directory", allowMissing: true });
 
   const metaDir = path.join(workspaceDir, META_DIR_NAME);
   let createdWorkspaceDir = false;
@@ -252,8 +234,11 @@ export async function initStudioProject(
       await fh.close();
     }
 
-    const ledger = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
-    const store = new LocalCasStore(path.join(metaDir, "cas"));
+    const canonicalWorkspaceDir = await realpath(workspaceDir);
+    assertLocalNonNetworkRoot(canonicalWorkspaceDir);
+    const canonicalMetaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
+    const ledger = new LocalLedger(path.join(canonicalMetaDir, "ledger.sqlite"));
+    const store = new LocalCasStore(path.join(canonicalMetaDir, "cas"));
     try {
       await store.init();
       const policy = {
@@ -271,7 +256,6 @@ export async function initStudioProject(
       ledger.close();
     }
 
-    const canonicalWorkspaceDir = await realpath(workspaceDir);
     return { project, workspaceDir, canonicalWorkspaceDir };
   } catch (err) {
     for (let i = createdFiles.length - 1; i >= 0; i--) {
@@ -310,44 +294,19 @@ export async function openStudioProject(params: {
   projectDir: string;
   playtest: PlaytestExecutor;
   engineOptions?: Phaser2DEngineOptions;
+  driveHelperPath?: string;
 }): Promise<OpenedStudioProject> {
-  const workspaceDir = path.resolve(params.projectDir);
-  assertLocalNonNetworkRoot(workspaceDir);
-  await assertNoSymlinkAncestors(workspaceDir);
+  const workspaceDir = await assertLocalNonNetworkRootAsync(params.projectDir, {
+    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+  });
+  await assertNoSymlinkPath(workspaceDir, { leaf: "directory" });
 
   const canonicalWorkspaceDir = await realpath(workspaceDir);
   assertLocalNonNetworkRoot(canonicalWorkspaceDir);
   const metaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
-  // Reject symlinks/junctions inside `.pressmake` metadata & storage roots before opening SQLite/CAS!
-  const assertNotSymlinkIfExists = async (target: string, expectDir?: boolean): Promise<void> => {
-    try {
-      const st = await lstat(target);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Symlink/junction forbidden inside project metadata: ${target}`);
-      }
-      if (expectDir === true && !st.isDirectory()) {
-        throw new Error(`Expected directory inside project metadata: ${target}`);
-      }
-      if (expectDir === false && !st.isFile()) {
-        throw new Error(`Expected regular file inside project metadata: ${target}`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
-  };
-  await assertNotSymlinkIfExists(metaDir, true);
-  await assertNotSymlinkIfExists(path.join(metaDir, PROJECT_JSON), false);
-  await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite"), false);
-  await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite-wal"), false);
-  await assertNotSymlinkIfExists(path.join(metaDir, "ledger.sqlite-shm"), false);
-  await assertNotSymlinkIfExists(path.join(metaDir, "cas"), true);
-  for (const sub of ["sources", "artifacts", "evidence", "staging", "candidates", "locks"]) {
-    await assertNotSymlinkIfExists(path.join(metaDir, "cas", sub), true);
-  }
-
-  const raw = await readFile(path.join(metaDir, PROJECT_JSON), "utf8");
+  const projectJson = path.join(metaDir, PROJECT_JSON);
+  await assertNoSymlinkPath(projectJson, { leaf: "file" });
+  const raw = await readFile(projectJson, "utf8");
   const project: ProjectMeta = ProjectMetaFileSchema.parse(JSON.parse(raw));
 
   const ledger = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
@@ -441,7 +400,9 @@ export async function readWorkspaceMetadataFiles(workspaceDir: string): Promise<
 }> {
   const tryParse = async <T>(rel: string, parse: (v: unknown) => T): Promise<T | null> => {
     try {
-      const raw = await readFile(path.join(workspaceDir, rel), "utf8");
+      const file = path.join(workspaceDir, rel);
+      await assertNoSymlinkPath(file, { leaf: "file" });
+      const raw = await readFile(file, "utf8");
       return parse(JSON.parse(raw));
     } catch {
       return null;

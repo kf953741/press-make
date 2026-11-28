@@ -94,12 +94,16 @@ export function verifyBuiltArtifactIdentity(artifact: BuiltArtifact): {
  * file set equality (no missing or un-manifested extra files), and verifies every file's
  * byte length and SHA-256 hash.
  */
-export async function verifyBuiltArtifactOnDisk(artifact: BuiltArtifact): Promise<{
+export async function verifyBuiltArtifactOnDisk(
+  artifact: BuiltArtifact,
+  signal?: AbortSignal,
+): Promise<{
   canonicalManifest: ArtifactManifest;
   artifactDigestHex: string;
   artifactDigestLabel: string;
   canonicalOutDir: string;
 }> {
+  signal?.throwIfAborted();
   const identity = verifyBuiltArtifactIdentity(artifact);
   const canonicalOutDir = await realpath(artifact.outDir);
 
@@ -107,6 +111,7 @@ export async function verifyBuiltArtifactOnDisk(artifact: BuiltArtifact): Promis
   async function walk(dir: string): Promise<void> {
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
+      signal?.throwIfAborted();
       const full = path.join(dir, entry.name);
       const st = await lstat(full);
       if (st.isSymbolicLink()) {
@@ -132,6 +137,7 @@ export async function verifyBuiltArtifactOnDisk(artifact: BuiltArtifact): Promis
   }
 
   for (const entry of identity.canonicalManifest.files) {
+    signal?.throwIfAborted();
     if (!diskFiles.has(entry.path)) {
       throw new Error(`Manifest file missing on disk: ${entry.path}`);
     }
@@ -140,7 +146,7 @@ export async function verifyBuiltArtifactOnDisk(artifact: BuiltArtifact): Promis
     if (!st.isFile() || st.isSymbolicLink()) {
       throw new Error(`Manifest entry is not a regular file: ${entry.path}`);
     }
-    const buf = await readFile(full);
+    const buf = await readFile(full, { signal });
     if (buf.byteLength !== entry.bytes) {
       throw new Error(
         `Artifact file size mismatch for ${entry.path}: disk=${buf.byteLength}, manifest=${entry.bytes}`,
@@ -154,6 +160,7 @@ export async function verifyBuiltArtifactOnDisk(artifact: BuiltArtifact): Promis
     }
   }
 
+  signal?.throwIfAborted();
   return {
     ...identity,
     canonicalOutDir,

@@ -14,13 +14,14 @@ import {
   type RuntimeEnvironmentInfo,
   type ViewportPreset,
 } from "@pressmake/protocol";
-import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import type { PlaytestExecutor } from "@pressmake/core";
 import {
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
   IN_PAGE_INSTALL_RECORDER_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
+  IN_PAGE_ARM_INPUT_DELIVERY_FN,
+  IN_PAGE_READ_INPUT_DELIVERY_FN,
   classifyRenderMode,
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
@@ -30,6 +31,7 @@ import {
   parseDrainedTrajectory,
   startSealedArtifactServer,
   type DrainedTrajectory,
+  type InputDeliveryBoundary,
   type RuntimeProbeResult,
   type SealedArtifactServer,
 } from "@pressmake/playtest/kernel";
@@ -140,9 +142,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     const internalTimer = setTimeout(() => {
       timedOutInternal = true;
       tracePt(startMs, "runner", "INTERNAL 90s DEADLINE REACHED — aborting active playtest");
-      runnerAc.abort();
+      runnerAc.abort(makeAbortError());
     }, 90_000);
-    const onExternalAbort = () => runnerAc.abort();
+    const onExternalAbort = () => runnerAc.abort(makeAbortError());
     params.signal?.addEventListener("abort", onExternalAbort, { once: true });
     const effectiveSignal = runnerAc.signal;
 
@@ -153,33 +155,19 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       for (const handle of activeHandles) {
         void handle.close().catch(() => {});
       }
-      activeHandles.clear();
       void server?.close().catch(() => {});
     };
     effectiveSignal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      await verifyBuiltArtifactOnDisk(params.artifact);
-      if (effectiveSignal.aborted) {
-        throw timedOutInternal
-          ? new Error("ElectronPlaytestRunner timed out after 90s during artifact verification")
-          : makeAbortError();
-      }
-
+      server = await startSealedArtifactServer(params.artifact, {
+        mode: "playtest",
+        signal: effectiveSignal,
+      });
+      effectiveSignal.throwIfAborted();
       const framesDir = path.join(params.evidenceOutputDir, "frames");
       await mkdir(framesDir, { recursive: true });
-      if (effectiveSignal.aborted) {
-        throw timedOutInternal
-          ? new Error("ElectronPlaytestRunner timed out after 90s before starting server")
-          : makeAbortError();
-      }
-
-      server = await startSealedArtifactServer(params.artifact, { mode: "playtest" });
-      if (effectiveSignal.aborted) {
-        throw timedOutInternal
-          ? new Error("ElectronPlaytestRunner timed out after 90s before viewport loop")
-          : makeAbortError();
-      }
+      effectiveSignal.throwIfAborted();
 
       const browserVersion = process.versions.chrome || "unknown";
       const environments: RuntimeEnvironmentInfo[] = [];
@@ -192,11 +180,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       let allViewportsDetectedHook = true;
 
       for (const vp of params.profile.viewports) {
-        if (effectiveSignal.aborted) {
-          throw timedOutInternal
-            ? new Error(`ElectronPlaytestRunner timed out after 90s before viewport "${vp.id}"`)
-            : makeAbortError();
-        }
+        effectiveSignal.throwIfAborted();
         const vpResult = await this.runViewport({
           startMs,
           browserVersion,
@@ -219,14 +203,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if (!vpResult.hookDetected) allViewportsDetectedHook = false;
       }
 
-      if (effectiveSignal.aborted) {
-        throw timedOutInternal
-          ? new Error("ElectronPlaytestRunner timed out after 90s before finalizing evidence")
-          : makeAbortError();
-      }
+      await server.close();
+      allConsoleErrors.push(...server.getBlockedEgress());
+      effectiveSignal.throwIfAborted();
 
       const tracePath = path.join(params.evidenceOutputDir, "trace.json");
-      await writeFile(tracePath, JSON.stringify(allTrace, null, 2), "utf8");
+      const writeOptions = { encoding: "utf8" as const, signal: effectiveSignal };
+      await writeFile(tracePath, JSON.stringify(allTrace, null, 2), writeOptions);
+      effectiveSignal.throwIfAborted();
 
       const finalEvidence = finalizeGatedEvidence({
         evidenceId: `ev-${randomUUID()}`,
@@ -250,8 +234,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       await writeFile(
         path.join(params.evidenceOutputDir, "evidence.json"),
         JSON.stringify(finalEvidence, null, 2),
-        "utf8",
+        writeOptions,
       );
+      effectiveSignal.throwIfAborted();
 
       tracePt(startMs, "runner", `done promotable=${finalEvidence.promotable} frames=${contactSheetPaths.length}`);
       return finalEvidence;
@@ -261,21 +246,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           `ElectronPlaytestRunner hit 90s internal deadline (${err instanceof Error ? err.message : String(err)})`,
         );
       }
+      effectiveSignal.throwIfAborted();
       throw err;
     } finally {
       clearTimeout(internalTimer);
       params.signal?.removeEventListener("abort", onExternalAbort);
       effectiveSignal.removeEventListener("abort", onAbort);
-      for (const handle of activeHandles) {
-        await handle.close().catch(() => {});
-      }
-      activeHandles.clear();
-      if (server) {
-        await Promise.race([
-          server.close().catch(() => {}),
-          new Promise<void>((r) => setTimeout(r, 2000)),
-        ]);
-      }
+      await Promise.allSettled([...activeHandles].map((handle) => handle.close()));
+      await server?.close().catch(() => {});
     }
   }
 
@@ -291,6 +269,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     activeHandles: Set<ElectronPlaytestPageHandle>;
     signal?: AbortSignal;
   }): Promise<ElectronPlaytestPageHandle> {
+    params.signal?.throwIfAborted();
     const vp = params.viewport;
     // Non-persistent partition (no `persist:` prefix): zero disk state, zero cookies/cache shared!
     const partition = `pm-playtest-${randomUUID()}`;
@@ -399,7 +378,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     cdp.on("detach", (_ev, reason) => {
       tracePt(params.startMs, params.tag, `cdp detached reason=${reason}`);
     });
-    let closed = false;
+    let closePromise: Promise<void> | undefined;
     const handle: ElectronPlaytestPageHandle = {
       win,
       sess,
@@ -411,6 +390,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         latestPaintImage = null;
       },
       waitForNextPaint(sinceSeq, timeoutMs, signal) {
+        if (signal?.aborted) return Promise.resolve(null);
         if (paintSeq > sinceSeq && latestPaintImage && !latestPaintImage.isEmpty()) {
           return Promise.resolve(latestPaintImage);
         }
@@ -434,35 +414,28 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           signal?.addEventListener("abort", onAbort, { once: true });
         });
       },
-      async close() {
-        if (closed) return;
-        closed = true;
-        params.activeHandles.delete(handle);
-        paintWaiters.clear();
-        try {
-          if (!win.isDestroyed() && cdp.isAttached()) {
-            cdp.detach();
+      close() {
+        return closePromise ??= (async () => {
+          try {
+            if (!win.isDestroyed() && cdp.isAttached()) cdp.detach();
+          } catch {
+            // The renderer can exit before the debugger detaches.
           }
-        } catch {
-          // ignore
-        }
-        try {
-          if (!win.isDestroyed()) {
-            win.destroy();
-          }
-        } catch {
-          // ignore
-        }
-        try {
+          if (!win.isDestroyed()) win.destroy();
+          paintWaiters.clear();
           sess.webRequest.onBeforeRequest(null);
           sess.webRequest.onBeforeSendHeaders(null);
-          await Promise.race([
-            Promise.allSettled([sess.clearStorageData(), sess.clearCache()]),
-            new Promise<void>((r) => setTimeout(r, 2000)),
-          ]);
-        } catch {
-          // ignore
-        }
+          let timeout: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              Promise.allSettled([sess.clearStorageData(), sess.clearCache()]),
+              new Promise<void>((r) => { timeout = setTimeout(r, 2000); }),
+            ]);
+          } finally {
+            clearTimeout(timeout);
+            params.activeHandles.delete(handle);
+          }
+        })();
       },
     };
     // Register IMMEDIATELY after BrowserWindow creation so AbortSignal / cleanup ALWAYS destroys
@@ -758,6 +731,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       let startInteractionError: string | undefined;
       if (!navigationError) {
         try {
+          ctrlHandle.resetPaintCache();
           await triggerRealStart(ctrlHandle, vp, trace, params.signal);
           await sleep(80, params.signal);
         } catch (err) {
@@ -802,6 +776,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
 
       if (startOk && probe.hasHook) {
+        ctrlHandle.resetPaintCache();
         const reached = await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
         const drained = await drainRecordedTrajectory(ctrlHandle, params.signal);
         tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
@@ -812,7 +787,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
-      const capturedPlaying = await capturePng(
+      const capturedPlaying = startOk && await capturePng(
         ctrlHandle,
         framePlaying,
         params.startMs,
@@ -821,7 +796,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       );
       if (capturedPlaying) {
         frames.push(framePlaying);
-      } else {
+      } else if (startOk) {
         pageErrors.push(`[${vp.id}] Failed to capture valid playing evidence screenshot (02-playing)`);
       }
 
@@ -868,6 +843,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
       let inputInteractionError: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
+      let inputDelivery: InputDeliveryBoundary | null = null;
       let snapInputEnd: GameSnapshot | null = null;
       let snapAfterRestart: GameSnapshot | null = null;
       let postRestartDrained: DrainedTrajectory = { points: [], violations: [] };
@@ -898,6 +874,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             }
           }
 
+          inputHandle.resetPaintCache();
+          await evalVoid(inputHandle, IN_PAGE_ARM_INPUT_DELIVERY_FN, params.signal);
+          const firstInputTraceIndex = trace.length;
           if (vp.hasTouch) {
             const startTick = snapInputStart?.tick ?? 1;
             const boostEl = await locateElementCenter(inputHandle, "#touch-boost", params.signal);
@@ -954,6 +933,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             trace.push({ tick: inputDrained.points.at(-1)?.tick ?? 28, action: "key_up", key: "ArrowRight" });
             trace.push({ tick: inputDrained.points.at(-1)?.tick ?? 28, action: "key_up", key: "Space" });
           }
+          inputDelivery = await evalJson<InputDeliveryBoundary | null>(inputHandle, IN_PAGE_READ_INPUT_DELIVERY_FN, params.signal);
+          const firstInput = trace[firstInputTraceIndex];
+          if (firstInput && inputDelivery) firstInput.tick = inputDelivery.tick;
         } catch (err) {
           if ((err as Error).name === "AbortError") throw err;
           inputInteractionError = err instanceof Error ? err.message : String(err);
@@ -964,8 +946,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       snapInputEnd =
         inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
 
+      const reachedAction = inputDelivery !== null && snapInputEnd?.phase === "playing";
+      inputHandle.resetPaintCache();
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
-      const capturedAction = await capturePng(
+      const capturedAction = reachedAction && await capturePng(
         inputHandle,
         frameAction,
         params.startMs,
@@ -974,13 +958,13 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       );
       if (capturedAction) {
         frames.push(frameAction);
-      } else {
+      } else if (reachedAction) {
         pageErrors.push(`[${vp.id}] Failed to capture valid action evidence screenshot (03-action)`);
       }
 
       const inputCheck = inputInteractionError
         ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
-        : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart);
+        : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery);
 
       assertions.push({
         id: "real_input_moves_player",
@@ -993,6 +977,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         ...(inputCheck.reason ? { message: inputCheck.reason } : {}),
       });
 
+      inputHandle.resetPaintCache();
       if (startOk && hookDetected && !inputInteractionError) {
         try {
           await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
@@ -1050,8 +1035,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
       }
 
+      const reachedRestart = snapAfterRestart !== null && !finalRestartError;
+      inputHandle.resetPaintCache();
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
-      const capturedRestart = await capturePng(
+      const capturedRestart = reachedRestart && await capturePng(
         inputHandle,
         frameRestart,
         params.startMs,
@@ -1060,7 +1047,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       );
       if (capturedRestart) {
         frames.push(frameRestart);
-      } else {
+      } else if (reachedRestart) {
         pageErrors.push(
           `[${vp.id}] Failed to capture valid restarted evidence screenshot (04-restarted)`,
         );
@@ -1536,15 +1523,19 @@ async function capturePng(
     }
     let image = await handle.waitForNextPaint(beforeSeq, 450, signal);
     if (signal?.aborted) throw makeAbortError();
+    // The phase transition clears the cache. Refuse compositor fallbacks until this
+    // phase has painted, so a previous stage's surface cannot be saved as evidence.
+    image ??= handle.getLatestPaintImage();
+    if (!image || image.isEmpty()) {
+      tracePt(startMs, handle.tag, `capture ${label} FAILED (no paint for this stage)`);
+      return false;
+    }
     let source = "osr-paint";
-
-    if (image && !image.isEmpty()) {
-      const png = image.toPNG();
-      if (isValidDecodedPng(png)) {
-        await writeFile(outPath, png);
-        tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
-        return true;
-      }
+    const osrPng = image.toPNG();
+    if (isValidDecodedPng(osrPng)) {
+      await writeFile(outPath, osrPng, { signal });
+      tracePt(startMs, handle.tag, `capture ${label} via ${source} (${osrPng.byteLength}B)`);
+      return true;
     }
 
     // Fallback 1: bounded CDP surface screenshot
@@ -1559,7 +1550,7 @@ async function capturePng(
       if (cdpShot?.data) {
         const png = Buffer.from(cdpShot.data, "base64");
         if (isValidDecodedPng(png)) {
-          await writeFile(outPath, png);
+          await writeFile(outPath, png, { signal });
           source = "cdp-surface";
           tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
           return true;
@@ -1581,7 +1572,7 @@ async function capturePng(
     if (image && !image.isEmpty()) {
       const png = image.toPNG();
       if (isValidDecodedPng(png)) {
-        await writeFile(outPath, png);
+        await writeFile(outPath, png, { signal });
         source = "capturePage";
         tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
         return true;

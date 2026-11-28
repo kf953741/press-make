@@ -255,7 +255,22 @@ export function evaluatePromotionGate(
   const envByViewport = new Map(ev.environments.map((e) => [e.viewportId, e]));
   const assertionByKey = new Map(ev.assertions.map((a) => [`${a.viewportId}:${a.id}`, a]));
 
+  // Older evidence remains readable. New promotions require a listed frame associated
+  // with each required viewport and cannot use the same frame to cover two viewports.
+  const listedFrames = new Set(ev.contactSheetPaths.filter((frame) => /\.png$/i.test(frame.trim())));
+  const frameOwners = new Map<string, Set<string>>();
+  for (const assertion of ev.assertions) {
+    const frame = assertion.screenshotPath;
+    if (!frame || !listedFrames.has(frame)) continue;
+    const owners = frameOwners.get(frame) ?? new Set<string>();
+    owners.add(assertion.viewportId);
+    frameOwners.set(frame, owners);
+  }
+
   for (const vp of profile.viewports) {
+    if (![...frameOwners.values()].some((owners) => owners.size === 1 && owners.has(vp.id))) {
+      reasons.push(`Missing contact sheet frame for required viewport: ${vp.id}`);
+    }
     const env = envByViewport.get(vp.id);
     if (!env) {
       reasons.push(`Missing required viewport environment: ${vp.id}`);

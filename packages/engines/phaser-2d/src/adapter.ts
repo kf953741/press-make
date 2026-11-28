@@ -756,8 +756,8 @@ async function listRelativeFilesNoSymlinks(rootDir: string): Promise<string[]> {
 
 /**
  * Runs esbuild via `esbuild.context()` so timeout or `AbortSignal` genuinely cancels the
- * ENTIRE lifecycle (including `esbuild.context()` creation AND `ctx.rebuild()`) and awaits
- * `ctx.dispose()` BEFORE caller cleans up staging files (critical on Windows!).
+ * lifecycle, including context creation and rebuild. Give disposal a bounded window
+ * to release file handles before the caller removes staging files.
  */
 async function runEsbuildCancellable(
   options: esbuild.BuildOptions,
@@ -768,6 +768,18 @@ async function runEsbuildCancellable(
     err.name = "AbortError";
     throw err;
   }
+
+  const dispose = async (context: esbuild.BuildContext): Promise<void> => {
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        context.dispose().catch(() => {}),
+        new Promise<void>((resolve) => { timeout = setTimeout(resolve, 3000); }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
 
   let ctx: esbuild.BuildContext | null = null;
   let cancelled = false;
@@ -802,15 +814,6 @@ async function runEsbuildCancellable(
   let contextPromise: Promise<esbuild.BuildContext> | null = null;
   try {
     contextPromise = esbuild.context(options);
-    // Ensure a late-resolving context after abort/timeout is immediately disposed!
-    void contextPromise
-      .then((created) => {
-        if (cancelled || timedOut) {
-          void created.dispose().catch(() => {});
-        }
-      })
-      .catch(() => {});
-
     ctx = await Promise.race([contextPromise, interruptPromise]);
     if (cancelled) throw makeAbort();
     if (timedOut) throw makeTimeout();
@@ -827,16 +830,11 @@ async function runEsbuildCancellable(
     clearTimeout(timer);
     limits.signal?.removeEventListener("abort", onAbort);
     if (ctx) {
-      await ctx.dispose().catch(() => {});
+      await dispose(ctx);
     } else if (contextPromise) {
-      // Best-effort wait briefly for an in-flight context creation to dispose cleanly before staging cleanup
-      const lateCtx = await Promise.race([
-        contextPromise.catch(() => null),
-        new Promise<null>((r) => setTimeout(() => r(null), 500)),
-      ]);
-      if (lateCtx) {
-        await lateCtx.dispose().catch(() => {});
-      }
+      // Dispose a late context as soon as it exists, even after staging cleanup has begun.
+      const cleanup = contextPromise.then(dispose).catch(() => {});
+      await Promise.race([cleanup, new Promise<void>((resolve) => setTimeout(resolve, 500))]);
     }
   }
 }

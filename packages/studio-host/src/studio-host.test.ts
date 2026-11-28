@@ -1,15 +1,15 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PlaytestEvidenceSchema,
   type BuiltArtifact,
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "@pressmake/protocol";
-import type { PlaytestExecutor } from "@pressmake/core";
+import { LocalCasStore, type PlaytestExecutor } from "@pressmake/core";
 import {
   EncryptedFileSecretStore,
   StudioHost,
@@ -59,6 +59,12 @@ function makeRealPng(width: number, height: number, rgb: [number, number, number
   ]);
 }
 
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
 function makePassingPlaytestExecutor(hooks?: {
   onRun?: (params: {
     artifact: BuiltArtifact;
@@ -77,6 +83,12 @@ function makePassingPlaytestExecutor(hooks?: {
         err.name = "AbortError";
         throw err;
       }
+      const frameDir = path.join(params.evidenceOutputDir, "frames");
+      await mkdir(frameDir, { recursive: true });
+      const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
+      await Promise.all(params.profile.viewports.map((vp) =>
+        writeFile(frameFor(vp.id), makeRealPng(1, 1, [0, 120, 255])),
+      ));
       const ev: PlaytestEvidence = PlaytestEvidenceSchema.parse({
         evidenceId: `ev-${Math.random().toString(36).slice(2)}`,
         artifactDigestHex: params.artifact.artifactDigestHex,
@@ -104,9 +116,10 @@ function makePassingPlaytestExecutor(hooks?: {
             name: id,
             mandatory: true,
             passed: true,
+            screenshotPath: frameFor(vp.id),
           })),
         ),
-        contactSheetPaths: [],
+        contactSheetPaths: params.profile.viewports.map((vp) => frameFor(vp.id)),
         consoleErrors: [],
         waivedConsoleErrors: [],
         pageErrors: [],
@@ -169,7 +182,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(macEnv.NODE_OPTIONS).toBeUndefined();
     expect(macEnv.ESBUILD_BINARY_PATH).toBeUndefined();
 
-    // On Windows CI, directly verify assertLocalNonNetworkRoot succeeds inside a fresh child
+    // On Windows CI, directly verify assertLocalNonNetworkRootAsync succeeds inside a fresh child
     // Node process running with the exact stripped `buildMinimalChildEnv()`!
     if (process.platform === "win32") {
       const { execFileSync } = await import("node:child_process");
@@ -182,7 +195,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         [
           "--input-type=module",
           "-e",
-          `import { assertLocalNonNetworkRoot } from "@pressmake/core"; assertLocalNonNetworkRoot(${JSON.stringify(tmpRoot)}); console.log("OK");`,
+          `import { assertLocalNonNetworkRootAsync } from "@pressmake/core"; await assertLocalNonNetworkRootAsync(${JSON.stringify(tmpRoot)}); console.log("OK");`,
         ],
         {
           env: minimalWinEnv,
@@ -373,10 +386,123 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     void gatePlaytest;
   }, 60_000);
 
+  it.each(["close", "cancel"])("%s drains or cancels an import during the CAS candidate write", async (action) => {
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const projectDir = path.join(tmpRoot, "import-project");
+    const image = path.join(tmpRoot, "boat.png");
+    const entered = latch();
+    const release = latch();
+    const originalWrite = LocalCasStore.prototype.writeCandidateAsset;
+    const write = vi.spyOn(LocalCasStore.prototype, "writeCandidateAsset");
+    try {
+      const created = await host.createProject({ targetDir: projectDir, name: "Import", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const projectId = created.project.projectId;
+      expect((await host.ensureV1Bootstrapped({ projectId }))?.committed).toBe(true);
+      const v1 = await host.getProjectState();
+      await writeFile(image, makeRealPng(64, 64, [10, 20, 30]));
+      const req = {
+        projectId,
+        slotId: "hero-boat",
+        sourceFilePath: image,
+        expectedRevision: 1,
+        expectedCasVersion: v1.pointers.casVersion,
+      };
+      write.mockImplementationOnce(async function (this: LocalCasStore, ...args) {
+        entered.resolve();
+        await release.promise;
+        return originalWrite.apply(this, args);
+      });
+      const importing = host.importAndAdoptLocalAsset(req, { turnToken: "pending-import" })
+        .then((result) => ({ result }), (error: Error) => ({ error }));
+      await Promise.race([entered.promise, importing.then((result) => {
+        throw new Error(`Import settled before reaching the CAS write: ${JSON.stringify(result)}`);
+      })]);
+
+      await expect(host.cancelActiveTurn({ turnToken: "different-turn" }))
+        .resolves.toEqual({ outcome: "no_active_turn" });
+      let finished = false;
+      const cancelling = (action === "close"
+        ? host.closeProject()
+        : host.cancelActiveTurn({ turnToken: "pending-import" }))
+        .finally(() => { finished = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(finished).toBe(false);
+
+      release.resolve();
+      await expect(importing).resolves.toMatchObject({ error: { name: "AbortError" } });
+      if (action === "cancel") {
+        await expect(cancelling).resolves.toEqual({ outcome: "cancelled" });
+        await host.closeProject();
+      } else {
+        await cancelling;
+      }
+
+      const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+      expect(reopened.pointers.previewRev).toBe(1);
+      expect(reopened.syncState.activeAttemptId).toBeNull();
+      expect(reopened.syncState.syncedCasVersion).toBe(v1.pointers.casVersion);
+      const adopted = await host.importAndAdoptLocalAsset(req);
+      expect(adopted.committed).toBe(true);
+      expect(adopted.revision?.revision).toBe(2);
+    } finally {
+      release.resolve();
+      write.mockRestore();
+      await host.closeProject();
+    }
+  });
+
+  it("keeps a pending valid preview when an invalid handle arrives and rejects stale sessions on copied projects", async () => {
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const projectDir = path.join(tmpRoot, "preview-project");
+    const entered = latch();
+    const release = latch();
+    const originalVerify = LocalCasStore.prototype.verifySealedArtifact;
+    const verify = vi.spyOn(LocalCasStore.prototype, "verifySealedArtifact");
+    try {
+      const created = await host.createProject({ targetDir: projectDir, name: "Preview", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const { project, projectSessionId } = created;
+      expect((await host.ensureV1Bootstrapped({ projectId: project.projectId }))?.committed).toBe(true);
+      verify.mockImplementationOnce(async function (this: LocalCasStore, digest) {
+        entered.resolve();
+        await release.promise;
+        return originalVerify.call(this, digest);
+      });
+      const req = { projectId: project.projectId, projectSessionId, frameAncestorsOrigin: "pressmake://workbench" };
+      const pending = host.startPreview(req);
+      // Observe a premature rejection as well as the expected paused verification.
+      await Promise.race([entered.promise, pending.then(() => {
+        throw new Error("Preview finished before reaching artifact verification");
+      })]);
+      await expect(host.startPreview({ ...req, projectId: "wrong-project" })).rejects.toThrow(/project handle mismatch/i);
+      release.resolve();
+      const preview = await pending;
+      expect(preview.projectSessionId).toBe(projectSessionId);
+      expect((await fetch(preview.baseUrl)).ok).toBe(true);
+
+      await host.closeProject();
+      const copy = path.join(tmpRoot, "preview-copy");
+      await cp(projectDir, copy, { recursive: true });
+      const reopened = await host.openProject({ projectDir: copy, autoBootstrapV1: false });
+      expect(reopened.project.projectId).toBe(req.projectId);
+      expect(reopened.projectSessionId).not.toBe(projectSessionId);
+      await expect(host.startPreview(req)).rejects.toThrow(/project session has changed/i);
+      await expect(host.exportRevisionZip({
+        projectId: req.projectId,
+        projectSessionId,
+        revision: 1,
+        outZipPath: path.join(tmpRoot, "stale.zip"),
+      })).rejects.toThrow(/project session has changed/i);
+    } finally {
+      release.resolve();
+      verify.mockRestore();
+      await host.closeProject();
+    }
+  });
+
   it("resolves portable relative and moved legacy Stage 1 evidence paths while blocking traversal, and preserves existing DB-bound PlaytestPolicy", async () => {
     const customPaths = [
       "evidence/att-1/frames/desktop-01-boot.png",
-      "/old/moved/project/.pressmake/cas/evidence/att-1/frames/desktop-02-title.png",
+      "/old/moved/project/.pressmake/cas/evidence/att-1/frames/mobile-02-title.png",
     ];
     let injectPaths: string[] = customPaths;
     const playtest: PlaytestExecutor = {
@@ -409,6 +535,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               name: id,
               mandatory: true,
               passed: true,
+              screenshotPath: customPaths[vp.id === "desktop" ? 0 : 1],
             })),
           ),
           contactSheetPaths: injectPaths,
@@ -436,10 +563,10 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const ev = await host.getRevisionEvidence({ projectId: compatId, revision: 1 });
     expect(ev.resolvedFramePaths).toHaveLength(2);
     expect(ev.resolvedFramePaths[0]).toMatch(/\.pressmake[\\/]cas[\\/]evidence[\\/]att-1[\\/]frames[\\/]desktop-01-boot\.png$/);
-    expect(ev.resolvedFramePaths[1]).toMatch(/\.pressmake[\\/]cas[\\/]evidence[\\/]att-1[\\/]frames[\\/]desktop-02-title\.png$/);
+    expect(ev.resolvedFramePaths[1]).toMatch(/\.pressmake[\\/]cas[\\/]evidence[\\/]att-1[\\/]frames[\\/]mobile-02-title\.png$/);
 
     // Traversal path MUST be rejected!
-    injectPaths = ["../../../etc/passwd"];
+    injectPaths = [...customPaths, "../../../etc/passwd"];
     const s1 = await host.getProjectState();
     const v2 = await host.submitTuningSave({
       projectId: compatId,

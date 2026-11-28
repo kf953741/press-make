@@ -645,6 +645,8 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       recentEvents: [] as string[],
       snapshot: makeSnap(tick, x, y),
     });
+    const delivery = (tick: number, recentEvents: string[] = []) => ({ tick, recentEvents });
+
     // Control starts at x=100; Input starts at x=116 (16px offset BEFORE input!) and input does nothing!
     const ctrl = {
       points: [mkPoint(1, 100, 100), mkPoint(10, 100, 150), mkPoint(15, 100, 180)],
@@ -654,7 +656,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       points: [mkPoint(1, 116, 100), mkPoint(10, 116, 150), mkPoint(15, 116, 180)],
       violations: [],
     };
-    const res = evaluateSameTickDifferential(ctrl, input, makeSnap(1, 100, 100), makeSnap(1, 116, 100));
+    const res = evaluateSameTickDifferential(ctrl, input, makeSnap(1, 100, 100), makeSnap(1, 116, 100), delivery(1));
     expect(res.ok).toBe(false);
     expect(res.reason).toMatch(/baseline state diverged before input/i);
 
@@ -668,6 +670,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       inputTinyOffset,
       makeSnap(1, 100, 100),
       makeSnap(1, 102, 100),
+      delivery(1),
     );
     expect(resTiny.ok).toBe(false);
     expect(resTiny.reason).toMatch(/zero divergence/i);
@@ -687,6 +690,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       { points: identicalPoints, violations: [] },
       makeSnap(2, 200, 395),
       makeSnap(9, 200, 377.5),
+      delivery(9),
     );
     expect(resTickGapExact.ok).toBe(false);
     expect(resTickGapExact.reason).toMatch(/zero divergence/i);
@@ -697,6 +701,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       { points: identicalPoints, violations: [] },
       makeSnap(2, 200, 395),
       makeSnap(9, 200, 377.5),
+      delivery(9),
     );
     expect(resTickGapBracket.ok).toBe(false);
     expect(resTickGapBracket.reason).toMatch(/zero divergence/i);
@@ -716,6 +721,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       inputConst16Offset,
       makeSnap(8, 200, 140),
       makeSnap(6, 200, 146),
+      delivery(6),
     );
     expect(resMissingAnchor.ok).toBe(false);
     expect(resMissingAnchor.reason).toMatch(/control anchor/i);
@@ -727,6 +733,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       inputConst16Offset,
       makeSnap(1, 200, 105),
       makeSnap(6, 200, 146),
+      delivery(6),
     );
     expect(resBracket16Offset.ok).toBe(false);
     expect(resBracket16Offset.reason).toMatch(/bounded control bracket/i);
@@ -758,6 +765,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       inputPreInputDrift,
       makeSnap(12, 200, 370),
       makeSnap(12, 200, 370),
+      delivery(12),
     );
     expect(resPreInputDrift.ok).toBe(false);
     expect(resPreInputDrift.reason).toMatch(/pre-input/i);
@@ -778,9 +786,42 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       inputPreInputBoostEvent,
       makeSnap(12, 200, 370),
       makeSnap(12, 200, 370),
+      delivery(12),
     );
     expect(resPreInputBoostEvent.ok).toBe(false);
     expect(resPreInputBoostEvent.reason).toMatch(/zero divergence/i);
+    const start = makeSnap(8, 200, 380);
+    const pts = [8, 9, 10, 11, 12, 13].map((tick) => mkPoint(tick, 200, 380));
+    const lateControl = { points: pts, violations: [] };
+    const lateDrift = {
+      points: pts.map((pt) => pt.tick === 9 || pt.tick === 10 ? mkPoint(pt.tick, 240, 380) : pt),
+      violations: [],
+    };
+    const beforeDeliveryDrift = evaluateSameTickDifferential(lateControl, lateDrift, start, start, delivery(11));
+    expect(beforeDeliveryDrift.ok).toBe(false);
+    expect(beforeDeliveryDrift.reason).toMatch(/pre-input tick 9/i);
+
+    const withBoost = (introducedAt: number) => ({
+      points: pts.map((pt) => pt.tick >= introducedAt ? { ...pt, recentEvents: ["boost"] } : pt),
+      violations: [],
+    });
+    expect(evaluateSameTickDifferential(lateControl, withBoost(10), start, start, delivery(11, ["boost"])).ok)
+      .toBe(false);
+    expect(evaluateSameTickDifferential(lateControl, withBoost(12), start, start, delivery(11)).ok)
+      .toBe(true);
+    expect(evaluateSameTickDifferential(lateControl, withBoost(13), start, start, delivery(12)).ok)
+      .toBe(false);
+  });
+
+  it("decodes a complete screenshot PNG and rejects a missing or truncated IEND", async () => {
+    const { decodeStandardPngRgba } = await import("./core-assertions.js");
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    expect(decodeStandardPngRgba(png)).toMatchObject({ width: 1, height: 1, channels: 4 });
+    expect(() => decodeStandardPngRgba(png.subarray(0, -12))).toThrow(/IEND/i);
+    expect(() => decodeStandardPngRgba(png.subarray(0, -1))).toThrow(/truncated/i);
   });
 
   it("rejects empty contactSheetPaths in finalizeGatedEvidence and blocks Service-Worker: script fetches at sealed server boundary", async () => {

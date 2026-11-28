@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
-import { constants as fsConstants, realpathSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { constants as fsConstants, lstatSync, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
-import os from "node:os";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { assertSafeRelativePosixPath } from "@pressmake/protocol";
@@ -43,158 +44,152 @@ async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T
   }
 }
 
-const winDriveTypeCache = new Map<string, "local" | "remote">();
-let lastWinDriveProbeDiag = "";
+type WindowsDriveKind = "local" | "remote" | "unknown";
 
-function parseWindowsDriveTypeCode(raw: string): "local" | "remote" | "unknown" {
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return "unknown";
-  const code = Number.parseInt(trimmed, 10);
-  // .NET System.IO.DriveType (matches Win32 GetDriveTypeW):
-  // 2 = Removable, 3 = Fixed, 4 = Network, 6 = Ram
-  if (code === 3 || code === 2 || code === 6) return "local";
-  if (code === 4) return "remote";
-  return "unknown";
-}
+const execFileAsync = promisify(execFile);
+const DOS_ABSOLUTE_PATH = /^[a-zA-Z]:[\\/]/;
+const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
 
-function isUncPath(p: string): boolean {
-  return p.startsWith("\\\\") || p.startsWith("//") || /^\\\\\?\\UNC\\/i.test(p);
-}
-
-function buildPowerShellProbeEnv(systemRoot: string): Record<string, string> {
-  const system32 = path.win32.join(systemRoot, "System32");
-  const wbem = path.win32.join(system32, "Wbem");
-  const winPsDir = path.win32.join(system32, "WindowsPowerShell", "v1.0");
-  const psModules = path.win32.join(winPsDir, "Modules");
-  const systemDrive = /^[a-zA-Z]:/.test(systemRoot) ? systemRoot.slice(0, 2) : "C:";
-  const tempDir = process.env.TEMP || process.env.TMP || os.tmpdir();
-  return {
-    SystemRoot: systemRoot,
-    WINDIR: systemRoot,
-    SystemDrive: systemDrive,
-    ComSpec: process.env.ComSpec || path.win32.join(system32, "cmd.exe"),
-    OS: "Windows_NT",
-    PATHEXT: ".COM;.EXE;.BAT;.CMD",
-    TEMP: tempDir,
-    TMP: tempDir,
-    // PowerShell 5.1 hangs on startup when USERPROFILE / PSModulePath are completely stripped
-    // (as in our minimal UtilityProcess env). Point profile dirs at our controlled TEMP dir only!
-    USERPROFILE: tempDir,
-    LOCALAPPDATA: tempDir,
-    APPDATA: tempDir,
-    PSModulePath: psModules,
-    Path: [system32, systemRoot, wbem, winPsDir].join(";"),
-  };
-}
-
-function probeWindowsDriveType(driveLetter: string): "local" | "remote" | "unknown" {
-  const key = driveLetter.toUpperCase();
-  if (!/^[A-Z]$/.test(key)) return "unknown";
-  const cached = winDriveTypeCache.get(key);
-  if (cached) return cached;
-
-  // Stage 1 (0ms in-process Win32 GetFinalPathNameByHandleW): immediately catches mapped network
-  // drives (`net use Z: \\server\share`) and `subst` mappings to UNC shares with zero subprocess!
-  try {
-    const nativeRoot = realpathSync.native(`${key}:\\`);
-    if (isUncPath(nativeRoot)) {
-      winDriveTypeCache.set(key, "remote");
-      return "remote";
-    }
-  } catch (err) {
-    lastWinDriveProbeDiag = `realpath(${key}:\\): ${err instanceof Error ? err.message : String(err)}`;
-    return "unknown";
+function normalizeLocalRootPath(rootPath: string, platform: NodeJS.Platform): string {
+  if (/^[\\/]{2}[?.](?:[\\/]|$)/.test(rootPath)) {
+    throw new SandboxViolationError(`Windows device namespace is forbidden: ${rootPath}`);
   }
-
-  // Stage 2: Locale-independent, non-admin numeric System.IO.DriveType verification via PowerShell
-  // with explicit non-hanging stdin & self-contained minimal PowerShell runtime env!
-  const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
-  const psEnv = buildPowerShellProbeEnv(systemRoot);
-  const psCandidates = [
-    path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    "pwsh.exe",
-  ];
-  const psCommand = `(New-Object System.IO.DriveInfo '${key}').DriveType.value__`;
-  const diagParts: string[] = [];
-
-  for (const exe of psCandidates) {
-    try {
-      const out = execFileSync(
-        exe,
-        [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-ExecutionPolicy",
-          "Bypass",
-          "-InputFormat",
-          "None",
-          "-OutputFormat",
-          "Text",
-          "-Command",
-          psCommand,
-        ],
-        {
-          encoding: "utf8",
-          env: psEnv,
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 8000,
-          windowsHide: true,
-        },
-      );
-      const kind = parseWindowsDriveTypeCode(out);
-      if (kind === "local" || kind === "remote") {
-        winDriveTypeCache.set(key, kind);
-        return kind;
-      }
-      diagParts.push(`${path.win32.basename(exe)}: unexpected="${out.trim().slice(0, 60)}"`);
-    } catch (err) {
-      const e = err as NodeJS.ErrnoException & { stderr?: string | Buffer; status?: number | null };
-      const stderrText = e.stderr ? String(e.stderr).trim().replace(/\s+/g, " ").slice(0, 100) : "";
-      diagParts.push(
-        `${path.win32.basename(exe)}: code=${e.code ?? e.status ?? "err"} ${stderrText || e.message.slice(0, 80)}`,
-      );
-    }
+  if (/^[\\/]{2}/.test(rootPath)) {
+    throw new SandboxViolationError(`Network/UNC path is not supported: ${rootPath}`);
   }
-  lastWinDriveProbeDiag = diagParts.join(" | ").slice(0, 200);
-  return "unknown";
+  if (platform !== "win32") return path.resolve(rootPath);
+
+  const isAbsolute = DOS_ABSOLUTE_PATH.test(rootPath);
+  const name = isAbsolute ? rootPath.slice(2) : rootPath;
+  // Disallow drive-relative paths, paths relative to an implicit drive root, and NTFS streams.
+  if (!rootPath || /[:<>"|?*\x00-\x1f]/.test(name) || (!isAbsolute && /^[\\/]/.test(name))) {
+    throw new SandboxViolationError(`Expected an absolute DOS path: ${rootPath}`);
+  }
+  const abs = isAbsolute ? path.win32.normalize(rootPath) : path.win32.resolve(rootPath);
+  if (!DOS_ABSOLUTE_PATH.test(abs)) {
+    throw new SandboxViolationError(`Expected an absolute DOS path: ${rootPath}`);
+  }
+  return abs;
 }
 
-/**
- * Rejects Windows UNC network shares, Windows mapped network drives (`DRIVE_REMOTE`),
- * and unverifiable Windows drive types (fail-closed) where SQLite WAL & local atomic
- * rename guarantees do not hold.
- */
+function assertDriveKind(rootPath: string, kind: WindowsDriveKind): void {
+  const drive = rootPath.slice(0, 2).toUpperCase();
+  if (kind === "remote") {
+    throw new SandboxViolationError(`Mapped network drive (${drive}) is not supported: ${rootPath}`);
+  }
+  if (kind !== "local") {
+    throw new SandboxViolationError(`Unable to verify local non-network drive type (${drive}): ${rootPath}`);
+  }
+}
+
+/** Synchronous path syntax guard for already-authorized workspace reads/writes. */
 export function assertLocalNonNetworkRoot(
   rootPath: string,
   opts?: {
     platform?: NodeJS.Platform;
-    probeDriveType?: (driveLetter: string) => "local" | "remote" | "unknown";
+    probeDriveType?: (driveLetter: string) => WindowsDriveKind;
   },
 ): void {
-  if (isUncPath(rootPath)) {
-    throw new SandboxViolationError(
-      `Network/UNC path is not supported for active Press Make workspace or ledger: ${rootPath}`,
-    );
-  }
   const platform = opts?.platform ?? process.platform;
-  if (platform === "win32") {
-    const driveMatch = /^(?:\\\\\?\\)?([a-zA-Z]):[\\/]/.exec(rootPath);
-    if (driveMatch?.[1]) {
-      const probe = opts?.probeDriveType ?? probeWindowsDriveType;
-      const driveKind = probe(driveMatch[1]);
-      if (driveKind === "remote") {
-        throw new SandboxViolationError(
-          `Mapped network drive (${driveMatch[1].toUpperCase()}:) is not supported for active Press Make workspace or ledger: ${rootPath}`,
-        );
-      }
-      if (driveKind !== "local") {
-        const suffix = !opts?.probeDriveType && lastWinDriveProbeDiag ? ` [${lastWinDriveProbeDiag}]` : "";
-        throw new SandboxViolationError(
-          `Unable to verify local non-network drive type (${driveMatch[1].toUpperCase()}:) for active Press Make workspace or ledger: ${rootPath}${suffix}`,
-        );
-      }
+  const abs = normalizeLocalRootPath(rootPath, platform);
+  if (platform === "win32" && opts?.probeDriveType) {
+    assertDriveKind(abs, opts.probeDriveType(abs[0]!.toUpperCase()));
+  }
+}
+
+/** Authorizes and returns an absolute workspace path before any filesystem traversal. */
+export async function assertLocalNonNetworkRootAsync(
+  rootPath: string,
+  opts?: { driveHelperPath?: string; timeoutMs?: number },
+): Promise<string> {
+  const abs = normalizeLocalRootPath(rootPath, process.platform);
+  if (process.platform !== "win32") return abs;
+
+  const driveRoot = path.win32.parse(abs).root.toUpperCase();
+  const exe = opts?.driveHelperPath ??
+    fileURLToPath(new URL("../dist/bin/pressmake-drive-type.exe", import.meta.url));
+  let kind: WindowsDriveKind = "unknown";
+  if (DOS_ABSOLUTE_PATH.test(exe)) {
+    try {
+      const { stdout } = await execFileAsync(exe, [driveRoot], {
+        cwd: path.win32.dirname(exe),
+        encoding: "utf8",
+        env: { SystemRoot: process.env.SystemRoot || "C:\\Windows" },
+        maxBuffer: 32,
+        shell: false,
+        timeout: opts?.timeoutMs ?? 2000,
+        windowsHide: true,
+      });
+      if (stdout === "2" || stdout === "3" || stdout === "6") kind = "local";
+      if (stdout === "4") kind = "remote";
+    } catch {
+      // Spawn failure, excessive output or timeout leaves the drive unverified.
     }
+  }
+  assertDriveKind(abs, kind);
+  return abs;
+}
+
+type PathCheckOptions = { leaf?: "directory" | "file"; allowMissing?: boolean };
+
+function* pathSegments(targetPath: string): Generator<string> {
+  assertLocalNonNetworkRoot(targetPath);
+  const absolute = path.resolve(targetPath);
+  const { root } = path.parse(absolute);
+  let current = root;
+  yield current;
+  for (const name of absolute.slice(root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, name);
+    yield current;
+  }
+}
+
+function assertPathEntry(
+  segment: string,
+  stats: Stats,
+  isLeaf: boolean,
+  kind?: PathCheckOptions["leaf"],
+): void {
+  if (stats.isSymbolicLink()) {
+    const reason = isLeaf ? "Symlink/junction forbidden" : "Symlink ancestor forbidden (symlink/junction)";
+    throw new SandboxViolationError(`${reason} at path segment: ${segment}`);
+  }
+  if ((kind === "directory" && !stats.isDirectory()) || (kind === "file" && !stats.isFile())) {
+    throw new SandboxViolationError(`Expected ${kind} at path segment: ${segment}`);
+  }
+}
+
+function isDarwinRootAlias(segment: string, isLeaf: boolean): boolean {
+  return process.platform === "darwin" && !isLeaf && DARWIN_SYSTEM_ROOT_LINKS.has(segment);
+}
+
+/** Checks existing segments top-down so a symlink/junction is rejected before its children are accessed. */
+export async function assertNoSymlinkPath(
+  targetPath: string,
+  options?: PathCheckOptions,
+): Promise<void> {
+  const leaf = path.resolve(targetPath);
+  for (const segment of pathSegments(targetPath)) {
+    const isLeaf = segment === leaf;
+    if (isDarwinRootAlias(segment, isLeaf)) continue;
+    try {
+      assertPathEntry(segment, await lstat(segment), isLeaf, isLeaf ? options?.leaf : "directory");
+    } catch (err) {
+      if (options?.allowMissing && (err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+  }
+}
+
+/** Synchronous variant for opening the native SQLite handle. */
+export function assertNoSymlinkPathSync(targetPath: string, options?: PathCheckOptions): void {
+  const leaf = path.resolve(targetPath);
+  for (const segment of pathSegments(targetPath)) {
+    const isLeaf = segment === leaf;
+    if (isDarwinRootAlias(segment, isLeaf)) continue;
+    const stats = lstatSync(segment, { throwIfNoEntry: !options?.allowMissing });
+    if (!stats) return;
+    assertPathEntry(segment, stats, isLeaf, isLeaf ? options?.leaf : "directory");
   }
 }
 

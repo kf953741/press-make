@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
+import { buildWindowsDriveHelper } from "../../../packages/core/scripts/build-win-drive-helper.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
@@ -82,8 +83,8 @@ const [mainBuild, preloadBuild, workerBuild] = await Promise.all([
   }),
 ]);
 
-// Hard packaging invariant: inspect esbuild metafile AST graphs across ALL 3 bundles
-// (catches static imports, dynamic `import()`, `require()`, and transitive inputs with zero regex blind spots!)
+// Check the dependency graph esbuild can resolve at bundle time. Installed-app smoke checks
+// also inspect the shipped files and exercise the resolved runtime paths.
 function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) {
   const metafile = buildResult.metafile;
   if (!metafile) {
@@ -116,6 +117,14 @@ function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) 
 assertAllowedMetafileBundle("main.mjs", mainBuild, new Set(["electron"]));
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
 assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"]));
+
+if (targetPlatform === "win32") {
+  const helper = buildWindowsDriveHelper(targetArch);
+  if (!helper) throw new Error("Windows drive helper staging requires a Windows build host");
+  const binDir = path.join(extraRuntimeDir, "bin");
+  await mkdir(binDir, { recursive: true });
+  await cp(helper, path.join(binDir, path.basename(helper)), { dereference: true });
+}
 
 // Also include `esbuild` alongside Main for smoke-test bad-artifact build helper in unpacked runtime:
 // Actually Main uses `Phaser2DEngineAdapter` ONLY inside smoke test — let's bundle `esbuild` cleanly for

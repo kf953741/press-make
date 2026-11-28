@@ -3,6 +3,11 @@ import path from "node:path";
 import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 import {
+  assertLocalNonNetworkRoot,
+  assertLocalNonNetworkRootAsync,
+  assertNoSymlinkPath,
+} from "@pressmake/core";
+import {
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
@@ -47,27 +52,24 @@ function normalizePathKey(p: string): string {
  * segments for not-yet-created targets) so `/var/...` and `/private/var/...` on macOS (or Windows
  * drive casing differences) ALWAYS match consistently across Main authorization & Worker realpath!
  */
-async function canonicalizePathForAuth(targetPath: string): Promise<string> {
-  const abs = path.resolve(targetPath);
-  try {
-    return normalizePathKey(await realpath(abs));
-  } catch {
-    const tail: string[] = [];
-    let cur = abs;
-    while (true) {
+async function canonicalizePathForAuth(targetPath: string, driveHelperPath?: string): Promise<string> {
+  const abs = await assertLocalNonNetworkRootAsync(targetPath, driveHelperPath ? { driveHelperPath } : {});
+  await assertNoSymlinkPath(abs, { allowMissing: true });
+  const tail: string[] = [];
+  let cur = abs;
+  while (true) {
+    let canonical: string;
+    try {
+      canonical = await realpath(cur);
+    } catch (err) {
       const parent = path.dirname(cur);
-      if (parent === cur) {
-        return normalizePathKey(abs);
-      }
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || parent === cur) throw err;
       tail.unshift(path.basename(cur));
       cur = parent;
-      try {
-        const realAncestor = await realpath(cur);
-        return normalizePathKey(path.join(realAncestor, ...tail));
-      } catch {
-        // Keep walking up
-      }
+      continue;
     }
+    assertLocalNonNetworkRoot(canonical);
+    return normalizePathKey(path.join(canonical, ...tail));
   }
 }
 
@@ -90,24 +92,14 @@ async function assertSafeRegularFileInsideRoot(
   filePath: string,
   rootDir: string,
 ): Promise<string> {
+  await assertNoSymlinkPath(rootDir, { leaf: "directory" });
   const canonicalRoot = await realpath(rootDir);
   const absTarget = path.resolve(filePath);
   const rel = path.relative(canonicalRoot, absTarget);
   if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error(`Evidence file escapes project evidence directory: ${filePath}`);
   }
-  let cur = canonicalRoot;
-  for (const seg of rel.split(path.sep).filter(Boolean)) {
-    cur = path.join(cur, seg);
-    const segStat = await lstat(cur);
-    if (segStat.isSymbolicLink()) {
-      throw new Error(`Evidence file path traverses symlink/junction: ${cur}`);
-    }
-  }
-  const st = await lstat(absTarget);
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw new Error(`Evidence target is not a regular file: ${filePath}`);
-  }
+  await assertNoSymlinkPath(absTarget, { leaf: "file" });
   const canonicalTarget = await realpath(absTarget);
   const realRel = path.relative(canonicalRoot, canonicalTarget);
   if (realRel === "" || realRel.startsWith("..") || path.isAbsolute(realRel)) {
@@ -122,22 +114,57 @@ export function registerDesktopIpc(params: {
   secretStore: SecretStore;
   managedProjectsRoot: string;
   isPackaged: boolean;
+  driveHelperPath?: string;
   onPreviewOriginChanged?: (origin: string | null) => void;
 }): DesktopIpcController {
   const authorizedProjectDirs = new Set<string>();
   const authorizedImportFiles = new Set<string>();
   const authorizedExportPaths = new Set<string>();
   let activePreviewOrigin: string | null = null;
-  let activeWorkspaceDir: string | null = null;
+  let activeProject: StudioProjectSnapshot | null = null;
+  let projectRequestSequence = 0;
+  let lifecycleGeneration = 0;
+  let previewStopGeneration = 0;
+
+  const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
 
   const getCanonicalManagedRoot = async (): Promise<string> => {
+    const root = await canonicalize(params.managedProjectsRoot);
     await mkdir(params.managedProjectsRoot, { recursive: true });
-    return canonicalizePathForAuth(params.managedProjectsRoot);
+    return root;
   };
 
   const setPreviewOrigin = (origin: string | null) => {
     activePreviewOrigin = origin;
     params.onPreviewOriginChanged?.(origin);
+  };
+
+  const clearPreview = () => {
+    previewStopGeneration++;
+    setPreviewOrigin(null);
+  };
+
+  const switchProject = async (generation: number, load: () => Promise<StudioProjectSnapshot>) => {
+    if (generation < lifecycleGeneration) throw new Error("Project operation was superseded");
+    lifecycleGeneration = generation;
+    activeProject = null;
+    clearPreview();
+    const snap = await load();
+    if (generation !== lifecycleGeneration) throw new Error("Project operation was superseded");
+    authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
+    activeProject = snap;
+    return snap;
+  };
+
+  const currentSessionFor = (req: { projectId: string; projectSessionId?: string | undefined }): string => {
+    if (!activeProject || activeProject.project.projectId !== req.projectId) {
+      throw new Error(`Project handle mismatch: "${req.projectId}" is not the active project`);
+    }
+    const sessionId = activeProject.projectSessionId;
+    if (req.projectSessionId !== undefined && req.projectSessionId !== sessionId) {
+      throw new Error(`Project session has changed for "${req.projectId}"`);
+    }
+    return sessionId;
   };
 
   /**
@@ -201,25 +228,23 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.createManagedProject, async (_ev, rawReq) => {
     const req = CreateManagedProjectRequestSchema.parse(rawReq ?? {});
+    const generation = ++projectRequestSequence;
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     const stamp = Date.now().toString(36);
     const targetDir = path.join(canonicalManagedRoot, `${sanitizeSlug(req.name)}-${stamp}`);
-    authorizedProjectDirs.add(await canonicalizePathForAuth(targetDir));
-    setPreviewOrigin(null);
-    const snap = await params.worker.call<StudioProjectSnapshot>("createProject", {
+    authorizedProjectDirs.add(await canonicalize(targetDir));
+    return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
       name: req.name,
       skeletonId: req.skeletonId,
       autoBootstrapV1: req.autoBootstrapV1,
-    });
-    authorizedProjectDirs.add(await canonicalizePathForAuth(snap.workspaceDir));
-    activeWorkspaceDir = snap.workspaceDir;
-    return snap;
+    }));
   });
 
   handle(IPC_CHANNELS.createProjectAtAuthorizedDir, async (_ev, rawReq) => {
     const req = CreateProjectRequestSchema.parse(rawReq);
-    const canonicalTarget = await canonicalizePathForAuth(req.targetDir);
+    const generation = ++projectRequestSequence;
+    const canonicalTarget = await canonicalize(req.targetDir);
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     if (
       !authorizedProjectDirs.has(canonicalTarget) &&
@@ -227,16 +252,13 @@ export function registerDesktopIpc(params: {
     ) {
       throw new Error("Target directory was not authorized via native picker");
     }
-    setPreviewOrigin(null);
-    const snap = await params.worker.call<StudioProjectSnapshot>("createProject", req);
-    authorizedProjectDirs.add(await canonicalizePathForAuth(snap.workspaceDir));
-    activeWorkspaceDir = snap.workspaceDir;
-    return snap;
+    return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("createProject", req));
   });
 
   handle(IPC_CHANNELS.openProject, async (_ev, rawReq) => {
     const req = OpenProjectRequestSchema.parse(rawReq);
-    const canonicalTarget = await canonicalizePathForAuth(req.projectDir);
+    const generation = ++projectRequestSequence;
+    const canonicalTarget = await canonicalize(req.projectDir);
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     if (
       !authorizedProjectDirs.has(canonicalTarget) &&
@@ -244,16 +266,13 @@ export function registerDesktopIpc(params: {
     ) {
       throw new Error("Project directory was not authorized via native picker");
     }
-    setPreviewOrigin(null);
-    const snap = await params.worker.call<StudioProjectSnapshot>("openProject", req);
-    authorizedProjectDirs.add(await canonicalizePathForAuth(snap.workspaceDir));
-    activeWorkspaceDir = snap.workspaceDir;
-    return snap;
+    return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("openProject", req));
   });
 
   handle(IPC_CHANNELS.closeProject, async () => {
-    setPreviewOrigin(null);
-    activeWorkspaceDir = null;
+    lifecycleGeneration = ++projectRequestSequence;
+    activeProject = null;
+    clearPreview();
     return params.worker.call("closeProject");
   });
 
@@ -264,16 +283,22 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.startPreview, async (_ev, rawReq) => {
     const req = StartDesktopPreviewRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const stopGeneration = previewStopGeneration;
     const info = await params.worker.call<PreviewSessionInfo>("startPreview", {
       ...req,
+      projectSessionId,
       frameAncestorsOrigin: WORKBENCH_ORIGIN,
     });
+    if (stopGeneration !== previewStopGeneration || info.projectSessionId !== activeProject?.projectSessionId) {
+      throw new Error("Preview session was superseded");
+    }
     setPreviewOrigin(info.origin);
     return info;
   });
 
   handle(IPC_CHANNELS.stopPreview, async () => {
-    setPreviewOrigin(null);
+    clearPreview();
     return params.worker.call("stopPreview");
   });
 
@@ -289,36 +314,32 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.importAndAdoptLocalAsset, async (_ev, rawReq) => {
     const req = ImportLocalAssetRequestSchema.parse(rawReq);
-    const canonicalFile = await canonicalizePathForAuth(req.sourceFilePath);
+    const projectSessionId = currentSessionFor(req);
+    const canonicalFile = await canonicalize(req.sourceFilePath);
     if (!authorizedImportFiles.has(canonicalFile)) {
       throw new Error("Asset file path was not authorized via native file picker");
     }
-    return params.worker.call("importAndAdoptLocalAsset", req);
+    currentSessionFor({ ...req, projectSessionId });
+    return params.worker.call("importAndAdoptLocalAsset", { ...req, projectSessionId });
   });
 
   handle(IPC_CHANNELS.cancelActiveTurn, () => params.worker.call("cancelActiveTurn"));
 
   handle(IPC_CHANNELS.getRevisionEvidence, async (_ev, rawReq) => {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const workspaceDir = activeProject!.workspaceDir;
     const res = await params.worker.call<{
       revision: unknown;
       evidence: unknown;
       resolvedFramePaths: string[];
-    }>("getRevisionEvidence", req);
-
-    const workspaceDir =
-      activeWorkspaceDir ??
-      ((await params.worker.call<{ activeWorkspaceDir: string | null }>("getHostStatus"))
-        .activeWorkspaceDir);
-    const evidenceRoot = workspaceDir
-      ? path.join(workspaceDir, ".pressmake", "cas", "evidence")
-      : null;
+    }>("getRevisionEvidence", { ...req, projectSessionId });
+    const evidenceRoot = path.join(workspaceDir, ".pressmake", "cas", "evidence");
 
     // Convert verified regular non-symlink frame PNGs into bounded data URLs in Main
     // so Renderer never reads `file://` and Main never follows symlinks outside evidenceRoot!
     const frames: Array<{ name: string; dataUrl: string }> = [];
     for (const framePath of res.resolvedFramePaths.slice(0, 12)) {
-      if (!evidenceRoot) break;
       try {
         const safePath = await assertSafeRegularFileInsideRoot(framePath, evidenceRoot);
         const st = await lstat(safePath);
@@ -332,6 +353,7 @@ export function registerDesktopIpc(params: {
         // skip unreadable or non-conforming frame
       }
     }
+    currentSessionFor({ ...req, projectSessionId });
     return {
       revision: res.revision,
       evidence: res.evidence,
@@ -341,11 +363,13 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.exportRevisionZip, async (_ev, rawReq) => {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
-    const canonicalOut = await canonicalizePathForAuth(req.outZipPath);
+    const projectSessionId = currentSessionFor(req);
+    const canonicalOut = await canonicalize(req.outZipPath);
     if (!authorizedExportPaths.has(canonicalOut)) {
       throw new Error("Export ZIP path was not authorized via native save picker");
     }
-    return params.worker.call("exportRevisionZip", req);
+    currentSessionFor({ ...req, projectSessionId });
+    return params.worker.call("exportRevisionZip", { ...req, projectSessionId });
   });
 
   handle(IPC_CHANNELS.listConfiguredProviders, () => params.secretStore.listConfiguredProviders());
@@ -370,8 +394,8 @@ export function registerDesktopIpc(params: {
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true as const };
     }
-    const chosen = path.resolve(result.filePaths[0]!);
-    authorizedProjectDirs.add(await canonicalizePathForAuth(chosen));
+    const chosen = result.filePaths[0]!;
+    authorizedProjectDirs.add(await canonicalize(chosen));
     return { canceled: false as const, path: chosen };
   });
 
@@ -384,8 +408,8 @@ export function registerDesktopIpc(params: {
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true as const };
     }
-    const chosen = path.resolve(result.filePaths[0]!);
-    authorizedImportFiles.add(await canonicalizePathForAuth(chosen));
+    const chosen = result.filePaths[0]!;
+    authorizedImportFiles.add(await canonicalize(chosen));
     return { canceled: false as const, path: chosen };
   });
 
@@ -399,8 +423,8 @@ export function registerDesktopIpc(params: {
     if (result.canceled || !result.filePath) {
       return { canceled: true as const };
     }
-    const chosen = path.resolve(result.filePath);
-    authorizedExportPaths.add(await canonicalizePathForAuth(chosen));
+    const chosen = result.filePath;
+    authorizedExportPaths.add(await canonicalize(chosen));
     return { canceled: false as const, path: chosen };
   });
 
@@ -413,13 +437,13 @@ export function registerDesktopIpc(params: {
   return {
     getActivePreviewOrigin: () => activePreviewOrigin,
     authorizeProjectDir: async (dirPath) => {
-      authorizedProjectDirs.add(await canonicalizePathForAuth(dirPath));
+      authorizedProjectDirs.add(await canonicalize(dirPath));
     },
     authorizeImportFile: async (filePath) => {
-      authorizedImportFiles.add(await canonicalizePathForAuth(filePath));
+      authorizedImportFiles.add(await canonicalize(filePath));
     },
     authorizeExportPath: async (filePath) => {
-      authorizedExportPaths.add(await canonicalizePathForAuth(filePath));
+      authorizedExportPaths.add(await canonicalize(filePath));
     },
     dispose: () => {
       unsubscribeEvents();

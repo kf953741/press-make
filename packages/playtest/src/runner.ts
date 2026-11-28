@@ -18,6 +18,8 @@ import {
 import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { resolveChromiumBinary } from "./browser.js";
 import {
+  IN_PAGE_ARM_INPUT_DELIVERY_FN,
+  IN_PAGE_READ_INPUT_DELIVERY_FN,
   classifyRenderMode,
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
@@ -26,6 +28,7 @@ import {
   missingRequiredMetrics,
   parseDrainedTrajectory,
   type DrainedTrajectory,
+  type InputDeliveryBoundary,
 } from "./core-assertions.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
 
@@ -480,7 +483,7 @@ export class PlaywrightPlaytestRunner {
       const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
       let capturedMenu = false;
       try {
-        await page.screenshot({ path: frameMenu });
+        decodeStandardPngRgba(await page.screenshot({ path: frameMenu }));
         capturedMenu = true;
         frames.push(frameMenu);
       } catch (err) {
@@ -599,7 +602,7 @@ export class PlaywrightPlaytestRunner {
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
       let capturedPlaying = false;
       try {
-        await page.screenshot({ path: framePlaying });
+        decodeStandardPngRgba(await page.screenshot({ path: framePlaying }));
         capturedPlaying = true;
         frames.push(framePlaying);
       } catch (err) {
@@ -655,6 +658,7 @@ export class PlaywrightPlaytestRunner {
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
       let inputInteractionError: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
+      let inputDelivery: InputDeliveryBoundary | null = null;
       let snapInputEnd: GameSnapshot | null = null;
       let snapAfterRestart: GameSnapshot | null = null;
       let postRestartDrained: DrainedTrajectory = { points: [], violations: [] };
@@ -690,6 +694,8 @@ export class PlaywrightPlaytestRunner {
             }
           }
 
+          await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
+          const firstInputTraceIndex = trace.length;
           if (vp.hasTouch) {
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
@@ -726,6 +732,9 @@ export class PlaywrightPlaytestRunner {
             trace.push({ tick: inputDrained.points.at(-1)?.tick ?? 28, action: "key_up", key: "ArrowRight" });
             trace.push({ tick: inputDrained.points.at(-1)?.tick ?? 28, action: "key_up", key: "Space" });
           }
+          inputDelivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
+          const firstInput = trace[firstInputTraceIndex];
+          if (firstInput && inputDelivery) firstInput.tick = inputDelivery.tick;
         } catch (err) {
           inputInteractionError = err instanceof Error ? err.message : String(err);
         }
@@ -738,7 +747,7 @@ export class PlaywrightPlaytestRunner {
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
       let capturedAction = false;
       try {
-        await page.screenshot({ path: frameAction });
+        decodeStandardPngRgba(await page.screenshot({ path: frameAction }));
         capturedAction = true;
         frames.push(frameAction);
       } catch (err) {
@@ -755,6 +764,7 @@ export class PlaywrightPlaytestRunner {
             inputDrained,
             snapCtrlStart,
             snapInputStart,
+            inputDelivery,
           );
 
       assertions.push({
@@ -827,7 +837,7 @@ export class PlaywrightPlaytestRunner {
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
       let capturedRestart = false;
       try {
-        await page.screenshot({ path: frameRestart });
+        decodeStandardPngRgba(await page.screenshot({ path: frameRestart }));
         capturedRestart = true;
         frames.push(frameRestart);
       } catch (err) {

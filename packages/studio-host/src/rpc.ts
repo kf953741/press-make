@@ -2,6 +2,10 @@ import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "@pressmake/protocol";
 
 const TuningValueSchema = z.union([z.number().finite(), z.boolean()]);
+const ProjectSessionFields = {
+  projectId: z.string().min(1).max(128),
+  projectSessionId: z.string().uuid().optional(),
+};
 
 export const CreateProjectRequestSchema = z
   .object({
@@ -23,14 +27,14 @@ export type OpenProjectRequest = z.infer<typeof OpenProjectRequestSchema>;
 
 export const EnsureV1BootstrappedRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
   })
   .strict();
 export type EnsureV1BootstrappedRequest = z.infer<typeof EnsureV1BootstrappedRequestSchema>;
 
 export const StartPreviewRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
     revision: z.number().int().positive().optional(),
     frameAncestorsOrigin: z.string().min(1).max(256),
     seed: z.number().int().optional(),
@@ -41,7 +45,7 @@ export type StartPreviewRequest = z.infer<typeof StartPreviewRequestSchema>;
 
 export const SubmitTuningSaveRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     tuningPatch: z
@@ -53,7 +57,7 @@ export type SubmitTuningSaveRequest = z.infer<typeof SubmitTuningSaveRequestSche
 
 export const SubmitRollbackRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
     targetRevision: z.number().int().positive(),
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
@@ -63,7 +67,7 @@ export type SubmitRollbackRequest = z.infer<typeof SubmitRollbackRequestSchema>;
 
 export const ImportLocalAssetRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
     slotId: z.string().min(1).max(128),
     sourceFilePath: z.string().min(1).max(1024),
     expectedRevision: z.number().int().positive(),
@@ -81,7 +85,7 @@ export type CancelActiveTurnRequest = z.infer<typeof CancelActiveTurnRequestSche
 
 export const GetRevisionEvidenceRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
     revision: z.number().int().positive(),
   })
   .strict();
@@ -89,7 +93,7 @@ export type GetRevisionEvidenceRequest = z.infer<typeof GetRevisionEvidenceReque
 
 export const ExportRevisionZipRequestSchema = z
   .object({
-    projectId: z.string().min(1).max(128),
+    ...ProjectSessionFields,
     revision: z.number().int().positive(),
     outZipPath: z.string().min(1).max(1024),
   })

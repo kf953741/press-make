@@ -18,6 +18,7 @@ import {
   assertSafeRelativePosixPath,
   canonicalJson,
   inferArtifactContentType,
+  isValidSha256Hex,
   type ArtifactFileEntry,
   type ArtifactManifest,
   type BuiltArtifact,
@@ -32,6 +33,7 @@ import {
 import {
   SandboxViolationError,
   assertLocalNonNetworkRoot,
+  assertNoSymlinkPath,
   clearTrackedWorkspaceFiles,
   createRestrictedWorkspaceOps,
   isForbiddenWorkspaceSegment,
@@ -185,6 +187,8 @@ async function collectTrackedFilesStrict(
  * - Sealing metadata lives outside user file trees (`sealed.json` / `source-manifest.json` siblings of `tree/` & `files/`)
  */
 export class LocalCasStore {
+  readonly storeRoot: string;
+  private canonicalStoreRoot?: string;
   readonly sourcesDir: string;
   readonly artifactsDir: string;
   readonly evidenceDir: string;
@@ -192,59 +196,45 @@ export class LocalCasStore {
   readonly candidatesDir: string;
   readonly locksDir: string;
 
-  constructor(readonly storeRoot: string) {
+  constructor(storeRoot: string) {
     assertLocalNonNetworkRoot(storeRoot);
-    this.sourcesDir = path.join(storeRoot, "sources");
-    this.artifactsDir = path.join(storeRoot, "artifacts");
-    this.evidenceDir = path.join(storeRoot, "evidence");
-    this.stagingDir = path.join(storeRoot, "staging");
-    this.candidatesDir = path.join(storeRoot, "candidates");
-    this.locksDir = path.join(storeRoot, "locks");
+    this.storeRoot = path.resolve(storeRoot);
+    this.sourcesDir = path.join(this.storeRoot, "sources");
+    this.artifactsDir = path.join(this.storeRoot, "artifacts");
+    this.evidenceDir = path.join(this.storeRoot, "evidence");
+    this.stagingDir = path.join(this.storeRoot, "staging");
+    this.candidatesDir = path.join(this.storeRoot, "candidates");
+    this.locksDir = path.join(this.storeRoot, "locks");
   }
 
   async init(): Promise<void> {
-    const ensureSafeDir = async (dirPath: string, canonicalParent?: string): Promise<string> => {
-      try {
-        const st = await lstat(dirPath);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          throw new SandboxViolationError(
-            `CAS directory path is a symlink/junction or non-directory: ${dirPath}`,
-          );
-        }
-      } catch (err) {
-        if (err instanceof SandboxViolationError) throw err;
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          await mkdir(dirPath, { recursive: true });
-          const st = await lstat(dirPath);
-          if (st.isSymbolicLink() || !st.isDirectory()) {
-            throw new SandboxViolationError(
-              `Created CAS directory failed non-symlink directory check: ${dirPath}`,
-            );
-          }
-        } else {
-          throw err;
-        }
-      }
-      const realDir = await realpath(dirPath);
-      if (canonicalParent) {
-        const rel = path.relative(canonicalParent, realDir);
-        if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
-          throw new SandboxViolationError(`CAS subdirectory escapes store root: ${dirPath}`);
-        }
-      }
-      return realDir;
-    };
+    await assertNoSymlinkPath(this.storeRoot, { leaf: "directory", allowMissing: true });
+    await mkdir(this.storeRoot, { recursive: true });
+    await assertNoSymlinkPath(this.storeRoot, { leaf: "directory" });
+    this.canonicalStoreRoot = await realpath(this.storeRoot);
+    assertLocalNonNetworkRoot(this.canonicalStoreRoot);
+    await Promise.all(
+      [this.sourcesDir, this.artifactsDir, this.evidenceDir, this.stagingDir, this.candidatesDir, this.locksDir]
+        .map(async (dir) => {
+          const safe = await this.checkStorePath(dir, "directory", true);
+          await mkdir(safe, { recursive: true });
+          await assertNoSymlinkPath(safe, { leaf: "directory" });
+        }),
+    );
+  }
 
-    const canonicalStoreRoot = await ensureSafeDir(this.storeRoot);
-    assertLocalNonNetworkRoot(canonicalStoreRoot);
-    await Promise.all([
-      ensureSafeDir(this.sourcesDir, canonicalStoreRoot),
-      ensureSafeDir(this.artifactsDir, canonicalStoreRoot),
-      ensureSafeDir(this.evidenceDir, canonicalStoreRoot),
-      ensureSafeDir(this.stagingDir, canonicalStoreRoot),
-      ensureSafeDir(this.candidatesDir, canonicalStoreRoot),
-      ensureSafeDir(this.locksDir, canonicalStoreRoot),
-    ]);
+  private async checkStorePath(
+    target: string,
+    leaf: "file" | "directory",
+    allowMissing = false,
+  ): Promise<string> {
+    const rel = path.relative(this.storeRoot, target);
+    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new SandboxViolationError(`Path escapes CAS store root: ${target}`);
+    }
+    const canonical = path.join(this.canonicalStoreRoot ?? this.storeRoot, rel);
+    await assertNoSymlinkPath(canonical, { leaf, allowMissing });
+    return canonical;
   }
 
   /**
@@ -304,17 +294,19 @@ export class LocalCasStore {
     const manifestObj: SourceSnapshotManifest = { schemaVersion: 1, files: index };
     const manifestBytes = Buffer.from(canonicalJson(manifestObj), "utf8");
     const sourceRev = sha256Hex(manifestBytes);
-    const destDir = path.join(this.sourcesDir, sourceRev);
+    const destDir = await this.checkStorePath(path.join(this.sourcesDir, sourceRev), "directory", true);
+
+    const sourcesDir = path.dirname(destDir);
 
     // If destination already exists, verify integrity AND ensure parent directory is durably synced!
     if (await this.exists(destDir)) {
       await this.verifySealedSource(sourceRev);
-      await syncDir(this.sourcesDir);
+      await syncDir(sourcesDir);
       return { sourceRev, fileCount: relFiles.length };
     }
 
-    await mkdir(this.sourcesDir, { recursive: true });
-    const tmpDir = path.join(this.sourcesDir, `.tmp-src-${randomUUID()}`);
+    await mkdir(sourcesDir, { recursive: true });
+    const tmpDir = path.join(sourcesDir, `.tmp-src-${randomUUID()}`);
     const treeDir = path.join(tmpDir, "tree");
     try {
       await mkdir(treeDir, { recursive: true });
@@ -360,7 +352,7 @@ export class LocalCasStore {
           throw err;
         }
       }
-      await syncDir(this.sourcesDir);
+      await syncDir(sourcesDir);
     } catch (err) {
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       throw err;
@@ -373,21 +365,25 @@ export class LocalCasStore {
    * Verifies every file byte, manifest hash, and exact file set of a sealed source snapshot.
    */
   async verifySealedSource(sourceRev: string): Promise<SourceSnapshotManifest> {
+    if (!isValidSha256Hex(sourceRev)) throw new Error(`Invalid source revision digest: ${sourceRev}`);
     const srcDir = path.join(this.sourcesDir, sourceRev);
     const treeDir = path.join(srcDir, "tree");
-    const sealedRaw = await readFile(path.join(srcDir, "sealed.json"), "utf8");
+    const sealedPath = await this.checkStorePath(path.join(srcDir, "sealed.json"), "file");
+    const sealedRaw = await readFile(sealedPath, "utf8");
     const sealed = JSON.parse(sealedRaw) as { schemaVersion?: number; sourceRev?: string };
     if (sealed.schemaVersion !== 1 || sealed.sourceRev !== sourceRev) {
       throw new Error(`Corrupted sealed.json for sourceRev ${sourceRev}`);
     }
 
-    const manifestRaw = await readFile(path.join(srcDir, "source-manifest.json"), "utf8");
+    const manifestPath = await this.checkStorePath(path.join(srcDir, "source-manifest.json"), "file");
+    const manifestRaw = await readFile(manifestPath, "utf8");
     const manifest = JSON.parse(manifestRaw) as SourceSnapshotManifest;
     if (sha256Hex(canonicalJson(manifest)) !== sourceRev) {
       throw new Error(`Source manifest digest mismatch for sourceRev ${sourceRev}`);
     }
 
-    const diskFiles = await collectTrackedFilesStrict(treeDir, false, true);
+    const safeTree = await this.checkStorePath(treeDir, "directory");
+    const diskFiles = await collectTrackedFilesStrict(safeTree, false, true);
     if (diskFiles.length !== manifest.files.length) {
       throw new Error(
         `Source snapshot file count mismatch for ${sourceRev}: disk=${diskFiles.length}, manifest=${manifest.files.length}`,
@@ -399,7 +395,7 @@ export class LocalCasStore {
       if (!diskSet.has(entry.path)) {
         throw new Error(`Source snapshot missing file ${entry.path} in ${sourceRev}`);
       }
-      const buf = await readFile(path.join(treeDir, entry.path));
+      const buf = await readFile(await this.checkStorePath(path.join(treeDir, entry.path), "file"));
       if (buf.byteLength !== entry.bytes || sha256Hex(buf) !== entry.sha256Hex) {
         throw new Error(`Source snapshot integrity mismatch for ${entry.path} in ${sourceRev}`);
       }
@@ -417,7 +413,8 @@ export class LocalCasStore {
     if (!manifest.files.some((f) => f.path === safe)) {
       return null;
     }
-    return readFile(path.join(this.sourcesDir, sourceRev, "tree", safe), "utf8");
+    const file = await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "tree", safe), "file");
+    return readFile(file, "utf8");
   }
 
   /**
@@ -434,7 +431,7 @@ export class LocalCasStore {
     const payload = new Map<string, Buffer>();
     for (const entry of manifest.files) {
       assertSafeRelativePosixPath(entry.path);
-      const buf = await readFile(path.join(treeDir, entry.path));
+      const buf = await readFile(await this.checkStorePath(path.join(treeDir, entry.path), "file"));
       if (buf.byteLength !== entry.bytes || sha256Hex(buf) !== entry.sha256Hex) {
         throw new Error(`Snapshot verification failed before restore: ${entry.path}`);
       }
@@ -465,7 +462,7 @@ export class LocalCasStore {
     const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
 
     const id = randomUUID();
-    const base = path.join(this.stagingDir, `build-${id}`);
+    const base = await this.checkStorePath(path.join(this.stagingDir, `build-${id}`), "directory", true);
     const stagingWorkspace = path.join(base, "work");
     const stagingOutDir = path.join(base, "out");
     await mkdir(stagingWorkspace, { recursive: true });
@@ -474,7 +471,8 @@ export class LocalCasStore {
     for (const entry of manifest.files) {
       const dest = path.join(stagingWorkspace, entry.path);
       await mkdir(path.dirname(dest), { recursive: true });
-      await copyFile(path.join(treeDir, entry.path), dest);
+      const src = await this.checkStorePath(path.join(treeDir, entry.path), "file");
+      await copyFile(src, dest);
     }
 
     return {
@@ -548,12 +546,13 @@ export class LocalCasStore {
       );
     }
 
-    const sealedDir = path.join(this.artifactsDir, artifactDigestHex);
+    const sealedDir = await this.checkStorePath(path.join(this.artifactsDir, artifactDigestHex), "directory", true);
+    const artifactsDir = path.dirname(sealedDir);
     const filesSubDir = path.join(sealedDir, "files");
 
     if (await this.exists(sealedDir)) {
       await this.verifySealedArtifact(artifactDigestHex);
-      await syncDir(this.artifactsDir);
+      await syncDir(artifactsDir);
       return {
         manifest: canonicalManifest,
         artifactDigestHex,
@@ -564,8 +563,8 @@ export class LocalCasStore {
       };
     }
 
-    await mkdir(this.artifactsDir, { recursive: true });
-    const tmpDir = path.join(this.artifactsDir, `.tmp-art-${randomUUID()}`);
+    await mkdir(artifactsDir, { recursive: true });
+    const tmpDir = path.join(artifactsDir, `.tmp-art-${randomUUID()}`);
     const tmpFilesDir = path.join(tmpDir, "files");
     try {
       await mkdir(tmpFilesDir, { recursive: true });
@@ -611,7 +610,7 @@ export class LocalCasStore {
           throw err;
         }
       }
-      await syncDir(this.artifactsDir);
+      await syncDir(artifactsDir);
     } catch (err) {
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       throw err;
@@ -636,15 +635,17 @@ export class LocalCasStore {
     manifest: ArtifactManifest;
     filesDir: string;
   }> {
+    if (!isValidSha256Hex(artifactDigestHex)) throw new Error(`Invalid artifact digest: ${artifactDigestHex}`);
     const sealedDir = path.join(this.artifactsDir, artifactDigestHex);
-    const filesDir = path.join(sealedDir, "files");
-    const sealedRaw = await readFile(path.join(sealedDir, "sealed.json"), "utf8");
+    const sealedPath = await this.checkStorePath(path.join(sealedDir, "sealed.json"), "file");
+    const sealedRaw = await readFile(sealedPath, "utf8");
     const sealed = JSON.parse(sealedRaw) as { schemaVersion?: number; artifactDigestHex?: string };
     if (sealed.schemaVersion !== 1 || sealed.artifactDigestHex !== artifactDigestHex) {
       throw new Error(`Corrupted sealed.json for artifact ${artifactDigestHex}`);
     }
 
-    const rawManifest = await readFile(path.join(sealedDir, "manifest.json"), "utf8");
+    const manifestPath = await this.checkStorePath(path.join(sealedDir, "manifest.json"), "file");
+    const rawManifest = await readFile(manifestPath, "utf8");
     const parsed = ArtifactManifestSchema.parse(JSON.parse(rawManifest));
     const rehashed = normalizeAndHashManifest(parsed);
     if (rehashed.artifactDigestHex !== artifactDigestHex) {
@@ -653,6 +654,7 @@ export class LocalCasStore {
       );
     }
 
+    const filesDir = await this.checkStorePath(path.join(sealedDir, "files"), "directory");
     await verifyBuiltArtifactOnDisk({
       manifest: rehashed.canonicalManifest,
       artifactDigestHex: rehashed.artifactDigestHex,
@@ -671,7 +673,7 @@ export class LocalCasStore {
 
   async saveEvidenceBundle(evidence: PlaytestEvidence): Promise<string> {
     const dir = path.join(this.evidenceDir, evidence.evidenceId);
-    const filePath = path.join(dir, "evidence.json");
+    const filePath = await this.checkStorePath(path.join(dir, "evidence.json"), "file", true);
     await writeFileAtomicDurable(filePath, JSON.stringify(evidence, null, 2));
     return filePath;
   }
@@ -683,9 +685,10 @@ export class LocalCasStore {
   ): Promise<{ contentHash: string; localPath: string }> {
     const contentHash = sha256Hex(bytes);
     const ext = extension.startsWith(".") ? extension : `.${extension}`;
-    const localPath = path.join(
-      this.candidatesDir,
-      `${candidateId}-${contentHash.slice(0, 12)}${ext}`,
+    const localPath = await this.checkStorePath(
+      path.join(this.candidatesDir, `${candidateId}-${contentHash.slice(0, 12)}${ext}`),
+      "file",
+      true,
     );
     await writeFileAtomicDurable(localPath, bytes);
     return { contentHash, localPath };
