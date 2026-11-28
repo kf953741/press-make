@@ -52,6 +52,8 @@ export interface EngineAdapter {
   readonly displayName: string;
   detectEnvironment?(): Promise<EngineEnvironmentStatus>;
   scaffold(targetDir: string, skeletonId: string, projectName: string): Promise<void>;
+  /** Optional controlled pre-edit migration/preparation hook invoked on the isolated candidate copy BEFORE edits & source snapshot. */
+  prepareCandidateWorkspace?(workspaceDir: string): Promise<void>;
   validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport>;
   build(stagingDir: string, outDir: string, limits: RunLimits): Promise<BuiltArtifact>;
   playtestProfile(project: ProjectMeta): PlaytestProfile;

@@ -696,20 +696,27 @@ export class LocalLedger {
         if (sameProfile && sameSuite) {
           return;
         }
-        // Controlled monotonic upgrade ONLY for legacy Godot 4 smoke policy -> strict gameplay policy!
-        // Never allows weakening any policy, changing engineId, or changing expectedSuiteVersion.
-        const isMonotonicGodotUpgrade =
-          sameSuite &&
-          existing.profile.engineId === "godot-4" &&
-          profile.engineId === "godot-4" &&
-          existing.profile.requiresPressMakeHook === false &&
-          existing.profile.allowSmokePromotion === true &&
-          profile.requiresPressMakeHook === true &&
-          profile.allowSmokePromotion === false &&
+        // Controlled monotonic strengthening ONLY for legacy Godot 4 policies (e.g. smoke -> strict gameplay,
+        // or requiresWebGL false -> true). Never allows weakening any policy, changing engineId, or changing suiteVersion.
+        const noWeakening =
+          (!existing.profile.requiresWebGL || profile.requiresWebGL) &&
+          (!existing.profile.requiresPressMakeHook || profile.requiresPressMakeHook) &&
+          (Boolean(existing.profile.allowSmokePromotion) || !profile.allowSmokePromotion) &&
           existing.profile.mandatoryAssertions.every((a) => profile.mandatoryAssertions.includes(a)) &&
           existing.profile.viewports.every((ev) =>
             profile.viewports.some((pv) => pv.id === ev.id && pv.width === ev.width && pv.height === ev.height),
           );
+        const strictlyStronger =
+          (!existing.profile.requiresWebGL && profile.requiresWebGL) ||
+          (!existing.profile.requiresPressMakeHook && profile.requiresPressMakeHook) ||
+          (Boolean(existing.profile.allowSmokePromotion) && !profile.allowSmokePromotion) ||
+          profile.mandatoryAssertions.length > existing.profile.mandatoryAssertions.length;
+        const isMonotonicGodotUpgrade =
+          sameSuite &&
+          existing.profile.engineId === "godot-4" &&
+          profile.engineId === "godot-4" &&
+          noWeakening &&
+          strictlyStronger;
         if (isMonotonicGodotUpgrade) {
           const now = new Date().toISOString();
           this.db
@@ -805,16 +812,28 @@ export class LocalLedger {
    * Updates `baseline_source_rev` strictly BEFORE `v1` exists (e.g. during controlled legacy
    * Godot 4 template bridge migration) so `v1` starts from the migrated zero-eval bridge.
    */
-  updatePreV1BaselineSourceRev(projectId: string, sourceRev: string): boolean {
+  updatePreV1BaselineSourceRev(
+    projectId: string,
+    sourceRev: string,
+    expectedLeaseId?: string,
+  ): boolean {
     return this.runTransaction(() => {
       const now = new Date().toISOString();
-      const res = this.db
-        .prepare(
-          `UPDATE projects
-           SET baseline_source_rev = ?, updated_at = ?
-           WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id IS NULL`,
-        )
-        .run(sourceRev, now, projectId);
+      const res = expectedLeaseId
+        ? this.db
+            .prepare(
+              `UPDATE projects
+               SET baseline_source_rev = ?, updated_at = ?
+               WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id = ?`,
+            )
+            .run(sourceRev, now, projectId, expectedLeaseId)
+        : this.db
+            .prepare(
+              `UPDATE projects
+               SET baseline_source_rev = ?, updated_at = ?
+               WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id IS NULL`,
+            )
+            .run(sourceRev, now, projectId);
       return res.changes === 1;
     });
   }

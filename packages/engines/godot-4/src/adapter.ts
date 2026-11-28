@@ -28,10 +28,12 @@ import {
   type ParsedGodotBuild,
 } from "./discovery.js";
 import {
+  ensureWebExportPreset,
   exportGodotWeb,
   readGodotExecutableVersion,
   runGodotHeadless,
   scanGodotScriptsForUnsafeApis,
+  upgradeLegacyGodotBridgeIfNeeded,
 } from "./runner.js";
 import { GODOT_WEB_TEMPLATE_FILES, getGodotTemplatesFolder, hasGodotWebTemplates } from "./templates.js";
 
@@ -101,13 +103,11 @@ export async function probeGodotEnvironment(
   const selfContained = await isSelfContainedGodot(executablePath);
   const templatesFolder =
     opts?.templatesFolder?.trim() || getGodotTemplatesFolder(version, { executablePath, selfContained });
-  let webTemplatesInstalled: boolean;
-  if (opts?.templatesFolder?.trim()) {
-    const files = new Set(await readdir(templatesFolder).catch(() => []));
-    webTemplatesInstalled = GODOT_WEB_TEMPLATE_FILES.every((required) => files.has(required));
-  } else {
-    webTemplatesInstalled = await hasGodotWebTemplates(version, { executablePath, selfContained });
-  }
+  const webTemplatesInstalled = await hasGodotWebTemplates(version, {
+    folder: templatesFolder,
+    executablePath,
+    selfContained,
+  });
 
   let details = `Godot ${version} 已就绪，单线程 Web 导出模板已安装。`;
   if (problem === "old") {
@@ -385,6 +385,13 @@ export class Godot4EngineAdapter implements EngineAdapter {
       defaultSeed: 42,
       defaultSceneId: "lantern-main",
     };
+  }
+
+  async prepareCandidateWorkspace(workspaceDir: string): Promise<void> {
+    const upgraded = await upgradeLegacyGodotBridgeIfNeeded(workspaceDir, this.templatesRoot);
+    if (upgraded) {
+      await ensureWebExportPreset(workspaceDir);
+    }
   }
 }
 

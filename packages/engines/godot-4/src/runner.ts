@@ -140,6 +140,26 @@ function buildDarwinSandboxProfile(params: {
       return os.homedir();
     }
   })();
+  const realOsTmpDir = (() => {
+    try {
+      return realpathSync(os.tmpdir());
+    } catch {
+      return path.resolve(os.tmpdir());
+    }
+  })();
+  const deniedReadRoots = new Set<string>([
+    "/Users",
+    realHome,
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+  ]);
+  if (realOsTmpDir && realOsTmpDir !== "/") {
+    deniedReadRoots.add(realOsTmpDir);
+  }
   const exeScope = resolveDarwinReadableExeScope(params.executableRealPath);
   const roAllows = [
     `(allow file-read-data (${exeScope.kind} "${escapeSbplString(exeScope.path)}"))`,
@@ -164,13 +184,9 @@ function buildDarwinSandboxProfile(params: {
     "(deny network*)",
     "(deny file-write*)",
     '(allow file-write* (literal "/dev/null"))',
-    // Strict read boundary: deny reading user home & shared temp trees by default so candidate
-    // scripts CANNOT read arbitrary host files or sibling temp probes!
-    `(deny file-read-data (subpath "${escapeSbplString(realHome)}"))`,
-    '(deny file-read-data (subpath "/tmp"))',
-    '(deny file-read-data (subpath "/private/tmp"))',
-    '(deny file-read-data (subpath "/var/folders"))',
-    '(deny file-read-data (subpath "/private/var/folders"))',
+    // Strict read boundary: deny reading user home & ALL shared temp trees (/tmp, /var/tmp, /var/folders, custom TMPDIR)
+    // by default; SBPL evaluates last-match-wins so ONLY explicit scoped roAllows/rwAllows below are readable!
+    ...[...deniedReadRoots].map((dir) => `(deny file-read-data (subpath "${escapeSbplString(dir)}"))`),
     ...roAllows,
     ...rwAllows,
   ].join("\n");
@@ -190,6 +206,7 @@ function findWindowsGodotSandboxHelper(): string | null {
   }
   candidates.push(
     fileURLToPath(new URL("./bin/pressmake-godot-sandbox.exe", import.meta.url)),
+    fileURLToPath(new URL("../dist/bin/pressmake-godot-sandbox.exe", import.meta.url)),
     fileURLToPath(new URL("../bin/pressmake-godot-sandbox.exe", import.meta.url)),
   );
   const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
@@ -408,6 +425,7 @@ export async function runGodotProcess(
           }
         } else {
           const realHome = await realpath(os.homedir()).catch(() => os.homedir());
+          const realTmp = await realpath(os.tmpdir()).catch(() => path.resolve(os.tmpdir()));
           const exeDir = path.dirname(realExe);
           const bwrapArgs: string[] = [
             "--unshare-net",
@@ -418,11 +436,14 @@ export async function runGodotProcess(
             "--tmpfs",
             "/tmp",
             "--tmpfs",
+            "/var/tmp",
+            "--tmpfs",
             realHome,
-            "--ro-bind",
-            exeDir,
-            exeDir,
           ];
+          if (realTmp && realTmp !== "/" && realTmp !== "/tmp" && realTmp !== "/var/tmp") {
+            bwrapArgs.push("--tmpfs", realTmp);
+          }
+          bwrapArgs.push("--ro-bind", exeDir, exeDir);
           for (const ro of readOnlyDirs) bwrapArgs.push("--ro-bind", ro, ro);
           for (const rw of writableDirs) bwrapArgs.push("--bind", rw, rw);
           bwrapArgs.push("--", executable, ...args);
@@ -1135,7 +1156,10 @@ export async function exportGodotWeb(
  * (which used `JavaScriptBridge.eval(...)` and lacked `__PRESSMAKE_GODOT__`) to the zero-eval bridge
  * template while leaving custom user scripts untouched.
  */
-export async function upgradeLegacyGodotBridgeIfNeeded(workspaceDir: string): Promise<boolean> {
+export async function upgradeLegacyGodotBridgeIfNeeded(
+  workspaceDir: string,
+  templatesDir?: string,
+): Promise<boolean> {
   const mainGdPath = path.join(workspaceDir, "scripts", "main.gd");
   let current: string;
   try {
@@ -1147,9 +1171,15 @@ export async function upgradeLegacyGodotBridgeIfNeeded(workspaceDir: string): Pr
   if (!/JavaScriptBridge\s*\.\s*eval\s*\(/.test(current) || current.includes("__PRESSMAKE_GODOT__")) {
     return false;
   }
-  const templateMainGd = fileURLToPath(
-    new URL("../templates/lantern-hopper/scripts/main.gd", import.meta.url),
-  );
+  const templateCandidates = [
+    ...(templatesDir ? [path.join(templatesDir, "lantern-hopper", "scripts", "main.gd")] : []),
+    fileURLToPath(new URL("../templates/lantern-hopper/scripts/main.gd", import.meta.url)),
+    fileURLToPath(new URL("../godot-templates/lantern-hopper/scripts/main.gd", import.meta.url)),
+  ];
+  const templateMainGd = templateCandidates.find((p) => existsSync(p));
+  if (!templateMainGd) {
+    throw new Error(`Unable to locate Godot 4 Lantern Hopper main.gd template for legacy bridge upgrade`);
+  }
   const nextContent = await readFile(templateMainGd, "utf8");
   const tmpPath = `${mainGdPath}.mig-${randomUUID()}`;
   await writeFile(tmpPath, nextContent, "utf8");

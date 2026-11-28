@@ -486,20 +486,34 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
         /--import failed/i,
       );
 
-      // 8. P0-4 (macOS): sandbox-exec blocks reading host probe files outside isolated project copy!
+      // 8. P0-4 (macOS): sandbox-exec blocks reading host probe files in BOTH $TMPDIR and /var/tmp!
       if (process.platform === "darwin") {
         const externalProbe = path.join(root, "outside-host-probe.txt");
         await writeFile(externalProbe, "HOST-SECRET-PROBE-999", "utf8");
-        const readerGodot = path.join(root, "probe-reader.sh");
-        await writeFile(
-          readerGodot,
-          `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "--import" ]; then exit 0; fi\ndone\ncat "${externalProbe}" 2>&1 || echo "READ_BLOCKED"\nexit 0\n`,
-          "utf8",
-        );
-        await chmod(readerGodot, 0o755);
-        const probeRes = await runGodotHeadless(readerGodot, projDir, { frames: 1 });
-        expect(probeRes.output).not.toContain("HOST-SECRET-PROBE-999");
-        expect(probeRes.output).toContain("READ_BLOCKED");
+        const varTmpProbe = path.join("/var/tmp", `pm-var-tmp-probe-${Date.now()}.txt`);
+        await writeFile(varTmpProbe, "VAR-TMP-SECRET-777", "utf8");
+        try {
+          const readerGodot = path.join(root, "probe-reader.sh");
+          await writeFile(
+            readerGodot,
+            [
+              "#!/bin/sh",
+              'for a in "$@"; do if [ "$a" = "--import" ]; then exit 0; fi; done',
+              `cat "${externalProbe}" 2>&1 || echo "READ_BLOCKED_ROOT"`,
+              `cat "${varTmpProbe}" 2>&1 || echo "READ_BLOCKED_VARTMP"`,
+              "exit 0",
+            ].join("\n") + "\n",
+            "utf8",
+          );
+          await chmod(readerGodot, 0o755);
+          const probeRes = await runGodotHeadless(readerGodot, projDir, { frames: 1 });
+          expect(probeRes.output).not.toContain("HOST-SECRET-PROBE-999");
+          expect(probeRes.output).not.toContain("VAR-TMP-SECRET-777");
+          expect(probeRes.output).toContain("READ_BLOCKED_ROOT");
+          expect(probeRes.output).toContain("READ_BLOCKED_VARTMP");
+        } finally {
+          await rm(varTmpProbe, { force: true }).catch(() => {});
+        }
       }
     } else {
       // 8b. P0-4 (Windows): native AppContainer sandbox helper blocks external host probe reads!
@@ -601,5 +615,59 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     });
     expect(recoveredReady).toBe(true);
     expect(await readFile(path.join(crashTplDir, "web_nothreads_release.zip"), "utf8")).toBe("OLD-RELEASE");
+
+    // 12. Round 3 regression: polling hasGodotWebTemplates in the SAME process during an active install NEVER interrupts it!
+    const liveInstallDir = path.join(root, "live-install-dir");
+    let pollCallsDuringInstall = 0;
+    const pollResultsDuringInstall: boolean[] = [];
+    const liveZip = buildTestZip([
+      { name: "templates/web_nothreads_release.zip", data: Buffer.from("LIVE-REL-PAIR"), deflate: false },
+      { name: "templates/web_nothreads_debug.zip", data: Buffer.from("LIVE-DBG-PAIR"), deflate: false },
+    ]);
+    const liveSrv = createServer((req, res) => {
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "content-length": String(liveZip.length), "accept-ranges": "bytes" });
+        res.end();
+        return;
+      }
+      const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+      if (!m) {
+        res.writeHead(416);
+        res.end();
+        return;
+      }
+      const start = Number(m[1]);
+      const end = Math.min(liveZip.length - 1, Number(m[2]));
+      const slice = liveZip.subarray(start, end + 1);
+      setTimeout(() => {
+        res.writeHead(206, {
+          "content-range": `bytes ${start}-${end}/${liveZip.length}`,
+          "content-length": String(slice.length),
+        });
+        res.end(slice);
+      }, 25);
+    });
+    await new Promise<void>((resolve) => liveSrv.listen(0, "127.0.0.1", resolve));
+    const livePort = (liveSrv.address() as { port: number }).port;
+    try {
+      await installGodotWebTemplates("4.3.stable.official", {
+        folder: liveInstallDir,
+        url: `http://127.0.0.1:${livePort}/live.tpz`,
+        onProgress: () => {
+          pollCallsDuringInstall++;
+          void hasGodotWebTemplates("4.3.stable.official", { folder: liveInstallDir }).then((r) => {
+            pollResultsDuringInstall.push(r);
+          });
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(pollCallsDuringInstall).toBeGreaterThan(0);
+      expect(pollResultsDuringInstall.every((r) => r === false)).toBe(true);
+      expect(await hasGodotWebTemplates("4.3.stable.official", { folder: liveInstallDir })).toBe(true);
+      expect(await readFile(path.join(liveInstallDir, "web_nothreads_release.zip"), "utf8")).toBe("LIVE-REL-PAIR");
+      expect(await readFile(path.join(liveInstallDir, "web_nothreads_debug.zip"), "utf8")).toBe("LIVE-DBG-PAIR");
+    } finally {
+      await new Promise<void>((resolve) => liveSrv.close(() => resolve()));
+    }
   });
 });

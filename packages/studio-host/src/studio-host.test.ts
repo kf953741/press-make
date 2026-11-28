@@ -1840,6 +1840,77 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         outZipPath: outZip2,
       });
       expect(zipRes.fileCount).toBeGreaterThan(0);
+
+      // 4. Round 3 regression: opening a legacy 3c7edf5 Godot 4 project (smoke policy + JavaScriptBridge.eval main.gd)
+      //    monotonically upgrades its policy AND updates baseline_source_rev AND prepares v1 candidates cleanly!
+      await host.closeProject();
+      const legacyGodotDir = path.join(tmpRoot, "legacy-godot-upgrade");
+      const createdLg = await host.createProject({
+        targetDir: legacyGodotDir,
+        name: "Legacy Godot",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+        autoBootstrapV1: false,
+      });
+      const lgMeta = createdLg.project;
+      await host.closeProject();
+
+      const legacyMainGdPath = path.join(legacyGodotDir, "scripts", "main.gd");
+      await writeFile(
+        legacyMainGdPath,
+        'extends Node2D\nfunc _ready():\n  JavaScriptBridge.eval("window.__OLD__ = 1")\n',
+        "utf8",
+      );
+      const lgStore = new LocalCasStore(path.join(legacyGodotDir, ".pressmake", "cas"));
+      await lgStore.init();
+      const legacySnap = await lgStore.snapshotSource(legacyGodotDir);
+      const lgDb = new DatabaseSync(path.join(legacyGodotDir, ".pressmake", "ledger.sqlite"));
+      const legacyPolicyJson = JSON.stringify({
+        engineId: "godot-4",
+        viewports: [
+          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+        ],
+        bootTimeoutMs: 25_000,
+        requiresWebGL: false,
+        requiresPressMakeHook: false,
+        allowSmokePromotion: true,
+        mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
+        defaultSeed: 42,
+        defaultSceneId: "lantern-main",
+      });
+      lgDb
+        .prepare("UPDATE projects SET playtest_profile_json = ?, baseline_source_rev = ? WHERE project_id = ?")
+        .run(legacyPolicyJson, legacySnap.sourceRev, lgMeta.projectId);
+      lgDb.close();
+
+      // Open via StudioHost -> monotonic policy upgrade + baseline migration!
+      const reopenedLegacy = await host.openProject({ projectDir: legacyGodotDir, autoBootstrapV1: false });
+      expect(reopenedLegacy.project.engineId).toBe("godot-4");
+      expect(reopenedLegacy.needsRepair).toBe(false);
+      expect(await readFile(legacyMainGdPath, "utf8")).not.toContain("JavaScriptBridge.eval");
+      expect(await readFile(legacyMainGdPath, "utf8")).toContain("__PRESSMAKE_GODOT__");
+      await host.closeProject();
+      const verifyDb = new LocalLedger(path.join(legacyGodotDir, ".pressmake", "ledger.sqlite"));
+      try {
+        const pol = verifyDb.getProjectPolicy(lgMeta.projectId);
+        expect(pol?.profile.requiresWebGL).toBe(true);
+        expect(pol?.profile.requiresPressMakeHook).toBe(true);
+        expect(pol?.profile.allowSmokePromotion).toBe(false);
+        const sync = verifyDb.getProjectSyncState(lgMeta.projectId);
+        expect(sync?.baselineSourceRev).not.toBe(legacySnap.sourceRev);
+      } finally {
+        verifyDb.close();
+      }
+      // Also verify Godot4EngineAdapter.prepareCandidateWorkspace upgrades legacy main.gd on an already-committed v1 candidate!
+      const legacyCandDir = path.join(tmpRoot, "legacy-v1-cand");
+      await lgStore.restoreSource(legacySnap.sourceRev, legacyCandDir);
+      expect(await readFile(path.join(legacyCandDir, "scripts", "main.gd"), "utf8")).toContain("JavaScriptBridge.eval");
+      const { Godot4EngineAdapter } = await import("@pressmake/engine-godot-4");
+      const gAdapter = new Godot4EngineAdapter();
+      await gAdapter.prepareCandidateWorkspace(legacyCandDir);
+      const valAfterPrep = await gAdapter.validate(legacyCandDir, { timeoutMs: 15_000 });
+      expect(valAfterPrep.ok, JSON.stringify(valAfterPrep.issues)).toBe(true);
     } finally {
       await host.closeProject();
     }

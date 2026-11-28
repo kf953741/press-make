@@ -35,10 +35,14 @@ interface TemplatePairManifest {
 interface TemplateTxJournal {
   schemaVersion: 1;
   pid: number;
+  runId?: string;
   backups: Array<{ dest: string; backup: string }>;
   publishedWithoutBackup: string[];
   stagedTmps: string[];
 }
+
+const activeInstallFolders = new Set<string>();
+const activeInstallRunIds = new Set<string>();
 
 function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -54,7 +58,30 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function recoverInterruptedTemplateTx(folder: string): Promise<void> {
+async function isTemplatesInstallActive(folder: string): Promise<boolean> {
+  const key = path.resolve(folder);
+  if (activeInstallFolders.has(key)) return true;
+  const lockPath = path.join(folder, TEMPLATE_LOCK_FILE);
+  const lockSt = await stat(lockPath).catch(() => null);
+  if (!lockSt) return false;
+  const existingRaw = await readFile(lockPath, "utf8").catch(() => "");
+  let ownerAlive = false;
+  try {
+    const parsed = JSON.parse(existingRaw) as { pid?: number; runId?: string };
+    if (typeof parsed.runId === "string" && activeInstallRunIds.has(parsed.runId)) {
+      return true;
+    }
+    if (typeof parsed.pid === "number") {
+      ownerAlive = isPidAlive(parsed.pid);
+    }
+  } catch {
+    ownerAlive = false;
+  }
+  return ownerAlive && Date.now() - lockSt.mtimeMs <= 30 * 60_000;
+}
+
+/** Caller MUST already hold `withTemplatesDirLock(folder)`! */
+async function recoverInterruptedTemplateTxLocked(folder: string): Promise<void> {
   const txPath = path.join(folder, TEMPLATE_TX_JOURNAL_FILE);
   let raw: string;
   try {
@@ -64,7 +91,10 @@ async function recoverInterruptedTemplateTx(folder: string): Promise<void> {
   }
   try {
     const journal = JSON.parse(raw) as Partial<TemplateTxJournal>;
-    if (typeof journal.pid === "number" && isPidAlive(journal.pid) && journal.pid !== process.pid) {
+    if (typeof journal.runId === "string" && activeInstallRunIds.has(journal.runId)) {
+      return;
+    }
+    if (typeof journal.pid === "number" && journal.pid !== process.pid && isPidAlive(journal.pid)) {
       return;
     }
     for (const dest of journal.publishedWithoutBackup ?? []) {
@@ -84,15 +114,29 @@ async function recoverInterruptedTemplateTx(folder: string): Promise<void> {
   }
 }
 
-async function withTemplatesDirLock<T>(folder: string, fn: () => Promise<T>): Promise<T> {
-  await mkdir(folder, { recursive: true });
+async function withTemplatesDirLock<T>(
+  folder: string,
+  fn: (runId: string) => Promise<T>,
+  opts?: { createIfMissing?: boolean },
+): Promise<T> {
+  const key = path.resolve(folder);
+  if (activeInstallFolders.has(key)) {
+    throw new Error(`Another Godot Web template install is currently active in "${folder}"`);
+  }
+  if (opts?.createIfMissing !== false) {
+    await mkdir(folder, { recursive: true });
+  }
+  const runId = randomUUID();
   const lockPath = path.join(folder, TEMPLATE_LOCK_FILE);
   let acquired = false;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const fh = await open(lockPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
       try {
-        await fh.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), "utf8");
+        await fh.writeFile(
+          JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() }),
+          "utf8",
+        );
       } finally {
         await fh.close();
       }
@@ -104,8 +148,12 @@ async function withTemplatesDirLock<T>(folder: string, fn: () => Promise<T>): Pr
       const lockSt = await stat(lockPath).catch(() => null);
       let ownerAlive = false;
       try {
-        const parsed = JSON.parse(existingRaw) as { pid?: number };
-        if (typeof parsed.pid === "number") ownerAlive = isPidAlive(parsed.pid);
+        const parsed = JSON.parse(existingRaw) as { pid?: number; runId?: string };
+        if (typeof parsed.runId === "string" && activeInstallRunIds.has(parsed.runId)) {
+          ownerAlive = true;
+        } else if (typeof parsed.pid === "number") {
+          ownerAlive = isPidAlive(parsed.pid);
+        }
       } catch {
         ownerAlive = false;
       }
@@ -119,9 +167,13 @@ async function withTemplatesDirLock<T>(folder: string, fn: () => Promise<T>): Pr
   if (!acquired) {
     throw new Error(`Unable to acquire Godot Web template install lock in "${folder}"`);
   }
+  activeInstallFolders.add(key);
+  activeInstallRunIds.add(runId);
   try {
-    return await fn();
+    return await fn(runId);
   } finally {
+    activeInstallRunIds.delete(runId);
+    activeInstallFolders.delete(key);
     await rm(lockPath, { force: true }).catch(() => {});
   }
 }
@@ -130,6 +182,7 @@ const MAX_DIRECTORY_BYTES = 4 * 1024 * 1024;
 const MAX_TEMPLATE_ENTRY_BYTES = 64 * 1024 * 1024;
 
 export interface TemplatesFolderOptions {
+  folder?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   home?: string;
@@ -186,13 +239,31 @@ export async function hasGodotWebTemplates(
   version: string | null | undefined,
   opts: TemplatesFolderOptions = {},
 ): Promise<boolean> {
-  if (!version) return false;
-  const folder = getGodotTemplatesFolder(version, opts);
-  await recoverInterruptedTemplateTx(folder);
+  if (!version && !opts.folder) return false;
+  const folder = opts.folder?.trim() || getGodotTemplatesFolder(version!, opts);
+  // NEVER interrupt or roll back an in-progress install (same-process OR cross-process)!
+  if (await isTemplatesInstallActive(folder)) {
+    return false;
+  }
+  const initialEntries = await readdir(folder).catch(() => [] as string[]);
+  if (initialEntries.includes(TEMPLATE_TX_JOURNAL_FILE)) {
+    try {
+      await withTemplatesDirLock(
+        folder,
+        async () => {
+          await recoverInterruptedTemplateTxLocked(folder);
+        },
+        { createIfMissing: false },
+      );
+    } catch {
+      return false;
+    }
+  }
   const entries = await readdir(folder).catch(() => []);
   const files = new Set(entries);
   // Interrupted or incomplete pair transaction MUST never report ready!
   if (
+    files.has(TEMPLATE_LOCK_FILE) ||
     files.has(TEMPLATE_TX_JOURNAL_FILE) ||
     entries.some((e) => e.startsWith(".bak-") || e.startsWith(".tmp-"))
   ) {
@@ -504,8 +575,8 @@ export async function installGodotWebTemplates(
   let receivedBytes = 0;
   opts.onProgress?.({ receivedBytes: 0, totalBytes });
 
-  return withTemplatesDirLock(opts.folder, async () => {
-    await recoverInterruptedTemplateTx(opts.folder);
+  return withTemplatesDirLock(opts.folder, async (runId) => {
+    await recoverInterruptedTemplateTxLocked(opts.folder);
     const staged: Array<{ basename: string; tmp: string; dest: string; sha256Hex: string; bytes: number }> = [];
     const backups: Array<{ dest: string; backup: string }> = [];
     const publishedWithoutBackup: string[] = [];
@@ -515,6 +586,7 @@ export async function installGodotWebTemplates(
       const payload: TemplateTxJournal = {
         schemaVersion: 1,
         pid: process.pid,
+        runId,
         backups,
         publishedWithoutBackup,
         stagedTmps: staged.map((s) => s.tmp),

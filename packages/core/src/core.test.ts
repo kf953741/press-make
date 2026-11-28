@@ -2269,6 +2269,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
 
   it("M3.1 Round 2 regressions: cross-process maintenance lease (P0-1), symlinked blob shard containment (P0-2), evidence attemptId frame retention (P1-1), self-healing existing snapshots & Godot artifact pinning (P1-2)", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-m3-r2-core-"));
+    const openLedgers: LocalLedger[] = [];
     try {
       const ws = path.join(root, "ws");
       const casDir = path.join(root, "cas");
@@ -2279,6 +2280,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
 
       const ledgerA = new LocalLedger(dbPath);
       const ledgerB = new LocalLedger(dbPath);
+      openLedgers.push(ledgerA, ledgerB);
       const now = new Date().toISOString();
       const projectMeta: ProjectMeta = {
         projectId: "proj-r2-core",
@@ -2431,6 +2433,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
 
       // 4. P1-2 (Godot pinning): godot-4 projects pin ALL committed revision artifacts!
       const godotDb = new LocalLedger(path.join(root, "godot-ledger.sqlite"));
+      openLedgers.push(godotDb);
       const godotMeta: ProjectMeta = {
         ...projectMeta,
         projectId: "proj-godot-pin",
@@ -2528,7 +2531,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
 
       await expect(store.pruneCache({ ...refs, minAgeMs: 0 })).rejects.toThrow(SandboxViolationError);
       expect(await readFile(victimFile, "utf8")).toBe("DO-NOT-DELETE");
-      await rm(evilShard, { force: true });
+      await rm(evilShard, { recursive: true, force: true });
 
       // 6. P1-1: Nested symlink inside a KEPT evidence directory aborts pruneCache BEFORE deleting other orphan evidence!
       const orphanEvDir = path.join(casDir, "evidence", "orphan-must-survive-on-abort");
@@ -2558,8 +2561,9 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       const healedFromBlob = await store.repairSealedArtifactFromBlobs(rehealedArt.artifactDigestHex);
       expect((await readFile(path.join(healedFromBlob.filesDir, "index.html"))).equals(htmlBuf)).toBe(true);
 
-      // 9. P0-5: Monotonic upgrade from legacy Godot smoke policy -> strict gameplay policy succeeds; weakening still fails!
+      // 9. P0-5: Monotonic upgrade from legacy Godot smoke policy & Round 1 WebGL=false policy -> strict policy succeeds; weakening still fails!
       const legacyDb = new LocalLedger(path.join(root, "legacy-godot-policy.sqlite"));
+      openLedgers.push(legacyDb);
       const legacyMeta: ProjectMeta = {
         ...projectMeta,
         projectId: "proj-legacy-godot",
@@ -2628,11 +2632,65 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
           "1.0.0",
         ),
       ).toThrow(PromotionGateError);
-      legacyDb.close();
 
-      ledgerA.close();
-      ledgerB.close();
+      // Also verify Round 1 (`requiresWebGL: false, requiresPressMakeHook: true, allowSmokePromotion: false`) -> `requiresWebGL: true` monotonic upgrade!
+      const r1Db = new LocalLedger(path.join(root, "legacy-godot-r1-policy.sqlite"));
+      openLedgers.push(r1Db);
+      const r1Meta: ProjectMeta = { ...legacyMeta, projectId: "proj-legacy-godot-r1" };
+      r1Db.createProject(r1Meta);
+      r1Db.registerProjectPolicy(
+        r1Meta.projectId,
+        {
+          engineId: "godot-4",
+          viewports: baseVps,
+          bootTimeoutMs: 25_000,
+          requiresWebGL: false,
+          requiresPressMakeHook: true,
+          allowSmokePromotion: false,
+          mandatoryAssertions: [
+            "boot_no_errors",
+            "seed_and_scene_bound",
+            "start_transitions_to_playing",
+            "real_input_moves_player",
+            "restart_resets_state_cleanly",
+            "no_horizontal_overflow",
+          ],
+          defaultSeed: 42,
+          defaultSceneId: "lantern-main",
+        },
+        "1.0.0",
+      );
+      r1Db.registerProjectPolicy(
+        r1Meta.projectId,
+        {
+          engineId: "godot-4",
+          viewports: baseVps,
+          bootTimeoutMs: 25_000,
+          requiresWebGL: true,
+          requiresPressMakeHook: true,
+          allowSmokePromotion: false,
+          mandatoryAssertions: [
+            "boot_no_errors",
+            "seed_and_scene_bound",
+            "start_transitions_to_playing",
+            "real_input_moves_player",
+            "restart_resets_state_cleanly",
+            "no_horizontal_overflow",
+          ],
+          defaultSeed: 42,
+          defaultSceneId: "lantern-main",
+        },
+        "1.0.0",
+      );
+      expect(r1Db.getProjectPolicy(r1Meta.projectId)?.profile.requiresWebGL).toBe(true);
     } finally {
+      for (const db of openLedgers) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
       await rm(root, { recursive: true, force: true });
     }
   });

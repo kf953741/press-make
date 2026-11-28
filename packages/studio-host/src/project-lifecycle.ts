@@ -439,23 +439,44 @@ export async function openStudioProject(params: {
 
       if (effectiveProject.engineId === "godot-4" && !busyByOtherProcess) {
         const existingPolicy = ledger.getProjectPolicy(effectiveProject.projectId);
-        if (
-          existingPolicy &&
-          existingPolicy.profile.engineId === "godot-4" &&
-          existingPolicy.profile.requiresPressMakeHook === false &&
-          existingPolicy.profile.allowSmokePromotion === true
-        ) {
-          const strictProfile = engine.playtestProfile(effectiveProject);
-          ledger.registerProjectPolicy(
+        const strictProfile = engine.playtestProfile(effectiveProject);
+        const needsMonotonicPolicyUpgrade =
+          Boolean(existingPolicy) &&
+          existingPolicy!.profile.engineId === "godot-4" &&
+          ((!existingPolicy!.profile.requiresWebGL && strictProfile.requiresWebGL) ||
+            (!existingPolicy!.profile.requiresPressMakeHook && strictProfile.requiresPressMakeHook) ||
+            (Boolean(existingPolicy!.profile.allowSmokePromotion) && !strictProfile.allowSmokePromotion) ||
+            strictProfile.mandatoryAssertions.some(
+              (a) => !existingPolicy!.profile.mandatoryAssertions.includes(a),
+            ));
+        if (needsMonotonicPolicyUpgrade && existingPolicy) {
+          const migLease = ledger.acquireMaintenanceLease(
             effectiveProject.projectId,
-            strictProfile,
-            existingPolicy.expectedSuiteVersion,
+            `maint-godot-mig-${randomUUID()}`,
           );
-          const upgradedBridge = await upgradeLegacyGodotBridgeIfNeeded(canonicalWorkspaceDir);
-          await ensureWebExportPreset(canonicalWorkspaceDir).catch(() => {});
-          if (upgradedBridge && projRow.pointers.previewRev === null) {
-            const migSnap = await store.snapshotSource(canonicalWorkspaceDir);
-            ledger.updatePreV1BaselineSourceRev(effectiveProject.projectId, migSnap.sourceRev);
+          try {
+            const upgradedBridge = await upgradeLegacyGodotBridgeIfNeeded(
+              canonicalWorkspaceDir,
+              params.enginesOptions?.godot?.templatesDir,
+            );
+            await ensureWebExportPreset(canonicalWorkspaceDir).catch(() => {});
+            ledger.registerProjectPolicy(
+              effectiveProject.projectId,
+              strictProfile,
+              existingPolicy.expectedSuiteVersion,
+            );
+            if (projRow.pointers.previewRev === null) {
+              const migSnap = await store.snapshotSource(canonicalWorkspaceDir);
+              if (upgradedBridge || !ledger.getProjectSyncState(effectiveProject.projectId)?.baselineSourceRev) {
+                ledger.updatePreV1BaselineSourceRev(
+                  effectiveProject.projectId,
+                  migSnap.sourceRev,
+                  migLease.leaseId,
+                );
+              }
+            }
+          } finally {
+            ledger.releaseMaintenanceLease(effectiveProject.projectId, migLease.leaseId);
           }
         }
       }

@@ -430,6 +430,9 @@ export class TurnOrchestrator {
         // Live workspaceDir is NEVER mutated during agent/tune/adopt or on failure/fencing!
         attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(baselineSourceRev);
         const workDir = attemptWork.stagingWorkspace;
+        if (this.deps.engine.prepareCandidateWorkspace) {
+          await this.deps.engine.prepareCandidateWorkspace(workDir);
+        }
 
         const baselineConstraints = await readDesignConstraintsFromSourceRev(
           this.deps.store,
