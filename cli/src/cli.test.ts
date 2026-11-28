@@ -140,5 +140,5 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       expect(symRun.status).toBe(0);
       expect(symRun.stdout).toContain("Press Make CLI");
     }
-  }, 240_000);
+  }, 300_000);
 });

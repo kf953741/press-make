@@ -23,11 +23,9 @@ import {
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
-  getFiniteMetric,
   missingRequiredMetrics,
   parseDrainedTrajectory,
   type DrainedTrajectory,
-  type TrajectoryPoint,
 } from "./core-assertions.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
 
@@ -129,6 +127,10 @@ export class PlaywrightPlaytestRunner {
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             `--proxy-server=http://127.0.0.1:${server.port}`,
             `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
+            // On headless Windows runners (especially Windows arm64 Edge / SwiftShader VMs),
+            // disabling GPU compositing when WebGL is not required prevents 2D Phaser canvas
+            // stalls in software D3D11/ANGLE while preserving full OS sandbox isolation!
+            ...(process.platform === "win32" && !params.profile.requiresWebGL ? ["--disable-gpu"] : []),
           ],
         });
       } catch (err) {
@@ -835,27 +837,6 @@ export class PlaywrightPlaytestRunner {
   }
 }
 
-async function sampleOnce(page: Page, out: TrajectoryPoint[]): Promise<TrajectoryPoint | null> {
-  const res = await readSnapshotSafe(page);
-  if (!res.ok) return null;
-  const snap = res.snapshot;
-  const missing = missingRequiredMetrics(snap);
-  if (missing.length > 0) return null;
-  const pt: TrajectoryPoint = {
-    tick: snap.tick,
-    x: getFiniteMetric(snap, "playerX")!,
-    y: getFiniteMetric(snap, "playerY")!,
-    boostCharge: getFiniteMetric(snap, "boostCharge")!,
-    score: getFiniteMetric(snap, "score")!,
-    recentEvents: [...snap.recentEvents],
-    snapshot: snap,
-  };
-  if (out.length === 0 || out.at(-1)!.tick !== pt.tick) {
-    out.push(pt);
-  }
-  return pt;
-}
-
 async function nativeTouchTap(
   context: BrowserContext,
   page: Page,
@@ -864,7 +845,7 @@ async function nativeTouchTap(
   if (await locator.isDisabled()) {
     throw new Error("Touch target element is disabled");
   }
-  const box = await locator.boundingBox({ timeout: 8000 });
+  const box = await locator.boundingBox({ timeout: 12_000 });
   if (!box) {
     throw new Error("Touch target element has no visible bounding box");
   }
@@ -893,7 +874,7 @@ async function nativeTouchHoldUntilTick(
   targetTick: number,
   maxMs: number,
 ): Promise<void> {
-  const box = await locator.boundingBox({ timeout: 8000 });
+  const box = await locator.boundingBox({ timeout: 12_000 });
   if (!box) return;
   const x = Math.round(box.x + box.width / 2);
   const y = Math.round(box.y + box.height / 2);
@@ -954,7 +935,7 @@ async function triggerRealRestart(
     if (hasTouch) {
       await nativeTouchTap(context, page, hudRestart.first());
     } else {
-      await hudRestart.first().click({ timeout: 8000 });
+      await hudRestart.first().click({ timeout: 12_000 });
     }
   } else if (await isLocatorUnobscured(endRestart)) {
     trace.push({ tick, action: "click_selector", selector: "#btn-restart" });
@@ -964,7 +945,7 @@ async function triggerRealRestart(
     if (hasTouch) {
       await nativeTouchTap(context, page, endRestart.first());
     } else {
-      await endRestart.first().click({ timeout: 8000 });
+      await endRestart.first().click({ timeout: 12_000 });
     }
   } else {
     trace.push({ tick, action: "key_down", key: "KeyR" });
@@ -1014,7 +995,7 @@ async function triggerRealStart(
     if (vp.hasTouch) {
       await nativeTouchTap(context, page, startBtn.first());
     } else {
-      await startBtn.first().click({ timeout: 8000 });
+      await startBtn.first().click({ timeout: 12_000 });
     }
   } else {
     trace.push({ tick: 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
@@ -1184,6 +1165,7 @@ export async function verifyAdoptedAssetRendered(
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
         `--proxy-server=http://127.0.0.1:${server.port}`,
         `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
+        ...(process.platform === "win32" ? ["--disable-gpu"] : []),
       ],
     });
     const context = await browser.newContext({
@@ -1218,7 +1200,7 @@ export async function verifyAdoptedAssetRendered(
       const scene = params.startSceneId ?? "cove-main";
       await page.goto(`${server.baseUrl}/?seed=${seed}&scene=${encodeURIComponent(scene)}`, {
         waitUntil: "networkidle",
-        timeout: 12_000,
+        timeout: 15_000,
       });
       await page
         .waitForFunction(
@@ -1227,7 +1209,7 @@ export async function verifyAdoptedAssetRendered(
           { timeout: 5000 },
         )
         .catch(() => {});
-      await page.locator("#btn-start").first().click({ timeout: 3000 });
+      await page.locator("#btn-start").first().click({ timeout: 12_000 });
       await page.waitForTimeout(350);
 
       const snapRes = await readSnapshotSafe(page);

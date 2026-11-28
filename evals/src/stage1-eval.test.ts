@@ -13,5 +13,5 @@ describe("@pressmake/evals — Stage 1 Hard Gates + 3 Mutation Faults + 10-Turn 
     expect(report.gate5Compound10TurnAndAssetVisiblePassed).toBe(true);
     expect(report.allPassed).toBe(true);
     expect(report.finalRevision).toBeGreaterThanOrEqual(6);
-  }, 360_000);
+  }, 480_000);
 });

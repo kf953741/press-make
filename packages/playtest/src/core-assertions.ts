@@ -204,6 +204,50 @@ export function evaluateSameTickDifferential(
     }
   }
 
+  // Verify pre-input equivalence at `snapInputStart.tick` (exact or bracketed in control run)
+  // so a cold-start offset can NEVER masquerade as input divergence, while a tick gap between
+  // `snapCtrlStart.tick` and `snapInputStart.tick` NEVER injects fake Y displacement!
+  const ctrlAtInStart = ctrlByTick.get(snapInputStart.tick);
+  if (ctrlAtInStart) {
+    const refDx = Math.abs(inStartX - ctrlAtInStart.x);
+    const refDy = Math.abs(inStartY - ctrlAtInStart.y);
+    const refDBoost = Math.abs(inStartBoost - ctrlAtInStart.boostCharge);
+    if (refDx > 4 || refDy > 6 || refDBoost > 0.06) {
+      return {
+        ok: false,
+        reason: `Pre-input baseline diverged at input start tick ${snapInputStart.tick} (dx=${refDx.toFixed(2)}, dy=${refDy.toFixed(2)}, dBoost=${refDBoost.toFixed(2)})`,
+      };
+    }
+  } else {
+    let prevCtrl: TrajectoryPoint | undefined;
+    let nextCtrl: TrajectoryPoint | undefined;
+    for (const pt of ctrl.points) {
+      if (pt.tick < snapInputStart.tick) prevCtrl = pt;
+      else if (pt.tick > snapInputStart.tick && !nextCtrl) nextCtrl = pt;
+    }
+    if (prevCtrl && nextCtrl) {
+      const minX = Math.min(prevCtrl.x, nextCtrl.x) - 4;
+      const maxX = Math.max(prevCtrl.x, nextCtrl.x) + 4;
+      const minY = Math.min(prevCtrl.y, nextCtrl.y) - 6;
+      const maxY = Math.max(prevCtrl.y, nextCtrl.y) + 6;
+      const minB = Math.min(prevCtrl.boostCharge, nextCtrl.boostCharge) - 0.06;
+      const maxB = Math.max(prevCtrl.boostCharge, nextCtrl.boostCharge) + 0.06;
+      if (
+        inStartX < minX ||
+        inStartX > maxX ||
+        inStartY < minY ||
+        inStartY > maxY ||
+        inStartBoost < minB ||
+        inStartBoost > maxB
+      ) {
+        return {
+          ok: false,
+          reason: `Pre-input baseline diverged outside bracketed control ticks [${prevCtrl.tick}..${nextCtrl.tick}] at input start tick ${snapInputStart.tick}`,
+        };
+      }
+    }
+  }
+
   // If both runs captured matching strictly pre-input early ticks (tick <= min start tick), require identical X/Y!
   const maxPreInputTick = Math.min(snapCtrlStart.tick, snapInputStart.tick);
   for (const pt of input.points) {
@@ -225,24 +269,36 @@ export function evaluateSameTickDifferential(
   let bestDBoost = 0;
   const matchedTickSet = new Set<number>();
   let inputBoostEvent = false;
+  const sameRefStart = ctrlAtInStart
+    ? { x: ctrlAtInStart.x, y: ctrlAtInStart.y, boost: ctrlAtInStart.boostCharge }
+    : snapCtrlStart.tick === snapInputStart.tick
+      ? { x: ctrlStartX, y: ctrlStartY, boost: ctrlStartBoost }
+      : null;
 
   for (const pt of input.points) {
     if (pt.tick < 8) continue;
     const baseline = ctrlByTick.get(pt.tick);
     if (!baseline) continue;
     matchedTickSet.add(pt.tick);
-    // Measure displacement delta relative to each run's initial start point so a constant
-    // offset can never masquerade as real input-driven divergence!
-    const inDispX = pt.x - inStartX;
-    const ctrlDispX = baseline.x - ctrlStartX;
-    const inDispY = pt.y - inStartY;
-    const ctrlDispY = baseline.y - ctrlStartY;
-    bestDx = Math.max(bestDx, Math.abs(inDispX - ctrlDispX));
-    bestDy = Math.max(bestDy, Math.abs(inDispY - ctrlDispY));
-    bestDBoost = Math.max(
-      bestDBoost,
-      (baseline.boostCharge - ctrlStartBoost) - (pt.boostCharge - inStartBoost),
-    );
+    if (sameRefStart) {
+      // Both origins are at the EXACT SAME pre-input tick -> relative displacement eliminates any tiny sub-threshold jitter!
+      const inDispX = pt.x - inStartX;
+      const ctrlDispX = baseline.x - sameRefStart.x;
+      const inDispY = pt.y - inStartY;
+      const ctrlDispY = baseline.y - sameRefStart.y;
+      bestDx = Math.max(bestDx, Math.abs(inDispX - ctrlDispX));
+      bestDy = Math.max(bestDy, Math.abs(inDispY - ctrlDispY));
+      bestDBoost = Math.max(
+        bestDBoost,
+        (baseline.boostCharge - sameRefStart.boost) - (pt.boostCharge - inStartBoost),
+      );
+    } else {
+      // Different start ticks and control skipped `snapInputStart.tick`: compare DIRECTLY at exact matched tick
+      // (never subtract two different ticks, which would inject tickGap * speed as fake displacement!).
+      bestDx = Math.max(bestDx, Math.abs(pt.x - baseline.x));
+      bestDy = Math.max(bestDy, Math.abs(pt.y - baseline.y));
+      bestDBoost = Math.max(bestDBoost, baseline.boostCharge - pt.boostCharge);
+    }
     if (pt.recentEvents.includes("boost") && !baseline.recentEvents.includes("boost")) {
       inputBoostEvent = true;
     }

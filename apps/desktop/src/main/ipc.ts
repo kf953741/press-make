@@ -15,7 +15,7 @@ import {
   type PreviewSessionInfo,
   type SecretStore,
   type StudioProjectSnapshot,
-} from "@pressmake/studio-host";
+} from "@pressmake/studio-host/main";
 import {
   CreateManagedProjectRequestSchema,
   IPC_CHANNELS,

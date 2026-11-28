@@ -51,7 +51,7 @@ await Promise.all([
     platform: "node",
     format: "esm",
     target: "node22",
-    external: ["electron", "esbuild", "playwright-core"],
+    external: ["electron"],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -72,12 +72,36 @@ await Promise.all([
     platform: "node",
     format: "esm",
     target: "node22",
-    external: ["esbuild", "playwright-core"],
+    external: ["esbuild"],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
   }),
 ]);
+
+// Hard packaging invariant: verify neither bundle carries leaked repo-only bare imports!
+async function assertAllowedExternalImports(bundlePath, allowedExternals) {
+  const src = await readFile(bundlePath, "utf8");
+  const found = new Set();
+  const re = /\b(?:import\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|require\(["']([^"']+)["']\))/g;
+  for (const m of src.matchAll(re)) {
+    const spec = m[1] || m[2];
+    if (!spec || spec.startsWith("node:") || spec.startsWith(".")) continue;
+    found.add(spec);
+  }
+  const unexpected = [...found].filter((spec) => !allowedExternals.has(spec));
+  if (unexpected.length > 0) {
+    throw new Error(
+      `Bundle ${path.basename(bundlePath)} contains unexpected external imports: ${unexpected.join(", ")} (allowed: ${[...allowedExternals].join(", ")})`,
+    );
+  }
+}
+
+await assertAllowedExternalImports(path.join(stageDir, "dist", "main.mjs"), new Set(["electron"]));
+await assertAllowedExternalImports(
+  path.join(workerStageDir, "studio-worker.mjs"),
+  new Set(["esbuild"]),
+);
 
 // Also include `esbuild` alongside Main for smoke-test bad-artifact build helper in unpacked runtime:
 // Actually Main uses `Phaser2DEngineAdapter` ONLY inside smoke test — let's bundle `esbuild` cleanly for

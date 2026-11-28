@@ -42,6 +42,8 @@ export class SunlitCoveScene extends Phaser.Scene {
   private heroTextureReady = false;
 
   private accumulator = 0;
+  private lastRenderedTick = -1;
+  private lastRenderedPhase = "";
   private boatScaleSpring = 1;
   private particles: SparkParticle[] = [];
   private ripples: RippleWave[] = [];
@@ -97,12 +99,24 @@ export class SunlitCoveScene extends Phaser.Scene {
 
     this.drawStaticHarborBackdrop();
     this.snapCameraToPlayer();
+    this.lastRenderedTick = -1;
+    this.lastRenderedPhase = "";
+    this.drawDynamicWorld();
+    this.lastRenderedTick = this.sim.state.tick;
+    this.lastRenderedPhase = this.sim.state.phase;
   }
 
   override update(_time: number, deltaMs: number): void {
     if (this.sim.state.phase !== "playing") {
       this.accumulator = 0;
-      this.drawDynamicWorld();
+      if (
+        this.lastRenderedPhase !== this.sim.state.phase ||
+        this.lastRenderedTick !== this.sim.state.tick
+      ) {
+        this.drawDynamicWorld();
+        this.lastRenderedPhase = this.sim.state.phase;
+        this.lastRenderedTick = this.sim.state.tick;
+      }
       return;
     }
     const clampedDt = Math.min(0.05, deltaMs / 1000);
@@ -119,6 +133,8 @@ export class SunlitCoveScene extends Phaser.Scene {
 
     this.updateCamera(clampedDt);
     this.drawDynamicWorld();
+    this.lastRenderedPhase = this.sim.state.phase;
+    this.lastRenderedTick = this.sim.state.tick;
   }
 
   handleJuiceEvents(events: SimEvent[]): void {
@@ -159,6 +175,8 @@ export class SunlitCoveScene extends Phaser.Scene {
         this.spawnBurst(p.x, p.y, 24, 0xffd43b, 170);
       } else if (ev.event === "game_restart") {
         this.accumulator = 0;
+        this.lastRenderedTick = -1;
+        this.lastRenderedPhase = "";
         this.particles = [];
         this.ripples = [];
         this.boatScaleSpring = 1;

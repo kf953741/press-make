@@ -4,7 +4,7 @@ import {
   EncryptedFileSecretStore,
   type SecretCipherBackend,
   type SecretStore,
-} from "@pressmake/studio-host";
+} from "@pressmake/studio-host/main";
 
 /**
  * Main-process-only OS credential store powered by Electron `safeStorage`

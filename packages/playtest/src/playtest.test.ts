@@ -671,5 +671,34 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     );
     expect(resTiny.ok).toBe(false);
     expect(resTiny.reason).toMatch(/zero divergence/i);
+
+    // Tick-gap invariance: identical zero-input trajectories with start snapshots captured at
+    // different ticks (e.g. ctrl tick=2 vs input tick=9 on slower CI) MUST still report zero divergence!
+    const identicalPoints = [
+      mkPoint(2, 200, 395),
+      mkPoint(5, 200, 387.5),
+      mkPoint(9, 200, 377.5),
+      mkPoint(15, 200, 362.5),
+      mkPoint(20, 200, 334.5),
+      mkPoint(25, 200, 287),
+    ];
+    const resTickGapExact = evaluateSameTickDifferential(
+      { points: identicalPoints, violations: [] },
+      { points: identicalPoints, violations: [] },
+      makeSnap(2, 200, 395),
+      makeSnap(9, 200, 377.5),
+    );
+    expect(resTickGapExact.ok).toBe(false);
+    expect(resTickGapExact.reason).toMatch(/zero divergence/i);
+
+    // Same even when control trajectory skipped exact tick 9 (captured ticks 5 & 15)
+    const resTickGapBracket = evaluateSameTickDifferential(
+      { points: identicalPoints.filter((p) => p.tick !== 9), violations: [] },
+      { points: identicalPoints, violations: [] },
+      makeSnap(2, 200, 395),
+      makeSnap(9, 200, 377.5),
+    );
+    expect(resTickGapBracket.ok).toBe(false);
+    expect(resTickGapBracket.reason).toMatch(/zero divergence/i);
   });
 });

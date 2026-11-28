@@ -9,7 +9,7 @@ import {
   extractZipEntries,
   type PreviewSessionInfo,
   type StudioProjectSnapshot,
-} from "@pressmake/studio-host";
+} from "@pressmake/studio-host/main";
 import type { TurnExecutionResult } from "@pressmake/core";
 import {
   IPC_CHANNELS,
@@ -27,6 +27,30 @@ import { StudioWorkerBridge } from "./worker-bridge.js";
 
 const APP_USER_MODEL_ID = "com.pressmake.desktop";
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
+
+if (IS_SMOKE_TEST) {
+  const reportFatalSmokeError = (label: string, err: unknown) => {
+    const message = err instanceof Error ? err.stack || err.message : String(err);
+    console.error(`[smoke-fatal] ${label}: ${message}`);
+    const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+    if (outPath) {
+      void writeFile(
+        outPath,
+        JSON.stringify({ ok: false, error: `${label}: ${message}` }, null, 2),
+        "utf8",
+      )
+        .catch(() => {})
+        .finally(() => app.exit(1));
+    } else {
+      app.exit(1);
+    }
+  };
+  process.on("uncaughtException", (err) => reportFatalSmokeError("uncaughtException", err));
+  process.on("unhandledRejection", (err) => reportFatalSmokeError("unhandledRejection", err));
+  if (process.platform === "win32" && process.env.CI === "true") {
+    app.disableHardwareAcceleration();
+  }
+}
 
 // Best Practice #1 (Windows): Set AppUserModelId before ready so taskbar grouping & notifications work cleanly!
 if (process.platform === "win32") {

@@ -1,0 +1,14 @@
+/**
+ * Lightweight Main-process subpath export for `@pressmake/studio-host`.
+ * Strictly excludes `StudioHost`, `@pressmake/engine-phaser-2d`, `esbuild`, and `playwright-core`
+ * so Electron's packaged `app.asar` Main bundle NEVER carries unbundled build-tool imports!
+ */
+export * from "./env-sandbox.js";
+export * from "./zip-export.js";
+export * from "./credentials.js";
+export * from "./rpc.js";
+export type {
+  PreviewSessionInfo,
+  SequencedStudioEvent,
+  StudioProjectSnapshot,
+} from "./host.js";

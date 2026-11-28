@@ -10,7 +10,7 @@ import {
 } from "electron";
 import type { PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
-import { buildMinimalChildEnv, type SequencedStudioEvent } from "@pressmake/studio-host";
+import { buildMinimalChildEnv, type SequencedStudioEvent } from "@pressmake/studio-host/main";
 import type {
   MainToWorkerMessage,
   MainToWorkerRpcRequest,
