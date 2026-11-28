@@ -58,6 +58,12 @@ export const IPC_CHANNELS = {
   getRevisionEvidence: "pressmake:getRevisionEvidence",
   getRevisionSummary: "pressmake:getRevisionSummary",
   exportRevisionZip: "pressmake:exportRevisionZip",
+  exportSourceZip: "pressmake:exportSourceZip",
+  duplicateProject: "pressmake:duplicateProject",
+  listWorkspaceFiles: "pressmake:listWorkspaceFiles",
+  readWorkspaceFile: "pressmake:readWorkspaceFile",
+  readWorkspaceMediaAsset: "pressmake:readWorkspaceMediaAsset",
+  submitManualFileEdit: "pressmake:submitManualFileEdit",
   listManagedProjects: "pressmake:listManagedProjects",
   renameProject: "pressmake:renameProject",
   deleteProject: "pressmake:deleteProject",
@@ -180,6 +186,14 @@ export const StartDesktopPreviewRequestSchema = z
   .strict();
 export type StartDesktopPreviewRequest = z.infer<typeof StartDesktopPreviewRequestSchema>;
 
+export const DuplicateManagedProjectRequestSchema = z
+  .object({
+    sourceWorkspaceDir: z.string().min(1).max(1024),
+    newName: z.string().trim().min(1).max(80),
+  })
+  .strict();
+export type DuplicateManagedProjectRequest = z.infer<typeof DuplicateManagedProjectRequestSchema>;
+
 export interface WorkerEnvAudit {
   hasLeakedVars: boolean;
   leakedKeys: string[];
@@ -228,6 +242,12 @@ export interface MainToWorkerRpcRequest {
     | "getRevisionEvidence"
     | "getRevisionSummary"
     | "exportRevisionZip"
+    | "exportSourceZip"
+    | "duplicateProject"
+    | "listWorkspaceFiles"
+    | "readWorkspaceFile"
+    | "readWorkspaceMediaAsset"
+    | "submitManualFileEdit"
     | "renameProject"
     | "getProjectStorageStats"
     | "pruneProjectCache"

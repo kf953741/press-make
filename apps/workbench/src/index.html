@@ -162,6 +162,7 @@
               <button class="tab active" data-tab="game">试玩</button>
               <button class="tab" data-tab="tuning">手感</button>
               <button class="tab" data-tab="assets">素材</button>
+              <button class="tab" data-tab="code">代码</button>
               <button class="tab" data-tab="diff">变更</button>
             </div>
 
@@ -172,6 +173,7 @@
               <button class="quiet-btn hidden" id="btn-godot-setup" title="查看本机 Godot 4 状态与 17MB Web 模板">
                 Godot 环境
               </button>
+              <button class="quiet-btn" id="btn-diagnostics-toggle" title="展开/收起实时舞台遥测诊断">诊断</button>
               <button class="quiet-btn" id="btn-ab-toggle" title="同起点对比两个版本" disabled>对比</button>
               <button class="icon-btn" id="btn-aspect-toggle" title="切换桌面 16:9 / 手机 9:16 视口">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
@@ -277,6 +279,20 @@
               </div>
             </div>
 
+            <!-- M4.3 Collapsible Live Stage Telemetry Diagnostics Drawer -->
+            <div class="stage-diag-drawer hidden" id="stage-diag-drawer">
+              <div class="diag-grid" id="stage-diag-grid">
+                <span class="diag-kv"><span>阶段</span><strong id="diag-phase">--</strong></span>
+                <span class="diag-kv"><span>场景</span><strong id="diag-scene">--</strong></span>
+                <span class="diag-kv"><span>Tick</span><strong id="diag-tick">0</strong></span>
+                <span class="diag-kv"><span>Seed</span><strong id="diag-seed">--</strong></span>
+                <span class="diag-kv"><span>得分</span><strong id="diag-score">0</strong></span>
+                <span class="diag-kv"><span>对象</span><strong id="diag-objects">0</strong></span>
+                <span class="diag-kv"><span>视口</span><strong id="diag-viewport">--</strong></span>
+                <span class="diag-kv"><span>桥接</span><strong id="diag-bridge">idle</strong></span>
+              </div>
+            </div>
+
             <!-- Dynamic Stage-Adjacent Live Tuning Strip -->
             <div class="quick-tune-strip" id="quick-tune-strip">
               <div class="quick-sliders" id="quick-sliders">
@@ -337,10 +353,52 @@
                 <span>支持一键 AI 生成（本机 Codex）或导入本地图片，自动保持尺寸与碰撞盒</span>
               </div>
               <div class="slot-grid" id="asset-slot-grid"></div>
+              <div class="workspace-media-section" id="workspace-media-section">
+                <div class="panel-head" style="margin-top:14px;">
+                  <h4>项目音频与 3D 资产（WAV / OGG / GLB）</h4>
+                  <button class="outline-btn" id="btn-refresh-media-assets" type="button" style="height:22px;font-size:10.5px;">刷新扫描</button>
+                </div>
+                <div class="workspace-media-list" id="workspace-media-list">
+                  <span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>
+                </div>
+              </div>
             </div>
           </div>
 
-          <!-- TAB 4: READ-ONLY DIFF -->
+          <!-- TAB 4: M4.1 BUILT-IN CODE EXPLORER & VERIFIED MANUAL EDIT -->
+          <div class="stage-view" id="view-code">
+            <div class="code-studio">
+              <aside class="code-tree-pane">
+                <div class="code-pane-head">
+                  <strong>项目源码</strong>
+                  <button class="outline-btn" id="btn-code-refresh" type="button" style="height:22px;font-size:10px;">刷新</button>
+                </div>
+                <div class="code-tree" id="code-file-tree"></div>
+              </aside>
+              <div class="code-editor-pane">
+                <div class="code-editor-head">
+                  <div class="code-editor-title">
+                    <strong id="code-active-path">请选择左侧源码文件</strong>
+                    <span class="plan-rev-badge hidden" id="code-dirty-badge">未保存</span>
+                  </div>
+                  <div class="code-editor-actions">
+                    <button class="outline-btn" id="btn-export-source-zip" type="button" disabled title="导出不含 .pressmake 缓存的纯净引擎源码 ZIP">导出源码 ZIP</button>
+                    <button class="outline-btn" id="btn-code-revert" type="button" disabled>还原</button>
+                    <button class="primary-btn" id="btn-code-save" type="button" disabled>验证并保存版本</button>
+                  </div>
+                </div>
+                <textarea
+                  id="code-editor-area"
+                  class="code-editor-area"
+                  spellcheck="false"
+                  disabled
+                  placeholder="在左侧点击任意源码文件即可查看或手工编辑（Cmd/Ctrl+S 触发自动构建与双视口试玩门禁，绝不破坏当前可玩版本）…"
+                ></textarea>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 5: READ-ONLY DIFF -->
           <div class="stage-view" id="view-diff">
             <div class="clean-panel">
               <div class="panel-head">

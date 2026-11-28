@@ -1,5 +1,5 @@
-import { renameSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, renameSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -37,18 +37,21 @@ import {
   extractEvidenceRetentionTopDir,
   generateCandidateAsset,
   importLocalCandidateAsset,
+  inspectGlbFile,
   isProcessAlive,
   probeImageBytes,
   pruneOrphanedExternalStaging,
   readPlaytestScreenshotDataUrls,
+  renameWithWindowsRetry,
   resolveWorkspacePath,
   type CasPruneResult,
   type CasStorageUsage,
+  type GlbInspectionReport,
   type PlaytestExecutor,
   type ProjectSyncState,
   type TurnExecutionResult,
 } from "@pressmake/core";
-import { sha256Hex } from "@pressmake/protocol/node";
+import { listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   startSealedArtifactServer,
@@ -60,6 +63,7 @@ import {
   PROJECT_JSON,
   createDeterministicStudioSession,
   createStudioEngineAdapter,
+  duplicateStudioProject,
   initStudioProject,
   openStudioProject,
   readWorkspaceMetadataFiles,
@@ -71,19 +75,25 @@ import {
   CancelActiveTurnRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
+  DuplicateProjectRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
+  ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
+  ListWorkspaceFilesRequestSchema,
   OpenProjectRequestSchema,
   PruneProjectCacheRequestSchema,
+  ReadWorkspaceFileRequestSchema,
+  ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
   SetProviderSecretRequestSchema,
   StartPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
+  SubmitManualFileEditRequestSchema,
   SubmitPlanTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
@@ -92,25 +102,35 @@ import {
   type CancelActiveTurnRequest,
   type CreateProjectRequest,
   type DeleteProviderSecretRequest,
+  type DuplicateProjectRequest,
   type EnsureV1BootstrappedRequest,
   type ExportRevisionZipRequest,
+  type ExportSourceZipRequest,
   type GenerateAndAdoptAssetRequest,
   type GetProjectStorageStatsRequest,
   type GetRevisionEvidenceRequest,
   type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
+  type ListWorkspaceFilesRequest,
   type OpenProjectRequest,
   type PruneProjectCacheRequest,
+  type ReadWorkspaceFileRequest,
+  type ReadWorkspaceMediaAssetRequest,
   type RenameProjectRequest,
   type SetProviderSecretRequest,
   type StartPreviewRequest,
   type SubmitAgentTurnRequest,
+  type SubmitManualFileEditRequest,
   type SubmitPlanTurnRequest,
   type SubmitRollbackRequest,
   type SubmitTuningSaveRequest,
   type UpdateLockedRulesRequest,
 } from "./rpc.js";
-import { exportSealedArtifactToZip, type ExportArtifactZipResult } from "./zip-export.js";
+import {
+  buildDeterministicZip,
+  exportSealedArtifactToZip,
+  type ExportArtifactZipResult,
+} from "./zip-export.js";
 
 export type BootstrapState = "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
 
@@ -273,6 +293,72 @@ export interface RevisionDiffSummary {
   previousConfigValues: Record<string, number | boolean> | null;
   assetSlots: Array<{ slotId: string; label: string; adoptedPath: string; source: string; adoptedHash: string }>;
   previousAssetSlots: Array<{ slotId: string; label: string; adoptedPath: string; source: string; adoptedHash: string }> | null;
+}
+
+export type WorkspaceFileKind = "code" | "json" | "image" | "audio" | "model3d" | "other";
+
+export interface WorkspaceFileEntry {
+  path: string;
+  bytes: number;
+  kind: WorkspaceFileKind;
+  editable: boolean;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  content: string;
+  bytes: number;
+  sha256Hex: string;
+}
+
+export interface WorkspaceMediaAssetPreview {
+  path: string;
+  kind: "audio" | "image" | "model3d";
+  bytes: number;
+  mimeType?: string;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+  glb?: GlbInspectionReport;
+}
+
+export interface ExportSourceZipResult {
+  outZipPath: string;
+  fileCount: number;
+  zipBytes: number;
+  sourceRev: string;
+  revision: number | null;
+}
+
+export interface DuplicateProjectResult {
+  project: ProjectMeta;
+  workspaceDir: string;
+  canonicalWorkspaceDir: string;
+  sourceRev: string;
+}
+
+const EDITABLE_TEXT_EXTS = new Set([
+  ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".html", ".css", ".gd", ".tscn",
+  ".tres", ".cfg", ".godot", ".md", ".txt", ".svg", ".glsl", ".gdshader", ".import", ".uid",
+]);
+const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".html", ".css", ".gd", ".tscn", ".tres", ".cfg", ".godot", ".glsl", ".gdshader"]);
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg"]);
+const AUDIO_EXTS = new Set([".wav", ".ogg", ".mp3"]);
+const MODEL3D_EXTS = new Set([".glb", ".gltf", ".blend", ".obj", ".fbx"]);
+const MAX_EDITABLE_FILE_BYTES = 1024 * 1024;
+const MAX_AUDIO_PREVIEW_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
+const MAX_SOURCE_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
+const O_NOFOLLOW_HOST = fsConstants.O_NOFOLLOW ?? 0;
+
+function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
+  const ext = path.posix.extname(relPath).toLowerCase();
+  if (ext === ".json") return "json";
+  if (CODE_EXTS.has(ext)) return "code";
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  if (MODEL3D_EXTS.has(ext)) return "model3d";
+  return "other";
 }
 
 interface PendingProjectWrite {
@@ -1432,6 +1518,336 @@ export class StudioHost {
       } finally {
         this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
       }
+    });
+  }
+
+  /**
+   * M4.2: Export a clean, standalone engine source ZIP directly from an immutable verified CAS snapshot
+   * (zero `.pressmake/` metadata, zero symlinks, deterministic POSIX paths & timestamps).
+   */
+  async exportSourceZip(rawReq: ExportSourceZipRequest): Promise<ExportSourceZipResult> {
+    const req = ExportSourceZipRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      let stagingCleanup: (() => Promise<void>) | null = null;
+      try {
+        let targetRevNum: number | null = null;
+        let sourceRev: string;
+        if (req.revision !== undefined) {
+          const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+          if (!rev) throw new Error(`Revision v${req.revision} not found`);
+          targetRevNum = rev.revision;
+          sourceRev = rev.sourceRev;
+        } else {
+          const resolved = this.resolveCurrentSourceRev(ctx);
+          targetRevNum = resolved.revision > 0 ? resolved.revision : null;
+          sourceRev = resolved.sourceRev;
+        }
+        ac.signal.throwIfAborted();
+        const manifest = await ctx.store.verifySealedSource(sourceRev);
+        const totalBytes = manifest.files.reduce((acc, f) => acc + f.bytes, 0);
+        if (totalBytes > MAX_SOURCE_ZIP_TOTAL_BYTES) {
+          throw new Error(
+            `Source snapshot size (${(totalBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds clean ZIP export limit (256 MiB)`,
+          );
+        }
+
+        const staging = await ctx.store.createIsolatedStagingFromSourceRev(
+          sourceRev,
+          this.externalStagingBaseDir ? { externalBaseDir: this.externalStagingBaseDir } : undefined,
+        );
+        stagingCleanup = staging.cleanup;
+        const zipEntries: Array<{ path: string; data: Buffer }> = [];
+        for (const f of manifest.files) {
+          ac.signal.throwIfAborted();
+          const data = await readFile(path.join(staging.stagingWorkspace, f.path));
+          zipEntries.push({ path: f.path, data });
+        }
+        this.assertNotClosing(ctx);
+        const zipBuf = buildDeterministicZip(zipEntries);
+        const absOut = path.resolve(req.outZipPath);
+        await mkdir(path.dirname(absOut), { recursive: true });
+        const tmpOut = path.join(path.dirname(absOut), `.pm-srczip-${randomUUID()}.zip`);
+        const fh = await open(tmpOut, "w");
+        try {
+          await fh.writeFile(zipBuf);
+          await fh.sync();
+        } finally {
+          await fh.close();
+        }
+        try {
+          await renameWithWindowsRetry(tmpOut, absOut);
+        } catch (err) {
+          await rm(tmpOut, { force: true }).catch(() => {});
+          throw err;
+        }
+        return {
+          outZipPath: absOut,
+          fileCount: zipEntries.length,
+          zipBytes: zipBuf.byteLength,
+          sourceRev,
+          revision: targetRevNum,
+        };
+      } finally {
+        if (stagingCleanup) await stagingCleanup().catch(() => {});
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
+  }
+
+  /**
+   * M4.2: Duplicate an existing project cleanly from its latest verified CAS source snapshot.
+   */
+  async duplicateProject(rawReq: DuplicateProjectRequest): Promise<DuplicateProjectResult> {
+    const req = DuplicateProjectRequestSchema.parse(rawReq);
+    return this.withLifecycleLock(async () => {
+      return duplicateStudioProject({
+        sourceWorkspaceDir: req.sourceWorkspaceDir,
+        targetDir: req.targetDir,
+        newName: req.newName,
+        playtestSuiteVersion: this.playtest.suiteVersion,
+        ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+        ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+        ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
+      });
+    });
+  }
+
+  /**
+   * M4.1: Safely lists all tracked workspace files (excluding `.pressmake/`, `.git/`, caches, and symlinks).
+   */
+  async listWorkspaceFiles(rawReq: ListWorkspaceFilesRequest): Promise<WorkspaceFileEntry[]> {
+    const req = ListWorkspaceFilesRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const relPaths = await listTrackedSourceFiles(ctx.canonicalWorkspaceDir);
+    const entries: WorkspaceFileEntry[] = [];
+    for (const rel of relPaths) {
+      try {
+        const full = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, rel);
+        const st = await lstat(full);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        const ext = path.posix.extname(rel).toLowerCase();
+        const kind = classifyWorkspaceFileKind(rel);
+        const editable = EDITABLE_TEXT_EXTS.has(ext) && st.size <= MAX_EDITABLE_FILE_BYTES;
+        entries.push({ path: rel, bytes: st.size, kind, editable });
+      } catch {
+        // skip transient or unreadable entry
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * M4.1: Safely reads a UTF-8 text source file inside the workspace (bounded <= 1 MiB, no symlinks, no NUL binary).
+   */
+  async readWorkspaceFile(rawReq: ReadWorkspaceFileRequest): Promise<WorkspaceFileContent> {
+    const req = ReadWorkspaceFileRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const full = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, req.relPath);
+    const fh = await open(full, fsConstants.O_RDONLY | O_NOFOLLOW_HOST);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) throw new Error(`"${req.relPath}" is not a regular file`);
+      if (st.size > MAX_EDITABLE_FILE_BYTES) {
+        throw new Error(`File "${req.relPath}" (${st.size}B) exceeds 1 MiB text editor limit`);
+      }
+      const buf = await fh.readFile();
+      if (buf.includes(0)) {
+        throw new Error(`File "${req.relPath}" appears to be binary and cannot be edited as text`);
+      }
+      const normalizedRel = path.relative(ctx.canonicalWorkspaceDir, full).split(path.sep).join("/");
+      return {
+        path: normalizedRel,
+        content: buf.toString("utf8"),
+        bytes: buf.byteLength,
+        sha256Hex: sha256Hex(buf),
+      };
+    } finally {
+      await fh.close();
+    }
+  }
+
+  /**
+   * M4.3: Safely inspects/previews an audio (.wav/.ogg/.mp3), image (.png/.jpg/.webp), or 3D (.glb) file in the workspace.
+   */
+  async readWorkspaceMediaAsset(rawReq: ReadWorkspaceMediaAssetRequest): Promise<WorkspaceMediaAssetPreview> {
+    const req = ReadWorkspaceMediaAssetRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const full = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, req.relPath);
+    const normalizedRel = path.relative(ctx.canonicalWorkspaceDir, full).split(path.sep).join("/");
+    const ext = path.posix.extname(normalizedRel).toLowerCase();
+
+    if (ext === ".glb") {
+      const glb = await inspectGlbFile(full);
+      return {
+        path: normalizedRel,
+        kind: "model3d",
+        bytes: glb.fileBytes,
+        glb,
+      };
+    }
+
+    const fh = await open(full, fsConstants.O_RDONLY | O_NOFOLLOW_HOST);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) throw new Error(`"${normalizedRel}" is not a regular file`);
+
+      if (AUDIO_EXTS.has(ext)) {
+        if (st.size <= 0 || st.size > MAX_AUDIO_PREVIEW_BYTES) {
+          throw new Error(`Audio file "${normalizedRel}" (${st.size}B) exceeds 8 MiB preview limit`);
+        }
+        const buf = await fh.readFile();
+        let mimeType: string;
+        if (ext === ".wav") {
+          if (buf.byteLength < 12 || buf.subarray(0, 4).toString("ascii") !== "RIFF" || buf.subarray(8, 12).toString("ascii") !== "WAVE") {
+            throw new Error(`Invalid WAV audio header in "${normalizedRel}"`);
+          }
+          mimeType = "audio/wav";
+        } else if (ext === ".ogg") {
+          if (buf.byteLength < 4 || buf.subarray(0, 4).toString("ascii") !== "OggS") {
+            throw new Error(`Invalid OGG audio header in "${normalizedRel}"`);
+          }
+          mimeType = "audio/ogg";
+        } else {
+          const isId3 = buf.byteLength >= 3 && buf.subarray(0, 3).toString("ascii") === "ID3";
+          const isMpegFrame = buf.byteLength >= 2 && buf[0] === 0xff && ((buf[1]! & 0xe0) === 0xe0);
+          if (!isId3 && !isMpegFrame) {
+            throw new Error(`Invalid MP3 audio header in "${normalizedRel}"`);
+          }
+          mimeType = "audio/mpeg";
+        }
+        return {
+          path: normalizedRel,
+          kind: "audio",
+          bytes: buf.byteLength,
+          mimeType,
+          dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+        };
+      }
+
+      if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
+        if (st.size <= 0 || st.size > MAX_IMAGE_PREVIEW_BYTES) {
+          throw new Error(`Image "${normalizedRel}" (${st.size}B) exceeds 4 MiB preview limit`);
+        }
+        const buf = await fh.readFile();
+        const probed = probeImageBytes(buf);
+        return {
+          path: normalizedRel,
+          kind: "image",
+          bytes: buf.byteLength,
+          mimeType: probed.mediaType,
+          dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
+          width: probed.width,
+          height: probed.height,
+        };
+      }
+
+      throw new Error(`Unsupported preview asset extension "${ext}" for "${normalizedRel}"`);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  /**
+   * M4.1: Executes creator manual code edits through the full TurnOrchestrator verification gate
+   * (isolated candidate -> optimistic SHA-256 check -> validate -> build -> dual-viewport Playtest -> commit vN+1),
+   * guaranteeing manual edits can NEVER break the committed playable game!
+   */
+  async submitManualFileEdit(
+    rawReq: SubmitManualFileEditRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
+    const req = SubmitManualFileEditRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before manual edit: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      const fileSummary =
+        req.summary?.trim() ||
+        `手动编辑 ${req.edits.map((e) => e.path).slice(0, 3).join("、")}${req.edits.length > 3 ? ` 等 ${req.edits.length} 个文件` : ""}`;
+
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const preservedSnap =
+        (sync && sync.previewRev !== null
+          ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+          : null) ?? (await (await createDeterministicStudioSession()).exportSnapshot());
+
+      const manualSession: CodingSession = {
+        adapterKind: preservedSnap.adapterKind === "codex-cli" ? "codex-cli" : preservedSnap.adapterKind === "pi-sdk" ? "pi-sdk" : "mock",
+        async run(runReq) {
+          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+          for (const edit of req.edits) {
+            if (edit.expectedSha256Hex) {
+              const existing = await ops.readText(edit.path);
+              const actualSha = sha256Hex(Buffer.from(existing, "utf8"));
+              if (actualSha.toLowerCase() !== edit.expectedSha256Hex.toLowerCase()) {
+                throw new Error(
+                  `MANUAL_EDIT_CONFLICT: "${edit.path}" changed on disk before save; reload file and retry`,
+                );
+              }
+            }
+            await ops.writeText(edit.path, edit.content);
+          }
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: fileSummary,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: "manual-editor",
+            modelId: "manual-edit",
+            snapshot: preservedSnap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return preservedSnap;
+        },
+        async restore() {},
+      };
+
+      return this.runOrchestratedTurn({
+        ctx,
+        kind: "edit",
+        turnToken,
+        abortController,
+        sessionOverride: manualSession,
+        maxAiRepairRounds: 0,
+        command: {
+          commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: latestProj.pointers.workerEpoch,
+          kind: "edit",
+          prompt: fileSummary,
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
     });
   }
 

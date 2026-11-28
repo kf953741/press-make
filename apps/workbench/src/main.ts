@@ -29,11 +29,14 @@ import type {
   ProjectedStageObject,
   RevisionDiffSummary,
   RevisionEvidenceResponse,
+  StageProjectionSnapshot,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
   TurnExecutionResult,
   WorkbenchTab,
   WorkbenchTheme,
+  WorkspaceFileEntry,
+  WorkspaceMediaAssetPreview,
 } from "./types.js";
 
 type SettingsModalTab = AiEngineMode | "godot-4";
@@ -156,6 +159,16 @@ const state = {
   questionnaireAnswersById: new Map<string, Record<string, string | string[]>>(),
   submittedQuestionnaireIds: new Set<string>(),
   approvedPlanIds: new Set<string>(),
+  diagnosticsOpen: false,
+  lastProjection: null as StageProjectionSnapshot | null,
+  workspaceFiles: [] as WorkspaceFileEntry[],
+  codeSelectedPath: null as string | null,
+  codeOriginalContent: "",
+  codeOriginalSha256: null as string | null,
+  codeDraftContent: "",
+  codeLoadSeq: 0,
+  mediaPreviewCache: new Map<string, WorkspaceMediaAssetPreview>(),
+  mediaLoadSeq: 0,
 };
 
 let godotInstallPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -214,10 +227,20 @@ const dom = {
   stageTabs: el<HTMLDivElement>("stage-tabs"),
   btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
   btnGodotSetup: el<HTMLButtonElement>("btn-godot-setup"),
+  btnDiagnosticsToggle: el<HTMLButtonElement>("btn-diagnostics-toggle"),
   btnAbToggle: el<HTMLButtonElement>("btn-ab-toggle"),
   btnAspectToggle: el<HTMLButtonElement>("btn-aspect-toggle"),
   btnPickMode: el<HTMLButtonElement>("btn-pick-mode"),
   btnStageRestart: el<HTMLButtonElement>("btn-stage-restart"),
+  stageDiagDrawer: el<HTMLDivElement>("stage-diag-drawer"),
+  diagPhase: el<HTMLElement>("diag-phase"),
+  diagScene: el<HTMLElement>("diag-scene"),
+  diagTick: el<HTMLElement>("diag-tick"),
+  diagSeed: el<HTMLElement>("diag-seed"),
+  diagScore: el<HTMLElement>("diag-score"),
+  diagObjects: el<HTMLElement>("diag-objects"),
+  diagViewport: el<HTMLElement>("diag-viewport"),
+  diagBridge: el<HTMLElement>("diag-bridge"),
   abBar: el<HTMLDivElement>("ab-bar"),
   btnAbA: el<HTMLButtonElement>("btn-ab-a"),
   btnAbB: el<HTMLButtonElement>("btn-ab-b"),
@@ -264,6 +287,16 @@ const dom = {
   btnFullReset: el<HTMLButtonElement>("btn-full-reset"),
   btnFullSave: el<HTMLButtonElement>("btn-full-save"),
   assetSlotGrid: el<HTMLDivElement>("asset-slot-grid"),
+  workspaceMediaList: el<HTMLDivElement>("workspace-media-list"),
+  btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
+  btnCodeRefresh: el<HTMLButtonElement>("btn-code-refresh"),
+  codeFileTree: el<HTMLDivElement>("code-file-tree"),
+  codeActivePath: el<HTMLElement>("code-active-path"),
+  codeDirtyBadge: el<HTMLSpanElement>("code-dirty-badge"),
+  btnExportSourceZip: el<HTMLButtonElement>("btn-export-source-zip"),
+  btnCodeRevert: el<HTMLButtonElement>("btn-code-revert"),
+  btnCodeSave: el<HTMLButtonElement>("btn-code-save"),
+  codeEditorArea: el<HTMLTextAreaElement>("code-editor-area"),
   diffHeading: el<HTMLHeadingElement>("diff-heading"),
   diffMeta: el<HTMLSpanElement>("diff-meta"),
   diffBody: el<HTMLDivElement>("diff-body"),
@@ -443,6 +476,7 @@ function setActiveTab(tab: WorkbenchTab): void {
     game: "view-game",
     tuning: "view-tuning",
     assets: "view-assets",
+    code: "view-code",
     diff: "view-diff",
   };
   for (const [k, id] of Object.entries(views)) {
@@ -459,6 +493,12 @@ function setActiveTab(tab: WorkbenchTab): void {
         }
       });
     });
+  }
+  if (tab === "assets") {
+    void refreshWorkspaceMediaSection();
+  }
+  if (tab === "code") {
+    void refreshCodeExplorer();
   }
   if (tab === "diff") {
     void refreshDiffPanel();
@@ -1139,6 +1179,28 @@ function renderProjectsHubGrid(): void {
           actions.appendChild(pruneBtn);
         }
 
+        const dupBtn = document.createElement("button");
+        dupBtn.type = "button";
+        dupBtn.className = "outline-btn";
+        dupBtn.textContent = "克隆";
+        dupBtn.addEventListener("click", async () => {
+          dupBtn.disabled = true;
+          try {
+            const copyName = `${proj.name.slice(0, 68)} 副本`;
+            await desktop.duplicateProject({
+              sourceWorkspaceDir: proj.workspaceDir,
+              newName: copyName,
+            });
+            await refreshManagedProjects();
+            showToast(`已克隆为新项目「${copyName}」`);
+          } catch (err) {
+            showToast(`克隆失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+          } finally {
+            dupBtn.disabled = false;
+          }
+        });
+        actions.appendChild(dupBtn);
+
         const revealBtn = document.createElement("button");
         revealBtn.type = "button";
         revealBtn.className = "outline-btn";
@@ -1663,6 +1725,322 @@ function renderAssetsPanel(): void {
     }
 
     dom.assetSlotGrid.appendChild(wrap);
+  }
+}
+
+function renderDiagnosticsDrawer(): void {
+  dom.stageDiagDrawer.classList.toggle("hidden", !state.diagnosticsOpen);
+  dom.btnDiagnosticsToggle.classList.toggle("active", state.diagnosticsOpen);
+  if (!state.diagnosticsOpen) return;
+  const proj = state.lastProjection;
+  const curPrev = stage.getCurrentPreview();
+  dom.diagPhase.textContent = proj?.phase ?? "--";
+  dom.diagScene.textContent = proj?.sceneId ?? curPrev?.sceneId ?? "--";
+  dom.diagTick.textContent = String(proj?.tick ?? 0);
+  dom.diagSeed.textContent = String(proj?.seed ?? curPrev?.seed ?? "--");
+  dom.diagScore.textContent = String(proj?.score ?? 0);
+  dom.diagObjects.textContent = String(proj?.objects?.length ?? 0);
+  dom.diagViewport.textContent = proj?.viewport
+    ? `${proj.viewport.cssWidth}×${proj.viewport.cssHeight} @${proj.viewport.dpr}x`
+    : "--";
+  dom.diagBridge.textContent = stage.getBridgeMode();
+}
+
+function updateCodeEditorChrome(): void {
+  const snap = state.snapshot;
+  const hasFile = Boolean(state.codeSelectedPath);
+  const isDirty = hasFile && state.codeDraftContent !== state.codeOriginalContent;
+  const canEdit = Boolean(snap && snap.pointers.previewRev !== null && !isAnyWriteRunning() && !isSyncPendingSnapshot(snap) && !stage.getAbState()?.active);
+  dom.codeActivePath.textContent = state.codeSelectedPath ?? "请选择左侧源码文件";
+  dom.codeDirtyBadge.classList.toggle("hidden", !isDirty);
+  dom.btnExportSourceZip.disabled = !snap || isAnyWriteRunning();
+  dom.btnCodeRevert.disabled = !isDirty || !canEdit;
+  dom.btnCodeSave.disabled = !isDirty || !canEdit;
+  dom.codeEditorArea.disabled = !hasFile || !canEdit;
+}
+
+async function openCodeFile(relPath: string): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) return;
+  const reqSeq = ++state.codeLoadSeq;
+  const expectedSession = snap.projectSessionId;
+  dom.codeActivePath.textContent = `正在读取 ${relPath}…`;
+  try {
+    const file = await desktop.readWorkspaceFile({
+      projectId: snap.project.projectId,
+      projectSessionId: expectedSession,
+      relPath,
+    });
+    if (reqSeq !== state.codeLoadSeq || state.snapshot?.projectSessionId !== expectedSession) return;
+    state.codeSelectedPath = file.path;
+    state.codeOriginalContent = file.content;
+    state.codeOriginalSha256 = file.sha256Hex;
+    state.codeDraftContent = file.content;
+    dom.codeEditorArea.value = file.content;
+    renderCodeFileTree();
+    updateCodeEditorChrome();
+  } catch (err) {
+    if (reqSeq !== state.codeLoadSeq) return;
+    showToast(`读取源码失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    updateCodeEditorChrome();
+  }
+}
+
+function renderCodeFileTree(): void {
+  dom.codeFileTree.innerHTML = "";
+  const editableFiles = state.workspaceFiles.filter((f) => f.editable);
+  if (editableFiles.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "agent-muted";
+    empty.style.padding = "8px";
+    empty.textContent = state.snapshot ? "未找到可编辑源码文件。" : "打开项目后显示源码目录。";
+    dom.codeFileTree.appendChild(empty);
+    return;
+  }
+  for (const f of editableFiles) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `code-tree-item${state.codeSelectedPath === f.path ? " active" : ""}`;
+    btn.title = f.path;
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "code-tree-path";
+    nameSpan.textContent = f.path;
+    const sizeSpan = document.createElement("span");
+    sizeSpan.className = "code-tree-size";
+    sizeSpan.textContent = formatBytes(f.bytes);
+    btn.append(nameSpan, sizeSpan);
+    btn.addEventListener("click", () => {
+      if (state.codeSelectedPath === f.path) return;
+      void openCodeFile(f.path);
+    });
+    dom.codeFileTree.appendChild(btn);
+  }
+}
+
+async function refreshCodeExplorer(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) {
+    state.workspaceFiles = [];
+    state.codeSelectedPath = null;
+    state.codeOriginalContent = "";
+    state.codeDraftContent = "";
+    dom.codeEditorArea.value = "";
+    renderCodeFileTree();
+    updateCodeEditorChrome();
+    return;
+  }
+  const reqSeq = ++state.codeLoadSeq;
+  const expectedSession = snap.projectSessionId;
+  try {
+    const files = await desktop.listWorkspaceFiles({
+      projectId: snap.project.projectId,
+      projectSessionId: expectedSession,
+    });
+    if (reqSeq !== state.codeLoadSeq || state.snapshot?.projectSessionId !== expectedSession) return;
+    state.workspaceFiles = files;
+    renderCodeFileTree();
+    const editableFiles = files.filter((f) => f.editable);
+    const preferred =
+      (state.codeSelectedPath && editableFiles.some((f) => f.path === state.codeSelectedPath)
+        ? state.codeSelectedPath
+        : editableFiles.find((f) => /sim\.ts$|main\.gd$|main\.ts$|config\.json$/i.test(f.path))?.path ??
+          editableFiles[0]?.path) ?? null;
+    if (preferred) {
+      await openCodeFile(preferred);
+    } else {
+      updateCodeEditorChrome();
+    }
+  } catch (err) {
+    if (reqSeq !== state.codeLoadSeq) return;
+    showToast(`扫描项目文件失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function handleSaveManualCodeEdit(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || snap.pointers.previewRev === null || !state.codeSelectedPath || isAnyWriteRunning()) return;
+  if (state.codeDraftContent === state.codeOriginalContent) return;
+
+  const targetPath = state.codeSelectedPath;
+  const turnToken = makeTurnToken("manual");
+  const origSessionId = snap.projectSessionId;
+  state.isMutatingTurn = true;
+  state.activeTurnToken = turnToken;
+  state.activeTurnPhase = `校验手工编辑 (${targetPath})`;
+  updateStatusChrome();
+  updateCodeEditorChrome();
+
+  try {
+    const res = await desktop.submitManualFileEdit({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      expectedRevision: snap.pointers.previewRev,
+      expectedCasVersion: snap.pointers.casVersion,
+      edits: [
+        {
+          path: targetPath,
+          content: state.codeDraftContent,
+          ...(state.codeOriginalSha256 ? { expectedSha256Hex: state.codeOriginalSha256 } : {}),
+        },
+      ],
+      turnToken,
+    });
+    if (state.snapshot?.projectSessionId !== origSessionId) return;
+    await refreshSnapshot();
+    if (res.committed && res.revision) {
+      syncDraftFromSnapshot();
+      renderTuningPanel();
+      renderAssetsPanel();
+      renderVersionPopover();
+      renderStream();
+      addNote("agent", `手工编辑 ${targetPath} 已通过自动试玩检查并保存为 v${res.revision.revision}。`);
+      await openCodeFile(targetPath);
+      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+      showToast(`已保存为 v${res.revision.revision}`);
+    } else {
+      addNote("agent", `手工编辑未通过检查，已安全保留当前可玩版本：${res.errorMessage ?? "验证失败"}`, {
+        subtext: "你可以继续修改代码后再次点击「验证并保存版本」。",
+      });
+      showToast(`校验未通过：${res.errorMessage ?? "请检查代码"}`, 4200);
+    }
+  } catch (err) {
+    showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  } finally {
+    if (state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+    }
+    updateStatusChrome();
+    updateCodeEditorChrome();
+  }
+}
+
+async function handleExportSourceZip(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || isAnyWriteRunning()) return;
+  const slug = snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "pressmake-project";
+  const revLabel = snap.pointers.previewRev !== null ? `v${snap.pointers.previewRev}` : "source";
+  const picked = await desktop.pickExportZipPath(`${slug}-${revLabel}-source.zip`);
+  if (picked.canceled) return;
+  try {
+    const res = await desktop.exportSourceZip({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      ...(snap.pointers.previewRev !== null ? { revision: snap.pointers.previewRev } : {}),
+      outZipPath: picked.path,
+    });
+    addNote(
+      "agent",
+      `已导出纯净独立源码 ZIP（${res.fileCount} 个源码与资源文件，${Math.round(res.zipBytes / 1024)} KB，不含 .pressmake 缓存）。`,
+      { subtext: res.outZipPath },
+    );
+    showToast(`纯净源码 ZIP 导出成功（${res.fileCount} 个文件）`, 3600);
+  } catch (err) {
+    showToast(`导出源码 ZIP 失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  }
+}
+
+async function refreshWorkspaceMediaSection(): Promise<void> {
+  const snap = state.snapshot;
+  dom.workspaceMediaList.innerHTML = "";
+  if (!snap) {
+    dom.workspaceMediaList.innerHTML = `<span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>`;
+    return;
+  }
+  const reqSeq = ++state.mediaLoadSeq;
+  const expectedSession = snap.projectSessionId;
+  try {
+    const files = await desktop.listWorkspaceFiles({
+      projectId: snap.project.projectId,
+      projectSessionId: expectedSession,
+    });
+    if (reqSeq !== state.mediaLoadSeq || state.snapshot?.projectSessionId !== expectedSession) return;
+    const mediaFiles = files.filter((f) => f.kind === "audio" || (f.kind === "model3d" && f.path.toLowerCase().endsWith(".glb")));
+    if (mediaFiles.length === 0) {
+      dom.workspaceMediaList.innerHTML = `<span class="agent-muted">当前项目暂无 .wav/.ogg/.mp3 音效或 .glb 3D 模型（可在创作流让 AI 生成音效或导入 3D 模型）。</span>`;
+      return;
+    }
+    for (const f of mediaFiles) {
+      const card = document.createElement("div");
+      card.className = "media-asset-card";
+      const row = document.createElement("div");
+      row.className = "media-asset-row";
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = `${f.kind === "audio" ? "🔊" : "🧊"} ${f.path}`;
+      const sizeEl = document.createElement("span");
+      sizeEl.className = "agent-muted";
+      sizeEl.textContent = formatBytes(f.bytes);
+      row.append(nameEl, sizeEl);
+      card.appendChild(row);
+
+      const previewBox = document.createElement("div");
+      const cached = state.mediaPreviewCache.get(f.path);
+      const renderPreviewPayload = (payload: WorkspaceMediaAssetPreview) => {
+        previewBox.innerHTML = "";
+        if (payload.kind === "audio" && payload.dataUrl) {
+          const audio = document.createElement("audio");
+          audio.controls = true;
+          audio.preload = "metadata";
+          audio.src = payload.dataUrl;
+          previewBox.appendChild(audio);
+        } else if (payload.kind === "model3d" && payload.glb) {
+          const pills = document.createElement("div");
+          pills.className = "glb-meta-pills";
+          const items = [
+            `glTF ${payload.glb.version}.0`,
+            `网格 ${payload.glb.meshCount}`,
+            `三角面 ${payload.glb.triangleCount.toLocaleString()}`,
+            `材质 ${payload.glb.materialCount}`,
+            payload.glb.animationCount > 0 ? `动画 ${payload.glb.animationCount}` : null,
+            payload.glb.bounds
+              ? `尺寸 ${payload.glb.bounds.size.map((n) => n.toFixed(1)).join("×")}`
+              : null,
+            payload.glb.selfContained ? "离线自包含 ✓" : "含外部引用 ⚠",
+          ].filter((x): x is string => Boolean(x));
+          for (const t of items) {
+            const p = document.createElement("span");
+            p.className = "glb-pill";
+            p.textContent = t;
+            pills.appendChild(p);
+          }
+          previewBox.appendChild(pills);
+        }
+      };
+
+      if (cached) {
+        renderPreviewPayload(cached);
+      } else {
+        const loadBtn = document.createElement("button");
+        loadBtn.type = "button";
+        loadBtn.className = "outline-btn";
+        loadBtn.style.height = "22px";
+        loadBtn.style.fontSize = "10.5px";
+        loadBtn.textContent = f.kind === "audio" ? "加载试听" : "体检 GLB 模型";
+        loadBtn.addEventListener("click", async () => {
+          loadBtn.disabled = true;
+          loadBtn.textContent = "加载中…";
+          try {
+            const payload = await desktop.readWorkspaceMediaAsset({
+              projectId: snap.project.projectId,
+              projectSessionId: expectedSession,
+              relPath: f.path,
+            });
+            if (state.snapshot?.projectSessionId !== expectedSession) return;
+            state.mediaPreviewCache.set(f.path, payload);
+            renderPreviewPayload(payload);
+          } catch (err) {
+            previewBox.innerHTML = `<span class="agent-muted">加载失败：${err instanceof Error ? err.message : String(err)}</span>`;
+          }
+        });
+        previewBox.appendChild(loadBtn);
+      }
+      card.appendChild(previewBox);
+      dom.workspaceMediaList.appendChild(card);
+    }
+  } catch (err) {
+    if (reqSeq !== state.mediaLoadSeq) return;
+    dom.workspaceMediaList.innerHTML = `<span class="agent-muted">扫描失败：${err instanceof Error ? err.message : String(err)}</span>`;
   }
 }
 
@@ -2498,6 +2876,16 @@ async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<
   state.openProofRevs.clear();
   state.streamNotes = [];
   state.savedPreAbDraft = null;
+  state.lastProjection = null;
+  state.workspaceFiles = [];
+  state.codeSelectedPath = null;
+  state.codeOriginalContent = "";
+  state.codeOriginalSha256 = null;
+  state.codeDraftContent = "";
+  state.mediaPreviewCache.clear();
+  dom.codeEditorArea.value = "";
+  renderDiagnosticsDrawer();
+  updateCodeEditorChrome();
   stage.setAbState(null);
   await stage.unmount(dom.stageFrame);
   syncDraftFromSnapshot();
@@ -4311,6 +4699,43 @@ function wireEvents(): void {
   dom.btnAbClose.addEventListener("click", () => void exitAbCompare());
 
   dom.btnExportZip.addEventListener("click", () => void handleExportZip());
+  dom.btnExportSourceZip.addEventListener("click", () => void handleExportSourceZip());
+  dom.btnDiagnosticsToggle.addEventListener("click", () => {
+    state.diagnosticsOpen = !state.diagnosticsOpen;
+    renderDiagnosticsDrawer();
+  });
+  dom.btnRefreshMediaAssets.addEventListener("click", () => {
+    state.mediaPreviewCache.clear();
+    void refreshWorkspaceMediaSection();
+  });
+  dom.btnCodeRefresh.addEventListener("click", () => void refreshCodeExplorer());
+  dom.btnCodeRevert.addEventListener("click", () => {
+    state.codeDraftContent = state.codeOriginalContent;
+    dom.codeEditorArea.value = state.codeOriginalContent;
+    updateCodeEditorChrome();
+  });
+  dom.btnCodeSave.addEventListener("click", () => void handleSaveManualCodeEdit());
+  dom.codeEditorArea.addEventListener("input", () => {
+    state.codeDraftContent = dom.codeEditorArea.value;
+    updateCodeEditorChrome();
+  });
+  dom.codeEditorArea.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      void handleSaveManualCodeEdit();
+      return;
+    }
+    if (ev.key === "Tab") {
+      ev.preventDefault();
+      const elArea = dom.codeEditorArea;
+      const start = elArea.selectionStart;
+      const end = elArea.selectionEnd;
+      elArea.value = `${elArea.value.slice(0, start)}  ${elArea.value.slice(end)}`;
+      elArea.selectionStart = elArea.selectionEnd = start + 2;
+      state.codeDraftContent = elArea.value;
+      updateCodeEditorChrome();
+    }
+  });
 
   dom.btnCancelTurn.addEventListener("click", () => {
     state.activeTurnCancelledLocally = true;
@@ -4360,6 +4785,10 @@ function wireEvents(): void {
   dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
 
   stage.bridge.onProjection((proj) => {
+    state.lastProjection = proj;
+    if (state.diagnosticsOpen) {
+      renderDiagnosticsDrawer();
+    }
     if (state.selectedObject && proj.selectedObjectId === state.selectedObject.objectId) {
       const updated = proj.objects.find((o) => o.objectId === state.selectedObject?.objectId);
       if (updated) {
@@ -4370,6 +4799,7 @@ function wireEvents(): void {
   stage.bridge.onModeChange((_mode: BridgeMode) => {
     updateStatusChrome();
     renderTuningPanel();
+    if (state.diagnosticsOpen) renderDiagnosticsDrawer();
   });
 
   desktop.onStudioEvent((seqEv) => {

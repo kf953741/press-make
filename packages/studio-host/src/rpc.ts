@@ -231,3 +231,69 @@ export const UpdateLockedRulesRequestSchema = z
   })
   .strict();
 export type UpdateLockedRulesRequest = z.infer<typeof UpdateLockedRulesRequestSchema>;
+
+// M4.1: Built-in Code Explorer & Verified Manual File Edit
+export const ListWorkspaceFilesRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+  })
+  .strict();
+export type ListWorkspaceFilesRequest = z.infer<typeof ListWorkspaceFilesRequestSchema>;
+
+export const ReadWorkspaceFileRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    relPath: z.string().trim().min(1).max(512),
+  })
+  .strict();
+export type ReadWorkspaceFileRequest = z.infer<typeof ReadWorkspaceFileRequestSchema>;
+
+export const ReadWorkspaceMediaAssetRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    relPath: z.string().trim().min(1).max(512),
+  })
+  .strict();
+export type ReadWorkspaceMediaAssetRequest = z.infer<typeof ReadWorkspaceMediaAssetRequestSchema>;
+
+export const SubmitManualFileEditRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    expectedRevision: z.number().int().positive(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    edits: z
+      .array(
+        z
+          .object({
+            path: z.string().trim().min(1).max(512),
+            content: z.string().max(1024 * 1024),
+            expectedSha256Hex: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(16),
+    summary: z.string().trim().min(1).max(200).optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type SubmitManualFileEditRequest = z.infer<typeof SubmitManualFileEditRequestSchema>;
+
+// M4.2: Standalone Clean Source ZIP Export & Project Duplication
+export const ExportSourceZipRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive().optional(),
+    outZipPath: z.string().min(1).max(1024),
+  })
+  .strict();
+export type ExportSourceZipRequest = z.infer<typeof ExportSourceZipRequestSchema>;
+
+export const DuplicateProjectRequestSchema = z
+  .object({
+    sourceWorkspaceDir: z.string().min(1).max(1024),
+    targetDir: z.string().min(1).max(1024),
+    newName: z.string().trim().min(1).max(80),
+  })
+  .strict();
+export type DuplicateProjectRequest = z.infer<typeof DuplicateProjectRequestSchema>;

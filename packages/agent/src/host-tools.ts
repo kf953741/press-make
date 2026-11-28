@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { RestrictedWorkspaceOps } from "@pressmake/core";
+import { inspectGlbInWorkspace, type RestrictedWorkspaceOps } from "@pressmake/core";
 import {
   ExecutionPlanProposalSchema,
   GameConfigSchema,
@@ -9,6 +9,7 @@ import {
   type ExecutionPlanProposal,
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
+import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import {
   AUDIO_PRESETS,
   generateProceduralWavAudio,
@@ -78,6 +79,8 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "get_stage_context",
   "pressmake_get_stage_context",
   "pressmake_library_search",
+  "pressmake_inspect_glb",
+  "pressmake_blender_status",
   "godot_status",
   "pressmake_ask_questionnaire",
   "pressmake_submit_plan",
@@ -124,6 +127,26 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           kind: { type: "string", enum: ["all", "image", "audio", "model3d"] },
         },
       },
+    },
+    {
+      type: "function",
+      name: "pressmake_inspect_glb",
+      description:
+        "Inspect a glTF 2.0 binary (.glb) 3D model inside the workspace: reports mesh/material/animation/triangle counts, bounding box size, and self-contained offline compliance.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Workspace-relative path to the .glb file" },
+        },
+        required: ["path"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_blender_status",
+      description:
+        "Check if local Blender 4.0+ CLI is installed and available for headless .blend -> .glb conversion.",
+      inputSchema: { type: "object", properties: {} },
     },
   ];
 
@@ -309,6 +332,21 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
         required: ["preset", "outputPath"],
       },
     },
+    {
+      type: "function",
+      name: "pressmake_blend_to_glb",
+      description:
+        "Safely convert a workspace .blend source file into a verified self-contained .glb via local Blender 4.0+ CLI (--background --factory-startup --disable-autoexec).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          inputPath: { type: "string", description: "Workspace-relative .blend path" },
+          outputPath: { type: "string", description: "Workspace-relative .glb output path" },
+          timeoutMs: { type: "number" },
+        },
+        required: ["inputPath", "outputPath"],
+      },
+    },
   );
 
   if (ctx.callbacks?.godot?.exportWeb) {
@@ -457,6 +495,36 @@ export async function executeUnifiedHostTool(
         ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
       });
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
+    }
+
+    if (toolName === "pressmake_inspect_glb") {
+      const relPath = String(rawArgs.path ?? "").trim();
+      if (!relPath) throw new Error("path is required");
+      const report = await inspectGlbInWorkspace(ctx.workspaceDir, relPath);
+      return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
+    }
+
+    if (toolName === "pressmake_blender_status") {
+      const st = await discoverBlenderCli();
+      return { ok: true, text: JSON.stringify(st, null, 2), details: st as unknown as Record<string, unknown> };
+    }
+
+    if (toolName === "pressmake_blend_to_glb") {
+      const inputPath = String(rawArgs.inputPath ?? "").trim();
+      const outputPath = String(rawArgs.outputPath ?? "").trim();
+      if (!inputPath || !outputPath) throw new Error("inputPath and outputPath are required");
+      const timeoutMs =
+        typeof rawArgs.timeoutMs === "number" && Number.isFinite(rawArgs.timeoutMs)
+          ? Math.max(5_000, Math.min(300_000, Math.round(rawArgs.timeoutMs)))
+          : 120_000;
+      const res = await convertBlendToGlb({
+        workspaceDir: ctx.workspaceDir,
+        inputRelPath: inputPath,
+        outputRelPath: outputPath,
+        timeoutMs,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
     if (toolName === "godot_status") {

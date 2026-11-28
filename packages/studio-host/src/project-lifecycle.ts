@@ -1,5 +1,6 @@
 import { constants as fsConstants } from "node:fs";
 import {
+  copyFile,
   lstat,
   mkdir,
   open,
@@ -333,6 +334,251 @@ export async function initStudioProject(
     await rm(metaDir, { recursive: true, force: true }).catch(() => {});
     if (createdWorkspaceDir) {
       await rmdir(workspaceDir).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+export interface DuplicateStudioProjectParams {
+  sourceWorkspaceDir: string;
+  targetDir: string;
+  newName: string;
+  playtestSuiteVersion: string;
+  engineOptions?: Phaser2DEngineOptions;
+  enginesOptions?: StudioEnginesOptions;
+  driveHelperPath?: string;
+}
+
+/**
+ * M4.2: Cleanly duplicates an existing Press Make project from its latest verified CAS source snapshot
+ * (zero `.pressmake/` history bloat, brand-new `projectId`, independent SQLite ledger & CAS).
+ */
+export async function duplicateStudioProject(
+  params: DuplicateStudioProjectParams,
+): Promise<{ project: ProjectMeta; workspaceDir: string; canonicalWorkspaceDir: string; sourceRev: string }> {
+  const sourceDir = await assertLocalNonNetworkRootAsync(params.sourceWorkspaceDir, {
+    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+  });
+  await assertNoSymlinkPath(sourceDir, { leaf: "directory" });
+  const canonicalSourceDir = await realpath(sourceDir);
+  const srcMetaDir = path.join(canonicalSourceDir, META_DIR_NAME);
+  await assertNoSymlinkPath(srcMetaDir, { leaf: "directory" });
+  const srcProjFile = path.join(srcMetaDir, PROJECT_JSON);
+  await assertNoSymlinkPath(srcProjFile, { leaf: "file" });
+  const srcProject = JSON.parse(await readFile(srcProjFile, "utf8")) as ProjectMeta;
+  if (!srcProject?.projectId || !srcProject?.engineId) {
+    throw new Error(`Invalid source Press Make project metadata in "${srcProjFile}"`);
+  }
+
+  const targetDir = await assertLocalNonNetworkRootAsync(params.targetDir, {
+    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+  });
+  await assertNoSymlinkPath(targetDir, { leaf: "directory", allowMissing: true });
+  const resolveCanonicalPlannedPath = async (p: string): Promise<string> => {
+    const abs = path.resolve(p);
+    const tail: string[] = [];
+    let cur = abs;
+    while (true) {
+      try {
+        const real = await realpath(cur);
+        return tail.length ? path.join(real, ...tail.reverse()) : real;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        const parent = path.dirname(cur);
+        if (parent === cur) return abs;
+        tail.push(path.basename(cur));
+        cur = parent;
+      }
+    }
+  };
+  const plannedTarget = await resolveCanonicalPlannedPath(targetDir);
+  const cmpSrc = process.platform === "win32" ? canonicalSourceDir.toLowerCase() : canonicalSourceDir;
+  const cmpDst = process.platform === "win32" ? plannedTarget.toLowerCase() : plannedTarget;
+  const relInside = path.relative(cmpSrc, cmpDst);
+  const relReverse = path.relative(cmpDst, cmpSrc);
+  if (
+    relInside === "" ||
+    (!relInside.startsWith("..") && !path.isAbsolute(relInside)) ||
+    (!relReverse.startsWith("..") && !path.isAbsolute(relReverse))
+  ) {
+    throw new Error("Duplicate target directory cannot be the same as, inside, or an ancestor of the source project directory");
+  }
+
+  const targetMetaDir = path.join(targetDir, META_DIR_NAME);
+  let createdTargetDir = false;
+  try {
+    const st = await lstat(targetDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Duplicate target exists and is not a regular directory: ${params.targetDir}`);
+    }
+    const entries = (await readdir(targetDir)).filter((e) => e !== ".DS_Store");
+    if (entries.length > 0) {
+      throw new Error(`Duplicate target directory "${targetDir}" is not empty`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      await mkdir(targetDir, { recursive: true });
+      createdTargetDir = true;
+    } else {
+      throw err;
+    }
+  }
+
+  await mkdir(targetMetaDir, { recursive: false });
+
+  const createdFiles: string[] = [];
+  const createdDirs: string[] = [];
+  const cloneTmp = path.join(targetMetaDir, ".clone-tmp");
+
+  async function promoteCloneExclusively(src: string, dst: string): Promise<void> {
+    const entries = await readdir(src, { withFileTypes: true });
+    for (const ent of entries) {
+      const s = path.join(src, ent.name);
+      const d = path.join(dst, ent.name);
+      const st = await lstat(s);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        await mkdir(d, { recursive: false });
+        createdDirs.push(d);
+        await promoteCloneExclusively(s, d);
+      } else if (st.isFile()) {
+        await copyFile(s, d, fsConstants.COPYFILE_EXCL);
+        createdFiles.push(d);
+      }
+    }
+  }
+
+  try {
+    // 1. Read verified sourceRev from source CAS under a short maintenance lease so GC can never race!
+    const srcLedger = new LocalLedger(path.join(srcMetaDir, "ledger.sqlite"));
+    const srcStore = new LocalCasStore(path.join(srcMetaDir, "cas"));
+    let clonedSourceRev: string;
+    try {
+      await srcStore.init();
+      const srcLease = srcLedger.acquireMaintenanceLease(srcProject.projectId, `maint-dup-${randomUUID()}`);
+      try {
+        const sync = srcLedger.getProjectSyncState(srcProject.projectId);
+        if (!sync) throw new Error("Source project sync state missing from ledger");
+        let chosenRev: string | null = null;
+        if (sync.previewRev !== null) {
+          const revRec = srcLedger.getRevision(srcProject.projectId, sync.previewRev);
+          chosenRev = revRec?.sourceRev ?? null;
+        }
+        if (!chosenRev) {
+          chosenRev = sync.baselineSourceRev;
+        }
+        if (!chosenRev) {
+          throw new Error("Source project has no sealed CAS source snapshot to duplicate");
+        }
+        clonedSourceRev = chosenRev;
+        await mkdir(cloneTmp, { recursive: false });
+        await srcStore.restoreSource(clonedSourceRev, cloneTmp);
+      } finally {
+        try {
+          srcLedger.releaseMaintenanceLease(srcProject.projectId, srcLease.leaseId);
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      srcLedger.close();
+    }
+
+    // 2. Sync Godot project name if applicable
+    if (srcProject.engineId === "godot-4") {
+      const godotFile = path.join(cloneTmp, "project.godot");
+      try {
+        const raw = await readFile(godotFile, "utf8");
+        const escaped = params.newName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const next = /^config\/name=.*$/m.test(raw)
+          ? raw.replace(/^config\/name=.*$/m, `config/name="${escaped}"`)
+          : raw;
+        await writeFile(godotFile, next, "utf8");
+      } catch {
+        // ignore missing project.godot
+      }
+    }
+
+    // 3. Promote cloned files exclusively into target workspace
+    const preEntries = (await readdir(targetDir)).filter((e) => e !== ".DS_Store" && e !== META_DIR_NAME);
+    if (preEntries.length > 0) {
+      throw new Error(`Duplicate target directory "${targetDir}" became non-empty`);
+    }
+    await promoteCloneExclusively(cloneTmp, targetDir);
+    await rm(cloneTmp, { recursive: true, force: true });
+
+    const newProject: ProjectMeta = {
+      projectId: `pm-${randomUUID().slice(0, 8)}`,
+      name: params.newName.trim(),
+      engineId: srcProject.engineId,
+      skeletonId: srcProject.skeletonId,
+      servingProfile: srcProject.servingProfile ?? "standard-static",
+      createdAt: new Date().toISOString(),
+    };
+    const engine = createStudioEngineAdapter(newProject.engineId, {
+      ...(params.engineOptions ? { engineOptions: params.engineOptions } : {}),
+      ...(params.enginesOptions ? { enginesOptions: params.enginesOptions } : {}),
+    });
+
+    const canonicalTargetDir = await realpath(targetDir);
+    assertLocalNonNetworkRoot(canonicalTargetDir);
+    const canonicalMetaDir = path.join(canonicalTargetDir, META_DIR_NAME);
+    const ledger = new LocalLedger(path.join(canonicalMetaDir, "ledger.sqlite"));
+    const store = new LocalCasStore(path.join(canonicalMetaDir, "cas"));
+    let newSourceRev: string;
+    try {
+      await store.init();
+      const policy = {
+        profile: engine.playtestProfile(newProject),
+        expectedSuiteVersion: params.playtestSuiteVersion,
+      };
+      ledger.createProject(newProject, policy);
+      const initLease = ledger.acquireMaintenanceLease(newProject.projectId, `maint-dup-init-${randomUUID()}`);
+      try {
+        const snap = await store.snapshotSource(canonicalTargetDir);
+        newSourceRev = snap.sourceRev;
+        ledger.setProjectBaseline(
+          newProject.projectId,
+          snap.sourceRev,
+          makeInitialEmptySessionSnapshot(),
+        );
+      } finally {
+        ledger.releaseMaintenanceLease(newProject.projectId, initLease.leaseId);
+      }
+    } finally {
+      ledger.close();
+    }
+
+    // Publish `.pressmake/project.json` LAST as the atomic readiness marker
+    const projectJsonPath = path.join(canonicalMetaDir, PROJECT_JSON);
+    const fh = await open(
+      projectJsonPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o644,
+    );
+    try {
+      await fh.writeFile(`${JSON.stringify(newProject, null, 2)}\n`, "utf8");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+
+    return {
+      project: newProject,
+      workspaceDir: targetDir,
+      canonicalWorkspaceDir: canonicalTargetDir,
+      sourceRev: newSourceRev,
+    };
+  } catch (err) {
+    for (let i = createdFiles.length - 1; i >= 0; i--) {
+      await unlink(createdFiles[i]!).catch(() => {});
+    }
+    for (let i = createdDirs.length - 1; i >= 0; i--) {
+      await rmdir(createdDirs[i]!).catch(() => {});
+    }
+    await rm(targetMetaDir, { recursive: true, force: true }).catch(() => {});
+    if (createdTargetDir) {
+      await rmdir(targetDir).catch(() => {});
     }
     throw err;
   }

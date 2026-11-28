@@ -431,6 +431,22 @@ export function attachStudioHost(
         );
       case "exportRevisionZip":
         return host.exportRevisionZip(req.params as Parameters<StudioHost["exportRevisionZip"]>[0]);
+      case "exportSourceZip":
+        return host.exportSourceZip(req.params as Parameters<StudioHost["exportSourceZip"]>[0]);
+      case "duplicateProject":
+        return host.duplicateProject(req.params as Parameters<StudioHost["duplicateProject"]>[0]);
+      case "listWorkspaceFiles":
+        return host.listWorkspaceFiles(req.params as Parameters<StudioHost["listWorkspaceFiles"]>[0]);
+      case "readWorkspaceFile":
+        return host.readWorkspaceFile(req.params as Parameters<StudioHost["readWorkspaceFile"]>[0]);
+      case "readWorkspaceMediaAsset":
+        return host.readWorkspaceMediaAsset(
+          req.params as Parameters<StudioHost["readWorkspaceMediaAsset"]>[0],
+        );
+      case "submitManualFileEdit":
+        return host.submitManualFileEdit(
+          req.params as Parameters<StudioHost["submitManualFileEdit"]>[0],
+        );
       case "renameProject":
         return host.renameProject(req.params as Parameters<StudioHost["renameProject"]>[0]);
       case "getProjectStorageStats":

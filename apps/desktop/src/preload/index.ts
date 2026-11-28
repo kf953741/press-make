@@ -36,6 +36,14 @@ const api = {
   getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),
   exportRevisionZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportRevisionZip, req),
+  exportSourceZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportSourceZip, req),
+  duplicateProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.duplicateProject, req),
+  listWorkspaceFiles: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.listWorkspaceFiles, req),
+  readWorkspaceFile: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.readWorkspaceFile, req),
+  readWorkspaceMediaAsset: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.readWorkspaceMediaAsset, req),
+  submitManualFileEdit: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.submitManualFileEdit, req),
   listManagedProjects: () => ipcRenderer.invoke(IPC_CHANNELS.listManagedProjects),
   renameProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.renameProject, req),
   deleteProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProject, req),

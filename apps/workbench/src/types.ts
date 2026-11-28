@@ -19,7 +19,54 @@ import type {
 } from "@pressmake/protocol";
 
 export type WorkbenchTheme = "dark" | "light";
-export type WorkbenchTab = "game" | "tuning" | "assets" | "diff";
+export type WorkbenchTab = "game" | "tuning" | "assets" | "code" | "diff";
+
+export interface WorkspaceFileEntry {
+  path: string;
+  bytes: number;
+  kind: "code" | "json" | "image" | "audio" | "model3d" | "other";
+  editable: boolean;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  content: string;
+  bytes: number;
+  sha256Hex: string;
+}
+
+export interface GlbInspectionReport {
+  valid: boolean;
+  version: number;
+  fileBytes: number;
+  jsonChunkBytes: number;
+  binChunkBytes: number;
+  generator?: string;
+  sceneCount: number;
+  nodeCount: number;
+  meshCount: number;
+  primitiveCount: number;
+  materialCount: number;
+  textureCount: number;
+  animationCount: number;
+  vertexCount: number;
+  triangleCount: number;
+  selfContained: boolean;
+  externalUris: string[];
+  bounds: { min: [number, number, number]; max: [number, number, number]; size: [number, number, number] } | null;
+  warnings: string[];
+}
+
+export interface WorkspaceMediaAssetPreview {
+  path: string;
+  kind: "audio" | "image" | "model3d";
+  bytes: number;
+  mimeType?: string;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+  glb?: GlbInspectionReport;
+}
 
 export interface ByokPresetDefinition {
   id: ByokPresetId;
@@ -432,6 +479,50 @@ export interface PressMakeDesktopBridge {
     zipBytes: number;
     artifactDigestLabel: string;
   }>;
+  exportSourceZip(req: {
+    projectId: string;
+    projectSessionId: string;
+    revision?: number;
+    outZipPath: string;
+  }): Promise<{
+    outZipPath: string;
+    fileCount: number;
+    zipBytes: number;
+    sourceRev: string;
+    revision: number | null;
+  }>;
+  duplicateProject(req: {
+    sourceWorkspaceDir: string;
+    newName: string;
+  }): Promise<{
+    project: ProjectMeta;
+    workspaceDir: string;
+    canonicalWorkspaceDir: string;
+    sourceRev: string;
+  }>;
+  listWorkspaceFiles(req: {
+    projectId: string;
+    projectSessionId: string;
+  }): Promise<WorkspaceFileEntry[]>;
+  readWorkspaceFile(req: {
+    projectId: string;
+    projectSessionId: string;
+    relPath: string;
+  }): Promise<WorkspaceFileContent>;
+  readWorkspaceMediaAsset(req: {
+    projectId: string;
+    projectSessionId: string;
+    relPath: string;
+  }): Promise<WorkspaceMediaAssetPreview>;
+  submitManualFileEdit(req: {
+    projectId: string;
+    projectSessionId: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    edits: Array<{ path: string; content: string; expectedSha256Hex?: string }>;
+    summary?: string;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult>;
   listManagedProjects(): Promise<ManagedProjectSummary[]>;
   renameProject(req: {
     projectId: string;

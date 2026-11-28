@@ -15,3 +15,7 @@ description: 3D scene composition, GLB/glTF asset budget, lighting & materials, 
 - Keep deterministic fixed-step simulation separated in `src/sim.ts`.
 - Tag interactive/editable meshes with semantic `userData.pressmakeObjectId` and `userData.pressmakeLabel` so Press Make's 3D Raycaster object picker lets creators click any object on stage to tune or modify it!
 - Maintain clean renderer fallback behavior when WebGL is software-rendered or unavailable so the game boots cleanly without unhandled WebGL exceptions.
+
+## Blender & GLB 3D Asset Verification
+- Before integrating any `.glb` model, run `pressmake_inspect_glb` to confirm `selfContained: true`, check bounding-box scale (`bounds.size`), and keep per-asset triangle budgets WebGL-friendly (prefer `< 30,000` triangles for interactive heroes/props on mobile).
+- When working with `.blend` source assets and local Blender 4.0+ is installed (`pressmake_blender_status`), use `pressmake_blend_to_glb` to export self-contained `.glb` assets safely with `--disable-autoexec` and automatic post-export glTF 2.0 validation.

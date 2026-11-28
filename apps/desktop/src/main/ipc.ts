@@ -14,17 +14,22 @@ import {
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
+  ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
+  ListWorkspaceFilesRequestSchema,
   OpenProjectRequestSchema,
   PruneProjectCacheRequestSchema,
+  ReadWorkspaceFileRequestSchema,
+  ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
   STUDIO_ENGINE_CATALOG,
   SetProviderSecretRequestSchema,
   SubmitAgentTurnRequestSchema,
+  SubmitManualFileEditRequestSchema,
   SubmitPlanTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
@@ -40,6 +45,7 @@ import {
   CaptureStageFrameRequestSchema,
   CreateManagedProjectRequestSchema,
   DeleteProjectRequestSchema,
+  DuplicateManagedProjectRequestSchema,
   IPC_CHANNELS,
   OpenProjectInGodotRequestSchema,
   ProbeGodotRequestSchema,
@@ -602,6 +608,78 @@ export function registerDesktopIpc(params: {
     }
     currentSessionFor({ ...req, projectSessionId });
     return params.worker.call("exportRevisionZip", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.exportSourceZip, async (_ev, rawReq) => {
+    const req = ExportSourceZipRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const canonicalOut = await canonicalize(req.outZipPath);
+    if (!authorizedExportPaths.has(canonicalOut)) {
+      throw new Error("Export source ZIP path was not authorized via native save picker");
+    }
+    currentSessionFor({ ...req, projectSessionId });
+    return params.worker.call("exportSourceZip", { ...req, projectSessionId }, 180_000);
+  });
+
+  handle(IPC_CHANNELS.duplicateProject, (_ev, rawReq) =>
+    runLifecycleSerialized(async () => {
+      const req = DuplicateManagedProjectRequestSchema.parse(rawReq);
+      const canonicalSource = await canonicalize(req.sourceWorkspaceDir);
+      const canonicalManagedRoot = await getCanonicalManagedRoot();
+      if (
+        !authorizedProjectDirs.has(canonicalSource) &&
+        !isInsideCanonicalDir(canonicalManagedRoot, canonicalSource)
+      ) {
+        throw new Error("Source project directory was not authorized for duplication");
+      }
+      const managedRootFs = await getCanonicalManagedRootFs();
+      const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.newName)}-${stamp}`);
+      const canonicalTarget = await canonicalize(targetDir);
+      if (!isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget)) {
+        throw new Error("Allocated duplicate directory escapes managed projects root");
+      }
+      const res = await params.worker.call<{
+        project: { projectId: string; name: string };
+        workspaceDir: string;
+        canonicalWorkspaceDir: string;
+        sourceRev: string;
+      }>(
+        "duplicateProject",
+        {
+          sourceWorkspaceDir: req.sourceWorkspaceDir,
+          targetDir,
+          newName: req.newName,
+        },
+        180_000,
+      );
+      authorizedProjectDirs.add(await canonicalize(res.canonicalWorkspaceDir));
+      return res;
+    }),
+  );
+
+  handle(IPC_CHANNELS.listWorkspaceFiles, (_ev, rawReq) => {
+    const req = ListWorkspaceFilesRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("listWorkspaceFiles", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.readWorkspaceFile, (_ev, rawReq) => {
+    const req = ReadWorkspaceFileRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("readWorkspaceFile", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.readWorkspaceMediaAsset, (_ev, rawReq) => {
+    const req = ReadWorkspaceMediaAssetRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("readWorkspaceMediaAsset", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.submitManualFileEdit, (_ev, rawReq) => {
+    const req = SubmitManualFileEditRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("submitManualFileEdit", { ...req, projectSessionId }, 300_000);
   });
 
   handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {
