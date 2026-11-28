@@ -16,6 +16,7 @@ import {
   type StudioRollbackResult,
 } from "@pressmake/studio-host/main";
 import { decodeStandardPngRgba, startSealedArtifactServer } from "@pressmake/playtest/kernel";
+import { runGodotHeadless } from "@pressmake/engine-godot-4";
 import type { TurnExecutionResult } from "@pressmake/core";
 import {
   IPC_CHANNELS,
@@ -28,6 +29,7 @@ import {
 import { resolveDesktopRuntimePaths } from "../shared/runtime-paths.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 import { ElectronPlaytestRunner } from "./electron-playtest.js";
+import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { createElectronSecretStore } from "./secrets.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
@@ -1958,6 +1960,59 @@ async function runPackagedSmokeVerification(params: {
       await legacySrv.close();
     }
 
+    // 24. M3.1 packaged verification: Projects Hub UI + Three.js 3D (`skyward-drift`) build, Playtest, rename & CAS storage stats
+    const threeDir = path.join(smokeTempRoot, "smoke-three-3d");
+    try {
+      await params.worker.call("closeProject").catch(() => {});
+      const threeSnap = await params.worker.call<StudioProjectSnapshot>("createProject", {
+        targetDir: threeDir,
+        name: "Skyward Smoke 3D",
+        engineId: "three-3d",
+        skeletonId: "skyward-drift",
+        autoBootstrapV1: false,
+      });
+      const threeV1 = await params.worker.call<TurnExecutionResult | null>("ensureV1Bootstrapped", {
+        projectId: threeSnap.project.projectId,
+        projectSessionId: threeSnap.projectSessionId,
+      });
+      const renamedThree = await params.worker.call<StudioProjectSnapshot>("renameProject", {
+        projectId: threeSnap.project.projectId,
+        projectSessionId: threeSnap.projectSessionId,
+        name: "Skyward Renamed 3D",
+      });
+      const threeStats = await params.worker.call<{ blobCount: number; totalBytes: number }>(
+        "getProjectStorageStats",
+        {
+          projectId: threeSnap.project.projectId,
+          projectSessionId: threeSnap.projectSessionId,
+        },
+      );
+      const hubProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+        const api = window.__PM_WORKBENCH_TEST__;
+        api?.openProjectsHub?.();
+        const hubOpen = document.getElementById("projects-hub-modal")?.classList.contains("open") ?? false;
+        api?.closeProjectsHub?.();
+        api?.openNewProjectModal?.("three-3d");
+        const newOpen = document.getElementById("new-project-modal")?.classList.contains("open") ?? false;
+        api?.closeNewProjectModal?.();
+        return { hubOpen, newOpen };
+      })()`)) as { hubOpen: boolean; newOpen: boolean };
+      record(
+        "m3_projects_hub_and_three_3d_preview",
+        Boolean(
+          threeV1?.committed &&
+            threeV1.revision?.revision === 1 &&
+            renamedThree.project.name === "Skyward Renamed 3D" &&
+            threeStats.blobCount > 0 &&
+            hubProbe.hubOpen &&
+            hubProbe.newOpen,
+        ),
+        `v1=${threeV1?.committed}, err=${threeV1?.errorMessage ?? "none"}, blobs=${threeStats.blobCount}, hub=${JSON.stringify(hubProbe)}`,
+      );
+    } finally {
+      await params.worker.call("closeProject").catch(() => {});
+    }
+
     const summary = {
       ok: true,
       platform: process.platform,
@@ -2004,12 +2059,45 @@ async function bootstrapDesktopApp(): Promise<void> {
   registerWorkbenchProtocol(workbench, paths.rendererDir);
 
   const secretStore = createElectronSecretStore();
-  const aiRuntime = new DesktopAiRuntime(secretStore);
+  const godotService = new DesktopGodotService(
+    path.join(app.getPath("userData"), "engine-settings.json"),
+  );
+  const aiRuntime = new DesktopAiRuntime(secretStore, {
+    godotToolsProvider: (workspaceDir, signal) => ({
+      probeStatus: () => godotService.probeStatus(),
+      runHeadless: async (opts) => {
+        const status = await godotService.probeStatus();
+        if (!status.found || !status.executablePath) {
+          return {
+            ok: false,
+            exitCode: -1,
+            errors: [status.details || "Godot 4.3+ executable not found"],
+            stdout: "",
+            stderr: "",
+          };
+        }
+        return runGodotHeadless(status.executablePath, workspaceDir, {
+          ...(opts?.quitAfterFrames !== undefined ? { quitAfterFrames: opts.quitAfterFrames } : {}),
+          ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...(signal ? { signal } : {}),
+        });
+      },
+    }),
+  });
+  const savedGodotPath = await godotService.getSavedGodotPath();
+  const effectiveEnginesOptions = {
+    ...paths.enginesOptions,
+    godot: {
+      ...paths.enginesOptions.godot,
+      ...(savedGodotPath ? { godotPath: savedGodotPath } : {}),
+    },
+  };
   const playtest = new ElectronPlaytestRunner({ forceCanvas2d: FORCE_CANVAS2D });
   const worker = new StudioWorkerBridge({
     workerEntryPath: paths.workerEntryPath,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
     engineOptions: paths.engineOptions,
+    enginesOptions: effectiveEnginesOptions,
     playtest,
     aiRuntime,
   });
@@ -2029,12 +2117,13 @@ async function bootstrapDesktopApp(): Promise<void> {
   mainWindow = win;
 
   // Ensure closing the main window on macOS deterministically closes any open project,
-  // shuts down its preview server, and cleans up temporary draftPreview staging dirs!
+  // shuts down its preview server, stops any launched Godot editor, and cleans up draft staging!
   let cleaningUpClose = false;
   win.on("close", (ev) => {
     if (cleaningUpClose || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
     ev.preventDefault();
     cleaningUpClose = true;
+    godotService.dispose();
     void worker
       .call("closeProject")
       .catch(() => {})
@@ -2048,6 +2137,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     worker,
     secretStore,
     aiRuntime,
+    godotService,
     managedProjectsRoot,
     isPackaged: paths.isPackaged,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),

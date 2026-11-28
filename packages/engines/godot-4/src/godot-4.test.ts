@@ -1,0 +1,233 @@
+import { createServer } from "node:http";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { crc32, deflateRawSync } from "node:zlib";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  Godot4EngineAdapter,
+  diagnoseGodotBuild,
+  ensureWebExportPreset,
+  extractGodotErrors,
+  findGodotExecutable,
+  getGodotTemplatesFolder,
+  getGodotTemplatesUrl,
+  hasGodotWebTemplates,
+  installGodotWebTemplates,
+  parseGodotVersion,
+} from "./index.js";
+
+function buildTestZip(entries: Array<{ name: string; data: Buffer; deflate?: boolean; corruptCrc?: boolean }>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, "utf8");
+    const payload = e.deflate ? deflateRawSync(e.data) : e.data;
+    const method = e.deflate ? 8 : 0;
+    const realCrc = crc32(e.data) >>> 0;
+    const recordedCrc = e.corruptCrc ? (realCrc ^ 0xffffffff) >>> 0 : realCrc;
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(recordedCrc, 14);
+    local.writeUInt32LE(payload.length, 18);
+    local.writeUInt32LE(e.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+    locals.push(local, payload);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(recordedCrc, 16);
+    central.writeUInt32LE(payload.length, 20);
+    central.writeUInt32LE(e.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+
+    offset += local.length + payload.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17MB templates & scaffold", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot4-test-"));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function makeExe(...parts: string[]): Promise<string> {
+    const p = path.join(root, ...parts);
+    await mkdir(path.dirname(p), { recursive: true });
+    await writeFile(p, "#!/bin/sh\necho ok\n", "utf8");
+    await chmod(p, 0o755);
+    return p;
+  }
+
+  it("parses Godot version strings, diagnoses <4.3 / .mono / custom builds, and computes official template URLs", () => {
+    const stable = parseGodotVersion("4.3.stable.official.77dcf97d8");
+    expect(stable).toMatchObject({ number: "4.3", major: 4, minor: 3, status: "stable", mono: false, official: true, folder: "4.3.stable" });
+    expect(diagnoseGodotBuild(stable)).toBeNull();
+    expect(getGodotTemplatesUrl(stable!)).toBe(
+      "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz",
+    );
+
+    const beta = parseGodotVersion("4.4.beta1.official.abc123");
+    expect(diagnoseGodotBuild(beta)).toBeNull();
+    expect(getGodotTemplatesUrl(beta!)).toContain("/godotengine/godot-builds/releases/download/4.4-beta1/");
+
+    expect(diagnoseGodotBuild(parseGodotVersion("4.2.2.stable.official.12345"))).toBe("old");
+    expect(diagnoseGodotBuild(parseGodotVersion("4.4.stable.mono.official.12345"))).toBe("mono");
+    expect(diagnoseGodotBuild(parseGodotVersion("4.4.stable.custom_build.12345"))).toBe("custom");
+    expect(diagnoseGodotBuild(parseGodotVersion("not-godot"))).toBe("unknown");
+  });
+
+  it("discovers Godot across explicit path, GODOT_PATH, Windows release names (newest first, skipping _console), Scoop, WinGet & Steam VDF", async () => {
+    const explicit = await makeExe("explicit", "Godot.exe");
+    const envBin = await makeExe("env", "Godot.exe");
+    const winOpts = (env: Record<string, string>, steamRoot = path.join(root, "no-steam")) => ({
+      platform: "win32" as const,
+      env,
+      home: path.join(root, "home"),
+      steamRoot,
+    });
+    expect(await findGodotExecutable(explicit, winOpts({ GODOT_PATH: envBin }))).toBe(explicit);
+    expect(await findGodotExecutable("", winOpts({ GODOT_PATH: envBin }))).toBe(envBin);
+
+    // Windows release naming: newest semver first, strictly skipping `_console.exe`
+    const toolsDir = path.join(root, "Tools");
+    await makeExe("Tools", "Godot_v4.3-stable_win64_console.exe");
+    await makeExe("Tools", "Godot_v4.3-stable_win64.exe");
+    const newest = await makeExe("Tools", "Godot_v4.10-stable_win64.exe");
+    expect(await findGodotExecutable(undefined, winOpts({ PATH: toolsDir }))).toBe(newest);
+
+    // Steam multi-drive libraryfolders.vdf + Scoop + WinGet
+    const steamRoot = path.join(root, "Steam");
+    const extLib = path.join(root, "DriveE", "SteamLibrary");
+    await mkdir(path.join(steamRoot, "steamapps"), { recursive: true });
+    await writeFile(
+      path.join(steamRoot, "steamapps", "libraryfolders.vdf"),
+      `"libraryfolders"\n{\n  "1"\n  {\n    "path"\t"${extLib.replace(/\\/g, "\\\\")}"\n  }\n}\n`,
+      "utf8",
+    );
+    const steamGodot = await makeExe("DriveE", "SteamLibrary", "steamapps", "common", "Godot Engine", "godot.windows.editor.x86_64.exe");
+    expect(await findGodotExecutable(undefined, winOpts({}, steamRoot))).toBe(steamGodot);
+
+    const scoopGodot = await makeExe("home", "scoop", "shims", "godot.exe");
+    expect(await findGodotExecutable(undefined, winOpts({}, steamRoot))).toBe(scoopGodot);
+
+    const wingetGodot = await makeExe("Local", "Microsoft", "WinGet", "Links", "godot.exe");
+    expect(await findGodotExecutable(undefined, winOpts({ LOCALAPPDATA: path.join(root, "Local") }, path.join(root, "no-steam")))).toBe(scoopGodot);
+    await rm(scoopGodot);
+    expect(await findGodotExecutable(undefined, winOpts({ LOCALAPPDATA: path.join(root, "Local") }, path.join(root, "no-steam")))).toBe(wingetGodot);
+  });
+
+  it("extracts ONLY the two Web export templates via HTTP Range requests, validates CRC-32, and refuses non-206 servers", async () => {
+    const releasePayload = Buffer.from("FAKE-GODOT-WEB-NOTHREADS-RELEASE-CONTENT-1234567890");
+    const debugPayload = Buffer.from("FAKE-GODOT-WEB-NOTHREADS-DEBUG-CONTENT-ABCDEFGHIJ");
+    const hugeIgnored = Buffer.alloc(128 * 1024, 0xaa); // Simulates ~1 GB of unused Android/iOS/Desktop templates!
+
+    const archive = buildTestZip([
+      { name: "templates/android_release.apk", data: hugeIgnored, deflate: false },
+      { name: "templates/web_nothreads_release.zip", data: releasePayload, deflate: true },
+      { name: "templates/web_nothreads_debug.zip", data: debugPayload, deflate: false },
+    ]);
+
+    let bytesServed = 0;
+    let disableRange = false;
+    const srv = createServer((req, res) => {
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "content-length": String(archive.length), "accept-ranges": "bytes" });
+        res.end();
+        return;
+      }
+      if (disableRange || !req.headers.range) {
+        res.writeHead(200, { "content-length": String(archive.length) });
+        res.end(archive);
+        return;
+      }
+      const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
+      if (!m) {
+        res.writeHead(416);
+        res.end();
+        return;
+      }
+      const start = Number(m[1]);
+      const end = Math.min(archive.length - 1, Number(m[2]));
+      const slice = archive.subarray(start, end + 1);
+      bytesServed += slice.length;
+      res.writeHead(206, {
+        "content-range": `bytes ${start}-${end}/${archive.length}`,
+        "content-length": String(slice.length),
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${port}/Godot_v4.3-stable_export_templates.tpz`;
+
+    try {
+      const targetDir = getGodotTemplatesFolder("4.3.stable.official", {
+        platform: "linux",
+        env: { XDG_DATA_HOME: path.join(root, "xdg") },
+        home: root,
+      });
+      const res = await installGodotWebTemplates("4.3.stable.official", { folder: targetDir, url });
+      expect(res.installedFiles).toHaveLength(2);
+      expect((await readFile(path.join(targetDir, "web_nothreads_release.zip"))).equals(releasePayload)).toBe(true);
+      expect((await readFile(path.join(targetDir, "web_nothreads_debug.zip"))).equals(debugPayload)).toBe(true);
+      expect(await hasGodotWebTemplates("4.3.stable.official", { platform: "linux", env: { XDG_DATA_HOME: path.join(root, "xdg") }, home: root })).toBe(true);
+      // MUST NOT have downloaded the 128 KiB ignored Android template!
+      expect(bytesServed).toBeLessThan(archive.length - 60_000);
+
+      // Refuses non-206 servers instead of downloading full 1 GB archive!
+      disableRange = true;
+      await expect(
+        installGodotWebTemplates("4.3.stable.official", { folder: path.join(root, "no-range"), url }),
+      ).rejects.toThrow(/HTTP 200|Range/i);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it("scaffolds Lantern Hopper, injects single-threaded Web export preset cleanly, and parses Godot error lines", async () => {
+    const adapter = new Godot4EngineAdapter({ godotPath: path.join(root, "missing-godot") });
+    const projDir = path.join(root, "lantern-proj");
+    await adapter.scaffold(projDir, "lantern-hopper", "My Lantern Game");
+
+    const pg = await readFile(path.join(projDir, "project.godot"), "utf8");
+    expect(pg).toContain('config/name="My Lantern Game"');
+    const val = await adapter.validate(projDir, { timeoutMs: 15_000 });
+    expect(val.ok, JSON.stringify(val.issues)).toBe(true);
+
+    // Remove preset and confirm ensureWebExportPreset appends single-threaded Web preset cleanly
+    await writeFile(path.join(projDir, "export_presets.cfg"), '[preset.0]\nname="Desktop"\n', "utf8");
+    await ensureWebExportPreset(projDir);
+    const updatedPresets = await readFile(path.join(projDir, "export_presets.cfg"), "utf8");
+    expect(updatedPresets).toContain('name="Desktop"');
+    expect(updatedPresets).toContain('name="Web"');
+    expect(updatedPresets).toContain("variant/thread_support=false");
+
+    const errs = extractGodotErrors("INFO ok\nSCRIPT ERROR: Invalid operand\nParse Error: Expected :\nDone");
+    expect(errs).toEqual(["SCRIPT ERROR: Invalid operand", "Parse Error: Expected :"]);
+  });
+});

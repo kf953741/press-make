@@ -161,7 +161,7 @@ await cp(workbenchDistDir, path.join(stageDir, "renderer"), {
   dereference: true,
 });
 
-// 3. Stage unpacked `pressmake-runtime` resources (templates, skills, phaser — ZERO symlinks!)
+// 3. Stage unpacked `pressmake-runtime` resources (Phaser 2D, Three.js 3D, Godot 4 templates/skills/libs — ZERO symlinks!)
 await cp(path.join(phaserPkgDir, "templates"), path.join(extraRuntimeDir, "templates"), {
   recursive: true,
   dereference: true,
@@ -172,9 +172,44 @@ if (existsSync(path.join(phaserPkgDir, "skills"))) {
     dereference: true,
   });
 }
+const threePkgDir = path.join(repoRoot, "packages", "engines", "three-3d");
+const threeRequire = createRequire(path.join(threePkgDir, "package.json"));
+await cp(path.join(threePkgDir, "templates"), path.join(extraRuntimeDir, "three-templates"), {
+  recursive: true,
+  dereference: true,
+});
+if (existsSync(path.join(threePkgDir, "skills"))) {
+  await cp(path.join(threePkgDir, "skills"), path.join(extraRuntimeDir, "three-skills"), {
+    recursive: true,
+    dereference: true,
+  });
+}
+const godotPkgDir = path.join(repoRoot, "packages", "engines", "godot-4");
+await cp(path.join(godotPkgDir, "templates"), path.join(extraRuntimeDir, "godot-templates"), {
+  recursive: true,
+  dereference: true,
+});
+if (existsSync(path.join(godotPkgDir, "skills"))) {
+  await cp(path.join(godotPkgDir, "skills"), path.join(extraRuntimeDir, "godot-skills"), {
+    recursive: true,
+    dereference: true,
+  });
+}
+
 const phaserRealDir = path.dirname(await realpath(engineRequire.resolve("phaser/package.json")));
+let threeRealDir = path.dirname(await realpath(threeRequire.resolve("three")));
+while (threeRealDir !== path.dirname(threeRealDir) && !existsSync(path.join(threeRealDir, "package.json"))) {
+  threeRealDir = path.dirname(threeRealDir);
+}
+if (!existsSync(path.join(threeRealDir, "package.json"))) {
+  throw new Error("Could not resolve three package directory for staging");
+}
 await mkdir(path.join(extraRuntimeDir, "engine-libs"), { recursive: true });
 await cp(phaserRealDir, path.join(extraRuntimeDir, "engine-libs", "phaser"), {
+  recursive: true,
+  dereference: true,
+});
+await cp(threeRealDir, path.join(extraRuntimeDir, "engine-libs", "three"), {
   recursive: true,
   dereference: true,
 });

@@ -17,17 +17,23 @@ import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feed
 import { SingleStageController } from "./stage-controller.js";
 import type {
   ByokPresetDefinition,
+  CasStorageUsage,
   DesktopInfo,
+  GodotEnvironmentStatus,
+  GodotTemplateInstallStatus,
   ManagedProjectSummary,
   PreviewSessionInfo,
   ProjectedStageObject,
   RevisionDiffSummary,
   RevisionEvidenceResponse,
+  StudioEngineCatalogItem,
   StudioProjectSnapshot,
   TurnExecutionResult,
   WorkbenchTab,
   WorkbenchTheme,
 } from "./types.js";
+
+type SettingsModalTab = AiEngineMode | "godot-4";
 
 const desktop = window.pressmakeDesktop;
 const stage = new SingleStageController();
@@ -118,9 +124,24 @@ const state = {
   byokPresets: [] as ByokPresetDefinition[],
   configuredProviders: [] as string[],
   codexStatus: null as CodexDiscoveryStatus | null,
-  aiModalTab: "codex-cli" as AiEngineMode,
+  aiModalTab: "codex-cli" as SettingsModalTab,
   openAssetGenSlotId: null as string | null,
+  engineCatalog: [] as StudioEngineCatalogItem[],
+  storageUsage: null as CasStorageUsage | null,
+  godotStatus: null as GodotEnvironmentStatus | null,
+  godotInstall: { state: "idle", receivedBytes: 0, totalBytes: 0 } as GodotTemplateInstallStatus,
+  hubSearch: "",
+  hubEngineFilter: "all" as "all" | "phaser-2d" | "three-3d" | "godot-4",
+  hubSort: "updated" as "updated" | "name" | "size",
+  hubConfirmDeleteDir: null as string | null,
+  hubRenamingProjectId: null as string | null,
+  newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
+  newProjNameEdited: false,
+  newProjUseCustomDir: false,
+  newProjCustomDir: "",
 };
+
+let godotInstallPollTimer: ReturnType<typeof setInterval> | null = null;
 
 let mountingStage: { request: DeferredMountRequest; controller: AbortController } | null = null;
 
@@ -145,6 +166,7 @@ const dom = {
   btnExportZip: el<HTMLButtonElement>("btn-export-zip"),
   btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
   railProjects: el<HTMLDivElement>("rail-projects"),
+  btnRailHub: el<HTMLButtonElement>("btn-rail-hub"),
   btnRailNew: el<HTMLButtonElement>("btn-rail-new"),
   btnRailAiSettings: el<HTMLButtonElement>("btn-rail-ai-settings"),
   btnRailOpen: el<HTMLButtonElement>("btn-rail-open"),
@@ -152,6 +174,10 @@ const dom = {
   bridgePopover: el<HTMLDivElement>("bridgePopover"),
   bridgePopTitle: el<HTMLElement>("bridge-pop-title"),
   bridgePopBody: el<HTMLParagraphElement>("bridge-pop-body"),
+  bridgeCasSection: el<HTMLDivElement>("bridge-cas-section"),
+  bridgeCasSize: el<HTMLSpanElement>("bridge-cas-size"),
+  bridgeCasDetail: el<HTMLParagraphElement>("bridge-cas-detail"),
+  btnBridgePruneCache: el<HTMLButtonElement>("btn-bridge-prune-cache"),
   historyShortcut: el<HTMLButtonElement>("historyShortcut"),
   turnProgressBanner: el<HTMLDivElement>("turn-progress-banner"),
   turnProgressLabel: el<HTMLSpanElement>("turn-progress-label"),
@@ -167,6 +193,8 @@ const dom = {
   composerCostLabel: el<HTMLSpanElement>("composer-cost-label"),
   btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
   stageTabs: el<HTMLDivElement>("stage-tabs"),
+  btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
+  btnGodotSetup: el<HTMLButtonElement>("btn-godot-setup"),
   btnAbToggle: el<HTMLButtonElement>("btn-ab-toggle"),
   btnAspectToggle: el<HTMLButtonElement>("btn-aspect-toggle"),
   btnPickMode: el<HTMLButtonElement>("btn-pick-mode"),
@@ -186,10 +214,26 @@ const dom = {
   btnSelTune: el<HTMLButtonElement>("btn-sel-tune"),
   btnSelAsset: el<HTMLButtonElement>("btn-sel-asset"),
   btnSelClear: el<HTMLButtonElement>("btn-sel-clear"),
+  godotStageBanner: el<HTMLDivElement>("godot-stage-banner"),
+  godotStageTitle: el<HTMLElement>("godot-stage-title"),
+  godotStageBadge: el<HTMLSpanElement>("godot-stage-badge"),
+  godotStageDesc: el<HTMLParagraphElement>("godot-stage-desc"),
+  godotStageProgressWrap: el<HTMLDivElement>("godot-stage-progress-wrap"),
+  godotStageProgressFill: el<HTMLDivElement>("godot-stage-progress-fill"),
+  godotStageProgressText: el<HTMLSpanElement>("godot-stage-progress-text"),
+  btnGodotStageInstall: el<HTMLButtonElement>("btn-godot-stage-install"),
+  btnGodotStageCancel: el<HTMLButtonElement>("btn-godot-stage-cancel"),
+  btnGodotStageRebuild: el<HTMLButtonElement>("btn-godot-stage-rebuild"),
+  btnGodotStageConfig: el<HTMLButtonElement>("btn-godot-stage-config"),
   welcomeOverlay: el<HTMLDivElement>("welcome-overlay"),
   btnWelcomeStart: el<HTMLButtonElement>("btn-welcome-start"),
+  btnWelcomeNew: el<HTMLButtonElement>("btn-welcome-new"),
+  btnWelcomeHub: el<HTMLButtonElement>("btn-welcome-hub"),
   btnWelcomeAi: el<HTMLButtonElement>("btn-welcome-ai"),
   btnWelcomeOpen: el<HTMLButtonElement>("btn-welcome-open"),
+  welcomeRecents: el<HTMLDivElement>("welcome-recents"),
+  welcomeRecentsList: el<HTMLDivElement>("welcome-recents-list"),
+  btnWelcomeSeeAll: el<HTMLButtonElement>("btn-welcome-see-all"),
   quickSliders: el<HTMLDivElement>("quick-sliders"),
   btnQuickReset: el<HTMLButtonElement>("btn-quick-reset"),
   btnQuickSave: el<HTMLButtonElement>("btn-quick-save"),
@@ -212,6 +256,8 @@ const dom = {
   aiModalTabs: el<HTMLDivElement>("ai-modal-tabs"),
   aiPanelCodex: el<HTMLDivElement>("ai-panel-codex"),
   aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
+  aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
+  aiModalFootHint: el<HTMLSpanElement>("ai-modal-foot-hint"),
   codexStatusTitle: el<HTMLElement>("codex-status-title"),
   codexStatusDetail: el<HTMLParagraphElement>("codex-status-detail"),
   btnCodexRecheck: el<HTMLButtonElement>("btn-codex-recheck"),
@@ -231,8 +277,41 @@ const dom = {
   btnByokDeleteKey: el<HTMLButtonElement>("btn-byok-delete-key"),
   btnByokTest: el<HTMLButtonElement>("btn-byok-test"),
   byokTestStatus: el<HTMLSpanElement>("byok-test-status"),
+  godotStatusTitle: el<HTMLElement>("godot-status-title"),
+  godotStatusDetail: el<HTMLParagraphElement>("godot-status-detail"),
+  btnGodotRecheck: el<HTMLButtonElement>("btn-godot-recheck"),
+  inpGodotPath: el<HTMLInputElement>("inp-godot-path"),
+  btnGodotPick: el<HTMLButtonElement>("btn-godot-pick"),
+  btnGodotSavePath: el<HTMLButtonElement>("btn-godot-save-path"),
+  godotTplBadge: el<HTMLSpanElement>("godot-tpl-badge"),
+  godotTplDetail: el<HTMLParagraphElement>("godot-tpl-detail"),
+  godotTplProgressWrap: el<HTMLDivElement>("godot-tpl-progress-wrap"),
+  godotTplProgressFill: el<HTMLDivElement>("godot-tpl-progress-fill"),
+  godotTplProgressText: el<HTMLSpanElement>("godot-tpl-progress-text"),
+  btnGodotInstallTpl: el<HTMLButtonElement>("btn-godot-install-tpl"),
+  btnGodotCancelTpl: el<HTMLButtonElement>("btn-godot-cancel-tpl"),
   btnAiCancel: el<HTMLButtonElement>("btn-ai-cancel"),
   btnAiSaveApply: el<HTMLButtonElement>("btn-ai-save-apply"),
+  projectsHubModal: el<HTMLDivElement>("projects-hub-modal"),
+  hubModalSub: el<HTMLParagraphElement>("hub-modal-sub"),
+  btnHubOpenFolder: el<HTMLButtonElement>("btn-hub-open-folder"),
+  btnHubNewProject: el<HTMLButtonElement>("btn-hub-new-project"),
+  btnCloseHubModal: el<HTMLButtonElement>("btn-close-hub-modal"),
+  hubSearchInput: el<HTMLInputElement>("hub-search-input"),
+  hubFilterPills: el<HTMLDivElement>("hub-filter-pills"),
+  hubSortSelect: el<HTMLSelectElement>("hub-sort-select"),
+  hubProjectGrid: el<HTMLDivElement>("hub-project-grid"),
+  newProjectModal: el<HTMLDivElement>("new-project-modal"),
+  btnCloseNewProjModal: el<HTMLButtonElement>("btn-close-new-proj-modal"),
+  inpNewProjName: el<HTMLInputElement>("inp-new-proj-name"),
+  newProjEngineGrid: el<HTMLDivElement>("new-proj-engine-grid"),
+  radLocManaged: el<HTMLInputElement>("rad-loc-managed"),
+  radLocCustom: el<HTMLInputElement>("rad-loc-custom"),
+  inpNewProjDir: el<HTMLInputElement>("inp-new-proj-dir"),
+  btnPickNewProjDir: el<HTMLButtonElement>("btn-pick-new-proj-dir"),
+  newProjFootHint: el<HTMLSpanElement>("new-proj-foot-hint"),
+  btnCancelNewProj: el<HTMLButtonElement>("btn-cancel-new-proj"),
+  btnConfirmNewProj: el<HTMLButtonElement>("btn-confirm-new-proj"),
   toast: el<HTMLDivElement>("toast"),
 };
 
@@ -539,7 +618,10 @@ function updateStatusChrome(): void {
   );
 
   dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
-  dom.topProjectEngine.textContent = snap ? snap.project.engineId : "Phaser 2D";
+  dom.topProjectEngine.textContent = snap ? engineDisplayName(snap.project.engineId) : "多引擎";
+  const isGodot = snap?.project.engineId === "godot-4";
+  dom.btnOpenInGodot.classList.toggle("hidden", !isGodot);
+  dom.btnGodotSetup.classList.toggle("hidden", !isGodot);
 
   dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
   dom.verBtnLabel.textContent = mountedRev !== null ? `v${mountedRev}` : "草稿";
@@ -646,20 +728,675 @@ function updateStatusChrome(): void {
   updateAiFooterChrome();
 }
 
+function engineDisplayName(engineId: string): string {
+  if (engineId === "three-3d") return "Three.js 3D";
+  if (engineId === "godot-4") return "Godot 4";
+  return "Phaser 2D";
+}
+
+function formatBytes(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "--";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`;
+  return new Date(ts).toLocaleDateString();
+}
+
 function renderRail(): void {
   dom.railProjects.innerHTML = "";
   const activeId = state.snapshot?.project.projectId;
-  for (const proj of state.managedProjects.slice(0, 8)) {
+  for (const proj of state.managedProjects.filter((p) => !p.missing).slice(0, 8)) {
     const btn = document.createElement("button");
     btn.className = "game-thumb";
     if (proj.projectId === activeId) btn.classList.add("active");
-    btn.title = `${proj.name} · ${proj.engineId}`;
+    btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`;
     btn.textContent = (proj.name.trim()[0] || "S").toUpperCase();
     btn.addEventListener("click", () => {
       if (proj.projectId === state.snapshot?.project.projectId) return;
       void openProjectByPath(proj.workspaceDir);
     });
     dom.railProjects.appendChild(btn);
+  }
+  renderWelcomeRecents();
+  if (dom.projectsHubModal.classList.contains("open")) {
+    renderProjectsHubGrid();
+  }
+}
+
+function renderWelcomeRecents(): void {
+  const valid = state.managedProjects.filter((p) => !p.missing);
+  dom.welcomeRecents.classList.toggle("hidden", valid.length === 0);
+  if (valid.length === 0) return;
+  dom.welcomeRecentsList.innerHTML = "";
+  for (const proj of valid.slice(0, 4)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "welcome-recent-item";
+    const meta = document.createElement("div");
+    meta.className = "welcome-recent-meta";
+    const nameEl = document.createElement("span");
+    nameEl.className = "welcome-recent-name";
+    nameEl.textContent = proj.name;
+    const subEl = document.createElement("span");
+    subEl.className = "welcome-recent-sub";
+    const revStr = proj.previewRev ? `v${proj.previewRev}` : "草稿";
+    subEl.textContent = `${engineDisplayName(proj.engineId)} · ${revStr} · ${formatBytes(proj.diskBytes)}`;
+    meta.append(nameEl, subEl);
+    btn.appendChild(meta);
+    btn.addEventListener("click", () => void openProjectByPath(proj.workspaceDir));
+    dom.welcomeRecentsList.appendChild(btn);
+  }
+}
+
+function renderStoragePopoverSection(): void {
+  const snap = state.snapshot;
+  const usage = state.storageUsage;
+  dom.bridgeCasSection.classList.toggle("hidden", !snap);
+  if (!snap) return;
+  if (!usage) {
+    dom.bridgeCasSize.textContent = "统计中…";
+    dom.bridgeCasDetail.textContent = "CAS 文件级去重已开启";
+    dom.btnBridgePruneCache.disabled = true;
+    return;
+  }
+  dom.bridgeCasSize.textContent = formatBytes(usage.totalBytes);
+  dom.bridgeCasDetail.textContent = `去重对象 ${usage.blobCount} 个 · 历史快照 ${usage.sourceSnapshotCount} 个 · 构建缓存 ${usage.artifactCount} 份 · 可释放约 ${formatBytes(usage.reclaimableBytes)}`;
+  dom.btnBridgePruneCache.disabled = isAnyWriteRunning();
+}
+
+async function refreshStorageUsage(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) {
+    state.storageUsage = null;
+    renderStoragePopoverSection();
+    return;
+  }
+  try {
+    state.storageUsage = await desktop.getProjectStorageStats({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+    });
+  } catch {
+    state.storageUsage = null;
+  }
+  renderStoragePopoverSection();
+}
+
+async function handlePruneProjectCache(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || isAnyWriteRunning()) return;
+  dom.btnBridgePruneCache.disabled = true;
+  try {
+    const res = await desktop.pruneProjectCache({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+    });
+    state.storageUsage = res.usageAfter;
+    renderStoragePopoverSection();
+    await refreshManagedProjects();
+    showToast(
+      res.freedBytes > 0
+        ? `已释放 ${formatBytes(res.freedBytes)} 缓存（所有历史版本仍可随时按需回退）`
+        : "当前项目缓存已处于最精简状态",
+      3600,
+    );
+  } catch (err) {
+    showToast(`清理缓存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+  } finally {
+    renderStoragePopoverSection();
+  }
+}
+
+function openProjectsHub(): void {
+  state.hubConfirmDeleteDir = null;
+  state.hubRenamingProjectId = null;
+  dom.projectsHubModal.classList.add("open");
+  dom.projectsHubModal.setAttribute("aria-hidden", "false");
+  renderProjectsHubGrid();
+  void refreshManagedProjects().then(() => renderProjectsHubGrid());
+}
+
+function closeProjectsHub(): void {
+  state.hubConfirmDeleteDir = null;
+  state.hubRenamingProjectId = null;
+  dom.projectsHubModal.classList.remove("open");
+  dom.projectsHubModal.setAttribute("aria-hidden", "true");
+}
+
+function renderProjectsHubGrid(): void {
+  const q = state.hubSearch.trim().toLowerCase();
+  const filtered = state.managedProjects
+    .filter((p) => {
+      if (state.hubEngineFilter !== "all" && p.engineId !== state.hubEngineFilter) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.workspaceDir.toLowerCase().includes(q) ||
+        p.engineId.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      if (state.hubSort === "name") return a.name.localeCompare(b.name);
+      if (state.hubSort === "size") return (b.diskBytes ?? 0) - (a.diskBytes ?? 0);
+      return Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0");
+    });
+
+  const totalBytes = state.managedProjects.reduce((acc, p) => acc + (p.diskBytes ?? 0), 0);
+  dom.hubModalSub.textContent = `共 ${state.managedProjects.length} 个项目 · 总占用 ${formatBytes(totalBytes)} · 删除操作安全移入系统废纸篓`;
+
+  dom.hubProjectGrid.innerHTML = "";
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "hub-empty";
+    empty.textContent =
+      state.managedProjects.length === 0
+        ? "还没有游戏项目，点击右上角「+ 新建项目」创建 Phaser 2D、Three.js 3D 或 Godot 4 游戏吧。"
+        : "没有匹配当前筛选条件的项目。";
+    dom.hubProjectGrid.appendChild(empty);
+    return;
+  }
+
+  const activeId = state.snapshot?.project.projectId;
+  for (const proj of filtered) {
+    const isActive = Boolean(activeId && proj.projectId === activeId && !proj.missing);
+    const card = document.createElement("div");
+    card.className = `proj-card${isActive ? " active" : ""}`;
+
+    const cover = document.createElement("div");
+    cover.className = "proj-cover";
+    cover.setAttribute("data-engine", proj.engineId);
+    if (proj.coverDataUrl) {
+      const img = document.createElement("img");
+      img.src = proj.coverDataUrl;
+      img.alt = proj.name;
+      cover.appendChild(img);
+    }
+    const badges = document.createElement("div");
+    badges.className = "proj-cover-badges";
+    const engineBadge = document.createElement("span");
+    engineBadge.className = "proj-badge";
+    engineBadge.textContent = engineDisplayName(proj.engineId);
+    badges.appendChild(engineBadge);
+    if (proj.missing) {
+      const warn = document.createElement("span");
+      warn.className = "proj-badge warn";
+      warn.textContent = "目录已移动";
+      badges.appendChild(warn);
+    } else if (isActive) {
+      const cur = document.createElement("span");
+      cur.className = "proj-badge active";
+      cur.textContent = "当前打开";
+      badges.appendChild(cur);
+    } else if (proj.isExternal) {
+      const ext = document.createElement("span");
+      ext.className = "proj-badge";
+      ext.textContent = "外部目录";
+      badges.appendChild(ext);
+    }
+    cover.appendChild(badges);
+    card.appendChild(cover);
+
+    const body = document.createElement("div");
+    body.className = "proj-card-body";
+
+    if (isActive && state.hubRenamingProjectId === proj.projectId) {
+      const renameRow = document.createElement("div");
+      renameRow.className = "proj-rename-row";
+      const inp = document.createElement("input");
+      inp.className = "text-field";
+      inp.value = proj.name;
+      inp.maxLength = 80;
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "primary-btn";
+      saveBtn.textContent = "保存";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "outline-btn";
+      cancelBtn.textContent = "取消";
+      const commitRename = async () => {
+        const nextName = inp.value.trim();
+        if (!nextName || !state.snapshot) return;
+        try {
+          const updated = await desktop.renameProject({
+            projectId: state.snapshot.project.projectId,
+            projectSessionId: state.snapshot.projectSessionId,
+            name: nextName,
+          });
+          state.snapshot = updated;
+          state.hubRenamingProjectId = null;
+          updateStatusChrome();
+          await refreshManagedProjects();
+          showToast(`项目已重命名为「${nextName}」`);
+        } catch (err) {
+          showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      };
+      saveBtn.addEventListener("click", () => void commitRename());
+      cancelBtn.addEventListener("click", () => {
+        state.hubRenamingProjectId = null;
+        renderProjectsHubGrid();
+      });
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") void commitRename();
+        if (ev.key === "Escape") {
+          state.hubRenamingProjectId = null;
+          renderProjectsHubGrid();
+        }
+      });
+      renameRow.append(inp, saveBtn, cancelBtn);
+      body.appendChild(renameRow);
+    } else {
+      const title = document.createElement("div");
+      title.className = "proj-card-title";
+      title.textContent = proj.name;
+      title.title = proj.name;
+      body.appendChild(title);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "proj-card-meta";
+    const revSpan = document.createElement("span");
+    revSpan.textContent = proj.previewRev
+      ? `v${proj.previewRev}（共 ${proj.revisionCount ?? 1} 版）`
+      : "草稿未验收";
+    const sizeSpan = document.createElement("span");
+    sizeSpan.textContent = `${formatBytes(proj.diskBytes)} · ${formatRelativeTime(proj.updatedAt)}`;
+    meta.append(revSpan, sizeSpan);
+    body.appendChild(meta);
+
+    const pathEl = document.createElement("div");
+    pathEl.className = "proj-card-path";
+    pathEl.textContent = proj.workspaceDir;
+    pathEl.title = proj.workspaceDir;
+    body.appendChild(pathEl);
+
+    if (state.hubConfirmDeleteDir === proj.workspaceDir) {
+      const confirmRow = document.createElement("div");
+      confirmRow.className = "proj-delete-confirm";
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "danger-btn";
+      confirmBtn.textContent = proj.missing ? "确认移除记录" : "确认移入废纸篓";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "outline-btn";
+      cancelBtn.textContent = "取消";
+      confirmBtn.addEventListener("click", async () => {
+        try {
+          const res = await desktop.deleteProject({
+            workspaceDir: proj.workspaceDir,
+            projectId: proj.projectId,
+            mode: proj.missing ? "remove_recent" : "trash",
+          });
+          state.hubConfirmDeleteDir = null;
+          if (res.closedActive) {
+            await resetToNoProjectState();
+          }
+          await refreshManagedProjects();
+          showToast(
+            proj.missing
+              ? `已从最近列表中移除「${proj.name}」`
+              : `已将「${proj.name}」安全移入系统废纸篓`,
+          );
+        } catch (err) {
+          showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+        }
+      });
+      cancelBtn.addEventListener("click", () => {
+        state.hubConfirmDeleteDir = null;
+        renderProjectsHubGrid();
+      });
+      confirmRow.append(confirmBtn, cancelBtn);
+      body.appendChild(confirmRow);
+    } else {
+      const actions = document.createElement("div");
+      actions.className = "proj-card-actions";
+      if (proj.missing) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "danger-btn";
+        removeBtn.textContent = "从列表移除";
+        removeBtn.addEventListener("click", () => {
+          state.hubConfirmDeleteDir = proj.workspaceDir;
+          renderProjectsHubGrid();
+        });
+        actions.appendChild(removeBtn);
+      } else {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = isActive ? "outline-btn" : "primary-btn";
+        openBtn.textContent = isActive ? "继续编辑" : "打开";
+        openBtn.addEventListener("click", () => {
+          closeProjectsHub();
+          if (!isActive) void openProjectByPath(proj.workspaceDir);
+        });
+        actions.appendChild(openBtn);
+
+        if (isActive) {
+          const renameBtn = document.createElement("button");
+          renameBtn.type = "button";
+          renameBtn.className = "outline-btn";
+          renameBtn.textContent = "重命名";
+          renameBtn.addEventListener("click", () => {
+            state.hubRenamingProjectId = proj.projectId;
+            renderProjectsHubGrid();
+          });
+          actions.appendChild(renameBtn);
+
+          const pruneBtn = document.createElement("button");
+          pruneBtn.type = "button";
+          pruneBtn.className = "outline-btn";
+          pruneBtn.textContent = "清理缓存";
+          pruneBtn.addEventListener("click", () => void handlePruneProjectCache());
+          actions.appendChild(pruneBtn);
+        }
+
+        const revealBtn = document.createElement("button");
+        revealBtn.type = "button";
+        revealBtn.className = "outline-btn";
+        revealBtn.textContent = "显示目录";
+        revealBtn.addEventListener("click", () => {
+          void desktop.revealProjectInFolder({ workspaceDir: proj.workspaceDir }).catch((err) => {
+            showToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
+          });
+        });
+        actions.appendChild(revealBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger-btn";
+        delBtn.textContent = "删除";
+        delBtn.addEventListener("click", () => {
+          state.hubConfirmDeleteDir = proj.workspaceDir;
+          renderProjectsHubGrid();
+        });
+        actions.appendChild(delBtn);
+      }
+      body.appendChild(actions);
+    }
+
+    card.appendChild(body);
+    dom.hubProjectGrid.appendChild(card);
+  }
+}
+
+function renderNewProjectEngineCards(): void {
+  const catalog = state.engineCatalog.length
+    ? state.engineCatalog
+    : [
+        {
+          engineId: "phaser-2d" as const,
+          displayName: "Phaser 2D",
+          tagline: "零依赖 2D Web 游戏（内置 Sunlit Cove 模板，开箱即玩）",
+          defaultSkeletonId: "sunlit-cove",
+          defaultProjectName: "Sunlit Cove",
+          requiresLocalRuntime: false,
+        },
+        {
+          engineId: "three-3d" as const,
+          displayName: "Three.js 3D",
+          tagline: "零依赖 3D WebGL 轻游戏（内置 Skyward Drift 滑翔模板 + 3D 点选）",
+          defaultSkeletonId: "skyward-drift",
+          defaultProjectName: "Skyward Drift",
+          requiresLocalRuntime: false,
+        },
+        {
+          engineId: "godot-4" as const,
+          displayName: "Godot 4",
+          tagline: "跨端 2D/3D 引擎（本机 Godot 4.3+ + 17 MB Web 导出 + 自动试玩门禁）",
+          defaultSkeletonId: "lantern-hopper",
+          defaultProjectName: "Lantern Hopper",
+          requiresLocalRuntime: true,
+        },
+      ];
+
+  dom.newProjEngineGrid.innerHTML = "";
+  for (const item of catalog) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `engine-card${state.newProjEngineId === item.engineId ? " selected" : ""}`;
+    let badgeText = "零依赖";
+    if (item.engineId === "godot-4") {
+      if (state.godotStatus?.available) badgeText = `Godot ${state.godotStatus.version ?? "4"} 已就绪`;
+      else if (state.godotStatus?.found && state.godotStatus.problem === null) badgeText = "缺 17MB 模板";
+      else badgeText = "需本机 Godot 4";
+    }
+    const head = document.createElement("div");
+    head.className = "engine-card-head";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "engine-card-name";
+    nameSpan.textContent = item.displayName;
+    const badgeSpan = document.createElement("span");
+    badgeSpan.className = "secret-badge";
+    badgeSpan.textContent = badgeText;
+    head.append(nameSpan, badgeSpan);
+    const descSpan = document.createElement("span");
+    descSpan.className = "engine-card-desc";
+    descSpan.textContent = item.tagline;
+    btn.append(head, descSpan);
+    btn.addEventListener("click", () => {
+      state.newProjEngineId = item.engineId;
+      if (!state.newProjNameEdited) {
+        dom.inpNewProjName.value = item.defaultProjectName;
+      }
+      renderNewProjectEngineCards();
+    });
+    dom.newProjEngineGrid.appendChild(btn);
+  }
+
+  dom.newProjFootHint.textContent =
+    state.newProjEngineId === "godot-4"
+      ? "创建后支持一键下载 17 MB Web 模板与自动试玩，也可随时在本地 Godot 编辑器打开"
+      : "零依赖内置模板创建后即可立刻开玩并实时调手感";
+}
+
+function updateNewProjectLocationUi(): void {
+  dom.radLocManaged.checked = !state.newProjUseCustomDir;
+  dom.radLocCustom.checked = state.newProjUseCustomDir;
+  dom.btnPickNewProjDir.classList.toggle("hidden", !state.newProjUseCustomDir);
+  if (state.newProjUseCustomDir) {
+    dom.inpNewProjDir.value = state.newProjCustomDir;
+    dom.inpNewProjDir.placeholder = "点击右侧选择一个空文件夹（可在系统弹窗内新建目录）";
+  } else {
+    dom.inpNewProjDir.value = state.desktopInfo?.managedProjectsRoot ?? "Documents/PressMakeProjects";
+  }
+}
+
+async function openNewProjectModal(initialEngine?: "phaser-2d" | "three-3d" | "godot-4"): Promise<void> {
+  closeProjectsHub();
+  if (state.engineCatalog.length === 0) {
+    state.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
+  }
+  state.newProjEngineId = initialEngine ?? "phaser-2d";
+  state.newProjNameEdited = false;
+  state.newProjUseCustomDir = false;
+  state.newProjCustomDir = "";
+  const matched = state.engineCatalog.find((e) => e.engineId === state.newProjEngineId);
+  dom.inpNewProjName.value = matched?.defaultProjectName ?? "Sunlit Cove";
+  updateNewProjectLocationUi();
+  renderNewProjectEngineCards();
+  dom.newProjectModal.classList.add("open");
+  dom.newProjectModal.setAttribute("aria-hidden", "false");
+  void refreshGodotStatus().then(() => renderNewProjectEngineCards());
+}
+
+function closeNewProjectModal(): void {
+  dom.newProjectModal.classList.remove("open");
+  dom.newProjectModal.setAttribute("aria-hidden", "true");
+}
+
+function renderGodotUi(): void {
+  const st = state.godotStatus;
+  const inst = state.godotInstall;
+  const isRunning = inst.state === "running";
+  const pct =
+    inst.totalBytes > 0 ? Math.min(100, Math.round((inst.receivedBytes / inst.totalBytes) * 100)) : 0;
+
+  if (!st) {
+    dom.godotStatusTitle.textContent = "正在检测本机 Godot 4…";
+    dom.godotStatusDetail.textContent = "支持 macOS 应用目录 / Homebrew 及 Windows Release / WinGet / Scoop / Steam 自动发现。";
+    dom.godotTplBadge.textContent = "检测中";
+  } else if (!st.found) {
+    dom.godotStatusTitle.textContent = "未检测到本机 Godot 4.3+";
+    dom.godotStatusDetail.textContent = st.details ?? "请安装标准版 Godot 4.3+ 或点击「浏览」指定可执行文件。";
+    dom.godotTplBadge.textContent = "未安装 Godot";
+  } else if (st.problem !== null) {
+    dom.godotStatusTitle.textContent = `检测到不兼容版本 · Godot ${st.version ?? ""}`;
+    dom.godotStatusDetail.textContent = st.details ?? "请使用 Godot 4.3+ 标准版（非 .NET/Mono）。";
+    dom.godotTplBadge.textContent = "版本不兼容";
+  } else if (st.webTemplatesInstalled) {
+    dom.godotStatusTitle.textContent = `已就绪 · Godot ${st.version ?? "4"}`;
+    dom.godotStatusDetail.textContent = `可执行文件：${st.executablePath ?? ""}${st.selfContained ? "（便携模式）" : ""}`;
+    dom.godotTplBadge.textContent = "已安装";
+    dom.godotTplDetail.textContent = `模板目录：${st.templatesFolder ?? ""}`;
+  } else {
+    dom.godotStatusTitle.textContent = `已检测到 Godot ${st.version ?? "4"}（待下载 Web 模板）`;
+    dom.godotStatusDetail.textContent = `可执行文件：${st.executablePath ?? ""}`;
+    dom.godotTplBadge.textContent = isRunning ? "下载中" : "未安装";
+    dom.godotTplDetail.textContent = `将通过 HTTP Range 仅提取约 17 MB 单线程 Web 模板到：${st.templatesFolder ?? ""}`;
+  }
+
+  dom.godotTplProgressWrap.classList.toggle("hidden", !isRunning && inst.state !== "failed");
+  dom.godotStageProgressWrap.classList.toggle("hidden", !isRunning && inst.state !== "failed");
+  dom.godotTplProgressFill.style.width = `${pct}%`;
+  dom.godotStageProgressFill.style.width = `${pct}%`;
+  const progText = isRunning
+    ? inst.totalBytes > 0
+      ? `正在下载 ${inst.currentFile ?? "Web 模板"}：${formatBytes(inst.receivedBytes)} / ${formatBytes(inst.totalBytes)} (${pct}%)`
+      : "正在解析官方模板索引（HTTP Range）…"
+    : inst.state === "failed"
+      ? `下载失败：${inst.error ?? "请检查网络或代理设置"}`
+      : "";
+  dom.godotTplProgressText.textContent = progText;
+  dom.godotStageProgressText.textContent = progText;
+
+  const canInstall = Boolean(st?.found && st.problem === null && !st.webTemplatesInstalled && !isRunning);
+  dom.btnGodotInstallTpl.disabled = !canInstall;
+  dom.btnGodotCancelTpl.classList.toggle("hidden", !isRunning);
+
+  // Stage setup overlay (only shown for Godot 4 project when no preview is mounted yet)
+  const snap = state.snapshot;
+  const showStageBanner = Boolean(
+    snap && snap.project.engineId === "godot-4" && !stage.getCurrentPreview(),
+  );
+  dom.godotStageBanner.classList.toggle("hidden", !showStageBanner);
+  if (showStageBanner) {
+    dom.godotStageBadge.textContent = st?.version ? `Godot ${st.version}` : "Godot 4";
+    if (state.isBootstrapping) {
+      dom.godotStageTitle.textContent = "正在通过本机 Godot 导出并自动试玩 v1…";
+      dom.godotStageDesc.textContent = "首次导出会执行 60 帧无头检查与单线程 Web 构建，随后立即在右侧舞台呈现。";
+    } else if (!st?.found || st.problem !== null) {
+      dom.godotStageTitle.textContent = "请先关联本机 Godot 4.3+ 标准版";
+      dom.godotStageDesc.textContent =
+        st?.details ?? "未检测到本机 Godot 4.3+，请点击下方「配置 Godot 路径」指定应用或可执行文件。";
+    } else if (!st.webTemplatesInstalled) {
+      dom.godotStageTitle.textContent = `已找到 Godot ${st.version ?? "4"} · 点击下载 17 MB Web 模板`;
+      dom.godotStageDesc.textContent =
+        "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后立即自动构建并试玩 Lantern Hopper。";
+    } else {
+      dom.godotStageTitle.textContent = `Godot ${st.version ?? "4"} 与 Web 模板已就绪`;
+      dom.godotStageDesc.textContent = "点击「构建并试玩 v1」运行 60 帧脚本检查与 Web 导出，即可在舞台中直接试玩与调参。";
+    }
+    dom.btnGodotStageInstall.classList.toggle("hidden", !canInstall);
+    dom.btnGodotStageCancel.classList.toggle("hidden", !isRunning);
+    dom.btnGodotStageRebuild.disabled = !st?.available || isAnyWriteRunning();
+  }
+}
+
+async function refreshGodotStatus(overridePath?: string): Promise<GodotEnvironmentStatus | null> {
+  try {
+    const st = await desktop.probeGodotStatus(
+      overridePath !== undefined ? { godotPath: overridePath } : undefined,
+    );
+    state.godotStatus = st;
+    if (overridePath === undefined && document.activeElement !== dom.inpGodotPath) {
+      dom.inpGodotPath.value = st.configuredPath ?? "";
+    }
+    state.godotInstall = await desktop.getGodotTemplateInstallStatus().catch(() => state.godotInstall);
+    renderGodotUi();
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+function stopGodotInstallPolling(): void {
+  if (godotInstallPollTimer) {
+    clearInterval(godotInstallPollTimer);
+    godotInstallPollTimer = null;
+  }
+}
+
+function startGodotInstallPolling(): void {
+  stopGodotInstallPolling();
+  godotInstallPollTimer = setInterval(() => {
+    void desktop.getGodotTemplateInstallStatus().then(async (inst) => {
+      state.godotInstall = inst;
+      renderGodotUi();
+      if (inst.state !== "running") {
+        stopGodotInstallPolling();
+        const st = await refreshGodotStatus();
+        if (inst.state === "done" && st?.available) {
+          showToast("Godot Web 导出模板安装完成！");
+          if (
+            state.snapshot?.project.engineId === "godot-4" &&
+            state.snapshot.pointers.previewRev === null &&
+            !isAnyWriteRunning()
+          ) {
+            await runBackgroundV1Bootstrap(state.snapshot);
+          }
+        }
+      }
+    });
+  }, 450);
+}
+
+async function handleStartGodotTemplateInstall(): Promise<void> {
+  try {
+    const inst = await desktop.installGodotWebTemplates();
+    state.godotInstall = inst;
+    renderGodotUi();
+    if (inst.state === "running") {
+      startGodotInstallPolling();
+    } else if (inst.state === "done") {
+      await refreshGodotStatus();
+      showToast("Godot Web 导出模板已就绪");
+    }
+  } catch (err) {
+    showToast(`启动下载失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  }
+}
+
+async function handleCancelGodotTemplateInstall(): Promise<void> {
+  stopGodotInstallPolling();
+  state.godotInstall = await desktop.cancelGodotTemplateInstall().catch(() => state.godotInstall);
+  renderGodotUi();
+  showToast("已取消 Web 模板下载");
+}
+
+async function handleOpenProjectInGodot(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || snap.project.engineId !== "godot-4") return;
+  try {
+    await desktop.openProjectInGodot({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+    });
+    showToast("已在本地 Godot 编辑器中打开当前项目");
+  } catch (err) {
+    showToast(`打开 Godot 失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   }
 }
 
@@ -1393,6 +2130,7 @@ async function mountPreviewRequest(request: DeferredMountRequest): Promise<Previ
   if (preview.projectSessionId !== request.projectSessionId || !canMount()) return null;
 
   dom.welcomeOverlay.classList.add("hidden");
+  dom.godotStageBanner.classList.add("hidden");
   clearSelectionUi();
 
   const controller = new AbortController();
@@ -1455,6 +2193,7 @@ async function refreshSnapshot(): Promise<StudioProjectSnapshot | null> {
 
 async function resetToNoProjectState(): Promise<void> {
   state.snapshot = null;
+  state.storageUsage = null;
   state.workspaceSyncPending = false;
   state.pendingMount = null;
   state.draftValues = {};
@@ -1464,7 +2203,9 @@ async function resetToNoProjectState(): Promise<void> {
   state.openProofRevs.clear();
   await stage.unmount(dom.stageFrame);
   clearSelectionUi();
+  dom.godotStageBanner.classList.add("hidden");
   dom.welcomeOverlay.classList.remove("hidden");
+  renderStoragePopoverSection();
   renderRail();
   renderTuningPanel();
   renderAssetsPanel();
@@ -1514,11 +2255,14 @@ async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<vo
               ? "你当前的滑条草稿已保留，点击「保存为 v2」即可生成你的专属版本。"
               : "你可以继续微调手感、点击「点选」图标框选舞台对象，或导出 itch.io HTML5 ZIP。",
         });
-        if (state.dirtyKeys.size === 0 && stage.getCurrentPreview()?.isPrebuiltSample) {
-          // Correct menu phase check (`"menu"` from sim.ts) so clean menu draft seamlessly upgrades to verified v1!
+        if (
+          !stage.getCurrentPreview() ||
+          (state.dirtyKeys.size === 0 && stage.getCurrentPreview()?.isPrebuiltSample)
+        ) {
+          // Mount newly committed v1 immediately for Godot (no draft preview) or menu-phase draft!
           const phase = stage.getLastProjection()?.phase;
-          if (!phase || phase === "menu") {
-            await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+          if (!stage.getCurrentPreview() || !phase || phase === "menu") {
+            await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: Boolean(stage.getCurrentPreview()) });
           }
         }
       }
@@ -1540,13 +2284,65 @@ async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<vo
     renderVersionPopover();
     renderStream();
     updateStatusChrome();
+    renderGodotUi();
+    void refreshStorageUsage();
+    void refreshManagedProjects();
   } catch (err) {
     state.isBootstrapping = false;
     state.activeTurnToken = null;
     state.activeTurnPhase = null;
     updateStatusChrome();
+    renderGodotUi();
     showToast(`v1 初始化异常：${err instanceof Error ? err.message : String(err)}`, 4200);
   }
+}
+
+async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<void> {
+  state.snapshot = snap;
+  state.workspaceSyncPending = false;
+  state.evidenceCache.clear();
+  state.openProofRevs.clear();
+  state.streamNotes = [];
+  state.savedPreAbDraft = null;
+  stage.setAbState(null);
+  await stage.unmount(dom.stageFrame);
+  syncDraftFromSnapshot();
+  setActiveTab("game");
+  renderTuningPanel();
+  renderAssetsPanel();
+  renderStream();
+  await refreshManagedProjects();
+  void refreshStorageUsage();
+
+  if (snap.project.engineId === "godot-4") {
+    dom.welcomeOverlay.classList.add("hidden");
+    const st = await refreshGodotStatus();
+    state.isBootstrapping = false;
+    state.activeTurnPhase = null;
+    updateStatusChrome();
+    renderGodotUi();
+    if (st?.available) {
+      addNote(
+        "agent",
+        `已创建 Godot 4 项目「${snap.project.name}」（Lantern Hopper）。本机 Godot ${st.version ?? "4"} 与 Web 模板已就绪，正在后台构建并验收 v1…`,
+      );
+      await runBackgroundV1Bootstrap(snap);
+    } else {
+      addNote(
+        "agent",
+        `已创建 Godot 4 项目「${snap.project.name}」。请按右侧引导完成本机 Godot 4.3+ 路径关联或下载 17 MB Web 导出模板，完成后即可自动构建试玩。`,
+      );
+    }
+    return;
+  }
+
+  const label =
+    snap.project.engineId === "three-3d"
+      ? `${snap.project.name}（Three.js 3D 滑翔模板）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
+      : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
+  addNote("agent", label, { subtext: "后台正在自动完成构建与双视口试玩验收（v1）…" });
+  await mountPreviewRevision({ captureFreeze: false });
+  await runBackgroundV1Bootstrap(snap);
 }
 
 async function startZeroKeyQuickStart(): Promise<void> {
@@ -1558,39 +2354,66 @@ async function startZeroKeyQuickStart(): Promise<void> {
 
     const snap = await desktop.createManagedProject({
       name: "Sunlit Cove",
+      engineId: "phaser-2d",
       skeletonId: "sunlit-cove",
       autoBootstrapV1: false,
     });
-    state.snapshot = snap;
-    state.workspaceSyncPending = false;
-    state.evidenceCache.clear();
-    state.openProofRevs.clear();
-    state.streamNotes = [];
-    state.savedPreAbDraft = null;
-    stage.setAbState(null);
-    syncDraftFromSnapshot();
-    setActiveTab("game");
-    renderTuningPanel();
-    renderAssetsPanel();
-    renderStream();
-    await refreshManagedProjects();
-
-    // Launch instant draft preview (~300ms) so the creator sails & tunes immediately!
-    addNote(
-      "agent",
-      "Sunlit Cove 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方两个滑条实时调手感。",
-      { subtext: "后台正在自动完成构建与双视口试玩验收（v1）…" },
-    );
-    await mountPreviewRevision({ captureFreeze: false });
-
-    // Run verified v1 bootstrap in background WITHOUT locking live tuning sliders!
-    await runBackgroundV1Bootstrap(snap);
+    await activateNewProjectSnapshot(snap);
   } catch (err) {
     state.isBootstrapping = false;
     state.activeTurnToken = null;
     state.activeTurnPhase = null;
     updateStatusChrome();
     showToast(`启动失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  }
+}
+
+async function handleCreateProjectFromModal(): Promise<void> {
+  if (isAnyWriteRunning()) return;
+  const name = dom.inpNewProjName.value.trim();
+  if (!name) {
+    showToast("请填写项目名称");
+    return;
+  }
+  const engineId = state.newProjEngineId;
+  const skeletonId =
+    engineId === "three-3d"
+      ? "skyward-drift"
+      : engineId === "godot-4"
+        ? "lantern-hopper"
+        : "sunlit-cove";
+  if (state.newProjUseCustomDir && !state.newProjCustomDir) {
+    showToast("请先选择自定义空文件夹");
+    return;
+  }
+
+  closeNewProjectModal();
+  try {
+    state.isBootstrapping = true;
+    state.activeTurnPhase = "创建项目";
+    updateStatusChrome();
+
+    const snap = state.newProjUseCustomDir
+      ? await desktop.createProjectAtAuthorizedDir({
+          targetDir: state.newProjCustomDir,
+          name,
+          engineId,
+          skeletonId,
+          autoBootstrapV1: false,
+        })
+      : await desktop.createManagedProject({
+          name,
+          engineId,
+          skeletonId,
+          autoBootstrapV1: false,
+        });
+    await activateNewProjectSnapshot(snap);
+  } catch (err) {
+    state.isBootstrapping = false;
+    state.activeTurnToken = null;
+    state.activeTurnPhase = null;
+    updateStatusChrome();
+    showToast(`创建项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   }
 }
 
@@ -1605,18 +2428,33 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     state.streamNotes = [];
     state.savedPreAbDraft = null;
     stage.setAbState(null);
+    await stage.unmount(dom.stageFrame);
     syncDraftFromSnapshot();
     setActiveTab("game");
-    renderRail();
+    await refreshManagedProjects();
+    void refreshStorageUsage();
     renderTuningPanel();
     renderAssetsPanel();
     renderVersionPopover();
     renderStream();
+
+    if (snap.project.engineId === "godot-4" && snap.pointers.previewRev === null) {
+      dom.welcomeOverlay.classList.add("hidden");
+      const st = await refreshGodotStatus();
+      updateStatusChrome();
+      renderGodotUi();
+      if (st?.available && !snap.needsRepair) {
+        await runBackgroundV1Bootstrap(snap);
+      }
+      return;
+    }
+
     await mountPreviewRevision({ captureFreeze: false });
     if (snap.pointers.previewRev === null && !snap.needsRepair) {
       await runBackgroundV1Bootstrap(snap);
     }
     updateStatusChrome();
+    renderGodotUi();
   } catch (err) {
     // Reconcile UI strictly with actual Host state so failed open NEVER leaves ghost UI!
     const actual = await refreshSnapshot();
@@ -2448,13 +3286,22 @@ async function refreshAiConfiguration(): Promise<void> {
   updateAiFooterChrome();
 }
 
-function setAiModalTab(engine: AiEngineMode): void {
-  state.aiModalTab = engine;
+function setAiModalTab(tab: SettingsModalTab): void {
+  state.aiModalTab = tab;
   for (const btn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
-    btn.classList.toggle("active", btn.dataset.engineTab === engine);
+    btn.classList.toggle("active", btn.dataset.engineTab === tab);
   }
-  dom.aiPanelCodex.classList.toggle("active", engine === "codex-cli");
-  dom.aiPanelByok.classList.toggle("active", engine === "pi-byok");
+  dom.aiPanelCodex.classList.toggle("active", tab === "codex-cli");
+  dom.aiPanelByok.classList.toggle("active", tab === "pi-byok");
+  dom.aiPanelGodot.classList.toggle("active", tab === "godot-4");
+  if (tab === "godot-4") {
+    dom.btnAiSaveApply.textContent = "保存 Godot 路径";
+    dom.aiModalFootHint.textContent = "自动扫描本机 Godot 4.3+ 并按需下载约 17 MB Web 模板";
+    void refreshGodotStatus();
+  } else {
+    dom.btnAiSaveApply.textContent = "保存并使用此引擎";
+    dom.aiModalFootHint.textContent = "保存后将立即用于底部创作对话";
+  }
 }
 
 function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = false): void {
@@ -2519,7 +3366,7 @@ function renderCodexStatusBox(): void {
   }
 }
 
-async function openAiSettingsModal(preferredTab?: AiEngineMode): Promise<void> {
+async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<void> {
   await refreshAiConfiguration();
   dom.selByokPreset.innerHTML = "";
   for (const p of state.byokPresets) {
@@ -2635,20 +3482,118 @@ function wireEvents(): void {
   });
 
   dom.btnWelcomeStart.addEventListener("click", () => void startZeroKeyQuickStart());
+  dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal());
+  dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
+  dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
   dom.btnWelcomeAi.addEventListener("click", () => void openAiSettingsModal("codex-cli"));
-  dom.btnRailNew.addEventListener("click", () => void startZeroKeyQuickStart());
+  dom.btnRailHub.addEventListener("click", () => openProjectsHub());
+  dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
   dom.btnRailAiSettings.addEventListener("click", () => void openAiSettingsModal());
   dom.btnComposerAi.addEventListener("click", () => void openAiSettingsModal());
 
   const openPickerFlow = async () => {
     const picked = await desktop.pickProjectDirectory();
     if (!picked.canceled) {
+      closeProjectsHub();
       await openProjectByPath(picked.path);
     }
   };
   dom.btnWelcomeOpen.addEventListener("click", () => void openPickerFlow());
   dom.btnRailOpen.addEventListener("click", () => void openPickerFlow());
-  dom.btnOpenProjectTop.addEventListener("click", () => void openPickerFlow());
+  dom.btnOpenProjectTop.addEventListener("click", () => openProjectsHub());
+
+  // Projects Hub events
+  dom.btnCloseHubModal.addEventListener("click", () => closeProjectsHub());
+  dom.projectsHubModal.addEventListener("click", (e) => {
+    if (e.target === dom.projectsHubModal) closeProjectsHub();
+  });
+  dom.btnHubOpenFolder.addEventListener("click", () => void openPickerFlow());
+  dom.btnHubNewProject.addEventListener("click", () => void openNewProjectModal());
+  dom.hubSearchInput.addEventListener("input", () => {
+    state.hubSearch = dom.hubSearchInput.value;
+    renderProjectsHubGrid();
+  });
+  for (const pill of dom.hubFilterPills.querySelectorAll<HTMLButtonElement>(".filter-pill")) {
+    pill.addEventListener("click", () => {
+      const f = pill.dataset.engineFilter as "all" | "phaser-2d" | "three-3d" | "godot-4" | undefined;
+      if (!f) return;
+      state.hubEngineFilter = f;
+      for (const b of dom.hubFilterPills.querySelectorAll<HTMLButtonElement>(".filter-pill")) {
+        b.classList.toggle("active", b === pill);
+      }
+      renderProjectsHubGrid();
+    });
+  }
+  dom.hubSortSelect.addEventListener("change", () => {
+    state.hubSort = dom.hubSortSelect.value as "updated" | "name" | "size";
+    renderProjectsHubGrid();
+  });
+
+  // New Project Modal events
+  dom.btnCloseNewProjModal.addEventListener("click", () => closeNewProjectModal());
+  dom.btnCancelNewProj.addEventListener("click", () => closeNewProjectModal());
+  dom.newProjectModal.addEventListener("click", (e) => {
+    if (e.target === dom.newProjectModal) closeNewProjectModal();
+  });
+  dom.inpNewProjName.addEventListener("input", () => {
+    state.newProjNameEdited = true;
+  });
+  dom.radLocManaged.addEventListener("change", () => {
+    state.newProjUseCustomDir = false;
+    updateNewProjectLocationUi();
+  });
+  dom.radLocCustom.addEventListener("change", () => {
+    state.newProjUseCustomDir = true;
+    updateNewProjectLocationUi();
+  });
+  dom.btnPickNewProjDir.addEventListener("click", async () => {
+    const picked = await desktop.pickProjectDirectory();
+    if (!picked.canceled) {
+      state.newProjCustomDir = picked.path;
+      updateNewProjectLocationUi();
+    }
+  });
+  dom.btnConfirmNewProj.addEventListener("click", () => void handleCreateProjectFromModal());
+
+  // CAS Cache Cleanup inside Environment Popover
+  dom.btnBridgePruneCache.addEventListener("click", () => void handlePruneProjectCache());
+
+  // Godot 4 Stage & Settings actions
+  dom.btnOpenInGodot.addEventListener("click", () => void handleOpenProjectInGodot());
+  dom.btnGodotSetup.addEventListener("click", () => void openAiSettingsModal("godot-4"));
+  dom.btnGodotStageConfig.addEventListener("click", () => void openAiSettingsModal("godot-4"));
+  dom.btnGodotStageInstall.addEventListener("click", () => void handleStartGodotTemplateInstall());
+  dom.btnGodotStageCancel.addEventListener("click", () => void handleCancelGodotTemplateInstall());
+  dom.btnGodotStageRebuild.addEventListener("click", () => {
+    if (state.snapshot && !isAnyWriteRunning()) {
+      void runBackgroundV1Bootstrap(state.snapshot);
+    }
+  });
+  dom.btnGodotRecheck.addEventListener("click", () => {
+    void refreshGodotStatus(dom.inpGodotPath.value.trim() || undefined);
+  });
+  dom.btnGodotPick.addEventListener("click", async () => {
+    const picked = await desktop.pickGodotExecutable();
+    if (!picked.canceled) {
+      dom.inpGodotPath.value = picked.path;
+      const st = await desktop.saveGodotPath({ godotPath: picked.path });
+      state.godotStatus = st;
+      renderGodotUi();
+      showToast(st.found ? `已关联 Godot ${st.version ?? ""}` : "已保存路径，但未检测到有效 Godot 4");
+    }
+  });
+  dom.btnGodotSavePath.addEventListener("click", async () => {
+    try {
+      const st = await desktop.saveGodotPath({ godotPath: dom.inpGodotPath.value.trim() });
+      state.godotStatus = st;
+      renderGodotUi();
+      showToast(st.found ? `已应用 Godot ${st.version ?? ""}` : "已更新路径配置");
+    } catch (err) {
+      showToast(`保存 Godot 路径失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+  dom.btnGodotInstallTpl.addEventListener("click", () => void handleStartGodotTemplateInstall());
+  dom.btnGodotCancelTpl.addEventListener("click", () => void handleCancelGodotTemplateInstall());
 
   dom.verBtn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -2666,6 +3611,9 @@ function wireEvents(): void {
     e.stopPropagation();
     dom.verPopover.classList.remove("open");
     dom.bridgePopover.classList.toggle("open");
+    if (dom.bridgePopover.classList.contains("open")) {
+      void refreshStorageUsage();
+    }
   });
   document.addEventListener("click", (e) => {
     const target = e.target as Node | null;
@@ -2677,8 +3625,23 @@ function wireEvents(): void {
     }
   });
 
-  // Global Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
+  // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
+  window.addEventListener("beforeunload", () => stopGodotInstallPolling());
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (dom.newProjectModal.classList.contains("open")) {
+        closeNewProjectModal();
+        return;
+      }
+      if (dom.projectsHubModal.classList.contains("open")) {
+        closeProjectsHub();
+        return;
+      }
+      if (dom.aiSettingsModal.classList.contains("open")) {
+        closeAiSettingsModal();
+        return;
+      }
+    }
     const target = ev.target as HTMLElement | null;
     const isEditable =
       target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
@@ -2730,7 +3693,7 @@ function wireEvents(): void {
   });
   for (const tabBtn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
     tabBtn.addEventListener("click", () => {
-      const engine = tabBtn.dataset.engineTab as AiEngineMode | undefined;
+      const engine = tabBtn.dataset.engineTab as SettingsModalTab | undefined;
       if (engine) setAiModalTab(engine);
     });
   }
@@ -2808,6 +3771,18 @@ function wireEvents(): void {
     }
   });
   dom.btnAiSaveApply.addEventListener("click", async () => {
+    if (state.aiModalTab === "godot-4") {
+      try {
+        const st = await desktop.saveGodotPath({ godotPath: dom.inpGodotPath.value.trim() });
+        state.godotStatus = st;
+        renderGodotUi();
+        closeAiSettingsModal();
+        showToast(st.found ? `已保存 Godot ${st.version ?? ""} 配置` : "已保存 Godot 路径");
+      } catch (err) {
+        showToast(`保存 Godot 路径失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
     const presetId = dom.selByokPreset.value as ByokPresetId;
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
@@ -3032,8 +4007,14 @@ function exposeTestHook(): void {
     },
     setTheme: (theme: WorkbenchTheme) => applyTheme(theme),
     setActiveTab: (tab: WorkbenchTab) => setActiveTab(tab),
-    openAiSettings: (tab?: AiEngineMode) => openAiSettingsModal(tab),
+    openAiSettings: (tab?: SettingsModalTab) => openAiSettingsModal(tab),
     closeAiSettings: () => closeAiSettingsModal(),
+    openProjectsHub: () => openProjectsHub(),
+    closeProjectsHub: () => closeProjectsHub(),
+    openNewProjectModal: (engine?: "phaser-2d" | "three-3d" | "godot-4") => openNewProjectModal(engine),
+    closeNewProjectModal: () => closeNewProjectModal(),
+    refreshManagedProjects: () => refreshManagedProjects(),
+    getManagedProjects: () => state.managedProjects,
     setMobileAspect: (enabled: boolean) => {
       state.mobileAspect = enabled;
       dom.stageFrameBox.classList.toggle("mobile-aspect", enabled);
@@ -3111,6 +4092,7 @@ async function init(): Promise<void> {
   }
 
   await refreshAiConfiguration();
+  state.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
   await refreshManagedProjects();
   const existing = await refreshSnapshot();
   if (existing) {
@@ -3119,7 +4101,15 @@ async function init(): Promise<void> {
     renderAssetsPanel();
     renderVersionPopover();
     renderStream();
-    await mountPreviewRevision({ captureFreeze: false });
+    void refreshStorageUsage();
+    if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
+      dom.welcomeOverlay.classList.add("hidden");
+      await refreshGodotStatus();
+      updateStatusChrome();
+      renderGodotUi();
+    } else {
+      await mountPreviewRevision({ captureFreeze: false });
+    }
   } else {
     renderStream();
     updateStatusChrome();

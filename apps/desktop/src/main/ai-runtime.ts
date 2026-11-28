@@ -6,6 +6,7 @@ import {
   CodexCodingSession,
   PiCodingSession,
   StreamingSecretRedactor,
+  createGodotControlledTools,
   generateImageWithCodex,
   probeCodexStatus,
   redactSecrets,
@@ -14,6 +15,7 @@ import {
   testByokConnection,
   type ByokConnectionTestResult,
   type ByokPresetDefinition,
+  type GodotControlledToolsCallbacks,
 } from "@pressmake/agent";
 import {
   AiSettingsSchema,
@@ -74,12 +76,20 @@ export class DesktopAiRuntime {
   private cachedCodexStatus: CodexDiscoveryStatus | null = null;
   private readonly pinnedTurnSettings = new Map<string, AiSettings>();
 
+  private readonly godotToolsProvider?:
+    | ((workspaceDir: string, signal?: AbortSignal) => GodotControlledToolsCallbacks)
+    | undefined;
+
   constructor(
     private readonly secretStore: SecretStore,
-    opts?: { settingsFilePath?: string },
+    opts?: {
+      settingsFilePath?: string;
+      godotToolsProvider?: (workspaceDir: string, signal?: AbortSignal) => GodotControlledToolsCallbacks;
+    },
   ) {
     this.settingsPath =
       opts?.settingsFilePath ?? path.join(app.getPath("userData"), "ai-settings.json");
+    this.godotToolsProvider = opts?.godotToolsProvider;
   }
 
   getByokPresets(): readonly ByokPresetDefinition[] {
@@ -302,6 +312,12 @@ export class DesktopAiRuntime {
         });
         result = await session.run({ ...params.request, signal }, safeOnEvent);
       } else {
+        const extraTools =
+          params.project.engineId === "godot-4" && this.godotToolsProvider
+            ? createGodotControlledTools(
+                this.godotToolsProvider(params.request.workspaceDir, signal),
+              )
+            : undefined;
         const session = new PiCodingSession({
           cwd: params.request.workspaceDir,
           presetId: byokEffective!.presetId,
@@ -311,6 +327,7 @@ export class DesktopAiRuntime {
           apiProtocol: byokEffective!.apiProtocol,
           apiKey: byokApiKey!,
           skillPaths: params.skillPaths,
+          ...(extraTools ? { extraTools } : {}),
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         result = await session.run({ ...params.request, signal }, safeOnEvent);

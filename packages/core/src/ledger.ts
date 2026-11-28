@@ -408,6 +408,119 @@ export class LocalLedger {
     };
   }
 
+  renameProject(projectId: string, rawName: string): ProjectMeta {
+    const trimmed = rawName.trim();
+    if (!trimmed || trimmed.length > 80) {
+      throw new Error("Project name must be 1..80 non-whitespace characters");
+    }
+    const now = new Date().toISOString();
+    return this.runTransaction(() => {
+      const res = this.db
+        .prepare(`UPDATE projects SET name = ?, updated_at = ? WHERE project_id = ?`)
+        .run(trimmed, now, projectId);
+      if (res.changes !== 1) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      const updated = this.getProject(projectId);
+      if (!updated) throw new Error(`Project missing after rename: ${projectId}`);
+      return {
+        projectId: updated.projectId,
+        name: updated.name,
+        engineId: updated.engineId,
+        skeletonId: updated.skeletonId,
+        servingProfile: updated.servingProfile,
+        createdAt: updated.createdAt,
+      };
+    });
+  }
+
+  /**
+   * Computes exact CAS retention references for safe cold-pruning & reachability GC:
+   * - Preserves ALL committed revision `source_rev`s + baseline + pending sync + active attempts
+   * - Retains built `artifacts` & `evidence` for `preview_rev`, `published_rev`, and the newest `keepRecentArtifacts` revisions
+   */
+  collectCasRetentionRefs(
+    projectId: string,
+    keepRecentArtifacts = 10,
+  ): {
+    protectedSourceRevs: Set<string>;
+    keepArtifactDigests: Set<string>;
+    keepEvidenceIds: Set<string>;
+    keepCandidateBasenames: Set<string>;
+  } {
+    const protectedSourceRevs = new Set<string>();
+    const keepArtifactDigests = new Set<string>();
+    const keepEvidenceIds = new Set<string>();
+    const keepCandidateBasenames = new Set<string>();
+
+    const projRow = this.db
+      .prepare(
+        `SELECT preview_rev, published_rev, baseline_source_rev, pending_sync_source_rev
+         FROM projects WHERE project_id = ?`,
+      )
+      .get(projectId) as
+      | {
+          preview_rev: number | null;
+          published_rev: number | null;
+          baseline_source_rev: string | null;
+          pending_sync_source_rev: string | null;
+        }
+      | undefined;
+
+    if (projRow?.baseline_source_rev) protectedSourceRevs.add(projRow.baseline_source_rev);
+    if (projRow?.pending_sync_source_rev) protectedSourceRevs.add(projRow.pending_sync_source_rev);
+
+    const revisions = this.listRevisions(projectId);
+    const keepLimit = Math.max(1, keepRecentArtifacts);
+    revisions.forEach((rev, idx) => {
+      protectedSourceRevs.add(rev.sourceRev);
+      const isPinned =
+        idx < keepLimit ||
+        rev.revision === projRow?.preview_rev ||
+        rev.revision === projRow?.published_rev;
+      if (isPinned) {
+        keepArtifactDigests.add(rev.artifactDigestHex);
+        keepEvidenceIds.add(rev.evidenceId);
+      }
+    });
+
+    const activeAttempts = this.db
+      .prepare(
+        `SELECT candidate_source_rev, candidate_digest_hex, evidence_id
+         FROM attempts
+         WHERE project_id = ? AND status IN ('queued','running','building','playtesting')`,
+      )
+      .all(projectId) as Array<{
+      candidate_source_rev: string | null;
+      candidate_digest_hex: string | null;
+      evidence_id: string | null;
+    }>;
+    for (const att of activeAttempts) {
+      if (att.candidate_source_rev) protectedSourceRevs.add(att.candidate_source_rev);
+      if (att.candidate_digest_hex) keepArtifactDigests.add(att.candidate_digest_hex);
+      if (att.evidence_id) keepEvidenceIds.add(att.evidence_id);
+    }
+
+    const activeCandidates = this.db
+      .prepare(
+        `SELECT local_path FROM asset_candidates
+         WHERE project_id = ? AND local_path IS NOT NULL
+           AND status IN ('queued','generating','ready')`,
+      )
+      .all(projectId) as Array<{ local_path: string }>;
+    for (const c of activeCandidates) {
+      const base = c.local_path.split(/[\\/]/).pop();
+      if (base) keepCandidateBasenames.add(base);
+    }
+
+    return {
+      protectedSourceRevs,
+      keepArtifactDigests,
+      keepEvidenceIds,
+      keepCandidateBasenames,
+    };
+  }
+
   /**
    * Write-once registration of the authoritative EngineAdapter `PlaytestProfile` and `expectedSuiteVersion`.
    * P0-5: Once bound to a project, a different `TurnOrchestrator` or weaker adapter CANNOT overwrite it!

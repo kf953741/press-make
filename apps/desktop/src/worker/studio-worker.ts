@@ -12,7 +12,11 @@ import type {
   RuntimeEvent,
   SessionSnapshot,
 } from "@pressmake/protocol";
-import { StudioHost, makeInitialEmptySessionSnapshot } from "@pressmake/studio-host";
+import {
+  StudioHost,
+  makeInitialEmptySessionSnapshot,
+  type StudioEnginesOptions,
+} from "@pressmake/studio-host";
 import type {
   MainToWorkerMessage,
   MainToWorkerRpcRequest,
@@ -100,18 +104,20 @@ function startWorker(): void {
     const msg = event.data as {
       type?: string;
       engineOptions?: Phaser2DEngineOptions;
+      enginesOptions?: StudioEnginesOptions;
       driveHelperPath?: string;
     } | undefined;
     const port = event.ports?.[0] as MessagePortLike | undefined;
     if (msg?.type !== "init" || !port) return;
     initialized = true;
-    attachStudioHost(port, msg.engineOptions, msg.driveHelperPath);
+    attachStudioHost(port, msg.engineOptions, msg.enginesOptions, msg.driveHelperPath);
   });
 }
 
 function attachStudioHost(
   port: MessagePortLike,
   engineOptions?: Phaser2DEngineOptions,
+  enginesOptions?: StudioEnginesOptions,
   driveHelperPath?: string,
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
@@ -317,6 +323,7 @@ function attachStudioHost(
       },
     }),
     ...(engineOptions ? { engineOptions } : {}),
+    ...(enginesOptions ? { enginesOptions } : {}),
     ...(driveHelperPath ? { driveHelperPath } : {}),
   });
   hostRef = host;
@@ -397,6 +404,21 @@ function attachStudioHost(
         );
       case "exportRevisionZip":
         return host.exportRevisionZip(req.params as Parameters<StudioHost["exportRevisionZip"]>[0]);
+      case "renameProject":
+        return host.renameProject(req.params as Parameters<StudioHost["renameProject"]>[0]);
+      case "getProjectStorageStats":
+        return host.getProjectStorageStats(
+          req.params as Parameters<StudioHost["getProjectStorageStats"]>[0],
+        );
+      case "pruneProjectCache":
+        return host.pruneProjectCache(
+          req.params as Parameters<StudioHost["pruneProjectCache"]>[0],
+        );
+      case "setGodotPath": {
+        const p = (req.params ?? {}) as { godotPath?: string | null };
+        host.setGodotPath(p.godotPath ?? undefined);
+        return { ok: true };
+      }
       case "auditEnvironment":
         return runEnvAndSqliteAudit();
       default:

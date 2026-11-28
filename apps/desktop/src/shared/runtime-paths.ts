@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+import type { StudioEnginesOptions } from "@pressmake/studio-host/main";
 
 export interface DesktopRuntimePaths {
   isPackaged: boolean;
@@ -11,6 +12,7 @@ export interface DesktopRuntimePaths {
   workerEntryPath: string;
   driveHelperPath?: string;
   engineOptions: Phaser2DEngineOptions;
+  enginesOptions: StudioEnginesOptions;
 }
 
 /**
@@ -65,12 +67,30 @@ export function resolveDesktopRuntimePaths(opts?: {
         // Placed under `engine-libs` (not `node_modules`) so electron-builder never auto-prunes extraResources!
         nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
       },
+      enginesOptions: {
+        phaser: {
+          templatesDir: path.join(packagedRuntimeRoot, "templates"),
+          skillsDir: path.join(packagedRuntimeRoot, "skills"),
+          nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
+        },
+        three: {
+          templatesDir: path.join(packagedRuntimeRoot, "three-templates"),
+          skillsDir: path.join(packagedRuntimeRoot, "three-skills"),
+          nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
+        },
+        godot: {
+          templatesDir: path.join(packagedRuntimeRoot, "godot-templates"),
+          skillsDir: path.join(packagedRuntimeRoot, "godot-skills"),
+        },
+      },
     };
   }
 
   // Monorepo dev layout (`apps/desktop`)
   const repoRoot = path.resolve(appRootDir, "../..");
   const phaserPkgRoot = path.join(repoRoot, "packages", "engines", "phaser-2d");
+  const threePkgRoot = path.join(repoRoot, "packages", "engines", "three-3d");
+  const godotPkgRoot = path.join(repoRoot, "packages", "engines", "godot-4");
   const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
   const rendererDir = existsSync(path.join(workbenchDistDir, "index.html"))
     ? workbenchDistDir
@@ -88,6 +108,22 @@ export function resolveDesktopRuntimePaths(opts?: {
       templatesDir: path.join(phaserPkgRoot, "templates"),
       skillsDir: path.join(phaserPkgRoot, "skills"),
       nodeModulesDir: path.join(phaserPkgRoot, "node_modules"),
+    },
+    enginesOptions: {
+      phaser: {
+        templatesDir: path.join(phaserPkgRoot, "templates"),
+        skillsDir: path.join(phaserPkgRoot, "skills"),
+        nodeModulesDir: path.join(phaserPkgRoot, "node_modules"),
+      },
+      three: {
+        templatesDir: path.join(threePkgRoot, "templates"),
+        skillsDir: path.join(threePkgRoot, "skills"),
+        nodeModulesDir: path.join(threePkgRoot, "node_modules"),
+      },
+      godot: {
+        templatesDir: path.join(godotPkgRoot, "templates"),
+        skillsDir: path.join(godotPkgRoot, "skills"),
+      },
     },
   };
 }

@@ -10,7 +10,11 @@ import {
 } from "electron";
 import type { PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
-import { buildMinimalChildEnv, type SequencedStudioEvent } from "@pressmake/studio-host/main";
+import {
+  buildMinimalChildEnv,
+  type SequencedStudioEvent,
+  type StudioEnginesOptions,
+} from "@pressmake/studio-host/main";
 import type {
   MainToWorkerMessage,
   MainToWorkerRpcRequest,
@@ -52,6 +56,7 @@ export class StudioWorkerBridge {
       workerEntryPath: string;
       driveHelperPath?: string;
       engineOptions: Phaser2DEngineOptions;
+      enginesOptions?: StudioEnginesOptions;
       playtest: PlaytestExecutor;
       aiRuntime?: DesktopAiRuntime;
     },
@@ -300,6 +305,7 @@ export class StudioWorkerBridge {
       child.postMessage({
         type: "init",
         engineOptions: this.opts.engineOptions,
+        enginesOptions: this.opts.enginesOptions,
         driveHelperPath: this.opts.driveHelperPath,
       }, [workerPort]);
     });

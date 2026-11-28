@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "moveSpeed",
+      "label": "移动速度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 180,
+      "max": 540,
+      "step": 20,
+      "defaultValue": 320,
+      "category": "feel"
+    },
+    {
+      "key": "jumpForce",
+      "label": "跳跃力度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 360,
+      "max": 820,
+      "step": 20,
+      "defaultValue": 560,
+      "category": "feel"
+    },
+    {
+      "key": "gravityScale",
+      "label": "重力倍率",
+      "type": "number",
+      "unit": "x",
+      "min": 0.6,
+      "max": 1.6,
+      "step": 0.05,
+      "defaultValue": 1,
+      "category": "feel"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头晃动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "moveSpeed": 320,
+    "jumpForce": 560,
+    "gravityScale": 1,
+    "reducedMotion": false
+  }
+}

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -13,9 +13,15 @@ import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 const handlers = vi.hoisted(() => new Map<string, Handler>());
+const trashItemMock = vi.hoisted(() => vi.fn(async (_target: string) => {}));
+const showItemInFolderMock = vi.hoisted(() => vi.fn((_target: string) => {}));
 vi.mock("electron", () => ({
   app: { getPath: () => os.tmpdir() },
   dialog: {},
+  shell: {
+    trashItem: trashItemMock,
+    showItemInFolder: showItemInFolderMock,
+  },
   ipcMain: {
     handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
     removeHandler: (channel: string) => handlers.delete(channel),
@@ -156,6 +162,100 @@ it("applies open A, queued close, and open B in IPC invocation order", async () 
     expect(controller.getActivePreviewOrigin()).toBe("http://127.0.0.1:45678");
   } finally {
     releaseOpenA();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("enforces safe project deletion boundaries, closes active project before trashItem, and lists all 3 engines", async () => {
+  trashItemMock.mockReset();
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-del-"));
+  const managedRoot = path.join(root, "managed");
+  const validProjDir = path.join(managedRoot, "valid-proj");
+  const nonProjDir = path.join(managedRoot, "not-a-project");
+  const unauthorizedDir = path.join(root, "outside-proj");
+  const sessionId = "33333333-3333-4333-8333-333333333333";
+  const mainFrame = { url: `${WORKBENCH_ORIGIN}/index.html` };
+  const sender = { mainFrame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: mainFrame }, ...args);
+
+  const call = vi.fn(async (method: string, req?: { projectDir?: string }) => {
+    if (method === "openProject") {
+      return {
+        project: {
+          projectId: "proj-del",
+          name: "Delete Me",
+          engineId: "phaser-2d",
+          skeletonId: "sunlit-cove",
+          createdAt: new Date().toISOString(),
+        },
+        pointers: { updatedAt: new Date().toISOString() },
+        projectSessionId: sessionId,
+        workspaceDir: req?.projectDir,
+      };
+    }
+    if (method === "closeProject") return { ok: true };
+    throw new Error(`Unexpected Worker call: ${method}`);
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: managedRoot,
+    isPackaged: false,
+  });
+
+  try {
+    await mkdir(path.join(validProjDir, ".pressmake"), { recursive: true });
+    await writeFile(
+      path.join(validProjDir, ".pressmake", "project.json"),
+      JSON.stringify({ projectId: "proj-del", name: "Delete Me", engineId: "phaser-2d", skeletonId: "sunlit-cove" }),
+    );
+    await mkdir(nonProjDir, { recursive: true });
+    await mkdir(path.join(unauthorizedDir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(unauthorizedDir, ".pressmake", "project.json"), "{}");
+
+    const catalog = (await invoke(IPC_CHANNELS.listEngineCatalog)) as Array<{ engineId: string }>;
+    expect(catalog.map((e) => e.engineId)).toEqual(["phaser-2d", "three-3d", "godot-4"]);
+
+    // 1. Refuse deleting managedProjectsRoot itself
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, { workspaceDir: managedRoot, mode: "trash" }),
+    ).rejects.toThrow(/managed projects root/i);
+
+    // 2. Refuse deleting unauthorized external directory
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, { workspaceDir: unauthorizedDir, mode: "trash" }),
+    ).rejects.toThrow(/unauthorized/i);
+
+    // 3. Refuse deleting a folder inside managedRoot lacking .pressmake/project.json
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, { workspaceDir: nonProjDir, mode: "trash" }),
+    ).rejects.toThrow();
+    expect(trashItemMock).not.toHaveBeenCalled();
+
+    // 4. Deleting active valid project closes it first, then calls shell.trashItem
+    await invoke(IPC_CHANNELS.openProject, { projectDir: validProjDir, autoBootstrapV1: false });
+    const delRes = await invoke(IPC_CHANNELS.deleteProject, {
+      workspaceDir: validProjDir,
+      projectId: "proj-del",
+      mode: "trash",
+    });
+    expect(delRes).toEqual({ ok: true, mode: "trash", closedActive: true });
+    expect(call).toHaveBeenCalledWith("closeProject");
+    expect(trashItemMock).toHaveBeenCalledTimes(1);
+
+    // 5. remove_recent mode never invokes shell.trashItem
+    trashItemMock.mockClear();
+    const rmRecent = await invoke(IPC_CHANNELS.deleteProject, {
+      workspaceDir: unauthorizedDir,
+      mode: "remove_recent",
+    });
+    expect(rmRecent).toEqual({ ok: true, mode: "remove_recent", closedActive: false });
+    expect(trashItemMock).not.toHaveBeenCalled();
+  } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });
   }

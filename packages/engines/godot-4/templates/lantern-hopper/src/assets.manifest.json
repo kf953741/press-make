@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "hero-lantern",
+      "kind": "sprite",
+      "label": "灯笼主角贴图",
+      "adoptedHash": "f8b9669de3edeb00ec3986077d50a0c2a1fa3d14852195883b4a8b00c1916be1",
+      "adoptedPath": "assets/hero-lantern.png",
+      "expectedWidth": 64,
+      "expectedHeight": 64,
+      "maxAspectDelta": 0.15,
+      "hitbox": {
+        "unit": "world",
+        "width": 28,
+        "height": 28,
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "anchor": {
+        "origin": "center",
+        "x": 0.5,
+        "y": 0.5
+      },
+      "provenance": {
+        "source": "procedural",
+        "license": "MIT"
+      }
+    }
+  ]
+}

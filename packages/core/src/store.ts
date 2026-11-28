@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import {
   copyFile,
+  link,
   lstat,
   mkdir,
   open,
@@ -39,12 +40,54 @@ import {
   isForbiddenWorkspaceSegment,
 } from "./sandbox.js";
 
-const IGNORED_SOURCE_DIRS_LOWER = new Set([".git", ".pressmake", "node_modules", "dist", "build", "out"]);
+const IGNORED_SOURCE_DIRS_LOWER = new Set([
+  ".git",
+  ".godot",
+  ".pressmake",
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+]);
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
 interface SourceSnapshotManifest {
   schemaVersion: 1;
   files: Array<{ path: string; sha256Hex: string; bytes: number }>;
+}
+
+export interface CasStorageUsage {
+  totalBytes: number;
+  blobsBytes: number;
+  sourcesBytes: number;
+  artifactsBytes: number;
+  evidenceBytes: number;
+  candidatesBytes: number;
+  stagingBytes: number;
+  blobCount: number;
+  sourceSnapshotCount: number;
+  artifactCount: number;
+  evidenceCount: number;
+  reclaimableBytes: number;
+}
+
+export interface CasPrunePolicy {
+  protectedSourceRevs: ReadonlySet<string>;
+  keepArtifactDigests: ReadonlySet<string>;
+  keepEvidenceIds: ReadonlySet<string>;
+  keepCandidateBasenames?: ReadonlySet<string>;
+  /** Minimum age (ms) before unreferenced objects are pruned; default 0 for explicit user cleanup. */
+  minAgeMs?: number;
+}
+
+export interface CasPruneResult {
+  freedBytes: number;
+  removedSources: number;
+  removedArtifacts: number;
+  removedEvidence: number;
+  removedCandidates: number;
+  removedBlobs: number;
+  usageAfter: CasStorageUsage;
 }
 
 export function inferContentType(filePath: string): string {
@@ -189,6 +232,7 @@ async function collectTrackedFilesStrict(
 export class LocalCasStore {
   readonly storeRoot: string;
   private canonicalStoreRoot?: string;
+  readonly blobsDir: string;
   readonly sourcesDir: string;
   readonly artifactsDir: string;
   readonly evidenceDir: string;
@@ -199,6 +243,7 @@ export class LocalCasStore {
   constructor(storeRoot: string) {
     assertLocalNonNetworkRoot(storeRoot);
     this.storeRoot = path.resolve(storeRoot);
+    this.blobsDir = path.join(this.storeRoot, "blobs");
     this.sourcesDir = path.join(this.storeRoot, "sources");
     this.artifactsDir = path.join(this.storeRoot, "artifacts");
     this.evidenceDir = path.join(this.storeRoot, "evidence");
@@ -214,13 +259,88 @@ export class LocalCasStore {
     this.canonicalStoreRoot = await realpath(this.storeRoot);
     assertLocalNonNetworkRoot(this.canonicalStoreRoot);
     await Promise.all(
-      [this.sourcesDir, this.artifactsDir, this.evidenceDir, this.stagingDir, this.candidatesDir, this.locksDir]
-        .map(async (dir) => {
-          const safe = await this.checkStorePath(dir, "directory", true);
-          await mkdir(safe, { recursive: true });
-          await assertNoSymlinkPath(safe, { leaf: "directory" });
-        }),
+      [
+        this.blobsDir,
+        this.sourcesDir,
+        this.artifactsDir,
+        this.evidenceDir,
+        this.stagingDir,
+        this.candidatesDir,
+        this.locksDir,
+      ].map(async (dir) => {
+        const safe = await this.checkStorePath(dir, "directory", true);
+        await mkdir(safe, { recursive: true });
+        await assertNoSymlinkPath(safe, { leaf: "directory" });
+      }),
     );
+  }
+
+  private blobPathFor(digestHex: string): string {
+    if (!isValidSha256Hex(digestHex)) {
+      throw new Error(`Invalid CAS blob digest: ${digestHex}`);
+    }
+    return path.join(this.blobsDir, digestHex.slice(0, 2), digestHex);
+  }
+
+  /**
+   * Stores immutable content bytes once under `blobs/<aa>/<sha256>` via atomic same-volume rename.
+   * Subsequent snapshots or artifacts referencing identical bytes reuse this single file on disk!
+   */
+  private async ensureBlob(digestHex: string, bytes: Uint8Array): Promise<string> {
+    const target = await this.checkStorePath(this.blobPathFor(digestHex), "file", true);
+    if (await this.exists(target)) {
+      const st = await lstat(target);
+      if (st.isFile() && st.size === bytes.byteLength) {
+        return target;
+      }
+    }
+    const shardDir = path.dirname(target);
+    await mkdir(shardDir, { recursive: true });
+    const tmp = path.join(shardDir, `.tmp-blob-${randomUUID()}`);
+    try {
+      await writeFileDurable(tmp, bytes);
+      try {
+        await renameWithWindowsBackoff(tmp, target);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (
+          (code === "EEXIST" || code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+          (await this.exists(target))
+        ) {
+          await rm(tmp, { force: true }).catch(() => {});
+          return target;
+        }
+        throw err;
+      }
+      await syncDir(shardDir);
+      return target;
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  private async readVerifiedBlob(digestHex: string, expectedBytes: number, label: string): Promise<Buffer> {
+    const target = await this.checkStorePath(this.blobPathFor(digestHex), "file");
+    const buf = await readFile(target);
+    if (buf.byteLength !== expectedBytes || sha256Hex(buf) !== digestHex) {
+      throw new Error(`CAS blob integrity mismatch for ${label} (${digestHex})`);
+    }
+    return buf;
+  }
+
+  private async linkBlobIntoArtifact(blobPath: string, destPath: string, fallbackBytes: Buffer): Promise<void> {
+    await mkdir(path.dirname(destPath), { recursive: true });
+    try {
+      await link(blobPath, destPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EXDEV" || code === "EPERM" || code === "EACCES" || code === "EMLINK" || code === "ENOTSUP") {
+        await writeFileDurable(destPath, fallbackBytes);
+        return;
+      }
+      throw err;
+    }
   }
 
   private async checkStorePath(
@@ -305,18 +425,20 @@ export class LocalCasStore {
       return { sourceRev, fileCount: relFiles.length };
     }
 
+    // Persist every unique file ONCE into `blobs/<aa>/<sha256>` (single-file content dedup!).
+    for (const entry of index) {
+      const buf = contents.get(entry.path)!;
+      await this.ensureBlob(entry.sha256Hex, buf);
+    }
+
     await mkdir(sourcesDir, { recursive: true });
     const tmpDir = path.join(sourcesDir, `.tmp-src-${randomUUID()}`);
-    const treeDir = path.join(tmpDir, "tree");
     try {
-      await mkdir(treeDir, { recursive: true });
-      for (const [rel, buf] of contents) {
-        await writeFileDurable(path.join(treeDir, rel), buf);
-      }
+      await mkdir(tmpDir, { recursive: true });
       await writeFileDurable(path.join(tmpDir, "source-manifest.json"), manifestBytes);
       await writeFileDurable(
         path.join(tmpDir, "sealed.json"),
-        canonicalJson({ schemaVersion: 1, sourceRev }),
+        canonicalJson({ schemaVersion: 2, storageMode: "blobs", sourceRev }),
       );
       await syncDirTree(tmpDir);
 
@@ -363,15 +485,20 @@ export class LocalCasStore {
 
   /**
    * Verifies every file byte, manifest hash, and exact file set of a sealed source snapshot.
+   * Supports BOTH v2 blob-backed snapshots (`storageMode === "blobs"`) AND legacy v1 `tree/` snapshots!
    */
   async verifySealedSource(sourceRev: string): Promise<SourceSnapshotManifest> {
     if (!isValidSha256Hex(sourceRev)) throw new Error(`Invalid source revision digest: ${sourceRev}`);
     const srcDir = path.join(this.sourcesDir, sourceRev);
-    const treeDir = path.join(srcDir, "tree");
     const sealedPath = await this.checkStorePath(path.join(srcDir, "sealed.json"), "file");
     const sealedRaw = await readFile(sealedPath, "utf8");
-    const sealed = JSON.parse(sealedRaw) as { schemaVersion?: number; sourceRev?: string };
-    if (sealed.schemaVersion !== 1 || sealed.sourceRev !== sourceRev) {
+    const sealed = JSON.parse(sealedRaw) as {
+      schemaVersion?: number;
+      storageMode?: string;
+      sourceRev?: string;
+    };
+    const isBlobBacked = sealed.schemaVersion === 2 && sealed.storageMode === "blobs";
+    if ((!isBlobBacked && sealed.schemaVersion !== 1) || sealed.sourceRev !== sourceRev) {
       throw new Error(`Corrupted sealed.json for sourceRev ${sourceRev}`);
     }
 
@@ -382,6 +509,15 @@ export class LocalCasStore {
       throw new Error(`Source manifest digest mismatch for sourceRev ${sourceRev}`);
     }
 
+    if (isBlobBacked) {
+      for (const entry of manifest.files) {
+        assertSafeRelativePosixPath(entry.path);
+        await this.readVerifiedBlob(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
+      }
+      return manifest;
+    }
+
+    const treeDir = path.join(srcDir, "tree");
     const safeTree = await this.checkStorePath(treeDir, "directory");
     const diskFiles = await collectTrackedFilesStrict(safeTree, false, true);
     if (diskFiles.length !== manifest.files.length) {
@@ -404,37 +540,64 @@ export class LocalCasStore {
     return manifest;
   }
 
+  private async isBlobBackedSource(sourceRev: string): Promise<boolean> {
+    const sealedPath = await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "sealed.json"), "file");
+    const sealed = JSON.parse(await readFile(sealedPath, "utf8")) as {
+      schemaVersion?: number;
+      storageMode?: string;
+    };
+    return sealed.schemaVersion === 2 && sealed.storageMode === "blobs";
+  }
+
+  private async readSourceEntryBytes(
+    sourceRev: string,
+    isBlobBacked: boolean,
+    entry: { path: string; sha256Hex: string; bytes: number },
+  ): Promise<Buffer> {
+    if (isBlobBacked) {
+      return this.readVerifiedBlob(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
+    }
+    const file = await this.checkStorePath(
+      path.join(this.sourcesDir, sourceRev, "tree", entry.path),
+      "file",
+    );
+    const buf = await readFile(file);
+    if (buf.byteLength !== entry.bytes || sha256Hex(buf) !== entry.sha256Hex) {
+      throw new Error(`Snapshot verification failed before read: ${entry.path}`);
+    }
+    return buf;
+  }
+
   /**
    * Safely reads a single UTF-8 file from a verified sealed `sourceRev` snapshot (or returns null if absent).
    */
   async readSourceFile(sourceRev: string, relPath: string): Promise<string | null> {
     const safe = assertSafeRelativePosixPath(relPath);
     const manifest = await this.verifySealedSource(sourceRev);
-    if (!manifest.files.some((f) => f.path === safe)) {
+    const entry = manifest.files.find((f) => f.path === safe);
+    if (!entry) {
       return null;
     }
-    const file = await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "tree", safe), "file");
-    return readFile(file, "utf8");
+    const blobBacked = await this.isBlobBackedSource(sourceRev);
+    const buf = await this.readSourceEntryBytes(sourceRev, blobBacked, entry);
+    return buf.toString("utf8");
   }
 
   /**
    * Restores a workspace directory to match a previously sealed `sourceRev` cleanly:
    * - Verifies complete sealed snapshot integrity BEFORE touching workspace
    * - Cleans stale tracked files AND stale/conflicting tracked directories while preserving ignored dirs
-   * - Writes all restored files through the hardened symlink-free `createRestrictedWorkspaceOps` boundary
+   * - Writes all restored files as independent copies (NEVER hardlinking CAS blobs into workspace!)
    */
   async restoreSource(sourceRev: string, targetWorkspaceDir: string): Promise<void> {
     const manifest = await this.verifySealedSource(sourceRev);
-    const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
+    const blobBacked = await this.isBlobBackedSource(sourceRev);
 
     // Pre-read & verify all bytes in memory before mutating targetWorkspaceDir
     const payload = new Map<string, Buffer>();
     for (const entry of manifest.files) {
       assertSafeRelativePosixPath(entry.path);
-      const buf = await readFile(await this.checkStorePath(path.join(treeDir, entry.path), "file"));
-      if (buf.byteLength !== entry.bytes || sha256Hex(buf) !== entry.sha256Hex) {
-        throw new Error(`Snapshot verification failed before restore: ${entry.path}`);
-      }
+      const buf = await this.readSourceEntryBytes(sourceRev, blobBacked, entry);
       payload.set(entry.path, buf);
     }
 
@@ -459,6 +622,7 @@ export class LocalCasStore {
     cleanup: () => Promise<void>;
   }> {
     const manifest = await this.verifySealedSource(sourceRev);
+    const blobBacked = await this.isBlobBackedSource(sourceRev);
     const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
 
     const id = randomUUID();
@@ -471,8 +635,13 @@ export class LocalCasStore {
     for (const entry of manifest.files) {
       const dest = path.join(stagingWorkspace, entry.path);
       await mkdir(path.dirname(dest), { recursive: true });
-      const src = await this.checkStorePath(path.join(treeDir, entry.path), "file");
-      await copyFile(src, dest);
+      if (blobBacked) {
+        const blobSrc = await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file");
+        await copyFile(blobSrc, dest);
+      } else {
+        const src = await this.checkStorePath(path.join(treeDir, entry.path), "file");
+        await copyFile(src, dest);
+      }
     }
 
     return {
@@ -568,8 +737,11 @@ export class LocalCasStore {
     const tmpFilesDir = path.join(tmpDir, "files");
     try {
       await mkdir(tmpFilesDir, { recursive: true });
-      for (const [rel, buf] of fileBuffers) {
-        await writeFileDurable(path.join(tmpFilesDir, rel), buf);
+      // Store each artifact file once in `blobs/` and hardlink into `files/` (0 extra disk blocks on APFS/NTFS!).
+      for (const entry of canonicalManifest.files) {
+        const buf = fileBuffers.get(entry.path)!;
+        const blobPath = await this.ensureBlob(entry.sha256Hex, buf);
+        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path), buf);
       }
       await writeFileDurable(path.join(tmpDir, "manifest.json"), canonicalBytes);
       await writeFileDurable(
@@ -692,6 +864,341 @@ export class LocalCasStore {
     );
     await writeFileAtomicDurable(localPath, bytes);
     return { contentHash, localPath };
+  }
+
+  async hasSealedArtifact(artifactDigestHex: string): Promise<boolean> {
+    if (!isValidSha256Hex(artifactDigestHex)) return false;
+    return this.exists(path.join(this.artifactsDir, artifactDigestHex, "sealed.json"));
+  }
+
+  /**
+   * Computes physical disk usage across the CAS store (deduplicating same-inode hardlinks!)
+   * and estimates bytes reclaimable under an optional retention policy.
+   */
+  async getStorageUsage(policy?: CasPrunePolicy): Promise<CasStorageUsage> {
+    const seenInodes = new Set<string>();
+    const measureTree = async (root: string, dedupGlobal = true): Promise<{ bytes: number; files: number }> => {
+      let bytes = 0;
+      let files = 0;
+      const localSeen = new Set<string>();
+      const walk = async (dir: string): Promise<void> => {
+        const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+        for (const ent of entries) {
+          const full = path.join(dir, ent.name);
+          const st = await lstat(full, { bigint: true }).catch(() => null);
+          if (!st || st.isSymbolicLink()) continue;
+          if (st.isDirectory()) {
+            await walk(full);
+          } else if (st.isFile()) {
+            files++;
+            const key = st.ino > 0n ? `${st.dev}:${st.ino}` : full;
+            if (!localSeen.has(key)) {
+              localSeen.add(key);
+              bytes += Number(st.size);
+            }
+            if (dedupGlobal) seenInodes.add(key);
+          }
+        }
+      };
+      await walk(root);
+      return { bytes, files };
+    };
+
+    const [blobs, sources, artifacts, evidence, candidates, staging] = await Promise.all([
+      measureTree(this.blobsDir),
+      measureTree(this.sourcesDir),
+      measureTree(this.artifactsDir),
+      measureTree(this.evidenceDir),
+      measureTree(this.candidatesDir),
+      measureTree(this.stagingDir),
+    ]);
+
+    // Compute exact global deduplicated bytes across all subtrees
+    const globalSeen = new Set<string>();
+    let totalBytes = 0;
+    const walkTotal = async (dir: string): Promise<void> => {
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const ent of entries) {
+        const full = path.join(dir, ent.name);
+        const st = await lstat(full, { bigint: true }).catch(() => null);
+        if (!st || st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          await walkTotal(full);
+        } else if (st.isFile()) {
+          const key = st.ino > 0n ? `${st.dev}:${st.ino}` : full;
+          if (!globalSeen.has(key)) {
+            globalSeen.add(key);
+            totalBytes += Number(st.size);
+          }
+        }
+      }
+    };
+    await walkTotal(this.storeRoot);
+
+    const sourceEntries = (await readdir(this.sourcesDir).catch(() => [])).filter((n) => isValidSha256Hex(n));
+    const artifactEntries = (await readdir(this.artifactsDir).catch(() => [])).filter((n) => isValidSha256Hex(n));
+    const evidenceEntries = (await readdir(this.evidenceDir).catch(() => [])).filter((n) => !n.startsWith("."));
+
+    let reclaimableBytes = staging.bytes;
+    if (policy) {
+      const now = Date.now();
+      const minAge = policy.minAgeMs ?? 0;
+      const isOldEnough = async (p: string): Promise<boolean> => {
+        if (minAge <= 0) return true;
+        const st = await lstat(p).catch(() => null);
+        return Boolean(st && now - st.mtimeMs >= minAge);
+      };
+
+      const keptBlobDigests = new Set<string>();
+      for (const rev of sourceEntries) {
+        const dir = path.join(this.sourcesDir, rev);
+        if (policy.protectedSourceRevs.has(rev) || !(await isOldEnough(dir))) {
+          const mf = await readFile(path.join(dir, "source-manifest.json"), "utf8").catch(() => null);
+          if (mf) {
+            try {
+              const parsed = JSON.parse(mf) as SourceSnapshotManifest;
+              for (const f of parsed.files ?? []) keptBlobDigests.add(f.sha256Hex);
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          reclaimableBytes += (await measureTree(dir, false)).bytes;
+        }
+      }
+
+      for (const dig of artifactEntries) {
+        const dir = path.join(this.artifactsDir, dig);
+        if (policy.keepArtifactDigests.has(dig) || !(await isOldEnough(dir))) {
+          const mf = await readFile(path.join(dir, "manifest.json"), "utf8").catch(() => null);
+          if (mf) {
+            try {
+              const parsed = JSON.parse(mf) as ArtifactManifest;
+              for (const f of parsed.files ?? []) keptBlobDigests.add(f.sha256Hex);
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          // Only count non-blob metadata bytes here; orphaned blobs are counted below
+          const mfStat = await lstat(path.join(dir, "manifest.json")).catch(() => null);
+          if (mfStat) reclaimableBytes += mfStat.size;
+        }
+      }
+
+      for (const evId of evidenceEntries) {
+        const dir = path.join(this.evidenceDir, evId);
+        if (!policy.keepEvidenceIds.has(evId) && (await isOldEnough(dir))) {
+          reclaimableBytes += (await measureTree(dir, false)).bytes;
+        }
+      }
+
+      const candEntries = await readdir(this.candidatesDir).catch(() => []);
+      for (const name of candEntries) {
+        if (name.startsWith(".")) continue;
+        const full = path.join(this.candidatesDir, name);
+        if (!policy.keepCandidateBasenames?.has(name) && (await isOldEnough(full))) {
+          const st = await lstat(full).catch(() => null);
+          if (st?.isFile()) reclaimableBytes += st.size;
+        }
+      }
+
+      const shards = await readdir(this.blobsDir).catch(() => []);
+      for (const shard of shards) {
+        if (shard.length !== 2) continue;
+        const files = await readdir(path.join(this.blobsDir, shard)).catch(() => []);
+        for (const dig of files) {
+          if (!isValidSha256Hex(dig) || keptBlobDigests.has(dig)) continue;
+          const full = path.join(this.blobsDir, shard, dig);
+          if (await isOldEnough(full)) {
+            const st = await lstat(full).catch(() => null);
+            if (st?.isFile()) reclaimableBytes += st.size;
+          }
+        }
+      }
+    }
+
+    return {
+      totalBytes,
+      blobsBytes: blobs.bytes,
+      sourcesBytes: sources.bytes,
+      artifactsBytes: artifacts.bytes,
+      evidenceBytes: evidence.bytes,
+      candidatesBytes: candidates.bytes,
+      stagingBytes: staging.bytes,
+      blobCount: blobs.files,
+      sourceSnapshotCount: sourceEntries.length,
+      artifactCount: artifactEntries.length,
+      evidenceCount: evidenceEntries.length,
+      reclaimableBytes: Math.min(totalBytes, reclaimableBytes),
+    };
+  }
+
+  /**
+   * Safe reachability-based CAS garbage collector:
+   * 1) NEVER removes any sourceRev in `protectedSourceRevs` (committed history stays 100% restorable)
+   * 2) Prunes cold artifacts & evidence outside `keepArtifactDigests` / `keepEvidenceIds` and orphan staging/candidates
+   * 3) Sweeps unreferenced `blobs/` ONLY by reading EVERY remaining manifest on disk (can never dangle a live object!)
+   */
+  async pruneCache(policy: CasPrunePolicy): Promise<CasPruneResult> {
+    const before = await this.getStorageUsage();
+    const now = Date.now();
+    const minAge = policy.minAgeMs ?? 0;
+    const isOldEnough = async (p: string): Promise<boolean> => {
+      if (minAge <= 0) return true;
+      const st = await lstat(p).catch(() => null);
+      return Boolean(st && now - st.mtimeMs >= minAge);
+    };
+
+    let removedSources = 0;
+    let removedArtifacts = 0;
+    let removedEvidence = 0;
+    let removedCandidates = 0;
+    let removedBlobs = 0;
+
+    // 1. Clean abandoned staging dirs
+    const stagingEntries = await readdir(this.stagingDir).catch(() => []);
+    for (const name of stagingEntries) {
+      const full = path.join(this.stagingDir, name);
+      if (await isOldEnough(full)) {
+        await rm(full, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    // 2. Remove unreferenced source snapshots (failed/cancelled attempts)
+    const sourceEntries = await readdir(this.sourcesDir).catch(() => []);
+    for (const rev of sourceEntries) {
+      if (rev.startsWith(".tmp-")) {
+        const full = path.join(this.sourcesDir, rev);
+        if (await isOldEnough(full)) await rm(full, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      if (!isValidSha256Hex(rev) || policy.protectedSourceRevs.has(rev)) continue;
+      const full = path.join(this.sourcesDir, rev);
+      if (await isOldEnough(full)) {
+        await rm(full, { recursive: true, force: true });
+        removedSources++;
+      }
+    }
+
+    // 3. Prune cold / unreferenced built artifacts
+    const artifactEntries = await readdir(this.artifactsDir).catch(() => []);
+    for (const dig of artifactEntries) {
+      if (dig.startsWith(".tmp-")) {
+        const full = path.join(this.artifactsDir, dig);
+        if (await isOldEnough(full)) await rm(full, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      if (!isValidSha256Hex(dig) || policy.keepArtifactDigests.has(dig)) continue;
+      const full = path.join(this.artifactsDir, dig);
+      if (await isOldEnough(full)) {
+        await rm(full, { recursive: true, force: true });
+        removedArtifacts++;
+      }
+    }
+
+    // 4. Prune cold / unreferenced evidence bundles
+    const evidenceEntries = await readdir(this.evidenceDir).catch(() => []);
+    for (const evId of evidenceEntries) {
+      if (evId.startsWith(".") || policy.keepEvidenceIds.has(evId)) continue;
+      const full = path.join(this.evidenceDir, evId);
+      if (await isOldEnough(full)) {
+        await rm(full, { recursive: true, force: true });
+        removedEvidence++;
+      }
+    }
+
+    // 5. Prune orphan unadopted asset candidates
+    const candEntries = await readdir(this.candidatesDir).catch(() => []);
+    for (const name of candEntries) {
+      if (name.startsWith(".") || policy.keepCandidateBasenames?.has(name)) continue;
+      const full = path.join(this.candidatesDir, name);
+      if (await isOldEnough(full)) {
+        await rm(full, { force: true });
+        removedCandidates++;
+      }
+    }
+
+    // 6. Authoritative blob reachability sweep: scan EVERY surviving manifest on disk!
+    const liveBlobs = new Set<string>();
+    const survivingSources = await readdir(this.sourcesDir).catch(() => []);
+    for (const rev of survivingSources) {
+      if (!isValidSha256Hex(rev)) continue;
+      const raw = await readFile(path.join(this.sourcesDir, rev, "source-manifest.json"), "utf8").catch(() => null);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as SourceSnapshotManifest;
+        for (const f of parsed.files ?? []) {
+          if (isValidSha256Hex(f.sha256Hex)) liveBlobs.add(f.sha256Hex);
+        }
+      } catch {
+        // Keep everything if manifest unreadable — abort blob sweep safely!
+        const usageAfter = await this.getStorageUsage(policy);
+        return {
+          freedBytes: Math.max(0, before.totalBytes - usageAfter.totalBytes),
+          removedSources,
+          removedArtifacts,
+          removedEvidence,
+          removedCandidates,
+          removedBlobs: 0,
+          usageAfter,
+        };
+      }
+    }
+    const survivingArtifacts = await readdir(this.artifactsDir).catch(() => []);
+    for (const dig of survivingArtifacts) {
+      if (!isValidSha256Hex(dig)) continue;
+      const raw = await readFile(path.join(this.artifactsDir, dig, "manifest.json"), "utf8").catch(() => null);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as ArtifactManifest;
+        for (const f of parsed.files ?? []) {
+          if (isValidSha256Hex(f.sha256Hex)) liveBlobs.add(f.sha256Hex);
+        }
+      } catch {
+        const usageAfter = await this.getStorageUsage(policy);
+        return {
+          freedBytes: Math.max(0, before.totalBytes - usageAfter.totalBytes),
+          removedSources,
+          removedArtifacts,
+          removedEvidence,
+          removedCandidates,
+          removedBlobs: 0,
+          usageAfter,
+        };
+      }
+    }
+
+    const shards = await readdir(this.blobsDir).catch(() => []);
+    for (const shard of shards) {
+      if (shard.length !== 2) continue;
+      const shardDir = path.join(this.blobsDir, shard);
+      const files = await readdir(shardDir).catch(() => []);
+      for (const dig of files) {
+        if (dig.startsWith(".tmp-")) {
+          const full = path.join(shardDir, dig);
+          if (await isOldEnough(full)) await rm(full, { force: true }).catch(() => {});
+          continue;
+        }
+        if (!isValidSha256Hex(dig) || liveBlobs.has(dig)) continue;
+        const full = path.join(shardDir, dig);
+        if (await isOldEnough(full)) {
+          await rm(full, { force: true });
+          removedBlobs++;
+        }
+      }
+    }
+
+    const usageAfter = await this.getStorageUsage(policy);
+    return {
+      freedBytes: Math.max(0, before.totalBytes - usageAfter.totalBytes),
+      removedSources,
+      removedArtifacts,
+      removedEvidence,
+      removedCandidates,
+      removedBlobs,
+      usageAfter,
+    };
   }
 
   private async exists(targetPath: string): Promise<boolean> {

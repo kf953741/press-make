@@ -7,6 +7,7 @@ export * from "./env-sandbox.js";
 export * from "./zip-export.js";
 export * from "./credentials.js";
 export * from "./rpc.js";
+export * from "./engine-catalog.js";
 export type {
   PreviewSessionInfo,
   RevisionDiffSummary,

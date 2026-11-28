@@ -45,6 +45,46 @@ function assertNotAborted(signal?: AbortSignal, phase = "before commit"): void {
   throw err;
 }
 
+/**
+ * Ensures a committed revision's built artifact exists and verifies intact on disk.
+ * If an older cold revision's cached `artifacts/<digest>` directory was pruned by CAS GC while its
+ * immutable `sourceRev` remains intact, deterministically rebuilds & re-seals it from `sourceRev`
+ * strictly binding `expectedArtifactDigestHex` to the committed digest!
+ */
+export async function ensureSealedArtifactForRevision(params: {
+  store: LocalCasStore;
+  engine: EngineAdapter;
+  revision: RevisionRecord;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{ manifest: BuiltArtifact["manifest"]; filesDir: string }> {
+  const { store, engine, revision, signal } = params;
+  if (await store.hasSealedArtifact(revision.artifactDigestHex)) {
+    const verified = await store.verifySealedArtifact(revision.artifactDigestHex);
+    return { manifest: verified.manifest, filesDir: verified.filesDir };
+  }
+  await store.verifySealedSource(revision.sourceRev);
+  const staging = await store.createIsolatedStagingFromSourceRev(revision.sourceRev);
+  try {
+    const built = await engine.build(staging.stagingWorkspace, staging.stagingOutDir, {
+      timeoutMs: params.timeoutMs ?? 60_000,
+      ...(signal ? { signal } : {}),
+    });
+    const sealed = await store.sealBuiltOutput({
+      rawOutDir: built.outDir,
+      engineId: built.manifest.engineId,
+      entry: built.manifest.entry,
+      servingProfile: built.manifest.servingProfile,
+      durationMs: built.durationMs,
+      warnings: built.warnings,
+      expectedArtifactDigestHex: revision.artifactDigestHex,
+    });
+    return { manifest: sealed.manifest, filesDir: sealed.outDir };
+  } finally {
+    await staging.cleanup();
+  }
+}
+
 export interface PlaytestExecutor {
   readonly suiteVersion: string;
   run(params: {
@@ -329,9 +369,14 @@ export class TurnOrchestrator {
         if (!targetPreview) {
           throw new Error(`Target revision v${command.rollbackTargetRevision} not found`);
         }
-        // Verify BOTH sealed source AND sealed artifact exist intact before flipping preview pointer!
+        // Verify sealed source & ensure sealed artifact exists (rebuilding deterministically if cold-pruned!)
         await this.deps.store.verifySealedSource(targetPreview.sourceRev);
-        await this.deps.store.verifySealedArtifact(targetPreview.artifactDigestHex);
+        await ensureSealedArtifactForRevision({
+          store: this.deps.store,
+          engine: this.deps.engine,
+          revision: targetPreview,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
 
         // Final atomic pre-commit cancel check strictly AFTER the last await and BEFORE SQLite tx!
         assertNotAborted(options?.signal, "before rollback commit");

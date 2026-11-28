@@ -1,0 +1,251 @@
+import type { ProjectedObject } from "./threeScene.js";
+import type { SkywardDriftSim, SkywardTuningValues } from "./sim.js";
+
+export const TRUSTED_WORKBENCH_ORIGIN = "pressmake://workbench" as const;
+
+export interface TuningSpecLike {
+  key: string;
+  type: "number" | "boolean";
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+interface BridgeHandshakeMeta {
+  protocolVersion: 1;
+  nonce: string;
+  parentOrigin: string;
+}
+
+export interface BridgeControllerDeps {
+  sim: SkywardDriftSim;
+  specs: readonly TuningSpecLike[];
+  isReady?: () => boolean;
+  projectObjects: () => ProjectedObject[];
+  pickAtNormalized?: (normX: number, normY: number) => ProjectedObject | null;
+  setSelectedObjectId: (objectId: string | null) => void;
+  clearInputs: () => void;
+  suspendAudio: () => void;
+  restartRun: (seed?: number, autoPlay?: boolean) => void;
+}
+
+const PROJECTION_INTERVAL_MS = 80;
+const PICK_HIT_PADDING = 0.018;
+
+function isLocalPreviewBridgeHost(hostname: string): boolean {
+  return hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "localhost";
+}
+
+function snapToStepGrid(value: number, min: number | undefined, max: number | undefined, step: number | undefined): number {
+  let clamped = value;
+  if (typeof min === "number") clamped = Math.max(min, clamped);
+  if (typeof max === "number") clamped = Math.min(max, clamped);
+  if (typeof step === "number" && Number.isFinite(step) && step > 0) {
+    const origin = typeof min === "number" ? min : 0;
+    const steps = Math.round((clamped - origin) / step);
+    clamped = Number((origin + steps * step).toFixed(6));
+    if (typeof min === "number") clamped = Math.max(min, clamped);
+    if (typeof max === "number") clamped = Math.min(max, clamped);
+  }
+  return clamped;
+}
+
+function sanitizeWhitelistedTuningPatch(
+  rawPatch: unknown,
+  specs: readonly TuningSpecLike[],
+): Partial<SkywardTuningValues> {
+  if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) return {};
+  const specByKey = new Map(specs.map((s) => [s.key, s]));
+  const out: Record<string, number | boolean> = {};
+  for (const [key, value] of Object.entries(rawPatch as Record<string, unknown>)) {
+    const spec = specByKey.get(key);
+    if (!spec) continue;
+    if (spec.type === "boolean") {
+      if (typeof value === "boolean") out[key] = value;
+    } else if (spec.type === "number" && typeof value === "number" && Number.isFinite(value)) {
+      out[key] = snapToStepGrid(value, spec.min, spec.max, spec.step);
+    }
+  }
+  return out as Partial<SkywardTuningValues>;
+}
+
+function hitTestProjectedObjects(objects: readonly ProjectedObject[], normX: number, normY: number): ProjectedObject | null {
+  if (!Number.isFinite(normX) || !Number.isFinite(normY)) return null;
+  if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return null;
+  const candidates: Array<{ obj: ProjectedObject; exact: boolean; area: number; distSq: number }> = [];
+  for (const obj of objects) {
+    const b = obj.screenBounds;
+    if (!b || b.w <= 0 || b.h <= 0) continue;
+    const exact = normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h;
+    const padded =
+      exact ||
+      (normX >= b.x - PICK_HIT_PADDING &&
+        normX <= b.x + b.w + PICK_HIT_PADDING &&
+        normY >= b.y - PICK_HIT_PADDING &&
+        normY <= b.y + b.h + PICK_HIT_PADDING);
+    if (!padded) continue;
+    const cx = b.x + b.w / 2;
+    const cy = b.y + b.h / 2;
+    candidates.push({ obj, exact, area: b.w * b.h, distSq: (normX - cx) ** 2 + (normY - cy) ** 2 });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.exact !== b.exact) return a.exact ? -1 : 1;
+    if (a.obj.kind === "player" && b.obj.kind !== "player") return -1;
+    if (b.obj.kind === "player" && a.obj.kind !== "player") return 1;
+    if (Math.abs(a.area - b.area) > 1e-6) return a.area - b.area;
+    return a.distSq - b.distSq;
+  });
+  return candidates[0]!.obj;
+}
+
+export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void {
+  if (typeof window === "undefined") return () => {};
+  const isFramed = Boolean(window.parent && window.parent !== window);
+  const query = new URLSearchParams(window.location.search);
+  if (!isFramed || !isLocalPreviewBridgeHost(window.location.hostname) || query.get("pm_bridge") !== "1") {
+    return () => {};
+  }
+
+  let disposed = false;
+  let activePort: MessagePort | null = null;
+  let projTimer: number | null = null;
+  let meta: BridgeHandshakeMeta | null = null;
+
+  const stopProjectionLoop = () => {
+    if (projTimer !== null) {
+      window.clearInterval(projTimer);
+      projTimer = null;
+    }
+  };
+
+  const pushProjection = () => {
+    if (!activePort || disposed) return;
+    if (deps.isReady && !deps.isReady()) return;
+    activePort.postMessage({
+      type: "pm:bridge:projection",
+      protocolVersion: 1,
+      phase: deps.sim.state.phase,
+      tick: deps.sim.state.tick,
+      seed: deps.sim.state.seed,
+      sceneId: deps.sim.state.sceneId,
+      tuningValues: { ...deps.sim.tuning },
+      objects: deps.projectObjects(),
+    });
+  };
+
+  const handlePortMessage = (ev: MessageEvent) => {
+    if (disposed || !activePort) return;
+    const msg = ev.data as Record<string, unknown> | null;
+    if (!msg || typeof msg !== "object" || msg.protocolVersion !== 1) return;
+
+    if (msg.type === "pm:bridge:tune") {
+      const sanitized = sanitizeWhitelistedTuningPatch(msg.patch, deps.specs);
+      if (Object.keys(sanitized).length > 0) {
+        deps.sim.applyTuningPatch(sanitized);
+      }
+      activePort.postMessage({
+        type: "pm:bridge:tune_ack",
+        protocolVersion: 1,
+        requestId: typeof msg.requestId === "string" ? msg.requestId : undefined,
+        applied: sanitized,
+        values: { ...deps.sim.tuning },
+      });
+      pushProjection();
+    } else if (msg.type === "pm:bridge:pick") {
+      const normX = typeof msg.normX === "number" ? msg.normX : Number.NaN;
+      const normY = typeof msg.normY === "number" ? msg.normY : Number.NaN;
+      const objects = deps.projectObjects();
+      const hit = deps.pickAtNormalized?.(normX, normY) ?? hitTestProjectedObjects(objects, normX, normY);
+      deps.setSelectedObjectId(hit?.objectId ?? null);
+      activePort.postMessage({
+        type: "pm:bridge:pick_result",
+        protocolVersion: 1,
+        requestId: typeof msg.requestId === "string" ? msg.requestId : undefined,
+        selected: hit,
+      });
+      pushProjection();
+    } else if (msg.type === "pm:bridge:select") {
+      const objectId = typeof msg.objectId === "string" && msg.objectId.trim() ? msg.objectId.trim() : null;
+      deps.setSelectedObjectId(objectId);
+      pushProjection();
+    } else if (msg.type === "pm:bridge:restart") {
+      deps.clearInputs();
+      const seed = typeof msg.seed === "number" && Number.isSafeInteger(msg.seed) ? msg.seed : undefined;
+      const autoPlay = typeof msg.autoPlay === "boolean" ? msg.autoPlay : true;
+      deps.restartRun(seed, autoPlay);
+      pushProjection();
+    } else if (msg.type === "pm:bridge:teardown") {
+      deps.clearInputs();
+      deps.suspendAudio();
+      deps.setSelectedObjectId(null);
+      stopProjectionLoop();
+      activePort.postMessage({ type: "pm:bridge:teardown_ack", protocolVersion: 1 });
+      activePort.close();
+      activePort = null;
+    }
+  };
+
+  const onWindowMessage = (ev: MessageEvent) => {
+    if (disposed || !meta || activePort) return;
+    const payload = ev.data as Record<string, unknown> | null;
+    if (
+      ev.source !== window.parent ||
+      meta.parentOrigin !== TRUSTED_WORKBENCH_ORIGIN ||
+      ev.origin !== meta.parentOrigin ||
+      ev.ports.length !== 1 ||
+      !payload ||
+      payload.type !== "pm:bridge:connect" ||
+      payload.protocolVersion !== 1 ||
+      payload.nonce !== meta.nonce
+    ) {
+      return;
+    }
+    const port = ev.ports[0]!;
+    activePort = port;
+    port.onmessage = handlePortMessage;
+    port.start();
+    port.postMessage({
+      type: "pm:bridge:ready",
+      protocolVersion: 1,
+      sceneId: deps.sim.state.sceneId,
+      seed: deps.sim.state.seed,
+      phase: deps.sim.state.phase,
+    });
+    pushProjection();
+    stopProjectionLoop();
+    projTimer = window.setInterval(pushProjection, PROJECTION_INTERVAL_MS);
+  };
+
+  window.addEventListener("message", onWindowMessage);
+
+  void (async () => {
+    try {
+      const res = await fetch("/__pm_bridge_nonce", { credentials: "omit", cache: "no-store" });
+      if (!res.ok || disposed) return;
+      const body = (await res.json()) as Partial<BridgeHandshakeMeta>;
+      if (
+        body.protocolVersion !== 1 ||
+        typeof body.nonce !== "string" ||
+        body.nonce.length < 16 ||
+        body.parentOrigin !== TRUSTED_WORKBENCH_ORIGIN
+      ) {
+        return;
+      }
+      meta = { protocolVersion: 1, nonce: body.nonce, parentOrigin: body.parentOrigin };
+      window.parent.postMessage({ type: "pm:bridge:available", protocolVersion: 1 }, meta.parentOrigin);
+    } catch {
+      // Dormant when nonce endpoint is absent
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    stopProjectionLoop();
+    window.removeEventListener("message", onWindowMessage);
+    if (activePort) {
+      activePort.close();
+      activePort = null;
+    }
+  };
+}

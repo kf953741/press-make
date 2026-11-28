@@ -59,6 +59,68 @@ export interface ManagedProjectSummary {
   skeletonId: string;
   workspaceDir: string;
   updatedAt: string;
+  previewRev?: number | null;
+  revisionCount?: number;
+  diskBytes?: number;
+  isExternal?: boolean;
+  missing?: boolean;
+  coverDataUrl?: string | null;
+}
+
+export interface CasStorageUsage {
+  totalBytes: number;
+  blobsBytes: number;
+  sourcesBytes: number;
+  artifactsBytes: number;
+  evidenceBytes: number;
+  candidatesBytes: number;
+  stagingBytes: number;
+  blobCount: number;
+  sourceSnapshotCount: number;
+  artifactCount: number;
+  evidenceCount: number;
+  reclaimableBytes: number;
+}
+
+export interface CasPruneResult {
+  freedBytes: number;
+  removedSources: number;
+  removedArtifacts: number;
+  removedEvidence: number;
+  removedCandidates: number;
+  removedBlobs: number;
+  usageAfter: CasStorageUsage;
+}
+
+export interface StudioEngineCatalogItem {
+  engineId: "phaser-2d" | "three-3d" | "godot-4";
+  displayName: string;
+  tagline: string;
+  defaultSkeletonId: string;
+  defaultProjectName: string;
+  requiresLocalRuntime: boolean;
+}
+
+export interface GodotEnvironmentStatus {
+  available: boolean;
+  found: boolean;
+  version?: string;
+  executablePath?: string;
+  problem: "too_old" | "mono" | "custom" | "unknown" | null;
+  webTemplatesInstalled: boolean;
+  templatesFolder?: string;
+  selfContained: boolean;
+  details?: string;
+  configuredPath: string;
+}
+
+export interface GodotTemplateInstallStatus {
+  state: "idle" | "running" | "done" | "failed" | "cancelled";
+  version?: string;
+  receivedBytes: number;
+  totalBytes: number;
+  currentFile?: string;
+  error?: string;
 }
 
 export interface PreviewSessionInfo {
@@ -211,6 +273,14 @@ export interface PressMakeDesktopBridge {
   getProjectState(): Promise<StudioProjectSnapshot>;
   createManagedProject(req?: {
     name?: string;
+    engineId?: "phaser-2d" | "three-3d" | "godot-4";
+    skeletonId?: string;
+    autoBootstrapV1?: boolean;
+  }): Promise<StudioProjectSnapshot>;
+  createProjectAtAuthorizedDir(req: {
+    targetDir: string;
+    name: string;
+    engineId?: "phaser-2d" | "three-3d" | "godot-4";
     skeletonId?: string;
     autoBootstrapV1?: boolean;
   }): Promise<StudioProjectSnapshot>;
@@ -326,6 +396,38 @@ export interface PressMakeDesktopBridge {
     artifactDigestLabel: string;
   }>;
   listManagedProjects(): Promise<ManagedProjectSummary[]>;
+  renameProject(req: {
+    projectId: string;
+    projectSessionId: string;
+    name: string;
+  }): Promise<StudioProjectSnapshot>;
+  deleteProject(req: {
+    workspaceDir: string;
+    projectId?: string;
+    mode?: "trash" | "remove_recent";
+  }): Promise<{ ok: boolean; mode: "trash" | "remove_recent"; closedActive: boolean }>;
+  revealProjectInFolder(req: { workspaceDir: string }): Promise<{ ok: boolean }>;
+  getProjectStorageStats(req: {
+    projectId: string;
+    projectSessionId: string;
+    keepRecentArtifacts?: number;
+  }): Promise<CasStorageUsage>;
+  pruneProjectCache(req: {
+    projectId: string;
+    projectSessionId: string;
+    keepRecentArtifacts?: number;
+  }): Promise<CasPruneResult>;
+  listEngineCatalog(): Promise<StudioEngineCatalogItem[]>;
+  probeGodotStatus(req?: { godotPath?: string }): Promise<GodotEnvironmentStatus>;
+  saveGodotPath(req: { godotPath: string }): Promise<GodotEnvironmentStatus>;
+  pickGodotExecutable(): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  installGodotWebTemplates(req?: { godotPath?: string }): Promise<GodotTemplateInstallStatus>;
+  getGodotTemplateInstallStatus(): Promise<GodotTemplateInstallStatus>;
+  cancelGodotTemplateInstall(): Promise<GodotTemplateInstallStatus>;
+  openProjectInGodot(req: {
+    projectId: string;
+    projectSessionId: string;
+  }): Promise<{ started: true; executablePath: string; pid?: number }>;
   setWindowTheme(req: { theme: WorkbenchTheme }): Promise<{ ok: boolean; theme: WorkbenchTheme }>;
   captureStageFrame(req: {
     rect: { x: number; y: number; width: number; height: number };

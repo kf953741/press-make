@@ -162,3 +162,61 @@ export function createStage1WorkspaceTools(workspaceDir: string): ToolDefinition
     getStageContextTool,
   ];
 }
+
+export interface GodotControlledToolsCallbacks {
+  probeStatus: () => Promise<unknown>;
+  runHeadless: (opts?: { quitAfterFrames?: number; timeoutMs?: number }) => Promise<unknown>;
+}
+
+/**
+ * Controlled in-process Godot 4 tools for Pi SDK (`godot-4` projects only).
+ * Avoids unrestricted shell access or external `npx` MCP servers while still allowing
+ * the model to probe Godot installation/templates and execute bounded headless checks.
+ */
+export function createGodotControlledTools(
+  callbacks: GodotControlledToolsCallbacks,
+): ToolDefinition<any, any, any>[] {
+  const godotStatusTool = defineTool({
+    name: "godot_status",
+    label: "Godot Environment Status",
+    description:
+      "Inspect installed Godot 4.3+ executable, version, diagnostics, and Web export template readiness.",
+    promptSnippet: "Inspect local Godot 4.3+ binary and Web export template readiness.",
+    parameters: Type.Object({}),
+    async execute() {
+      const status = await callbacks.probeStatus();
+      return textResult(JSON.stringify(status, null, 2), { ok: true });
+    },
+  });
+
+  const godotRunHeadlessTool = defineTool({
+    name: "godot_run_headless",
+    label: "Godot Headless Check",
+    description:
+      "Run the Godot 4 project in headless mode for a bounded number of frames to verify GDScript syntax, scenes, and runtime errors.",
+    promptSnippet:
+      "Run Godot 4 headless check (--headless --quit-after N) to catch GDScript/scene errors early.",
+    parameters: Type.Object({
+      quitAfterFrames: Type.Optional(
+        Type.Number({ description: "Frames to simulate before quitting (1..180, default 60)" }),
+      ),
+      timeoutMs: Type.Optional(
+        Type.Number({ description: "Timeout in milliseconds (1000..45000, default 20000)" }),
+      ),
+    }),
+    async execute(_id, params) {
+      const quitAfterFrames =
+        typeof params.quitAfterFrames === "number" && Number.isFinite(params.quitAfterFrames)
+          ? Math.max(1, Math.min(180, Math.round(params.quitAfterFrames)))
+          : 60;
+      const timeoutMs =
+        typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
+          ? Math.max(1_000, Math.min(45_000, Math.round(params.timeoutMs)))
+          : 20_000;
+      const result = await callbacks.runHeadless({ quitAfterFrames, timeoutMs });
+      return textResult(JSON.stringify(result, null, 2), { quitAfterFrames, timeoutMs });
+    },
+  });
+
+  return [godotStatusTool, godotRunHeadlessTool];
+}

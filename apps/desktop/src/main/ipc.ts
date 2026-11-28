@@ -1,6 +1,6 @@
-import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
+import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 import {
   assertLocalNonNetworkRoot,
@@ -15,15 +15,21 @@ import {
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   OpenProjectRequestSchema,
+  PruneProjectCacheRequestSchema,
+  RenameProjectRequestSchema,
+  STUDIO_ENGINE_CATALOG,
   SetProviderSecretRequestSchema,
   SubmitAgentTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   UpdateLockedRulesRequestSchema,
+  defaultSkeletonForEngine,
+  inferEngineIdForSkeleton,
   type PreviewSessionInfo,
   type SecretStore,
   type StudioProjectSnapshot,
@@ -32,7 +38,12 @@ import { AiSettingsSchema, ByokApiProtocolSchema, ByokPresetIdSchema } from "@pr
 import {
   CaptureStageFrameRequestSchema,
   CreateManagedProjectRequestSchema,
+  DeleteProjectRequestSchema,
   IPC_CHANNELS,
+  OpenProjectInGodotRequestSchema,
+  ProbeGodotRequestSchema,
+  RevealProjectInFolderRequestSchema,
+  SaveGodotPathRequestSchema,
   SetWindowThemeRequestSchema,
   StartDesktopPreviewRequestSchema,
   WORKBENCH_ORIGIN,
@@ -41,6 +52,8 @@ import {
   type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
 import type { DesktopAiRuntime } from "./ai-runtime.js";
+import type { DesktopGodotService } from "./godot-service.js";
+import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 const OptionalFileNameSchema = z.string().trim().min(1).max(120).optional();
@@ -141,6 +154,8 @@ export function registerDesktopIpc(params: {
   worker: StudioWorkerBridge;
   secretStore: SecretStore;
   aiRuntime?: DesktopAiRuntime;
+  godotService?: DesktopGodotService;
+  recentProjectsFilePath?: string;
   managedProjectsRoot: string;
   isPackaged: boolean;
   driveHelperPath?: string;
@@ -149,6 +164,13 @@ export function registerDesktopIpc(params: {
   const authorizedProjectDirs = new Set<string>();
   const authorizedImportFiles = new Set<string>();
   const authorizedExportPaths = new Set<string>();
+  const recentStore = new RecentProjectsStore(
+    params.recentProjectsFilePath ??
+      path.join(
+        typeof app.getPath === "function" ? app.getPath("userData") : path.dirname(params.managedProjectsRoot),
+        "recent-projects.json",
+      ),
+  );
   let activePreviewOrigin: string | null = null;
   let activeProject: StudioProjectSnapshot | null = null;
   let projectRequestSequence = 0;
@@ -198,6 +220,16 @@ export function registerDesktopIpc(params: {
       const snap = await load();
       authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
       activeProject = snap;
+      void recentStore
+        .record({
+          workspaceDir: snap.workspaceDir,
+          projectId: snap.project.projectId,
+          name: snap.project.name,
+          engineId: snap.project.engineId,
+          skeletonId: snap.project.skeletonId,
+          updatedAt: snap.pointers?.updatedAt ?? snap.project?.createdAt ?? new Date().toISOString(),
+        })
+        .catch(() => {});
       return snap;
     } catch (err) {
       const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
@@ -288,13 +320,19 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.createManagedProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
     const req = CreateManagedProjectRequestSchema.parse(rawReq ?? {});
     const canonicalManagedRoot = await getCanonicalManagedRoot();
+    const resolvedEngine = req.engineId ?? inferEngineIdForSkeleton(req.skeletonId);
+    const resolvedSkeleton =
+      req.engineId && req.skeletonId === "sunlit-cove" && req.engineId !== "phaser-2d"
+        ? defaultSkeletonForEngine(req.engineId)
+        : req.skeletonId;
     const stamp = Date.now().toString(36);
     const targetDir = path.join(canonicalManagedRoot, `${sanitizeSlug(req.name)}-${stamp}`);
     authorizedProjectDirs.add(await canonicalize(targetDir));
     return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
       name: req.name,
-      skeletonId: req.skeletonId,
+      engineId: resolvedEngine,
+      skeletonId: resolvedSkeleton,
       autoBootstrapV1: req.autoBootstrapV1,
     }));
   }));
@@ -327,8 +365,10 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.closeProject, () =>
     runLifecycleSerialized(async () => {
+      const closingDir = activeProject?.workspaceDir;
       activeProject = null;
       clearPreview();
+      if (closingDir) params.godotService?.stopEditorsForProject(closingDir);
       return params.worker.call("closeProject");
     }),
   );
@@ -483,39 +523,199 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {
     const canonicalRoot = await getCanonicalManagedRoot();
-    const out: ManagedProjectSummary[] = [];
-    const entries = await readdir(canonicalRoot, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const dir = path.join(canonicalRoot, entry.name);
-      const projJsonPath = path.join(dir, ".pressmake", "project.json");
-      try {
-        await assertNoSymlinkPath(projJsonPath, { leaf: "file" });
-        const st = await lstat(projJsonPath);
-        if (!st.isFile() || st.size > 256 * 1024) continue;
-        const parsed = JSON.parse(await readFile(projJsonPath, "utf8")) as {
-          projectId?: string;
-          name?: string;
-          engineId?: string;
-          skeletonId?: string;
-          updatedAt?: string;
-          createdAt?: string;
-        };
-        if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") continue;
-        out.push({
-          projectId: parsed.projectId,
-          name: parsed.name,
-          engineId: parsed.engineId ?? "phaser-2d",
-          skeletonId: parsed.skeletonId ?? "sunlit-cove",
-          workspaceDir: dir,
-          updatedAt: parsed.updatedAt ?? parsed.createdAt ?? new Date(st.mtimeMs).toISOString(),
-        });
-      } catch {
-        // Skip non-project or invalid directories
-      }
+    const { projects, validExternalDirs } = await listAllProjects({
+      canonicalManagedRoot: canonicalRoot,
+      recentStore,
+    });
+    for (const dir of validExternalDirs) {
+      authorizedProjectDirs.add(normalizePathKey(dir));
     }
-    out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
-    return out.slice(0, 24);
+    return projects;
+  });
+
+  handle(IPC_CHANNELS.renameProject, async (_ev, rawReq) => {
+    const req = RenameProjectRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const snap = await params.worker.call<StudioProjectSnapshot>("renameProject", {
+      ...req,
+      projectSessionId,
+    });
+    if (activeProject?.project.projectId === snap.project.projectId) {
+      activeProject = snap;
+    }
+    await recentStore
+      .record({
+        workspaceDir: snap.workspaceDir,
+        projectId: snap.project.projectId,
+        name: snap.project.name,
+        engineId: snap.project.engineId,
+        skeletonId: snap.project.skeletonId,
+        updatedAt: snap.pointers?.updatedAt ?? snap.project?.createdAt ?? new Date().toISOString(),
+      })
+      .catch(() => {});
+    return snap;
+  });
+
+  handle(IPC_CHANNELS.deleteProject, (_ev, rawReq) =>
+    runLifecycleSerialized(async () => {
+      const req = DeleteProjectRequestSchema.parse(rawReq);
+      if (req.mode === "remove_recent") {
+        await recentStore.remove(req.workspaceDir);
+        return { ok: true, mode: "remove_recent" as const, closedActive: false };
+      }
+
+      const canonicalManagedRoot = await getCanonicalManagedRoot();
+      const canonicalTarget = await canonicalize(req.workspaceDir);
+      if (canonicalTarget === canonicalManagedRoot) {
+        throw new Error("Refusing to delete the managed projects root directory");
+      }
+      const isManaged = isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget);
+      if (!isManaged && !authorizedProjectDirs.has(canonicalTarget)) {
+        throw new Error("Refusing to delete an unauthorized directory");
+      }
+
+      // Strictly require a valid `.pressmake/project.json` so non-project OS folders can NEVER be trashed!
+      const markerPath = path.join(canonicalTarget, ".pressmake", "project.json");
+      await assertNoSymlinkPath(markerPath, { leaf: "file" });
+      const markerStat = await lstat(markerPath);
+      if (!markerStat.isFile()) {
+        throw new Error("Target directory is not a Press Make project");
+      }
+
+      const isActive =
+        activeProject !== null &&
+        normalizePathKey(activeProject.workspaceDir) === canonicalTarget;
+      if (isActive) {
+        activeProject = null;
+        clearPreview();
+        params.godotService?.stopEditorsForProject(canonicalTarget);
+        await params.worker.call("closeProject").catch(() => {});
+      }
+
+      // Bounded retry for Windows SQLite WAL handle release right after closeProject()
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          await shell.trashItem(canonicalTarget);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 3) {
+            await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+          }
+        }
+      }
+      if (lastErr) {
+        throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+      }
+
+      authorizedProjectDirs.delete(canonicalTarget);
+      await recentStore.remove(canonicalTarget).catch(() => {});
+      return { ok: true, mode: "trash" as const, closedActive: isActive };
+    }),
+  );
+
+  handle(IPC_CHANNELS.revealProjectInFolder, async (_ev, rawReq) => {
+    const req = RevealProjectInFolderRequestSchema.parse(rawReq);
+    const canonicalManagedRoot = await getCanonicalManagedRoot();
+    const canonicalTarget = await canonicalize(req.workspaceDir);
+    if (
+      !isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget) &&
+      !authorizedProjectDirs.has(canonicalTarget)
+    ) {
+      throw new Error("Project directory is not authorized");
+    }
+    shell.showItemInFolder(canonicalTarget);
+    return { ok: true };
+  });
+
+  handle(IPC_CHANNELS.getProjectStorageStats, (_ev, rawReq) => {
+    const req = GetProjectStorageStatsRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("getProjectStorageStats", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.pruneProjectCache, (_ev, rawReq) => {
+    const req = PruneProjectCacheRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("pruneProjectCache", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.listEngineCatalog, () => [...STUDIO_ENGINE_CATALOG]);
+
+  handle(IPC_CHANNELS.probeGodotStatus, (_ev, rawReq) => {
+    if (!params.godotService) {
+      return {
+        available: false,
+        found: false,
+        problem: null,
+        webTemplatesInstalled: false,
+        selfContained: false,
+        configuredPath: "",
+        details: "Godot 服务未启用",
+      };
+    }
+    const parsed = ProbeGodotRequestSchema.parse(rawReq);
+    return params.godotService.probeStatus(parsed?.godotPath);
+  });
+
+  handle(IPC_CHANNELS.saveGodotPath, async (_ev, rawReq) => {
+    if (!params.godotService) throw new Error("Godot service is unavailable");
+    const req = SaveGodotPathRequestSchema.parse(rawReq);
+    const saved = await params.godotService.saveGodotPath(req.godotPath);
+    await params.worker.call("setGodotPath", { godotPath: saved });
+    return params.godotService.probeStatus(saved);
+  });
+
+  handle(IPC_CHANNELS.pickGodotExecutable, async () => {
+    const filters =
+      process.platform === "win32"
+        ? [{ name: "Godot Executable", extensions: ["exe"] }]
+        : process.platform === "darwin"
+          ? [{ name: "Godot App or Binary", extensions: ["app"] }]
+          : [];
+    const result = await dialog.showOpenDialog(params.mainWindow, {
+      title: "选择本机 Godot 4.3+ 可执行文件",
+      properties: ["openFile"],
+      ...(filters.length > 0 ? { filters } : {}),
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true as const };
+    }
+    let chosen = result.filePaths[0]!;
+    if (process.platform === "darwin" && chosen.endsWith(".app")) {
+      chosen = path.join(chosen, "Contents", "MacOS", "Godot");
+    }
+    return { canceled: false as const, path: chosen };
+  });
+
+  handle(IPC_CHANNELS.installGodotWebTemplates, (_ev, rawReq) => {
+    if (!params.godotService) throw new Error("Godot service is unavailable");
+    const parsed = ProbeGodotRequestSchema.parse(rawReq);
+    return params.godotService.startWebTemplatesInstall(parsed?.godotPath);
+  });
+
+  handle(IPC_CHANNELS.getGodotTemplateInstallStatus, () => {
+    if (!params.godotService) {
+      return { state: "idle", receivedBytes: 0, totalBytes: 0 };
+    }
+    return params.godotService.getInstallStatus();
+  });
+
+  handle(IPC_CHANNELS.cancelGodotTemplateInstall, () => {
+    if (!params.godotService) {
+      return { state: "idle", receivedBytes: 0, totalBytes: 0 };
+    }
+    return params.godotService.cancelInstall();
+  });
+
+  handle(IPC_CHANNELS.openProjectInGodot, async (_ev, rawReq) => {
+    if (!params.godotService) throw new Error("Godot service is unavailable");
+    const req = OpenProjectInGodotRequestSchema.parse(rawReq);
+    currentSessionFor(req);
+    if (!activeProject) throw new Error("No active project");
+    return params.godotService.openProjectInEditor(activeProject.workspaceDir);
   });
 
   handle(IPC_CHANNELS.setWindowTheme, (_ev, rawReq) => {

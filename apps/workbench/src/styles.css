@@ -1648,3 +1648,412 @@ body {
   padding: 12px 18px;
   border-top: 1px solid var(--pm-line);
 }
+
+.hidden {
+  display: none !important;
+}
+
+.rail-hub-btn {
+  margin-bottom: 4px;
+}
+
+.modal-card-wide {
+  width: min(880px, 94vw);
+  max-height: min(700px, 88vh);
+}
+
+/* Bridge CAS Storage Cleanup */
+.bridge-cas-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pm-line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bridge-cas-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pm-text);
+}
+
+/* Welcome Compact Recent Projects */
+.welcome-recents {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--pm-line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.welcome-recents-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--pm-text-3);
+}
+
+.welcome-recents-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.welcome-recent-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-bg);
+  color: var(--pm-text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.welcome-recent-item:hover {
+  border-color: var(--pm-line-strong);
+  background: var(--pm-bubble);
+}
+
+.welcome-recent-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.welcome-recent-name {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.welcome-recent-sub {
+  font-size: 10px;
+  color: var(--pm-text-3);
+}
+
+/* Projects Hub */
+.hub-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--pm-line);
+  flex-wrap: wrap;
+}
+
+.hub-search {
+  flex: 1 1 200px;
+}
+
+.hub-filter-pills {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.filter-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line);
+  background: transparent;
+  color: var(--pm-text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.filter-pill.active {
+  background: var(--pm-text);
+  color: var(--pm-bg);
+  border-color: var(--pm-text);
+  font-weight: 600;
+}
+
+.hub-sort {
+  width: 112px;
+  height: 28px;
+}
+
+.hub-body {
+  min-height: 280px;
+}
+
+.hub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 12px;
+}
+
+.hub-empty {
+  grid-column: 1 / -1;
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--pm-text-3);
+  font-size: 12px;
+}
+
+.proj-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 11px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-bg);
+  overflow: hidden;
+  transition: border-color 140ms ease;
+}
+
+.proj-card.active {
+  border-color: var(--pm-accent, #f0ac00);
+}
+
+.proj-card:hover {
+  border-color: var(--pm-line-strong);
+}
+
+.proj-cover {
+  position: relative;
+  height: 104px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 8px 10px;
+  background: linear-gradient(135deg, #1b3453 0%, #172033 100%);
+  overflow: hidden;
+}
+
+.proj-cover[data-engine="three-3d"] {
+  background: linear-gradient(135deg, #183a56 0%, #2a2448 100%);
+}
+
+.proj-cover[data-engine="godot-4"] {
+  background: linear-gradient(135deg, #1b2848 0%, #3a2335 100%);
+}
+
+.proj-cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.85;
+}
+
+.proj-cover-badges {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  justify-content: space-between;
+}
+
+.proj-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(14, 16, 22, 0.78);
+  color: #f3f4f6;
+  backdrop-filter: blur(4px);
+}
+
+.proj-badge.active {
+  background: rgba(240, 172, 0, 0.92);
+  color: #14151a;
+}
+
+.proj-badge.warn {
+  background: rgba(225, 75, 92, 0.9);
+  color: #fff;
+}
+
+.proj-card-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+}
+
+.proj-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pm-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.proj-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--pm-text-3);
+  gap: 8px;
+}
+
+.proj-card-path {
+  font-size: 10px;
+  color: var(--pm-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.proj-rename-row,
+.proj-delete-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.proj-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--pm-line);
+}
+
+.proj-card-actions button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.danger-btn {
+  border: 1px solid rgba(225, 75, 92, 0.45);
+  background: transparent;
+  color: #e45d6d;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.danger-btn:hover {
+  background: rgba(225, 75, 92, 0.14);
+}
+
+/* New Project Modal Engine Cards */
+.engine-card-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.engine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-bg);
+  color: var(--pm-text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.engine-card:hover {
+  border-color: var(--pm-line-strong);
+}
+
+.engine-card.selected {
+  border-color: var(--pm-accent, #f0ac00);
+  background: var(--pm-bubble);
+}
+
+.engine-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.engine-card-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.engine-card-desc {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--pm-text-3);
+}
+
+.location-choice {
+  display: flex;
+  gap: 16px;
+  margin: 4px 0;
+}
+
+/* Godot Stage Setup Overlay & Progress Bar */
+.godot-stage-banner {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(14, 16, 22, 0.82);
+  backdrop-filter: blur(6px);
+}
+
+.godot-stage-card {
+  width: min(480px, 92%);
+  padding: 20px;
+  border-radius: 14px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-popover-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.godot-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--pm-line);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--pm-accent, #f0ac00);
+  border-radius: 999px;
+  transition: width 180ms ease;
+}

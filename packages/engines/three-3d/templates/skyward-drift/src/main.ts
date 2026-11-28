@@ -1,0 +1,285 @@
+import assetsManifest from "./assets.manifest.json";
+import configFile from "./config.json";
+import { SkywardAudio } from "./game/audio.js";
+import { initDormantPreviewBridge, type TuningSpecLike } from "./game/previewBridge.js";
+import { SkywardDriftSim, type SimEvent, type SimInput, type SkywardTuningValues } from "./game/sim.js";
+import { SkywardThreeScene } from "./game/threeScene.js";
+
+const initialValues = configFile.values as SkywardTuningValues;
+const params = new URLSearchParams(window.location.search);
+
+const rawSeed = params.get("seed");
+const parsedSeed =
+  rawSeed !== null && /^-?\d+$/.test(rawSeed.trim()) ? Number.parseInt(rawSeed.trim(), 10) : 42;
+const initialSeed = Number.isSafeInteger(parsedSeed) ? parsedSeed : 42;
+
+const requestedScene = params.get("scene");
+if (requestedScene !== null && requestedScene !== "sky-archipelago") {
+  throw new Error(`Unknown Skyward Drift scene "${requestedScene}" (expected "sky-archipelago")`);
+}
+
+const heroGliderSlot = assetsManifest.slots.find((s) => s.slotId === "hero-glider");
+const backdropSlot = assetsManifest.slots.find((s) => s.slotId === "title-backdrop");
+
+const sim = new SkywardDriftSim(initialValues, initialSeed);
+const audio = new SkywardAudio();
+const input: SimInput = { left: false, right: false, boost: false };
+
+const shellEl = document.getElementById("game-shell")!;
+const menuEl = document.getElementById("overlay-menu")!;
+const hudEl = document.getElementById("hud")!;
+const upgradeEl = document.getElementById("overlay-upgrade")!;
+const upgradeListEl = document.getElementById("upgrade-list")!;
+const endEl = document.getElementById("overlay-end")!;
+const touchEl = document.getElementById("touch-controls")!;
+
+const ringsEl = document.getElementById("hud-rings")!;
+const scoreEl = document.getElementById("hud-score")!;
+const hullEl = document.getElementById("hud-hull")!;
+const boostFillEl = document.getElementById("hud-boost-fill")!;
+const toastEl = document.getElementById("hud-toast")!;
+const endEyebrowEl = document.getElementById("end-eyebrow")!;
+const endTitleEl = document.getElementById("end-title")!;
+const endStatsEl = document.getElementById("end-stats")!;
+
+let toastTimer: number | undefined;
+function showToast(msg: string): void {
+  toastEl.textContent = msg;
+  toastEl.hidden = false;
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl.hidden = true;
+  }, 1400);
+}
+
+function syncUI(): void {
+  const s = sim.state;
+  shellEl.setAttribute("data-phase", s.phase);
+  menuEl.hidden = s.phase !== "menu";
+  hudEl.hidden = s.phase === "menu";
+  upgradeEl.hidden = s.phase !== "upgrade";
+  endEl.hidden = s.phase !== "cleared" && s.phase !== "failed";
+
+  const showTouch =
+    s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0);
+  touchEl.hidden = !showTouch;
+
+  ringsEl.textContent = `${s.passedRingIds.length} / ${sim.rings.length}`;
+  scoreEl.textContent = String(s.score);
+  hullEl.textContent = "♥".repeat(s.hull) + "♡".repeat(Math.max(0, s.maxHull - s.hull));
+  boostFillEl.style.width = `${Math.round(s.boostCharge * 100)}%`;
+
+  if (s.phase === "cleared") {
+    endEyebrowEl.textContent = "SANCTUARY REACHED";
+    endTitleEl.textContent = "抵达云端圣殿";
+    endStatsEl.textContent = `最终得分 ${s.score} · 穿过 ${s.passedRingIds.length}/${sim.rings.length} 气流环 · 剩余翼面 ${s.hull}/${s.maxHull}`;
+  } else if (s.phase === "failed") {
+    endEyebrowEl.textContent = "WING DAMAGED";
+    endTitleEl.textContent = "翼面受损迫降";
+    endStatsEl.textContent = `本局得分 ${s.score} · 穿过 ${s.passedRingIds.length}/${sim.rings.length} 气流环，调整航线再飞一局！`;
+  }
+}
+
+function renderUpgradeChoices(): void {
+  upgradeListEl.innerHTML = "";
+  for (const up of sim.upgrades) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "upgrade-btn";
+    btn.dataset.upgradeId = up.id;
+    btn.innerHTML = `<strong>${up.title}</strong><span>${up.desc}</span>`;
+    btn.addEventListener("click", () => {
+      audio.unlock();
+      handleEvents(sim.selectUpgrade(up.id));
+    });
+    upgradeListEl.appendChild(btn);
+  }
+}
+
+function handleEvents(events: SimEvent[]): void {
+  for (const ev of events) {
+    audio.playEvent(ev);
+    if (ev.message && ev.event !== "game_start") showToast(ev.message);
+    if (ev.event === "upgrade_offered") renderUpgradeChoices();
+  }
+  syncUI();
+}
+
+if (backdropSlot) {
+  menuEl.style.backgroundImage = `linear-gradient(90deg, rgba(15, 23, 42, 0.8), rgba(15, 23, 42, 0.2)), url("./${backdropSlot.adoptedPath}")`;
+  menuEl.style.backgroundSize = "cover";
+  menuEl.style.backgroundPosition = "center";
+}
+
+const threeScene = new SkywardThreeScene(
+  document.getElementById("three-root")!,
+  sim,
+  () => input,
+  handleEvents,
+  heroGliderSlot ? `./${heroGliderSlot.adoptedPath}` : undefined,
+);
+
+function hudRaf(): void {
+  if (sim.state.phase === "playing") syncUI();
+  window.requestAnimationFrame(hudRaf);
+}
+window.requestAnimationFrame(hudRaf);
+
+document.getElementById("btn-start")!.addEventListener("click", (e) => {
+  (e.currentTarget as HTMLElement | null)?.blur();
+  audio.unlock();
+  handleEvents(sim.start());
+});
+
+const doRestart = () => {
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  audio.unlock();
+  input.left = false;
+  input.right = false;
+  input.boost = false;
+  handleEvents(sim.restart(sim.state.seed, true));
+};
+document.getElementById("btn-restart")!.addEventListener("click", doRestart);
+document.getElementById("btn-hud-restart")!.addEventListener("click", doRestart);
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "ArrowLeft" || e.code === "KeyA") {
+    e.preventDefault();
+    input.left = true;
+  }
+  if (e.code === "ArrowRight" || e.code === "KeyD") {
+    e.preventDefault();
+    input.right = true;
+  }
+  if (e.code === "Space" || e.code === "ShiftLeft") {
+    e.preventDefault();
+    input.boost = true;
+    if (sim.state.phase === "menu") {
+      audio.unlock();
+      handleEvents(sim.start());
+    }
+  }
+  if (e.code === "KeyR" && sim.state.phase !== "menu") doRestart();
+  if (sim.state.phase === "upgrade") {
+    if (e.key === "1" && sim.upgrades[0]) handleEvents(sim.selectUpgrade(sim.upgrades[0].id));
+    if (e.key === "2" && sim.upgrades[1]) handleEvents(sim.selectUpgrade(sim.upgrades[1].id));
+  }
+});
+
+window.addEventListener("keyup", (e) => {
+  if (e.code === "ArrowLeft" || e.code === "KeyA") input.left = false;
+  if (e.code === "ArrowRight" || e.code === "KeyD") input.right = false;
+  if (e.code === "Space" || e.code === "ShiftLeft") input.boost = false;
+});
+
+function bindTouch(id: string, key: keyof SimInput): void {
+  const el = document.getElementById(id)!;
+  const on = (e: Event) => {
+    if (e.cancelable) e.preventDefault();
+    audio.unlock();
+    input[key] = true;
+  };
+  const off = (e: Event) => {
+    if (e.cancelable) e.preventDefault();
+    input[key] = false;
+  };
+  el.addEventListener("pointerdown", on);
+  el.addEventListener("pointerup", off);
+  el.addEventListener("pointercancel", off);
+  el.addEventListener("pointerleave", off);
+  el.addEventListener("touchstart", on, { passive: false });
+  el.addEventListener("touchend", off, { passive: false });
+  el.addEventListener("touchcancel", off, { passive: false });
+}
+bindTouch("touch-left", "left");
+bindTouch("touch-right", "right");
+bindTouch("touch-boost", "boost");
+
+window.addEventListener("blur", () => {
+  input.left = false;
+  input.right = false;
+  input.boost = false;
+});
+window.addEventListener("resize", () => syncUI());
+syncUI();
+
+initDormantPreviewBridge({
+  sim,
+  specs: configFile.specs as readonly TuningSpecLike[],
+  isReady: () => threeScene.isSceneReady(),
+  projectObjects: () => threeScene.projectObjects(),
+  pickAtNormalized: (nx, ny) => threeScene.pickAtNormalized(nx, ny),
+  setSelectedObjectId: (objectId) => threeScene.setSelectedObjectId(objectId),
+  clearInputs: () => {
+    input.left = false;
+    input.right = false;
+    input.boost = false;
+  },
+  suspendAudio: () => audio.suspendAll(),
+  restartRun: (seed, autoPlay = true) => handleEvents(sim.restart(seed ?? sim.state.seed, autoPlay)),
+});
+
+declare global {
+  interface Window {
+    __PRESSMAKE__?: {
+      schemaVersion: 1;
+      getSnapshot(): unknown;
+      reset(seed?: number): void;
+      step(ticks: number, simInput?: Partial<SimInput>): void;
+      applyConfigPatch(patch: Partial<SkywardTuningValues>): void;
+    };
+  }
+}
+
+window.__PRESSMAKE__ = {
+  schemaVersion: 1,
+  getSnapshot() {
+    const s = sim.state;
+    return {
+      schemaVersion: 1,
+      phase: s.phase,
+      sceneId: s.sceneId,
+      tick: s.tick,
+      seed: s.seed,
+      metrics: {
+        score: s.score,
+        combo: s.combo,
+        ringsPassed: s.passedRingIds.length,
+        totalRings: sim.rings.length,
+        hull: s.hull,
+        maxHull: s.maxHull,
+        // Scale meters -> pixel-equivalent coordinates so playtest differential sees crisp movement deltas
+        playerX: Math.round(s.player.x * 20 * 10) / 10,
+        playerY: Math.round(-s.player.z * 10 * 10) / 10,
+        playerZ: Math.round(s.player.z * 10) / 10,
+        upgradeCount: s.activeUpgradeIds.length,
+        boostCharge: Math.round(s.boostCharge * 100) / 100,
+        heroAssetHash: heroGliderSlot?.adoptedHash ?? "",
+        backdropAssetHash: backdropSlot?.adoptedHash ?? "",
+        heroTextureLoaded: threeScene.isHeroTextureLoaded(),
+        rendererType: threeScene.getRendererType(),
+      },
+      recentEvents: [...s.recentEvents],
+      objects: threeScene.projectObjects(),
+    };
+  },
+  reset(seed?: number) {
+    handleEvents(sim.restart(seed ?? initialSeed, false));
+  },
+  step(ticks: number, simInput?: Partial<SimInput>) {
+    const merged: SimInput = {
+      left: simInput?.left ?? input.left,
+      right: simInput?.right ?? input.right,
+      boost: simInput?.boost ?? input.boost,
+    };
+    const count = Math.max(0, Math.min(600, Math.floor(ticks)));
+    for (let i = 0; i < count; i++) {
+      const evs = sim.step(merged);
+      if (evs.length) handleEvents(evs);
+    }
+    syncUI();
+  },
+  applyConfigPatch(patch: Partial<SkywardTuningValues>) {
+    sim.applyTuningPatch(patch);
+  },
+};

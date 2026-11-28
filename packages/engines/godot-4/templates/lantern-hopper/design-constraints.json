@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Lantern Hopper",
+  "engineId": "godot-4",
+  "coreFantasy": "Hop across moonlit rooftops collecting glowing festival lanterns in a snappy Godot 4 platformer.",
+  "coreLoop": "Run and leap across rooftops -> collect glowing lanterns -> tune jump/gravity feel in real time -> export single-threaded HTML5 or open in native Godot 4",
+  "keyChoices": [
+    "High arc jump vs fast low-gravity rooftop glide"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-godot-compatibility-web",
+      "statement": "Keep GL Compatibility renderer and variant/thread_support=false so Web export runs smoothly inside Press Make and itch.io.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#17243D", "#293D57", "#FFD447", "#F26B57", "#FFF5D1"],
+    "camera": "Crisp 1280x720 2D stage with canvas_items stretch",
+    "readabilityHierarchy": ["Hero lantern character", "Floating gold lanterns", "Rooftop deck & sky"],
+    "uiSafeZones": "Keep center play area clear.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Cozy festival chimes",
+    "eventCues": ["objective_hit", "run_clear"]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

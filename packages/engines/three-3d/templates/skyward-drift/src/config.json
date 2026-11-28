@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "turnRate",
+      "label": "翼面转向灵敏度",
+      "type": "number",
+      "unit": "m/s",
+      "min": 8,
+      "max": 28,
+      "step": 1,
+      "defaultValue": 16,
+      "category": "feel"
+    },
+    {
+      "key": "glideSpeed",
+      "label": "巡航滑翔速度",
+      "type": "number",
+      "unit": "m/s",
+      "min": 18,
+      "max": 48,
+      "step": 2,
+      "defaultValue": 30,
+      "category": "feel"
+    },
+    {
+      "key": "boostMultiplier",
+      "label": "气流冲刺倍率",
+      "type": "number",
+      "unit": "x",
+      "min": 1.25,
+      "max": 2.2,
+      "step": 0.05,
+      "defaultValue": 1.65,
+      "category": "feel"
+    },
+    {
+      "key": "cameraTilt",
+      "label": "镜头随动倾角",
+      "type": "number",
+      "unit": "rad",
+      "min": 0,
+      "max": 0.35,
+      "step": 0.05,
+      "defaultValue": 0.15,
+      "category": "feel"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头晃动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "turnRate": 16,
+    "glideSpeed": 30,
+    "boostMultiplier": 1.65,
+    "cameraTilt": 0.15,
+    "reducedMotion": false
+  }
+}

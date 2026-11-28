@@ -1,0 +1,60 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Three3DEngineAdapter } from "./index.js";
+
+describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Three.js build & sim propagation", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "pressmake-three-3d-test-"));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("scaffolds Skyward Drift 3D, builds sealed Three.js bundle, rejects node:* and unknown packages", async () => {
+    const engine = new Three3DEngineAdapter();
+    const env = await engine.detectEnvironment();
+    expect(env.available).toBe(true);
+
+    const ws = path.join(root, "skyward-proj");
+    await engine.scaffold(ws, "skyward-drift", "My Skyward 3D");
+    const dc = JSON.parse(await readFile(path.join(ws, "design-constraints.json"), "utf8"));
+    expect(dc.gameTitle).toBe("My Skyward 3D");
+    expect(dc.engineId).toBe("three-3d");
+
+    const val = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(val.ok, JSON.stringify(val.issues)).toBe(true);
+
+    const out1 = path.join(root, "out-1");
+    const built1 = await engine.build(ws, out1, { timeoutMs: 30_000 });
+    expect(built1.manifest.engineId).toBe("three-3d");
+    expect(built1.manifest.files.some((f) => f.path === "index.html")).toBe(true);
+    expect(built1.manifest.files.some((f) => f.path === "assets/main.js")).toBe(true);
+    expect(built1.manifest.files.some((f) => f.path === "assets/hero-glider.png")).toBe(true);
+
+    // Mutating sim.ts MUST propagate into built artifact digest!
+    const simPath = path.join(ws, "src", "game", "sim.ts");
+    const origSim = await readFile(simPath, "utf8");
+    await writeFile(simPath, origSim.replace("const COURSE_LENGTH = 260;", "const COURSE_LENGTH = 300;"), "utf8");
+    const out2 = path.join(root, "out-2");
+    const built2 = await engine.build(ws, out2, { timeoutMs: 30_000 });
+    expect(built2.artifactDigestHex).not.toBe(built1.artifactDigestHex);
+
+    // Disallowed bare package / node:* imports MUST fail validation!
+    const mainPath = path.join(ws, "src", "main.ts");
+    const origMain = await readFile(mainPath, "utf8");
+    await writeFile(mainPath, `import fs from "node:fs"; console.log(fs);\n${origMain}`, "utf8");
+    const badNode = await engine.validate(ws, { timeoutMs: 15_000 });
+    expect(badNode.ok).toBe(false);
+    expect(badNode.issues.some((i) => /Forbidden absolute or node:\*/i.test(i.message))).toBe(true);
+
+    await writeFile(mainPath, `import lodash from "lodash"; console.log(lodash);\n${origMain}`, "utf8");
+    const badPkg = await engine.validate(ws, { timeoutMs: 15_000 });
+    expect(badPkg.ok).toBe(false);
+    expect(badPkg.issues.some((i) => /Disallowed package import/i.test(i.message))).toBe(true);
+  });
+});

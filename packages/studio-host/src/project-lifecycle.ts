@@ -25,10 +25,43 @@ import {
   isProcessAlive,
   type PlaytestExecutor,
 } from "@pressmake/core";
+import { Godot4EngineAdapter } from "@pressmake/engine-godot-4";
 import { Phaser2DEngineAdapter, type Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
+import {
+  STUDIO_ENGINE_CATALOG,
+  defaultSkeletonForEngine,
+  inferEngineIdForSkeleton,
+  type StudioEngineCatalogItem,
+  type StudioEnginesOptions,
+} from "./engine-catalog.js";
+
+export {
+  STUDIO_ENGINE_CATALOG,
+  defaultSkeletonForEngine,
+  inferEngineIdForSkeleton,
+  type StudioEngineCatalogItem,
+  type StudioEnginesOptions,
+};
 
 export const META_DIR_NAME = ".pressmake";
 export const PROJECT_JSON = "project.json";
+
+export function createStudioEngineAdapter(
+  engineId: string,
+  opts?: { engineOptions?: Phaser2DEngineOptions; enginesOptions?: StudioEnginesOptions },
+): EngineAdapter {
+  if (engineId === "three-3d") {
+    return new Three3DEngineAdapter(opts?.enginesOptions?.three);
+  }
+  if (engineId === "godot-4") {
+    return new Godot4EngineAdapter(opts?.enginesOptions?.godot);
+  }
+  if (engineId === "phaser-2d") {
+    return new Phaser2DEngineAdapter(opts?.enginesOptions?.phaser ?? opts?.engineOptions);
+  }
+  throw new Error(`Unsupported Press Make engine "${engineId}"`);
+}
 
 const ProjectMetaFileSchema = z
   .object({
@@ -91,8 +124,10 @@ export function createDeterministicStudioSession(initial?: SessionSnapshot): Cod
 export interface InitStudioProjectParams {
   targetDir: string;
   name: string;
+  engineId?: string;
   skeletonId?: string;
   engineOptions?: Phaser2DEngineOptions;
+  enginesOptions?: StudioEnginesOptions;
   playtestSuiteVersion: string;
   driveHelperPath?: string;
 }
@@ -156,7 +191,12 @@ export async function initStudioProject(
     throw err;
   }
 
-  const engine = new Phaser2DEngineAdapter(params.engineOptions);
+  const resolvedEngineId = params.engineId ?? inferEngineIdForSkeleton(params.skeletonId);
+  const resolvedSkeletonId = params.skeletonId ?? defaultSkeletonForEngine(resolvedEngineId);
+  const engine = createStudioEngineAdapter(resolvedEngineId, {
+    ...(params.engineOptions ? { engineOptions: params.engineOptions } : {}),
+    ...(params.enginesOptions ? { enginesOptions: params.enginesOptions } : {}),
+  });
   const createdFiles: string[] = [];
   const createdDirs: string[] = [];
   const scaffoldTmp = path.join(metaDir, ".scaffold-tmp");
@@ -198,7 +238,7 @@ export async function initStudioProject(
     }
 
     await mkdir(scaffoldTmp, { recursive: false });
-    await engine.scaffold(scaffoldTmp, params.skeletonId ?? "sunlit-cove", params.name);
+    await engine.scaffold(scaffoldTmp, resolvedSkeletonId, params.name);
 
     const prePromoteEntries = (await readdir(workspaceDir)).filter(
       (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
@@ -216,7 +256,7 @@ export async function initStudioProject(
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,
       engineId: engine.id,
-      skeletonId: params.skeletonId ?? "sunlit-cove",
+      skeletonId: resolvedSkeletonId,
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };
@@ -294,6 +334,7 @@ export async function openStudioProject(params: {
   projectDir: string;
   playtest: PlaytestExecutor;
   engineOptions?: Phaser2DEngineOptions;
+  enginesOptions?: StudioEnginesOptions;
   driveHelperPath?: string;
 }): Promise<OpenedStudioProject> {
   const workspaceDir = await assertLocalNonNetworkRootAsync(params.projectDir, {
@@ -314,7 +355,10 @@ export async function openStudioProject(params: {
     const store = new LocalCasStore(path.join(metaDir, "cas"));
     await store.init();
 
-    const engine = new Phaser2DEngineAdapter(params.engineOptions);
+    const engine = createStudioEngineAdapter(project.engineId, {
+      ...(params.engineOptions ? { engineOptions: params.engineOptions } : {}),
+      ...(params.enginesOptions ? { enginesOptions: params.enginesOptions } : {}),
+    });
 
     let busyByOtherProcess = false;
     const syncBefore = ledger.getProjectSyncState(project.projectId);
@@ -363,7 +407,9 @@ export async function openStudioProject(params: {
       } else {
         try {
           await store.verifySealedSource(rev.sourceRev);
-          await store.verifySealedArtifact(rev.artifactDigestHex);
+          if (await store.hasSealedArtifact(rev.artifactDigestHex)) {
+            await store.verifySealedArtifact(rev.artifactDigestHex);
+          }
         } catch (err) {
           needsRepair = true;
           repairReason = `Committed revision v${rev.revision} CAS object missing or corrupted: ${err instanceof Error ? err.message : String(err)}`;

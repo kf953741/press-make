@@ -11,7 +11,7 @@
       <!-- Top Frameless Title Bar -->
       <header class="titlebar">
         <div class="tb-left">
-          <button class="proj-trigger" id="btn-open-project-top" title="打开已有 Press Make 项目文件夹">
+          <button class="proj-trigger" id="btn-open-project-top" title="管理与切换全部项目">
             <span id="top-project-name">Press Make</span>
             <span class="proj-engine" id="top-project-engine">Phaser 2D</span>
           </button>
@@ -56,8 +56,16 @@
                 <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
               </g>
             </svg>
+            <button class="rail-icon rail-hub-btn" id="btn-rail-hub" title="全部项目（预览、新建、重命名、删除）">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="2" width="5" height="5" rx="1.2" />
+                <rect x="9" y="2" width="5" height="5" rx="1.2" />
+                <rect x="2" y="9" width="5" height="5" rx="1.2" />
+                <rect x="9" y="9" width="5" height="5" rx="1.2" />
+              </svg>
+            </button>
             <div class="rail-projects" id="rail-projects"></div>
-            <button class="rail-add" id="btn-rail-new" title="新建示例游戏项目">+</button>
+            <button class="rail-add" id="btn-rail-new" title="新建游戏项目（Phaser 2D / Three.js 3D / Godot 4）">+</button>
           </div>
 
           <div class="rail-bottom">
@@ -152,6 +160,12 @@
             </div>
 
             <div class="stage-icons">
+              <button class="quiet-btn hidden" id="btn-open-in-godot" title="在本地 Godot 4 编辑器中打开当前项目">
+                Godot 编辑
+              </button>
+              <button class="quiet-btn hidden" id="btn-godot-setup" title="查看本机 Godot 4 状态与 17MB Web 模板">
+                Godot 环境
+              </button>
               <button class="quiet-btn" id="btn-ab-toggle" title="同起点对比两个版本" disabled>对比</button>
               <button class="icon-btn" id="btn-aspect-toggle" title="切换桌面 16:9 / 手机 9:16 视口">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
@@ -208,17 +222,50 @@
                 </div>
               </div>
 
+              <div class="godot-stage-banner hidden" id="godot-stage-banner">
+                <div class="godot-stage-card">
+                  <div class="godot-stage-head">
+                    <strong id="godot-stage-title">正在准备 Godot 4 运行环境</strong>
+                    <span class="secret-badge" id="godot-stage-badge">Godot 4</span>
+                  </div>
+                  <p id="godot-stage-desc" class="agent-muted">
+                    Press Make 复用你本机已安装的 Godot 4.3+，并按需下载约 17 MB 的 Web 导出模板。
+                  </p>
+                  <div class="progress-wrap hidden" id="godot-stage-progress-wrap">
+                    <div class="progress-track">
+                      <div class="progress-fill" id="godot-stage-progress-fill" style="width:0%"></div>
+                    </div>
+                    <span class="agent-muted" id="godot-stage-progress-text">正在下载…</span>
+                  </div>
+                  <div class="welcome-actions">
+                    <button class="primary-btn" id="btn-godot-stage-install" type="button">一键下载 Web 模板（约 17 MB）</button>
+                    <button class="outline-btn hidden" id="btn-godot-stage-cancel" type="button">取消下载</button>
+                    <button class="outline-btn" id="btn-godot-stage-rebuild" type="button">构建并试玩 v1</button>
+                    <button class="outline-btn" id="btn-godot-stage-config" type="button">配置 Godot 路径</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="welcome-overlay" id="welcome-overlay">
                 <div class="welcome-card">
                   <h2>Press Make · 开始你的游戏</h2>
                   <p>
-                    无需云端部署，立即在本地开玩示例游戏。拖动滑条实时调手感，或连接本机 Codex / 自带 API Key，
-                    用自然语言改玩法、一键生成素材，每次更新都会自动试玩检查并支持一键撤销。
+                    本地优先、零云端算力的多引擎 AI 游戏工作室：支持 Phaser 2D、Three.js 3D 与 Godot 4。
+                    拖动滑条实时调手感，或连接本机 Codex / 自带 API Key 自然语言改玩法，每次更新自动试玩验收并可一键撤销。
                   </p>
                   <div class="welcome-actions">
                     <button class="primary-btn" id="btn-welcome-start" type="button">立即开玩（免 Key）</button>
+                    <button class="outline-btn" id="btn-welcome-new" type="button">新建项目（2D / 3D / Godot）</button>
+                    <button class="outline-btn" id="btn-welcome-hub" type="button">全部项目</button>
                     <button class="outline-btn" id="btn-welcome-ai" type="button">连接 AI（Codex / Key）</button>
-                    <button class="outline-btn" id="btn-welcome-open" type="button">打开项目…</button>
+                    <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
+                  </div>
+                  <div class="welcome-recents hidden" id="welcome-recents">
+                    <div class="welcome-recents-head">
+                      <span>最近项目</span>
+                      <button class="text-link" id="btn-welcome-see-all" type="button">管理全部项目 →</button>
+                    </div>
+                    <div class="welcome-recents-list" id="welcome-recents-list"></div>
                   </div>
                 </div>
               </div>
@@ -313,22 +360,120 @@
       <div class="bridge-pop" id="bridgePopover">
         <strong id="bridge-pop-title">本机运行环境</strong>
         <p id="bridge-pop-body">正在读取本机运行环境…</p>
+        <div class="bridge-cas-section hidden" id="bridge-cas-section">
+          <div class="bridge-cas-row">
+            <span>项目缓存与快照</span>
+            <span id="bridge-cas-size">--</span>
+          </div>
+          <p class="agent-muted" id="bridge-cas-detail">CAS 文件级去重已开启</p>
+          <button class="outline-btn" id="btn-bridge-prune-cache" type="button" style="width:100%;">
+            清理历史构建缓存（保留所有版本可回退）
+          </button>
+        </div>
       </div>
 
-      <!-- Dual-Engine AI Settings Modal (Codex CLI + BYOK safeStorage) -->
+      <!-- Projects Management Hub Modal -->
+      <div class="modal-backdrop" id="projects-hub-modal" aria-hidden="true">
+        <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="hub-modal-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="hub-modal-title">全部项目</h3>
+              <p class="modal-sub" id="hub-modal-sub">查看、新建、打开、重命名、清理缓存或安全移入废纸篓删除</p>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button class="outline-btn" id="btn-hub-open-folder" type="button">打开本地文件夹…</button>
+              <button class="primary-btn" id="btn-hub-new-project" type="button">+ 新建项目</button>
+              <button class="icon-btn" id="btn-close-hub-modal" type="button" title="关闭">×</button>
+            </div>
+          </div>
+
+          <div class="hub-toolbar">
+            <input id="hub-search-input" class="text-field hub-search" type="text" placeholder="搜索项目名称或路径…" />
+            <div class="hub-filter-pills" id="hub-filter-pills">
+              <button class="filter-pill active" data-engine-filter="all" type="button">全部</button>
+              <button class="filter-pill" data-engine-filter="phaser-2d" type="button">Phaser 2D</button>
+              <button class="filter-pill" data-engine-filter="three-3d" type="button">Three.js 3D</button>
+              <button class="filter-pill" data-engine-filter="godot-4" type="button">Godot 4</button>
+            </div>
+            <select id="hub-sort-select" class="text-field hub-sort">
+              <option value="updated">最近更新</option>
+              <option value="name">名称 A-Z</option>
+              <option value="size">磁盘占用</option>
+            </select>
+          </div>
+
+          <div class="modal-body hub-body">
+            <div class="hub-grid" id="hub-project-grid"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- New Project Modal (Multi-Engine + Location Picker) -->
+      <div class="modal-backdrop" id="new-project-modal" aria-hidden="true">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-proj-modal-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="new-proj-modal-title">新建游戏项目</h3>
+              <p class="modal-sub">选择游戏引擎与本地保存位置，即刻开始创作与自动试玩</p>
+            </div>
+            <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭">×</button>
+          </div>
+
+          <div class="modal-body">
+            <label class="field-label">
+              <span>项目名称</span>
+              <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：Sunlit Cove" />
+            </label>
+
+            <div class="field-label">
+              <span>选择游戏引擎与起始模板</span>
+              <div class="engine-card-grid" id="new-proj-engine-grid"></div>
+            </div>
+
+            <div class="field-label">
+              <span>保存位置</span>
+              <div class="location-choice">
+                <label class="toggle-row">
+                  <input type="radio" name="new-proj-loc" id="rad-loc-managed" value="managed" checked />
+                  <span>默认项目目录</span>
+                </label>
+                <label class="toggle-row">
+                  <input type="radio" name="new-proj-loc" id="rad-loc-custom" value="custom" />
+                  <span>自定义空文件夹</span>
+                </label>
+              </div>
+              <div class="secret-row" id="new-proj-custom-dir-row">
+                <input id="inp-new-proj-dir" class="text-field" type="text" readonly placeholder="将保存在 PressMakeProjects 托管目录" />
+                <button class="outline-btn hidden" id="btn-pick-new-proj-dir" type="button">选择文件夹…</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="modal-foot">
+            <span class="agent-muted" id="new-proj-foot-hint">零依赖内置模板创建后即可立刻开玩</span>
+            <div style="display:flex;gap:8px;">
+              <button class="outline-btn" id="btn-cancel-new-proj" type="button">取消</button>
+              <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建并开始</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dual-Engine AI & Godot Settings Modal -->
       <div class="modal-backdrop" id="ai-settings-modal" aria-hidden="true">
         <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
           <div class="modal-head">
             <div>
-              <h3 id="ai-modal-title">AI 创作引擎设置</h3>
-              <p class="modal-sub">支持零 Key 直连本机 Codex（写码 + 生图），或使用自有 API Key（系统保险箱加密）</p>
+              <h3 id="ai-modal-title">AI 与游戏引擎设置</h3>
+              <p class="modal-sub">配置本机 Codex / 自带 API Key，以及本机 Godot 4 路径与 Web 导出模板</p>
             </div>
             <button class="icon-btn" id="btn-close-ai-modal" type="button" title="关闭">×</button>
           </div>
 
           <div class="modal-tabs" id="ai-modal-tabs">
-            <button class="modal-tab active" data-engine-tab="codex-cli" type="button">本机 Codex（推荐 · 免 Key）</button>
-            <button class="modal-tab" data-engine-tab="pi-byok" type="button">自带 API Key（BYOK）</button>
+            <button class="modal-tab active" data-engine-tab="codex-cli" type="button">本机 Codex（免 Key）</button>
+            <button class="modal-tab" data-engine-tab="pi-byok" type="button">自带 API Key</button>
+            <button class="modal-tab" data-engine-tab="godot-4" type="button">Godot 4 引擎</button>
           </div>
 
           <div class="modal-body">
@@ -422,6 +567,46 @@
               <div class="test-conn-row">
                 <button class="outline-btn" id="btn-byok-test" type="button">一键测试连通性</button>
                 <span id="byok-test-status" class="agent-muted"></span>
+              </div>
+            </div>
+
+            <!-- Panel 3: Local Godot 4 Engine & 17 MB Web Templates -->
+            <div class="modal-panel" id="ai-panel-godot">
+              <div class="codex-status-box">
+                <div class="codex-status-row">
+                  <strong id="godot-status-title">正在检测本机 Godot 4…</strong>
+                  <button class="outline-btn" id="btn-godot-recheck" type="button">重新检测</button>
+                </div>
+                <p id="godot-status-detail" class="agent-muted">
+                  自动扫描本机 Godot 4.3+ 标准版（应用目录 / Homebrew / WinGet / Scoop / Steam），零内置二进制体积。
+                </p>
+              </div>
+
+              <div class="field-label">
+                <span>自定义 Godot 可执行路径（可选，留空自动发现）</span>
+                <div class="secret-row">
+                  <input id="inp-godot-path" class="text-field" type="text" placeholder="/Applications/Godot.app/Contents/MacOS/Godot" />
+                  <button class="outline-btn" id="btn-godot-pick" type="button">浏览…</button>
+                  <button class="outline-btn" id="btn-godot-save-path" type="button">应用路径</button>
+                </div>
+              </div>
+
+              <div class="secret-box">
+                <div class="secret-head">
+                  <span>Godot Web 导出模板（HTTP Range 精简提取，仅约 17 MB）</span>
+                  <span class="secret-badge" id="godot-tpl-badge">检测中</span>
+                </div>
+                <p class="agent-muted" id="godot-tpl-detail">仅提取单线程 Web 发布模板，比完整 1 GB 模板包节省 98% 流量与磁盘。</p>
+                <div class="progress-wrap hidden" id="godot-tpl-progress-wrap">
+                  <div class="progress-track">
+                    <div class="progress-fill" id="godot-tpl-progress-fill" style="width:0%"></div>
+                  </div>
+                  <span class="agent-muted" id="godot-tpl-progress-text">正在下载…</span>
+                </div>
+                <div class="test-conn-row">
+                  <button class="outline-btn" id="btn-godot-install-tpl" type="button">一键下载 Web 模板（约 17 MB）</button>
+                  <button class="outline-btn hidden" id="btn-godot-cancel-tpl" type="button">取消下载</button>
+                </div>
               </div>
             </div>
           </div>

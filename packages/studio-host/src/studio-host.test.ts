@@ -12,6 +12,7 @@ import {
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { LocalCasStore, LocalLedger, type PlaytestExecutor } from "@pressmake/core";
+import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
 import {
   EncryptedFileSecretStore,
   StudioHost,
@@ -1490,6 +1491,159 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const st7 = await host.getProjectState();
       expect(st7.constraints?.lockedRules.map((r) => r.id)).toEqual(["user-pin-cozy"]);
       expect(st7.costSummary.imageGenerations).toBe(1);
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M3.1: runs real Playwright dual-viewport Playtest on Three.js 3D (skyward-drift), live tuning, rename & itch.io ZIP", async () => {
+    const projectDir = path.join(tmpRoot, "m3-three-3d-real");
+    const host = new StudioHost({
+      playtest: new PlaywrightPlaytestRunner(),
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "Skyward Drift",
+        engineId: "three-3d",
+        skeletonId: "skyward-drift",
+        autoBootstrapV1: false,
+      });
+      expect(created.project.engineId).toBe("three-3d");
+      expect(created.project.skeletonId).toBe("skyward-drift");
+
+      const v1 = await host.ensureV1Bootstrapped({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      });
+      expect(v1?.committed, v1?.errorMessage).toBe(true);
+      expect(v1?.revision?.revision).toBe(1);
+
+      const st1 = await host.getProjectState();
+      const tuned = await host.submitTuningSave({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+        expectedRevision: st1.pointers.previewRev!,
+        expectedCasVersion: st1.pointers.casVersion,
+        tuningPatch: { turnRate: 20, boostMultiplier: 1.85 },
+      });
+      expect(tuned.committed, tuned.errorMessage).toBe(true);
+      expect(tuned.revision?.revision).toBe(2);
+
+      const renamed = await host.renameProject({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+        name: "Cloud Glider 3D",
+      });
+      expect(renamed.project.name).toBe("Cloud Glider 3D");
+      const metaOnDisk = JSON.parse(
+        await readFile(path.join(projectDir, ".pressmake", "project.json"), "utf8"),
+      ) as { name: string };
+      expect(metaOnDisk.name).toBe("Cloud Glider 3D");
+
+      const zipPath = path.join(tmpRoot, "cloud-glider.zip");
+      const exported = await host.exportRevisionZip({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+        revision: 2,
+        outZipPath: zipPath,
+      });
+      expect(exported.fileCount).toBeGreaterThanOrEqual(2);
+      const zipBytes = await readFile(zipPath);
+      const checked = verifyItchHtml5Zip(zipBytes);
+      expect(checked.fileCount).toBeGreaterThanOrEqual(2);
+      expect(extractZipEntries(zipBytes).has("index.html")).toBe(true);
+
+      const stats = await host.getProjectStorageStats({
+        projectId: st1.project.projectId,
+        projectSessionId: st1.projectSessionId,
+      });
+      expect(stats.blobCount).toBeGreaterThan(0);
+      expect(stats.sourceSnapshotCount).toBeGreaterThanOrEqual(2);
+    } finally {
+      await host.closeProject();
+    }
+  }, 90_000);
+
+  it("M3.1/M3.2: prunes cold CAS artifacts safely, deterministically rebuilds pruned revision on rollback, and scaffolds Godot 4", async () => {
+    const threeDir = path.join(tmpRoot, "m3-cold-prune");
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: threeDir,
+        name: "Cold Prune 3D",
+        engineId: "three-3d",
+        skeletonId: "skyward-drift",
+        autoBootstrapV1: false,
+      });
+      const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      expect((await host.ensureV1Bootstrapped(base))?.committed).toBe(true);
+
+      for (const turnRate of [18, 20, 22]) {
+        const st = await host.getProjectState();
+        const res = await host.submitTuningSave({
+          ...base,
+          expectedRevision: st.pointers.previewRev!,
+          expectedCasVersion: st.pointers.casVersion,
+          tuningPatch: { turnRate },
+        });
+        expect(res.committed, res.errorMessage).toBe(true);
+      }
+
+      const stBeforePrune = await host.getProjectState();
+      const rev1 = stBeforePrune.revisions.find((r) => r.revision === 1)!;
+      expect(stBeforePrune.pointers.previewRev).toBe(4);
+
+      const pruned = await host.pruneProjectCache({
+        ...base,
+        keepRecentArtifacts: 1,
+      });
+      expect(pruned.removedArtifacts).toBeGreaterThanOrEqual(2);
+
+      // Verify v1 sealed artifact is actually gone from disk before rollback!
+      const cas = new LocalCasStore(path.join(threeDir, ".pressmake", "cas"));
+      expect(await cas.hasSealedArtifact(rev1.artifactDigestHex)).toBe(false);
+
+      // Roll back to cold-pruned v1 -> StudioHost MUST deterministically rebuild v1 with exact digest match!
+      const rb = await host.submitRollback({
+        ...base,
+        targetRevision: 1,
+        expectedRevision: stBeforePrune.pointers.previewRev!,
+        expectedCasVersion: stBeforePrune.pointers.casVersion,
+      });
+      expect(rb.committed, rb.errorMessage).toBe(true);
+      expect(rb.revision?.revision).toBe(1);
+      expect(rb.revision?.artifactDigestHex).toBe(rev1.artifactDigestHex);
+      expect(await cas.hasSealedArtifact(rev1.artifactDigestHex)).toBe(true);
+      const stAfterRb = await host.getProjectState();
+      expect(stAfterRb.pointers.previewRev).toBe(1);
+    } finally {
+      await host.closeProject();
+    }
+
+    // Also verify Godot 4 project creation + rename lifecycle inside StudioHost
+    const godotDir = path.join(tmpRoot, "m3-godot-proj");
+    try {
+      const createdGodot = await host.createProject({
+        targetDir: godotDir,
+        name: "Lantern Hopper",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+        autoBootstrapV1: false,
+      });
+      expect(createdGodot.project.engineId).toBe("godot-4");
+      expect(createdGodot.project.skeletonId).toBe("lantern-hopper");
+      const godotCfg = await readFile(path.join(godotDir, "project.godot"), "utf8");
+      expect(godotCfg).toContain("config/name=");
+
+      const renamed = await host.renameProject({
+        projectId: createdGodot.project.projectId,
+        projectSessionId: createdGodot.projectSessionId,
+        name: "Night Lantern",
+      });
+      expect(renamed.project.name).toBe("Night Lantern");
     } finally {
       await host.closeProject();
     }

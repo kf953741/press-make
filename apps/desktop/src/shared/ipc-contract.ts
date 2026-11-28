@@ -58,6 +58,19 @@ export const IPC_CHANNELS = {
   getRevisionSummary: "pressmake:getRevisionSummary",
   exportRevisionZip: "pressmake:exportRevisionZip",
   listManagedProjects: "pressmake:listManagedProjects",
+  renameProject: "pressmake:renameProject",
+  deleteProject: "pressmake:deleteProject",
+  revealProjectInFolder: "pressmake:revealProjectInFolder",
+  getProjectStorageStats: "pressmake:getProjectStorageStats",
+  pruneProjectCache: "pressmake:pruneProjectCache",
+  listEngineCatalog: "pressmake:listEngineCatalog",
+  probeGodotStatus: "pressmake:probeGodotStatus",
+  saveGodotPath: "pressmake:saveGodotPath",
+  pickGodotExecutable: "pressmake:dialog:pickGodotExecutable",
+  installGodotWebTemplates: "pressmake:installGodotWebTemplates",
+  getGodotTemplateInstallStatus: "pressmake:getGodotTemplateInstallStatus",
+  cancelGodotTemplateInstall: "pressmake:cancelGodotTemplateInstall",
+  openProjectInGodot: "pressmake:openProjectInGodot",
   setWindowTheme: "pressmake:setWindowTheme",
   captureStageFrame: "pressmake:captureStageFrame",
   listConfiguredProviders: "pressmake:listConfiguredProviders",
@@ -102,16 +115,58 @@ export interface ManagedProjectSummary {
   skeletonId: string;
   workspaceDir: string;
   updatedAt: string;
+  previewRev?: number | null;
+  revisionCount?: number;
+  diskBytes?: number;
+  isExternal?: boolean;
+  missing?: boolean;
+  coverDataUrl?: string | null;
 }
 
 export const CreateManagedProjectRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(80).default("Sunlit Cove"),
+    engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).default("sunlit-cove"),
     autoBootstrapV1: z.boolean().default(true),
   })
   .strict();
 export type CreateManagedProjectRequest = z.infer<typeof CreateManagedProjectRequestSchema>;
+
+export const DeleteProjectRequestSchema = z
+  .object({
+    workspaceDir: z.string().min(1).max(1024),
+    projectId: z.string().min(1).max(128).optional(),
+    mode: z.enum(["trash", "remove_recent"]).default("trash"),
+  })
+  .strict();
+export type DeleteProjectRequest = z.infer<typeof DeleteProjectRequestSchema>;
+
+export const RevealProjectInFolderRequestSchema = z
+  .object({
+    workspaceDir: z.string().min(1).max(1024),
+  })
+  .strict();
+
+export const ProbeGodotRequestSchema = z
+  .object({
+    godotPath: z.string().trim().max(1024).optional(),
+  })
+  .strict()
+  .optional();
+
+export const SaveGodotPathRequestSchema = z
+  .object({
+    godotPath: z.string().trim().max(1024),
+  })
+  .strict();
+
+export const OpenProjectInGodotRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+  })
+  .strict();
 
 export const StartDesktopPreviewRequestSchema = z
   .object({
@@ -170,6 +225,10 @@ export interface MainToWorkerRpcRequest {
     | "getRevisionEvidence"
     | "getRevisionSummary"
     | "exportRevisionZip"
+    | "renameProject"
+    | "getProjectStorageStats"
+    | "pruneProjectCache"
+    | "setGodotPath"
     | "auditEnvironment";
   params?: unknown;
 }

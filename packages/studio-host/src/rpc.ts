@@ -15,11 +15,37 @@ export const CreateProjectRequestSchema = z
   .object({
     targetDir: z.string().min(1).max(1024),
     name: z.string().trim().min(1).max(80),
-    skeletonId: z.string().trim().min(1).max(64).default("sunlit-cove"),
+    engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
+    skeletonId: z.string().trim().min(1).max(64).optional(),
     autoBootstrapV1: z.boolean().default(true),
   })
   .strict();
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
+
+export const RenameProjectRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    name: z.string().trim().min(1).max(80),
+  })
+  .strict();
+export type RenameProjectRequest = z.infer<typeof RenameProjectRequestSchema>;
+
+export const GetProjectStorageStatsRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    keepRecentArtifacts: z.number().int().min(1).max(100).default(10),
+  })
+  .strict();
+export type GetProjectStorageStatsRequest = z.input<typeof GetProjectStorageStatsRequestSchema>;
+
+export const PruneProjectCacheRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    keepRecentArtifacts: z.number().int().min(1).max(100).default(10),
+    minAgeMs: z.number().int().min(0).max(30 * 24 * 60 * 60 * 1000).default(0),
+  })
+  .strict();
+export type PruneProjectCacheRequest = z.input<typeof PruneProjectCacheRequestSchema>;
 
 export const OpenProjectRequestSchema = z
   .object({

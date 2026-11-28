@@ -2091,4 +2091,102 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("M3.1: deduplicates unchanged large assets across 30 snapshots via CAS blobs, prunes cold/orphan objects safely, and supports project rename", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-m3-cas-gc-"));
+    try {
+      const ws = path.join(root, "ws");
+      const casDir = path.join(root, "cas");
+      await mkdir(path.join(ws, "assets"), { recursive: true });
+      await mkdir(path.join(ws, "src"), { recursive: true });
+
+      // Write a 256 KiB binary texture that stays unchanged across 30 code iterations!
+      const bigAsset = Buffer.alloc(256 * 1024, 0x5a);
+      await writeFile(path.join(ws, "assets", "big-texture.bin"), bigAsset);
+
+      const store = new LocalCasStore(casDir);
+      await store.init();
+      const ledger = new LocalLedger(path.join(root, "ledger.sqlite"));
+      const project: ProjectMeta = {
+        projectId: "proj-cas-gc",
+        name: "Before Rename",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: "2026-11-29T00:00:00.000Z",
+      };
+      ledger.createProject(project);
+
+      const renamed = ledger.renameProject(project.projectId, "After Rename");
+      expect(renamed.name).toBe("After Rename");
+      expect(ledger.getProject(project.projectId)?.name).toBe("After Rename");
+
+      const revs: string[] = [];
+      for (let i = 1; i <= 30; i++) {
+        await writeFile(path.join(ws, "src", "turn.ts"), `export const turn = ${i};\n`, "utf8");
+        const snap = await store.snapshotSource(ws);
+        revs.push(snap.sourceRev);
+      }
+
+      // Write 12 sealed artifacts sharing the same 256 KiB asset + 1 orphan source + 1 orphan evidence + 1 orphan candidate
+      const artDigests: string[] = [];
+      for (let i = 1; i <= 12; i++) {
+        const outDir = path.join(root, `raw-out-${i}`);
+        await mkdir(path.join(outDir, "assets"), { recursive: true });
+        await writeFile(path.join(outDir, "index.html"), `<!doctype html><title>v${i}</title>`);
+        await writeFile(path.join(outDir, "assets", "big-texture.bin"), bigAsset);
+        const sealed = await store.sealBuiltOutput({
+          rawOutDir: outDir,
+          engineId: "phaser-2d",
+          entry: "index.html",
+          servingProfile: "standard-static",
+          durationMs: 10,
+        });
+        artDigests.push(sealed.artifactDigestHex);
+      }
+      await writeFile(path.join(ws, "src", "orphan.ts"), "export const orphan = true;\n");
+      const orphanSnap = await store.snapshotSource(ws);
+      await store.saveEvidenceBundle(makeEvidence(artDigests[0]!, true));
+      await store.writeCandidateAsset("cand-orphan", ".png", Buffer.alloc(4096, 0x33));
+
+      const beforeUsage = await store.getStorageUsage();
+      // 30 source snapshots + 12 artifacts sharing 256 KiB blob must stay WELL below 1.5 MiB (vs >10 MiB without dedup)!
+      expect(beforeUsage.totalBytes).toBeLessThan(1_500_000);
+      expect(beforeUsage.sourceSnapshotCount).toBe(31);
+      expect(beforeUsage.artifactCount).toBe(12);
+
+      // Prune keeping ALL 30 committed sources, ONLY the last 5 artifacts, and NO orphan evidence/candidates
+      const policy = {
+        protectedSourceRevs: new Set(revs),
+        keepArtifactDigests: new Set(artDigests.slice(-5)),
+        keepEvidenceIds: new Set<string>(),
+        keepCandidateBasenames: new Set<string>(),
+        minAgeMs: 0,
+      };
+      const usageWithPolicy = await store.getStorageUsage(policy);
+      expect(usageWithPolicy.reclaimableBytes).toBeGreaterThan(0);
+
+      const pruned = await store.pruneCache(policy);
+      expect(pruned.removedSources).toBe(1);
+      expect(pruned.removedArtifacts).toBe(7);
+      expect(pruned.removedEvidence).toBe(1);
+      expect(pruned.removedCandidates).toBe(1);
+      expect(pruned.removedBlobs).toBeGreaterThanOrEqual(1);
+      expect(await store.hasSealedArtifact(artDigests[0]!)).toBe(false);
+      expect(await store.hasSealedArtifact(artDigests[11]!)).toBe(true);
+
+      // Every single protected revision (including v1 and v30!) MUST still verify & restore cleanly!
+      await store.verifySealedSource(revs[0]!);
+      await store.verifySealedSource(revs[29]!);
+      const restoreTarget = path.join(root, "restored-v1");
+      await store.restoreSource(revs[0]!, restoreTarget);
+      expect(await readFile(path.join(restoreTarget, "src", "turn.ts"), "utf8")).toBe("export const turn = 1;\n");
+      expect((await readFile(path.join(restoreTarget, "assets", "big-texture.bin"))).equals(bigAsset)).toBe(true);
+      await expect(store.verifySealedSource(orphanSnap.sourceRev)).rejects.toThrow();
+
+      ledger.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

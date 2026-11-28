@@ -1,0 +1,362 @@
+import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { crc32, inflateRawSync } from "node:zlib";
+import {
+  diagnoseGodotBuild,
+  parseGodotVersion,
+  type ParsedGodotBuild,
+} from "./discovery.js";
+
+/** Single-threaded Web export templates required by Godot 4.3+ (`variant/thread_support=false`). */
+export const GODOT_WEB_TEMPLATE_FILES = [
+  "web_nothreads_release.zip",
+  "web_nothreads_debug.zip",
+] as const;
+
+const MAX_DIRECTORY_BYTES = 4 * 1024 * 1024;
+const MAX_TEMPLATE_ENTRY_BYTES = 64 * 1024 * 1024;
+
+export interface TemplatesFolderOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  executablePath?: string;
+  selfContained?: boolean;
+}
+
+export interface InstallWebTemplatesOptions {
+  folder: string;
+  url?: string;
+  fetcher?: typeof fetch;
+  signal?: AbortSignal;
+  onProgress?: (progress: { receivedBytes: number; totalBytes: number; currentFile?: string }) => void;
+}
+
+export interface InstallWebTemplatesResult {
+  folder: string;
+  installedFiles: string[];
+  totalBytes: number;
+}
+
+function absoluteEnv(value: string | undefined): string | undefined {
+  return value && path.isAbsolute(value) ? value : undefined;
+}
+
+/**
+ * Resolves the exact directory where Godot looks for a version's export templates:
+ * - Self-contained Windows/Linux editor (`_sc_`): `<exeDir>/editor_data/export_templates/<folder>`
+ * - macOS: `~/Library/Application Support/Godot/export_templates/<folder>`
+ * - Windows: `%APPDATA%/Godot/export_templates/<folder>`
+ * - Linux: `$XDG_DATA_HOME/godot/export_templates/<folder>`
+ */
+export function getGodotTemplatesFolder(
+  version: string,
+  opts: TemplatesFolderOptions = {},
+): string {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? os.homedir();
+  const id = parseGodotVersion(version)?.folder ?? version.trim();
+  if (opts.executablePath && platform !== "darwin" && opts.selfContained) {
+    return path.join(path.dirname(opts.executablePath), "editor_data", "export_templates", id);
+  }
+  const base =
+    platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Godot")
+      : platform === "win32"
+        ? path.join(absoluteEnv(env.APPDATA) ?? path.join(home, "AppData", "Roaming"), "Godot")
+        : path.join(absoluteEnv(env.XDG_DATA_HOME) ?? path.join(home, ".local", "share"), "godot");
+  return path.join(base, "export_templates", id);
+}
+
+export async function hasGodotWebTemplates(
+  version: string | null | undefined,
+  opts: TemplatesFolderOptions = {},
+): Promise<boolean> {
+  if (!version) return false;
+  const folder = getGodotTemplatesFolder(version, opts);
+  const files = await readdir(folder).catch(() => []);
+  return files.some((f) => f === "web_nothreads_release.zip");
+}
+
+/**
+ * Builds the official Godot Release `.tpz` archive URL for a parsed official build.
+ * Stable releases live on `godotengine/godot`; dev/beta/rc live on `godotengine/godot-builds`.
+ */
+export function getGodotTemplatesUrl(build: ParsedGodotBuild): string {
+  const tag = `${build.number}-${build.status}`;
+  const repo = build.status === "stable" ? "godot" : "godot-builds";
+  return `https://github.com/godotengine/${repo}/releases/download/${tag}/Godot_v${tag}${build.mono ? "_mono" : ""}_export_templates.tpz`;
+}
+
+interface ZipCentralEntry {
+  name: string;
+  compressionMethod: number;
+  expectedCrc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+class HttpRangeReader {
+  constructor(
+    private readonly url: string,
+    private readonly fetcher: typeof fetch,
+    private readonly signal?: AbortSignal,
+  ) {}
+
+  async size(): Promise<number> {
+    const res = await this.fetcher(this.url, {
+      method: "HEAD",
+      redirect: "follow",
+      ...(this.signal ? { signal: this.signal } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(`Godot templates server returned HTTP ${res.status}`);
+    }
+    const size = Number(res.headers.get("content-length"));
+    if (!Number.isSafeInteger(size) || size < 22) {
+      throw new Error("Godot templates server did not report a valid Content-Length");
+    }
+    return size;
+  }
+
+  /** Strictly requires `206 Partial Content` so we NEVER accidentally download the full ~1 GB archive! */
+  async read(start: number, end: number, onChunk?: (bytes: number) => void): Promise<Buffer> {
+    if (start < 0 || end < start) throw new Error(`Invalid byte range ${start}-${end}`);
+    const res = await this.fetcher(this.url, {
+      headers: { range: `bytes=${start}-${end}` },
+      redirect: "follow",
+      ...(this.signal ? { signal: this.signal } : {}),
+    });
+    if (res.status !== 206) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Godot templates server does not support HTTP Range requests (HTTP ${res.status})`);
+    }
+    const expectedLen = end - start + 1;
+    const out = Buffer.alloc(expectedLen);
+    let offset = 0;
+    if (!res.body) {
+      const ab = await res.arrayBuffer();
+      const buf = Buffer.from(ab);
+      if (buf.byteLength !== expectedLen) {
+        throw new Error(`Range response length mismatch: got ${buf.byteLength}, expected ${expectedLen}`);
+      }
+      onChunk?.(buf.byteLength);
+      return buf;
+    }
+    for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
+      if (offset + chunk.byteLength > expectedLen) {
+        throw new Error("Range response exceeded requested byte length");
+      }
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+      onChunk?.(chunk.byteLength);
+    }
+    if (offset !== expectedLen) {
+      throw new Error(`Range response ended early: got ${offset}, expected ${expectedLen}`);
+    }
+    return out;
+  }
+}
+
+async function readZipCentralDirectory(reader: HttpRangeReader): Promise<ZipCentralEntry[]> {
+  const totalSize = await reader.size();
+  const tailStart = Math.max(0, totalSize - 65_557);
+  const tail = await reader.read(tailStart, totalSize - 1);
+
+  // Find End of Central Directory signature `PK\x05\x06`
+  const eocdOffset = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocdOffset < 0 || eocdOffset + 22 > tail.byteLength) {
+    throw new Error("Godot templates archive is missing a valid ZIP End of Central Directory");
+  }
+
+  let cdCount = tail.readUInt16LE(eocdOffset + 10);
+  let cdSize = tail.readUInt32LE(eocdOffset + 12);
+  let cdOffset = tail.readUInt32LE(eocdOffset + 16);
+
+  // Support ZIP64 archives (Godot .tpz archives often exceed classic limits or carry ZIP64 locators)
+  if (cdCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    const locOffset = eocdOffset - 20;
+    if (locOffset < 0 || tail.readUInt32LE(locOffset) !== 0x07064b50) {
+      throw new Error("Godot templates archive uses ZIP64 but is missing ZIP64 locator");
+    }
+    const zip64EocdOffset = Number(tail.readBigUInt64LE(locOffset + 8));
+    if (!Number.isSafeInteger(zip64EocdOffset) || zip64EocdOffset < 0 || zip64EocdOffset + 56 > totalSize) {
+      throw new Error("Invalid ZIP64 EOCD offset in Godot templates archive");
+    }
+    const z64 = await reader.read(zip64EocdOffset, zip64EocdOffset + 55);
+    if (z64.readUInt32LE(0) !== 0x06064b50) {
+      throw new Error("Invalid ZIP64 EOCD signature in Godot templates archive");
+    }
+    cdCount = Number(z64.readBigUInt64LE(32));
+    cdSize = Number(z64.readBigUInt64LE(40));
+    cdOffset = Number(z64.readBigUInt64LE(48));
+  }
+
+  if (cdSize <= 0 || cdSize > MAX_DIRECTORY_BYTES || cdOffset < 0 || cdOffset + cdSize > totalSize) {
+    throw new Error(`Invalid ZIP Central Directory bounds (offset=${cdOffset}, size=${cdSize})`);
+  }
+
+  const cd = await reader.read(cdOffset, cdOffset + cdSize - 1);
+  const entries: ZipCentralEntry[] = [];
+  let pos = 0;
+  for (let i = 0; i < cdCount && pos + 46 <= cd.byteLength; i++) {
+    if (cd.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`Corrupted ZIP Central Directory header at index ${i}`);
+    }
+    const compressionMethod = cd.readUInt16LE(pos + 10);
+    const expectedCrc32 = cd.readUInt32LE(pos + 16);
+    let compressedSize = cd.readUInt32LE(pos + 20);
+    let uncompressedSize = cd.readUInt32LE(pos + 24);
+    const nameLen = cd.readUInt16LE(pos + 28);
+    const extraLen = cd.readUInt16LE(pos + 30);
+    const commentLen = cd.readUInt16LE(pos + 32);
+    let localHeaderOffset = cd.readUInt32LE(pos + 42);
+
+    const nameStart = pos + 46;
+    const name = cd.subarray(nameStart, nameStart + nameLen).toString("utf8");
+    const extraStart = nameStart + nameLen;
+    const extraEnd = extraStart + extraLen;
+
+    // Parse ZIP64 extra field (header ID 0x0001) when any 32-bit field overflows
+    if (
+      uncompressedSize === 0xffffffff ||
+      compressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      let ex = extraStart;
+      while (ex + 4 <= extraEnd) {
+        const tag = cd.readUInt16LE(ex);
+        const len = cd.readUInt16LE(ex + 2);
+        ex += 4;
+        if (tag === 0x0001 && ex + len <= extraEnd) {
+          let cursor = ex;
+          if (uncompressedSize === 0xffffffff && cursor + 8 <= ex + len) {
+            uncompressedSize = Number(cd.readBigUInt64LE(cursor));
+            cursor += 8;
+          }
+          if (compressedSize === 0xffffffff && cursor + 8 <= ex + len) {
+            compressedSize = Number(cd.readBigUInt64LE(cursor));
+            cursor += 8;
+          }
+          if (localHeaderOffset === 0xffffffff && cursor + 8 <= ex + len) {
+            localHeaderOffset = Number(cd.readBigUInt64LE(cursor));
+          }
+          break;
+        }
+        ex += len;
+      }
+    }
+
+    entries.push({
+      name,
+      compressionMethod,
+      expectedCrc32,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+    pos = extraEnd + commentLen;
+  }
+
+  return entries;
+}
+
+/**
+ * Downloads ONLY Godot's single-threaded Web export templates (~17 MB instead of ~1 GB!)
+ * directly from the official `.tpz` archive using HTTP Range requests, verifies each entry's
+ * CRC-32 checksum, and atomically installs them into Godot's official templates directory.
+ */
+export async function installGodotWebTemplates(
+  version: string,
+  opts: InstallWebTemplatesOptions,
+): Promise<InstallWebTemplatesResult> {
+  const build = parseGodotVersion(version);
+  if (!opts.url) {
+    const problem = diagnoseGodotBuild(build);
+    if (problem || !build) {
+      throw new Error(`Cannot download official Web templates for Godot "${version}" (reason: ${problem ?? "unknown"})`);
+    }
+  }
+  const url = opts.url ?? getGodotTemplatesUrl(build!);
+  const fetcher = opts.fetcher ?? fetch;
+  const reader = new HttpRangeReader(url, fetcher, opts.signal);
+
+  const entries = await readZipCentralDirectory(reader);
+  const targets: Array<{ basename: string; entry: ZipCentralEntry }> = [];
+  for (const wanted of GODOT_WEB_TEMPLATE_FILES) {
+    const found = entries.find(
+      (e) => e.name === wanted || e.name === `templates/${wanted}` || e.name.endsWith(`/${wanted}`),
+    );
+    if (!found) {
+      throw new Error(`Official Godot templates archive is missing "${wanted}"`);
+    }
+    if (
+      found.compressedSize <= 0 ||
+      found.compressedSize > MAX_TEMPLATE_ENTRY_BYTES ||
+      found.uncompressedSize <= 0 ||
+      found.uncompressedSize > MAX_TEMPLATE_ENTRY_BYTES
+    ) {
+      throw new Error(`Unexpected template entry size for "${wanted}": ${found.uncompressedSize}B`);
+    }
+    if (found.compressionMethod !== 0 && found.compressionMethod !== 8) {
+      throw new Error(`Unsupported ZIP compression method ${found.compressionMethod} for "${wanted}"`);
+    }
+    targets.push({ basename: wanted, entry: found });
+  }
+
+  const totalBytes = targets.reduce((sum, t) => sum + t.entry.compressedSize, 0);
+  let receivedBytes = 0;
+  opts.onProgress?.({ receivedBytes: 0, totalBytes });
+
+  await mkdir(opts.folder, { recursive: true });
+  const installedFiles: string[] = [];
+
+  for (const { basename, entry } of targets) {
+    opts.signal?.throwIfAborted();
+    // Read 30-byte local file header first to get exact data start offset
+    const localHeader = await reader.read(entry.localHeaderOffset, entry.localHeaderOffset + 29);
+    if (localHeader.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error(`Corrupted ZIP local header for "${basename}"`);
+    }
+    const localNameLen = localHeader.readUInt16LE(26);
+    const localExtraLen = localHeader.readUInt16LE(28);
+    const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + entry.compressedSize - 1;
+
+    const compressed = await reader.read(dataStart, dataEnd, (n) => {
+      receivedBytes += n;
+      opts.onProgress?.({ receivedBytes, totalBytes, currentFile: basename });
+    });
+
+    const uncompressed =
+      entry.compressionMethod === 8 ? inflateRawSync(compressed) : compressed;
+    if (uncompressed.byteLength !== entry.uncompressedSize) {
+      throw new Error(
+        `Decompressed size mismatch for "${basename}": got ${uncompressed.byteLength}, expected ${entry.uncompressedSize}`,
+      );
+    }
+    const actualCrc = crc32(uncompressed) >>> 0;
+    if (actualCrc !== (entry.expectedCrc32 >>> 0)) {
+      throw new Error(
+        `CRC-32 mismatch for "${basename}": got 0x${actualCrc.toString(16)}, expected 0x${entry.expectedCrc32.toString(16)}`,
+      );
+    }
+
+    const dest = path.join(opts.folder, basename);
+    const tmp = path.join(opts.folder, `.tmp-${randomUUID()}-${basename}`);
+    try {
+      await writeFile(tmp, uncompressed);
+      await rename(tmp, dest);
+      installedFiles.push(dest);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  return { folder: opts.folder, installedFiles, totalBytes };
+}

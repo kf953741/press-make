@@ -36,6 +36,23 @@ const api = {
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),
   exportRevisionZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportRevisionZip, req),
   listManagedProjects: () => ipcRenderer.invoke(IPC_CHANNELS.listManagedProjects),
+  renameProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.renameProject, req),
+  deleteProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProject, req),
+  revealProjectInFolder: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.revealProjectInFolder, req),
+  getProjectStorageStats: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getProjectStorageStats, req),
+  pruneProjectCache: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.pruneProjectCache, req),
+  listEngineCatalog: () => ipcRenderer.invoke(IPC_CHANNELS.listEngineCatalog),
+  probeGodotStatus: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.probeGodotStatus, req),
+  saveGodotPath: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveGodotPath, req),
+  pickGodotExecutable: () => ipcRenderer.invoke(IPC_CHANNELS.pickGodotExecutable),
+  installGodotWebTemplates: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.installGodotWebTemplates, req),
+  getGodotTemplateInstallStatus: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.getGodotTemplateInstallStatus),
+  cancelGodotTemplateInstall: () => ipcRenderer.invoke(IPC_CHANNELS.cancelGodotTemplateInstall),
+  openProjectInGodot: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openProjectInGodot, req),
   setWindowTheme: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setWindowTheme, req),
   captureStageFrame: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.captureStageFrame, req),
   listConfiguredProviders: () => ipcRenderer.invoke(IPC_CHANNELS.listConfiguredProviders),

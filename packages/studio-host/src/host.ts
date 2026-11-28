@@ -1,4 +1,4 @@
-import { mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -26,11 +26,14 @@ import {
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
+  ensureSealedArtifactForRevision,
   generateCandidateAsset,
   importLocalCandidateAsset,
   isProcessAlive,
   probeImageBytes,
   resolveWorkspacePath,
+  type CasPruneResult,
+  type CasStorageUsage,
   type PlaytestExecutor,
   type ProjectSyncState,
   type TurnExecutionResult,
@@ -43,11 +46,14 @@ import {
 } from "@pressmake/playtest/kernel";
 import { InMemorySecretStore, type SecretStore } from "./credentials.js";
 import {
+  META_DIR_NAME,
+  PROJECT_JSON,
   createDeterministicStudioSession,
   initStudioProject,
   openStudioProject,
   readWorkspaceMetadataFiles,
   type OpenedStudioProject,
+  type StudioEnginesOptions,
 } from "./project-lifecycle.js";
 import {
   AdoptInlineGeneratedImageRequestSchema,
@@ -57,10 +63,13 @@ import {
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   OpenProjectRequestSchema,
+  PruneProjectCacheRequestSchema,
+  RenameProjectRequestSchema,
   SetProviderSecretRequestSchema,
   StartPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
@@ -74,10 +83,13 @@ import {
   type EnsureV1BootstrappedRequest,
   type ExportRevisionZipRequest,
   type GenerateAndAdoptAssetRequest,
+  type GetProjectStorageStatsRequest,
   type GetRevisionEvidenceRequest,
   type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
   type OpenProjectRequest,
+  type PruneProjectCacheRequest,
+  type RenameProjectRequest,
   type SetProviderSecretRequest,
   type StartPreviewRequest,
   type SubmitAgentTurnRequest,
@@ -181,6 +193,7 @@ export interface StudioHostOptions {
   /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
   prebuiltSampleArtifact?: BuiltArtifact;
   engineOptions?: Phaser2DEngineOptions;
+  enginesOptions?: StudioEnginesOptions;
   driveHelperPath?: string;
   secretStore?: SecretStore;
 }
@@ -234,6 +247,7 @@ export class StudioHost {
   private readonly secretStore: SecretStore;
   private readonly driveHelperPath?: string;
   private readonly engineOptions?: Phaser2DEngineOptions;
+  private enginesOptions?: StudioEnginesOptions;
   private readonly prebuiltSampleArtifact?: BuiltArtifact;
 
   private activeProject: OpenProjectSession | null = null;
@@ -267,10 +281,25 @@ export class StudioHost {
     if (options.mediaProviderFactory) this.mediaProviderFactory = options.mediaProviderFactory;
     this.secretStore = options.secretStore ?? new InMemorySecretStore();
     if (options.engineOptions) this.engineOptions = options.engineOptions;
+    if (options.enginesOptions) this.enginesOptions = options.enginesOptions;
     if (options.driveHelperPath) this.driveHelperPath = options.driveHelperPath;
     if (options.prebuiltSampleArtifact) {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
     }
+  }
+
+  setGodotPath(godotPath?: string): void {
+    const trimmed = godotPath?.trim();
+    const prev = this.enginesOptions?.godot;
+    const nextGodot = {
+      ...(prev?.templatesDir ? { templatesDir: prev.templatesDir } : {}),
+      ...(prev?.skillsDir ? { skillsDir: prev.skillsDir } : {}),
+      ...(trimmed ? { godotPath: trimmed } : {}),
+    };
+    this.enginesOptions = {
+      ...this.enginesOptions,
+      godot: nextGodot,
+    };
   }
 
   private async withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -430,10 +459,12 @@ export class StudioHost {
       const created = await initStudioProject({
         targetDir: req.targetDir,
         name: req.name,
-        skeletonId: req.skeletonId,
+        ...(req.engineId ? { engineId: req.engineId } : {}),
+        ...(req.skeletonId ? { skeletonId: req.skeletonId } : {}),
         playtestSuiteVersion: this.playtest.suiteVersion,
         ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
         ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+        ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
       });
 
       return this.openProjectUnlocked({
@@ -479,6 +510,7 @@ export class StudioHost {
       playtest: this.playtest,
       ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
       ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+      ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
     });
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
 
@@ -666,7 +698,11 @@ export class StudioHost {
     ctx: OpenProjectSession,
     rev: RevisionRecord,
   ): Promise<BuiltArtifact> {
-    const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+    const verified = await ensureSealedArtifactForRevision({
+      store: ctx.store,
+      engine: ctx.engine,
+      revision: rev,
+    });
     return {
       manifest: verified.manifest,
       artifactDigestHex: rev.artifactDigestHex,
@@ -675,6 +711,41 @@ export class StudioHost {
       durationMs: 0,
       warnings: [],
     };
+  }
+
+  async renameProject(rawReq: RenameProjectRequest): Promise<StudioProjectSnapshot> {
+    const req = RenameProjectRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const updated = ctx.ledger.renameProject(ctx.project.projectId, req.name);
+    const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+    const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+    await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+    await rename(tmpPath, projectJsonPath);
+    ctx.project = updated;
+    return this.getProjectState();
+  }
+
+  async getProjectStorageStats(rawReq: GetProjectStorageStatsRequest): Promise<CasStorageUsage> {
+    const req = GetProjectStorageStatsRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+    return ctx.store.getStorageUsage({ ...refs, minAgeMs: 0 });
+  }
+
+  async pruneProjectCache(rawReq: PruneProjectCacheRequest): Promise<CasPruneResult> {
+    const req = PruneProjectCacheRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (this.activeTurnCtx || this.pendingWrites.size > 0) {
+      throw new Error("Cannot prune project cache while an AI or build operation is running");
+    }
+    const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+    return ctx.store.pruneCache({ ...refs, minAgeMs: req.minAgeMs });
   }
 
   async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {

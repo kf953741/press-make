@@ -22,7 +22,9 @@
   },
   "dependencies": {
     "@pressmake/core": "workspace:*",
+    "@pressmake/engine-godot-4": "workspace:*",
     "@pressmake/engine-phaser-2d": "workspace:*",
+    "@pressmake/engine-three-3d": "workspace:*",
     "@pressmake/playtest": "workspace:*",
     "@pressmake/protocol": "workspace:*",
     "zod": "^3.24.2"
