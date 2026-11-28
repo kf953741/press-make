@@ -40,6 +40,7 @@ export class SunlitCoveScene extends Phaser.Scene {
   private fxGfx!: Phaser.GameObjects.Graphics;
   private heroSprite: Phaser.GameObjects.Image | null = null;
   private heroTextureReady = false;
+  private sceneCreated = false;
 
   private accumulator = 0;
   private lastRenderedTick = -1;
@@ -61,6 +62,14 @@ export class SunlitCoveScene extends Phaser.Scene {
 
   isHeroTextureLoaded(): boolean {
     return this.heroTextureReady;
+  }
+
+  isSceneReady(): boolean {
+    const cam = this.cameras?.main;
+    const canvas = this.game?.canvas;
+    const rect = canvas?.getBoundingClientRect?.();
+    const hasLayout = !rect || (rect.width > 0 && rect.height > 0);
+    return Boolean(this.sceneCreated && cam && cam.width > 0 && cam.height > 0 && hasLayout);
   }
 
   setSelectedObjectId(objectId: string | null): void {
@@ -112,6 +121,19 @@ export class SunlitCoveScene extends Phaser.Scene {
     this.drawDynamicWorld();
     this.lastRenderedTick = this.sim.state.tick;
     this.lastRenderedPhase = this.sim.state.phase;
+    this.sceneCreated = true;
+
+    this.scale.on("resize", () => {
+      if (!this.cameras?.main || this.cameras.main.width <= 0 || this.cameras.main.height <= 0) {
+        return;
+      }
+      if (this.sim.state.phase === "menu") {
+        this.snapCameraToPlayer();
+      }
+      if (this.worldGfx && this.fxGfx) {
+        this.drawDynamicWorld();
+      }
+    });
   }
 
   override update(_time: number, deltaMs: number): void {
@@ -509,31 +531,45 @@ export class SunlitCoveScene extends Phaser.Scene {
     }
   }
 
-  /** Projects stable gameplay objects into normalized [0..1] viewport screen bounds for click-to-select. */
+  /** Projects stable gameplay objects into normalized [0..1] iframe viewport screen bounds for click-to-select. */
   projectObjects(): ProjectedObject[] {
-    const cam = this.cameras.main;
-    if (!cam || cam.width <= 0 || cam.height <= 0) return [];
+    const cam = this.cameras?.main;
+    if (!this.sceneCreated || !cam || cam.width <= 0 || cam.height <= 0) return [];
     const sceneId = this.sim.state.sceneId;
     const out: ProjectedObject[] = [];
 
-    const projectCircle = (
+    // Account for actual rendered canvas bounding box inside iframe viewport so letterbox/scale/DPR stay exact!
+    const winW = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : cam.width;
+    const winH = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : cam.height;
+    const canvasRect = this.game?.canvas?.getBoundingClientRect?.();
+    const canvasLeft = canvasRect && canvasRect.width > 0 ? canvasRect.left : 0;
+    const canvasTop = canvasRect && canvasRect.height > 0 ? canvasRect.top : 0;
+    const canvasWidth = canvasRect && canvasRect.width > 0 ? canvasRect.width : winW;
+    const canvasHeight = canvasRect && canvasRect.height > 0 ? canvasRect.height : winH;
+
+    const projectWorldRect = (
       objectId: string,
       kind: string,
       label: string,
-      wx: number,
-      wy: number,
-      r: number,
+      worldLeft: number,
+      worldTop: number,
+      worldRight: number,
+      worldBottom: number,
     ) => {
-      const sx = (wx - cam.scrollX) / cam.width;
-      const sy = (wy - cam.scrollY) / cam.height;
-      const sw = (r * 2) / cam.width;
-      const sh = (r * 2) / cam.height;
-      const rawX = sx - sw / 2;
-      const rawY = sy - sh / 2;
-      const x1 = Math.max(0, Math.min(1, rawX));
-      const y1 = Math.max(0, Math.min(1, rawY));
-      const x2 = Math.max(0, Math.min(1, rawX + sw));
-      const y2 = Math.max(0, Math.min(1, rawY + sh));
+      const camX1 = (worldLeft - cam.scrollX) / cam.width;
+      const camY1 = (worldTop - cam.scrollY) / cam.height;
+      const camX2 = (worldRight - cam.scrollX) / cam.width;
+      const camY2 = (worldBottom - cam.scrollY) / cam.height;
+
+      const vpX1 = (canvasLeft + camX1 * canvasWidth) / winW;
+      const vpY1 = (canvasTop + camY1 * canvasHeight) / winH;
+      const vpX2 = (canvasLeft + camX2 * canvasWidth) / winW;
+      const vpY2 = (canvasTop + camY2 * canvasHeight) / winH;
+
+      const x1 = Math.max(0, Math.min(1, vpX1));
+      const y1 = Math.max(0, Math.min(1, vpY1));
+      const x2 = Math.max(0, Math.min(1, vpX2));
+      const y2 = Math.max(0, Math.min(1, vpY2));
       const clippedW = x2 - x1;
       const clippedH = y2 - y1;
       const inView = clippedW > 0.002 && clippedH > 0.002;
@@ -546,16 +582,33 @@ export class SunlitCoveScene extends Phaser.Scene {
       });
     };
 
+    const projectCircle = (
+      objectId: string,
+      kind: string,
+      label: string,
+      wx: number,
+      wy: number,
+      r: number,
+    ) => {
+      projectWorldRect(objectId, kind, label, wx - r, wy - r, wx + r, wy + r);
+    };
+
     const p = this.sim.state.player;
-    projectCircle("hero-sailboat", "player", "主角帆船", p.x, p.y, 24);
-    projectCircle(
-      this.sim.level.beacon.objectId,
+    projectCircle("hero-sailboat", "player", "主角帆船", p.x, p.y, 26);
+
+    // Lighthouse beacon bounds cover BOTH the beacon goal ring AND the full lighthouse tower drawn above it!
+    const b = this.sim.level.beacon;
+    const beaconHalfW = Math.max(b.radius, 22);
+    projectWorldRect(
+      b.objectId,
       "beacon",
-      this.sim.level.beacon.label,
-      this.sim.level.beacon.x,
-      this.sim.level.beacon.y,
-      this.sim.level.beacon.radius,
+      b.label,
+      b.x - beaconHalfW,
+      b.y - 134,
+      b.x + beaconHalfW,
+      b.y + b.radius,
     );
+
     for (const ring of this.sim.level.rings) {
       if (!this.sim.state.passedRingIds.includes(ring.objectId)) {
         projectCircle(ring.objectId, "ring", ring.label, ring.x, ring.y, ring.radius);

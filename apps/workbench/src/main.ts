@@ -25,6 +25,15 @@ interface StreamNote {
   role: "user" | "agent";
   text: string;
   subtext?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+interface DeferredMountRequest {
+  revision?: number;
+  seed?: number;
+  sceneId?: string;
+  captureFreeze?: boolean;
 }
 
 const state = {
@@ -35,6 +44,10 @@ const state = {
   activeTab: "game" as WorkbenchTab,
   draftValues: {} as Record<string, number | boolean>,
   dirtyKeys: new Set<string>(),
+  savedPreAbDraft: null as {
+    draftValues: Record<string, number | boolean>;
+    dirtyKeys: string[];
+  } | null,
   pickMode: false,
   mobileAspect: false,
   selectedObject: null as ProjectedStageObject | null,
@@ -43,8 +56,13 @@ const state = {
   streamNotes: [] as StreamNote[],
   lastRollbackBadge: "",
   activeTurnPhase: null as string | null,
+  activeTurnToken: null as string | null,
   isBootstrapping: false,
-  isBusyTurn: false,
+  isMutatingTurn: false,
+  workspaceSyncPending: false,
+  pendingMount: null as DeferredMountRequest | null,
+  abRequestSeq: 0,
+  diffRequestSeq: 0,
   imeComposing: false,
 };
 
@@ -136,12 +154,23 @@ function showToast(message: string, durationMs = 2800): void {
   toastTimer = setTimeout(() => dom.toast.classList.remove("visible"), durationMs);
 }
 
-function addNote(role: "user" | "agent", text: string, subtext?: string): void {
+function makeTurnToken(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function addNote(
+  role: "user" | "agent",
+  text: string,
+  opts?: { subtext?: string; actionLabel?: string; onAction?: () => void },
+): void {
   state.streamNotes.push({
     id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     role,
     text,
-    ...(subtext ? { subtext } : {}),
+    ...(opts?.subtext ? { subtext: opts.subtext } : {}),
+    ...(opts?.actionLabel && opts?.onAction
+      ? { actionLabel: opts.actionLabel, onAction: opts.onAction }
+      : {}),
   });
   if (state.streamNotes.length > 32) {
     state.streamNotes.splice(0, state.streamNotes.length - 32);
@@ -149,16 +178,41 @@ function addNote(role: "user" | "agent", text: string, subtext?: string): void {
   renderStream();
 }
 
-async function applyTheme(theme: WorkbenchTheme): Promise<void> {
-  state.theme = theme;
-  dom.appWindow.setAttribute("data-theme", theme);
-  dom.btnThemeToggle.textContent = theme === "dark" ? "暖白" : "暗色";
+function syncWindowsTitlebarOverlayInset(): void {
+  const nav = navigator as Navigator & {
+    windowControlsOverlay?: {
+      visible?: boolean;
+      getTitlebarAreaRect?: () => { x: number; width: number };
+      addEventListener?: (type: string, listener: () => void) => void;
+    };
+  };
+  const rect = nav.windowControlsOverlay?.getTitlebarAreaRect?.();
+  if (rect && rect.width > 0 && window.innerWidth > rect.width) {
+    const rightInset = Math.max(120, Math.ceil(window.innerWidth - (rect.x + rect.width)) + 12);
+    dom.appWindow.style.setProperty("--pm-win-overlay-right", `${rightInset}px`);
+  }
+}
+
+async function applyTheme(theme: WorkbenchTheme): Promise<{ ok: boolean; theme: WorkbenchTheme }> {
+  const res = await desktop.setWindowTheme({ theme });
+  if (!res?.ok) {
+    throw new Error(`Native window theme update failed for "${theme}"`);
+  }
+  state.theme = res.theme;
+  dom.appWindow.setAttribute("data-theme", res.theme);
+  dom.btnThemeToggle.textContent = res.theme === "dark" ? "暖白" : "暗色";
   try {
-    window.localStorage.setItem("pressmake.theme", theme);
+    window.localStorage.setItem("pressmake.theme", res.theme);
   } catch {
     // ignore
   }
-  await desktop.setWindowTheme({ theme }).catch(() => {});
+  return res;
+}
+
+function hasUsableStageBox(): boolean {
+  if (state.activeTab !== "game") return false;
+  const rect = dom.stageFrameBox.getBoundingClientRect();
+  return rect.width >= 16 && rect.height >= 16;
 }
 
 function setActiveTab(tab: WorkbenchTab): void {
@@ -175,6 +229,13 @@ function setActiveTab(tab: WorkbenchTab): void {
   for (const [k, id] of Object.entries(views)) {
     el(id).classList.toggle("active", k === tab);
   }
+  if (tab === "game" && state.pendingMount) {
+    const deferred = state.pendingMount;
+    state.pendingMount = null;
+    window.requestAnimationFrame(() => {
+      void mountPreviewRevision(deferred);
+    });
+  }
   if (tab === "diff") {
     void refreshDiffPanel();
   }
@@ -186,6 +247,11 @@ function formatSpecValue(value: number | boolean, unit?: string): string {
   return unit ? `${rounded}${unit === "x" ? "x" : ` ${unit}`}` : rounded;
 }
 
+function isSyncPendingSnapshot(snap: StudioProjectSnapshot | null): boolean {
+  if (!snap) return false;
+  return state.workspaceSyncPending || snap.syncState.syncedCasVersion < snap.pointers.casVersion;
+}
+
 function syncDraftFromSnapshot(): void {
   const cfg = state.snapshot?.config;
   state.draftValues = cfg ? { ...cfg.values } : {};
@@ -193,6 +259,10 @@ function syncDraftFromSnapshot(): void {
 }
 
 function getEffectiveValue(key: string, fallback: number | boolean): number | boolean {
+  const ab = stage.getAbState();
+  if (ab?.active && ab.displayedConfigValues && key in ab.displayedConfigValues) {
+    return ab.displayedConfigValues[key]!;
+  }
   if (key in state.draftValues) return state.draftValues[key]!;
   if (state.snapshot?.config && key in state.snapshot.config.values) {
     return state.snapshot.config.values[key]!;
@@ -210,50 +280,83 @@ function getDirtyPatch(): Record<string, number | boolean> {
   return patch;
 }
 
+function isAnyWriteRunning(): boolean {
+  return state.isBootstrapping || state.isMutatingTurn;
+}
+
 function updateStatusChrome(): void {
   const snap = state.snapshot;
   const currentPreview = stage.getCurrentPreview();
-  const rev = currentPreview?.revision ?? snap?.pointers.previewRev ?? null;
-  const hasDirty = state.dirtyKeys.size > 0;
+  const ab = stage.getAbState();
+  const inAb = Boolean(ab?.active);
+  const bridgeMode = stage.getBridgeMode();
+  const isLegacy = bridgeMode === "legacy";
+  const syncPending = isSyncPendingSnapshot(snap);
+
+  // Strictly reflect the ACTUAL mounted revision on stage (never lie "v1" while running draft rev=null!)
+  const mountedRev = currentPreview ? currentPreview.revision : (snap?.pointers.previewRev ?? null);
+  const hasDirty = !inAb && state.dirtyKeys.size > 0;
   const hasProject = Boolean(snap);
-  const canCommit = Boolean(snap && snap.pointers.previewRev !== null && !state.isBusyTurn);
+  const canCommit = Boolean(
+    snap &&
+      snap.pointers.previewRev !== null &&
+      !isAnyWriteRunning() &&
+      !inAb &&
+      !syncPending &&
+      !snap.needsRepair,
+  );
 
   dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
   dom.topProjectEngine.textContent = snap ? snap.project.engineId : "Phaser 2D";
 
   dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
-  dom.verBtnLabel.textContent = rev !== null ? `v${rev}` : "草稿";
+  dom.verBtnLabel.textContent = mountedRev !== null ? `v${mountedRev}` : "草稿";
   dom.btnTopRestart.disabled = !currentPreview;
   dom.btnStageRestart.disabled = !currentPreview;
-  dom.btnPickMode.disabled = !currentPreview || stage.getBridgeMode() !== "connected";
-  dom.btnExportZip.disabled = !snap || snap.pointers.previewRev === null || state.isBusyTurn;
-  dom.btnAbToggle.disabled = !snap || snap.revisions.length < 2 || state.isBusyTurn;
+  dom.btnPickMode.disabled = !currentPreview || bridgeMode !== "connected";
+  dom.btnExportZip.disabled = !canCommit;
+  dom.btnAbToggle.disabled =
+    !snap || snap.revisions.length < 2 || isAnyWriteRunning() || syncPending;
+  dom.btnAspectToggle.disabled = inAb;
 
-  // Clear 3-state indicator: 正在验证 / 试玩草稿 / 已保存 vN
+  // Clear honest status pill: 需要修复 / 工作区待恢复 / A/B 对比中 / 正在验证 / 试玩草稿 / 已保存 vN
   dom.stageStateDot.className = "status-dot";
   if (!snap) {
     dom.stageStateText.textContent = "准备就绪";
   } else if (snap.needsRepair) {
     dom.stageStateDot.classList.add("rose");
     dom.stageStateText.textContent = "需要修复";
-  } else if (state.isBusyTurn || state.isBootstrapping) {
+  } else if (syncPending) {
+    dom.stageStateDot.classList.add("rose");
+    dom.stageStateText.textContent = "工作区同步待恢复";
+  } else if (inAb && ab) {
+    dom.stageStateDot.classList.add("amber");
+    dom.stageStateText.textContent = `A/B 只读对比 · ${ab.showing} (v${ab.showing === "A" ? ab.revA : ab.revB})`;
+  } else if (isAnyWriteRunning()) {
     dom.stageStateDot.classList.add("pulse");
     dom.stageStateText.textContent = state.activeTurnPhase
       ? `正在验证（${state.activeTurnPhase}）`
       : "正在验证…";
-  } else if (hasDirty || currentPreview?.isPrebuiltSample || rev === null) {
+  } else if (hasDirty || currentPreview?.isPrebuiltSample || mountedRev === null) {
     dom.stageStateDot.classList.add("amber");
     dom.stageStateText.textContent =
-      rev === null ? "试玩草稿（等待 v1 验证）" : `试玩草稿（基于 v${rev}）`;
+      mountedRev === null
+        ? snap.pointers.previewRev !== null
+          ? `试玩草稿（v${snap.pointers.previewRev} 已就绪）`
+          : "试玩草稿（未生成 v1）"
+        : `试玩草稿（基于 v${mountedRev}）`;
   } else {
-    dom.stageStateText.textContent = `已保存 v${rev}`;
+    dom.stageStateText.textContent = `已保存 v${mountedRev}`;
   }
 
   dom.verBtnDot.className =
-    hasDirty || rev === null ? "status-dot amber" : "status-dot";
+    syncPending || snap?.needsRepair
+      ? "status-dot rose"
+      : hasDirty || mountedRev === null
+        ? "status-dot amber"
+        : "status-dot";
 
-  // Turn progress banner
-  const showProgress = Boolean(state.isBusyTurn || state.isBootstrapping);
+  const showProgress = isAnyWriteRunning();
   dom.turnProgressBanner.classList.toggle("open", showProgress);
   if (showProgress) {
     dom.turnProgressLabel.textContent = state.activeTurnPhase
@@ -261,10 +364,14 @@ function updateStatusChrome(): void {
       : "正在构建与双视口试玩验收…";
   }
 
-  // Quick strip controls
-  const slidersEnabled = Boolean(currentPreview && snap && !state.isBusyTurn);
-  dom.quickTurnRate.disabled = !slidersEnabled;
-  dom.quickBoost.disabled = !slidersEnabled;
+  // Live tuning sliders stay ENABLED during background v1 bootstrap (`isBootstrapping`)!
+  // Locked during read-only A/B compare, explicit mutation turn, or sync recovery!
+  const canEditValues = Boolean(
+    currentPreview && snap && !state.isMutatingTurn && !inAb && !syncPending && !snap.needsRepair,
+  );
+  const canLiveHotPatch = canEditValues && bridgeMode === "connected";
+  dom.quickTurnRate.disabled = !canEditValues || isLegacy;
+  dom.quickBoost.disabled = !canEditValues || isLegacy;
   const turnVal = Number(getEffectiveValue("turnRate", 3.1));
   const boostVal = Number(getEffectiveValue("boostMultiplier", 1.65));
   dom.quickTurnRate.value = String(turnVal);
@@ -272,25 +379,44 @@ function updateStatusChrome(): void {
   dom.quickBoost.value = String(boostVal);
   dom.quickBoostVal.textContent = formatSpecValue(boostVal, "x");
 
+  if (inAb) {
+    dom.tuningFootHint.textContent = "A/B 只读对比模式：已锁定参数与视口，退出对比后恢复草稿编辑";
+  } else if (isLegacy) {
+    dom.tuningFootHint.textContent =
+      "旧版 Stage 1 产物（legacy 模式）：不支持实时热调，修改滑条后请点击保存生成新版";
+  } else if (syncPending) {
+    dom.tuningFootHint.textContent = "工作区同步尚未完成，请重新打开项目自动恢复后再继续写入";
+  } else if (canLiveHotPatch) {
+    dom.tuningFootHint.textContent = "拖动通过 MessageChannel 即时生效，保存后自动运行双视口验收";
+  } else {
+    dom.tuningFootHint.textContent = "保存后将自动运行构建与双视口试玩验收";
+  }
+
   const nextRevNum = Math.max(0, ...(snap?.revisions.map((r) => r.revision) ?? [])) + 1;
-  dom.btnQuickReset.disabled = !hasDirty || state.isBusyTurn;
+  dom.btnQuickReset.disabled = !hasDirty || state.isMutatingTurn || inAb || syncPending;
   dom.btnQuickSave.disabled = !hasDirty || !canCommit;
-  dom.btnQuickSave.textContent = canCommit ? `保存为 v${nextRevNum}` : "等待 v1 就绪";
+  dom.btnQuickSave.textContent = syncPending
+    ? "待恢复工作区"
+    : inAb
+      ? "A/B 只读中"
+      : canCommit
+        ? `保存为 v${nextRevNum}`
+        : state.isBootstrapping
+          ? "v1 验收中…"
+          : "等待 v1 就绪";
 
-  dom.btnFullReset.disabled = !hasDirty || state.isBusyTurn;
-  dom.btnFullSave.disabled = !hasDirty || !canCommit;
-  dom.btnFullSave.textContent = canCommit ? `保存为 v${nextRevNum}` : "等待 v1 就绪";
+  dom.btnFullReset.disabled = dom.btnQuickReset.disabled;
+  dom.btnFullSave.disabled = dom.btnQuickSave.disabled;
+  dom.btnFullSave.textContent = dom.btnQuickSave.textContent;
 
-  // A/B compare bar
-  const ab = stage.getAbState();
-  dom.abBar.classList.toggle("open", Boolean(ab?.active));
-  dom.btnAbToggle.classList.toggle("active", Boolean(ab?.active));
-  if (ab?.active) {
+  dom.abBar.classList.toggle("open", inAb);
+  dom.btnAbToggle.classList.toggle("active", inAb);
+  if (inAb && ab) {
     dom.btnAbA.textContent = `A · v${ab.revA}`;
     dom.btnAbB.textContent = `B · v${ab.revB}`;
     dom.btnAbA.classList.toggle("active", ab.showing === "A");
     dom.btnAbB.classList.toggle("active", ab.showing === "B");
-    dom.abSeedLabel.textContent = `同起点 seed=${ab.seed} · scene=${ab.sceneId}`;
+    dom.abSeedLabel.textContent = `同起点只读 · seed=${ab.seed} · scene=${ab.sceneId}`;
   }
 }
 
@@ -322,6 +448,10 @@ function renderTuningPanel(): void {
     return;
   }
 
+  const inAb = Boolean(stage.getAbState()?.active);
+  const syncPending = isSyncPendingSnapshot(state.snapshot);
+  const disabled = inAb || state.isMutatingTurn || syncPending || Boolean(state.snapshot?.needsRepair);
+
   for (const spec of specs) {
     const item = document.createElement("div");
     item.className = "tune-item";
@@ -341,6 +471,7 @@ function renderTuningPanel(): void {
       const check = document.createElement("input");
       check.type = "checkbox";
       check.checked = Boolean(curVal);
+      check.disabled = disabled;
       check.addEventListener("change", () => {
         valSpan.textContent = formatSpecValue(check.checked);
         void handleLiveParamChange(spec.key, check.checked);
@@ -354,6 +485,7 @@ function renderTuningPanel(): void {
       slider.max = String(spec.max ?? 100);
       slider.step = String(spec.step ?? 0.1);
       slider.value = String(curVal);
+      slider.disabled = disabled;
       slider.dataset.tuneKey = spec.key;
       slider.addEventListener("input", () => {
         const nextNum = Number(slider.value);
@@ -378,6 +510,8 @@ function renderAssetsPanel(): void {
     return;
   }
 
+  const syncPending = isSyncPendingSnapshot(state.snapshot);
+  const inAb = Boolean(stage.getAbState()?.active);
   for (const slot of slots) {
     const row = document.createElement("div");
     row.className = "slot-row";
@@ -400,8 +534,14 @@ function renderAssetsPanel(): void {
     actions.className = "slot-actions";
     const importBtn = document.createElement("button");
     importBtn.className = "outline-btn";
+    importBtn.dataset.slotId = slot.slotId;
     importBtn.textContent = "导入本地图片并采纳";
-    importBtn.disabled = state.isBusyTurn || !state.snapshot || state.snapshot.pointers.previewRev === null;
+    importBtn.disabled =
+      isAnyWriteRunning() ||
+      inAb ||
+      syncPending ||
+      !state.snapshot ||
+      state.snapshot.pointers.previewRev === null;
     importBtn.addEventListener("click", () => {
       void handleImportAsset(slot.slotId);
     });
@@ -414,21 +554,35 @@ function renderAssetsPanel(): void {
 
 async function refreshDiffPanel(): Promise<void> {
   const snap = state.snapshot;
-  const revNum = stage.getCurrentPreview()?.revision ?? snap?.pointers.previewRev ?? null;
+  const currentPreview = stage.getCurrentPreview();
+  const revNum = currentPreview ? currentPreview.revision : (snap?.pointers.previewRev ?? null);
+  const reqSeq = ++state.diffRequestSeq;
+
   if (!snap || revNum === null) {
     dom.diffHeading.textContent = "版本变更摘要";
-    dom.diffBody.textContent = "尚未生成已验证版本，等待 v1 验收完成后即可查看差异。";
+    dom.diffMeta.textContent = "只读差异视图 · 完整代码编辑将在 Stage 2 开放";
+    dom.diffBody.textContent = "尚未挂载已验证版本，等待 v1 验收完成并挂载后即可查看差异。";
     return;
   }
 
+  const expectedSessionId = snap.projectSessionId;
   dom.diffHeading.textContent = `v${revNum} 变更摘要`;
   dom.diffBody.textContent = "正在读取版本配置与资产差异…";
   try {
     const summary: RevisionDiffSummary = await desktop.getRevisionSummary({
       projectId: snap.project.projectId,
-      projectSessionId: snap.projectSessionId,
+      projectSessionId: expectedSessionId,
       revision: revNum,
     });
+    // Guard against stale async responses after project switch or newer revision mount!
+    if (
+      reqSeq !== state.diffRequestSeq ||
+      state.snapshot?.projectSessionId !== expectedSessionId ||
+      summary.revision.revision !== revNum
+    ) {
+      return;
+    }
+
     dom.diffMeta.textContent = summary.previousRevision
       ? `对比 v${summary.previousRevision.revision} → v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel}`
       : `初始版本 v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel}`;
@@ -493,7 +647,12 @@ async function refreshDiffPanel(): Promise<void> {
       dom.diffBody.appendChild(note);
     }
   } catch (err) {
-    dom.diffBody.textContent = `读取差异失败：${err instanceof Error ? err.message : String(err)}`;
+    if (reqSeq !== state.diffRequestSeq) return;
+    dom.diffBody.innerHTML = "";
+    const errNode = document.createElement("div");
+    errNode.className = "diff-del";
+    errNode.textContent = `读取 v${revNum} 差异失败（CAS 快照不可读或损坏）：${err instanceof Error ? err.message : String(err)}`;
+    dom.diffBody.appendChild(errNode);
   }
 }
 
@@ -509,12 +668,14 @@ function renderVersionPopover(): void {
     return;
   }
 
-  const currentRev = stage.getCurrentPreview()?.revision ?? snap.pointers.previewRev;
+  const currentPreview = stage.getCurrentPreview();
+  const mountedRev = currentPreview ? currentPreview.revision : snap.pointers.previewRev;
+  const syncPending = isSyncPendingSnapshot(snap);
   const sorted = [...snap.revisions].sort((a, b) => b.revision - a.revision);
   for (const rev of sorted) {
     const row = document.createElement("div");
     row.className = "pop-row";
-    if (rev.revision === currentRev) row.classList.add("current");
+    if (rev.revision === mountedRev) row.classList.add("current");
 
     const main = document.createElement("div");
     main.className = "pop-main";
@@ -523,32 +684,50 @@ function renderVersionPopover(): void {
     const sub = document.createElement("span");
     sub.textContent =
       rev.revision === snap.pointers.previewRev
-        ? `当前线上版本 · ${rev.artifactDigestLabel}`
+        ? mountedRev === null
+          ? `已就绪版本（舞台仍显示草稿） · ${rev.artifactDigestLabel}`
+          : `当前线上版本 · ${rev.artifactDigestLabel}`
         : `已通过试玩验收 · ${rev.artifactDigestLabel}`;
     main.append(strong, sub);
 
     const actions = document.createElement("div");
     actions.className = "pop-actions";
 
-    if (snap.revisions.length >= 2 && rev.revision !== currentRev && currentRev !== null) {
+    if (snap.revisions.length >= 2 && rev.revision !== snap.pointers.previewRev && snap.pointers.previewRev !== null) {
       const abBtn = document.createElement("button");
       abBtn.className = "outline-btn";
       abBtn.style.height = "21px";
       abBtn.style.padding = "0 7px";
       abBtn.style.fontSize = "10px";
       abBtn.textContent = "A/B";
+      abBtn.disabled = isAnyWriteRunning() || syncPending;
       abBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         dom.verPopover.classList.remove("open");
-        void startAbCompare(rev.revision, currentRev);
+        void startAbCompare(rev.revision, snap.pointers.previewRev!);
       });
       actions.appendChild(abBtn);
     }
 
     if (rev.revision === snap.pointers.previewRev) {
-      const dot = document.createElement("span");
-      dot.className = "status-dot";
-      actions.appendChild(dot);
+      if (mountedRev === null) {
+        const mountBtn = document.createElement("button");
+        mountBtn.className = "outline-btn";
+        mountBtn.style.height = "21px";
+        mountBtn.style.padding = "0 7px";
+        mountBtn.style.fontSize = "10px";
+        mountBtn.textContent = `切到 v${rev.revision}`;
+        mountBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          dom.verPopover.classList.remove("open");
+          void mountPreviewRevision({ revision: rev.revision, captureFreeze: true });
+        });
+        actions.appendChild(mountBtn);
+      } else {
+        const dot = document.createElement("span");
+        dot.className = "status-dot";
+        actions.appendChild(dot);
+      }
     } else {
       const rbBtn = document.createElement("button");
       rbBtn.className = "outline-btn";
@@ -556,7 +735,7 @@ function renderVersionPopover(): void {
       rbBtn.style.padding = "0 7px";
       rbBtn.style.fontSize = "10px";
       rbBtn.textContent = "回退";
-      rbBtn.disabled = state.isBusyTurn;
+      rbBtn.disabled = isAnyWriteRunning() || syncPending;
       rbBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         dom.verPopover.classList.remove("open");
@@ -600,6 +779,7 @@ async function toggleProofDrawer(revNum: number): Promise<void> {
       projectSessionId: snap.projectSessionId,
       revision: revNum,
     });
+    if (state.snapshot?.projectSessionId !== snap.projectSessionId) return;
     state.evidenceCache.set(revNum, res);
     renderStream();
   } catch (err) {
@@ -724,6 +904,14 @@ function renderStream(): void {
         sub.textContent = note.subtext;
         wrap.appendChild(sub);
       }
+      if (note.actionLabel && note.onAction) {
+        const actBtn = document.createElement("button");
+        actBtn.className = "outline-btn";
+        actBtn.style.alignSelf = "flex-start";
+        actBtn.textContent = note.actionLabel;
+        actBtn.addEventListener("click", note.onAction);
+        wrap.appendChild(actBtn);
+      }
       dom.chatScroll.appendChild(wrap);
     }
   }
@@ -754,14 +942,16 @@ function setFreezeFrame(dataUrl: string | null): void {
   }
 }
 
-async function mountPreviewRevision(opts?: {
-  revision?: number;
-  seed?: number;
-  sceneId?: string;
-  captureFreeze?: boolean;
-}): Promise<PreviewSessionInfo | null> {
+async function mountPreviewRevision(opts?: DeferredMountRequest): Promise<PreviewSessionInfo | null> {
   const snap = state.snapshot;
   if (!snap) return null;
+
+  // P0-1: Never initialize Phaser inside a hidden 0x0 tab container!
+  if (!hasUsableStageBox()) {
+    state.pendingMount = opts ? { ...opts } : {};
+    return null;
+  }
+  state.pendingMount = null;
 
   const preview = await desktop.startPreview({
     projectId: snap.project.projectId,
@@ -770,6 +960,10 @@ async function mountPreviewRevision(opts?: {
     ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
     ...(opts?.sceneId !== undefined ? { sceneId: opts.sceneId } : {}),
   });
+
+  if (state.snapshot?.projectSessionId !== snap.projectSessionId) {
+    return null;
+  }
 
   dom.welcomeOverlay.classList.add("hidden");
   clearSelectionUi();
@@ -782,7 +976,11 @@ async function mountPreviewRevision(opts?: {
     captureRect: captureStageFreezeUrl,
   });
 
-  if (mountRes.mounted && mountRes.bridge.mode === "connected") {
+  if (!mountRes.mounted) {
+    return null;
+  }
+
+  if (mountRes.bridge.mode === "connected") {
     const dirty = getDirtyPatch();
     if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
       await stage.bridge.tune(dirty);
@@ -790,6 +988,7 @@ async function mountPreviewRevision(opts?: {
   }
 
   updateStatusChrome();
+  renderTuningPanel();
   renderVersionPopover();
   return preview;
 }
@@ -798,11 +997,33 @@ async function refreshSnapshot(): Promise<StudioProjectSnapshot | null> {
   try {
     const snap = await desktop.getProjectState();
     state.snapshot = snap;
+    state.workspaceSyncPending = snap.syncState.syncedCasVersion < snap.pointers.casVersion;
     return snap;
   } catch {
     state.snapshot = null;
+    state.workspaceSyncPending = false;
     return null;
   }
+}
+
+async function resetToNoProjectState(): Promise<void> {
+  state.snapshot = null;
+  state.workspaceSyncPending = false;
+  state.pendingMount = null;
+  state.draftValues = {};
+  state.dirtyKeys.clear();
+  state.savedPreAbDraft = null;
+  state.evidenceCache.clear();
+  state.openProofRevs.clear();
+  await stage.unmount(dom.stageFrame);
+  clearSelectionUi();
+  dom.welcomeOverlay.classList.remove("hidden");
+  renderRail();
+  renderTuningPanel();
+  renderAssetsPanel();
+  renderVersionPopover();
+  renderStream();
+  updateStatusChrome();
 }
 
 async function refreshManagedProjects(): Promise<void> {
@@ -810,67 +1031,59 @@ async function refreshManagedProjects(): Promise<void> {
   renderRail();
 }
 
-async function startZeroKeyQuickStart(): Promise<void> {
-  if (state.isBusyTurn) return;
+async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<void> {
+  const token = makeTurnToken("v1");
+  state.isBootstrapping = true;
+  state.activeTurnToken = token;
+  state.activeTurnPhase = "后台验收 v1";
+  updateStatusChrome();
   try {
-    state.isBusyTurn = true;
-    state.isBootstrapping = true;
-    state.activeTurnPhase = "初始化草稿";
-    updateStatusChrome();
-
-    const snap = await desktop.createManagedProject({
-      name: "Sunlit Cove",
-      skeletonId: "sunlit-cove",
-      autoBootstrapV1: false,
-    });
-    state.snapshot = snap;
-    state.evidenceCache.clear();
-    state.openProofRevs.clear();
-    state.streamNotes = [];
-    syncDraftFromSnapshot();
-    renderTuningPanel();
-    renderAssetsPanel();
-    renderStream();
-    await refreshManagedProjects();
-
-    // Immediately launch instant draft preview (~300ms) so the user sails right away!
-    addNote(
-      "agent",
-      "Sunlit Cove 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或拖动下方滑条实时调手感。",
-      "后台正在自动完成构建与双视口试玩验收（v1）…",
-    );
-    await mountPreviewRevision({ captureFreeze: false });
-
-    // Bootstrap verified v1 in background without interrupting live play
-    state.activeTurnPhase = "后台验收 v1";
-    updateStatusChrome();
     const res = await desktop.ensureV1Bootstrapped({
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
+      turnToken: token,
     });
+    if (state.snapshot?.projectSessionId !== snap.projectSessionId) return;
 
-    await refreshSnapshot();
+    const latestSnap = await refreshSnapshot();
     state.isBootstrapping = false;
-    state.isBusyTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
 
     if (res?.committed && res.revision) {
-      addNote(
-        "agent",
-        `已锁定首个可回退版本 v${res.revision.revision}（双视口试玩验收全部通过）。`,
-        state.dirtyKeys.size > 0
-          ? "你当前的滑条草稿已保留，点击「保存为 v2」即可生成你的专属版本。"
-          : "你可以继续微调手感、点击「点选」图标框选舞台对象，或导出 itch.io HTML5 ZIP。",
-      );
-      if (state.dirtyKeys.size === 0 && stage.getCurrentPreview()?.isPrebuiltSample) {
-        // Keep current play smooth; upgrade preview seamlessly only if still on title screen
-        const phase = stage.getLastProjection()?.phase;
-        if (!phase || phase === "title") {
-          await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latestSnap)) {
+        state.workspaceSyncPending = true;
+        addNote("agent", `v${res.revision.revision} 已提交到账本，但工作区同步待恢复。`, {
+          subtext: "请点击下方按钮重新打开项目自动完成工作区同步。",
+          actionLabel: "重新打开恢复工作区",
+          onAction: () => {
+            if (latestSnap) void openProjectByPath(latestSnap.workspaceDir);
+          },
+        });
+      } else {
+        addNote("agent", `已锁定首个可回退版本 v${res.revision.revision}（双视口试玩验收全部通过）。`, {
+          subtext:
+            state.dirtyKeys.size > 0
+              ? "你当前的滑条草稿已保留，点击「保存为 v2」即可生成你的专属版本。"
+              : "你可以继续微调手感、点击「点选」图标框选舞台对象，或导出 itch.io HTML5 ZIP。",
+        });
+        if (state.dirtyKeys.size === 0 && stage.getCurrentPreview()?.isPrebuiltSample) {
+          // Correct menu phase check (`"menu"` from sim.ts) so clean menu draft seamlessly upgrades to verified v1!
+          const phase = stage.getLastProjection()?.phase;
+          if (!phase || phase === "menu") {
+            await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+          }
         }
       }
-    } else if (res?.cancelled) {
-      addNote("agent", "后台 v1 初始化已取消（草稿仍可继续试玩）。");
+    } else if (res?.errorCode === "TURN_CANCELLED") {
+      addNote("agent", "已取消后台 v1 初始化（草稿仍可继续试玩和实时调手感）。", {
+        actionLabel: "重新初始化 v1",
+        onAction: () => {
+          if (state.snapshot && !isAnyWriteRunning()) {
+            void runBackgroundV1Bootstrap(state.snapshot);
+          }
+        },
+      });
     } else if (res?.errorMessage) {
       showToast(`v1 验证未通过：${res.errorMessage}`, 4200);
     }
@@ -882,7 +1095,52 @@ async function startZeroKeyQuickStart(): Promise<void> {
     updateStatusChrome();
   } catch (err) {
     state.isBootstrapping = false;
-    state.isBusyTurn = false;
+    state.activeTurnToken = null;
+    state.activeTurnPhase = null;
+    updateStatusChrome();
+    showToast(`v1 初始化异常：${err instanceof Error ? err.message : String(err)}`, 4200);
+  }
+}
+
+async function startZeroKeyQuickStart(): Promise<void> {
+  if (isAnyWriteRunning()) return;
+  try {
+    state.isBootstrapping = true;
+    state.activeTurnPhase = "初始化草稿";
+    updateStatusChrome();
+
+    const snap = await desktop.createManagedProject({
+      name: "Sunlit Cove",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    state.snapshot = snap;
+    state.workspaceSyncPending = false;
+    state.evidenceCache.clear();
+    state.openProofRevs.clear();
+    state.streamNotes = [];
+    state.savedPreAbDraft = null;
+    stage.setAbState(null);
+    syncDraftFromSnapshot();
+    setActiveTab("game");
+    renderTuningPanel();
+    renderAssetsPanel();
+    renderStream();
+    await refreshManagedProjects();
+
+    // Launch instant draft preview (~300ms) so the creator sails & tunes immediately!
+    addNote(
+      "agent",
+      "Sunlit Cove 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方两个滑条实时调手感。",
+      { subtext: "后台正在自动完成构建与双视口试玩验收（v1）…" },
+    );
+    await mountPreviewRevision({ captureFreeze: false });
+
+    // Run verified v1 bootstrap in background WITHOUT locking live tuning sliders!
+    await runBackgroundV1Bootstrap(snap);
+  } catch (err) {
+    state.isBootstrapping = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
     updateStatusChrome();
     showToast(`启动失败：${err instanceof Error ? err.message : String(err)}`, 4200);
@@ -890,15 +1148,18 @@ async function startZeroKeyQuickStart(): Promise<void> {
 }
 
 async function openProjectByPath(projectDir: string): Promise<void> {
-  if (state.isBusyTurn) return;
+  if (isAnyWriteRunning()) return;
   try {
     const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
     state.snapshot = snap;
+    state.workspaceSyncPending = snap.syncState.syncedCasVersion < snap.pointers.casVersion;
     state.evidenceCache.clear();
     state.openProofRevs.clear();
     state.streamNotes = [];
+    state.savedPreAbDraft = null;
     stage.setAbState(null);
     syncDraftFromSnapshot();
+    setActiveTab("game");
     renderRail();
     renderTuningPanel();
     renderAssetsPanel();
@@ -906,29 +1167,33 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     renderStream();
     await mountPreviewRevision({ captureFreeze: false });
     if (snap.pointers.previewRev === null && !snap.needsRepair) {
-      state.isBootstrapping = true;
-      state.isBusyTurn = true;
-      updateStatusChrome();
-      await desktop.ensureV1Bootstrapped({
-        projectId: snap.project.projectId,
-        projectSessionId: snap.projectSessionId,
-      });
-      await refreshSnapshot();
-      state.isBootstrapping = false;
-      state.isBusyTurn = false;
-      renderVersionPopover();
-      renderStream();
+      await runBackgroundV1Bootstrap(snap);
     }
     updateStatusChrome();
   } catch (err) {
-    state.isBootstrapping = false;
-    state.isBusyTurn = false;
-    updateStatusChrome();
+    // Reconcile UI strictly with actual Host state so failed open NEVER leaves ghost UI!
+    const actual = await refreshSnapshot();
+    if (!actual) {
+      await resetToNoProjectState();
+    } else {
+      renderRail();
+      renderTuningPanel();
+      renderAssetsPanel();
+      renderVersionPopover();
+      updateStatusChrome();
+    }
     showToast(`打开项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   }
 }
 
 async function handleLiveParamChange(key: string, value: number | boolean): Promise<void> {
+  // P0-3: Strictly forbid mutating parameters during read-only A/B comparison or sync pending!
+  if (stage.getAbState()?.active || state.isMutatingTurn || isSyncPendingSnapshot(state.snapshot)) {
+    updateStatusChrome();
+    renderTuningPanel();
+    return;
+  }
+
   state.draftValues[key] = value;
   const savedVal = state.snapshot?.config?.values[key];
   if (savedVal === value) {
@@ -937,7 +1202,6 @@ async function handleLiveParamChange(key: string, value: number | boolean): Prom
     state.dirtyKeys.add(key);
   }
 
-  // Keep full-panel slider synced if changed from quick strip
   const panelSlider = dom.fullTuneList.querySelector<HTMLInputElement>(
     `input[data-tune-key="${CSS.escape(key)}"]`,
   );
@@ -957,11 +1221,16 @@ async function handleLiveParamChange(key: string, value: number | boolean): Prom
 
   // Hot-patch over MessageChannel with ZERO iframe reload!
   if (stage.getBridgeMode() === "connected") {
-    await stage.bridge.tune({ [key]: value });
+    const res = await stage.bridge.tune({ [key]: value });
+    if (res?.tuning && key in res.tuning) {
+      // Align local draft value with step-quantized value applied by preview bridge!
+      state.draftValues[key] = res.tuning[key]!;
+    }
   }
 }
 
 async function handleResetDraft(): Promise<void> {
+  if (stage.getAbState()?.active || state.isMutatingTurn) return;
   syncDraftFromSnapshot();
   renderTuningPanel();
   updateStatusChrome();
@@ -971,14 +1240,24 @@ async function handleResetDraft(): Promise<void> {
   showToast("已还原至最近保存的已验证参数");
 }
 
-async function handleSaveTuning(customPrompt?: string): Promise<void> {
+async function handleSaveTuning(): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || state.isBusyTurn) return;
+  if (
+    !snap ||
+    snap.pointers.previewRev === null ||
+    isAnyWriteRunning() ||
+    stage.getAbState()?.active ||
+    isSyncPendingSnapshot(snap)
+  ) {
+    return;
+  }
   const patch = getDirtyPatch();
   if (Object.keys(patch).length === 0) return;
 
+  const token = makeTurnToken("tune");
   try {
-    state.isBusyTurn = true;
+    state.isMutatingTurn = true;
+    state.activeTurnToken = token;
     state.activeTurnPhase = "构建与试玩验证";
     updateStatusChrome();
 
@@ -988,19 +1267,37 @@ async function handleSaveTuning(customPrompt?: string): Promise<void> {
       expectedRevision: snap.pointers.previewRev,
       expectedCasVersion: snap.pointers.casVersion,
       tuningPatch: patch,
-      ...(customPrompt ? { prompt: customPrompt } : {}),
+      turnToken: token,
     });
 
-    await refreshSnapshot();
-    state.isBusyTurn = false;
+    const latestSnap = await refreshSnapshot();
+    state.isMutatingTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
 
     if (res.committed && res.revision) {
-      syncDraftFromSnapshot();
-      stage.setAbState(null);
-      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-      showToast(`已保存并通过试玩验收：v${res.revision.revision}`);
-    } else if (res.cancelled) {
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latestSnap)) {
+        state.workspaceSyncPending = true;
+        addNote(
+          "agent",
+          `v${res.revision.revision} 已写入账本，但工作区同步失败（待恢复）。`,
+          {
+            subtext: "请点击下方按钮重新打开项目自动恢复工作区一致性。",
+            actionLabel: "重新打开恢复工作区",
+            onAction: () => {
+              if (latestSnap) void openProjectByPath(latestSnap.workspaceDir);
+            },
+          },
+        );
+        showToast(`v${res.revision.revision} 已提交但工作区同步待恢复`, 4200);
+      } else {
+        syncDraftFromSnapshot();
+        stage.setAbState(null);
+        setActiveTab("game");
+        await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+        showToast(`已保存并通过试玩验收：v${res.revision.revision}`);
+      }
+    } else if (res.errorCode === "TURN_CANCELLED") {
       showToast("本次验证已取消，主舞台未受影响");
     } else {
       addNote("agent", `尝试修改被试玩门禁拦截（未覆盖主舞台）：${res.errorMessage ?? "断言未通过"}`);
@@ -1014,7 +1311,8 @@ async function handleSaveTuning(customPrompt?: string): Promise<void> {
     updateStatusChrome();
     if (state.activeTab === "diff") void refreshDiffPanel();
   } catch (err) {
-    state.isBusyTurn = false;
+    state.isMutatingTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
     updateStatusChrome();
     showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
@@ -1023,10 +1321,14 @@ async function handleSaveTuning(customPrompt?: string): Promise<void> {
 
 async function handleRollback(targetRevision: number): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || state.isBusyTurn) return;
+  if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) {
+    return;
+  }
 
+  const token = makeTurnToken("rb");
   try {
-    state.isBusyTurn = true;
+    state.isMutatingTurn = true;
+    state.activeTurnToken = token;
     state.activeTurnPhase = `回退至 v${targetRevision}`;
     updateStatusChrome();
 
@@ -1036,24 +1338,50 @@ async function handleRollback(targetRevision: number): Promise<void> {
       targetRevision,
       expectedRevision: snap.pointers.previewRev,
       expectedCasVersion: snap.pointers.casVersion,
+      turnToken: token,
     });
 
-    await refreshSnapshot();
-    state.isBusyTurn = false;
+    const latestSnap = await refreshSnapshot();
+    state.isMutatingTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
 
     if (res.committed && res.revision) {
-      syncDraftFromSnapshot();
-      stage.setAbState(null);
-      if (res.rollbackTimingMs) {
-        state.lastRollbackBadge = `SQL ${res.rollbackTimingMs.sqlCommitMs}ms / 总 ${res.rollbackTimingMs.totalMs}ms`;
+      // P0-4: NEVER report rollback success or sync stale workspace sliders if workspaceSyncPending is true!
+      const syncPending = Boolean(res.workspaceSyncPending || isSyncPendingSnapshot(latestSnap));
+      if (syncPending) {
+        state.workspaceSyncPending = true;
+        addNote(
+          "agent",
+          `账本指针已切回 v${targetRevision}，但本地工作区同步失败（工作区与产物暂不一致）。`,
+          {
+            subtext: "请点击下方按钮重新打开项目以自动完成工作区恢复，恢复前已暂停进一步写入。",
+            actionLabel: "重新打开恢复工作区",
+            onAction: () => {
+              if (latestSnap) void openProjectByPath(latestSnap.workspaceDir);
+            },
+          },
+        );
+        showToast(`账本已切回 v${targetRevision}，但工作区同步待恢复`, 4500);
+      } else {
+        syncDraftFromSnapshot();
+        stage.setAbState(null);
+        state.savedPreAbDraft = null;
+        setActiveTab("game");
+        const mountT0 = performance.now();
+        await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+        const stageReadyMs = Math.round(performance.now() - mountT0);
+        if (res.rollbackTimingMs) {
+          state.lastRollbackBadge = `SQL ${res.rollbackTimingMs.sqlCommitMs}ms / 同步 ${res.rollbackTimingMs.totalMs}ms / 首帧 ${stageReadyMs}ms`;
+        }
+        showToast(
+          res.rollbackTimingMs
+            ? `已回退至 v${targetRevision}（SQL ${res.rollbackTimingMs.sqlCommitMs}ms · 同步 ${res.rollbackTimingMs.totalMs}ms · 首帧 ${stageReadyMs}ms）`
+            : `已回退至 v${targetRevision}`,
+        );
       }
-      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-      showToast(
-        res.rollbackTimingMs
-          ? `已秒级回退至 v${targetRevision}（新版本 v${res.revision.revision} · SQL ${res.rollbackTimingMs.sqlCommitMs}ms）`
-          : `已回退至 v${targetRevision}（新版本 v${res.revision.revision}）`,
-      );
+    } else if (res.errorCode === "TURN_CANCELLED") {
+      showToast("回退已取消");
     } else {
       showToast(`回退失败：${res.errorMessage ?? "未知错误"}`, 4000);
     }
@@ -1065,19 +1393,85 @@ async function handleRollback(targetRevision: number): Promise<void> {
     updateStatusChrome();
     if (state.activeTab === "diff") void refreshDiffPanel();
   } catch (err) {
-    state.isBusyTurn = false;
+    state.isMutatingTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
     updateStatusChrome();
     showToast(`回退异常：${err instanceof Error ? err.message : String(err)}`, 4000);
   }
 }
 
+async function mountAbSide(
+  reqSeq: number,
+  side: "A" | "B",
+  revA: number,
+  revB: number,
+  seed: number,
+  sceneId: string,
+): Promise<boolean> {
+  const snap = state.snapshot;
+  if (!snap) return false;
+  const targetRev = side === "A" ? revA : revB;
+
+  try {
+    const summary = await desktop.getRevisionSummary({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      revision: targetRev,
+    });
+    if (reqSeq !== state.abRequestSeq || state.snapshot?.projectSessionId !== snap.projectSessionId) {
+      return false;
+    }
+
+    const preview = await mountPreviewRevision({
+      revision: targetRev,
+      seed,
+      sceneId,
+      captureFreeze: true,
+    });
+    if (!preview || reqSeq !== state.abRequestSeq) {
+      return false;
+    }
+
+    // Update A/B active side & read-only parameter display ONLY after confirmed mount!
+    stage.setAbState({
+      active: true,
+      revA,
+      revB,
+      showing: side,
+      seed,
+      sceneId,
+      displayedConfigValues: { ...summary.configValues },
+    });
+    renderTuningPanel();
+    updateStatusChrome();
+    return true;
+  } catch (err) {
+    if (reqSeq !== state.abRequestSeq || /superseded/i.test(String(err))) {
+      return false;
+    }
+    showToast(`A/B 切换失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    return false;
+  }
+}
+
 async function startAbCompare(revA: number, revB: number): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || revA === revB) return;
+  if (!snap || revA === revB || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) return;
   const curPreview = stage.getCurrentPreview();
   const seed = curPreview?.seed ?? 42;
   const sceneId = curPreview?.sceneId ?? "cove-main";
+
+  // Snapshot user's editable draft before locking into read-only A/B compare
+  if (!state.savedPreAbDraft) {
+    state.savedPreAbDraft = {
+      draftValues: { ...state.draftValues },
+      dirtyKeys: [...state.dirtyKeys],
+    };
+  }
+
+  const reqSeq = ++state.abRequestSeq;
+  setActiveTab("game");
   stage.setAbState({
     active: true,
     revA,
@@ -1085,31 +1479,39 @@ async function startAbCompare(revA: number, revB: number): Promise<void> {
     showing: "A",
     seed,
     sceneId,
+    displayedConfigValues: null,
   });
-  setActiveTab("game");
+  renderTuningPanel();
   updateStatusChrome();
-  await mountPreviewRevision({ revision: revA, seed, sceneId, captureFreeze: true });
-  showToast(`单舞台 A/B 对比中：v${revA} ↔ v${revB}（同 seed=${seed}）`);
+
+  // Wait a frame if tab just became visible so stage box has real dimensions
+  await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+  const ok = await mountAbSide(reqSeq, "A", revA, revB, seed, sceneId);
+  if (ok) {
+    showToast(`单舞台只读 A/B 对比中：v${revA} ↔ v${revB}（同 seed=${seed}）`);
+  }
 }
 
 async function switchAbSide(side: "A" | "B"): Promise<void> {
   const ab = stage.getAbState();
-  if (!ab || !ab.active || ab.showing === side) return;
-  const targetRev = side === "A" ? ab.revA : ab.revB;
-  stage.setAbState({ ...ab, showing: side });
-  updateStatusChrome();
-  await mountPreviewRevision({
-    revision: targetRev,
-    seed: ab.seed,
-    sceneId: ab.sceneId,
-    captureFreeze: true,
-  });
+  if (!ab || !ab.active) return;
+  const reqSeq = ++state.abRequestSeq;
+  await mountAbSide(reqSeq, side, ab.revA, ab.revB, ab.seed, ab.sceneId);
 }
 
 async function exitAbCompare(): Promise<void> {
   const snap = state.snapshot;
   const ab = stage.getAbState();
+  state.abRequestSeq++;
   stage.setAbState(null);
+
+  if (state.savedPreAbDraft) {
+    state.draftValues = { ...state.savedPreAbDraft.draftValues };
+    state.dirtyKeys = new Set(state.savedPreAbDraft.dirtyKeys);
+    state.savedPreAbDraft = null;
+  }
+
+  renderTuningPanel();
   updateStatusChrome();
   if (snap && snap.pointers.previewRev !== null && ab) {
     await mountPreviewRevision({
@@ -1123,13 +1525,23 @@ async function exitAbCompare(): Promise<void> {
 
 async function handleImportAsset(slotId: string): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || state.isBusyTurn) return;
+  if (
+    !snap ||
+    snap.pointers.previewRev === null ||
+    isAnyWriteRunning() ||
+    stage.getAbState()?.active ||
+    isSyncPendingSnapshot(snap)
+  ) {
+    return;
+  }
 
   const picked = await desktop.pickLocalImage();
   if (picked.canceled) return;
 
+  const token = makeTurnToken("asset");
   try {
-    state.isBusyTurn = true;
+    state.isMutatingTurn = true;
+    state.activeTurnToken = token;
     state.activeTurnPhase = `校验并采纳 ${slotId}`;
     updateStatusChrome();
 
@@ -1140,15 +1552,27 @@ async function handleImportAsset(slotId: string): Promise<void> {
       sourceFilePath: picked.path,
       expectedRevision: snap.pointers.previewRev,
       expectedCasVersion: snap.pointers.casVersion,
+      turnToken: token,
     });
 
-    await refreshSnapshot();
-    state.isBusyTurn = false;
+    const latestSnap = await refreshSnapshot();
+    state.isMutatingTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
 
     if (res.committed && res.revision) {
-      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-      showToast(`已采纳本地图片并生成已验证版本 v${res.revision.revision}`);
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latestSnap)) {
+        state.workspaceSyncPending = true;
+        showToast(`v${res.revision.revision} 已采纳，但工作区同步待恢复`, 4200);
+      } else {
+        // P0-1: Switch to visible Game tab & wait one layout frame BEFORE mounting Phaser so canvas & cameras.main are 100% live!
+        setActiveTab("game");
+        await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+        await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+        showToast(`已采纳本地图片并生成已验证版本 v${res.revision.revision}`);
+      }
+    } else if (res.errorCode === "TURN_CANCELLED") {
+      showToast("导图采纳已取消");
     } else {
       showToast(`导图采纳未通过：${res.errorMessage ?? "校验失败"}`, 4200);
     }
@@ -1158,7 +1582,8 @@ async function handleImportAsset(slotId: string): Promise<void> {
     renderStream();
     updateStatusChrome();
   } catch (err) {
-    state.isBusyTurn = false;
+    state.isMutatingTurn = false;
+    state.activeTurnToken = null;
     state.activeTurnPhase = null;
     updateStatusChrome();
     showToast(`导图失败：${err instanceof Error ? err.message : String(err)}`, 4200);
@@ -1167,9 +1592,9 @@ async function handleImportAsset(slotId: string): Promise<void> {
 
 async function handleExportZip(): Promise<void> {
   const snap = state.snapshot;
-  const fixedRev = stage.getCurrentPreview()?.revision ?? snap?.pointers.previewRev ?? null;
-  if (!snap || fixedRev === null) return;
-  // Capture projectId, sessionId, and revision BEFORE opening native dialog!
+  const currentPreview = stage.getCurrentPreview();
+  const fixedRev = currentPreview?.revision ?? snap?.pointers.previewRev ?? null;
+  if (!snap || fixedRev === null || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) return;
   const fixedProjectId = snap.project.projectId;
   const fixedSessionId = snap.projectSessionId;
   const slug = snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "sunlit-cove";
@@ -1186,7 +1611,7 @@ async function handleExportZip(): Promise<void> {
     addNote(
       "agent",
       `已导出 itch.io HTML5 ZIP（v${fixedRev}，${res.fileCount} 个文件，${Math.round(res.zipBytes / 1024)} KB），并通过相对路径与离线完整性校验。`,
-      res.outZipPath,
+      { subtext: res.outZipPath },
     );
     showToast(`导出成功并通过 itch.io 校验（${res.fileCount} 个文件）`, 3600);
   } catch (err) {
@@ -1311,29 +1736,34 @@ async function handleComposerSubmit(): Promise<void> {
     return;
   }
 
+  if (stage.getAbState()?.active) {
+    addNote("agent", "当前处于 A/B 只读对比模式，退出对比后即可继续微调手感或保存版本。");
+    return;
+  }
+
   const intent = parseZeroKeyLocalFeelIntent(raw);
   if (intent) {
     for (const [k, v] of Object.entries(intent.patch)) {
       await handleLiveParamChange(k, v);
     }
-    addNote(
-      "agent",
-      `已在本地免 Key 模式下即时热调：${intent.explanation}。`,
-      "现在即可直接试玩手感，满意后点击「保存为已验证版本」锁定不可变快照。",
-    );
+    addNote("agent", `已在本地免 Key 模式下即时热调：${intent.explanation}。`, {
+      subtext: "现在即可直接试玩手感，满意后点击「保存为已验证版本」锁定不可变快照。",
+    });
     return;
   }
 
   addNote(
     "agent",
     "当前处于 M1 免 Key 本地模式：你可以直接通过「转向轻一点 / 冲刺更快 / 船速快一点」快捷调参、拖动滑条热调，或在 Assets 标签页导入本地贴图。",
-    "自然语言自由改代码与多轮 BYOK 大模型创作将在 M2 接入。",
+    { subtext: "自然语言自由改代码与多轮 BYOK 大模型创作将在 M2 接入。" },
   );
 }
 
 function wireEvents(): void {
   dom.btnThemeToggle.addEventListener("click", () => {
-    void applyTheme(state.theme === "dark" ? "light" : "dark");
+    void applyTheme(state.theme === "dark" ? "light" : "dark").catch((err) => {
+      showToast(`主题切换失败：${err instanceof Error ? err.message : String(err)}`);
+    });
   });
 
   dom.btnWelcomeStart.addEventListener("click", () => void startZeroKeyQuickStart());
@@ -1412,6 +1842,7 @@ function wireEvents(): void {
   dom.btnStageRestart.addEventListener("click", () => void restartStage());
 
   dom.btnAspectToggle.addEventListener("click", () => {
+    if (stage.getAbState()?.active) return;
     state.mobileAspect = !state.mobileAspect;
     dom.stageFrameBox.classList.toggle("mobile-aspect", state.mobileAspect);
     dom.btnAspectToggle.classList.toggle("active", state.mobileAspect);
@@ -1453,9 +1884,24 @@ function wireEvents(): void {
   dom.btnExportZip.addEventListener("click", () => void handleExportZip());
 
   dom.btnCancelTurn.addEventListener("click", () => {
-    void desktop.cancelActiveTurn().then((res) => {
-      if (res.cancelled) showToast("已请求取消当前验证任务");
-    });
+    const snap = state.snapshot;
+    if (!snap) return;
+    void desktop
+      .cancelActiveTurn({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        ...(state.activeTurnToken ? { turnToken: state.activeTurnToken } : {}),
+      })
+      .then((res) => {
+        if (res.outcome === "cancelled") {
+          showToast("已取消当前验证任务");
+        } else if (res.outcome === "already_committed_syncing") {
+          showToast("当前版本已完成账本提交，正在完成最后的工作区同步");
+        }
+      })
+      .catch((err) => {
+        showToast(`取消请求失败：${err instanceof Error ? err.message : String(err)}`);
+      });
   });
 
   // Strict IME composition hygiene for Chinese / Japanese / Korean input methods
@@ -1481,7 +1927,6 @@ function wireEvents(): void {
   });
   dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
 
-  // Bridge projection updates keep selection reticle live as the sailboat moves!
   stage.bridge.onProjection((proj) => {
     if (state.selectedObject && proj.selectedObjectId === state.selectedObject.objectId) {
       const updated = proj.objects.find((o) => o.objectId === state.selectedObject?.objectId);
@@ -1492,9 +1937,9 @@ function wireEvents(): void {
   });
   stage.bridge.onModeChange((_mode: BridgeMode) => {
     updateStatusChrome();
+    renderTuningPanel();
   });
 
-  // Subscribe to real-time UtilityProcess studio events
   desktop.onStudioEvent((seqEv) => {
     const type = String(seqEv.event.type ?? "");
     const phaseMap: Record<string, string> = {
@@ -1517,14 +1962,27 @@ function exposeTestHook(): void {
       theme: state.theme,
       platform: dom.appWindow.getAttribute("data-platform"),
       activeTab: state.activeTab,
+      mobileAspect: state.mobileAspect,
       iframeCount: document.querySelectorAll("iframe").length,
       bridgeMode: stage.getBridgeMode(),
       currentPreview: stage.getCurrentPreview(),
       abState: stage.getAbState(),
       selectedObject: state.selectedObject,
       dirtyKeys: [...state.dirtyKeys],
+      workspaceSyncPending: state.workspaceSyncPending,
+      slidersDisabled: dom.quickTurnRate.disabled,
+      verLabel: dom.verBtnLabel.textContent,
+      stateText: dom.stageStateText.textContent,
+      streamCount: state.streamNotes.length,
     }),
     setTheme: (theme: WorkbenchTheme) => applyTheme(theme),
+    setActiveTab: (tab: WorkbenchTab) => setActiveTab(tab),
+    setMobileAspect: (enabled: boolean) => {
+      state.mobileAspect = enabled;
+      dom.stageFrameBox.classList.toggle("mobile-aspect", enabled);
+      dom.btnAspectToggle.classList.toggle("active", enabled);
+    },
+    setPickMode: (active: boolean) => setPickMode(active),
     mountPreview: async (preview: PreviewSessionInfo, enableBridge = true) => {
       dom.welcomeOverlay.classList.add("hidden");
       return stage.mount(dom.stageFrame, {
@@ -1536,6 +1994,10 @@ function exposeTestHook(): void {
     tuneLive: (patch: Record<string, number | boolean>) => stage.bridge.tune(patch),
     pickAtNormalized: (nx: number, ny: number) => handlePickAtNormalized(nx, ny),
     getLastProjection: () => stage.getLastProjection(),
+    getStageBoxRect: () => {
+      const r = dom.stageFrameBox.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    },
     swapAb: async (preview: PreviewSessionInfo) => {
       dom.welcomeOverlay.classList.add("hidden");
       return stage.mount(dom.stageFrame, {
@@ -1546,6 +2008,22 @@ function exposeTestHook(): void {
         captureRect: captureStageFreezeUrl,
       });
     },
+    startAbCompare: (revA: number, revB: number) => startAbCompare(revA, revB),
+    switchAbSide: (side: "A" | "B") => switchAbSide(side),
+    exitAbCompare: () => exitAbCompare(),
+    syncFromHost: async () => {
+      const snap = await refreshSnapshot();
+      if (snap) {
+        syncDraftFromSnapshot();
+        renderRail();
+        renderTuningPanel();
+        renderAssetsPanel();
+        renderVersionPopover();
+        renderStream();
+        updateStatusChrome();
+      }
+      return snap;
+    },
   };
 }
 
@@ -1553,19 +2031,23 @@ async function init(): Promise<void> {
   wireEvents();
   exposeTestHook();
 
-  const savedTheme = (() => {
+  const savedTheme: WorkbenchTheme = (() => {
     try {
       return window.localStorage.getItem("pressmake.theme") === "light" ? "light" : "dark";
     } catch {
       return "dark";
     }
   })();
-  await applyTheme(savedTheme);
+  await applyTheme(savedTheme).catch(() => {});
 
   const info = await desktop.getDesktopInfo().catch(() => null);
   state.desktopInfo = info;
   if (info) {
     dom.appWindow.setAttribute("data-platform", info.platform);
+    if (info.platform === "win32") {
+      syncWindowsTitlebarOverlayInset();
+      window.addEventListener("resize", syncWindowsTitlebarOverlayInset);
+    }
     dom.bridgePopTitle.textContent = `本机算力 · ${info.platform} (${info.arch})`;
     dom.bridgePopBody.textContent = `Electron ${info.electronVersion} · Node ${info.nodeVersion} · 零云端算力，游戏舞台运行在跨源离线沙箱（外联/SW/WebRTC 全阻断）。`;
   }

@@ -1,11 +1,14 @@
 import type { ProjectedObject } from "./phaserScene.js";
 import type { SunlitCoveSim, SunlitTuningValues } from "./sim.js";
 
+export const TRUSTED_WORKBENCH_ORIGIN = "pressmake://workbench" as const;
+
 export interface TuningSpecLike {
   key: string;
   type: "number" | "boolean";
   min?: number;
   max?: number;
+  step?: number;
 }
 
 export interface BridgeHandshakeMeta {
@@ -17,6 +20,7 @@ export interface BridgeHandshakeMeta {
 export interface BridgeControllerDeps {
   sim: SunlitCoveSim;
   specs: readonly TuningSpecLike[];
+  isReady?: () => boolean;
   projectObjects: () => ProjectedObject[];
   setSelectedObjectId: (objectId: string | null) => void;
   clearInputs: () => void;
@@ -31,6 +35,10 @@ export function isLocalPreviewBridgeHost(hostname: string): boolean {
   return hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "localhost";
 }
 
+export function isTrustedBridgeParentOrigin(parentOrigin: string): boolean {
+  return parentOrigin === TRUSTED_WORKBENCH_ORIGIN;
+}
+
 export function validateBridgeHandshake(params: {
   meta: BridgeHandshakeMeta;
   origin: string;
@@ -39,6 +47,7 @@ export function validateBridgeHandshake(params: {
   portsCount: number;
 }): boolean {
   if (!params.sourceMatchesParent) return false;
+  if (!isTrustedBridgeParentOrigin(params.meta.parentOrigin)) return false;
   if (params.origin !== params.meta.parentOrigin) return false;
   if (params.portsCount !== 1) return false;
   if (!params.data || typeof params.data !== "object") return false;
@@ -52,6 +61,20 @@ export function validateBridgeHandshake(params: {
   );
 }
 
+function snapToStepGrid(value: number, min: number | undefined, max: number | undefined, step: number | undefined): number {
+  let clamped = value;
+  if (typeof min === "number") clamped = Math.max(min, clamped);
+  if (typeof max === "number") clamped = Math.min(max, clamped);
+  if (typeof step === "number" && Number.isFinite(step) && step > 0) {
+    const origin = typeof min === "number" ? min : 0;
+    const steps = Math.round((clamped - origin) / step);
+    clamped = Number((origin + steps * step).toFixed(6));
+    if (typeof min === "number") clamped = Math.max(min, clamped);
+    if (typeof max === "number") clamped = Math.min(max, clamped);
+  }
+  return clamped;
+}
+
 export function sanitizeWhitelistedTuningPatch(
   rawPatch: unknown,
   specs: readonly TuningSpecLike[],
@@ -62,16 +85,14 @@ export function sanitizeWhitelistedTuningPatch(
   const specByKey = new Map(specs.map((s) => [s.key, s]));
   const out: Record<string, number | boolean> = {};
   for (const [key, value] of Object.entries(rawPatch as Record<string, unknown>)) {
+    if (!Object.prototype.hasOwnProperty.call(rawPatch, key)) continue;
     const spec = specByKey.get(key);
     if (!spec) continue;
     if (spec.type === "boolean") {
       if (typeof value === "boolean") out[key] = value;
     } else if (spec.type === "number") {
       if (typeof value !== "number" || !Number.isFinite(value)) continue;
-      let clamped = value;
-      if (typeof spec.min === "number") clamped = Math.max(spec.min, clamped);
-      if (typeof spec.max === "number") clamped = Math.min(spec.max, clamped);
-      out[key] = clamped;
+      out[key] = snapToStepGrid(value, spec.min, spec.max, spec.step);
     }
   }
   return out as Partial<SunlitTuningValues>;
@@ -215,7 +236,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         typeof raw.nonce !== "string" ||
         raw.nonce.length < 16 ||
         typeof raw.parentOrigin !== "string" ||
-        !raw.parentOrigin
+        !isTrustedBridgeParentOrigin(raw.parentOrigin)
       ) {
         return;
       }
@@ -333,17 +354,25 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         };
 
         port.start();
-        port.postMessage({
-          type: "pm:bridge:ready",
-          protocolVersion: 1,
-          nonce: meta.nonce,
-          sceneId: deps.sim.state.sceneId,
-          seed: deps.sim.state.seed,
-          phase: deps.sim.state.phase,
-          tuning: deps.sim.getTuning(),
-        });
-        emitProjection(true);
-        projectionTimer = window.setInterval(() => emitProjection(false), PROJECTION_INTERVAL_MS);
+        const announceReady = () => {
+          if (disposed || activePort !== port) return;
+          if (deps.isReady && !deps.isReady()) {
+            window.setTimeout(announceReady, 30);
+            return;
+          }
+          port.postMessage({
+            type: "pm:bridge:ready",
+            protocolVersion: 1,
+            nonce: meta.nonce,
+            sceneId: deps.sim.state.sceneId,
+            seed: deps.sim.state.seed,
+            phase: deps.sim.state.phase,
+            tuning: deps.sim.getTuning(),
+          });
+          emitProjection(true);
+          projectionTimer = window.setInterval(() => emitProjection(false), PROJECTION_INTERVAL_MS);
+        };
+        announceReady();
       };
 
       window.addEventListener("message", messageListener);

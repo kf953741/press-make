@@ -16,6 +16,7 @@ import {
 } from "@pressmake/protocol";
 import {
   TurnOrchestrator,
+  assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   importLocalCandidateAsset,
   isProcessAlive,
@@ -384,9 +385,28 @@ export class StudioHost {
     });
   }
 
+  private async prevalidateOpenProjectDir(projectDir: string): Promise<void> {
+    const absDir = await assertLocalNonNetworkRootAsync(projectDir, {
+      ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+    });
+    await assertNoSymlinkPath(absDir, { leaf: "directory" });
+    const metaDir = path.join(absDir, ".pressmake");
+    await assertNoSymlinkPath(metaDir, { leaf: "directory" });
+    const projFile = path.join(metaDir, "project.json");
+    await assertNoSymlinkPath(projFile, { leaf: "file" });
+    const raw = await readFile(projFile, "utf8");
+    const parsed = JSON.parse(raw) as { projectId?: unknown };
+    if (typeof parsed?.projectId !== "string" || !parsed.projectId) {
+      throw new Error(`Invalid Press Make project metadata in "${projFile}"`);
+    }
+    const ledgerFile = path.join(metaDir, "ledger.sqlite");
+    await assertNoSymlinkPath(ledgerFile, { leaf: "file" });
+  }
+
   async openProject(rawReq: OpenProjectRequest): Promise<StudioProjectSnapshot> {
     const req = OpenProjectRequestSchema.parse(rawReq);
-    // Synchronously fence off the currently active project BEFORE the first `await`!
+    // Validate target project directory BEFORE fencing or closing the currently active project!
+    await this.prevalidateOpenProjectDir(req.projectDir);
     if (this.activeProject) {
       this.closingProjects.add(this.activeProject);
     }
@@ -514,7 +534,7 @@ export class StudioHost {
       return this.bootstrapPromise;
     }
 
-    const turnToken = turnOpts?.turnToken;
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
     const promise = this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "create",
@@ -703,7 +723,7 @@ export class StudioHost {
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    const turnToken = turnOpts?.turnToken;
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
     return this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "tune_apply",
@@ -737,7 +757,7 @@ export class StudioHost {
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    const turnToken = turnOpts?.turnToken;
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
     const t0 = performance.now();
     let verifyAndSqlMs = 0;
     const res = await this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
@@ -761,10 +781,13 @@ export class StudioHost {
       },
     }));
     const totalMs = Math.round((performance.now() - t0) * 100) / 100;
+    if (!res.committed || typeof res.sqlCommitMs !== "number") {
+      return res;
+    }
     return {
       ...res,
       rollbackTimingMs: {
-        sqlCommitMs: res.sqlCommitMs ?? (verifyAndSqlMs || totalMs),
+        sqlCommitMs: res.sqlCommitMs,
         verifyAndSqlMs: verifyAndSqlMs || totalMs,
         totalMs,
       },
@@ -785,7 +808,7 @@ export class StudioHost {
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    const turnToken = turnOpts?.turnToken;
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
       const { signal } = abortController;
       const absSrc = path.resolve(req.sourceFilePath);
@@ -839,6 +862,10 @@ export class StudioHost {
     attemptId?: string;
   }> {
     const req = rawReq ? CancelActiveTurnRequestSchema.parse(rawReq) : undefined;
+    if (req?.projectId !== undefined || req?.projectSessionId !== undefined) {
+      const ctx = this.requireProject();
+      this.assertMatchingProjectId(ctx, req.projectId ?? ctx.project.projectId, req.projectSessionId);
+    }
     const active = this.activeTurnCtx;
     if (!active || (req?.turnToken !== undefined && active.turnToken !== req.turnToken)) {
       const pending = [...this.pendingWrites].find((write) =>
@@ -966,50 +993,45 @@ export class StudioHost {
           ? ctx.ledger.getRevision(ctx.project.projectId, req.revision - 1)
           : null;
 
-    const readConfigAndAssets = async (sourceRev: string) => {
-      let configValues: Record<string, number | boolean> = {};
-      let assetSlots: RevisionDiffSummary["assetSlots"] = [];
-      try {
-        const rawCfg = await ctx.store.readSourceFile(sourceRev, "src/config.json");
-        if (rawCfg) {
-          const parsedCfg = JSON.parse(rawCfg) as { values?: Record<string, number | boolean> };
-          if (parsedCfg?.values && typeof parsedCfg.values === "object") {
-            configValues = parsedCfg.values;
-          }
-        }
-      } catch {
-        // Ignore if template layout differs
+    const readConfigAndAssets = async (sourceRev: string, revLabel: string) => {
+      const rawCfg = await ctx.store.readSourceFile(sourceRev, "src/config.json");
+      if (rawCfg === null) {
+        throw new Error(`CAS source snapshot for ${revLabel} is missing src/config.json`);
       }
-      try {
-        const rawAssets = await ctx.store.readSourceFile(sourceRev, "src/assets.manifest.json");
-        if (rawAssets) {
-          const parsedAssets = JSON.parse(rawAssets) as {
-            slots?: Array<{
-              slotId: string;
-              label: string;
-              adoptedPath: string;
-              adoptedHash: string;
-              provenance?: { source?: string };
-            }>;
-          };
-          if (Array.isArray(parsedAssets?.slots)) {
-            assetSlots = parsedAssets.slots.map((s) => ({
-              slotId: s.slotId,
-              label: s.label,
-              adoptedPath: s.adoptedPath,
-              adoptedHash: s.adoptedHash,
-              source: s.provenance?.source ?? "procedural",
-            }));
-          }
-        }
-      } catch {
-        // Ignore if template layout differs
+      const parsedCfg = JSON.parse(rawCfg) as { values?: Record<string, number | boolean> };
+      if (!parsedCfg?.values || typeof parsedCfg.values !== "object" || Array.isArray(parsedCfg.values)) {
+        throw new Error(`Invalid src/config.json in CAS snapshot for ${revLabel}`);
       }
+      const configValues: Record<string, number | boolean> = parsedCfg.values;
+
+      const rawAssets = await ctx.store.readSourceFile(sourceRev, "src/assets.manifest.json");
+      if (rawAssets === null) {
+        throw new Error(`CAS source snapshot for ${revLabel} is missing src/assets.manifest.json`);
+      }
+      const parsedAssets = JSON.parse(rawAssets) as {
+        slots?: Array<{
+          slotId: string;
+          label: string;
+          adoptedPath: string;
+          adoptedHash: string;
+          provenance?: { source?: string };
+        }>;
+      };
+      if (!Array.isArray(parsedAssets?.slots)) {
+        throw new Error(`Invalid src/assets.manifest.json in CAS snapshot for ${revLabel}`);
+      }
+      const assetSlots: RevisionDiffSummary["assetSlots"] = parsedAssets.slots.map((s) => ({
+        slotId: s.slotId,
+        label: s.label,
+        adoptedPath: s.adoptedPath,
+        adoptedHash: s.adoptedHash,
+        source: s.provenance?.source ?? "procedural",
+      }));
       return { configValues, assetSlots };
     };
 
-    const current = await readConfigAndAssets(rev.sourceRev);
-    const previous = prevRev ? await readConfigAndAssets(prevRev.sourceRev) : null;
+    const current = await readConfigAndAssets(rev.sourceRev, `v${rev.revision}`);
+    const previous = prevRev ? await readConfigAndAssets(prevRev.sourceRev, `v${prevRev.revision}`) : null;
     this.assertNotClosing(ctx);
     return {
       revision: rev,

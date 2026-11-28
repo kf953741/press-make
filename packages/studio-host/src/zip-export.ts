@@ -269,42 +269,111 @@ export interface ItchZipVerificationResult {
  * Verifies an exported HTML5 ZIP is strictly self-contained and itch.io subdirectory-iframe compatible:
  * - Passes full PKZIP EOCD / Central Directory / Local Header / GP flags / CRC-32 validation
  * - Contains `index.html` at archive root
- * - Every `src`/`href` in `index.html` uses relative paths (ZERO root-absolute `/...` or external URLs)
- *   and every referenced local file exists inside the archive!
+ * - Validates ALL `.html` files (quoted & unquoted `src`/`href`/`poster`/`data`, `srcset`, inline `<style>`)
+ * - Validates ALL `.css` files (`url(...)` and `@import`)
+ * - Validates static manifest `adoptedPath` references embedded in JS bundles
+ * - Rejects root-absolute `/...`, mount-escaping `..`, external URLs, and missing or wrong-case entries!
  */
 export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
   const entries = extractZipEntries(zipBuf);
-  const indexBuf = entries.get("index.html");
-  if (!indexBuf) {
+  if (!entries.has("index.html")) {
     throw new Error("Exported HTML5 ZIP missing root index.html");
   }
-  const html = indexBuf.toString("utf8");
-  const attrRe = /\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-  const referencedLocalAssets: string[] = [];
-  for (const m of html.matchAll(attrRe)) {
-    const rawRef = (m[1] ?? m[2] ?? "").trim();
+
+  const referencedSet = new Set<string>();
+  const validateRef = (rawRefInput: string, fromEntry: string, context: string) => {
+    const rawRef = rawRefInput.trim();
     if (!rawRef || rawRef.startsWith("#") || rawRef.startsWith("data:") || rawRef.startsWith("blob:")) {
-      continue;
+      return;
     }
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawRef) || rawRef.startsWith("//")) {
-      throw new Error(`Exported index.html contains forbidden external reference: "${rawRef}"`);
+      throw new Error(`Exported ${fromEntry} (${context}) contains forbidden external reference: "${rawRef}"`);
     }
-    if (rawRef.startsWith("/")) {
+    if (rawRef.startsWith("/") || rawRef.startsWith("\\")) {
       throw new Error(
-        `Exported index.html uses root-absolute path "${rawRef}" (breaks itch.io subdirectory hosting; must be relative "./...")`,
+        `Exported ${fromEntry} (${context}) uses root-absolute path "${rawRef}" (breaks itch.io subdirectory hosting; must be relative "./...")`,
       );
     }
-    const cleanRel = rawRef.split(/[?#]/)[0]!.replace(/^\.\//, "");
-    const safeRel = assertSafeRelativePosixPath(cleanRel);
-    if (!entries.has(safeRel)) {
-      throw new Error(`Exported index.html references missing ZIP entry: "${safeRel}"`);
+    const stripped = rawRef.split(/[?#]/)[0]!;
+    if (!stripped) return;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(stripped);
+    } catch {
+      throw new Error(`Exported ${fromEntry} (${context}) has invalid percent-encoding: "${rawRef}"`);
     }
-    referencedLocalAssets.push(safeRel);
+    if (decoded.includes("\\") || decoded.includes("\0")) {
+      throw new Error(`Exported ${fromEntry} (${context}) contains forbidden path characters: "${rawRef}"`);
+    }
+    const baseDir = path.posix.dirname(fromEntry);
+    const joined = baseDir === "." ? decoded : path.posix.join(baseDir, decoded);
+    const normalized = path.posix.normalize(joined);
+    if (normalized === "." || normalized === ".." || normalized.startsWith("../") || normalized.startsWith("/")) {
+      throw new Error(`Exported ${fromEntry} (${context}) escapes ZIP mount root: "${rawRef}"`);
+    }
+    const safeRel = assertSafeRelativePosixPath(normalized);
+    if (!entries.has(safeRel)) {
+      throw new Error(`Exported ${fromEntry} (${context}) references missing or wrong-case ZIP entry: "${safeRel}"`);
+    }
+    referencedSet.add(safeRel);
+  };
+
+  const scanCss = (cssRaw: string, fromEntry: string) => {
+    const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, "");
+    const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
+    for (const m of css.matchAll(urlRe)) {
+      validateRef(m[1] ?? m[2] ?? m[3] ?? "", fromEntry, "css url()");
+    }
+    const importRe = /@import\s+(?:"([^"]*)"|'([^']*)')/gi;
+    for (const m of css.matchAll(importRe)) {
+      validateRef(m[1] ?? m[2] ?? "", fromEntry, "css @import");
+    }
+  };
+
+  const scanHtml = (htmlRaw: string, fromEntry: string) => {
+    const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, "");
+    // Quoted & unquoted src / href / poster / data attributes
+    const attrRe =
+      /\b(?:src|href|poster|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+    for (const m of html.matchAll(attrRe)) {
+      validateRef(m[1] ?? m[2] ?? m[3] ?? "", fromEntry, "html attribute");
+    }
+    // srcset attribute lists (quoted or unquoted single-url)
+    const srcsetRe = /\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+    for (const m of html.matchAll(srcsetRe)) {
+      const list = (m[1] ?? m[2] ?? m[3] ?? "").split(",");
+      for (const candidate of list) {
+        const urlPart = candidate.trim().split(/\s+/)[0] ?? "";
+        if (urlPart) validateRef(urlPart, fromEntry, "html srcset");
+      }
+    }
+    // Inline <style> blocks
+    const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+    for (const m of html.matchAll(styleRe)) {
+      scanCss(m[1] ?? "", fromEntry);
+    }
+  };
+
+  for (const [entryPath, data] of entries.entries()) {
+    const lower = entryPath.toLowerCase();
+    if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+      scanHtml(data.toString("utf8"), entryPath);
+    } else if (lower.endsWith(".css")) {
+      scanCss(data.toString("utf8"), entryPath);
+    } else if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
+      // Check manifest-embedded runtime asset paths (`adoptedPath: "assets/..."`) resolve inside the ZIP!
+      const jsText = data.toString("utf8");
+      const adoptedRe = /["']?adoptedPath["']?\s*:\s*["']([^"']+)["']/g;
+      for (const m of jsText.matchAll(adoptedRe)) {
+        validateRef(m[1] ?? "", "index.html", "js adoptedPath");
+      }
+    }
   }
+
   return {
     fileCount: entries.size,
     entry: "index.html",
-    referencedLocalAssets,
+    referencedLocalAssets: [...referencedSet].sort(),
   };
 }
 

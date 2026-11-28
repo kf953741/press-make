@@ -15,6 +15,8 @@ const modeIdx = args.indexOf("--mode");
 const mode = modeIdx >= 0 && args[modeIdx + 1] ? args[modeIdx + 1] : "dev";
 const execIdx = args.indexOf("--executable");
 const explicitExec = execIdx >= 0 && args[execIdx + 1] ? path.resolve(args[execIdx + 1]) : null;
+const isGpuProbe = args.includes("--gpu-probe");
+const forceCanvas2d = args.includes("--force-canvas2d");
 
 function resolvePackagedExecutable() {
   if (explicitExec) return explicitExec;
@@ -70,7 +72,9 @@ try {
   // to verify UtilityProcess (`buildMinimalChildEnv`) strips EVERY SINGLE ONE of them!
   const env = {
     ...process.env,
-    PRESSMAKE_SMOKE_TEST: "1",
+    PRESSMAKE_SMOKE_TEST: isGpuProbe ? "0" : "1",
+    ...(isGpuProbe ? { PRESSMAKE_SMOKE_GPU_PROBE: "1" } : {}),
+    ...(forceCanvas2d ? { PRESSMAKE_FORCE_CANVAS2D: "1" } : {}),
     PRESSMAKE_USER_DATA_DIR: userDataDir,
     PRESSMAKE_MANAGED_PROJECTS_ROOT: projectsRoot,
     PRESSMAKE_SMOKE_OUT: reportPath,
@@ -82,7 +86,7 @@ try {
   };
   delete env.ELECTRON_RUN_AS_NODE;
 
-  console.log(`Running Press Make Desktop smoke (${mode}): ${command}`);
+  console.log(`Running Press Make Desktop smoke (${mode}${isGpuProbe ? "/gpu-probe" : ""}${forceCanvas2d ? "/canvas2d" : ""}): ${command}`);
   const child = spawn(command, spawnArgs, {
     cwd: desktopDir,
     env,

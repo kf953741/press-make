@@ -25,7 +25,7 @@ const api = {
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
-  cancelActiveTurn: () => ipcRenderer.invoke(IPC_CHANNELS.cancelActiveTurn),
+  cancelActiveTurn: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.cancelActiveTurn, req),
   getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),
   exportRevisionZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportRevisionZip, req),

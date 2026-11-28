@@ -56,11 +56,19 @@ export interface ActiveTurnState {
   cancellable: boolean;
 }
 
+export interface ProjectSyncState {
+  projectId: string;
+  syncedCasVersion: number;
+  activeAttemptId: string | null;
+  updatedAt: string;
+}
+
 export interface StudioProjectSnapshot {
   projectSessionId: string;
   project: ProjectMeta;
   workspaceDir: string;
   pointers: ProjectPointers;
+  syncState: ProjectSyncState;
   bootstrapState: "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
   busyByOtherProcess: boolean;
   needsRepair: boolean;
@@ -74,16 +82,25 @@ export interface StudioProjectSnapshot {
 
 export interface TurnExecutionResult {
   attemptId: string;
-  commandId: string;
   committed: boolean;
-  cancelled?: boolean;
+  replayed?: boolean;
   revision?: RevisionRecord;
   evidence?: PlaytestEvidence;
+  keptRevision: number | null;
+  workspaceSyncPending?: boolean;
+  sqlCommitMs?: number;
+  errorCode?: string;
   errorMessage?: string;
   rollbackTimingMs?: {
     sqlCommitMs: number;
+    verifyAndSqlMs?: number;
     totalMs: number;
   };
+}
+
+export interface CancelActiveTurnResult {
+  outcome: "no_active_turn" | "cancelled" | "already_committed_syncing";
+  attemptId?: string;
 }
 
 export interface RevisionEvidenceResponse {
@@ -123,12 +140,11 @@ export interface SequencedStudioEvent {
 }
 
 export interface ProjectedStageObject {
+  sceneId?: string;
   objectId: string;
   label: string;
-  kind: "player" | "ring" | "island" | "lighthouse" | "hazard" | "zone";
-  worldX: number;
-  worldY: number;
-  screenBounds: { x: number; y: number; w: number; h: number };
+  kind: string;
+  screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
 export interface StageProjectionSnapshot {
@@ -163,11 +179,12 @@ export interface PressMakeDesktopBridge {
   closeProject(): Promise<{ ok: boolean }>;
   ensureV1Bootstrapped(req: {
     projectId: string;
-    projectSessionId?: string;
-  }): Promise<TurnExecutionResult>;
+    projectSessionId: string;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult | null>;
   startPreview(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     revision?: number;
     seed?: number;
     sceneId?: string;
@@ -175,41 +192,47 @@ export interface PressMakeDesktopBridge {
   stopPreview(): Promise<{ ok: boolean }>;
   submitTuningSave(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     expectedRevision: number;
     expectedCasVersion: number;
     tuningPatch: Record<string, number | boolean>;
-    prompt?: string;
+    turnToken?: string;
   }): Promise<TurnExecutionResult>;
   submitRollback(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     targetRevision: number;
     expectedRevision: number;
     expectedCasVersion: number;
+    turnToken?: string;
   }): Promise<TurnExecutionResult>;
   importAndAdoptLocalAsset(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     slotId: string;
     sourceFilePath: string;
     expectedRevision: number;
     expectedCasVersion: number;
+    turnToken?: string;
   }): Promise<TurnExecutionResult>;
-  cancelActiveTurn(): Promise<{ cancelled: boolean; reason?: string }>;
+  cancelActiveTurn(req?: {
+    projectId?: string;
+    projectSessionId?: string;
+    turnToken?: string;
+  }): Promise<CancelActiveTurnResult>;
   getRevisionEvidence(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     revision: number;
   }): Promise<RevisionEvidenceResponse>;
   getRevisionSummary(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     revision: number;
   }): Promise<RevisionDiffSummary>;
   exportRevisionZip(req: {
     projectId: string;
-    projectSessionId?: string;
+    projectSessionId: string;
     revision: number;
     outZipPath: string;
   }): Promise<{

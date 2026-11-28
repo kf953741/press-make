@@ -862,6 +862,55 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         },
       ]);
       expect(() => verifyItchHtml5Zip(externalZip)).toThrow(/external reference/i);
+
+      // P1-6 regressions: unquoted src, srcset, CSS url() wrong-case, child HTML escaping mount root, missing JS adoptedPath
+      const unquotedMissingZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from("<!doctype html><script src=assets/missing.js></script>", "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(unquotedMissingZip)).toThrow(/missing or wrong-case/i);
+
+      const srcsetMissingZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from('<!doctype html><img srcset="assets/a.png 1x, assets/b.png 2x">', "utf8") },
+        { path: "assets/a.png", data: Buffer.from("x", "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(srcsetMissingZip)).toThrow(/missing or wrong-case/i);
+
+      const cssWrongCaseZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from('<!doctype html><link rel="stylesheet" href="./assets/style.css">', "utf8") },
+        { path: "assets/style.css", data: Buffer.from('body { background: url("./Hero.PNG"); }', "utf8") },
+        { path: "assets/hero.png", data: Buffer.from("x", "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(cssWrongCaseZip)).toThrow(/missing or wrong-case/i);
+
+      const childEscapeZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from('<!doctype html><a href="sub/page.html">go</a>', "utf8") },
+        { path: "sub/page.html", data: Buffer.from('<!doctype html><script src="../../escape.js"></script>', "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(childEscapeZip)).toThrow(/escapes ZIP mount root/i);
+
+      const missingAdoptedJsZip = buildDeterministicZip([
+        { path: "index.html", data: Buffer.from('<!doctype html><script src="./assets/main.js"></script>', "utf8") },
+        { path: "assets/main.js", data: Buffer.from('const s = {"adoptedPath":"assets/missing-boat.png"};', "utf8") },
+      ]);
+      expect(() => verifyItchHtml5Zip(missingAdoptedJsZip)).toThrow(/missing or wrong-case/i);
+
+      // P1-2 regression: opening an invalid/empty directory MUST preserve the currently active project & preview!
+      const emptyDir = path.join(tmpRoot, "not-a-project");
+      await mkdir(emptyDir, { recursive: true });
+      await expect(host.openProject({ projectDir: emptyDir, autoBootstrapV1: false })).rejects.toThrow();
+      const stillActive = await host.getProjectState();
+      expect(stillActive.project.projectId).toBe(snap.project.projectId);
+
+      // P2-1 regression: failed rollback MUST NOT attach rollbackTimingMs
+      const badRb = await host.submitRollback({
+        projectId: stillActive.project.projectId,
+        projectSessionId: stillActive.projectSessionId,
+        targetRevision: 99,
+        expectedRevision: stillActive.pointers.previewRev!,
+        expectedCasVersion: stillActive.pointers.casVersion,
+      });
+      expect(badRb.committed).toBe(false);
+      expect(badRb.rollbackTimingMs).toBeUndefined();
     } finally {
       await host.closeProject();
     }

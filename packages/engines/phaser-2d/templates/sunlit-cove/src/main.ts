@@ -248,6 +248,7 @@ syncUI();
 initDormantPreviewBridge({
   sim,
   specs: configFile.specs as readonly TuningSpecLike[],
+  isReady: () => phaserScene.isSceneReady(),
   projectObjects: () => phaserScene.projectObjects(),
   setSelectedObjectId: (objectId) => phaserScene.setSelectedObjectId(objectId),
   clearInputs: () => {

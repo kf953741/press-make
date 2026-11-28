@@ -16,13 +16,13 @@ export interface AbCompareState {
   showing: "A" | "B";
   seed: number;
   sceneId: string;
+  displayedConfigValues: Record<string, number | boolean> | null;
 }
 
 /**
  * Single-stage, single-active-iframe controller for Press Make Workbench.
  * Enforces strictly ONE active game iframe at all times — including during A/B comparisons —
- * by capturing a smooth freeze-frame, tearing down the outgoing game (clearing audio & input),
- * unmounting it (`about:blank`), and mounting the incoming revision at the exact same seed & scene.
+ * with strict generation fencing across freeze-frame, teardown, `about:blank` unload, and handshake.
  */
 export class SingleStageController {
   readonly bridge = new PreviewBridgeClient();
@@ -60,6 +60,26 @@ export class SingleStageController {
     return `${preview.baseUrl}/?${query.toString()}`;
   }
 
+  private unloadIframeToBlank(iframe: HTMLIFrameElement): Promise<boolean> {
+    if (!iframe.src || iframe.src === "about:blank") {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        iframe.removeEventListener("load", onLoad);
+        clearTimeout(unloadTimer);
+        resolve(ok);
+      };
+      const onLoad = () => finish(true);
+      const unloadTimer = setTimeout(() => finish(false), 1500);
+      iframe.addEventListener("load", onLoad, { once: true });
+      iframe.src = "about:blank";
+    });
+  }
+
   async mount(
     iframe: HTMLIFrameElement,
     opts: StageMountOptions,
@@ -70,35 +90,25 @@ export class SingleStageController {
     if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
       const frozen = await opts.captureRect().catch(() => null);
       if (seq !== this.mountSeq) {
-        return { preview: opts.preview, bridge: { mode: "legacy" }, mounted: false };
+        return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
       }
       if (frozen) {
         opts.onFreezeFrame(frozen);
       }
     }
 
-    // 2. Gracefully tear down active bridge (suspends WebAudio & clears stuck keys) and unload old iframe
+    // 2. Gracefully tear down active bridge (suspends WebAudio & clears stuck keys) and confirm old document unloaded
     await this.bridge.teardown();
     if (seq !== this.mountSeq) {
-      return { preview: opts.preview, bridge: { mode: "legacy" }, mounted: false };
+      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
     }
-    if (iframe.src && iframe.src !== "about:blank") {
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const finishUnload = () => {
-          if (settled) return;
-          settled = true;
-          iframe.removeEventListener("load", finishUnload);
-          clearTimeout(unloadTimer);
-          resolve();
-        };
-        const unloadTimer = setTimeout(finishUnload, 400);
-        iframe.addEventListener("load", finishUnload, { once: true });
-        iframe.src = "about:blank";
-      });
-      if (seq !== this.mountSeq) {
-        return { preview: opts.preview, bridge: { mode: "legacy" }, mounted: false };
-      }
+    const unloaded = await this.unloadIframeToBlank(iframe);
+    if (seq !== this.mountSeq) {
+      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
+    }
+    if (!unloaded) {
+      if (opts.onFreezeFrame) opts.onFreezeFrame(null);
+      throw new Error("Previous preview iframe did not finish unloading cleanly");
     }
 
     const enableBridge = opts.enableBridge !== false;
@@ -128,7 +138,7 @@ export class SingleStageController {
         if (done) return;
         done = true;
         cleanup();
-        resolve();
+        reject(new Error("Preview iframe load timed out"));
       }, 15_000);
 
       iframe.addEventListener("load", onLoad);
@@ -137,12 +147,12 @@ export class SingleStageController {
     });
 
     if (seq !== this.mountSeq) {
-      return { preview: opts.preview, bridge: { mode: "legacy" }, mounted: false };
+      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
     }
 
     this.currentPreview = opts.preview;
 
-    // 4. Establish MessageChannel + Nonce bridge (falls back gracefully for legacy Stage 1 artifacts)
+    // 4. Establish MessageChannel + Nonce bridge (waits for Phaser scene ready; degrades gracefully for legacy Stage 1)
     let bridgeResult: BridgeConnectResult = { mode: "legacy" };
     if (enableBridge && iframe.contentWindow && opts.preview.bridgeNonce) {
       bridgeResult = await this.bridge.connect({
@@ -152,8 +162,8 @@ export class SingleStageController {
       });
     }
 
-    if (seq !== this.mountSeq) {
-      return { preview: opts.preview, bridge: bridgeResult, mounted: false };
+    if (seq !== this.mountSeq || bridgeResult.mode === "superseded") {
+      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
     }
 
     // 5. Clear freeze-frame overlay smoothly
@@ -169,6 +179,6 @@ export class SingleStageController {
     await this.bridge.teardown();
     this.currentPreview = null;
     this.abState = null;
-    iframe.src = "about:blank";
+    await this.unloadIframeToBlank(iframe);
   }
 }

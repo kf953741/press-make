@@ -190,9 +190,20 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
       }),
     ).toBe(false);
 
+    // Reject untrusted non-workbench loopback parentOrigin even if origin matches meta.parentOrigin!
+    expect(
+      validateBridgeHandshake({
+        meta: { ...meta, parentOrigin: "http://localhost:8080" },
+        origin: "http://localhost:8080",
+        sourceMatchesParent: true,
+        data: validMsg,
+        portsCount: 1,
+      }),
+    ).toBe(false);
+
     const specs = [
-      { key: "turnRate", type: "number" as const, min: 1.8, max: 4.8 },
-      { key: "boostMultiplier", type: "number" as const, min: 1.25, max: 2.2 },
+      { key: "turnRate", type: "number" as const, min: 1.8, max: 4.8, step: 0.1 },
+      { key: "boostMultiplier", type: "number" as const, min: 1.25, max: 2.2, step: 0.05 },
       { key: "reducedMotion", type: "boolean" as const },
     ];
     const clean = sanitizeWhitelistedTuningPatch(
@@ -209,6 +220,10 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
       turnRate: 4.8,
       boostMultiplier: 1.25,
       reducedMotion: true,
+    });
+    // Step-grid quantization matches save schema (`4.15` -> `4.2` on step `0.1`)
+    expect(sanitizeWhitelistedTuningPatch({ turnRate: 4.15 }, specs)).toEqual({
+      turnRate: 4.2,
     });
 
     const hit = hitTestProjectedObjects(

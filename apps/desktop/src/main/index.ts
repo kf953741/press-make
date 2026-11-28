@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { deflateSync } from "node:zlib";
 import { BrowserWindow, app, protocol, session, type Session } from "electron";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
@@ -32,8 +33,10 @@ import { StudioWorkerBridge } from "./worker-bridge.js";
 
 const APP_USER_MODEL_ID = "com.pressmake.desktop";
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
+const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
+const FORCE_CANVAS2D = process.env.PRESSMAKE_FORCE_CANVAS2D === "1";
 
-if (IS_SMOKE_TEST) {
+if (IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
   const reportFatalSmokeError = (label: string, err: unknown) => {
     const message = err instanceof Error ? err.stack || err.message : String(err);
     console.error(`[smoke-fatal] ${label}: ${message}`);
@@ -56,8 +59,9 @@ if (IS_SMOKE_TEST) {
   app.commandLine.appendSwitch("disable-audio-output");
   // Keep hardware compositor active (do NOT call `app.disableHardwareAcceleration()`, which
   // forces Electron 45 Windows onto a broken software OSR path that rejects `CreateFrameSink`!).
-  // Disable WebGL only on Windows CI smoke so Phaser.AUTO picks 60 FPS Canvas2D cleanly.
-  if (process.platform === "win32" && process.env.CI === "true") {
+  // Disable WebGL ONLY when explicitly requested (`--force-canvas2d`) so CI exercises BOTH the
+  // default GPU/WebGL-enabled path (`--gpu-probe`) AND Canvas2D fallback path (`--force-canvas2d`)!
+  if (FORCE_CANVAS2D && !IS_GPU_PROBE_SMOKE) {
     app.commandLine.appendSwitch("disable-webgl");
     app.commandLine.appendSwitch("disable-webgl2");
   }
@@ -88,12 +92,21 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 // Enforce single-instance lock in normal desktop mode (skip in isolated smoke test runs)
-if (!IS_SMOKE_TEST) {
+if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
     app.quit();
   }
 }
+
+// Enforce strict WebRTC non-proxied UDP lockdown globally on EVERY WebContents (Workbench + Preview + Playtest)!
+app.on("web-contents-created", (_ev, contents) => {
+  try {
+    contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+  } catch {
+    // ignore
+  }
+});
 
 const RENDERER_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -227,7 +240,8 @@ function createWorkbenchWindow(params: {
     },
   });
 
-  // Strict popup, webview, and navigation lockdown
+  // Strict popup, webview, navigation, and WebRTC IP handling lockdown
+  win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-attach-webview", (ev) => ev.preventDefault());
   win.webContents.on("will-navigate", (ev, navUrl) => {
@@ -353,6 +367,134 @@ async function probeWorkbenchSessionEgress(
   }
 }
 
+function makeSmokePng(width: number, height: number, rgb: [number, number, number]): Buffer {
+  const crc32 = (buf: Buffer) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c ^= buf[i]!;
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const t = Buffer.from(type, "ascii");
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const rows: Buffer[] = [];
+  for (let y = 0; y < height; y++) {
+    const row = Buffer.alloc(1 + width * 4);
+    for (let x = 0; x < width; x++) {
+      const off = 1 + x * 4;
+      row[off] = rgb[0];
+      row[off + 1] = rgb[1];
+      row[off + 2] = rgb[2];
+      row[off + 3] = 255;
+    }
+    rows.push(row);
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(Buffer.concat(rows))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+async function runGpuPathProbeSmoke(params: {
+  win: BrowserWindow;
+  worker: StudioWorkerBridge;
+}): Promise<void> {
+  const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+  const checks: Record<string, { ok: boolean; detail: string }> = {};
+  const record = (name: string, ok: boolean, detail: string) => {
+    checks[name] = { ok, detail };
+    if (!ok) throw new Error(`GPU probe smoke "${name}" failed: ${detail}`);
+  };
+  try {
+    const created = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.createManagedProject({ name: "GPU Probe Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
+    )) as StudioProjectSnapshot;
+    const preview = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(created.project.projectId)}, projectSessionId: ${JSON.stringify(created.projectSessionId)} })`,
+    )) as PreviewSessionInfo;
+    const mounted = (await params.win.webContents.executeJavaScript(
+      `window.__PM_WORKBENCH_TEST__.mountPreview(${JSON.stringify(preview)}, true)`,
+    )) as { mounted?: boolean; bridge?: { mode?: string } };
+    const gameFrame = params.win.webContents.mainFrame.frames.find((f) =>
+      f.url.startsWith(preview.origin),
+    );
+    const gpuProbe = gameFrame
+      ? ((await gameFrame.executeJavaScript(`(async () => {
+          const c = document.querySelector("canvas");
+          let webgl = false;
+          try {
+            const probeCanvas = document.createElement("canvas");
+            webgl = Boolean(probeCanvas.getContext("webgl2") || probeCanvas.getContext("webgl"));
+          } catch {}
+          document.getElementById("btn-start")?.click();
+          await new Promise((r) => setTimeout(r, 350));
+          const snap = window.__PRESSMAKE__?.getSnapshot?.();
+          return {
+            hasCanvas: Boolean(c && c.width > 0 && c.height > 0),
+            webglAvailable: webgl,
+            phase: snap?.phase ?? null,
+            tick: snap?.tick ?? 0,
+          };
+        })()`)) as { hasCanvas: boolean; webglAvailable: boolean; phase: string | null; tick: number })
+      : null;
+    await params.win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
+    record(
+      "gpu_webgl_enabled_preview_boot",
+      Boolean(
+        mounted?.mounted &&
+          mounted?.bridge?.mode === "connected" &&
+          gpuProbe?.hasCanvas &&
+          gpuProbe.phase === "playing" &&
+          gpuProbe.tick > 0,
+      ),
+      JSON.stringify({ mounted: mounted?.bridge?.mode, ...gpuProbe }),
+    );
+    const summary = {
+      ok: true,
+      mode: "gpu-probe",
+      platform: process.platform,
+      arch: process.arch,
+      electronVersion: process.versions.electron,
+      nodeVersion: process.versions.node,
+      checks,
+    };
+    if (outPath) {
+      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+    }
+    console.log("PRESSMAKE_SMOKE_PASS", JSON.stringify(summary));
+  } catch (err) {
+    const summary = {
+      ok: false,
+      mode: "gpu-probe",
+      platform: process.platform,
+      arch: process.arch,
+      error: err instanceof Error ? err.stack || err.message : String(err),
+      checks,
+    };
+    if (outPath) {
+      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+    }
+    console.error("PRESSMAKE_SMOKE_FAIL", JSON.stringify(summary));
+    process.exitCode = 1;
+  }
+}
+
 async function runPackagedSmokeVerification(params: {
   win: BrowserWindow;
   worker: StudioWorkerBridge;
@@ -423,35 +565,62 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(rendererProbe),
     );
 
-    // 3b. M1 Quiet Workbench UI chrome + dark/warm-light native theme toggle
+    // 3b. M1 Quiet Workbench UI chrome + dark/warm-light native theme toggle & clickable titlebar bounds
     const uiThemeProbe = (await params.win.webContents.executeJavaScript(`(async () => {
       const api = window.__PM_WORKBENCH_TEST__;
       if (!api) return { ok: false, reason: "missing_workbench_hook" };
       const initial = api.getState();
-      await api.setTheme("light");
+      const lightRes = await api.setTheme("light");
       const lightTheme = api.getState().theme;
-      await api.setTheme("dark");
-      const darkTheme = api.getState().theme;
+      const buttons = ["verBtn", "btn-theme-toggle", "btn-export-zip"].map((id) => {
+        const r = document.getElementById(id)?.getBoundingClientRect();
+        return r ? { id, w: r.width, h: r.height, inBounds: r.left >= 0 && r.right <= window.innerWidth && r.top >= 0 } : null;
+      });
       return {
         ok: Boolean(document.getElementById("quick-turnRate") && document.getElementById("quick-boostMultiplier")),
         iframeCount: initial.iframeCount,
+        lightOk: Boolean(lightRes?.ok),
         lightTheme,
-        darkTheme,
+        buttons,
       };
-    })()`)) as { ok: boolean; iframeCount: number; lightTheme: string; darkTheme: string };
+    })()`)) as {
+      ok: boolean;
+      iframeCount: number;
+      lightOk: boolean;
+      lightTheme: string;
+      buttons: Array<{ id: string; w: number; h: number; inBounds: boolean } | null>;
+    };
+    const nativeLightBg = params.win.getBackgroundColor().toLowerCase();
+    const darkThemeRes = (await params.win.webContents.executeJavaScript(
+      `window.__PM_WORKBENCH_TEST__.setTheme("dark")`,
+    )) as { ok: boolean; theme: string };
+    const nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
     record(
       "quiet_workbench_ui_and_theme_switch",
       uiThemeProbe.ok &&
         uiThemeProbe.iframeCount === 1 &&
+        uiThemeProbe.lightOk &&
         uiThemeProbe.lightTheme === "light" &&
-        uiThemeProbe.darkTheme === "dark",
-      JSON.stringify(uiThemeProbe),
+        nativeLightBg === "#efefed" &&
+        darkThemeRes?.ok &&
+        darkThemeRes.theme === "dark" &&
+        nativeDarkBg === "#121212" &&
+        uiThemeProbe.buttons.every((b) => Boolean(b && b.w > 10 && b.h > 10 && b.inBounds)),
+      JSON.stringify({ ...uiThemeProbe, nativeLightBg, nativeDarkBg }),
     );
 
     // 4. Zero-key managed Sunlit Cove creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
     const createdSnap = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: "Smoke Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
+    const missingSessionPreviewBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
+      try {
+        await window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)} });
+        return false;
+      } catch (e) {
+        return /projectSessionId/i.test(String(e));
+      }
+    })()`)) as boolean;
     const draftPreview = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)}, projectSessionId: ${JSON.stringify(createdSnap.projectSessionId)} })`,
     )) as PreviewSessionInfo;
@@ -461,13 +630,14 @@ async function runPackagedSmokeVerification(params: {
       : null;
     record(
       "instant_draft_preview_before_v1",
-      draftPreview.revision === null &&
+      missingSessionPreviewBlocked &&
+        draftPreview.revision === null &&
         draftPreview.isPrebuiltSample === true &&
         draftPreview.bridgeNonce.length >= 16 &&
         draftNonceJson?.protocolVersion === 1 &&
         draftNonceJson?.nonce === draftPreview.bridgeNonce &&
         draftNonceJson?.parentOrigin === WORKBENCH_ORIGIN,
-      `rev=${String(draftPreview.revision)}, sample=${draftPreview.isPrebuiltSample}, nonceOk=${draftNonceJson?.nonce === draftPreview.bridgeNonce}`,
+      `missingSessionBlocked=${missingSessionPreviewBlocked}, rev=${String(draftPreview.revision)}, sample=${draftPreview.isPrebuiltSample}, nonceOk=${draftNonceJson?.nonce === draftPreview.bridgeNonce}`,
     );
 
     const projectDb = new DatabaseSync(path.join(createdSnap.workspaceDir, ".pressmake", "ledger.sqlite"), {
@@ -480,7 +650,7 @@ async function runPackagedSmokeVerification(params: {
       projectDb.close();
     }
     const v1Res = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.ensureV1Bootstrapped({ projectId: ${JSON.stringify(createdSnap.project.projectId)} })`,
+      `window.pressmakeDesktop.ensureV1Bootstrapped({ projectId: ${JSON.stringify(createdSnap.project.projectId)}, projectSessionId: ${JSON.stringify(createdSnap.projectSessionId)} })`,
     )) as TurnExecutionResult;
     const stateAfterV1 = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getProjectState()`,
@@ -492,9 +662,9 @@ async function runPackagedSmokeVerification(params: {
       `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, projectJournalMode=${projectJournalMode}, err=${v1Res.errorMessage ?? "none"}, assertions=${JSON.stringify(v1Res.evidence?.assertions.filter((a) => !a.passed) ?? [])}`,
     );
 
-    // 5. Desktop preview server (`frame-ancestors pressmake://workbench`) + real cross-origin iframe mount + subframe IPC isolation!
+    // 5. Desktop preview server (`frame-ancestors pressmake://workbench`) + real cross-origin iframe mount + subframe IPC & WebRTC isolation!
     const preview = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)} })`,
+      `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)}, projectSessionId: ${JSON.stringify(createdSnap.projectSessionId)} })`,
     )) as PreviewSessionInfo;
     const htmlResp = await fetch(`${preview.baseUrl}/`);
     const jsResp = await fetch(`${preview.baseUrl}/assets/main.js`);
@@ -515,11 +685,10 @@ async function runPackagedSmokeVerification(params: {
       const iframe = document.getElementById("stage-frame");
       if (!iframe) return reject(new Error("Missing #stage-frame"));
       const timer = setTimeout(() => reject(new Error("Preview iframe load timeout")), 15000);
-      iframe.onload = () => { clearTimeout(timer); resolve(true); };
+      iframe.onload = () => { iframe.onload = null; clearTimeout(timer); resolve(true); };
       iframe.src = ${JSON.stringify(`${preview.baseUrl}/?seed=${preview.seed}&scene=${encodeURIComponent(preview.sceneId)}`)};
     })`);
 
-    // Wait briefly for Phaser canvas inside iframe, then verify iframe has ZERO desktop bridge access!
     await new Promise((r) => setTimeout(r, 350));
     const childFrames = params.win.webContents.mainFrame.frames;
     const gameFrame = childFrames.find((f) => {
@@ -529,39 +698,52 @@ async function runPackagedSmokeVerification(params: {
         return false;
       }
     });
+    const workbenchWebRtcPolicy = params.win.webContents.getWebRTCIPHandlingPolicy();
     const subframeProbe = gameFrame
-      ? ((await gameFrame.executeJavaScript(`({
-          origin: window.location.origin,
-          hasCanvas: Boolean(document.querySelector("canvas")),
-          hasHook: Boolean(window.__PRESSMAKE__),
-          hasDesktopBridge: typeof window.pressmakeDesktop !== "undefined",
-          hasRequire: typeof window.require !== "undefined",
-        })`)) as {
+      ? ((await gameFrame.executeJavaScript(`(async () => {
+          let rtcBlocked = false;
+          try { new RTCPeerConnection(); } catch (e) { rtcBlocked = /WebRTC is blocked/i.test(String(e)); }
+          let swBlocked = false;
+          try { await navigator.serviceWorker.register("/sw.js"); } catch { swBlocked = true; }
+          return {
+            origin: window.location.origin,
+            hasCanvas: Boolean(document.querySelector("canvas")),
+            hasHook: Boolean(window.__PRESSMAKE__),
+            hasDesktopBridge: typeof window.pressmakeDesktop !== "undefined",
+            hasRequire: typeof window.require !== "undefined",
+            rtcBlocked,
+            swBlocked,
+          };
+        })()`)) as {
           origin: string;
           hasCanvas: boolean;
           hasHook: boolean;
           hasDesktopBridge: boolean;
           hasRequire: boolean;
+          rtcBlocked: boolean;
+          swBlocked: boolean;
         })
       : null;
     record(
       "cross_origin_iframe_and_subframe_ipc_isolation",
       Boolean(
-        subframeProbe &&
+        workbenchWebRtcPolicy === "disable_non_proxied_udp" &&
+          subframeProbe &&
           subframeProbe.origin === preview.origin &&
           subframeProbe.hasCanvas &&
           subframeProbe.hasHook &&
           !subframeProbe.hasDesktopBridge &&
-          !subframeProbe.hasRequire,
+          !subframeProbe.hasRequire &&
+          subframeProbe.rtcBlocked &&
+          subframeProbe.swBlocked,
       ),
-      JSON.stringify(subframeProbe),
+      JSON.stringify({ workbenchWebRtcPolicy, ...subframeProbe }),
     );
 
-    // 5b. M1 MessageChannel + Nonce security (wrong-nonce rejected, valid handshake connects, live tuning + real Click-to-Select!)
-    const bridgeProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+    // 5b. M1 MessageChannel + Nonce security, live tuning, AND REAL pointer-click Click-to-Select across 100%/125%/150% DPI (Desktop & 9:16 Mobile)!
+    const bridgeSetup = (await params.win.webContents.executeJavaScript(`(async () => {
       const iframe = document.getElementById("stage-frame");
       const preview = ${JSON.stringify(preview)};
-      // Load with ?pm_bridge=1 and first send a WRONG nonce to verify strict rejection
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("Bridge iframe load timeout")), 15000);
         iframe.onload = () => {
@@ -585,30 +767,16 @@ async function runPackagedSmokeVerification(params: {
         setTimeout(() => { ch.port1.close(); resolve(!gotReady); }, 280);
       });
 
-      // Now mount cleanly via Workbench PreviewBridgeClient with the REAL nonce
       const api = window.__PM_WORKBENCH_TEST__;
+      await api.syncFromHost();
       const mountRes = await api.mountPreview(preview, true);
       const tuneRes = await api.tuneLive({ turnRate: 4.3, boostMultiplier: 2.05 });
-      let boat = null;
-      for (let i = 0; i < 20; i++) {
-        const proj = api.getLastProjection();
-        const found = proj?.objects?.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
-        if (found) {
-          boat = found;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      const picked = boat?.screenBounds
-        ? await api.pickAtNormalized(boat.screenBounds.x + boat.screenBounds.w / 2, boat.screenBounds.y + boat.screenBounds.h / 2)
-        : null;
       return {
         wrongNonceRejected,
         bridgeMode: mountRes?.bridge?.mode ?? "unknown",
         appliedKeys: tuneRes?.appliedKeys ?? [],
         tunedTurnRate: tuneRes?.tuning?.turnRate ?? null,
         tunedBoost: tuneRes?.tuning?.boostMultiplier ?? null,
-        pickedObjectId: picked?.objectId ?? null,
         iframeCount: document.querySelectorAll("iframe").length,
       };
     })()`)) as {
@@ -617,23 +785,134 @@ async function runPackagedSmokeVerification(params: {
       appliedKeys: string[];
       tunedTurnRate: number | null;
       tunedBoost: number | null;
-      pickedObjectId: string | null;
       iframeCount: number;
     };
+
+    const realClickMatrix: Array<{ zoom: number; mobile: boolean; ratioOk: boolean; hitId: string | null }> = [];
+    try {
+      for (const zoom of [1, 1.25, 1.5]) {
+        params.win.webContents.setZoomFactor(zoom);
+        for (const mobile of [false, true]) {
+          await params.win.webContents.executeJavaScript(`(async () => {
+            const api = window.__PM_WORKBENCH_TEST__;
+            api.setMobileAspect(${mobile});
+            api.setPickMode(true);
+            await new Promise((r) => setTimeout(r, 220));
+          })()`);
+          const targetCoords = (await params.win.webContents.executeJavaScript(`(async () => {
+            const api = window.__PM_WORKBENCH_TEST__;
+            let boat = null;
+            for (let i = 0; i < 20; i++) {
+              const proj = api.getLastProjection();
+              const found = proj?.objects?.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
+              if (found) { boat = found; break; }
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            const rect = api.getStageBoxRect();
+            const ratio = rect.height > 0 ? rect.width / rect.height : 0;
+            const ratioOk = !${mobile} || Math.abs(ratio - 9 / 16) <= 0.03;
+            if (!boat?.screenBounds) return { ok: false, ratioOk, cssX: 0, cssY: 0 };
+            const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
+            const cssY = rect.top + (boat.screenBounds.y + boat.screenBounds.h / 2) * rect.height;
+            return { ok: true, ratioOk, cssX, cssY };
+          })()`)) as { ok: boolean; ratioOk: boolean; cssX: number; cssY: number };
+
+          let hitId: string | null = null;
+          if (targetCoords.ok) {
+            const dipX = Math.round(targetCoords.cssX * zoom);
+            const dipY = Math.round(targetCoords.cssY * zoom);
+            params.win.webContents.sendInputEvent({
+              type: "mouseDown",
+              x: dipX,
+              y: dipY,
+              button: "left",
+              clickCount: 1,
+            });
+            params.win.webContents.sendInputEvent({
+              type: "mouseUp",
+              x: dipX,
+              y: dipY,
+              button: "left",
+              clickCount: 1,
+            });
+            await new Promise((r) => setTimeout(r, 220));
+            hitId = (await params.win.webContents.executeJavaScript(
+              `window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null`,
+            )) as string | null;
+          }
+          realClickMatrix.push({ zoom, mobile, ratioOk: targetCoords.ratioOk, hitId });
+        }
+      }
+    } finally {
+      params.win.webContents.setZoomFactor(1);
+      await params.win.webContents.executeJavaScript(`(() => {
+        const api = window.__PM_WORKBENCH_TEST__;
+        api.setMobileAspect(false);
+        api.setPickMode(false);
+      })()`);
+    }
+
     record(
       "messagechannel_bridge_live_tune_and_click_to_select",
-      bridgeProbe.wrongNonceRejected &&
-        bridgeProbe.bridgeMode === "connected" &&
-        bridgeProbe.appliedKeys.includes("turnRate") &&
-        bridgeProbe.appliedKeys.includes("boostMultiplier") &&
-        bridgeProbe.tunedTurnRate === 4.3 &&
-        bridgeProbe.tunedBoost === 2.05 &&
-        bridgeProbe.pickedObjectId === "hero-sailboat" &&
-        bridgeProbe.iframeCount === 1,
-      JSON.stringify(bridgeProbe),
+      bridgeSetup.wrongNonceRejected &&
+        bridgeSetup.bridgeMode === "connected" &&
+        bridgeSetup.appliedKeys.includes("turnRate") &&
+        bridgeSetup.appliedKeys.includes("boostMultiplier") &&
+        bridgeSetup.tunedTurnRate === 4.3 &&
+        bridgeSetup.tunedBoost === 2.05 &&
+        bridgeSetup.iframeCount === 1 &&
+        realClickMatrix.length === 6 &&
+        realClickMatrix.every((c) => c.ratioOk && c.hitId === "hero-sailboat"),
+      JSON.stringify({ ...bridgeSetup, realClickMatrix }),
     );
 
-    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, single-stage A/B swap, warm rollback (<100ms SQL), and itch.io ZIP export!
+    // 5c. M1 Real IME composition guard & held-key blur focus hygiene!
+    const imeAndBlurProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+      const api = window.__PM_WORKBENCH_TEST__;
+      const input = document.getElementById("composer-input");
+      const beforeCount = api.getState().streamCount;
+      input.focus();
+      input.value = "转向轻一点";
+      input.dispatchEvent(new Event("compositionstart"));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 60));
+      const duringComposingCount = api.getState().streamCount;
+      input.dispatchEvent(new Event("compositionend"));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: false, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 120));
+      const afterCommitCount = api.getState().streamCount;
+      return {
+        blockedDuringIme: duringComposingCount === beforeCount,
+        submittedAfterIme: afterCommitCount > beforeCount,
+      };
+    })()`)) as { blockedDuringIme: boolean; submittedAfterIme: boolean };
+    const blurFrame = params.win.webContents.mainFrame.frames.find((f) =>
+      f.url.startsWith(preview.origin),
+    );
+    const focusBlurCleared = blurFrame
+      ? ((await blurFrame.executeJavaScript(`(() => {
+          window.__PRESSMAKE__.reset(42);
+          document.getElementById("btn-start")?.click();
+          window.dispatchEvent(new KeyboardEvent("keydown", { code: "ArrowRight", bubbles: true }));
+          window.__PRESSMAKE__.step(5);
+          window.dispatchEvent(new Event("blur"));
+          const xBefore = window.__PRESSMAKE__.getSnapshot().metrics.playerX;
+          window.__PRESSMAKE__.step(12);
+          const xAfter = window.__PRESSMAKE__.getSnapshot().metrics.playerX;
+          return { xBefore, xAfter, stoppedSteering: Math.abs(xAfter - xBefore) < 25 };
+        })()`)) as { xBefore: number; xAfter: number; stoppedSteering: boolean })
+      : null;
+    record(
+      "ime_composition_and_focus_blur_hygiene",
+      Boolean(
+        imeAndBlurProbe.blockedDuringIme &&
+          imeAndBlurProbe.submittedAfterIme &&
+          focusBlurCleared?.stoppedSteering,
+      ),
+      JSON.stringify({ ...imeAndBlurProbe, focusBlurCleared }),
+    );
+
+    // 6. Live tuning save v1 -> v2 via real ElectronPlaytestRunner, read-only single-stage A/B, Assets-tab adopt, warm rollback (<100ms SQL), and itch.io ZIP export!
     const missingProjectBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
       try {
         await window.pressmakeDesktop.submitTuningSave({
@@ -651,6 +930,7 @@ async function runPackagedSmokeVerification(params: {
       try {
         await window.pressmakeDesktop.submitTuningSave({
           projectId: "pm-wrong-project-handle",
+          projectSessionId: ${JSON.stringify(stateAfterV1.projectSessionId)},
           expectedRevision: 1,
           expectedCasVersion: ${stateAfterV1.pointers.casVersion},
           tuningPatch: { cruiseSpeed: 260 }
@@ -664,48 +944,51 @@ async function runPackagedSmokeVerification(params: {
     const tuneRes = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.submitTuningSave({
         projectId: ${JSON.stringify(stateAfterV1.project.projectId)},
+        projectSessionId: ${JSON.stringify(stateAfterV1.projectSessionId)},
         expectedRevision: 1,
         expectedCasVersion: ${stateAfterV1.pointers.casVersion},
-        tuningPatch: { cruiseSpeed: 260, boostMultiplier: 1.75 }
+        tuningPatch: { turnRate: 4.1, cruiseSpeed: 260, boostMultiplier: 1.75 }
       })`,
     )) as TurnExecutionResult;
     const stateAfterV2 = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getProjectState()`,
     )) as StudioProjectSnapshot;
 
-    // 6b. M1 Single-Stage, Single-Iframe A/B compare (v1 <-> v2 with identical seed & sceneId)
+    // 6b. M1 Single-Stage, Single-Iframe Read-Only A/B compare (v1=3.1 <-> v2=4.1, locked sliders & aspect!)
     const abSwapProbe = (await params.win.webContents.executeJavaScript(`(async () => {
       const api = window.__PM_WORKBENCH_TEST__;
-      const pA = await window.pressmakeDesktop.startPreview({
-        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
-        projectSessionId: ${JSON.stringify(stateAfterV2.projectSessionId)},
-        revision: 1,
-        seed: 42,
-        sceneId: "cove-main",
-      });
-      const mA = await api.swapAb(pA);
-      const countA = document.querySelectorAll("iframe").length;
-      const pB = await window.pressmakeDesktop.startPreview({
-        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
-        projectSessionId: ${JSON.stringify(stateAfterV2.projectSessionId)},
-        revision: 2,
-        seed: 42,
-        sceneId: "cove-main",
-      });
-      const mB = await api.swapAb(pB);
-      const countB = document.querySelectorAll("iframe").length;
+      await api.syncFromHost();
+      await api.startAbCompare(1, 2);
+      const stateA = api.getState();
+      const valA = Number(document.getElementById("quick-turnRate").value);
+      const aspectLockedA = document.getElementById("btn-aspect-toggle").disabled;
+      await api.switchAbSide("B");
+      const stateB = api.getState();
+      const valB = Number(document.getElementById("quick-turnRate").value);
+      await api.exitAbCompare();
+      const afterExit = api.getState();
       return {
-        revA: pA.revision,
-        revB: pB.revision,
-        seedMatch: pA.seed === 42 && pB.seed === 42 && pA.sceneId === "cove-main" && pB.sceneId === "cove-main",
-        modeA: mA?.bridge?.mode,
-        modeB: mB?.bridge?.mode,
-        countA,
-        countB,
+        revA: stateA.currentPreview?.revision,
+        revB: stateB.currentPreview?.revision,
+        valA,
+        valB,
+        slidersLockedInAb: stateA.slidersDisabled && stateB.slidersDisabled,
+        aspectLockedA,
+        slidersUnlockedAfterExit: !afterExit.slidersDisabled,
+        seedMatch: stateA.currentPreview?.seed === stateB.currentPreview?.seed && stateA.currentPreview?.sceneId === "cove-main" && stateB.currentPreview?.sceneId === "cove-main",
+        modeA: stateA.bridgeMode,
+        modeB: stateB.bridgeMode,
+        countA: stateA.iframeCount,
+        countB: stateB.iframeCount,
       };
     })()`)) as {
       revA: number | null;
       revB: number | null;
+      valA: number;
+      valB: number;
+      slidersLockedInAb: boolean;
+      aspectLockedA: boolean;
+      slidersUnlockedAfterExit: boolean;
       seedMatch: boolean;
       modeA: string;
       modeB: string;
@@ -716,6 +999,11 @@ async function runPackagedSmokeVerification(params: {
       "single_stage_single_iframe_ab_compare",
       abSwapProbe.revA === 1 &&
         abSwapProbe.revB === 2 &&
+        abSwapProbe.valA === 3.1 &&
+        abSwapProbe.valB === 4.1 &&
+        abSwapProbe.slidersLockedInAb &&
+        abSwapProbe.aspectLockedA &&
+        abSwapProbe.slidersUnlockedAfterExit &&
         abSwapProbe.seedMatch &&
         abSwapProbe.modeA === "connected" &&
         abSwapProbe.modeB === "connected" &&
@@ -724,13 +1012,81 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(abSwapProbe),
     );
 
+    // 6c. M1 Assets-tab local PNG import & adopt -> return to Game tab -> live Phaser cameras.main + heroTextureLoaded!
+    const customBoatPngPath = path.join(smokeTempRoot, "custom-hero-boat.png");
+    await writeFile(customBoatPngPath, makeSmokePng(64, 64, [242, 132, 92]));
+    await params.ipc.authorizeImportFile(customBoatPngPath);
+    await params.win.webContents.executeJavaScript(`window.__PM_WORKBENCH_TEST__.setActiveTab("assets")`);
+    const adoptRes = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.importAndAdoptLocalAsset({
+        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
+        projectSessionId: ${JSON.stringify(stateAfterV2.projectSessionId)},
+        slotId: "hero-boat",
+        sourceFilePath: ${JSON.stringify(customBoatPngPath)},
+        expectedRevision: 2,
+        expectedCasVersion: ${stateAfterV2.pointers.casVersion}
+      })`,
+    )) as TurnExecutionResult;
+    const stateAfterV3 = (await params.win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.getProjectState()`,
+    )) as StudioProjectSnapshot;
+    const afterAdoptGame = (await params.win.webContents.executeJavaScript(`(async () => {
+      const api = window.__PM_WORKBENCH_TEST__;
+      await api.syncFromHost();
+      api.setActiveTab("game");
+      await new Promise((r) => requestAnimationFrame(() => r()));
+      const p3 = await window.pressmakeDesktop.startPreview({
+        projectId: ${JSON.stringify(stateAfterV3.project.projectId)},
+        projectSessionId: ${JSON.stringify(stateAfterV3.projectSessionId)},
+        revision: 3,
+      });
+      const m3 = await api.mountPreview(p3, true);
+      await new Promise((r) => setTimeout(r, 250));
+      const proj = api.getLastProjection();
+      const boat = proj?.objects?.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
+      return {
+        bridgeMode: m3?.bridge?.mode,
+        origin: p3.origin,
+        hasBoatBounds: Boolean(boat?.screenBounds),
+        objectCount: proj?.objects?.length ?? 0,
+      };
+    })()`)) as { bridgeMode: string; origin: string; hasBoatBounds: boolean; objectCount: number };
+    const v3Frame = params.win.webContents.mainFrame.frames.find((f) =>
+      f.url.startsWith(afterAdoptGame.origin),
+    );
+    const v3Inner = v3Frame
+      ? ((await v3Frame.executeJavaScript(`(() => {
+          const snap = window.__PRESSMAKE__?.getSnapshot?.();
+          return {
+            heroTextureLoaded: Boolean(snap?.metrics?.heroTextureLoaded),
+            heroAssetHash: snap?.metrics?.heroAssetHash ?? "",
+          };
+        })()`)) as { heroTextureLoaded: boolean; heroAssetHash: string })
+      : null;
+    const expectedBoatSlot = stateAfterV3.assetsManifest?.slots.find((s) => s.slotId === "hero-boat");
+    record(
+      "assets_tab_adopt_and_return_to_game",
+      Boolean(
+        adoptRes.committed &&
+          adoptRes.revision?.revision === 3 &&
+          expectedBoatSlot?.provenance.source === "user-upload" &&
+          afterAdoptGame.bridgeMode === "connected" &&
+          afterAdoptGame.hasBoatBounds &&
+          afterAdoptGame.objectCount > 0 &&
+          v3Inner?.heroTextureLoaded &&
+          v3Inner.heroAssetHash === expectedBoatSlot?.adoptedHash,
+      ),
+      JSON.stringify({ rev: adoptRes.revision?.revision, source: expectedBoatSlot?.provenance.source, afterAdoptGame, v3Inner }),
+    );
+
     const rbStart = Date.now();
     const rbRes = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.submitRollback({
-        projectId: ${JSON.stringify(stateAfterV2.project.projectId)},
+        projectId: ${JSON.stringify(stateAfterV3.project.projectId)},
+        projectSessionId: ${JSON.stringify(stateAfterV3.projectSessionId)},
         targetRevision: 1,
-        expectedRevision: 2,
-        expectedCasVersion: ${stateAfterV2.pointers.casVersion}
+        expectedRevision: 3,
+        expectedCasVersion: ${stateAfterV3.pointers.casVersion}
       })`,
     )) as StudioRollbackResult;
     const rbElapsedMs = Date.now() - rbStart;
@@ -738,7 +1094,7 @@ async function runPackagedSmokeVerification(params: {
     const outZip = path.join(smokeTempRoot, "smoke-export.zip");
     await params.ipc.authorizeExportPath(outZip);
     await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.exportRevisionZip({ projectId: ${JSON.stringify(stateAfterV2.project.projectId)}, revision: 2, outZipPath: ${JSON.stringify(outZip)} })`,
+      `window.pressmakeDesktop.exportRevisionZip({ projectId: ${JSON.stringify(stateAfterV3.project.projectId)}, projectSessionId: ${JSON.stringify(stateAfterV3.projectSessionId)}, revision: 3, outZipPath: ${JSON.stringify(outZip)} })`,
     );
     const outZipBuf = await readFile(outZip);
     const zipEntries = extractZipEntries(outZipBuf);
@@ -761,62 +1117,88 @@ async function runPackagedSmokeVerification(params: {
       `missingProjectBlocked=${missingProjectBlocked}, wrongProjectBlocked=${wrongProjectBlocked}, v2=${tuneRes.revision?.revision}, rollbackSqlMs=${rbRes.rollbackTimingMs?.sqlCommitMs}, rollbackTotalMs=${rbElapsedMs}, zipFiles=${zipEntries.size}, itchAssets=${itchZipCheck.referencedLocalAssets.join(",")}`,
     );
 
-    // 6c. M1 itch.io HTML5 ZIP live subpath (`/subpath/game/`) & iframe verification (ZERO 404s, bridge dormant!)
-    const itchSubpathDir = path.join(smokeTempRoot, "itch-unpacked", "subpath", "game");
-    for (const [entryName, entryData] of zipEntries.entries()) {
-      const dest = path.join(itchSubpathDir, entryName);
-      await mkdir(path.dirname(dest), { recursive: true });
-      await writeFile(dest, entryData);
-    }
-    const itchRootDir = path.join(smokeTempRoot, "itch-unpacked");
+    // 6d. M1 itch.io HTML5 ZIP cross-origin parent + case-sensitive `/subpath/game/` iframe live gameplay verification!
     const itchNotFoundUrls: string[] = [];
+    const itchNonceRequests: string[] = [];
+    const itchFailedNetwork: string[] = [];
     let itchServedCount = 0;
-    const itchServer = createServer(async (req, res) => {
+    const itchGameServer = createServer((req, res) => {
       const reqPath = new URL(req.url || "/", "http://127.0.0.1").pathname;
-      if (reqPath === "/host.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(`<!doctype html><html><body><iframe id="itch-frame" src="/subpath/game/index.html" style="width:960px;height:540px;border:0"></iframe></body></html>`);
+      if (reqPath.includes("__pm_bridge_nonce")) {
+        itchNonceRequests.push(reqPath);
+        res.writeHead(404);
+        res.end("Not Found");
         return;
       }
-      const rel = decodeURIComponent(reqPath).replace(/^\/+/, "");
-      const candidate = path.resolve(itchRootDir, rel);
-      if (!candidate.startsWith(itchRootDir + path.sep)) {
-        res.writeHead(403);
-        res.end("Forbidden");
-        return;
-      }
-      try {
-        const body = await readFile(candidate);
-        itchServedCount++;
-        res.writeHead(200, { "content-type": inferArtifactContentType(rel), "cache-control": "no-store" });
-        res.end(body);
-      } catch {
+      const prefix = "/subpath/game/";
+      if (!reqPath.startsWith(prefix)) {
         itchNotFoundUrls.push(reqPath);
         res.writeHead(404);
         res.end("Not Found");
+        return;
       }
+      // Strict case-sensitive Map lookup (even on Windows NTFS / macOS APFS!)
+      const rel = decodeURIComponent(reqPath.slice(prefix.length));
+      const body = zipEntries.get(rel);
+      if (!body) {
+        itchNotFoundUrls.push(reqPath);
+        res.writeHead(404);
+        res.end("Not Found");
+        return;
+      }
+      itchServedCount++;
+      res.writeHead(200, { "content-type": inferArtifactContentType(rel), "cache-control": "no-store" });
+      res.end(body);
     });
-    await new Promise<void>((resolve) => itchServer.listen(0, "127.0.0.1", resolve));
-    const itchAddr = itchServer.address();
-    const itchPort = typeof itchAddr === "object" && itchAddr ? itchAddr.port : 0;
+    await new Promise<void>((resolve) => itchGameServer.listen(0, "127.0.0.1", resolve));
+    const itchGamePort = (itchGameServer.address() as { port: number }).port;
+
+    const itchParentServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html><body><iframe id="itch-frame" sandbox="allow-scripts allow-same-origin" src="http://127.0.0.1:${itchGamePort}/subpath/game/index.html" style="width:960px;height:540px;border:0"></iframe></body></html>`,
+      );
+    });
+    await new Promise<void>((resolve) => itchParentServer.listen(0, "127.0.0.1", resolve));
+    const itchParentPort = (itchParentServer.address() as { port: number }).port;
+
+    const itchSession = session.fromPartition("pm-smoke-itch", { cache: false });
+    itchSession.webRequest.onErrorOccurred((details) => {
+      itchFailedNetwork.push(`${details.error}:${details.url}`);
+    });
     const itchWin = new BrowserWindow({
       show: false,
       width: 1024,
       height: 640,
-      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+      webPreferences: { session: itchSession, sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
     try {
-      await itchWin.loadURL(`http://127.0.0.1:${itchPort}/host.html`);
-      await new Promise((r) => setTimeout(r, 500));
+      await itchWin.loadURL(`http://127.0.0.1:${itchParentPort}/host.html`);
+      await new Promise((r) => setTimeout(r, 600));
       const itchChild = itchWin.webContents.mainFrame.frames.find((f) =>
         f.url.includes("/subpath/game/index.html"),
       );
       const itchProbe = itchChild
-        ? ((await itchChild.executeJavaScript(`({
-            hasCanvas: Boolean(document.querySelector("canvas")),
-            hasHook: Boolean(window.__PRESSMAKE__),
-            path: window.location.pathname,
-          })`)) as { hasCanvas: boolean; hasHook: boolean; path: string })
+        ? ((await itchChild.executeJavaScript(`(async () => {
+            document.getElementById("btn-start")?.click();
+            await new Promise((r) => setTimeout(r, 350));
+            const snap = window.__PRESSMAKE__?.getSnapshot?.();
+            return {
+              hasCanvas: Boolean(document.querySelector("canvas")),
+              hasHook: Boolean(window.__PRESSMAKE__),
+              path: window.location.pathname,
+              phase: snap?.phase ?? null,
+              tick: snap?.tick ?? 0,
+              heroTextureLoaded: Boolean(snap?.metrics?.heroTextureLoaded),
+            };
+          })()`)) as {
+            hasCanvas: boolean;
+            hasHook: boolean;
+            path: string;
+            phase: string | null;
+            tick: number;
+            heroTextureLoaded: boolean;
+          })
         : null;
       record(
         "itch_zip_subpath_iframe_live_boot",
@@ -825,19 +1207,25 @@ async function runPackagedSmokeVerification(params: {
             itchProbe.hasCanvas &&
             itchProbe.hasHook &&
             itchProbe.path === "/subpath/game/index.html" &&
+            itchProbe.phase === "playing" &&
+            itchProbe.tick > 0 &&
+            itchProbe.heroTextureLoaded &&
             itchNotFoundUrls.length === 0 &&
+            itchNonceRequests.length === 0 &&
+            itchFailedNetwork.length === 0 &&
             itchServedCount >= 4,
         ),
-        `probe=${JSON.stringify(itchProbe)}, served=${itchServedCount}, notFound=${JSON.stringify(itchNotFoundUrls)}`,
+        `probe=${JSON.stringify(itchProbe)}, served=${itchServedCount}, notFound=${JSON.stringify(itchNotFoundUrls)}, nonceReqs=${JSON.stringify(itchNonceRequests)}, netErrs=${JSON.stringify(itchFailedNetwork)}`,
       );
     } finally {
       if (!itchWin.isDestroyed()) itchWin.destroy();
-      await new Promise<void>((resolve) => itchServer.close(() => resolve()));
+      await new Promise<void>((resolve) => itchParentServer.close(() => resolve()));
+      await new Promise<void>((resolve) => itchGameServer.close(() => resolve()));
     }
 
     // 7. Evidence frames readable via IPC data URLs (zero `file://`) AND all 8 PNGs decode cleanly with non-zero dimensions!
     const evPayload = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.getRevisionEvidence({ projectId: ${JSON.stringify(stateAfterV1.project.projectId)}, revision: 1 })`,
+      `window.pressmakeDesktop.getRevisionEvidence({ projectId: ${JSON.stringify(stateAfterV1.project.projectId)}, projectSessionId: ${JSON.stringify(stateAfterV1.projectSessionId)}, revision: 1 })`,
     )) as { frames: Array<{ name: string; dataUrl: string }> };
     const decodedDims: string[] = [];
     let allFramesDecoded = evPayload.frames.length === 8;
@@ -1306,10 +1694,25 @@ async function bootstrapDesktopApp(): Promise<void> {
   const win = createWorkbenchWindow({
     session: workbench,
     preloadPath: paths.preloadPath,
-    showWindow: !IS_SMOKE_TEST,
+    showWindow: !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE,
     getAllowedPreviewOrigin: () => ipcController?.getActivePreviewOrigin() ?? null,
   });
   mainWindow = win;
+
+  // Ensure closing the main window on macOS deterministically closes any open project,
+  // shuts down its preview server, and cleans up temporary draftPreview staging dirs!
+  let cleaningUpClose = false;
+  win.on("close", (ev) => {
+    if (cleaningUpClose || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
+    ev.preventDefault();
+    cleaningUpClose = true;
+    void worker
+      .call("closeProject")
+      .catch(() => {})
+      .finally(() => {
+        if (!win.isDestroyed()) win.destroy();
+      });
+  });
 
   ipcController = registerDesktopIpc({
     mainWindow: win,
@@ -1321,6 +1724,13 @@ async function bootstrapDesktopApp(): Promise<void> {
   });
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+
+  if (IS_GPU_PROBE_SMOKE) {
+    await runGpuPathProbeSmoke({ win, worker });
+    await worker.stop();
+    app.exit(process.exitCode ? 1 : 0);
+    return;
+  }
 
   if (IS_SMOKE_TEST) {
     await runPackagedSmokeVerification({
@@ -1356,6 +1766,8 @@ app.on("before-quit", () => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     app.quit();
+  } else {
+    void workerBridge?.call("closeProject").catch(() => {});
   }
 });
 
@@ -1364,7 +1776,7 @@ void app.whenReady().then(async () => {
     await bootstrapDesktopApp();
   } catch (err) {
     console.error("Press Make Desktop fatal startup error:", err);
-    if (IS_SMOKE_TEST && process.env.PRESSMAKE_SMOKE_OUT) {
+    if ((IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) && process.env.PRESSMAKE_SMOKE_OUT) {
       await writeFile(
         process.env.PRESSMAKE_SMOKE_OUT,
         JSON.stringify({ ok: false, error: err instanceof Error ? err.stack || err.message : String(err) }, null, 2),

@@ -28,6 +28,7 @@ export type OpenProjectRequest = z.infer<typeof OpenProjectRequestSchema>;
 export const EnsureV1BootstrappedRequestSchema = z
   .object({
     ...ProjectSessionFields,
+    turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type EnsureV1BootstrappedRequest = z.infer<typeof EnsureV1BootstrappedRequestSchema>;
@@ -51,6 +52,7 @@ export const SubmitTuningSaveRequestSchema = z
     tuningPatch: z
       .record(z.string().min(1).max(80), TuningValueSchema)
       .refine((v) => Object.keys(v).length > 0, "tuningPatch must be non-empty"),
+    turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type SubmitTuningSaveRequest = z.infer<typeof SubmitTuningSaveRequestSchema>;
@@ -61,6 +63,7 @@ export const SubmitRollbackRequestSchema = z
     targetRevision: z.number().int().positive(),
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type SubmitRollbackRequest = z.infer<typeof SubmitRollbackRequestSchema>;
@@ -72,12 +75,15 @@ export const ImportLocalAssetRequestSchema = z
     sourceFilePath: z.string().min(1).max(1024),
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type ImportLocalAssetRequest = z.infer<typeof ImportLocalAssetRequestSchema>;
 
 export const CancelActiveTurnRequestSchema = z
   .object({
+    projectId: z.string().min(1).max(128).optional(),
+    projectSessionId: z.string().uuid().optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();

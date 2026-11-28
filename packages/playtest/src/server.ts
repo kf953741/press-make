@@ -113,12 +113,65 @@ export async function startSealedArtifactServer(
     });
   }
 
+const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
+  `(() => {
+  function blocked() { throw new Error("WebRTC is blocked by Press Make offline sandbox"); }
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"]) {
+    try {
+      Object.defineProperty(window, name, {
+        value: blocked,
+        writable: false,
+        configurable: false,
+      });
+    } catch {
+      try { (window)[name] = blocked; } catch {}
+    }
+  }
+  try {
+    if (navigator && navigator.serviceWorker && typeof navigator.serviceWorker.register === "function") {
+      Object.defineProperty(navigator.serviceWorker, "register", {
+        value: () => Promise.reject(new Error("ServiceWorker is blocked by Press Make offline sandbox")),
+        writable: false,
+        configurable: false,
+      });
+    }
+  } catch {}
+})();
+`,
+  "utf8",
+);
+
+const PREVIEW_PERMISSIONS_POLICY =
+  "camera=(), microphone=(), geolocation=(), display-capture=()";
+
+function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
+  const html = rawHtml.toString("utf8");
+  const tag = `<script src="/__pm_preview_guard.js"></script>`;
+  if (html.includes("/__pm_preview_guard.js")) return rawHtml;
+  const headMatch = /<head\b[^>]*>/i.exec(html);
+  const patched = headMatch
+    ? `${html.slice(0, headMatch.index + headMatch[0].length)}${tag}${html.slice(headMatch.index + headMatch[0].length)}`
+    : `${tag}${html}`;
+  return Buffer.from(patched, "utf8");
+}
+
   const entryRoute = canonicalArtifactRoute(verified.canonicalManifest.entry);
   const entryTarget = routeTable.get(entryRoute);
   if (!entryTarget) {
     throw new Error(`Manifest entry "${entryRoute}" missing from route table`);
   }
-  routeTable.set("/", entryTarget);
+  if (mode === "desktop-preview") {
+    const guardedBody = injectPreviewRuntimeGuardHtml(entryTarget.body);
+    const guardedEntry: VerifiedCachedRoute = {
+      body: guardedBody,
+      contentType: entryTarget.contentType,
+      bytes: guardedBody.byteLength,
+    };
+    routeTable.set(entryRoute, guardedEntry);
+    routeTable.set("/", guardedEntry);
+  } else {
+    routeTable.set("/", entryTarget);
+  }
 
   const profileHeaders = SERVING_PROFILE_HEADERS[verified.canonicalManifest.servingProfile];
   const blockedEgress: string[] = [];
@@ -174,6 +227,19 @@ export async function startSealedArtifactServer(
         return;
       }
 
+      if (pathname === "/__pm_preview_guard.js" && mode === "desktop-preview") {
+        const headers: Record<string, string> = {
+          ...profileHeaders,
+          "content-type": "text/javascript; charset=utf-8",
+          "content-length": String(PREVIEW_RUNTIME_GUARD_JS.byteLength),
+          "cache-control": "no-store",
+          "content-security-policy": STRICT_OFFLINE_CSP,
+        };
+        res.writeHead(200, headers);
+        res.end(method === "HEAD" ? undefined : PREVIEW_RUNTIME_GUARD_JS);
+        return;
+      }
+
       if (pathname === "/__pm_bridge_nonce" && mode === "desktop-preview" && bridgeMetaBody) {
         const headers: Record<string, string> = {
           ...profileHeaders,
@@ -216,6 +282,7 @@ export async function startSealedArtifactServer(
         "content-length": String(target.bytes),
         "cache-control": "no-store",
         "content-security-policy": isEntryDocument ? entryDocumentCsp : STRICT_OFFLINE_CSP,
+        ...(mode === "desktop-preview" ? { "permissions-policy": PREVIEW_PERMISSIONS_POLICY } : {}),
       };
 
       if (method === "HEAD") {

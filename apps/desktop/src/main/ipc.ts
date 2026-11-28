@@ -8,6 +8,7 @@ import {
   assertNoSymlinkPath,
 } from "@pressmake/core";
 import {
+  CancelActiveTurnRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
@@ -151,13 +152,27 @@ export function registerDesktopIpc(params: {
   const switchProject = async (generation: number, load: () => Promise<StudioProjectSnapshot>) => {
     if (generation < lifecycleGeneration) throw new Error("Project operation was superseded");
     lifecycleGeneration = generation;
+    const prevProject = activeProject;
+    const prevOrigin = activePreviewOrigin;
     activeProject = null;
     clearPreview();
-    const snap = await load();
-    if (generation !== lifecycleGeneration) throw new Error("Project operation was superseded");
-    authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
-    activeProject = snap;
-    return snap;
+    try {
+      const snap = await load();
+      if (generation !== lifecycleGeneration) throw new Error("Project operation was superseded");
+      authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
+      activeProject = snap;
+      return snap;
+    } catch (err) {
+      // If pre-validation rejected the candidate before closing the previous project, restore Main's session mirror!
+      if (generation === lifecycleGeneration && prevProject) {
+        const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
+        if (stillOpen && stillOpen.projectSessionId === prevProject.projectSessionId) {
+          activeProject = stillOpen;
+          setPreviewOrigin(stillOpen.preview?.origin ?? prevOrigin);
+        }
+      }
+      throw err;
+    }
   };
 
   const currentSessionFor = (req: { projectId: string; projectSessionId?: string | undefined }): string => {
@@ -165,7 +180,10 @@ export function registerDesktopIpc(params: {
       throw new Error(`Project handle mismatch: "${req.projectId}" is not the active project`);
     }
     const sessionId = activeProject.projectSessionId;
-    if (req.projectSessionId !== undefined && req.projectSessionId !== sessionId) {
+    if (!req.projectSessionId) {
+      throw new Error(`Missing required projectSessionId for "${req.projectId}"`);
+    }
+    if (req.projectSessionId !== sessionId) {
       throw new Error(`Project session has changed for "${req.projectId}"`);
     }
     return sessionId;
@@ -282,7 +300,8 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.ensureV1Bootstrapped, (_ev, rawReq) => {
     const req = EnsureV1BootstrappedRequestSchema.parse(rawReq);
-    return params.worker.call("ensureV1Bootstrapped", req);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("ensureV1Bootstrapped", { ...req, projectSessionId });
   });
 
   handle(IPC_CHANNELS.startPreview, async (_ev, rawReq) => {
@@ -308,12 +327,14 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.submitTuningSave, (_ev, rawReq) => {
     const req = SubmitTuningSaveRequestSchema.parse(rawReq);
-    return params.worker.call("submitTuningSave", req);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("submitTuningSave", { ...req, projectSessionId });
   });
 
   handle(IPC_CHANNELS.submitRollback, (_ev, rawReq) => {
     const req = SubmitRollbackRequestSchema.parse(rawReq);
-    return params.worker.call("submitRollback", req);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("submitRollback", { ...req, projectSessionId });
   });
 
   handle(IPC_CHANNELS.importAndAdoptLocalAsset, async (_ev, rawReq) => {
@@ -327,7 +348,22 @@ export function registerDesktopIpc(params: {
     return params.worker.call("importAndAdoptLocalAsset", { ...req, projectSessionId });
   });
 
-  handle(IPC_CHANNELS.cancelActiveTurn, () => params.worker.call("cancelActiveTurn"));
+  handle(IPC_CHANNELS.cancelActiveTurn, (_ev, rawReq) => {
+    if (!activeProject) {
+      return { outcome: "no_active_turn" as const };
+    }
+    const parsed = CancelActiveTurnRequestSchema.parse(rawReq ?? {});
+    const projectId = parsed.projectId ?? "";
+    const projectSessionId = currentSessionFor({
+      projectId,
+      projectSessionId: parsed.projectSessionId,
+    });
+    return params.worker.call("cancelActiveTurn", {
+      ...parsed,
+      projectId,
+      projectSessionId,
+    });
+  });
 
   handle(IPC_CHANNELS.getRevisionEvidence, async (_ev, rawReq) => {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);

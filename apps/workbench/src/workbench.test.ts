@@ -178,5 +178,33 @@ describe("@pressmake/workbench — DPI coordinate mapping, IME safety & MessageC
 
     await client.teardown();
     expect(client.getMode()).toBe("disconnected");
+
+    // 3. P1-1 regression: a superseded/timed-out stale handshake MUST NOT disconnect a newer active connection!
+    const slowSilentWindow = {
+      postMessage() {
+        // never responds (simulates slow legacy iframe)
+      },
+    } as unknown as Window;
+    const staleAttempt = client.connect({
+      targetWindow: slowSilentWindow,
+      targetOrigin: expectedOrigin,
+      nonce: validNonce,
+      timeoutMs: 260,
+      maxAttempts: 2,
+    });
+    const freshRes = await client.connect({
+      targetWindow: fakeIframeWindow,
+      targetOrigin: expectedOrigin,
+      nonce: validNonce,
+      timeoutMs: 600,
+      maxAttempts: 3,
+    });
+    const staleRes = await staleAttempt;
+    expect(staleRes.mode).toBe("superseded");
+    expect(freshRes.mode).toBe("connected");
+    expect(client.getMode()).toBe("connected");
+    const tunedAfterStaleTimeout = await client.tune({ turnRate: 4.0 });
+    expect(tunedAfterStaleTimeout?.appliedKeys).toEqual(["turnRate"]);
+    await client.teardown();
   });
 });

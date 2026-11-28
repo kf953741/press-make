@@ -10,9 +10,6 @@ export interface NormalizedStagePoint {
 
 /**
  * Pure DPI-independent coordinate mapper from CSS pointer coordinates onto `[0..1]` stage space.
- * Because `getBoundingClientRect()` and `clientX`/`clientY` both use CSS pixels (independent of
- * Windows 100%/125%/150% DPI scaling / `devicePixelRatio`), dividing the offset by the rect
- * width/height maps accurately at every scale factor.
  */
 export function clientPointToNormalizedStageCoords(
   rect: { left: number; top: number; width: number; height: number },
@@ -41,7 +38,6 @@ export function clientPointToNormalizedStageCoords(
 
 /**
  * Guard helper for IME (Chinese / Japanese / Korean) Enter-key handling.
- * Prevents submitting a composer message while the user is confirming an IME candidate!
  */
 export function shouldSubmitComposerKeydown(ev: {
   key: string;
@@ -55,6 +51,123 @@ export function shouldSubmitComposerKeydown(ev: {
   return true;
 }
 
+export function sanitizeTuningRecord(raw: unknown): Record<string, number | boolean> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, number | boolean> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function parseProjectedStageObject(raw: unknown): ProjectedStageObject | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.objectId !== "string" || !o.objectId) return null;
+  if (typeof o.label !== "string" || typeof o.kind !== "string") return null;
+  let screenBounds: { x: number; y: number; w: number; h: number } | undefined;
+  if (o.screenBounds !== undefined) {
+    if (!o.screenBounds || typeof o.screenBounds !== "object" || Array.isArray(o.screenBounds)) {
+      return null;
+    }
+    const b = o.screenBounds as Record<string, unknown>;
+    if (
+      typeof b.x !== "number" ||
+      typeof b.y !== "number" ||
+      typeof b.w !== "number" ||
+      typeof b.h !== "number" ||
+      !Number.isFinite(b.x) ||
+      !Number.isFinite(b.y) ||
+      !Number.isFinite(b.w) ||
+      !Number.isFinite(b.h) ||
+      b.x < 0 ||
+      b.x > 1 ||
+      b.y < 0 ||
+      b.y > 1 ||
+      b.w <= 0 ||
+      b.w > 1 ||
+      b.h <= 0 ||
+      b.h > 1
+    ) {
+      return null;
+    }
+    screenBounds = { x: b.x, y: b.y, w: b.w, h: b.h };
+  }
+  return {
+    ...(typeof o.sceneId === "string" ? { sceneId: o.sceneId } : {}),
+    objectId: o.objectId,
+    label: o.label,
+    kind: o.kind,
+    ...(screenBounds ? { screenBounds } : {}),
+  };
+}
+
+export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  if (
+    m.protocolVersion !== 1 ||
+    typeof m.sceneId !== "string" ||
+    typeof m.seed !== "number" ||
+    !Number.isSafeInteger(m.seed) ||
+    typeof m.phase !== "string" ||
+    typeof m.tick !== "number" ||
+    !Number.isFinite(m.tick) ||
+    typeof m.score !== "number" ||
+    !Number.isFinite(m.score) ||
+    typeof m.ringsPassed !== "number" ||
+    !Number.isFinite(m.ringsPassed) ||
+    typeof m.totalRings !== "number" ||
+    !Number.isFinite(m.totalRings) ||
+    typeof m.hull !== "number" ||
+    !Number.isFinite(m.hull) ||
+    typeof m.maxHull !== "number" ||
+    !Number.isFinite(m.maxHull) ||
+    typeof m.boostCharge !== "number" ||
+    !Number.isFinite(m.boostCharge) ||
+    !Array.isArray(m.objects)
+  ) {
+    return null;
+  }
+  const vp = m.viewport as Record<string, unknown> | undefined;
+  if (
+    !vp ||
+    typeof vp !== "object" ||
+    typeof vp.cssWidth !== "number" ||
+    !Number.isFinite(vp.cssWidth) ||
+    typeof vp.cssHeight !== "number" ||
+    !Number.isFinite(vp.cssHeight) ||
+    typeof vp.dpr !== "number" ||
+    !Number.isFinite(vp.dpr)
+  ) {
+    return null;
+  }
+  const objects: ProjectedStageObject[] = [];
+  for (const item of m.objects) {
+    const parsed = parseProjectedStageObject(item);
+    if (parsed) objects.push(parsed);
+  }
+  return {
+    sceneId: m.sceneId,
+    seed: m.seed,
+    phase: m.phase,
+    tick: m.tick,
+    score: m.score,
+    ringsPassed: m.ringsPassed,
+    totalRings: m.totalRings,
+    hull: m.hull,
+    maxHull: m.maxHull,
+    boostCharge: m.boostCharge,
+    selectedObjectId: typeof m.selectedObjectId === "string" ? m.selectedObjectId : null,
+    viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr },
+    objects,
+  };
+}
+
 interface PendingRpc {
   resolve: (data: Record<string, unknown>) => void;
   reject: (err: Error) => void;
@@ -62,7 +175,7 @@ interface PendingRpc {
 }
 
 export interface BridgeConnectResult {
-  mode: "connected" | "legacy";
+  mode: "connected" | "legacy" | "superseded";
   tuning?: Record<string, number | boolean>;
   sceneId?: string;
   seed?: number;
@@ -70,10 +183,8 @@ export interface BridgeConnectResult {
 }
 
 /**
- * Typed Workbench-side `MessageChannel` + Nonce client for Press Make's cross-origin game preview.
- * - Handshakes ONLY with the exact `targetOrigin` and per-mount `nonce` issued by StudioHost.
- * - Automatically falls back to `"legacy"` mode without throwing if framing an older Stage 1
- *   artifact that predates `previewBridge.ts`.
+ * Typed Workbench-side `MessageChannel` + Nonce client with strict generation fencing.
+ * Stale/timed-out handshake attempts NEVER disconnect or overwrite a newer connection!
  */
 export class PreviewBridgeClient {
   private port: MessagePort | null = null;
@@ -81,6 +192,7 @@ export class PreviewBridgeClient {
   private lastProjection: StageProjectionSnapshot | null = null;
   private pending = new Map<string, PendingRpc>();
   private reqCounter = 0;
+  private connectSeq = 0;
   private onProjectionListeners = new Set<(snap: StageProjectionSnapshot) => void>();
   private onModeListeners = new Set<(mode: BridgeMode) => void>();
 
@@ -117,7 +229,8 @@ export class PreviewBridgeClient {
     timeoutMs?: number;
     maxAttempts?: number;
   }): Promise<BridgeConnectResult> {
-    this.disconnectImmediate();
+    const mySeq = ++this.connectSeq;
+    this.clearActivePort();
     this.setMode("connecting");
 
     const timeoutMs = params.timeoutMs ?? 3500;
@@ -126,14 +239,17 @@ export class PreviewBridgeClient {
 
     const startTime = Date.now();
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (mySeq !== this.connectSeq) return { mode: "superseded" };
       if (Date.now() - startTime >= timeoutMs) break;
 
       const result = await this.trySingleHandshake(
+        mySeq,
         params.targetWindow,
         params.targetOrigin,
         params.nonce,
-        Math.min(attemptIntervalMs + 140, timeoutMs),
+        Math.min(attemptIntervalMs + 160, timeoutMs),
       );
+      if (mySeq !== this.connectSeq) return { mode: "superseded" };
       if (result) {
         this.setMode("connected");
         return result;
@@ -141,13 +257,15 @@ export class PreviewBridgeClient {
       await new Promise((r) => setTimeout(r, attemptIntervalMs));
     }
 
+    if (mySeq !== this.connectSeq) return { mode: "superseded" };
     // Legacy Stage 1 artifact (no `previewBridge.ts`) or bridge disabled — degrade cleanly!
-    this.disconnectImmediate();
+    this.clearActivePort();
     this.setMode("legacy");
     return { mode: "legacy" };
   }
 
   private trySingleHandshake(
+    mySeq: number,
     targetWindow: Window,
     targetOrigin: string,
     nonce: string,
@@ -156,19 +274,31 @@ export class PreviewBridgeClient {
     return new Promise((resolve) => {
       const channel = new MessageChannel();
       let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
+      const closeChannel = () => {
         try {
           channel.port1.onmessage = null;
           channel.port1.close();
         } catch {
           // ignore
         }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        closeChannel();
         resolve(null);
       }, waitMs);
 
       channel.port1.onmessage = (ev: MessageEvent) => {
+        if (mySeq !== this.connectSeq) {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+          closeChannel();
+          return;
+        }
         const msg = ev.data as Record<string, unknown> | null;
         if (!msg || typeof msg !== "object") return;
         if (!settled && msg.type === "pm:bridge:ready") {
@@ -178,14 +308,21 @@ export class PreviewBridgeClient {
           settled = true;
           clearTimeout(timer);
           this.port = channel.port1;
-          channel.port1.onmessage = (portEv: MessageEvent) => this.handlePortMessage(portEv);
+          channel.port1.onmessage = (portEv: MessageEvent) => {
+            if (mySeq !== this.connectSeq) {
+              closeChannel();
+              return;
+            }
+            this.handlePortMessage(portEv);
+          };
+          const tuning = sanitizeTuningRecord(msg.tuning);
           resolve({
             mode: "connected",
-            ...(msg.tuning && typeof msg.tuning === "object"
-              ? { tuning: msg.tuning as Record<string, number | boolean> }
-              : {}),
+            ...(tuning ? { tuning } : {}),
             ...(typeof msg.sceneId === "string" ? { sceneId: msg.sceneId } : {}),
-            ...(typeof msg.seed === "number" ? { seed: msg.seed } : {}),
+            ...(typeof msg.seed === "number" && Number.isSafeInteger(msg.seed)
+              ? { seed: msg.seed }
+              : {}),
             ...(typeof msg.phase === "string" ? { phase: msg.phase } : {}),
           });
           return;
@@ -209,11 +346,7 @@ export class PreviewBridgeClient {
       } catch {
         settled = true;
         clearTimeout(timer);
-        try {
-          channel.port1.close();
-        } catch {
-          // ignore
-        }
+        closeChannel();
         resolve(null);
       }
     });
@@ -221,10 +354,11 @@ export class PreviewBridgeClient {
 
   private handlePortMessage(ev: MessageEvent): void {
     const msg = ev.data as Record<string, unknown> | null;
-    if (!msg || typeof msg !== "object") return;
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
 
     if (msg.type === "pm:bridge:projection") {
-      const snap = msg as unknown as StageProjectionSnapshot;
+      const snap = parseStageProjectionSnapshot(msg);
+      if (!snap) return;
       this.lastProjection = snap;
       for (const listener of this.onProjectionListeners) {
         listener(snap);
@@ -275,18 +409,20 @@ export class PreviewBridgeClient {
   } | null> {
     const res = await this.callPort({ type: "pm:bridge:tune", patch });
     if (!res || res.type !== "pm:bridge:tuned") return null;
+    const appliedKeys = Array.isArray(res.appliedKeys)
+      ? res.appliedKeys.filter((k): k is string => typeof k === "string")
+      : [];
+    const tuning = sanitizeTuningRecord(res.tuning);
     return {
-      appliedKeys: Array.isArray(res.appliedKeys) ? (res.appliedKeys as string[]) : [],
-      ...(res.tuning && typeof res.tuning === "object"
-        ? { tuning: res.tuning as Record<string, number | boolean> }
-        : {}),
+      appliedKeys,
+      ...(tuning ? { tuning } : {}),
     };
   }
 
   async pick(normX: number, normY: number): Promise<ProjectedStageObject | null> {
     const res = await this.callPort({ type: "pm:bridge:pick", normX, normY });
     if (!res || res.type !== "pm:bridge:picked") return null;
-    return (res.object as ProjectedStageObject | null) ?? null;
+    return parseProjectedStageObject(res.object);
   }
 
   async select(objectId: string | null): Promise<string | null> {
@@ -314,13 +450,22 @@ export class PreviewBridgeClient {
   }
 
   async teardown(): Promise<void> {
+    const mySeq = ++this.connectSeq;
     if (this.port && this.mode === "connected") {
       await this.callPort({ type: "pm:bridge:teardown" }, 350);
     }
-    this.disconnectImmediate();
+    if (mySeq !== this.connectSeq) return;
+    this.clearActivePort();
+    this.setMode("disconnected");
   }
 
   disconnectImmediate(): void {
+    this.connectSeq++;
+    this.clearActivePort();
+    this.setMode("disconnected");
+  }
+
+  private clearActivePort(): void {
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new Error("Bridge disconnected"));
@@ -336,6 +481,5 @@ export class PreviewBridgeClient {
       this.port = null;
     }
     this.lastProjection = null;
-    this.setMode("disconnected");
   }
 }
