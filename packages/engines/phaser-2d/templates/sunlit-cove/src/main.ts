@@ -215,12 +215,12 @@ window.addEventListener("keyup", (e) => {
 function bindTouch(id: string, key: keyof SimInput): void {
   const el = document.getElementById(id)!;
   const on = (e: Event) => {
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
     audio.unlock();
     input[key] = true;
   };
   const off = (e: Event) => {
-    e.preventDefault();
+    if (e.cancelable) e.preventDefault();
     input[key] = false;
   };
   el.addEventListener("pointerdown", on);
