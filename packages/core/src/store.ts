@@ -434,9 +434,18 @@ export class LocalCasStore {
 
     const sourcesDir = path.dirname(destDir);
 
-    // If destination already exists, verify integrity AND ensure parent directory is durably synced!
+    // If destination already exists, verify integrity AND self-heal any corrupted blobs from our
+    // already-verified in-memory `contents` before returning!
     if (await this.exists(destDir)) {
-      await this.verifySealedSource(sourceRev);
+      try {
+        await this.verifySealedSource(sourceRev);
+      } catch {
+        for (const entry of index) {
+          const buf = contents.get(entry.path)!;
+          await this.ensureBlob(entry.sha256Hex, buf);
+        }
+        await this.verifySealedSource(sourceRev);
+      }
       await syncDir(sourcesDir);
       return { sourceRev, fileCount: relFiles.length };
     }
@@ -735,17 +744,23 @@ export class LocalCasStore {
     const artifactsDir = path.dirname(sealedDir);
     const filesSubDir = path.join(sealedDir, "files");
 
+    let replacingCorruptArtifact = false;
     if (await this.exists(sealedDir)) {
-      await this.verifySealedArtifact(artifactDigestHex);
-      await syncDir(artifactsDir);
-      return {
-        manifest: canonicalManifest,
-        artifactDigestHex,
-        artifactDigestLabel,
-        outDir: filesSubDir,
-        durationMs: params.durationMs,
-        warnings: params.warnings ?? [],
-      };
+      try {
+        await this.verifySealedArtifact(artifactDigestHex);
+        await syncDir(artifactsDir);
+        return {
+          manifest: canonicalManifest,
+          artifactDigestHex,
+          artifactDigestLabel,
+          outDir: filesSubDir,
+          durationMs: params.durationMs,
+          warnings: params.warnings ?? [],
+        };
+      } catch {
+        // Existing sealed artifact has a corrupted file or stale bad hardlink — atomically self-heal!
+        replacingCorruptArtifact = true;
+      }
     }
 
     await mkdir(artifactsDir, { recursive: true });
@@ -766,36 +781,48 @@ export class LocalCasStore {
       );
       await syncDirTree(tmpDir);
 
-      const maxPublishAttempts = process.platform === "win32" ? 5 : 1;
-      let publishDelayMs = 25;
-      for (let attempt = 1; attempt <= maxPublishAttempts; attempt++) {
+      if (replacingCorruptArtifact && (await this.exists(sealedDir))) {
+        const corruptBackup = path.join(artifactsDir, `.tmp-corrupt-${randomUUID()}`);
+        await renameWithWindowsBackoff(sealedDir, corruptBackup);
         try {
-          await rename(tmpDir, sealedDir);
-          break;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (
-            (code === "EEXIST" ||
-              code === "ENOTEMPTY" ||
-              code === "EPERM" ||
-              code === "EACCES" ||
-              code === "EBUSY") &&
-            (await this.exists(sealedDir))
-          ) {
-            await rm(tmpDir, { recursive: true, force: true });
-            await this.verifySealedArtifact(artifactDigestHex);
+          await renameWithWindowsBackoff(tmpDir, sealedDir);
+          await rm(corruptBackup, { recursive: true, force: true }).catch(() => {});
+        } catch (swapErr) {
+          await renameWithWindowsBackoff(corruptBackup, sealedDir).catch(() => {});
+          throw swapErr;
+        }
+      } else {
+        const maxPublishAttempts = process.platform === "win32" ? 5 : 1;
+        let publishDelayMs = 25;
+        for (let attempt = 1; attempt <= maxPublishAttempts; attempt++) {
+          try {
+            await rename(tmpDir, sealedDir);
             break;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (
+              (code === "EEXIST" ||
+                code === "ENOTEMPTY" ||
+                code === "EPERM" ||
+                code === "EACCES" ||
+                code === "EBUSY") &&
+              (await this.exists(sealedDir))
+            ) {
+              await rm(tmpDir, { recursive: true, force: true });
+              await this.verifySealedArtifact(artifactDigestHex);
+              break;
+            }
+            const retryableWinLock =
+              process.platform === "win32" &&
+              (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+              attempt < maxPublishAttempts;
+            if (retryableWinLock) {
+              await new Promise((r) => setTimeout(r, publishDelayMs));
+              publishDelayMs *= 2;
+              continue;
+            }
+            throw err;
           }
-          const retryableWinLock =
-            process.platform === "win32" &&
-            (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
-            attempt < maxPublishAttempts;
-          if (retryableWinLock) {
-            await new Promise((r) => setTimeout(r, publishDelayMs));
-            publishDelayMs *= 2;
-            continue;
-          }
-          throw err;
         }
       }
       await syncDir(artifactsDir);
@@ -1056,12 +1083,90 @@ export class LocalCasStore {
   }
 
   /**
+   * Verifies every component from `canonicalStoreRoot` down to `targetPath` has ZERO symlinks/junctions
+   * and resolves strictly inside `canonicalStoreRoot`. Throws `SandboxViolationError` on any violation!
+   */
+  private async assertSafeCasDescendant(
+    targetPath: string,
+    expectedKind?: "file" | "directory",
+  ): Promise<string> {
+    if (!this.canonicalStoreRoot) {
+      await this.init();
+    }
+    const root = this.canonicalStoreRoot!;
+    const absTarget = path.resolve(targetPath);
+    const rel = path.relative(root, absTarget);
+    const rawRel = path.relative(this.storeRoot, absTarget);
+    const effectiveRel =
+      rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+        ? rel
+        : rawRel;
+    if (
+      !effectiveRel ||
+      effectiveRel === ".." ||
+      effectiveRel.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(effectiveRel)
+    ) {
+      throw new SandboxViolationError(`Path escapes CAS store root: ${targetPath}`);
+    }
+    const segments = effectiveRel.split(path.sep).filter(Boolean);
+    let cur = root;
+    for (let i = 0; i < segments.length; i++) {
+      cur = path.join(cur, segments[i]!);
+      const st = await lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new SandboxViolationError(`Symlink or junction forbidden inside CAS store: ${cur}`);
+      }
+      const isLast = i === segments.length - 1;
+      if (!isLast && !st.isDirectory()) {
+        throw new SandboxViolationError(`Expected directory segment inside CAS store: ${cur}`);
+      }
+      if (isLast && expectedKind === "directory" && !st.isDirectory()) {
+        throw new SandboxViolationError(`Expected directory inside CAS store: ${cur}`);
+      }
+      if (isLast && expectedKind === "file" && !st.isFile()) {
+        throw new SandboxViolationError(`Expected regular file inside CAS store: ${cur}`);
+      }
+    }
+    const real = await realpath(cur);
+    const realRel = path.relative(root, real);
+    if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+      throw new SandboxViolationError(`Real path escapes CAS store root: ${cur} -> ${real}`);
+    }
+    return real;
+  }
+
+  /**
    * Safe reachability-based CAS garbage collector:
    * 1) NEVER removes any sourceRev in `protectedSourceRevs` (committed history stays 100% restorable)
-   * 2) Prunes cold artifacts & evidence outside `keepArtifactDigests` / `keepEvidenceIds` and orphan staging/candidates
-   * 3) Sweeps unreferenced `blobs/` ONLY by reading EVERY remaining manifest on disk (can never dangle a live object!)
+   * 2) Rejects ANY symlink/junction anywhere inside CAS before deleting a single file
+   * 3) Prunes cold artifacts & evidence outside `keepArtifactDigests` / `keepEvidenceIds` and orphan staging/candidates
+   * 4) Sweeps unreferenced `blobs/` ONLY when 100% of surviving manifests & protectedSourceRevs verify cleanly (fail-closed!)
    */
   async pruneCache(policy: CasPrunePolicy): Promise<CasPruneResult> {
+    if (!this.canonicalStoreRoot) {
+      await this.init();
+    }
+    // Upfront structural symlink/junction verification of all CAS root subdirectories
+    for (const sub of [
+      this.stagingDir,
+      this.sourcesDir,
+      this.artifactsDir,
+      this.evidenceDir,
+      this.candidatesDir,
+      this.blobsDir,
+    ]) {
+      if (await this.exists(sub)) {
+        await this.assertSafeCasDescendant(sub, "directory");
+      }
+    }
+    // Pre-scan blob shards before deleting anything so a symlinked shard aborts the entire GC cleanly!
+    const preBlobShards = await readdir(this.blobsDir).catch(() => []);
+    for (const shard of preBlobShards) {
+      const shardPath = path.join(this.blobsDir, shard);
+      await this.assertSafeCasDescendant(shardPath, "directory");
+    }
+
     const before = await this.getStorageUsage();
     const now = Date.now();
     const minAge = policy.minAgeMs ?? 0;
@@ -1069,6 +1174,11 @@ export class LocalCasStore {
       if (minAge <= 0) return true;
       const st = await lstat(p).catch(() => null);
       return Boolean(st && now - st.mtimeMs >= minAge);
+    };
+
+    const safeRmInsideCas = async (targetPath: string, recursive: boolean): Promise<void> => {
+      const safe = await this.assertSafeCasDescendant(targetPath);
+      await rm(safe, { recursive, force: true });
     };
 
     let removedSources = 0;
@@ -1083,7 +1193,7 @@ export class LocalCasStore {
       if (policy.keepStagingBasenames?.has(name)) continue;
       const full = path.join(this.stagingDir, name);
       if (await isOldEnough(full)) {
-        await rm(full, { recursive: true, force: true }).catch(() => {});
+        await safeRmInsideCas(full, true);
       }
     }
 
@@ -1092,13 +1202,13 @@ export class LocalCasStore {
     for (const rev of sourceEntries) {
       if (rev.startsWith(".tmp-")) {
         const full = path.join(this.sourcesDir, rev);
-        if (await isOldEnough(full)) await rm(full, { recursive: true, force: true }).catch(() => {});
+        if (await isOldEnough(full)) await safeRmInsideCas(full, true);
         continue;
       }
       if (!isValidSha256Hex(rev) || policy.protectedSourceRevs.has(rev)) continue;
       const full = path.join(this.sourcesDir, rev);
       if (await isOldEnough(full)) {
-        await rm(full, { recursive: true, force: true });
+        await safeRmInsideCas(full, true);
         removedSources++;
       }
     }
@@ -1108,13 +1218,13 @@ export class LocalCasStore {
     for (const dig of artifactEntries) {
       if (dig.startsWith(".tmp-")) {
         const full = path.join(this.artifactsDir, dig);
-        if (await isOldEnough(full)) await rm(full, { recursive: true, force: true }).catch(() => {});
+        if (await isOldEnough(full)) await safeRmInsideCas(full, true);
         continue;
       }
       if (!isValidSha256Hex(dig) || policy.keepArtifactDigests.has(dig)) continue;
       const full = path.join(this.artifactsDir, dig);
       if (await isOldEnough(full)) {
-        await rm(full, { recursive: true, force: true });
+        await safeRmInsideCas(full, true);
         removedArtifacts++;
       }
     }
@@ -1125,7 +1235,7 @@ export class LocalCasStore {
       if (evId.startsWith(".") || policy.keepEvidenceIds.has(evId)) continue;
       const full = path.join(this.evidenceDir, evId);
       if (await isOldEnough(full)) {
-        await rm(full, { recursive: true, force: true });
+        await safeRmInsideCas(full, true);
         removedEvidence++;
       }
     }
@@ -1136,7 +1246,7 @@ export class LocalCasStore {
       if (name.startsWith(".") || policy.keepCandidateBasenames?.has(name)) continue;
       const full = path.join(this.candidatesDir, name);
       if (await isOldEnough(full)) {
-        await rm(full, { force: true });
+        await safeRmInsideCas(full, false);
         removedCandidates++;
       }
     }
@@ -1176,7 +1286,8 @@ export class LocalCasStore {
       const manifestPath = path.join(this.sourcesDir, rev, "source-manifest.json");
       let raw: string;
       try {
-        raw = await readFile(manifestPath, "utf8");
+        const safeManifest = await this.assertSafeCasDescendant(manifestPath, "file");
+        raw = await readFile(safeManifest, "utf8");
       } catch {
         return abortBlobSweep();
       }
@@ -1213,7 +1324,8 @@ export class LocalCasStore {
       const manifestPath = path.join(this.artifactsDir, dig, "manifest.json");
       let raw: string;
       try {
-        raw = await readFile(manifestPath, "utf8");
+        const safeManifest = await this.assertSafeCasDescendant(manifestPath, "file");
+        raw = await readFile(safeManifest, "utf8");
       } catch {
         return abortBlobSweep();
       }
@@ -1238,18 +1350,19 @@ export class LocalCasStore {
     const shards = await readdir(this.blobsDir).catch(() => []);
     for (const shard of shards) {
       if (shard.length !== 2) continue;
-      const shardDir = path.join(this.blobsDir, shard);
+      const shardDir = await this.assertSafeCasDescendant(path.join(this.blobsDir, shard), "directory");
       const files = await readdir(shardDir).catch(() => []);
       for (const dig of files) {
         if (dig.startsWith(".tmp-")) {
           const full = path.join(shardDir, dig);
-          if (await isOldEnough(full)) await rm(full, { force: true }).catch(() => {});
+          if (await isOldEnough(full)) await safeRmInsideCas(full, false);
           continue;
         }
         if (!isValidSha256Hex(dig) || liveBlobs.has(dig)) continue;
         const full = path.join(shardDir, dig);
         if (await isOldEnough(full)) {
-          await rm(full, { force: true });
+          const safeFile = await this.assertSafeCasDescendant(full, "file");
+          await rm(safeFile, { force: true });
           removedBlobs++;
         }
       }

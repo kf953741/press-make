@@ -2085,11 +2085,16 @@ async function bootstrapDesktopApp(): Promise<void> {
     }),
   });
   const savedGodotPath = await godotService.getSavedGodotPath();
+  const initialGodotStatus = IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE
+    ? null
+    : await godotService.probeStatus().catch(() => null);
+  const resolvedGodotPath = initialGodotStatus?.executablePath || savedGodotPath || undefined;
   const effectiveEnginesOptions = {
     ...paths.enginesOptions,
     godot: {
       ...paths.enginesOptions.godot,
-      ...(savedGodotPath ? { godotPath: savedGodotPath } : {}),
+      ...(resolvedGodotPath ? { godotPath: resolvedGodotPath } : {}),
+      ...(initialGodotStatus?.templatesFolder ? { templatesFolder: initialGodotStatus.templatesFolder } : {}),
     },
   };
   const playtest = new ElectronPlaytestRunner({ forceCanvas2d: FORCE_CANVAS2D });

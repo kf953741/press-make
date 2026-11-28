@@ -2260,4 +2260,273 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("M3.1 Round 2 regressions: cross-process maintenance lease (P0-1), symlinked blob shard containment (P0-2), evidence attemptId frame retention (P1-1), self-healing existing snapshots & Godot artifact pinning (P1-2)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-m3-r2-core-"));
+    try {
+      const ws = path.join(root, "ws");
+      const casDir = path.join(root, "cas");
+      const dbPath = path.join(root, "ledger.sqlite");
+      await mkdir(path.join(ws, "src"), { recursive: true });
+      const store = new LocalCasStore(casDir);
+      await store.init();
+
+      const ledgerA = new LocalLedger(dbPath);
+      const ledgerB = new LocalLedger(dbPath);
+      const now = new Date().toISOString();
+      const projectMeta: ProjectMeta = {
+        projectId: "proj-r2-core",
+        name: "R2 Core",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: now,
+      };
+      ledgerA.createProject(projectMeta);
+      const epochA = ledgerA.bumpWorkerEpoch(projectMeta.projectId);
+
+      // 1. P0-1: Maintenance lease held by ledgerA blocks concurrent attempt/maintenance/bumpWorkerEpoch on ledgerB!
+      const lease = ledgerA.acquireMaintenanceLease(projectMeta.projectId, { expectedWorkerEpoch: epochA });
+      expect(() =>
+        ledgerB.acquireMaintenanceLease(projectMeta.projectId),
+      ).toThrow(LedgerConflictError);
+      expect(() =>
+        ledgerB.bumpWorkerEpoch(projectMeta.projectId),
+      ).toThrow(LedgerConflictError);
+      expect(() =>
+        ledgerB.beginOrReplayAttempt(
+          {
+            commandId: "cmd-blocked-during-maint",
+            projectId: projectMeta.projectId,
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: epochA,
+            kind: "create",
+            prompt: "Blocked during GC",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: now,
+          },
+          "att-blocked",
+        ),
+      ).toThrow(LedgerConflictError);
+      expect(ledgerA.releaseMaintenanceLease(projectMeta.projectId, lease.leaseId)).toBe(true);
+      // Stale workerEpoch is rejected after another worker bumps epoch
+      const epochB = ledgerB.bumpWorkerEpoch(projectMeta.projectId);
+      expect(() =>
+        ledgerA.acquireMaintenanceLease(projectMeta.projectId, { expectedWorkerEpoch: epochA }),
+      ).toThrow(LedgerConflictError);
+      const leaseB = ledgerB.acquireMaintenanceLease(projectMeta.projectId, { expectedWorkerEpoch: epochB });
+      expect(ledgerB.releaseMaintenanceLease(projectMeta.projectId, leaseB.leaseId)).toBe(true);
+
+      // 2. P1-1: Evidence frame PNGs saved under `evidence/<attemptId>/` MUST survive pruneCache!
+      await writeFile(path.join(ws, "src", "main.ts"), "export const v = 1;\n", "utf8");
+      const snap1 = await store.snapshotSource(ws);
+      const rawOut = path.join(root, "raw-out");
+      await mkdir(rawOut, { recursive: true });
+      const htmlBuf = Buffer.from("<!doctype html><title>R2</title>", "utf8");
+      await writeFile(path.join(rawOut, "index.html"), htmlBuf);
+      const sealed1 = await store.sealBuiltOutput({
+        rawOutDir: rawOut,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        durationMs: 2,
+      });
+
+      const attId = "att-v1-frames";
+      const frameDir = path.join(casDir, "evidence", attId);
+      await mkdir(frameDir, { recursive: true });
+      const framePath = path.join(frameDir, "01-desktop-menu.png");
+      await writeFile(framePath, makeRealValidPng(4, 4));
+      const baseEv = makeEvidence(sealed1.artifactDigestHex, true, "playtest-suite@1.0.0");
+      const ev: PlaytestEvidence = {
+        ...baseEv,
+        assertions: baseEv.assertions.map((a, idx) => (idx === 0 ? { ...a, screenshotPath: framePath } : a)),
+        contactSheetPaths: [framePath],
+      };
+      await store.saveEvidenceBundle(ev);
+
+      const engine = makeFakeEngine();
+      const session = makeFakeSession();
+      ledgerB.registerProjectPolicy(projectMeta.projectId, engine.playtestProfile(projectMeta), "playtest-suite@1.0.0");
+      ledgerB.beginOrReplayAttempt(
+        {
+          commandId: "cmd-v1-frames",
+          projectId: projectMeta.projectId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: epochB,
+          kind: "create",
+          prompt: "v1",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: now,
+        },
+        attId,
+      );
+      ledgerB.recordAttemptBuildCandidate({
+        projectId: projectMeta.projectId,
+        attemptId: attId,
+        expectedWorkerEpoch: epochB,
+        sourceRev: snap1.sourceRev,
+        artifactDigestHex: sealed1.artifactDigestHex,
+        seed: ev.seed,
+        startSceneId: ev.startSceneId,
+      });
+      ledgerB.commitVerifiedRevision({
+        projectId: projectMeta.projectId,
+        attemptId: attId,
+        commandId: "cmd-v1-frames",
+        expectedRevision: 0,
+        expectedWorkerEpoch: epochB,
+        expectedCasVersion: 0,
+        sourceRev: snap1.sourceRev,
+        artifactDigestHex: sealed1.artifactDigestHex,
+        artifactDigestLabel: sealed1.artifactDigestLabel,
+        summary: "v1",
+        evidence: ev,
+        sessionSnapshot: await session.exportSnapshot(),
+      });
+      ledgerB.completeWorkspaceSync({
+        projectId: projectMeta.projectId,
+        attemptId: attId,
+        expectedWorkerEpoch: epochB,
+        expectedCasVersion: 1,
+      });
+
+      const refs = ledgerB.collectCasRetentionRefs(projectMeta.projectId, 1);
+      expect(refs.keepEvidenceIds.has(ev.evidenceId)).toBe(true);
+      expect(refs.keepEvidenceIds.has(attId)).toBe(true);
+      await store.pruneCache({ ...refs, minAgeMs: 0 });
+      expect((await readFile(framePath)).byteLength).toBeGreaterThan(0);
+
+      // 3. P1-2: Self-healing corrupted blobs on EXISTING snapshotSource & EXISTING sealBuiltOutput!
+      const mainBytes = Buffer.from("export const v = 1;\n", "utf8");
+      const mainDigest = sha256Hex(mainBytes);
+      const mainBlobPath = path.join(casDir, "blobs", mainDigest.slice(0, 2), mainDigest);
+      await writeFile(mainBlobPath, Buffer.alloc(mainBytes.byteLength, 0x58));
+      const rehealedSnap = await store.snapshotSource(ws);
+      expect(rehealedSnap.sourceRev).toBe(snap1.sourceRev);
+      await store.verifySealedSource(snap1.sourceRev);
+      expect((await readFile(mainBlobPath)).equals(mainBytes)).toBe(true);
+
+      // Corrupt existing sealed artifact file directly and verify sealBuiltOutput atomically replaces it
+      const sealedHtmlPath = path.join(sealed1.outDir, "index.html");
+      await writeFile(sealedHtmlPath, Buffer.alloc(htmlBuf.byteLength, 0x59));
+      const rehealedArt = await store.sealBuiltOutput({
+        rawOutDir: rawOut,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        durationMs: 2,
+        expectedArtifactDigestHex: sealed1.artifactDigestHex,
+      });
+      await store.verifySealedArtifact(rehealedArt.artifactDigestHex);
+      expect((await readFile(path.join(rehealedArt.outDir, "index.html"))).equals(htmlBuf)).toBe(true);
+
+      // 4. P1-2 (Godot pinning): godot-4 projects pin ALL committed revision artifacts!
+      const godotDb = new LocalLedger(path.join(root, "godot-ledger.sqlite"));
+      const godotMeta: ProjectMeta = {
+        ...projectMeta,
+        projectId: "proj-godot-pin",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+      };
+      godotDb.createProject(godotMeta);
+      const gEpoch = godotDb.bumpWorkerEpoch(godotMeta.projectId);
+      godotDb.registerProjectPolicy(godotMeta.projectId, engine.playtestProfile(godotMeta), "playtest-suite@1.0.0");
+      for (let r = 1; r <= 3; r++) {
+        const gRaw = path.join(root, `g-raw-${r}`);
+        await mkdir(gRaw, { recursive: true });
+        await writeFile(path.join(gRaw, "index.html"), `<!doctype html><title>G${r}</title>`, "utf8");
+        const gArt = await store.sealBuiltOutput({
+          rawOutDir: gRaw,
+          engineId: "godot-4",
+          entry: "index.html",
+          servingProfile: "standard-static",
+          durationMs: 1,
+        });
+        const gBaseEv = makeEvidence(gArt.artifactDigestHex, true, "playtest-suite@1.0.0");
+        const gEv: PlaytestEvidence = {
+          ...gBaseEv,
+          assertions: gBaseEv.assertions.map((a, idx) => (idx === 0 ? { ...a, screenshotPath: framePath } : a)),
+          contactSheetPaths: [framePath],
+        };
+        await store.saveEvidenceBundle(gEv);
+        const gAtt = `att-g-${r}`;
+        const gCmd: TurnCommand =
+          r === 1
+            ? {
+                commandId: `cmd-g-${r}`,
+                projectId: godotMeta.projectId,
+                expectedRevision: 0,
+                expectedCasVersion: 0,
+                workerEpoch: gEpoch,
+                kind: "create",
+                prompt: `g${r}`,
+                expiresAt: "2099-01-01T00:00:00.000Z",
+                createdAt: now,
+              }
+            : {
+                commandId: `cmd-g-${r}`,
+                projectId: godotMeta.projectId,
+                expectedRevision: r - 1,
+                expectedCasVersion: r - 1,
+                workerEpoch: gEpoch,
+                kind: "edit",
+                prompt: `g${r}`,
+                expiresAt: "2099-01-01T00:00:00.000Z",
+                createdAt: now,
+              };
+        godotDb.beginOrReplayAttempt(gCmd, gAtt);
+        godotDb.recordAttemptBuildCandidate({
+          projectId: godotMeta.projectId,
+          attemptId: gAtt,
+          expectedWorkerEpoch: gEpoch,
+          sourceRev: snap1.sourceRev,
+          artifactDigestHex: gArt.artifactDigestHex,
+          seed: gEv.seed,
+          startSceneId: gEv.startSceneId,
+        });
+        godotDb.commitVerifiedRevision({
+          projectId: godotMeta.projectId,
+          attemptId: gAtt,
+          commandId: `cmd-g-${r}`,
+          expectedRevision: r - 1,
+          expectedWorkerEpoch: gEpoch,
+          expectedCasVersion: r - 1,
+          sourceRev: snap1.sourceRev,
+          artifactDigestHex: gArt.artifactDigestHex,
+          artifactDigestLabel: gArt.artifactDigestLabel,
+          summary: `g${r}`,
+          evidence: gEv,
+          sessionSnapshot: await session.exportSnapshot(),
+        });
+        godotDb.completeWorkspaceSync({
+          projectId: godotMeta.projectId,
+          attemptId: gAtt,
+          expectedWorkerEpoch: gEpoch,
+          expectedCasVersion: r,
+        });
+      }
+      const godotRefs = godotDb.collectCasRetentionRefs(godotMeta.projectId, 1);
+      expect(godotRefs.keepArtifactDigests.size).toBe(3);
+      godotDb.close();
+
+      // 5. P0-2: Symlink/junction blob shard pointing outside CAS MUST abort pruneCache without touching external files!
+      const externalDir = path.join(root, "sibling-outside");
+      await mkdir(externalDir, { recursive: true });
+      const victimFile = path.join(externalDir, "0000000000000000000000000000000000000000000000000000000000000000");
+      await writeFile(victimFile, "DO-NOT-DELETE", "utf8");
+      const evilShard = path.join(casDir, "blobs", "zz");
+      await symlink(externalDir, evilShard, process.platform === "win32" ? "junction" : "dir");
+
+      await expect(store.pruneCache({ ...refs, minAgeMs: 0 })).rejects.toThrow(SandboxViolationError);
+      expect(await readFile(victimFile, "utf8")).toBe("DO-NOT-DELETE");
+
+      ledgerA.close();
+      ledgerB.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

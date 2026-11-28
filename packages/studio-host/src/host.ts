@@ -49,6 +49,7 @@ import {
   META_DIR_NAME,
   PROJECT_JSON,
   createDeterministicStudioSession,
+  createStudioEngineAdapter,
   initStudioProject,
   openStudioProject,
   readWorkspaceMetadataFiles,
@@ -289,18 +290,27 @@ export class StudioHost {
     }
   }
 
-  setGodotPath(godotPath?: string): void {
+  setGodotPath(godotPath?: string, templatesFolder?: string): void {
     const trimmed = godotPath?.trim();
+    const trimmedTpl = templatesFolder?.trim();
     const prev = this.enginesOptions?.godot;
     const nextGodot = {
       ...(prev?.templatesDir ? { templatesDir: prev.templatesDir } : {}),
       ...(prev?.skillsDir ? { skillsDir: prev.skillsDir } : {}),
       ...(trimmed ? { godotPath: trimmed } : {}),
+      ...(trimmedTpl ? { templatesFolder: trimmedTpl } : prev?.templatesFolder ? { templatesFolder: prev.templatesFolder } : {}),
     };
     this.enginesOptions = {
       ...this.enginesOptions,
       godot: nextGodot,
     };
+    // Immediately refresh active Godot 4 adapter so saved path takes effect without reopening!
+    if (this.activeProject && this.activeProject.project.engineId === "godot-4") {
+      this.activeProject.engine = createStudioEngineAdapter("godot-4", {
+        ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
+        ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
+      });
+    }
   }
 
   private async withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -701,7 +711,29 @@ export class StudioHost {
   private async loadVerifiedBuiltArtifact(
     ctx: OpenProjectSession,
     rev: RevisionRecord,
+    opts?: { alreadyHoldingMaintenanceLease?: boolean },
   ): Promise<BuiltArtifact> {
+    const needsRebuild = !(await ctx.store.hasSealedArtifact(rev.artifactDigestHex));
+    if (needsRebuild && !opts?.alreadyHoldingMaintenanceLease) {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        const verified = await ensureSealedArtifactForRevision({
+          store: ctx.store,
+          engine: ctx.engine,
+          revision: rev,
+        });
+        return {
+          manifest: verified.manifest,
+          artifactDigestHex: rev.artifactDigestHex,
+          artifactDigestLabel: rev.artifactDigestLabel,
+          outDir: verified.filesDir,
+          durationMs: 0,
+          warnings: [],
+        };
+      } finally {
+        ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
+      }
+    }
     const verified = await ensureSealedArtifactForRevision({
       store: ctx.store,
       engine: ctx.engine,
@@ -725,17 +757,33 @@ export class StudioHost {
     const abortController = new AbortController();
     const runPromise = (async () => {
       this.assertNotClosing(ctx);
-      const updated = ctx.ledger.renameProject(ctx.project.projectId, req.name);
+      const trimmedName = req.name.trim();
+      const candidateMeta: ProjectMeta = {
+        ...ctx.project,
+        name: trimmedName,
+      };
       const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+      const prevMetaJson = await readFile(projectJsonPath, "utf8").catch(() => null);
       const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
       try {
-        await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+        await writeFile(tmpPath, `${JSON.stringify(candidateMeta, null, 2)}\n`, "utf8");
         await rename(tmpPath, projectJsonPath);
       } catch (err) {
         await rm(tmpPath, { force: true }).catch(() => {});
         throw err;
       }
-      ctx.project = updated;
+      try {
+        const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
+        ctx.project = updated;
+      } catch (err) {
+        if (prevMetaJson !== null) {
+          const rollbackTmp = `${projectJsonPath}.rollback-${randomUUID()}`;
+          await writeFile(rollbackTmp, prevMetaJson, "utf8")
+            .then(() => rename(rollbackTmp, projectJsonPath))
+            .catch(() => rm(rollbackTmp, { force: true }).catch(() => {}));
+        }
+        throw err;
+      }
       return this.getProjectState();
     })();
     const write: PendingProjectWrite = {
@@ -779,23 +827,29 @@ export class StudioHost {
     if (this.pruningCache || this.activeTurnCtx || this.pendingWrites.size > 0 || this.bootstrapPromise) {
       throw new Error("Cannot prune project cache while an AI, build, or maintenance operation is running");
     }
-    // Synchronously lock out concurrent writes & wait for closeProject before first await!
+    // Synchronously lock out concurrent in-process writes AND acquire cross-process SQLite maintenance lease
+    // BEFORE collecting CAS retention refs so another process (Worker/CLI) cannot commit during GC!
     this.pruningCache = true;
     const abortController = new AbortController();
     const runPromise = this.withPreviewLock(async () => {
       this.assertNotClosing(ctx);
-      const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
-      if (this.activePreview?.info.projectSessionId === ctx.projectSessionId) {
-        refs.keepArtifactDigests.add(this.activePreview.info.artifactDigestHex);
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+        if (this.activePreview?.info.projectSessionId === ctx.projectSessionId) {
+          refs.keepArtifactDigests.add(this.activePreview.info.artifactDigestHex);
+        }
+        const keepStagingBasenames = ctx.draftPreview
+          ? new Set([path.basename(ctx.draftPreview.outDir)])
+          : undefined;
+        return await ctx.store.pruneCache({
+          ...refs,
+          ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
+          minAgeMs: req.minAgeMs,
+        });
+      } finally {
+        ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
       }
-      const keepStagingBasenames = ctx.draftPreview
-        ? new Set([path.basename(ctx.draftPreview.outDir)])
-        : undefined;
-      return ctx.store.pruneCache({
-        ...refs,
-        ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
-        minAgeMs: req.minAgeMs,
-      });
     });
     const write: PendingProjectWrite = {
       ctx,
@@ -1248,14 +1302,22 @@ export class StudioHost {
   async exportRevisionZip(rawReq: ExportRevisionZipRequest): Promise<ExportArtifactZipResult> {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);
     }
-    const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
-    this.assertNotClosing(ctx);
-    return exportSealedArtifactToZip(artifact, req.outZipPath);
+    const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+    try {
+      const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev, {
+        alreadyHoldingMaintenanceLease: true,
+      });
+      this.assertNotClosing(ctx);
+      return await exportSealedArtifactToZip(artifact, req.outZipPath);
+    } finally {
+      ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
+    }
   }
 
   async listConfiguredProviders(): Promise<string[]> {

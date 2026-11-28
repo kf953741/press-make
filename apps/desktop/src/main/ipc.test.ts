@@ -9,6 +9,7 @@ import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 import { registerDesktopIpc } from "./ipc.js";
+import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
@@ -255,6 +256,97 @@ it("enforces safe project deletion boundaries, closes active project before tras
     });
     expect(rmRecent).toEqual({ ok: true, mode: "remove_recent", closedActive: false });
     expect(trashItemMock).not.toHaveBeenCalled();
+
+    // 6. P0-3: Invalid JSON marker, mismatched projectId, and closeProject failure MUST abort BEFORE trashItem!
+    const badJsonProj = path.join(managedRoot, "BadJson-Proj");
+    await mkdir(path.join(badJsonProj, ".pressmake"), { recursive: true });
+    await writeFile(path.join(badJsonProj, ".pressmake", "project.json"), "{not-valid-json", "utf8");
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, { workspaceDir: badJsonProj, mode: "trash" }),
+    ).rejects.toThrow(/invalid/i);
+    expect(trashItemMock).not.toHaveBeenCalled();
+
+    const mixedCaseProj = path.join(managedRoot, "CamelCase-Proj");
+    await mkdir(path.join(mixedCaseProj, ".pressmake"), { recursive: true });
+    await writeFile(
+      path.join(mixedCaseProj, ".pressmake", "project.json"),
+      JSON.stringify({ projectId: "proj-real-id", name: "Camel Case", engineId: "phaser-2d", skeletonId: "sunlit-cove" }),
+    );
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, {
+        workspaceDir: mixedCaseProj,
+        projectId: "proj-wrong-id",
+        mode: "trash",
+      }),
+    ).rejects.toThrow(/mismatch/i);
+    expect(trashItemMock).not.toHaveBeenCalled();
+
+    // Simulate closeProject timeout/failure on active project -> MUST NOT trash!
+    call.mockImplementationOnce(async (method: string, req?: { projectDir?: string }) => {
+      if (method === "openProject") {
+        return {
+          project: {
+            projectId: "proj-real-id",
+            name: "Camel Case",
+            engineId: "phaser-2d",
+            skeletonId: "sunlit-cove",
+            createdAt: new Date().toISOString(),
+          },
+          pointers: { updatedAt: new Date().toISOString() },
+          projectSessionId: sessionId,
+          workspaceDir: req?.projectDir,
+        };
+      }
+      throw new Error(`Unexpected: ${method}`);
+    });
+    await invoke(IPC_CHANNELS.openProject, { projectDir: mixedCaseProj, autoBootstrapV1: false });
+    call.mockImplementationOnce(async (method: string) => {
+      if (method === "closeProject") throw new Error("closeProject timed out");
+      throw new Error(`Unexpected: ${method}`);
+    });
+    call.mockImplementationOnce(async () => null); // getProjectState recovery check
+    await expect(
+      invoke(IPC_CHANNELS.deleteProject, {
+        workspaceDir: mixedCaseProj,
+        projectId: "proj-real-id",
+        mode: "trash",
+      }),
+    ).rejects.toThrow(/close active project/i);
+    expect(trashItemMock).not.toHaveBeenCalled();
+
+    // Once closeProject succeeds, trashItem receives exact real filesystem casing!
+    await invoke(IPC_CHANNELS.deleteProject, {
+      workspaceDir: mixedCaseProj,
+      projectId: "proj-real-id",
+      mode: "trash",
+    });
+    expect(trashItemMock).toHaveBeenCalledTimes(1);
+    expect(trashItemMock.mock.calls[0]?.[0]).toContain("CamelCase-Proj");
+
+    // 7. P1-3: Projects Hub prefers authoritative SQLite ledger name over stale project.json mirror!
+    const { LocalLedger } = await import("@pressmake/core");
+    const ledgerSyncProj = path.join(managedRoot, "ledger-name-proj");
+    await mkdir(path.join(ledgerSyncProj, ".pressmake"), { recursive: true });
+    await writeFile(
+      path.join(ledgerSyncProj, ".pressmake", "project.json"),
+      JSON.stringify({ projectId: "proj-ledger-name", name: "Stale Mirror Name", engineId: "phaser-2d", skeletonId: "sunlit-cove" }),
+    );
+    const ldb = new LocalLedger(path.join(ledgerSyncProj, ".pressmake", "ledger.sqlite"));
+    ldb.createProject({
+      projectId: "proj-ledger-name",
+      name: "Authoritative Ledger Name",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    });
+    ldb.close();
+    const listed = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore: new RecentProjectsStore(path.join(root, "recent-test.json")),
+    });
+    const foundProj = listed.projects.find((p) => p.projectId === "proj-ledger-name");
+    expect(foundProj?.name).toBe("Authoritative Ledger Name");
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });

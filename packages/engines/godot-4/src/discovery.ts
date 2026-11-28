@@ -20,6 +20,7 @@ export type GodotBuildProblem = "old" | "mono" | "custom" | "unknown";
 
 export interface FindGodotOptions {
   platform?: NodeJS.Platform;
+  arch?: string;
   env?: NodeJS.ProcessEnv;
   home?: string;
   steamRoot?: string;
@@ -119,19 +120,46 @@ function compareSemverDesc(a: [number, number, number], b: [number, number, numb
   return b[2] - a[2];
 }
 
-async function scanWindowsDirForGodot(dir: string): Promise<string | undefined> {
+function windowsArchPriority(filename: string, hostArch: string): number | null {
+  const lower = filename.toLowerCase();
+  const isArm64 = /arm64/.test(lower);
+  const isX64 = /win64|x86_64|x64/.test(lower);
+  const isWin32 = /win32|x86_32/.test(lower);
+  if (hostArch === "arm64") {
+    if (isArm64) return 3;
+    if (isX64) return 2;
+    if (isWin32) return 1;
+    return 2;
+  }
+  if (isArm64) return null;
+  if (isX64) return 3;
+  if (isWin32) return 1;
+  return 2;
+}
+
+async function scanWindowsDirForGodot(dir: string, hostArch: string): Promise<string | undefined> {
   const entries = await readdir(dir).catch(() => []);
-  const releaseMatches: Array<{ file: string; ver: [number, number, number] }> = [];
+  const releaseMatches: Array<{ file: string; ver: [number, number, number]; archScore: number }> = [];
   for (const name of entries) {
     const ver = parseWindowsReleaseSemver(name);
-    if (ver) releaseMatches.push({ file: name, ver });
+    if (!ver) continue;
+    const archScore = windowsArchPriority(name, hostArch);
+    if (archScore === null) continue;
+    releaseMatches.push({ file: name, ver, archScore });
   }
-  releaseMatches.sort((a, b) => compareSemverDesc(a.ver, b.ver));
+  releaseMatches.sort((a, b) => {
+    if (a.archScore !== b.archScore) return b.archScore - a.archScore;
+    return compareSemverDesc(a.ver, b.ver);
+  });
   for (const item of releaseMatches) {
     const full = path.join(dir, item.file);
     if (await isRunnableFile(full, "win32")) return full;
   }
-  for (const plain of ["godot4.exe", "godot.exe", "Godot.exe", "godot.windows.editor.x86_64.exe", "godot.windows.editor.arm64.exe"]) {
+  const plainNames =
+    hostArch === "arm64"
+      ? ["godot4.exe", "godot.exe", "Godot.exe", "godot.windows.editor.arm64.exe", "godot.windows.editor.x86_64.exe"]
+      : ["godot4.exe", "godot.exe", "Godot.exe", "godot.windows.editor.x86_64.exe"];
+  for (const plain of plainNames) {
     const full = path.join(dir, plain);
     if (await isRunnableFile(full, "win32")) return full;
   }
@@ -166,6 +194,7 @@ export async function findGodotExecutable(
   opts?: FindGodotOptions,
 ): Promise<string | undefined> {
   const platform = opts?.platform ?? process.platform;
+  const hostArch = opts?.arch ?? process.arch;
   const env = opts?.env ?? process.env;
   const home = opts?.home ?? os.homedir();
   const pathSep = platform === "win32" && process.platform !== "win32" && !readEnvCaseInsensitive(env, "PATH")?.includes(";")
@@ -193,26 +222,23 @@ export async function findGodotExecutable(
     .filter(Boolean);
 
   if (platform === "win32") {
-    // Scan PATH directories (release binaries newest-first, never `_console.exe`)
     for (const dir of pathDirs) {
-      const hit = await scanWindowsDirForGodot(dir);
+      const hit = await scanWindowsDirForGodot(dir, hostArch);
       if (hit) return hit;
     }
 
-    // Scoop shims
     const scoopDir = path.join(home, "scoop", "shims");
-    const scoopHit = await scanWindowsDirForGodot(scoopDir);
+    const scoopHit = await scanWindowsDirForGodot(scoopDir, hostArch);
     if (scoopHit) return scoopHit;
 
-    // WinGet links
     const localAppData =
       readEnvCaseInsensitive(env, "LOCALAPPDATA") ?? path.join(home, "AppData", "Local");
     const wingetHit = await scanWindowsDirForGodot(
       path.join(localAppData, "Microsoft", "WinGet", "Links"),
+      hostArch,
     );
     if (wingetHit) return wingetHit;
 
-    // Steam libraries across all configured drives (`libraryfolders.vdf`)
     const steamRoots = opts?.steamRoot
       ? [opts.steamRoot]
       : [
@@ -224,6 +250,7 @@ export async function findGodotExecutable(
       for (const lib of libs) {
         const hit = await scanWindowsDirForGodot(
           path.join(lib, "steamapps", "common", "Godot Engine"),
+          hostArch,
         );
         if (hit) return hit;
       }

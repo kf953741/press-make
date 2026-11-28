@@ -35,7 +35,8 @@ export interface SealedArtifactServerOptions {
 const BASE_CSP_NO_FRAME_ANCESTORS =
   "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; form-action 'self'; base-uri 'none'";
 
-const STRICT_OFFLINE_CSP = `${BASE_CSP_NO_FRAME_ANCESTORS}; frame-ancestors 'none'`;
+const GODOT_WASM_CSP_NO_FRAME_ANCESTORS =
+  "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; form-action 'self'; base-uri 'none'";
 
 const EXACT_ORIGIN_RE = /^[a-z][a-z0-9+.-]*:\/\/[a-z0-9.-]+(?::\d{1,5})?$/i;
 
@@ -75,6 +76,11 @@ export async function startSealedArtifactServer(
   const { signal } = options ?? {};
   signal?.throwIfAborted();
   const mode = options?.mode ?? "playtest";
+  const baseCsp =
+    artifact.manifest.engineId === "godot-4"
+      ? GODOT_WASM_CSP_NO_FRAME_ANCESTORS
+      : BASE_CSP_NO_FRAME_ANCESTORS;
+  const STRICT_OFFLINE_CSP = `${baseCsp}; frame-ancestors 'none'`;
   let entryDocumentCsp = STRICT_OFFLINE_CSP;
   let bridgeMetaBody: Buffer | null = null;
   if (mode === "desktop-preview") {
@@ -82,7 +88,7 @@ export async function startSealedArtifactServer(
       throw new Error('desktop-preview mode requires an explicit "frameAncestorsOrigin"');
     }
     const safeOrigin = validateExactFrameAncestorsOrigin(options.frameAncestorsOrigin);
-    entryDocumentCsp = `${BASE_CSP_NO_FRAME_ANCESTORS}; frame-ancestors ${safeOrigin}`;
+    entryDocumentCsp = `${baseCsp}; frame-ancestors ${safeOrigin}`;
     if (options.bridgeNonce && options.bridgeNonce.length >= 16) {
       bridgeMetaBody = Buffer.from(
         JSON.stringify({

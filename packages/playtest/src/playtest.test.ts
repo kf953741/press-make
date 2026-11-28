@@ -1001,4 +1001,97 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("P0-5 regression: emits wasm-unsafe-eval CSP only for godot-4 artifacts and rejects empty-canvas Godot builds", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot-csp-"));
+    try {
+      const emptyCanvasHtml = "<!doctype html><html><body><canvas width='800' height='600'></canvas></body></html>";
+      const htmlBuf = Buffer.from(emptyCanvasHtml, "utf8");
+      await writeFile(path.join(tmpDir, "index.html"), htmlBuf);
+
+      const makeArt = (engineId: string): BuiltArtifact => {
+        const hashed = normalizeAndHashManifest({
+          schemaVersion: 1,
+          engineId,
+          entry: "index.html",
+          servingProfile: "standard-static",
+          files: [
+            { path: "index.html", bytes: htmlBuf.byteLength, sha256Hex: sha256Hex(htmlBuf), contentType: "text/html; charset=utf-8" },
+          ],
+          totalBytes: htmlBuf.byteLength,
+        });
+        return {
+          manifest: hashed.canonicalManifest,
+          artifactDigestHex: hashed.artifactDigestHex,
+          artifactDigestLabel: hashed.artifactDigestLabel,
+          outDir: tmpDir,
+          durationMs: 1,
+          warnings: [],
+        };
+      };
+
+      const phaserSrv = await startSealedArtifactServer(makeArt("phaser-2d"));
+      const godotPlaytestSrv = await startSealedArtifactServer(makeArt("godot-4"));
+      const godotPreviewSrv = await startSealedArtifactServer(makeArt("godot-4"), {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      try {
+        const phaserCsp = (await fetch(`${phaserSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
+        const godotPtCsp = (await fetch(`${godotPlaytestSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
+        const godotPvCsp = (await fetch(`${godotPreviewSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
+        expect(phaserCsp).not.toContain("wasm-unsafe-eval");
+        expect(phaserCsp).not.toContain("unsafe-eval");
+        expect(godotPtCsp).toContain("'wasm-unsafe-eval'");
+        expect(godotPtCsp).not.toContain("'unsafe-eval'");
+        expect(godotPvCsp).toContain("'wasm-unsafe-eval'");
+        expect(godotPvCsp).not.toContain("'unsafe-eval'");
+      } finally {
+        await phaserSrv.close();
+        await godotPlaytestSrv.close();
+        await godotPreviewSrv.close();
+      }
+
+      // Empty <canvas> Godot build MUST be rejected by strict Godot Playtest profile!
+      const strictGodotProfile: PlaytestProfile = {
+        engineId: "godot-4",
+        viewports: [
+          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+        ],
+        bootTimeoutMs: 10_000,
+        requiresWebGL: false,
+        requiresPressMakeHook: true,
+        allowSmokePromotion: false,
+        mandatoryAssertions: [
+          "boot_no_errors",
+          "seed_and_scene_bound",
+          "start_transitions_to_playing",
+          "real_input_moves_player",
+          "restart_resets_state_cleanly",
+          "no_horizontal_overflow",
+        ],
+        defaultSeed: 42,
+        defaultSceneId: "lantern-main",
+      };
+      const godotArt = makeArt("godot-4");
+      const runner = new PlaywrightPlaytestRunner();
+      const ev = await runner.run({
+        artifact: godotArt,
+        profile: strictGodotProfile,
+        seed: 42,
+        startSceneId: "lantern-main",
+        evidenceOutputDir: path.join(tmpDir, "ev-out"),
+      });
+      const gate = evaluatePromotionGate(ev, strictGodotProfile, {
+        artifactDigestHex: godotArt.artifactDigestHex,
+        testSuiteVersion: runner.suiteVersion,
+        seed: 42,
+        startSceneId: "lantern-main",
+      });
+      expect(gate.promotable).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

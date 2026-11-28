@@ -89,11 +89,11 @@ function normalizePathKey(p: string): string {
 }
 
 /**
- * Resolves a path to its canonical realpath (or canonical nearest existing ancestor + remaining
- * segments for not-yet-created targets) so `/var/...` and `/private/var/...` on macOS (or Windows
- * drive casing differences) ALWAYS match consistently across Main authorization & Worker realpath!
+ * Resolves a path to its exact canonical OS filesystem path (preserving real OS case on Windows/macOS,
+ * resolving `/var/...` -> `/private/var/...` and Windows 8.3 short paths via realpath) so file operations
+ * like `shell.trashItem` / `shell.showItemInFolder` / `createProject` ALWAYS receive real OS paths.
  */
-async function canonicalizePathForAuth(targetPath: string, driveHelperPath?: string): Promise<string> {
+async function canonicalizeRealFsPath(targetPath: string, driveHelperPath?: string): Promise<string> {
   const abs = await assertLocalNonNetworkRootAsync(targetPath, driveHelperPath ? { driveHelperPath } : {});
   await assertNoSymlinkPath(abs, { allowMissing: true });
   const tail: string[] = [];
@@ -110,8 +110,58 @@ async function canonicalizePathForAuth(targetPath: string, driveHelperPath?: str
       continue;
     }
     assertLocalNonNetworkRoot(canonical);
-    return normalizePathKey(path.join(canonical, ...tail));
+    return path.resolve(path.join(canonical, ...tail));
   }
+}
+
+/**
+ * Resolves a path to a normalized comparison key (lowercased on Windows, exact on POSIX)
+ * strictly for authorization Sets and path equality checks.
+ */
+async function canonicalizePathForAuth(targetPath: string, driveHelperPath?: string): Promise<string> {
+  return normalizePathKey(await canonicalizeRealFsPath(targetPath, driveHelperPath));
+}
+
+async function readVerifiedProjectMarker(
+  targetDirFs: string,
+  expectedProjectId?: string,
+): Promise<{ projectId: string; dev: bigint; ino: bigint }> {
+  await assertNoSymlinkPath(targetDirFs, { leaf: "directory" });
+  const dirStat = await lstat(targetDirFs, { bigint: true });
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new Error("Target directory is not a Press Make project");
+  }
+  const markerPath = path.join(targetDirFs, ".pressmake", "project.json");
+  await assertNoSymlinkPath(markerPath, { leaf: "file" });
+  const markerStat = await lstat(markerPath);
+  if (!markerStat.isFile() || markerStat.size <= 0 || markerStat.size > 256 * 1024) {
+    throw new Error("Target directory is not a Press Make project");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(markerPath, "utf8"));
+  } catch {
+    throw new Error("Target directory has an invalid Press Make project marker (.pressmake/project.json)");
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof (parsed as { projectId?: unknown }).projectId !== "string" ||
+    (parsed as { projectId: string }).projectId.trim().length === 0
+  ) {
+    throw new Error("Target directory marker is missing a valid projectId");
+  }
+  const actualProjectId = (parsed as { projectId: string }).projectId;
+  if (expectedProjectId !== undefined && actualProjectId !== expectedProjectId) {
+    throw new Error(
+      `Project identity mismatch before deletion: expected "${expectedProjectId}", found "${actualProjectId}"`,
+    );
+  }
+  return {
+    projectId: actualProjectId,
+    dev: dirStat.dev,
+    ino: dirStat.ino,
+  };
 }
 
 function isInsideCanonicalDir(canonicalParent: string, canonicalCandidate: string): boolean {
@@ -177,13 +227,17 @@ export function registerDesktopIpc(params: {
   let lifecycleGeneration = 0;
   let previewStopGeneration = 0;
 
+  const canonicalizeRealFs = (target: string) => canonicalizeRealFsPath(target, params.driveHelperPath);
   const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
 
-  const getCanonicalManagedRoot = async (): Promise<string> => {
-    const root = await canonicalize(params.managedProjectsRoot);
-    await mkdir(params.managedProjectsRoot, { recursive: true });
-    return root;
+  const getCanonicalManagedRootFs = async (): Promise<string> => {
+    const rootFs = await canonicalizeRealFs(params.managedProjectsRoot);
+    await mkdir(rootFs, { recursive: true });
+    return rootFs;
   };
+
+  const getCanonicalManagedRoot = async (): Promise<string> =>
+    normalizePathKey(await getCanonicalManagedRootFs());
 
   const setPreviewOrigin = (origin: string | null) => {
     activePreviewOrigin = origin;
@@ -322,14 +376,14 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.createManagedProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
     const req = CreateManagedProjectRequestSchema.parse(rawReq ?? {});
-    const canonicalManagedRoot = await getCanonicalManagedRoot();
+    const managedRootFs = await getCanonicalManagedRootFs();
     const resolvedEngine = req.engineId ?? inferEngineIdForSkeleton(req.skeletonId);
     const resolvedSkeleton =
       req.engineId && req.skeletonId === "sunlit-cove" && req.engineId !== "phaser-2d"
         ? defaultSkeletonForEngine(req.engineId)
         : req.skeletonId;
     const stamp = Date.now().toString(36);
-    const targetDir = path.join(canonicalManagedRoot, `${sanitizeSlug(req.name)}-${stamp}`);
+    const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.name)}-${stamp}`);
     authorizedProjectDirs.add(await canonicalize(targetDir));
     return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
@@ -371,7 +425,7 @@ export function registerDesktopIpc(params: {
       const closingDir = activeProject?.workspaceDir;
       activeProject = null;
       clearPreview();
-      if (closingDir) params.godotService?.stopEditorsForProject(closingDir);
+      if (closingDir) await params.godotService?.stopEditorsForProject(closingDir);
       return params.worker.call("closeProject");
     }),
   );
@@ -525,9 +579,9 @@ export function registerDesktopIpc(params: {
   });
 
   handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {
-    const canonicalRoot = await getCanonicalManagedRoot();
+    const canonicalRootFs = await getCanonicalManagedRootFs();
     const { projects, validExternalDirs } = await listAllProjects({
-      canonicalManagedRoot: canonicalRoot,
+      canonicalManagedRoot: canonicalRootFs,
       recentStore,
     });
     for (const dir of validExternalDirs) {
@@ -569,41 +623,69 @@ export function registerDesktopIpc(params: {
       }
 
       const canonicalManagedRoot = await getCanonicalManagedRoot();
-      const canonicalTarget = await canonicalize(req.workspaceDir);
-      if (canonicalTarget === canonicalManagedRoot) {
+      const targetFsPath = await canonicalizeRealFs(req.workspaceDir);
+      const targetKey = normalizePathKey(targetFsPath);
+      if (targetKey === canonicalManagedRoot) {
         throw new Error("Refusing to delete the managed projects root directory");
       }
-      const isManaged = isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget);
-      if (!isManaged && !authorizedProjectDirs.has(canonicalTarget)) {
+      const isManaged = isInsideCanonicalDir(canonicalManagedRoot, targetKey);
+      if (!isManaged && !authorizedProjectDirs.has(targetKey)) {
         throw new Error("Refusing to delete an unauthorized directory");
       }
 
-      // Strictly require a valid `.pressmake/project.json` so non-project OS folders can NEVER be trashed!
-      const markerPath = path.join(canonicalTarget, ".pressmake", "project.json");
-      await assertNoSymlinkPath(markerPath, { leaf: "file" });
-      const markerStat = await lstat(markerPath);
-      if (!markerStat.isFile()) {
-        throw new Error("Target directory is not a Press Make project");
-      }
+      // Strictly parse `.pressmake/project.json` and bind projectId + directory (dev, ino)
+      // so invalid markers, non-project folders, or swapped directories can NEVER be trashed!
+      const beforeIdentity = await readVerifiedProjectMarker(targetFsPath, req.projectId);
 
       const activeCanonical = activeProject
         ? await canonicalize(activeProject.workspaceDir).catch(() =>
             normalizePathKey(activeProject!.workspaceDir),
           )
         : null;
-      const isActive = activeCanonical !== null && activeCanonical === canonicalTarget;
+      const isActive = activeCanonical !== null && activeCanonical === targetKey;
       if (isActive) {
-        activeProject = null;
+        const prevActive = activeProject;
+        const prevOrigin = activePreviewOrigin;
+        await params.godotService?.stopEditorsForProject(targetFsPath);
         clearPreview();
-        params.godotService?.stopEditorsForProject(canonicalTarget);
-        await params.worker.call("closeProject").catch(() => {});
+        try {
+          await params.worker.call("closeProject");
+          activeProject = null;
+        } catch (err) {
+          const stillOpen = await params.worker
+            .call<StudioProjectSnapshot>("getProjectState")
+            .catch(() => null);
+          activeProject = stillOpen ?? prevActive;
+          if (stillOpen?.preview?.origin) {
+            setPreviewOrigin(stillOpen.preview.origin);
+          } else if (prevOrigin) {
+            setPreviewOrigin(prevOrigin);
+          }
+          throw new Error(
+            `Failed to close active project before deletion: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      // Post-close, pre-trash identity re-verification (guards against TOCTOU / directory swap!)
+      const recheckedFsPath = await canonicalizeRealFs(req.workspaceDir);
+      const recheckedKey = normalizePathKey(recheckedFsPath);
+      if (recheckedKey !== targetKey) {
+        throw new Error("Target project path changed before deletion; aborting");
+      }
+      const afterIdentity = await readVerifiedProjectMarker(recheckedFsPath, beforeIdentity.projectId);
+      if (
+        afterIdentity.dev !== beforeIdentity.dev ||
+        (beforeIdentity.ino > 0n && afterIdentity.ino !== beforeIdentity.ino)
+      ) {
+        throw new Error("Target project directory was replaced before deletion; aborting");
       }
 
       // Bounded retry for Windows SQLite WAL handle release right after closeProject()
       let lastErr: unknown;
       for (let attempt = 0; attempt < 4; attempt++) {
         try {
-          await shell.trashItem(canonicalTarget);
+          await shell.trashItem(recheckedFsPath);
           lastErr = null;
           break;
         } catch (err) {
@@ -617,9 +699,9 @@ export function registerDesktopIpc(params: {
         throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
       }
 
-      authorizedProjectDirs.delete(canonicalTarget);
+      authorizedProjectDirs.delete(targetKey);
       await recentStore.remove(req.workspaceDir).catch(() => {});
-      await recentStore.remove(canonicalTarget).catch(() => {});
+      await recentStore.remove(recheckedFsPath).catch(() => {});
       return { ok: true, mode: "trash" as const, closedActive: isActive };
     }),
   );
@@ -627,14 +709,15 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.revealProjectInFolder, async (_ev, rawReq) => {
     const req = RevealProjectInFolderRequestSchema.parse(rawReq);
     const canonicalManagedRoot = await getCanonicalManagedRoot();
-    const canonicalTarget = await canonicalize(req.workspaceDir);
+    const targetFsPath = await canonicalizeRealFs(req.workspaceDir);
+    const targetKey = normalizePathKey(targetFsPath);
     if (
-      !isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget) &&
-      !authorizedProjectDirs.has(canonicalTarget)
+      !isInsideCanonicalDir(canonicalManagedRoot, targetKey) &&
+      !authorizedProjectDirs.has(targetKey)
     ) {
       throw new Error("Project directory is not authorized");
     }
-    shell.showItemInFolder(canonicalTarget);
+    shell.showItemInFolder(targetFsPath);
     return { ok: true };
   });
 
@@ -652,7 +735,7 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.listEngineCatalog, () => [...STUDIO_ENGINE_CATALOG]);
 
-  handle(IPC_CHANNELS.probeGodotStatus, (_ev, rawReq) => {
+  handle(IPC_CHANNELS.probeGodotStatus, async (_ev, rawReq) => {
     if (!params.godotService) {
       return {
         available: false,
@@ -665,15 +748,28 @@ export function registerDesktopIpc(params: {
       };
     }
     const parsed = ProbeGodotRequestSchema.parse(rawReq);
-    return params.godotService.probeStatus(parsed?.godotPath);
+    const status = await params.godotService.probeStatus(parsed?.godotPath);
+    if (!parsed?.godotPath && status.found && status.executablePath) {
+      await params.worker
+        .call("setGodotPath", {
+          godotPath: status.executablePath,
+          ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
+        })
+        .catch(() => {});
+    }
+    return status;
   });
 
   handle(IPC_CHANNELS.saveGodotPath, async (_ev, rawReq) => {
     if (!params.godotService) throw new Error("Godot service is unavailable");
     const req = SaveGodotPathRequestSchema.parse(rawReq);
     const saved = await params.godotService.saveGodotPath(req.godotPath);
-    await params.worker.call("setGodotPath", { godotPath: saved });
-    return params.godotService.probeStatus(saved);
+    const status = await params.godotService.probeStatus(saved);
+    await params.worker.call("setGodotPath", {
+      godotPath: status.executablePath ?? saved,
+      ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
+    });
+    return status;
   });
 
   handle(IPC_CHANNELS.pickGodotExecutable, async () => {

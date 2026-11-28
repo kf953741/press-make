@@ -75,24 +75,23 @@ function createConstrainedResolverPlugin(
           return { path: resolved };
         }
 
-        // Allow Three.js internal relative imports strictly within canonicalThreeRoot
+        // Allow Three.js internal imports strictly within canonicalThreeRoot (works identically in pnpm dev & packaged layouts!)
         if (args.resolveDir && isInsideDir(args.resolveDir, canonicalThreeRoot)) {
           if (args.path.startsWith(".") || args.path.startsWith("/")) {
             const candidate = path.resolve(args.resolveDir, args.path);
             const resolved = await resolveExistingModulePath(candidate, canonicalThreeRoot, false);
             return { path: resolved };
           }
-          const realEngineNm = await realpath(engineNodeModulesDir);
           const result = await build.resolve(args.path, {
-            resolveDir: args.resolveDir,
+            resolveDir: resolveBaseDir,
             kind: args.kind,
             pluginData: { __pmInternalResolve: true },
           });
           if (result.errors.length > 0) return { errors: result.errors };
           const realTarget = await realpath(result.path);
-          if (!isInsideDir(realTarget, realEngineNm)) {
+          if (!isInsideDir(realTarget, canonicalThreeRoot)) {
             return {
-              errors: [{ text: `Three.js internal import escaped engine node_modules: ${args.path}` }],
+              errors: [{ text: `Three.js internal import escaped three package root: ${args.path}` }],
             };
           }
           return { path: realTarget };
@@ -632,13 +631,17 @@ async function resolveExistingModulePath(
   throw new Error(`Cannot resolve module "${baseCandidate}" inside sealed project`);
 }
 
+const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
+
 async function assertNoSymlinkAncestors(targetPath: string): Promise<void> {
   let cur = path.resolve(targetPath);
   while (true) {
     try {
       const st = await lstat(cur);
       if (st.isSymbolicLink()) {
-        throw new Error(`Symlink ancestor forbidden for scaffold target: ${cur}`);
+        if (!(process.platform === "darwin" && DARWIN_SYSTEM_ROOT_LINKS.has(cur))) {
+          throw new Error(`Symlink ancestor forbidden for scaffold target: ${cur}`);
+        }
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {

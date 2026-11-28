@@ -123,9 +123,16 @@ class HttpRangeReader {
     return size;
   }
 
-  /** Strictly requires `206 Partial Content` so we NEVER accidentally download the full ~1 GB archive! */
-  async read(start: number, end: number, onChunk?: (bytes: number) => void): Promise<Buffer> {
-    if (start < 0 || end < start) throw new Error(`Invalid byte range ${start}-${end}`);
+  /** Strictly requires `206 Partial Content` + exact `Content-Range` matching `(start, end, totalSize)`! */
+  async read(
+    start: number,
+    end: number,
+    expectedTotalSize: number,
+    onChunk?: (bytes: number) => void,
+  ): Promise<Buffer> {
+    if (start < 0 || end < start || end >= expectedTotalSize) {
+      throw new Error(`Invalid byte range ${start}-${end} for archive size ${expectedTotalSize}`);
+    }
     const res = await this.fetcher(this.url, {
       headers: { range: `bytes=${start}-${end}` },
       redirect: "follow",
@@ -136,14 +143,21 @@ class HttpRangeReader {
       throw new Error(`Godot templates server does not support HTTP Range requests (HTTP ${res.status})`);
     }
     const contentRange = res.headers.get("content-range");
-    if (contentRange) {
-      const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim());
-      if (!m || Number(m[1]) !== start || Number(m[2]) !== end) {
-        await res.body?.cancel().catch(() => {});
-        throw new Error(
-          `Godot templates server returned unexpected Content-Range "${contentRange}" (expected bytes ${start}-${end}/*)`,
-        );
-      }
+    if (!contentRange) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error("Godot templates server omitted required Content-Range header on HTTP 206");
+    }
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(contentRange.trim());
+    if (
+      !m ||
+      Number(m[1]) !== start ||
+      Number(m[2]) !== end ||
+      Number(m[3]) !== expectedTotalSize
+    ) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(
+        `Godot templates server returned unexpected Content-Range "${contentRange}" (expected bytes ${start}-${end}/${expectedTotalSize})`,
+      );
     }
     const expectedLen = end - start + 1;
     const out = Buffer.alloc(expectedLen);
@@ -173,10 +187,12 @@ class HttpRangeReader {
   }
 }
 
-async function readZipCentralDirectory(reader: HttpRangeReader): Promise<ZipCentralEntry[]> {
-  const totalSize = await reader.size();
+async function readZipCentralDirectory(
+  reader: HttpRangeReader,
+  totalSize: number,
+): Promise<ZipCentralEntry[]> {
   const tailStart = Math.max(0, totalSize - 65_557);
-  const tail = await reader.read(tailStart, totalSize - 1);
+  const tail = await reader.read(tailStart, totalSize - 1, totalSize);
 
   // Find End of Central Directory signature `PK\x05\x06`
   const eocdOffset = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
@@ -198,7 +214,7 @@ async function readZipCentralDirectory(reader: HttpRangeReader): Promise<ZipCent
     if (!Number.isSafeInteger(zip64EocdOffset) || zip64EocdOffset < 0 || zip64EocdOffset + 56 > totalSize) {
       throw new Error("Invalid ZIP64 EOCD offset in Godot templates archive");
     }
-    const z64 = await reader.read(zip64EocdOffset, zip64EocdOffset + 55);
+    const z64 = await reader.read(zip64EocdOffset, zip64EocdOffset + 55, totalSize);
     if (z64.readUInt32LE(0) !== 0x06064b50) {
       throw new Error("Invalid ZIP64 EOCD signature in Godot templates archive");
     }
@@ -211,10 +227,13 @@ async function readZipCentralDirectory(reader: HttpRangeReader): Promise<ZipCent
     throw new Error(`Invalid ZIP Central Directory bounds (offset=${cdOffset}, size=${cdSize})`);
   }
 
-  const cd = await reader.read(cdOffset, cdOffset + cdSize - 1);
+  const cd = await reader.read(cdOffset, cdOffset + cdSize - 1, totalSize);
   const entries: ZipCentralEntry[] = [];
   let pos = 0;
-  for (let i = 0; i < cdCount && pos + 46 <= cd.byteLength; i++) {
+  for (let i = 0; i < cdCount; i++) {
+    if (pos + 46 > cd.byteLength) {
+      throw new Error(`Truncated ZIP Central Directory: expected ${cdCount} entries, stopped at ${i}`);
+    }
     if (cd.readUInt32LE(pos) !== 0x02014b50) {
       throw new Error(`Corrupted ZIP Central Directory header at index ${i}`);
     }
@@ -228,9 +247,13 @@ async function readZipCentralDirectory(reader: HttpRangeReader): Promise<ZipCent
     let localHeaderOffset = cd.readUInt32LE(pos + 42);
 
     const nameStart = pos + 46;
-    const name = cd.subarray(nameStart, nameStart + nameLen).toString("utf8");
     const extraStart = nameStart + nameLen;
     const extraEnd = extraStart + extraLen;
+    const nextPos = extraEnd + commentLen;
+    if (nextPos > cd.byteLength) {
+      throw new Error(`Truncated ZIP Central Directory entry at index ${i}`);
+    }
+    const name = cd.subarray(nameStart, extraStart).toString("utf8");
 
     // Parse ZIP64 extra field (header ID 0x0001) when any 32-bit field overflows
     if (
@@ -270,7 +293,13 @@ async function readZipCentralDirectory(reader: HttpRangeReader): Promise<ZipCent
       uncompressedSize,
       localHeaderOffset,
     });
-    pos = extraEnd + commentLen;
+    pos = nextPos;
+  }
+
+  if (entries.length !== cdCount || pos !== cd.byteLength) {
+    throw new Error(
+      `ZIP Central Directory structure mismatch: parsed ${entries.length}/${cdCount} entries (${pos}/${cd.byteLength} bytes)`,
+    );
   }
 
   return entries;
@@ -297,7 +326,7 @@ export async function installGodotWebTemplates(
   const reader = new HttpRangeReader(url, fetcher, opts.signal);
 
   const totalSize = await reader.size();
-  const entries = await readZipCentralDirectory(reader);
+  const entries = await readZipCentralDirectory(reader, totalSize);
   const targets: Array<{ basename: string; entry: ZipCentralEntry }> = [];
   for (const wanted of GODOT_WEB_TEMPLATE_FILES) {
     const found = entries.find(
@@ -333,12 +362,18 @@ export async function installGodotWebTemplates(
 
   await mkdir(opts.folder, { recursive: true });
   const staged: Array<{ tmp: string; dest: string }> = [];
+  const backups: Array<{ dest: string; backup: string }> = [];
+  const publishedWithoutBackup: string[] = [];
 
   try {
-    // Phase 1: Download, decompress, CRC-32 verify, and stage ALL templates before publishing ANY!
+    // Phase 1: Download, size-bounded inflate, CRC-32 verify, and stage ALL templates before publishing ANY!
     for (const { basename, entry } of targets) {
       opts.signal?.throwIfAborted();
-      const localHeader = await reader.read(entry.localHeaderOffset, entry.localHeaderOffset + 29);
+      const localHeader = await reader.read(
+        entry.localHeaderOffset,
+        entry.localHeaderOffset + 29,
+        totalSize,
+      );
       if (localHeader.readUInt32LE(0) !== 0x04034b50) {
         throw new Error(`Corrupted ZIP local header for "${basename}"`);
       }
@@ -356,13 +391,15 @@ export async function installGodotWebTemplates(
         throw new Error(`ZIP entry "${basename}" extends beyond archive EOF (${dataEnd} >= ${totalSize})`);
       }
 
-      const compressed = await reader.read(dataStart, dataEnd, (n) => {
+      const compressed = await reader.read(dataStart, dataEnd, totalSize, (n) => {
         receivedBytes += n;
         opts.onProgress?.({ receivedBytes, totalBytes, currentFile: basename });
       });
 
       const uncompressed =
-        entry.compressionMethod === 8 ? inflateRawSync(compressed) : compressed;
+        entry.compressionMethod === 8
+          ? inflateRawSync(compressed, { maxOutputLength: entry.uncompressedSize })
+          : compressed;
       if (uncompressed.byteLength !== entry.uncompressedSize) {
         throw new Error(
           `Decompressed size mismatch for "${basename}": got ${uncompressed.byteLength}, expected ${entry.uncompressedSize}`,
@@ -381,15 +418,42 @@ export async function installGodotWebTemplates(
       staged.push({ tmp, dest });
     }
 
-    // Phase 2: All target templates verified — publish atomically!
+    // Phase 2: All target templates verified — atomic publish with transactional rollback on partial rename failure!
     opts.signal?.throwIfAborted();
     const installedFiles: string[] = [];
     for (const item of staged) {
+      const backup = path.join(opts.folder, `.bak-${randomUUID()}-${path.basename(item.dest)}`);
+      let hadExisting = false;
+      try {
+        await rename(item.dest, backup);
+        backups.push({ dest: item.dest, backup });
+        hadExisting = true;
+      } catch (bakErr) {
+        if ((bakErr as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw bakErr;
+        }
+      }
       await rename(item.tmp, item.dest);
+      if (!hadExisting) {
+        publishedWithoutBackup.push(item.dest);
+      }
       installedFiles.push(item.dest);
+    }
+
+    // Commit succeeded for ALL templates — clean up backups
+    for (const b of backups) {
+      await rm(b.backup, { force: true }).catch(() => {});
     }
     return { folder: opts.folder, installedFiles, totalBytes };
   } catch (err) {
+    // Roll back any published files and restore pre-existing backups so half-installed state is impossible!
+    for (const dest of publishedWithoutBackup) {
+      await rm(dest, { force: true }).catch(() => {});
+    }
+    for (const b of backups.reverse()) {
+      await rm(b.dest, { force: true }).catch(() => {});
+      await rename(b.backup, b.dest).catch(() => {});
+    }
     for (const item of staged) {
       await rm(item.tmp, { force: true }).catch(() => {});
     }

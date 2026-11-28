@@ -415,8 +415,8 @@ function attachStudioHost(
           req.params as Parameters<StudioHost["pruneProjectCache"]>[0],
         );
       case "setGodotPath": {
-        const p = (req.params ?? {}) as { godotPath?: string | null };
-        host.setGodotPath(p.godotPath ?? undefined);
+        const p = (req.params ?? {}) as { godotPath?: string | null; templatesFolder?: string | null };
+        host.setGodotPath(p.godotPath ?? undefined, p.templatesFolder ?? undefined);
         return { ok: true };
       }
       case "auditEnvironment":

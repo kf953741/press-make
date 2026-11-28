@@ -1,9 +1,14 @@
-import { spawn } from "node:child_process";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 const MAX_GODOT_OUTPUT_CHARS = 40_000;
 const WEB_PRESET_NAME = "Web";
+const WEB_INCLUDE_FILTER = "*.json, *.png, *.svg, *.webp, *.ogg, *.wav";
+const WEB_EXCLUDE_FILTER = ".pressmake/*,.godot/*";
 
 export interface GodotProcessResult {
   exitCode: number;
@@ -14,7 +19,60 @@ export interface GodotProcessResult {
 
 export interface GodotEditorHandle {
   pid: number | undefined;
-  stop: () => void;
+  stop: () => Promise<void>;
+}
+
+export interface GodotSandboxPolicy {
+  writableDirs: string[];
+  /** Optional Godot export templates directory to expose read-only when running isolated exports. */
+  templatesFolder?: string;
+}
+
+const UNSAFE_GDSCRIPT_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /\bOS\s*\.\s*(?:execute|create_process|create_instance|shell_open|kill)\s*\(/, label: "OS process execution API" },
+  { pattern: /\bJavaScriptBridge\s*\.\s*eval\s*\(/, label: "JavaScriptBridge.eval (blocked by CSP; use fixed window.__PRESSMAKE_GODOT__ interface)" },
+  { pattern: /\b(?:HTTPRequest|HTTPClient|StreamPeerTCP|PacketPeerUDP|TCPServer|UDPServer|WebSocketPeer|ENetMultiplayerPeer)\b/, label: "Network API (forbidden in offline automated check)" },
+  { pattern: /\bDirAccess\s*\.\s*(?:open|remove_absolute)\s*\(\s*["'](?:\/|[a-zA-Z]:[\\/]|user:\/\/\.\.)/, label: "Host filesystem escape path" },
+];
+
+/**
+ * Static safety pre-scan of candidate `.gd` scripts before spawning local headless Godot:
+ * blocks OS process execution, raw host network APIs, host path escapes, and CSP-incompatible `eval()`.
+ */
+export async function scanGodotScriptsForUnsafeApis(
+  projectDir: string,
+): Promise<Array<{ file: string; message: string }>> {
+  const findings: Array<{ file: string; message: string }> = [];
+  const ignored = new Set([".git", ".godot", ".pressmake", "node_modules", "build", "dist", "out"]);
+  async function walk(dir: string, depth: number): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      if (depth === 0 && ignored.has(ent.name.toLowerCase())) continue;
+      const full = path.join(dir, ent.name);
+      const st = await lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (st.isFile() && ent.name.toLowerCase().endsWith(".gd")) {
+        const rel = path.relative(projectDir, full).split(path.sep).join("/");
+        const content = await readFile(full, "utf8").catch(() => "");
+        const stripped = content
+          .split(/\r?\n/)
+          .map((line) => line.replace(/#.*$/, ""))
+          .join("\n");
+        for (const rule of UNSAFE_GDSCRIPT_PATTERNS) {
+          if (rule.pattern.test(stripped)) {
+            findings.push({
+              file: rel,
+              message: `Disallowed GDScript API in automated Godot sandbox (${rule.label})`,
+            });
+          }
+        }
+      }
+    }
+  }
+  await walk(projectDir, 0);
+  return findings;
 }
 
 export function extractGodotErrors(output: string): string[] {
@@ -25,18 +83,147 @@ export function extractGodotErrors(output: string): string[] {
     .map((line) => line.trim());
 }
 
-/** Strips sensitive BYOK keys from Godot child process environments. */
-function buildCleanGodotEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+function escapeSbplString(raw: string): string {
+  return raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+let cachedDarwinUserTempDir: string | null | undefined;
+function getDarwinUserTempDir(): string | null {
+  if (process.platform !== "darwin") return null;
+  if (cachedDarwinUserTempDir !== undefined) return cachedDarwinUserTempDir;
+  try {
+    const raw = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim();
+    if (!raw) {
+      cachedDarwinUserTempDir = null;
+      return null;
+    }
+    const clean = raw.replace(/\/+$/, "");
+    cachedDarwinUserTempDir = realpathSync(clean);
+    return cachedDarwinUserTempDir;
+  } catch {
+    cachedDarwinUserTempDir = null;
+    return null;
+  }
+}
+
+function escapeSbplRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/"/g, '\\"');
+}
+
+function buildDarwinSandboxProfile(
+  writableDirs: readonly string[],
+  writableRegexes: readonly string[] = [],
+): string {
+  const home = os.homedir();
+  const sensitiveReadDenies = [
+    path.join(home, ".ssh"),
+    path.join(home, ".aws"),
+    path.join(home, ".gnupg"),
+    path.join(home, "Library", "Keychains"),
+  ].map((p) => `(deny file-read* (subpath "${escapeSbplString(p)}"))`);
+
+  const writeAllows = [
+    ...writableDirs.map((dir) => `(allow file-write* (subpath "${escapeSbplString(dir)}"))`),
+    ...writableRegexes.map((re) => `(allow file-write* (regex #"${re}"))`),
+  ];
+
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny network*)",
+    "(deny file-write*)",
+    '(allow file-write* (literal "/dev/null"))',
+    ...writeAllows,
+    ...sensitiveReadDenies,
+  ].join("\n");
+}
+
+/** Builds a minimal, secret-free child environment with isolated temp directory. */
+function buildIsolatedGodotEnv(opts: {
+  isolatedTempDir?: string;
+  isolatedHomeDir?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  keepUserAppData?: boolean;
+}): NodeJS.ProcessEnv {
+  const baseEnv = opts.baseEnv ?? process.env;
   const out: NodeJS.ProcessEnv = {};
+  const allowKeys = new Set([
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+  ]);
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
-    if (/API_KEY|SECRET|TOKEN|PASSWORD/i.test(k)) continue;
-    out[k] = v;
+    if (/API_KEY|SECRET|TOKEN|PASSWORD|COOKIE|AUTH|PROXY/i.test(k)) continue;
+    if (allowKeys.has(k.toUpperCase())) {
+      out[k] = v;
+    }
+  }
+  if (opts.isolatedTempDir) {
+    out.TMPDIR = opts.isolatedTempDir;
+    out.TEMP = opts.isolatedTempDir;
+    out.TMP = opts.isolatedTempDir;
+  }
+  if (opts.isolatedHomeDir && !opts.keepUserAppData) {
+    out.HOME = opts.isolatedHomeDir;
+    out.USERPROFILE = opts.isolatedHomeDir;
+    out.APPDATA = path.join(opts.isolatedHomeDir, "AppData", "Roaming");
+    out.LOCALAPPDATA = path.join(opts.isolatedHomeDir, "AppData", "Local");
+    out.XDG_DATA_HOME = path.join(opts.isolatedHomeDir, "data");
+    out.XDG_CONFIG_HOME = path.join(opts.isolatedHomeDir, "config");
+    out.XDG_CACHE_HOME = path.join(opts.isolatedHomeDir, "cache");
   }
   return out;
 }
 
-export function runGodotProcess(
+function killProcessTree(pid: number | undefined, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (!pid || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function runGodotProcess(
   executable: string,
   args: string[],
   opts: {
@@ -44,73 +231,136 @@ export function runGodotProcess(
     signal?: AbortSignal;
     timeoutMs?: number;
     onProgress?: (line: string) => void;
+    sandbox?: GodotSandboxPolicy;
+    keepUserAppData?: boolean;
   } = {},
 ): Promise<GodotProcessResult> {
   const startedAt = Date.now();
   const timeoutMs = opts.timeoutMs ?? 120_000;
-  return new Promise((resolve, reject) => {
-    if (opts.signal?.aborted) {
-      const err = new Error("Godot command cancelled before start");
-      err.name = "AbortError";
-      reject(err);
-      return;
+  let ephemeralTmpDir: string | null = null;
+  let ephemeralHomeDir: string | null = null;
+
+  if (opts.sandbox) {
+    ephemeralTmpDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-tmp-"));
+    if (!opts.keepUserAppData) {
+      ephemeralHomeDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-home-"));
     }
-    const child = spawn(executable, args, {
-      cwd: opts.cwd,
-      env: buildCleanGodotEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    let output = "";
-    let timedOut = false;
-    const append = (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      output = (output + text).slice(-MAX_GODOT_OUTPUT_CHARS);
-      const last = text.trim().split(/\r?\n/).pop();
-      if (last) opts.onProgress?.(last);
-    };
-    child.stdout.on("data", append);
-    child.stderr.on("data", append);
+  }
 
-    const stop = () => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
+  try {
+    let spawnBin = executable;
+    let spawnArgs = args;
+    const writableDirs: string[] = [];
+    if (opts.sandbox) {
+      for (const dir of opts.sandbox.writableDirs) {
+        writableDirs.push(await realpath(dir).catch(() => path.resolve(dir)));
       }
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, timeoutMs);
-    opts.signal?.addEventListener("abort", stop, { once: true });
+      if (ephemeralTmpDir) {
+        writableDirs.push(await realpath(ephemeralTmpDir).catch(() => ephemeralTmpDir!));
+      }
+      if (ephemeralHomeDir) {
+        writableDirs.push(await realpath(ephemeralHomeDir).catch(() => ephemeralHomeDir!));
+        // Expose ONLY the resolved read-only export templates folder inside the isolated ephemeral home
+        // so Godot never touches the user's real ~/Library/Application Support/Godot or %APPDATA%/Godot!
+        if (opts.sandbox.templatesFolder && existsSync(opts.sandbox.templatesFolder)) {
+          const tplReal = await realpath(opts.sandbox.templatesFolder).catch(() => opts.sandbox!.templatesFolder!);
+          const tplBase = path.basename(tplReal);
+          const mountParent =
+            process.platform === "darwin"
+              ? path.join(ephemeralHomeDir, "Library", "Application Support", "Godot", "export_templates")
+              : process.platform === "win32"
+                ? path.join(ephemeralHomeDir, "AppData", "Roaming", "Godot", "export_templates")
+                : path.join(ephemeralHomeDir, "data", "godot", "export_templates");
+          await mkdir(mountParent, { recursive: true });
+          const mountLink = path.join(mountParent, tplBase);
+          await symlink(tplReal, mountLink, process.platform === "win32" ? "junction" : "dir").catch(() => {});
+        }
+      }
+      if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+        const darwinTmp = getDarwinUserTempDir();
+        const writableRegexes: string[] = [];
+        // Godot's core/config/project_settings.cpp writes `tmpproject.binary` (and atomic temp siblings)
+        // to macOS DARWIN_USER_TEMP_DIR during savepack regardless of TMPDIR; allow ONLY that filename prefix!
+        if (darwinTmp) {
+          writableRegexes.push(`^${escapeSbplRegex(darwinTmp)}/tmpproject\\.binary[^/]*$`);
+        }
+        const profile = buildDarwinSandboxProfile(writableDirs, writableRegexes);
+        spawnBin = "/usr/bin/sandbox-exec";
+        spawnArgs = ["-p", profile, executable, ...args];
+      }
+    }
 
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", stop);
-      reject(err);
+    const env = buildIsolatedGodotEnv({
+      ...(ephemeralTmpDir ? { isolatedTempDir: ephemeralTmpDir } : {}),
+      ...(ephemeralHomeDir ? { isolatedHomeDir: ephemeralHomeDir } : {}),
+      keepUserAppData: Boolean(opts.keepUserAppData),
     });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", stop);
+
+    return await new Promise<GodotProcessResult>((resolve, reject) => {
       if (opts.signal?.aborted) {
-        const err = new Error("Godot command cancelled");
+        const err = new Error("Godot command cancelled before start");
         err.name = "AbortError";
         reject(err);
         return;
       }
-      if (timedOut) {
-        reject(new Error(`Godot command timed out after ${timeoutMs}ms`));
-        return;
-      }
-      resolve({
-        exitCode: code ?? 1,
-        output,
-        errors: extractGodotErrors(output),
-        durationMs: Date.now() - startedAt,
+      const useDetachedGroup = process.platform !== "win32";
+      const child = spawn(spawnBin, spawnArgs, {
+        cwd: opts.cwd,
+        env,
+        detached: useDetachedGroup,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      let output = "";
+      let timedOut = false;
+      const append = (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        output = (output + text).slice(-MAX_GODOT_OUTPUT_CHARS);
+        const last = text.trim().split(/\r?\n/).pop();
+        if (last) opts.onProgress?.(last);
+      };
+      child.stdout.on("data", append);
+      child.stderr.on("data", append);
+
+      const stop = () => {
+        killProcessTree(child.pid, "SIGKILL");
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, timeoutMs);
+      opts.signal?.addEventListener("abort", stop, { once: true });
+
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", stop);
+        reject(err);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", stop);
+        if (opts.signal?.aborted) {
+          const err = new Error("Godot command cancelled");
+          err.name = "AbortError";
+          reject(err);
+          return;
+        }
+        if (timedOut) {
+          reject(new Error(`Godot command timed out after ${timeoutMs}ms`));
+          return;
+        }
+        resolve({
+          exitCode: code ?? 1,
+          output,
+          errors: extractGodotErrors(output),
+          durationMs: Date.now() - startedAt,
+        });
       });
     });
-  });
+  } finally {
+    if (ephemeralTmpDir) await rm(ephemeralTmpDir, { recursive: true, force: true }).catch(() => {});
+    if (ephemeralHomeDir) await rm(ephemeralHomeDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function readGodotExecutableVersion(
@@ -120,6 +370,7 @@ export async function readGodotExecutableVersion(
   const res = await runGodotProcess(executable, ["--version"], {
     ...(signal ? { signal } : {}),
     timeoutMs: 15_000,
+    sandbox: { writableDirs: [] },
   });
   return res.output.trim().split(/\r?\n/).pop()?.trim() || null;
 }
@@ -139,17 +390,126 @@ async function assertNoSymlinkSegments(projectDir: string, relPath: string): Pro
   }
 }
 
+async function copyWorkspaceNoSymlinks(src: string, dest: string): Promise<void> {
+  const ignoredTop = new Set([".git", ".pressmake", "node_modules", "build", "dist", "out"]);
+  async function walk(curSrc: string, curDest: string, depth: number): Promise<void> {
+    await mkdir(curDest, { recursive: true });
+    const entries = await readdir(curSrc, { withFileTypes: true });
+    for (const ent of entries) {
+      if (depth === 0 && ignoredTop.has(ent.name.toLowerCase())) continue;
+      const s = path.join(curSrc, ent.name);
+      const d = path.join(curDest, ent.name);
+      const st = await lstat(s);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Symlink forbidden inside Godot project workspace: ${s}`);
+      }
+      if (st.isDirectory()) {
+        await walk(s, d, depth + 1);
+      } else if (st.isFile()) {
+        await copyFile(s, d);
+      }
+    }
+  }
+  await walk(src, dest, 0);
+}
+
+interface PresetSection {
+  header: string;
+  lines: string[];
+}
+
+function parsePresetSections(text: string): PresetSection[] {
+  const sections: PresetSection[] = [];
+  let current: PresetSection | null = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      current = { header: trimmed, lines: [] };
+      sections.push(current);
+      continue;
+    }
+    if (!current) {
+      if (!trimmed) continue;
+      current = { header: "", lines: [] };
+      sections.push(current);
+    }
+    current.lines.push(rawLine);
+  }
+  return sections;
+}
+
+function setKeyInSection(section: PresetSection, key: string, valueLiteral: string): void {
+  const keyRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`);
+  const idx = section.lines.findIndex((line) => keyRe.test(line));
+  const formatted = `${key}=${valueLiteral}`;
+  if (idx >= 0) {
+    section.lines[idx] = formatted;
+  } else {
+    while (section.lines.length > 0 && section.lines[section.lines.length - 1]!.trim() === "") {
+      section.lines.pop();
+    }
+    section.lines.push(formatted);
+  }
+}
+
 /**
  * Ensures `export_presets.cfg` contains a single-threaded (`variant/thread_support=false`)
- * Web preset while preserving any user-defined presets!
+ * Web preset with JSON/image `include_filter` while preserving all user-defined presets!
+ * If a `"Web"` preset ALREADY exists, merges/normalizes its section & `.options` section in place.
  */
 export async function ensureWebExportPreset(projectDir: string): Promise<void> {
   await assertNoSymlinkSegments(projectDir, "export_presets.cfg");
   const filePath = path.join(projectDir, "export_presets.cfg");
   const existing = await readFile(filePath, "utf8").catch(() => "");
-  if (/^name="Web"$/m.test(existing)) return;
+  const sections = parsePresetSections(existing);
 
-  const existingIndices = [...existing.matchAll(/^\[preset\.(\d+)\]$/gm)].map((m) => Number(m[1]));
+  let webIndex: number | null = null;
+  for (const sec of sections) {
+    const m = /^\[preset\.(\d+)\]$/.exec(sec.header);
+    if (!m) continue;
+    const isWeb = sec.lines.some(
+      (l) => /^\s*name\s*=\s*"Web"\s*$/.test(l) || /^\s*platform\s*=\s*"Web"\s*$/.test(l),
+    );
+    if (isWeb) {
+      webIndex = Number(m[1]);
+      break;
+    }
+  }
+
+  if (webIndex !== null) {
+    const mainHeader = `[preset.${webIndex}]`;
+    const optHeader = `[preset.${webIndex}.options]`;
+    const mainSec = sections.find((s) => s.header === mainHeader)!;
+    setKeyInSection(mainSec, "name", `"${WEB_PRESET_NAME}"`);
+    setKeyInSection(mainSec, "platform", '"Web"');
+    setKeyInSection(mainSec, "runnable", "true");
+    setKeyInSection(mainSec, "export_filter", '"all_resources"');
+    setKeyInSection(mainSec, "include_filter", `"${WEB_INCLUDE_FILTER}"`);
+    setKeyInSection(mainSec, "exclude_filter", `"${WEB_EXCLUDE_FILTER}"`);
+
+    let optSec = sections.find((s) => s.header === optHeader);
+    if (!optSec) {
+      optSec = { header: optHeader, lines: [] };
+      const mainIdx = sections.indexOf(mainSec);
+      sections.splice(mainIdx + 1, 0, optSec);
+    }
+    setKeyInSection(optSec, "variant/thread_support", "false");
+
+    const serialized = sections
+      .map((s) => {
+        const body = s.lines.filter((l) => l.trim() !== "").join("\n");
+        return s.header ? `${s.header}\n\n${body}` : body;
+      })
+      .filter(Boolean)
+      .join("\n\n");
+    await writeFile(filePath, `${serialized}\n`, "utf8");
+    return;
+  }
+
+  const existingIndices = sections
+    .map((s) => /^\[preset\.(\d+)\]$/.exec(s.header))
+    .filter((m): m is RegExpExecArray => Boolean(m))
+    .map((m) => Number(m[1]));
   const nextIndex = existingIndices.length > 0 ? Math.max(...existingIndices) + 1 : 0;
   const block = [
     `[preset.${nextIndex}]`,
@@ -158,7 +518,8 @@ export async function ensureWebExportPreset(projectDir: string): Promise<void> {
     'platform="Web"',
     "runnable=true",
     'export_filter="all_resources"',
-    'exclude_filter=".pressmake/*,.godot/*"',
+    `include_filter="${WEB_INCLUDE_FILTER}"`,
+    `exclude_filter="${WEB_EXCLUDE_FILTER}"`,
     'export_path="build/web/index.html"',
     "",
     `[preset.${nextIndex}.options]`,
@@ -171,8 +532,9 @@ export async function ensureWebExportPreset(projectDir: string): Promise<void> {
 }
 
 /**
- * Runs a Godot project headlessly for N frames (default 60) to catch both GDScript parse errors
- * AND `_ready()` / `_process()` runtime errors before full Web export!
+ * Runs a Godot project headlessly for N frames (default 60) inside an isolated ephemeral copy
+ * with OS-level network/write sandboxing and static GDScript safety pre-scan, guaranteeing
+ * `projectDir` is NEVER mutated and candidate scripts cannot touch host secrets or network!
  */
 export async function runGodotHeadless(
   executable: string,
@@ -185,21 +547,40 @@ export async function runGodotHeadless(
     onProgress?: (line: string) => void;
   } = {},
 ): Promise<GodotProcessResult> {
+  const unsafe = await scanGodotScriptsForUnsafeApis(projectDir);
+  if (unsafe.length > 0) {
+    return {
+      exitCode: 1,
+      output: unsafe.map((u) => `ERROR: ${u.file}: ${u.message}`).join("\n"),
+      errors: unsafe.map((u) => `ERROR: ${u.file}: ${u.message}`),
+      durationMs: 0,
+    };
+  }
+
   const frames = Number.isInteger(opts.frames) && (opts.frames ?? 0) > 0 ? opts.frames! : 60;
-  const args = ["--headless", "--path", projectDir, "--quit-after", String(frames)];
-  if (opts.scene?.trim()) args.push(opts.scene.trim());
-  return runGodotProcess(executable, args, {
-    cwd: projectDir,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    timeoutMs: opts.timeoutMs ?? 90_000,
-    ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
-  });
+  const ephemeralDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-headless-"));
+  try {
+    await copyWorkspaceNoSymlinks(projectDir, ephemeralDir);
+    const args = ["--headless", "--path", ephemeralDir, "--quit-after", String(frames)];
+    if (opts.scene?.trim()) args.push(opts.scene.trim());
+    return await runGodotProcess(executable, args, {
+      cwd: ephemeralDir,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      timeoutMs: opts.timeoutMs ?? 90_000,
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+      sandbox: { writableDirs: [ephemeralDir] },
+      keepUserAppData: false,
+    });
+  } finally {
+    await rm(ephemeralDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**
- * Dormant Press Make preview bridge injected alongside Godot's exported `index.html`.
- * Stays 100% inert on itch.io/standalone builds; activates ONLY on local preview (`127.0.0.1` + `?pm_bridge=1`)
- * and forwards whitelisted tuning patches & restart commands to GDScript via `window.__PRESSMAKE_GODOT__`!
+ * Zero-eval dormant Press Make preview & Playtest bridge injected alongside Godot's exported `index.html`.
+ * - GDScript calls fixed `window.__PRESSMAKE_GODOT__` methods via `JavaScriptBridge.get_interface("window")` (NO `eval`!).
+ * - Exposes `window.__PRESSMAKE__` ONLY once GDScript publishes a real snapshot (empty `<canvas>` fails Playtest!).
+ * - Provides lightweight Start / Restart controls so real user/Playtest clicks drive GDScript cleanly.
  */
 export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
 (function(){
@@ -208,21 +589,167 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
   var q = new URLSearchParams(window.location.search);
   var isLocal = host === "127.0.0.1" || host === "[::1]" || host === "localhost";
   var pendingPatch = {};
-  window.__PRESSMAKE_GODOT_PENDING_PATCH__ = function(){ return JSON.stringify(pendingPatch); };
-  window.__PRESSMAKE_GODOT_CLEAR_PATCH__ = function(){ pendingPatch = {}; };
+  var pendingCommand = "";
+  var latestSnapshot = null;
+  var touchMask = 0;
+
+  function focusGameCanvas(){
+    var c = document.getElementById("canvas") || document.querySelector("canvas");
+    if (c && typeof c.focus === "function") {
+      try { c.focus(); } catch(_) {}
+    }
+  }
+
+  function syncOverlayButtons(){
+    var startBtn = document.getElementById("btn-start");
+    var restartBtn = document.getElementById("btn-hud-restart");
+    var touchWrap = document.getElementById("pm-touch-controls");
+    var phase = latestSnapshot && latestSnapshot.phase;
+    if (startBtn) startBtn.hidden = phase !== "menu";
+    if (restartBtn) restartBtn.hidden = !phase || phase === "menu";
+    if (touchWrap) touchWrap.hidden = phase !== "playing";
+  }
+
+  function bindTouchBit(el, bit){
+    var on = function(ev){ if (ev && ev.cancelable) ev.preventDefault(); touchMask |= bit; };
+    var off = function(){ touchMask &= ~bit; };
+    el.addEventListener("pointerdown", on);
+    el.addEventListener("pointerup", off);
+    el.addEventListener("pointercancel", off);
+    el.addEventListener("pointerleave", off);
+    el.addEventListener("touchstart", on, { passive: false });
+    el.addEventListener("touchend", off);
+    el.addEventListener("touchcancel", off);
+  }
+
+  function ensureOverlayControls(){
+    if (!document.body || document.getElementById("btn-start")) return;
+    var startBtn = document.createElement("button");
+    startBtn.id = "btn-start";
+    startBtn.type = "button";
+    startBtn.textContent = "开始试玩";
+    startBtn.hidden = true;
+    startBtn.style.cssText = "position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:20;padding:12px 24px;border-radius:10px;border:none;background:#f0ac00;color:#14151a;font-weight:700;cursor:pointer;";
+    startBtn.addEventListener("click", function(){ pendingCommand = "start"; focusGameCanvas(); });
+
+    var restartBtn = document.createElement("button");
+    restartBtn.id = "btn-hud-restart";
+    restartBtn.type = "button";
+    restartBtn.textContent = "↻";
+    restartBtn.hidden = true;
+    restartBtn.style.cssText = "position:fixed;right:16px;top:16px;z-index:20;padding:8px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.25);background:rgba(15,23,42,0.75);color:#fff;cursor:pointer;";
+    restartBtn.addEventListener("click", function(){
+      var seed = latestSnapshot && typeof latestSnapshot.seed === "number" ? latestSnapshot.seed : 42;
+      pendingCommand = "restart:" + String(seed);
+      focusGameCanvas();
+    });
+
+    var touchWrap = document.createElement("div");
+    touchWrap.id = "pm-touch-controls";
+    touchWrap.hidden = true;
+    touchWrap.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:20;display:flex;justify-content:space-between;pointer-events:none;";
+
+    var leftGroup = document.createElement("div");
+    leftGroup.style.cssText = "display:flex;gap:10px;pointer-events:auto;";
+    var btnLeft = document.createElement("button");
+    btnLeft.id = "touch-left";
+    btnLeft.type = "button";
+    btnLeft.textContent = "◀";
+    btnLeft.style.cssText = "width:52px;height:52px;border-radius:12px;border:1px solid rgba(255,255,255,0.25);background:rgba(15,23,42,0.7);color:#fff;font-size:18px;touch-action:none;";
+    bindTouchBit(btnLeft, 1);
+
+    var btnRight = document.createElement("button");
+    btnRight.id = "touch-right";
+    btnRight.type = "button";
+    btnRight.textContent = "▶";
+    btnRight.style.cssText = "width:52px;height:52px;border-radius:12px;border:1px solid rgba(255,255,255,0.25);background:rgba(15,23,42,0.7);color:#fff;font-size:18px;touch-action:none;";
+    bindTouchBit(btnRight, 2);
+    leftGroup.appendChild(btnLeft);
+    leftGroup.appendChild(btnRight);
+
+    var btnBoost = document.createElement("button");
+    btnBoost.id = "touch-boost";
+    btnBoost.type = "button";
+    btnBoost.textContent = "▲";
+    btnBoost.style.cssText = "width:58px;height:52px;border-radius:12px;border:none;background:#f0ac00;color:#14151a;font-weight:700;font-size:18px;pointer-events:auto;touch-action:none;";
+    bindTouchBit(btnBoost, 4);
+
+    touchWrap.appendChild(leftGroup);
+    touchWrap.appendChild(btnBoost);
+
+    document.body.appendChild(startBtn);
+    document.body.appendChild(restartBtn);
+    document.body.appendChild(touchWrap);
+    syncOverlayButtons();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", ensureOverlayControls);
+  } else {
+    ensureOverlayControls();
+  }
+
+  window.__PRESSMAKE_GODOT__ = {
+    getInitialSeedStr: function(){
+      var s = q.get("seed");
+      return s !== null ? String(s) : "";
+    },
+    getTouchMask: function(){
+      return touchMask;
+    },
+    publishSnapshot: function(jsonStr){
+      try {
+        var parsed = typeof jsonStr === "string" ? JSON.parse(jsonStr) : jsonStr;
+        if (parsed && typeof parsed === "object") {
+          latestSnapshot = parsed;
+          syncOverlayButtons();
+        }
+      } catch(_) {}
+    },
+    consumePendingPatch: function(){
+      var keys = Object.keys(pendingPatch);
+      if (keys.length === 0) return "";
+      var out = JSON.stringify(pendingPatch);
+      pendingPatch = {};
+      return out;
+    },
+    consumePendingCommand: function(){
+      var cmd = pendingCommand;
+      pendingCommand = "";
+      return cmd;
+    }
+  };
+
+  window.__PRESSMAKE__ = {
+    schemaVersion: 1,
+    getSnapshot: function(){
+      return latestSnapshot;
+    },
+    reset: function(seed){
+      var s = typeof seed === "number" ? seed : (latestSnapshot && typeof latestSnapshot.seed === "number" ? latestSnapshot.seed : 42);
+      pendingCommand = "restart:" + String(s);
+      focusGameCanvas();
+    },
+    applyConfigPatch: function(patch){
+      if (patch && typeof patch === "object") {
+        Object.assign(pendingPatch, patch);
+      }
+    }
+  };
+
   if (!window.parent || window.parent === window || !isLocal || q.get("pm_bridge") !== "1") return;
   var TRUSTED = "pressmake://workbench";
   var port = null, meta = null, timer = null;
   function pushProj(){
     if (!port) return;
-    var snap = window.__PRESSMAKE__ && typeof window.__PRESSMAKE__.getSnapshot === "function" ? window.__PRESSMAKE__.getSnapshot() : null;
+    var snap = latestSnapshot;
     port.postMessage({
       type: "pm:bridge:projection",
       protocolVersion: 1,
-      phase: (snap && snap.phase) || "playing",
+      phase: (snap && snap.phase) || "menu",
       tick: (snap && snap.tick) || 0,
       seed: (snap && snap.seed) || 42,
-      sceneId: (snap && snap.sceneId) || "main",
+      sceneId: (snap && snap.sceneId) || "lantern-main",
       tuningValues: Object.assign({}, pendingPatch),
       objects: (snap && snap.objects) || []
     });
@@ -238,15 +765,10 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
       if (!msg || msg.protocolVersion !== 1) return;
       if (msg.type === "pm:bridge:tune" && msg.patch && typeof msg.patch === "object") {
         Object.assign(pendingPatch, msg.patch);
-        if (window.__PRESSMAKE__ && typeof window.__PRESSMAKE__.applyConfigPatch === "function") {
-          try { window.__PRESSMAKE__.applyConfigPatch(msg.patch); } catch(_) {}
-        }
         port.postMessage({ type: "pm:bridge:tune_ack", protocolVersion: 1, requestId: msg.requestId, applied: msg.patch, values: Object.assign({}, pendingPatch) });
         pushProj();
       } else if (msg.type === "pm:bridge:restart") {
-        if (window.__PRESSMAKE__ && typeof window.__PRESSMAKE__.reset === "function") {
-          try { window.__PRESSMAKE__.reset(msg.seed); } catch(_) {}
-        }
+        window.__PRESSMAKE__.reset(msg.seed);
         pushProj();
       } else if (msg.type === "pm:bridge:teardown") {
         if (timer) clearInterval(timer);
@@ -256,7 +778,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
       }
     };
     port.start();
-    port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, sceneId: "main", seed: 42, phase: "playing" });
+    port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, sceneId: "lantern-main", seed: 42, phase: (latestSnapshot && latestSnapshot.phase) || "menu" });
     pushProj();
     timer = setInterval(pushProj, 160);
   });
@@ -273,9 +795,11 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
 const exportQueues = new Map<string, Promise<unknown>>();
 
 /**
- * Serialized Godot 4.3+ single-threaded Web export (`--import` -> `--export-release "Web"`),
- * writing `pm-godot-bridge.js` into `outDir` so the exported game connects cleanly to Press Make's
- * live tuning sliders and automated Playtest gate while remaining 100% standalone for itch.io ZIP!
+ * Serialized Godot 4.3+ single-threaded Web export (`--import` -> `--export-release "Web"`):
+ * - Runs inside an ephemeral copy of `projectDir` so `projectDir` (`stagingWorkspace`) is NEVER
+ *   mutated by Godot's `.import` / `.uid` / `.godot` side-effects!
+ * - Enforces static GDScript safety scan + OS-level network/write sandbox!
+ * - Injects zero-eval `pm-godot-bridge.js` next to `index.html`.
  */
 export async function exportGodotWeb(
   executable: string,
@@ -285,6 +809,7 @@ export async function exportGodotWeb(
     signal?: AbortSignal;
     timeoutMs?: number;
     onProgress?: (line: string) => void;
+    templatesFolder?: string;
   } = {},
 ): Promise<GodotProcessResult> {
   const key = path.resolve(projectDir);
@@ -293,46 +818,73 @@ export async function exportGodotWeb(
     .catch(() => {})
     .then(async () => {
       opts.signal?.throwIfAborted();
-      await ensureWebExportPreset(projectDir);
-      await rm(outDir, { recursive: true, force: true });
-      await mkdir(outDir, { recursive: true });
-
-      opts.onProgress?.("Importing Godot project resources...");
-      await runGodotProcess(executable, ["--headless", "--path", projectDir, "--import"], {
-        cwd: projectDir,
-        ...(opts.signal ? { signal: opts.signal } : {}),
-        timeoutMs: Math.min(opts.timeoutMs ?? 300_000, 300_000),
-        ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
-      });
-
-      opts.onProgress?.("Exporting Godot single-threaded Web build...");
-      const outHtml = path.join(outDir, "index.html");
-      const res = await runGodotProcess(
-        executable,
-        ["--headless", "--path", projectDir, "--export-release", WEB_PRESET_NAME, outHtml],
-        {
-          cwd: projectDir,
-          ...(opts.signal ? { signal: opts.signal } : {}),
-          timeoutMs: opts.timeoutMs ?? 480_000,
-          ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
-        },
-      );
-      if (res.exitCode !== 0) {
+      const unsafe = await scanGodotScriptsForUnsafeApis(projectDir);
+      if (unsafe.length > 0) {
         throw new Error(
-          `Godot Web export failed (exit ${res.exitCode}):\n${res.errors.join("\n") || res.output.slice(-3000)}`,
+          `Blocked unsafe GDScript API before Godot export:\n${unsafe.map((u) => `- ${u.file}: ${u.message}`).join("\n")}`,
         );
       }
 
-      // Inject dormant Press Make bridge script next to Godot's exported index.html
-      await writeFile(path.join(outDir, "pm-godot-bridge.js"), `${PRESSMAKE_GODOT_WEB_BRIDGE_JS}\n`, "utf8");
-      const html = await readFile(outHtml, "utf8");
-      if (!html.includes("pm-godot-bridge.js")) {
-        const injected = html.includes("</head>")
-          ? html.replace("</head>", '  <script src="./pm-godot-bridge.js"></script>\n</head>')
-          : `${html}\n<script src="./pm-godot-bridge.js"></script>\n`;
-        await writeFile(outHtml, injected, "utf8");
+      await rm(outDir, { recursive: true, force: true });
+      await mkdir(outDir, { recursive: true });
+
+      const buildWorkDir = await mkdtemp(path.join(os.tmpdir(), `pm-godot-build-${randomUUID().slice(0, 8)}-`));
+      try {
+        await copyWorkspaceNoSymlinks(projectDir, buildWorkDir);
+        await ensureWebExportPreset(buildWorkDir);
+
+        opts.onProgress?.("Importing Godot project resources...");
+        await runGodotProcess(executable, ["--headless", "--path", buildWorkDir, "--import"], {
+          cwd: buildWorkDir,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+          timeoutMs: Math.min(opts.timeoutMs ?? 300_000, 300_000),
+          ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+          sandbox: {
+            writableDirs: [buildWorkDir, outDir],
+            ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
+          },
+          keepUserAppData: false,
+        });
+
+        opts.onProgress?.("Exporting Godot single-threaded Web build...");
+        const outHtml = path.join(outDir, "index.html");
+        const res = await runGodotProcess(
+          executable,
+          ["--headless", "--path", buildWorkDir, "--export-release", WEB_PRESET_NAME, outHtml],
+          {
+            cwd: buildWorkDir,
+            ...(opts.signal ? { signal: opts.signal } : {}),
+            timeoutMs: opts.timeoutMs ?? 480_000,
+            ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+            sandbox: {
+              writableDirs: [buildWorkDir, outDir],
+              ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
+            },
+            keepUserAppData: false,
+          },
+        );
+        const packError = res.errors.find((e) =>
+          /Couldn't save project\.binary|Can't open file from path .*tmpproject\.binary/i.test(e),
+        );
+        if (res.exitCode !== 0 || packError) {
+          throw new Error(
+            `Godot Web export failed (exit ${res.exitCode}):\n${res.errors.join("\n") || res.output.slice(-3000)}`,
+          );
+        }
+
+        // Inject zero-eval dormant Press Make bridge script next to Godot's exported index.html
+        await writeFile(path.join(outDir, "pm-godot-bridge.js"), `${PRESSMAKE_GODOT_WEB_BRIDGE_JS}\n`, "utf8");
+        const html = await readFile(outHtml, "utf8");
+        if (!html.includes("pm-godot-bridge.js")) {
+          const injected = html.includes("</head>")
+            ? html.replace("</head>", '  <script src="./pm-godot-bridge.js"></script>\n</head>')
+            : `${html}\n<script src="./pm-godot-bridge.js"></script>\n`;
+          await writeFile(outHtml, injected, "utf8");
+        }
+        return res;
+      } finally {
+        await rm(buildWorkDir, { recursive: true, force: true }).catch(() => {});
       }
-      return res;
     });
 
   exportQueues.set(key, task);
@@ -351,9 +903,21 @@ export async function launchGodotEditor(
 ): Promise<GodotEditorHandle> {
   const child = spawn(executable, ["--path", projectDir, "--editor"], {
     cwd: projectDir,
-    env: buildCleanGodotEnv(),
+    env: buildIsolatedGodotEnv({ keepUserAppData: true }),
+    detached: process.platform !== "win32",
     stdio: "ignore",
     windowsHide: false,
+  });
+  let exited = false;
+  const exitPromise = new Promise<void>((resolve) => {
+    child.once("close", () => {
+      exited = true;
+      resolve();
+    });
+    child.once("exit", () => {
+      exited = true;
+      resolve();
+    });
   });
   await new Promise<void>((resolve, reject) => {
     child.once("spawn", () => resolve());
@@ -361,13 +925,29 @@ export async function launchGodotEditor(
   });
   return {
     pid: child.pid,
-    stop: () => {
-      if (child.exitCode === null) {
-        try {
-          child.kill();
-        } catch {
-          // ignore
+    stop: async () => {
+      if (exited) return;
+      try {
+        if (process.platform === "win32") {
+          killProcessTree(child.pid, "SIGTERM");
+        } else if (child.pid) {
+          process.kill(-child.pid, "SIGTERM");
+        } else {
+          child.kill("SIGTERM");
         }
+      } catch {
+        // ignore
+      }
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((r) => setTimeout(r, 2500)),
+      ]);
+      if (!exited) {
+        killProcessTree(child.pid, "SIGKILL");
+        await Promise.race([
+          exitPromise,
+          new Promise<void>((r) => setTimeout(r, 1500)),
+        ]);
       }
     },
   };

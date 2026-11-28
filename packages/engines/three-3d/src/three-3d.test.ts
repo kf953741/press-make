@@ -56,5 +56,23 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const badPkg = await engine.validate(ws, { timeoutMs: 15_000 });
     expect(badPkg.ok).toBe(false);
     expect(badPkg.issues.some((i) => /Disallowed package import/i.test(i.message))).toBe(true);
+
+    // P1-4c: `three/addons/*` internal subpath imports MUST resolve and build cleanly!
+    await writeFile(
+      mainPath,
+      `import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";\nvoid GLTFLoader;\n${origMain}`,
+      "utf8",
+    );
+    const okAddon = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(okAddon.ok, JSON.stringify(okAddon.issues)).toBe(true);
+    const out3 = path.join(root, "out-addon");
+    const builtAddon = await engine.build(ws, out3, { timeoutMs: 30_000 });
+    expect(builtAddon.manifest.files.some((f) => f.path === "assets/main.js")).toBe(true);
+
+    // P1-4b: Three.js r174 WebGL2-only check & clean fresh-canvas 2D fallback (never poisons canvas with WebGL1)
+    const sceneSrc = await readFile(path.join(ws, "src", "game", "threeScene.ts"), "utf8");
+    expect(sceneSrc).toContain('getContext("webgl2"');
+    expect(sceneSrc).not.toContain('getContext("webgl"');
+    expect(sceneSrc).toContain('document.createElement("canvas")');
   });
 });

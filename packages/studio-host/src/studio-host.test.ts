@@ -1700,4 +1700,73 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
     }
   }, 45_000);
+
+  it("M3 Round 2 regressions: pruneProjectCache preserves v1 Playtest frames (P1-1), renameProject is atomic on project.json failure (P1-3), and setGodotPath refreshes live Godot session (P1-6)", async () => {
+    const projectDir = path.join(tmpRoot, "m3-r2-host-frames");
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "Frame Keeper",
+        engineId: "three-3d",
+        skeletonId: "skyward-drift",
+        autoBootstrapV1: false,
+      });
+      const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(base);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const evBefore = await host.getRevisionEvidence({ ...base, revision: 1 });
+      expect(evBefore.evidence.contactSheetPaths.length).toBeGreaterThan(0);
+
+      // P1-1: Pruning cache with minAgeMs=0 MUST preserve ALL v1 Playtest screenshot frames!
+      await host.pruneProjectCache({ ...base, keepRecentArtifacts: 1, minAgeMs: 0 });
+      for (const framePath of evBefore.evidence.contactSheetPaths) {
+        expect((await readFile(framePath)).byteLength).toBeGreaterThan(0);
+      }
+
+      // P1-3: If `.pressmake/project.json` cannot be overwritten, renameProject MUST reject cleanly
+      //       WITHOUT committing the new name to SQLite or in-memory state!
+      const projJsonPath = path.join(projectDir, ".pressmake", "project.json");
+      const origProjJson = await readFile(projJsonPath, "utf8");
+      await rm(projJsonPath, { force: true });
+      await mkdir(projJsonPath, { recursive: true });
+      await writeFile(path.join(projJsonPath, "blocker.txt"), "x", "utf8");
+      try {
+        await expect(
+          host.renameProject({ ...base, name: "Should Not Commit" }),
+        ).rejects.toThrow();
+        const afterFailed = await host.getProjectState();
+        expect(afterFailed.project.name).toBe("Frame Keeper");
+      } finally {
+        await rm(projJsonPath, { recursive: true, force: true });
+        await writeFile(projJsonPath, origProjJson, "utf8");
+      }
+    } finally {
+      await host.closeProject();
+    }
+
+    // P1-6: setGodotPath refreshes the currently open Godot project's adapter immediately without reopen!
+    const godotDir = path.join(tmpRoot, "m3-r2-godot-live-path");
+    try {
+      await host.createProject({
+        targetDir: godotDir,
+        name: "Live Godot Refresh",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+        autoBootstrapV1: false,
+      });
+      const fakeBin = path.join(tmpRoot, "custom-godot-bin");
+      const fakeTpl = path.join(tmpRoot, "custom-godot-tpl");
+      const prevEngine = (host as unknown as { activeProject: { engine: unknown } }).activeProject.engine;
+      host.setGodotPath(fakeBin, fakeTpl);
+      const nextEngine = (host as unknown as { activeProject: { engine: { detectEnvironment: () => Promise<{ details?: string }> } } }).activeProject.engine;
+      expect(nextEngine).not.toBe(prevEngine);
+      const activeEnv = await nextEngine.detectEnvironment();
+      expect(activeEnv.details).toBeTruthy();
+    } finally {
+      await host.closeProject();
+    }
+  }, 45_000);
 });

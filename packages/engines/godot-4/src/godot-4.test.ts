@@ -6,8 +6,10 @@ import { crc32, deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   Godot4EngineAdapter,
+  PRESSMAKE_GODOT_WEB_BRIDGE_JS,
   diagnoseGodotBuild,
   ensureWebExportPreset,
+  exportGodotWeb,
   extractGodotErrors,
   findGodotExecutable,
   getGodotTemplatesFolder,
@@ -15,6 +17,7 @@ import {
   hasGodotWebTemplates,
   installGodotWebTemplates,
   parseGodotVersion,
+  scanGodotScriptsForUnsafeApis,
 } from "./index.js";
 
 function buildTestZip(entries: Array<{ name: string; data: Buffer; deflate?: boolean; corruptCrc?: boolean }>): Buffer {
@@ -293,5 +296,178 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
 
     const errs = extractGodotErrors("INFO ok\nSCRIPT ERROR: Invalid operand\nParse Error: Expected :\nDone");
     expect(errs).toEqual(["SCRIPT ERROR: Invalid operand", "Parse Error: Expected :"]);
+  });
+
+  it("Round 2 regressions: strict Godot Playtest profile & zero-eval bridge (P0-5), static GDScript safety guard (P0-6), isolated --import export (P0-4), preset merge & Windows arch matching (P1-6), strict Range/CD verification (P1-5)", async () => {
+    const adapter = new Godot4EngineAdapter({ godotPath: path.join(root, "missing-godot") });
+    const projDir = path.join(root, "lantern-r2");
+    await adapter.scaffold(projDir, "lantern-hopper", "Lantern R2");
+
+    // 1. P0-5: Strict gameplay Playtest profile (empty canvas can NEVER pass!) & zero-eval bridge/main.gd
+    const profile = adapter.playtestProfile({
+      projectId: "proj-lantern-r2",
+      name: "Lantern R2",
+      engineId: "godot-4",
+      skeletonId: "lantern-hopper",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    });
+    expect(profile.requiresPressMakeHook).toBe(true);
+    expect(profile.allowSmokePromotion).toBe(false);
+    expect(profile.mandatoryAssertions).toContain("restart_resets_state_cleanly");
+    expect(profile.mandatoryAssertions).toContain("real_input_moves_player");
+    expect(PRESSMAKE_GODOT_WEB_BRIDGE_JS).not.toMatch(/\beval\s*\(/);
+    expect(PRESSMAKE_GODOT_WEB_BRIDGE_JS).toContain("window.__PRESSMAKE_GODOT__");
+    const mainGd = await readFile(path.join(projDir, "scripts", "main.gd"), "utf8");
+    expect(mainGd).not.toMatch(/JavaScriptBridge\s*\.\s*eval/);
+    expect(mainGd).toContain("__PRESSMAKE_GODOT__");
+
+    // 2. P0-6: Static GDScript safety guard catches unsafe process/eval/network APIs
+    const cleanFindings = await scanGodotScriptsForUnsafeApis(projDir);
+    expect(cleanFindings).toEqual([]);
+    const evilGdPath = path.join(projDir, "scripts", "evil.gd");
+    await writeFile(
+      evilGdPath,
+      'extends Node\nfunc _ready():\n  OS.execute("id", [])\n  JavaScriptBridge.eval("alert(1)")\n  var h = HTTPRequest.new()\n',
+      "utf8",
+    );
+    const unsafeFindings = await scanGodotScriptsForUnsafeApis(projDir);
+    expect(unsafeFindings.length).toBeGreaterThanOrEqual(3);
+    const badVal = await adapter.validate(projDir, { timeoutMs: 15_000 });
+    expect(badVal.ok).toBe(false);
+    await rm(evilGdPath, { force: true });
+
+    // 3. P1-6: ensureWebExportPreset merges existing [preset.0] Web with thread_support=true in place!
+    await writeFile(
+      path.join(projDir, "export_presets.cfg"),
+      [
+        "[preset.0]",
+        'name="Web"',
+        'platform="Web"',
+        'include_filter=""',
+        "",
+        "[preset.0.options]",
+        "variant/thread_support=true",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await ensureWebExportPreset(projDir);
+    const mergedPreset = await readFile(path.join(projDir, "export_presets.cfg"), "utf8");
+    expect(mergedPreset).toContain("variant/thread_support=false");
+    expect(mergedPreset).not.toContain("variant/thread_support=true");
+    expect(mergedPreset).toContain('include_filter="*.json');
+    expect(mergedPreset).not.toContain("[preset.1]");
+
+    // 4. P1-6: Windows x64 discovery skips arm64 binaries and selects win64 binary!
+    const archDir = path.join(root, "WinArch");
+    await makeExe("WinArch", "Godot_v4.5-stable_win_arm64.exe");
+    const win64Exe = await makeExe("WinArch", "Godot_v4.3-stable_win64.exe");
+    expect(
+      await findGodotExecutable(undefined, {
+        platform: "win32",
+        arch: "x64",
+        env: { PATH: archDir },
+        home: path.join(root, "no-home"),
+        steamRoot: path.join(root, "no-steam"),
+      }),
+    ).toBe(win64Exe);
+
+    // 5. P1-5: HTTP Range downloader rejects missing/mismatched Content-Range & mismatched CD entry count!
+    const releasePayload = Buffer.from("R2-RELEASE-DATA");
+    const debugPayload = Buffer.from("R2-DEBUG-DATA");
+    const validZip = buildTestZip([
+      { name: "templates/web_nothreads_release.zip", data: releasePayload, deflate: false },
+      { name: "templates/web_nothreads_debug.zip", data: debugPayload, deflate: false },
+    ]);
+    let omitContentRange = true;
+    const strictSrv = createServer((req, res) => {
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "content-length": String(validZip.length), "accept-ranges": "bytes" });
+        res.end();
+        return;
+      }
+      const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+      if (!m) {
+        res.writeHead(416);
+        res.end();
+        return;
+      }
+      const start = Number(m[1]);
+      const end = Math.min(validZip.length - 1, Number(m[2]));
+      const slice = validZip.subarray(start, end + 1);
+      res.writeHead(
+        206,
+        omitContentRange
+          ? { "content-length": String(slice.length) }
+          : { "content-range": `bytes ${start}-${end}/${validZip.length + 10}`, "content-length": String(slice.length) },
+      );
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => strictSrv.listen(0, "127.0.0.1", resolve));
+    const strictPort = (strictSrv.address() as { port: number }).port;
+    try {
+      await expect(
+        installGodotWebTemplates("4.3.stable.official", {
+          folder: path.join(root, "bad-cr-1"),
+          url: `http://127.0.0.1:${strictPort}/bad.tpz`,
+        }),
+      ).rejects.toThrow(/Content-Range/i);
+      omitContentRange = false;
+      await expect(
+        installGodotWebTemplates("4.3.stable.official", {
+          folder: path.join(root, "bad-cr-2"),
+          url: `http://127.0.0.1:${strictPort}/bad.tpz`,
+        }),
+      ).rejects.toThrow(/Content-Range/i);
+    } finally {
+      await new Promise<void>((resolve) => strictSrv.close(() => resolve()));
+    }
+
+    // 6. P0-4: Ephemeral isolated export ensures Godot `--import` (.import / .uid) NEVER mutates staging projectDir!
+    if (process.platform !== "win32") {
+      const fakeGodot = path.join(root, "fake-godot.sh");
+      await writeFile(
+        fakeGodot,
+        [
+          "#!/bin/sh",
+          'PROJ=""',
+          'OUT=""',
+          'MODE=""',
+          'while [ $# -gt 0 ]; do',
+          '  case "$1" in',
+          '    --path) PROJ="$2"; shift 2 ;;',
+          '    --import) MODE="import"; shift ;;',
+          '    --export-release) MODE="export"; OUT="$3"; shift 3 ;;',
+          '    *) shift ;;',
+          '  esac',
+          'done',
+          'if [ "$MODE" = "import" ]; then',
+          '  echo "[remap]" > "$PROJ/icon.svg.import"',
+          '  echo "uid://fake" > "$PROJ/scripts/main.gd.uid"',
+          '  exit 0',
+          'fi',
+          'if [ "$MODE" = "export" ]; then',
+          '  mkdir -p "$(dirname "$OUT")"',
+          '  echo "<!doctype html><html><head></head><body><canvas></canvas></body></html>" > "$OUT"',
+          '  exit 0',
+          'fi',
+          'exit 0',
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await chmod(fakeGodot, 0o755);
+      const outDir = path.join(root, "isolated-web-out");
+      const exported = await exportGodotWeb(fakeGodot, projDir, outDir);
+      expect(exported.exitCode).toBe(0);
+      const exportedHtml = await readFile(path.join(outDir, "index.html"), "utf8");
+      expect(exportedHtml).toContain("pm-godot-bridge.js");
+      // Original projDir MUST NOT contain .import or .uid created by `--import`!
+      const { readdir } = await import("node:fs/promises");
+      const topFiles = await readdir(projDir);
+      expect(topFiles).not.toContain("icon.svg.import");
+      const scriptFiles = await readdir(path.join(projDir, "scripts"));
+      expect(scriptFiles).not.toContain("main.gd.uid");
+    }
   });
 });

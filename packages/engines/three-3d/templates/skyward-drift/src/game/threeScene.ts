@@ -76,27 +76,36 @@ export class SkywardThreeScene {
   }
 
   private initRenderer(): void {
-    const canvas = document.createElement("canvas");
-    canvas.setAttribute("aria-label", "Skyward Drift 3D canvas");
+    const webglCanvas = document.createElement("canvas");
+    webglCanvas.setAttribute("aria-label", "Skyward Drift 3D canvas");
     this.container.innerHTML = "";
-    this.container.appendChild(canvas);
+    this.container.appendChild(webglCanvas);
 
     try {
-      const gl = canvas.getContext("webgl2", { antialias: true, alpha: false }) ??
-        canvas.getContext("webgl", { antialias: true, alpha: false });
-      if (gl) {
-        this.renderer = new THREE.WebGLRenderer({ canvas, context: gl, antialias: true, powerPreference: "high-performance" });
+      // Three.js r174 strictly requires WebGL2; never bind a WebGL1 context onto a canvas we may fall back on!
+      const gl2 = webglCanvas.getContext("webgl2", { antialias: true, alpha: false });
+      if (gl2) {
+        this.renderer = new THREE.WebGLRenderer({
+          canvas: webglCanvas,
+          context: gl2,
+          antialias: true,
+          powerPreference: "high-performance",
+        });
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
         this.renderer.setClearColor(0x22579a, 1);
         this.usingWebGL = true;
         return;
       }
     } catch {
-      // Fall through to 3D Canvas2D perspective fallback when WebGL is disabled
+      // Fall through to a brand-new 2D canvas so a partial WebGL context never blocks getContext("2d")!
     }
 
-    this.fallbackCanvas = canvas;
-    this.fallbackCtx = canvas.getContext("2d");
+    const fallbackCanvas = document.createElement("canvas");
+    fallbackCanvas.setAttribute("aria-label", "Skyward Drift 3D canvas");
+    this.container.innerHTML = "";
+    this.container.appendChild(fallbackCanvas);
+    this.fallbackCanvas = fallbackCanvas;
+    this.fallbackCtx = fallbackCanvas.getContext("2d");
     this.usingWebGL = false;
   }
 

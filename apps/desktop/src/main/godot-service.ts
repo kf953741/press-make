@@ -34,6 +34,7 @@ export class DesktopGodotService {
   private godotPath: string | undefined;
   private loaded = false;
   private installController: AbortController | null = null;
+  private activeInstallPromise: Promise<void> | null = null;
   private installStatus: GodotTemplateInstallStatus = {
     state: "idle",
     receivedBytes: 0,
@@ -85,15 +86,19 @@ export class DesktopGodotService {
     return { ...this.installStatus };
   }
 
-  cancelInstall(): GodotTemplateInstallStatus {
+  async cancelInstall(): Promise<GodotTemplateInstallStatus> {
     if (this.installController && this.installStatus.state === "running") {
       const ac = this.installController;
+      const pending = this.activeInstallPromise;
       this.installController = null;
       ac.abort();
       this.installStatus = {
         ...this.installStatus,
         state: "cancelled",
       };
+      if (pending) {
+        await pending.catch(() => {});
+      }
     }
     return this.getInstallStatus();
   }
@@ -101,6 +106,9 @@ export class DesktopGodotService {
   async startWebTemplatesInstall(overridePath?: string): Promise<GodotTemplateInstallStatus> {
     if (this.installStatus.state === "running") {
       return this.getInstallStatus();
+    }
+    if (this.activeInstallPromise) {
+      await this.activeInstallPromise.catch(() => {});
     }
     const status = await this.probeStatus(overridePath);
     if (!status.found || !status.version) {
@@ -133,7 +141,7 @@ export class DesktopGodotService {
 
     const targetVersion = status.version;
     const targetFolder = status.templatesFolder;
-    void installGodotWebTemplates(targetVersion, {
+    const task = installGodotWebTemplates(targetVersion, {
       folder: targetFolder,
       signal: ac.signal,
       onProgress: (p) => {
@@ -146,36 +154,48 @@ export class DesktopGodotService {
           ...(p.currentFile ? { currentFile: p.currentFile } : {}),
         };
       },
-    }).then(
-      (res) => {
-        if (this.installController !== ac) return;
-        this.installController = null;
-        this.installStatus = {
-          state: "done",
-          version: targetVersion,
-          receivedBytes: res.totalBytes,
-          totalBytes: res.totalBytes,
-        };
-      },
-      (err) => {
-        if (this.installController !== ac) return;
-        this.installController = null;
-        if (ac.signal.aborted) {
+    })
+      .then(
+        (res) => {
+          if (this.installController !== ac) return;
+          this.installController = null;
+          this.installStatus = {
+            state: "done",
+            version: targetVersion,
+            receivedBytes: res.totalBytes,
+            totalBytes: res.totalBytes,
+          };
+        },
+        (err) => {
+          if (this.installController !== ac) return;
+          this.installController = null;
+          if (ac.signal.aborted) {
+            this.installStatus = {
+              ...this.installStatus,
+              state: "cancelled",
+            };
+            return;
+          }
           this.installStatus = {
             ...this.installStatus,
-            state: "cancelled",
+            state: "failed",
+            error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
           };
-          return;
+        },
+      )
+      .finally(() => {
+        if (this.activeInstallPromise === task) {
+          this.activeInstallPromise = null;
         }
-        this.installStatus = {
-          ...this.installStatus,
-          state: "failed",
-          error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
-        };
-      },
-    );
+      });
+    this.activeInstallPromise = task;
 
     return this.getInstallStatus();
+  }
+
+  private editorKey(projectDir: string): string {
+    const abs = path.resolve(projectDir);
+    return process.platform === "win32" ? abs.toLowerCase() : abs;
   }
 
   async openProjectInEditor(projectDir: string): Promise<{ started: true; executablePath: string; pid?: number }> {
@@ -183,9 +203,12 @@ export class DesktopGodotService {
     if (!status.found || !status.executablePath) {
       throw new Error("未检测到本机 Godot 4，请先安装或指定 Godot 可执行文件路径。");
     }
-    const key = path.resolve(projectDir);
+    const key = this.editorKey(projectDir);
     const prev = this.openEditors.get(key);
-    prev?.stop();
+    if (prev) {
+      this.openEditors.delete(key);
+      await prev.stop();
+    }
     const handle = await launchGodotEditor(status.executablePath, projectDir);
     this.openEditors.set(key, handle);
     return {
@@ -195,22 +218,23 @@ export class DesktopGodotService {
     };
   }
 
-  stopEditorsForProject(projectDir?: string): void {
+  async stopEditorsForProject(projectDir?: string): Promise<void> {
     if (projectDir) {
-      const key = path.resolve(projectDir);
+      const key = this.editorKey(projectDir);
       const h = this.openEditors.get(key);
       if (h) {
-        h.stop();
         this.openEditors.delete(key);
+        await h.stop();
       }
       return;
     }
-    for (const h of this.openEditors.values()) h.stop();
+    const handles = [...this.openEditors.values()];
     this.openEditors.clear();
+    await Promise.allSettled(handles.map((h) => h.stop()));
   }
 
   dispose(): void {
-    this.cancelInstall();
-    this.stopEditorsForProject();
+    void this.cancelInstall();
+    void this.stopEditorsForProject();
   }
 }

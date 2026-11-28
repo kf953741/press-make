@@ -107,6 +107,16 @@ export type AssetCandidateClaimResult =
  * - Crash-recoverable workspace sync generation (`synced_cas_version`, `pending_sync_source_rev`, baseline)
  * - Exclusive atomic media submission & fetch lease claiming (`local_state='fetching'`)
  */
+function isPidAlive(pid: number | null): boolean {
+  if (pid === null || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 export class LocalLedger {
   private readonly db: DatabaseSync;
   readonly dbPath: string;
@@ -437,7 +447,10 @@ export class LocalLedger {
   /**
    * Computes exact CAS retention references for safe cold-pruning & reachability GC:
    * - Preserves ALL committed revision `source_rev`s + baseline + pending sync + active attempts
-   * - Retains built `artifacts` & `evidence` for `preview_rev`, `published_rev`, and the newest `keepRecentArtifacts` revisions
+   * - Retains built `artifacts` & `evidence` (including frame directories under `evidence/<attemptId>/`)
+   *   for `preview_rev`, `published_rev`, and the newest `keepRecentArtifacts` revisions
+   * - For external-toolchain engines (`godot-4`), pins ALL committed artifacts so rollback never depends
+   *   on future local Godot binary or export template changes.
    */
   collectCasRetentionRefs(
     projectId: string,
@@ -455,11 +468,12 @@ export class LocalLedger {
 
     const projRow = this.db
       .prepare(
-        `SELECT preview_rev, published_rev, baseline_source_rev, pending_sync_source_rev
+        `SELECT engine_id, preview_rev, published_rev, baseline_source_rev, pending_sync_source_rev
          FROM projects WHERE project_id = ?`,
       )
       .get(projectId) as
       | {
+          engine_id: string;
           preview_rev: number | null;
           published_rev: number | null;
           baseline_source_rev: string | null;
@@ -470,32 +484,87 @@ export class LocalLedger {
     if (projRow?.baseline_source_rev) protectedSourceRevs.add(projRow.baseline_source_rev);
     if (projRow?.pending_sync_source_rev) protectedSourceRevs.add(projRow.pending_sync_source_rev);
 
-    const revisions = this.listRevisions(projectId);
+    const addEvidenceFrameDirs = (rawEvidenceJson: string | null | undefined, attemptId?: string | null) => {
+      if (attemptId && attemptId.trim()) {
+        keepEvidenceIds.add(attemptId.trim());
+      }
+      if (!rawEvidenceJson) return;
+      try {
+        const parsed = JSON.parse(rawEvidenceJson) as {
+          evidenceId?: string;
+          contactSheetPaths?: string[];
+          tracePath?: string;
+        };
+        if (typeof parsed.evidenceId === "string" && parsed.evidenceId) {
+          keepEvidenceIds.add(parsed.evidenceId);
+        }
+        const allPaths = [
+          ...(Array.isArray(parsed.contactSheetPaths) ? parsed.contactSheetPaths : []),
+          ...(typeof parsed.tracePath === "string" ? [parsed.tracePath] : []),
+        ];
+        for (const p of allPaths) {
+          if (typeof p !== "string" || !p.trim()) continue;
+          const norm = p.replace(/\\/g, "/").trim();
+          const marker = "/.pressmake/cas/evidence/";
+          const idx = norm.indexOf(marker);
+          const rel = idx >= 0 ? norm.slice(idx + marker.length) : norm.replace(/^\/+/, "");
+          const topSegment = rel.split("/")[0];
+          if (topSegment && topSegment !== "." && topSegment !== "..") {
+            keepEvidenceIds.add(topSegment);
+          }
+        }
+      } catch {
+        // ignore unparseable evidence JSON
+      }
+    };
+
+    const revRows = this.db
+      .prepare(
+        `SELECT r.revision, r.source_rev, r.artifact_digest_hex, r.evidence_id,
+                pe.attempt_id AS attempt_id, pe.evidence_json AS evidence_json
+         FROM revisions r
+         LEFT JOIN playtest_evidence pe ON pe.evidence_id = r.evidence_id
+         WHERE r.project_id = ?
+         ORDER BY r.revision DESC`,
+      )
+      .all(projectId) as Array<{
+      revision: number;
+      attempt_id: string | null;
+      source_rev: string;
+      artifact_digest_hex: string;
+      evidence_id: string;
+      evidence_json: string | null;
+    }>;
+    const pinAllArtifacts = projRow?.engine_id === "godot-4";
     const keepLimit = Math.max(1, keepRecentArtifacts);
-    revisions.forEach((rev, idx) => {
-      protectedSourceRevs.add(rev.sourceRev);
+    revRows.forEach((rev, idx) => {
+      protectedSourceRevs.add(rev.source_rev);
       const isPinned =
+        pinAllArtifacts ||
         idx < keepLimit ||
         rev.revision === projRow?.preview_rev ||
         rev.revision === projRow?.published_rev;
       if (isPinned) {
-        keepArtifactDigests.add(rev.artifactDigestHex);
-        keepEvidenceIds.add(rev.evidenceId);
+        keepArtifactDigests.add(rev.artifact_digest_hex);
+        keepEvidenceIds.add(rev.evidence_id);
+        addEvidenceFrameDirs(rev.evidence_json, rev.attempt_id);
       }
     });
 
     const activeAttempts = this.db
       .prepare(
-        `SELECT candidate_source_rev, candidate_digest_hex, evidence_id
+        `SELECT attempt_id, candidate_source_rev, candidate_digest_hex, evidence_id
          FROM attempts
          WHERE project_id = ? AND status IN ('queued','running','building','playtesting')`,
       )
       .all(projectId) as Array<{
+      attempt_id: string;
       candidate_source_rev: string | null;
       candidate_digest_hex: string | null;
       evidence_id: string | null;
     }>;
     for (const att of activeAttempts) {
+      if (att.attempt_id) keepEvidenceIds.add(att.attempt_id);
       if (att.candidate_source_rev) protectedSourceRevs.add(att.candidate_source_rev);
       if (att.candidate_digest_hex) keepArtifactDigests.add(att.candidate_digest_hex);
       if (att.evidence_id) keepEvidenceIds.add(att.evidence_id);
@@ -519,6 +588,71 @@ export class LocalLedger {
       keepEvidenceIds,
       keepCandidateBasenames,
     };
+  }
+
+  /**
+   * Acquires the cross-process exclusive project lease (`projects.active_attempt_id`) for maintenance
+   * operations (CAS GC, cold artifact rebuild, ZIP export) so Worker & CLI processes strictly coordinate
+   * and GC can NEVER prune a revision committed concurrently by another process!
+   */
+  acquireMaintenanceLease(
+    projectId: string,
+    opts?: string | { leaseId?: string; expectedWorkerEpoch?: number },
+  ): { leaseId: string; workerEpoch: number } {
+    const leaseId =
+      typeof opts === "string" ? opts : (opts?.leaseId ?? `maint-${randomUUID()}`);
+    const expectedWorkerEpoch = typeof opts === "object" ? opts.expectedWorkerEpoch : undefined;
+    return this.runTransaction(() => {
+      const sync = this.getProjectSyncState(projectId);
+      if (!sync) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      if (sync.activeAttemptId !== null) {
+        throw new LedgerConflictError(
+          `Project "${projectId}" is busy with active operation "${sync.activeAttemptId}" (pid=${String(sync.activeOwnerPid)})`,
+        );
+      }
+      if (expectedWorkerEpoch !== undefined && sync.workerEpoch !== expectedWorkerEpoch) {
+        throw new LedgerConflictError(
+          `Stale workerEpoch while acquiring maintenance lease: expected ${sync.workerEpoch}, got ${expectedWorkerEpoch}`,
+        );
+      }
+      const now = new Date().toISOString();
+      const res =
+        expectedWorkerEpoch !== undefined
+          ? this.db
+              .prepare(
+                `UPDATE projects
+                 SET active_attempt_id = ?, active_owner_pid = ?, updated_at = ?
+                 WHERE project_id = ? AND active_attempt_id IS NULL AND worker_epoch = ?`,
+              )
+              .run(leaseId, process.pid, now, projectId, expectedWorkerEpoch)
+          : this.db
+              .prepare(
+                `UPDATE projects
+                 SET active_attempt_id = ?, active_owner_pid = ?, updated_at = ?
+                 WHERE project_id = ? AND active_attempt_id IS NULL`,
+              )
+              .run(leaseId, process.pid, now, projectId);
+      if (res.changes !== 1) {
+        throw new LedgerConflictError(`Project "${projectId}" became busy while acquiring maintenance lease`);
+      }
+      return { leaseId, workerEpoch: sync.workerEpoch };
+    });
+  }
+
+  releaseMaintenanceLease(projectId: string, leaseId: string): boolean {
+    return this.runTransaction(() => {
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET active_attempt_id = NULL, active_owner_pid = NULL, updated_at = ?
+           WHERE project_id = ? AND active_attempt_id = ?`,
+        )
+        .run(now, projectId, leaseId);
+      return res.changes === 1;
+    });
   }
 
   /**
@@ -756,8 +890,13 @@ export class LocalLedger {
         throw new Error(`Project not found: ${projectId}`);
       }
       const now = new Date().toISOString();
+      if (sync.activeAttemptId?.startsWith("maint-") && isPidAlive(sync.activeOwnerPid)) {
+        throw new LedgerConflictError(
+          `Project "${projectId}" is busy with active maintenance operation "${sync.activeAttemptId}" (pid=${String(sync.activeOwnerPid)})`,
+        );
+      }
       let reconcileSourceRev: string | null = sync.pendingSyncSourceRev;
-      if (sync.activeAttemptId) {
+      if (sync.activeAttemptId && !sync.activeAttemptId.startsWith("maint-")) {
         this.db
           .prepare(
             `UPDATE attempts

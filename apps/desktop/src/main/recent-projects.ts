@@ -119,17 +119,18 @@ async function measureDedupDirBytes(rootDir: string, maxFiles = 2500): Promise<n
 function readLedgerQuickStats(
   ledgerPath: string,
   projectId: string,
-): { previewRev: number | null; revisionCount: number; updatedAt?: string } {
+): { name?: string; previewRev: number | null; revisionCount: number; updatedAt?: string } {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(ledgerPath, { readOnly: true });
     const proj = db
-      .prepare("SELECT preview_rev, updated_at FROM projects WHERE project_id = ?")
-      .get(projectId) as { preview_rev: number | null; updated_at?: string } | undefined;
+      .prepare("SELECT name, preview_rev, updated_at FROM projects WHERE project_id = ?")
+      .get(projectId) as { name?: string; preview_rev: number | null; updated_at?: string } | undefined;
     const cnt = db
       .prepare("SELECT COUNT(*) AS c FROM revisions WHERE project_id = ?")
       .get(projectId) as { c: number } | undefined;
     return {
+      ...(typeof proj?.name === "string" && proj.name.trim().length > 0 ? { name: proj.name } : {}),
       previewRev: proj?.preview_rev ?? null,
       revisionCount: Number(cnt?.c ?? 0),
       ...(typeof proj?.updated_at === "string" ? { updatedAt: proj.updated_at } : {}),
@@ -190,7 +191,7 @@ async function inspectProjectDir(
     if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") return null;
     const canonicalDir = await realpath(dir);
     const ledgerPath = path.join(canonicalDir, ".pressmake", "ledger.sqlite");
-    let ledgerStats: { previewRev: number | null; revisionCount: number; updatedAt?: string } = {
+    let ledgerStats: { name?: string; previewRev: number | null; revisionCount: number; updatedAt?: string } = {
       previewRev: null,
       revisionCount: 0,
     };
@@ -206,7 +207,7 @@ async function inspectProjectDir(
     ]);
     return {
       projectId: parsed.projectId,
-      name: parsed.name,
+      name: ledgerStats.name ?? parsed.name,
       engineId: parsed.engineId ?? "phaser-2d",
       skeletonId: parsed.skeletonId ?? "sunlit-cove",
       workspaceDir: canonicalDir,

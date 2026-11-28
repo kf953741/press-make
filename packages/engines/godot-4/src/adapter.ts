@@ -27,8 +27,13 @@ import {
   type GodotBuildProblem,
   type ParsedGodotBuild,
 } from "./discovery.js";
-import { exportGodotWeb, readGodotExecutableVersion, runGodotHeadless } from "./runner.js";
-import { getGodotTemplatesFolder, hasGodotWebTemplates } from "./templates.js";
+import {
+  exportGodotWeb,
+  readGodotExecutableVersion,
+  runGodotHeadless,
+  scanGodotScriptsForUnsafeApis,
+} from "./runner.js";
+import { GODOT_WEB_TEMPLATE_FILES, getGodotTemplatesFolder, hasGodotWebTemplates } from "./templates.js";
 
 const RAW_PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PKG_ROOT =
@@ -42,6 +47,8 @@ export interface Godot4EngineOptions {
   templatesDir?: string;
   skillsDir?: string;
   godotPath?: string;
+  /** Optional explicit Godot Web export templates folder resolved by Main (keeps Worker env sandbox minimal). */
+  templatesFolder?: string;
 }
 
 export interface GodotEnvironmentStatus extends EngineEnvironmentStatus {
@@ -64,6 +71,7 @@ const REQUIRED_FILES = [
 export async function probeGodotEnvironment(
   explicitPath?: string | null,
   signal?: AbortSignal,
+  opts?: { templatesFolder?: string },
 ): Promise<GodotEnvironmentStatus> {
   const executablePath = await findGodotExecutable(explicitPath);
   if (!executablePath) {
@@ -91,8 +99,15 @@ export async function probeGodotEnvironment(
   const build = parseGodotVersion(version);
   const problem = diagnoseGodotBuild(build);
   const selfContained = await isSelfContainedGodot(executablePath);
-  const templatesFolder = getGodotTemplatesFolder(version, { executablePath, selfContained });
-  const webTemplatesInstalled = await hasGodotWebTemplates(version, { executablePath, selfContained });
+  const templatesFolder =
+    opts?.templatesFolder?.trim() || getGodotTemplatesFolder(version, { executablePath, selfContained });
+  let webTemplatesInstalled: boolean;
+  if (opts?.templatesFolder?.trim()) {
+    const files = new Set(await readdir(templatesFolder).catch(() => []));
+    webTemplatesInstalled = GODOT_WEB_TEMPLATE_FILES.every((required) => files.has(required));
+  } else {
+    webTemplatesInstalled = await hasGodotWebTemplates(version, { executablePath, selfContained });
+  }
 
   let details = `Godot ${version} 已就绪，单线程 Web 导出模板已安装。`;
   if (problem === "old") {
@@ -125,15 +140,21 @@ export class Godot4EngineAdapter implements EngineAdapter {
   private readonly templatesRoot: string;
   private readonly skillsRoot: string;
   private readonly godotPath: string | undefined;
+  private readonly templatesFolder: string | undefined;
 
   constructor(options?: Godot4EngineOptions) {
     this.templatesRoot = options?.templatesDir ?? DEFAULT_TEMPLATES_DIR;
     this.skillsRoot = options?.skillsDir ?? DEFAULT_SKILLS_DIR;
     this.godotPath = options?.godotPath;
+    this.templatesFolder = options?.templatesFolder;
   }
 
   async detectEnvironment(): Promise<GodotEnvironmentStatus> {
-    return probeGodotEnvironment(this.godotPath);
+    return probeGodotEnvironment(
+      this.godotPath,
+      undefined,
+      this.templatesFolder ? { templatesFolder: this.templatesFolder } : undefined,
+    );
   }
 
   skillsDir(): string {
@@ -227,12 +248,26 @@ export class Godot4EngineAdapter implements EngineAdapter {
       issues,
     );
 
+    const unsafeScripts = await scanGodotScriptsForUnsafeApis(workspaceDir);
+    for (const u of unsafeScripts) {
+      issues.push({
+        severity: "error",
+        code: "GODOT_UNSAFE_API",
+        message: u.message,
+        file: u.file,
+      });
+    }
+
     if (issues.some((i) => i.severity === "error")) {
       return { ok: false, issues, durationMs: Date.now() - start };
     }
 
-    // Run 60-frame headless check via local Godot 4.3+ when installed!
-    const env = await probeGodotEnvironment(this.godotPath, limits.signal);
+    // Run isolated 60-frame headless check via local Godot 4.3+ when installed!
+    const env = await probeGodotEnvironment(
+      this.godotPath,
+      limits.signal,
+      this.templatesFolder ? { templatesFolder: this.templatesFolder } : undefined,
+    );
     if (env.found && env.executablePath && env.problem === null) {
       const canonicalWs = await realpath(workspaceDir);
       const res = await runGodotHeadless(env.executablePath, canonicalWs, {
@@ -260,7 +295,11 @@ export class Godot4EngineAdapter implements EngineAdapter {
 
   async build(stagingDir: string, outDir: string, limits: RunLimits): Promise<BuiltArtifact> {
     const start = Date.now();
-    const env = await probeGodotEnvironment(this.godotPath, limits.signal);
+    const env = await probeGodotEnvironment(
+      this.godotPath,
+      limits.signal,
+      this.templatesFolder ? { templatesFolder: this.templatesFolder } : undefined,
+    );
     if (!env.found || !env.executablePath) {
       throw new Error(
         "未检测到本机 Godot 4：请安装 Godot 4.3+ 标准版或在「设置 → Godot」中指定可执行文件路径。",
@@ -287,6 +326,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
     const exportRes = await exportGodotWeb(env.executablePath, canonicalStaging, outDir, {
       ...(limits.signal ? { signal: limits.signal } : {}),
       timeoutMs: Math.max(limits.timeoutMs, 240_000),
+      ...(env.templatesFolder ? { templatesFolder: env.templatesFolder } : {}),
     });
 
     const relFiles = await listRelativeFilesNoSymlinks(outDir);
@@ -332,11 +372,18 @@ export class Godot4EngineAdapter implements EngineAdapter {
       ],
       bootTimeoutMs: 25_000,
       requiresWebGL: false,
-      requiresPressMakeHook: false,
-      allowSmokePromotion: true,
-      mandatoryAssertions: ["boot_no_errors", "no_horizontal_overflow"],
+      requiresPressMakeHook: true,
+      allowSmokePromotion: false,
+      mandatoryAssertions: [
+        "boot_no_errors",
+        "seed_and_scene_bound",
+        "start_transitions_to_playing",
+        "real_input_moves_player",
+        "restart_resets_state_cleanly",
+        "no_horizontal_overflow",
+      ],
       defaultSeed: 42,
-      defaultSceneId: "main",
+      defaultSceneId: "lantern-main",
     };
   }
 }
@@ -390,12 +437,18 @@ async function copyRecursiveNoSymlinks(src: string, dest: string): Promise<void>
   }
 }
 
+const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
+
 async function assertNoSymlinkAncestors(targetPath: string): Promise<void> {
   let cur = path.resolve(targetPath);
   while (true) {
     try {
       const st = await lstat(cur);
-      if (st.isSymbolicLink()) throw new Error(`Symlink ancestor forbidden: ${cur}`);
+      if (st.isSymbolicLink()) {
+        if (!(process.platform === "darwin" && DARWIN_SYSTEM_ROOT_LINKS.has(cur))) {
+          throw new Error(`Symlink ancestor forbidden: ${cur}`);
+        }
+      }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
