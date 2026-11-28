@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { chromium } from "playwright-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   evaluatePromotionGate,
@@ -9,6 +10,7 @@ import {
   type PlaytestProfile,
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import { resolveChromiumBinary } from "./browser.js";
 import {
   PlaywrightPlaytestRunner,
   startSealedArtifactServer,
@@ -281,6 +283,50 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
 
   afterEach(async () => {
     await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("runs the desktop preview guard before game script despite comments, doctype, and decoy text", async () => {
+    const guard = '<script src="/__pm_preview_guard.js"></script>';
+    const check = '<script>window.guardRan = Object.getOwnPropertyDescriptor(window, "RTCPeerConnection")?.configurable === false;</script>';
+    const fixtures = [
+      {
+        before: "<!-- <head> --><html><head>",
+        after: `${check}</head><body>OK</body></html>`,
+      },
+      {
+        before: '<!-- <head> --><!DOCTYPE html><!-- <head> --><HTML data-note="<head>"><HEAD data-note=">">',
+        after: `${check}</HEAD><body>decoy /__pm_preview_guard.js</body></HTML>`,
+      },
+      {
+        before: "",
+        after: `<!doctype html><!-- <head> --><html><body>${check}decoy /__pm_preview_guard.js</body></html>`,
+      },
+    ];
+    const { executablePath } = await resolveChromiumBinary();
+    const browser = await chromium.launch({
+      headless: true,
+      chromiumSandbox: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
+    try {
+      const page = await browser.newPage();
+      for (const [i, { before, after }] of fixtures.entries()) {
+        const artifact = await buildArtifactFromHtml(path.join(tmpRoot, `guard-${i}`), before + after);
+        const server = await startSealedArtifactServer(artifact, {
+          mode: "desktop-preview",
+          frameAncestorsOrigin: "pressmake://workbench",
+        });
+        try {
+          const response = await page.goto(`${server.baseUrl}/`);
+          expect(await response?.text()).toBe(before + guard + after);
+          expect(await page.evaluate("window.guardRan")).toBe(true);
+        } finally {
+          await server.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
   });
 
   it("passes dual-viewport same-tick differential + native touch + seed=0 and writes PNG frames", async () => {

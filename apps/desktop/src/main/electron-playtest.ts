@@ -120,6 +120,8 @@ function isAllowedEgressUrl(rawUrl: string, allowedOrigin: string): boolean {
 export class ElectronPlaytestRunner implements PlaytestExecutor {
   readonly suiteVersion = "1.0.0";
 
+  constructor(private readonly options: { forceCanvas2d?: boolean } = {}) {}
+
   async run(params: {
     artifact: BuiltArtifact;
     profile: PlaytestProfile;
@@ -307,10 +309,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       callback({ cancel: false });
     });
 
-    const disableWebglForCi =
-      process.platform === "win32" &&
-      process.env.CI === "true" &&
-      !params.profile.requiresWebGL;
+    const disableWebgl = !params.profile.requiresWebGL &&
+      (this.options.forceCanvas2d || (process.platform === "win32" && process.env.CI === "true"));
 
     const win = new BrowserWindow({
       show: false,
@@ -328,7 +328,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           useSharedTexture: false,
           deviceScaleFactor: 1,
         },
-        webgl: !disableWebglForCi,
+        webgl: !disableWebgl,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,

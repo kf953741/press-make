@@ -34,7 +34,7 @@ import { StudioWorkerBridge } from "./worker-bridge.js";
 const APP_USER_MODEL_ID = "com.pressmake.desktop";
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
 const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
-const FORCE_CANVAS2D = process.env.PRESSMAKE_FORCE_CANVAS2D === "1";
+const FORCE_CANVAS2D = IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && process.env.PRESSMAKE_FORCE_CANVAS2D === "1";
 
 if (IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
   const reportFatalSmokeError = (label: string, err: unknown) => {
@@ -57,14 +57,6 @@ if (IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
   process.on("unhandledRejection", (err) => reportFatalSmokeError("unhandledRejection", err));
   app.commandLine.appendSwitch("mute-audio");
   app.commandLine.appendSwitch("disable-audio-output");
-  // Keep hardware compositor active (do NOT call `app.disableHardwareAcceleration()`, which
-  // forces Electron 45 Windows onto a broken software OSR path that rejects `CreateFrameSink`!).
-  // Disable WebGL ONLY when explicitly requested (`--force-canvas2d`) so CI exercises BOTH the
-  // default GPU/WebGL-enabled path (`--gpu-probe`) AND Canvas2D fallback path (`--force-canvas2d`)!
-  if (FORCE_CANVAS2D && !IS_GPU_PROBE_SMOKE) {
-    app.commandLine.appendSwitch("disable-webgl");
-    app.commandLine.appendSwitch("disable-webgl2");
-  }
 }
 
 // Best Practice #1 (Windows): Set AppUserModelId before ready so taskbar grouping & notifications work cleanly!
@@ -230,6 +222,8 @@ function createWorkbenchWindow(params: {
     webPreferences: {
       preload: params.preloadPath,
       session: params.session,
+      // Preserve the hardware compositor for Windows OSR while exercising Canvas2D.
+      webgl: !FORCE_CANVAS2D,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
@@ -437,6 +431,9 @@ async function runGpuPathProbeSmoke(params: {
       ? ((await gameFrame.executeJavaScript(`(async () => {
           const c = document.querySelector("canvas");
           const actualCanvasIs2d = Boolean(c && c.getContext && c.getContext("2d"));
+          const gl = c?.getContext("webgl2") ?? c?.getContext("webgl");
+          const debug = gl?.getExtension("WEBGL_debug_renderer_info");
+          const webglRenderer = gl?.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER) ?? null;
           document.getElementById("btn-start")?.click();
           let snap = window.__PRESSMAKE__?.getSnapshot?.();
           const deadline = Date.now() + 4500;
@@ -447,6 +444,7 @@ async function runGpuPathProbeSmoke(params: {
           return {
             hasCanvas: Boolean(c && c.width > 0 && c.height > 0),
             actualCanvasIs2d,
+            webglRenderer,
             rendererType: snap?.metrics?.rendererType ?? "unknown",
             phase: snap?.phase ?? null,
             tick: snap?.tick ?? 0,
@@ -454,6 +452,7 @@ async function runGpuPathProbeSmoke(params: {
         })()`)) as {
           hasCanvas: boolean;
           actualCanvasIs2d: boolean;
+          webglRenderer: string | null;
           rendererType: string;
           phase: string | null;
           tick: number;
@@ -468,6 +467,7 @@ async function runGpuPathProbeSmoke(params: {
           gpuProbe?.hasCanvas &&
           gpuProbe.rendererType === "webgl" &&
           !gpuProbe.actualCanvasIs2d &&
+          gpuProbe.webglRenderer &&
           gpuProbe.phase === "playing" &&
           gpuProbe.tick >= 4,
       ),
@@ -575,58 +575,91 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(rendererProbe),
     );
 
-    // 3b. M1 Quiet Workbench UI chrome + dark/warm-light native theme toggle & non-occluded clickable titlebar bounds
-    const uiThemeProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+    // 3b. Exercise both theme transitions through the native titlebar hit region.
+    const contents = params.win.webContents;
+    const uiThemeProbe = (await contents.executeJavaScript(`(async () => {
       const api = window.__PM_WORKBENCH_TEST__;
-      if (!api) return { ok: false, reason: "missing_workbench_hook" };
-      const initial = api.getState();
+      const deadline = Date.now() + 3000;
+      while (api && !api.getState().platform && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const initial = api?.getState();
       const overlayRect = navigator.windowControlsOverlay?.getTitlebarAreaRect?.();
+      const safeLeft = initial?.platform === "darwin" ? 80 : 0;
       const safeRight =
         overlayRect && overlayRect.width > 0
           ? overlayRect.x + overlayRect.width
-          : initial.platform === "win32"
+          : initial?.platform === "win32"
             ? window.innerWidth - 138
             : window.innerWidth;
-      // Click real titlebar theme button to verify clickability in safe area!
-      document.getElementById("btn-theme-toggle")?.click();
-      await new Promise((r) => setTimeout(r, 120));
-      const lightTheme = api.getState().theme;
       const buttons = ["verBtn", "btn-theme-toggle", "btn-export-zip"].map((id) => {
         const r = document.getElementById(id)?.getBoundingClientRect();
         return r
-          ? { id, w: r.width, h: r.height, inBounds: r.left >= 0 && r.right <= safeRight && r.top >= 0 }
+          ? { id, w: r.width, h: r.height, inBounds: r.left >= safeLeft && r.right <= safeRight && r.top >= 0 }
           : null;
       });
+      const button = document.getElementById("btn-theme-toggle");
+      const rect = button?.getBoundingClientRect();
+      const center = rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null;
+      const hit = Boolean(center && document.elementFromPoint(center.x, center.y)?.closest("#btn-theme-toggle"));
+      if (button) {
+        button.dataset.trustedClicks = "0";
+        button.addEventListener("click", (event) => {
+          if (event.isTrusted) button.dataset.trustedClicks = String(Number(button.dataset.trustedClicks) + 1);
+        });
+      }
       return {
-        ok: Boolean(document.getElementById("quick-turnRate") && document.getElementById("quick-boostMultiplier")),
-        iframeCount: initial.iframeCount,
-        lightTheme,
+        ok: Boolean(initial?.platform && document.getElementById("quick-turnRate") && document.getElementById("quick-boostMultiplier")),
+        iframeCount: initial?.iframeCount,
+        initialTheme: initial?.theme,
+        safeLeft,
         safeRight,
         buttons,
+        center: hit ? center : null,
       };
     })()`)) as {
       ok: boolean;
       iframeCount: number;
-      lightTheme: string;
+      initialTheme: string;
+      safeLeft: number;
       safeRight: number;
       buttons: Array<{ id: string; w: number; h: number; inBounds: boolean } | null>;
+      center: { x: number; y: number } | null;
     };
+    const clickTheme = async (theme: "light" | "dark", trustedClicks: number) => {
+      if (!uiThemeProbe.center) return false;
+      const zoom = contents.getZoomFactor();
+      const x = Math.round(uiThemeProbe.center.x * zoom);
+      const y = Math.round(uiThemeProbe.center.y * zoom);
+      contents.sendInputEvent({ type: "mouseMove", x, y });
+      contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
+      contents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+      return (await contents.executeJavaScript(`(async () => {
+        const api = window.__PM_WORKBENCH_TEST__;
+        const button = document.getElementById("btn-theme-toggle");
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          if (api.getState().theme === ${JSON.stringify(theme)} && Number(button.dataset.trustedClicks) === ${trustedClicks}) return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return false;
+      })()`)) as boolean;
+    };
+    const lightClicked = await clickTheme("light", 1);
     const nativeLightBg = params.win.getBackgroundColor().toLowerCase();
-    const darkThemeRes = (await params.win.webContents.executeJavaScript(
-      `window.__PM_WORKBENCH_TEST__.setTheme("dark")`,
-    )) as { ok: boolean; theme: string };
+    const darkClicked = lightClicked && await clickTheme("dark", 2);
     const nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
     record(
       "quiet_workbench_ui_and_theme_switch",
       uiThemeProbe.ok &&
         uiThemeProbe.iframeCount === 1 &&
-        uiThemeProbe.lightTheme === "light" &&
+        uiThemeProbe.initialTheme === "dark" &&
+        lightClicked &&
         nativeLightBg === "#efefed" &&
-        darkThemeRes?.ok &&
-        darkThemeRes.theme === "dark" &&
+        darkClicked &&
         nativeDarkBg === "#121212" &&
         uiThemeProbe.buttons.every((b) => Boolean(b && b.w > 10 && b.h > 10 && b.inBounds)),
-      JSON.stringify({ ...uiThemeProbe, nativeLightBg, nativeDarkBg }),
+      JSON.stringify({ ...uiThemeProbe, lightClicked, darkClicked, nativeLightBg, nativeDarkBg }),
     );
 
     // 4. Zero-key managed Sunlit Cove creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
@@ -728,6 +761,7 @@ async function runPackagedSmokeVerification(params: {
           return {
             origin: window.location.origin,
             hasCanvas: Boolean(document.querySelector("canvas")),
+            actualCanvasIs2d: Boolean(document.querySelector("canvas")?.getContext("2d")),
             hasHook: Boolean(window.__PRESSMAKE__),
             hasDesktopBridge: typeof window.pressmakeDesktop !== "undefined",
             hasRequire: typeof window.require !== "undefined",
@@ -737,6 +771,7 @@ async function runPackagedSmokeVerification(params: {
         })()`)) as {
           origin: string;
           hasCanvas: boolean;
+          actualCanvasIs2d: boolean;
           hasHook: boolean;
           hasDesktopBridge: boolean;
           hasRequire: boolean;
@@ -751,6 +786,7 @@ async function runPackagedSmokeVerification(params: {
           subframeProbe &&
           subframeProbe.origin === preview.origin &&
           subframeProbe.hasCanvas &&
+          (!FORCE_CANVAS2D || subframeProbe.actualCanvasIs2d) &&
           subframeProbe.hasHook &&
           !subframeProbe.hasDesktopBridge &&
           !subframeProbe.hasRequire &&
@@ -981,6 +1017,95 @@ async function runPackagedSmokeVerification(params: {
       `window.pressmakeDesktop.getProjectState()`,
     )) as StudioProjectSnapshot;
 
+    // Hold a real Worker response so the tab changes on each side of startPreview.
+    const verifyDeferredAbMount = async (heldMethod: "getRevisionSummary" | "startPreview") => {
+      const readSide = `(() => {
+        const api = window.__PM_WORKBENCH_TEST__;
+        const state = api.getState();
+        const rect = api.getStageBoxRect();
+        return {
+          tab: state.activeTab,
+          rev: state.currentPreview?.revision,
+          session: state.currentPreview?.projectSessionId,
+          side: state.abState?.showing,
+          turnRate: Number(document.getElementById("quick-turnRate").value),
+          locked: state.slidersDisabled,
+          mode: state.bridgeMode,
+          count: state.iframeCount,
+          src: document.getElementById("stage-frame").src,
+          sized: rect.width >= 16 && rect.height >= 16,
+        };
+      })()`;
+      type SideProbe = {
+        tab: string; rev?: number; session?: string; side?: string; turnRate: number;
+        locked: boolean; mode: string; count: number; src: string; sized: boolean;
+      };
+      const prior = (await contents.executeJavaScript(readSide)) as SideProbe;
+      let enter!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>((resolve) => { enter = resolve; });
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const originalCall = params.worker.call;
+      const callWorker = originalCall.bind(params.worker);
+      let startCalls = 0;
+      let paused = false;
+      params.worker.call = async <T>(
+        method: Parameters<StudioWorkerBridge["call"]>[0],
+        request?: unknown,
+        timeoutMs?: number,
+      ): Promise<T> => {
+        if (method === "startPreview") startCalls++;
+        const result = await callWorker<T>(method, request, timeoutMs);
+        if (!paused && method === heldMethod) {
+          paused = true;
+          enter();
+          await held;
+        }
+        return result;
+      };
+      const swap = contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__.switchAbSide("B")`);
+      try {
+        await Promise.race([entered, swap.then(() => {
+          throw new Error(`A/B swap finished without reaching ${heldMethod}`);
+        })]);
+        await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__.setActiveTab("tuning")`);
+        release();
+        await swap;
+
+        const hidden = (await contents.executeJavaScript(readSide)) as SideProbe;
+        const startsWhileHidden = startCalls;
+        const resumed = (await contents.executeJavaScript(`(async () => {
+          window.__PM_WORKBENCH_TEST__.setActiveTab("game");
+          const deadline = Date.now() + 7000;
+          let side = ${readSide};
+          while (Date.now() < deadline && (side.rev !== 2 || side.side !== "B" || side.turnRate !== 4.1)) {
+            await new Promise((r) => setTimeout(r, 50));
+            side = ${readSide};
+          }
+          return side;
+        })()`)) as SideProbe;
+        return {
+          heldMethod,
+          ok: hidden.tab === "tuning" && !hidden.sized && hidden.src === prior.src &&
+            hidden.rev === 1 && hidden.side === "A" && hidden.turnRate === 3.1 &&
+            hidden.locked && hidden.count === 1 &&
+            startsWhileHidden === (heldMethod === "startPreview" ? 1 : 0) &&
+            resumed.tab === "game" && resumed.sized && resumed.src !== prior.src &&
+            resumed.session === stateAfterV2.projectSessionId && resumed.rev === 2 &&
+            resumed.side === "B" && resumed.turnRate === 4.1 && resumed.locked &&
+            resumed.mode === "connected" && resumed.count === 1 && startCalls === 1,
+          hidden,
+          resumed,
+          startsWhileHidden,
+          startCalls,
+        };
+      } finally {
+        release();
+        await swap.catch(() => {});
+        params.worker.call = originalCall;
+      }
+    };
+
     // 6b. M1 Single-Stage, Single-Iframe Read-Only A/B compare (v1=3.1 <-> v2=4.1, locked sliders & aspect!)
     const abSwapProbe = (await params.win.webContents.executeJavaScript(`(async () => {
       const api = window.__PM_WORKBENCH_TEST__;
@@ -1022,6 +1147,11 @@ async function runPackagedSmokeVerification(params: {
       countA: number;
       countB: number;
     };
+    await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__.startAbCompare(1, 2)`);
+    const beforeStart = await verifyDeferredAbMount("getRevisionSummary");
+    await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__.switchAbSide("A")`);
+    const afterStart = await verifyDeferredAbMount("startPreview");
+    await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__.exitAbCompare()`);
     record(
       "single_stage_single_iframe_ab_compare",
       abSwapProbe.revA === 1 &&
@@ -1035,8 +1165,10 @@ async function runPackagedSmokeVerification(params: {
         abSwapProbe.modeA === "connected" &&
         abSwapProbe.modeB === "connected" &&
         abSwapProbe.countA === 1 &&
-        abSwapProbe.countB === 1,
-      JSON.stringify(abSwapProbe),
+        abSwapProbe.countB === 1 &&
+        beforeStart.ok &&
+        afterStart.ok,
+      JSON.stringify({ ...abSwapProbe, beforeStart, afterStart }),
     );
 
     // 6c. M1 Assets-tab local PNG import & adopt -> return to Game tab -> live Phaser cameras.main + heroTextureLoaded!
@@ -1199,6 +1331,7 @@ async function runPackagedSmokeVerification(params: {
       height: 640,
       webPreferences: {
         session: itchSession,
+        webgl: !FORCE_CANVAS2D,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -1222,6 +1355,7 @@ async function runPackagedSmokeVerification(params: {
             }
             return {
               hasCanvas: Boolean(document.querySelector("canvas")),
+              actualCanvasIs2d: Boolean(document.querySelector("canvas")?.getContext("2d")),
               hasHook: Boolean(window.__PRESSMAKE__),
               path: window.location.pathname,
               phase: snap?.phase ?? null,
@@ -1230,6 +1364,7 @@ async function runPackagedSmokeVerification(params: {
             };
           })()`)) as {
             hasCanvas: boolean;
+            actualCanvasIs2d: boolean;
             hasHook: boolean;
             path: string;
             phase: string | null;
@@ -1242,6 +1377,7 @@ async function runPackagedSmokeVerification(params: {
         Boolean(
           itchProbe &&
             itchProbe.hasCanvas &&
+            (!FORCE_CANVAS2D || itchProbe.actualCanvasIs2d) &&
             itchProbe.hasHook &&
             itchProbe.path === "/subpath/game/index.html" &&
             itchProbe.phase === "playing" &&
@@ -1622,6 +1758,7 @@ async function runPackagedSmokeVerification(params: {
       webPreferences: {
         session: legacySession,
         preload: params.preloadPath,
+        webgl: !FORCE_CANVAS2D,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -1713,7 +1850,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   );
   registerWorkbenchProtocol(workbench, paths.rendererDir);
 
-  const playtest = new ElectronPlaytestRunner();
+  const playtest = new ElectronPlaytestRunner({ forceCanvas2d: FORCE_CANVAS2D });
   const worker = new StudioWorkerBridge({
     workerEntryPath: paths.workerEntryPath,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),

@@ -1,3 +1,4 @@
+import { isOnTuningStepGrid, type TuningParamSpec } from "@pressmake/protocol";
 import type { ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
 
 export type BridgeMode = "disconnected" | "connecting" | "connected" | "legacy";
@@ -17,6 +18,8 @@ export function clientPointToNormalizedStageCoords(
   clientY: number,
 ): NormalizedStagePoint {
   if (
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.top) ||
     !Number.isFinite(rect.width) ||
     !Number.isFinite(rect.height) ||
     rect.width <= 0 ||
@@ -51,18 +54,35 @@ export function shouldSubmitComposerKeydown(ev: {
   return true;
 }
 
-export function sanitizeTuningRecord(raw: unknown): Record<string, number | boolean> | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+function parseTuningRecord(
+  raw: unknown,
+  specs: ReadonlyMap<string, TuningParamSpec> | undefined,
+  checkStep: boolean,
+): Record<string, number | boolean> | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const prototype = Object.getPrototypeOf(raw);
+  if (prototype !== Object.prototype && prototype !== null) return undefined;
   const out: Record<string, number | boolean> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
-    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-    if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
-      out[k] = v;
-    }
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key.trim() || key === "__proto__" || key === "constructor" || key === "prototype") return undefined;
+    if (typeof value !== "boolean" && !(typeof value === "number" && Number.isFinite(value))) return undefined;
+    const spec = specs?.get(key);
+    if (specs && !spec) return undefined;
+    if (spec?.type === "boolean" && typeof value !== "boolean") return undefined;
+    if (spec?.type === "number" && (
+      typeof value !== "number" || value < spec.min || value > spec.max ||
+      (checkStep && !isOnTuningStepGrid(value, spec.min, spec.max, spec.step))
+    )) return undefined;
+    out[key] = value;
   }
   return out;
 }
+
+function isNormalizedCoordinate(value: number): boolean {
+  return Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+const GAME_PHASES = new Set(["menu", "playing", "upgrade", "cleared", "failed"]);
 
 export function parseProjectedStageObject(raw: unknown): ProjectedStageObject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -193,6 +213,7 @@ export class PreviewBridgeClient {
   private pending = new Map<string, PendingRpc>();
   private reqCounter = 0;
   private connectSeq = 0;
+  private tuningSpecs: ReadonlyMap<string, TuningParamSpec> | undefined;
   private onProjectionListeners = new Set<(snap: StageProjectionSnapshot) => void>();
   private onModeListeners = new Set<(mode: BridgeMode) => void>();
 
@@ -226,11 +247,13 @@ export class PreviewBridgeClient {
     targetWindow: Window;
     targetOrigin: string;
     nonce: string;
+    tuningSpecs?: readonly TuningParamSpec[];
     timeoutMs?: number;
     maxAttempts?: number;
   }): Promise<BridgeConnectResult> {
     const mySeq = ++this.connectSeq;
     this.clearActivePort();
+    this.tuningSpecs = params.tuningSpecs && new Map(params.tuningSpecs.map((spec) => [spec.key, spec]));
     this.setMode("connecting");
 
     const timeoutMs = params.timeoutMs ?? 3500;
@@ -315,7 +338,7 @@ export class PreviewBridgeClient {
             }
             this.handlePortMessage(portEv);
           };
-          const tuning = sanitizeTuningRecord(msg.tuning);
+          const tuning = parseTuningRecord(msg.tuning, this.tuningSpecs, true);
           resolve({
             mode: "connected",
             ...(tuning ? { tuning } : {}),
@@ -407,22 +430,32 @@ export class PreviewBridgeClient {
     appliedKeys: string[];
     tuning?: Record<string, number | boolean>;
   } | null> {
-    const res = await this.callPort({ type: "pm:bridge:tune", patch });
+    const checkedPatch = parseTuningRecord(patch, this.tuningSpecs, false);
+    if (!checkedPatch) return null;
+    const res = await this.callPort({ type: "pm:bridge:tune", patch: checkedPatch });
     if (!res || res.type !== "pm:bridge:tuned" || !Array.isArray(res.appliedKeys)) return null;
-    const appliedKeys = res.appliedKeys.filter((k): k is string => typeof k === "string");
-    if (appliedKeys.length !== res.appliedKeys.length) return null;
-    const tuning = sanitizeTuningRecord(res.tuning);
+    const tuning = parseTuningRecord(res.tuning, this.tuningSpecs, true);
     if (!tuning) return null;
-    return { appliedKeys, tuning };
+    const appliedKeys = new Set<string>();
+    for (const key of res.appliedKeys) {
+      if (
+        typeof key !== "string" || appliedKeys.has(key) ||
+        !Object.hasOwn(checkedPatch, key) || !Object.hasOwn(tuning, key) ||
+        typeof tuning[key] !== typeof checkedPatch[key]
+      ) return null;
+      appliedKeys.add(key);
+    }
+    return { appliedKeys: [...appliedKeys], tuning };
   }
 
   async pick(normX: number, normY: number): Promise<ProjectedStageObject | null> {
+    if (!isNormalizedCoordinate(normX) || !isNormalizedCoordinate(normY)) return null;
     const res = await this.callPort({ type: "pm:bridge:pick", normX, normY });
     if (
       !res ||
       res.type !== "pm:bridge:picked" ||
-      typeof res.normX !== "number" ||
-      typeof res.normY !== "number" ||
+      res.normX !== normX ||
+      res.normY !== normY ||
       !("object" in res)
     ) {
       return null;
@@ -432,15 +465,17 @@ export class PreviewBridgeClient {
   }
 
   async select(objectId: string | null): Promise<string | null> {
+    if (objectId !== null && (typeof objectId !== "string" || !objectId.trim())) return null;
     const res = await this.callPort({ type: "pm:bridge:select", objectId });
-    if (!res || res.type !== "pm:bridge:selected" || !("selectedObjectId" in res)) return null;
-    return typeof res.selectedObjectId === "string" ? res.selectedObjectId : null;
+    if (!res || res.type !== "pm:bridge:selected" || res.selectedObjectId !== objectId) return null;
+    return objectId;
   }
 
   async restart(seed?: number, autoPlay = true): Promise<boolean> {
+    if ((seed !== undefined && !Number.isSafeInteger(seed)) || typeof autoPlay !== "boolean") return false;
     const res = await this.callPort({
       type: "pm:bridge:restart",
-      ...(typeof seed === "number" ? { seed } : {}),
+      ...(seed !== undefined ? { seed } : {}),
       autoPlay,
     });
     return Boolean(
@@ -448,11 +483,14 @@ export class PreviewBridgeClient {
         res.type === "pm:bridge:restarted" &&
         typeof res.seed === "number" &&
         Number.isSafeInteger(res.seed) &&
+        (seed === undefined || res.seed === seed) &&
         typeof res.sceneId === "string" &&
-        res.sceneId.length > 0 &&
+        res.sceneId.trim().length > 0 &&
         typeof res.phase === "string" &&
+        GAME_PHASES.has(res.phase) &&
         typeof res.tick === "number" &&
-        Number.isFinite(res.tick),
+        Number.isInteger(res.tick) &&
+        res.tick >= 0,
     );
   }
 
@@ -499,5 +537,6 @@ export class PreviewBridgeClient {
       this.port = null;
     }
     this.lastProjection = null;
+    this.tuningSpecs = undefined;
   }
 }

@@ -9,7 +9,7 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "@pressmake/protocol";
-import { LocalCasStore, type PlaytestExecutor } from "@pressmake/core";
+import { LocalCasStore, type LocalLedger, type PlaytestExecutor } from "@pressmake/core";
 import {
   EncryptedFileSecretStore,
   StudioHost,
@@ -609,7 +609,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     await otherHost.closeProject();
   }, 60_000);
 
-  it("handles concurrent secret writes, ZIP central directory validation, parallel openProject/startPreview, and safe closeProject during post-commit sync", async () => {
+  it("preserves concurrent secret writes and rejects inconsistent ZIP central directories", async () => {
     // 1. P1-7: Concurrent setSecret writes MUST NOT lose either provider!
     const fakeCipher: SecretCipherBackend = {
       isAvailable: async () => true,
@@ -646,123 +646,178 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     badUnsupportedFlags.writeUInt16LE(0x0808, cdSigIdx + 8);
     expect(() => extractZipEntries(badUnsupportedFlags)).toThrow(/Unsupported ZIP general purpose bit flags/i);
 
-    // 3. P1-1 + P1-6: Parallel openProject + parallel startPreview + required projectId + assets/readme.txt!
+  });
+
+  it("serializes parallel opens and closes SQLite on switch, close, and failed snapshot", async () => {
     const playtest = makePassingPlaytestExecutor();
     const host = new StudioHost({ playtest });
-    const dirA = path.join(tmpRoot, "proj-a");
-    const dirB = path.join(tmpRoot, "proj-b");
-    const createdA = await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
-    await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8").catch(async () => {
-      await mkdir(path.join(dirA, "assets"), { recursive: true });
-      await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8");
-    });
-    const v1A = await host.ensureV1Bootstrapped({ projectId: createdA.project.projectId });
-    expect(v1A?.committed).toBe(true);
-    const createdB = await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
-    const v1B = await host.ensureV1Bootstrapped({ projectId: createdB.project.projectId });
-    expect(v1B?.committed).toBe(true);
-
-    // Parallel openProject must serialize cleanly without leaking handles
-    const [o1, o2] = await Promise.all([
-      host.openProject({ projectDir: dirA, autoBootstrapV1: false }),
-      host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
-    ]);
-    expect(o1.project.name).toBe("Proj A");
-    expect(o2.project.name).toBe("Proj B");
-
-    // P1-1: Omitting projectId (even when revision/casVersion match!) MUST be rejected without mutating Proj B!
-    await expect(
-      host.submitTuningSave({
-        expectedRevision: 1,
-        expectedCasVersion: o2.pointers.casVersion,
-        tuningPatch: { cruiseSpeed: 260 },
-      } as never),
-    ).rejects.toThrow();
-    expect((await host.getProjectState()).pointers.previewRev).toBe(1);
-
-    // Wrong projectId on tuning save must also be rejected!
-    await expect(
-      host.submitTuningSave({
-        projectId: o1.project.projectId,
-        expectedRevision: 1,
-        expectedCasVersion: o2.pointers.casVersion,
-        tuningPatch: { cruiseSpeed: 260 },
-      }),
-    ).rejects.toThrow(/Project handle mismatch/i);
-
-    // Parallel startPreview followed by stopPreview must leave ZERO listening preview ports!
-    const settledPreviews = await Promise.allSettled([
-      host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" }),
-      host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" }),
-    ]);
-    const urls: string[] = [];
-    for (const r of settledPreviews) {
-      if (r.status === "fulfilled") urls.push(r.value.baseUrl);
-    }
-    await host.stopPreview();
-    for (const u of urls) {
-      await expect(fetch(`${u}/`)).rejects.toThrow();
-    }
-
-    // 4. P0-4 (Round 2 Repro): Pausing preview server cleanup during closeProject MUST immediately
-    // reject any new save attempt before acquiring a SQLite write lease, leaving zero stuck lease!
-    await host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" });
-    let releasePreviewClose!: () => void;
-    let previewCloseEntered!: () => void;
-    const previewCloseStarted = new Promise<void>((r) => {
-      previewCloseEntered = r;
-    });
-    const activePreviewRef = (host as unknown as {
-      activePreview: { server: { close: () => Promise<void> } } | null;
-    }).activePreview!;
-    const origClose = activePreviewRef.server.close.bind(activePreviewRef.server);
-    activePreviewRef.server.close = async () => {
-      previewCloseEntered();
-      await new Promise<void>((r) => {
-        releasePreviewClose = r;
+    const aValidationEntered = latch();
+    const releaseAValidation = latch();
+    const releasePreviewClose = latch();
+    const releaseOpenSnapshot = latch();
+    try {
+      const dirA = path.join(tmpRoot, "proj-a");
+      const dirB = path.join(tmpRoot, "proj-b");
+      const createdA = await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8").catch(async () => {
+        await mkdir(path.join(dirA, "assets"), { recursive: true });
+        await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8");
       });
-      return origClose();
-    };
+      const v1A = await host.ensureV1Bootstrapped({ projectId: createdA.project.projectId });
+      expect(v1A?.committed).toBe(true);
+      const createdB = await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const v1B = await host.ensureV1Bootstrapped({ projectId: createdB.project.projectId });
+      expect(v1B?.committed).toBe(true);
 
-    const stB = await host.getProjectState();
-    const closingPromise = host.closeProject();
-    await previewCloseStarted;
-    await expect(
-      host.submitTuningSave({
-        projectId: stB.project.projectId,
-        expectedRevision: 1,
-        expectedCasVersion: stB.pointers.casVersion,
-        tuningPatch: { cruiseSpeed: 250 },
-      }),
-    ).rejects.toThrow(/closing or switching/i);
-    releasePreviewClose();
-    await closingPromise;
+      // Hold A's real path validation so an implementation that queues after I/O
+      // would let B enter first, independent of filesystem scheduling.
+      const internal = host as unknown as {
+        prevalidateOpenProjectDir: (projectDir: string) => Promise<void>;
+        activeProject: { ledger: LocalLedger } | null;
+      };
+      const existingLedger = internal.activeProject!.ledger;
+      const validate = internal.prevalidateOpenProjectDir.bind(host);
+      const validateProject = vi.spyOn(internal, "prevalidateOpenProjectDir").mockImplementation(async (dir) => {
+        if (dir === dirA) {
+          aValidationEntered.resolve();
+          await releaseAValidation.promise;
+        }
+        await validate(dir);
+      });
+      const opened = Promise.all([
+        host.openProject({ projectDir: dirA, autoBootstrapV1: false }),
+        host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
+      ]);
+      await aValidationEntered.promise;
+      const validationsWhileABlocked = validateProject.mock.calls.map(([dir]) => dir);
+      releaseAValidation.resolve();
+      const [o1, o2] = await opened;
+      validateProject.mockRestore();
+      expect(validationsWhileABlocked).toEqual([dirA]);
+      expect(existingLedger.isOpen()).toBe(false);
+      expect((await host.getProjectState()).projectSessionId).toBe(o2.projectSessionId);
+      expect(o1.project.name).toBe("Proj A");
+      expect(o2.project.name).toBe("Proj B");
 
-    const reopenedB = await host.openProject({ projectDir: dirB, autoBootstrapV1: false });
-    expect(reopenedB.syncState.activeAttemptId).toBeNull();
-    expect(reopenedB.busyByOtherProcess).toBe(false);
-    // Subsequent write succeeds cleanly!
-    const nextTune = await host.submitTuningSave({
-      projectId: reopenedB.project.projectId,
-      expectedRevision: reopenedB.pointers.previewRev!,
-      expectedCasVersion: reopenedB.pointers.casVersion,
-      tuningPatch: { cruiseSpeed: 270 },
-    });
-    expect(nextTune.committed).toBe(true);
-    await host.closeProject();
+      // P1-1: Omitting projectId (even when revision/casVersion match!) MUST be rejected without mutating Proj B!
+      await expect(
+        host.submitTuningSave({
+          expectedRevision: 1,
+          expectedCasVersion: o2.pointers.casVersion,
+          tuningPatch: { cruiseSpeed: 260 },
+        } as never),
+      ).rejects.toThrow();
+      expect((await host.getProjectState()).pointers.previewRev).toBe(1);
 
-    // 5. P1-2: Replacing `.pressmake/cas/staging` with a symlink/junction MUST be rejected on openProject!
-    const outsideDir = path.join(tmpRoot, "outside-cas-target");
-    await mkdir(outsideDir, { recursive: true });
-    await rm(path.join(dirB, ".pressmake", "cas", "staging"), { recursive: true, force: true });
-    await symlink(
-      outsideDir,
-      path.join(dirB, ".pressmake", "cas", "staging"),
-      process.platform === "win32" ? "junction" : "dir",
-    );
-    await expect(
-      host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
-    ).rejects.toThrow(/Symlink\/junction forbidden/i);
+      // Wrong projectId on tuning save must also be rejected!
+      await expect(
+        host.submitTuningSave({
+          projectId: o1.project.projectId,
+          expectedRevision: 1,
+          expectedCasVersion: o2.pointers.casVersion,
+          tuningPatch: { cruiseSpeed: 260 },
+        }),
+      ).rejects.toThrow(/Project handle mismatch/i);
+
+      // Parallel startPreview followed by stopPreview must leave ZERO listening preview ports!
+      const settledPreviews = await Promise.allSettled([
+        host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" }),
+        host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" }),
+      ]);
+      const urls: string[] = [];
+      for (const r of settledPreviews) {
+        if (r.status === "fulfilled") urls.push(r.value.baseUrl);
+      }
+      await host.stopPreview();
+      for (const u of urls) {
+        await expect(fetch(`${u}/`)).rejects.toThrow();
+      }
+
+      // 4. P0-4 (Round 2 Repro): Pausing preview server cleanup during closeProject MUST immediately
+      // reject any new save attempt before acquiring a SQLite write lease, leaving zero stuck lease!
+      await host.startPreview({ projectId: o2.project.projectId, frameAncestorsOrigin: "pressmake://workbench" });
+      const previewCloseStarted = latch();
+      const activePreviewRef = (host as unknown as {
+        activePreview: { server: { close: () => Promise<void> } } | null;
+      }).activePreview!;
+      const origClose = activePreviewRef.server.close.bind(activePreviewRef.server);
+      activePreviewRef.server.close = async () => {
+        previewCloseStarted.resolve();
+        await releasePreviewClose.promise;
+        return origClose();
+      };
+
+      const stB = await host.getProjectState();
+      const closingLedger = internal.activeProject!.ledger;
+      const closingPromise = host.closeProject();
+      await previewCloseStarted.promise;
+      await expect(
+        host.submitTuningSave({
+          projectId: stB.project.projectId,
+          expectedRevision: 1,
+          expectedCasVersion: stB.pointers.casVersion,
+          tuningPatch: { cruiseSpeed: 250 },
+        }),
+      ).rejects.toThrow(/closing or switching/i);
+      releasePreviewClose.resolve();
+      await closingPromise;
+      expect(closingLedger.isOpen()).toBe(false);
+
+      const snapshotEntered = latch();
+      const getProjectState = host.getProjectState.bind(host);
+      const snapshot = vi.spyOn(host, "getProjectState").mockImplementationOnce(async () => {
+        snapshotEntered.resolve();
+        await releaseOpenSnapshot.promise;
+        return getProjectState();
+      });
+      const openBeforeClose = host.openProject({ projectDir: dirB, autoBootstrapV1: false });
+      await snapshotEntered.promise;
+      const queuedClose = host.closeProject();
+      const openAfterClose = host.openProject({ projectDir: dirB, autoBootstrapV1: false });
+      releaseOpenSnapshot.resolve();
+      const [beforeClose, , reopenedB] = await Promise.all([openBeforeClose, queuedClose, openAfterClose]);
+      snapshot.mockRestore();
+      expect(beforeClose.projectSessionId).not.toBe(reopenedB.projectSessionId);
+      expect(reopenedB.syncState.activeAttemptId).toBeNull();
+      expect(reopenedB.busyByOtherProcess).toBe(false);
+      // Subsequent write succeeds cleanly!
+      const nextTune = await host.submitTuningSave({
+        projectId: reopenedB.project.projectId,
+        expectedRevision: reopenedB.pointers.previewRev!,
+        expectedCasVersion: reopenedB.pointers.casVersion,
+        tuningPatch: { cruiseSpeed: 270 },
+      });
+      expect(nextTune.committed).toBe(true);
+
+      // A failure after SQLite was opened (while reading the initial snapshot)
+      // must close the newly acquired ledger before surfacing the error.
+      let failedLedger: LocalLedger | undefined;
+      vi.spyOn(host, "getProjectState").mockImplementationOnce(async () => {
+        failedLedger = internal.activeProject?.ledger;
+        throw new Error("Injected snapshot failure");
+      });
+      await expect(host.openProject({ projectDir: dirB, autoBootstrapV1: false })).rejects.toThrow("Injected snapshot failure");
+      expect(failedLedger?.isOpen()).toBe(false);
+      expect((await host.getHostStatus()).hasActiveProject).toBe(false);
+
+      // 5. P1-2: Replacing `.pressmake/cas/staging` with a symlink/junction MUST be rejected on openProject!
+      const outsideDir = path.join(tmpRoot, "outside-cas-target");
+      await mkdir(outsideDir, { recursive: true });
+      await rm(path.join(dirB, ".pressmake", "cas", "staging"), { recursive: true, force: true });
+      await symlink(
+        outsideDir,
+        path.join(dirB, ".pressmake", "cas", "staging"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      await expect(
+        host.openProject({ projectDir: dirB, autoBootstrapV1: false }),
+      ).rejects.toThrow(/Symlink\/junction forbidden/i);
+    } finally {
+      releaseAValidation.resolve();
+      releasePreviewClose.resolve();
+      releaseOpenSnapshot.resolve();
+      await host.closeProject();
+    }
   }, 60_000);
 
   it("supports M1 instant draft preview, warm rollback <100ms timing, revision diff summaries, and itch.io ZIP subpath verification", async () => {
@@ -939,4 +994,32 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
     }
   }, 60_000);
+
+  it.each(["", " 1x"])("rejects missing 2x ZIP assets after a data: candidate with descriptor %j", (descriptor) => {
+    const zip = buildDeterministicZip([
+      {
+        path: "index.html",
+        data: Buffer.from(`<!doctype html><img srcset="data:image/png;base64,AAAA${descriptor}, ./assets/missing-2x.png 2x">`),
+      },
+    ]);
+    expect(() => verifyItchHtml5Zip(zip)).toThrow(/missing or wrong-case ZIP entry: "assets\/missing-2x.png"/);
+  });
+
+  it("accepts ZIP srcsets with local candidates and comma-containing data URLs", () => {
+    const png = makeRealPng(1, 1, [0, 120, 255]);
+    const dataUrl = `data:image/png;base64,${png.toString("base64")}`;
+    const svgUrl = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http://www.w3.org/2000/svg%22%20viewBox%3D%220,0,1,1%22/%3E";
+    const zip = buildDeterministicZip([
+      {
+        path: "index.html",
+        data: Buffer.from(`<!doctype html>
+          <img srcset="${dataUrl}, ./assets/retina.png 2x">
+          <img srcset="${svgUrl} 100w, ./assets/boat.png 200w">
+          <img srcset="${dataUrl} 1x, ./assets/retina.png 2x">`),
+      },
+      { path: "assets/boat.png", data: png },
+      { path: "assets/retina.png", data: png },
+    ]);
+    expect(verifyItchHtml5Zip(zip).referencedLocalAssets).toEqual(["assets/boat.png", "assets/retina.png"]);
+  });
 });

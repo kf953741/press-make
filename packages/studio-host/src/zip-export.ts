@@ -265,6 +265,56 @@ export interface ItchZipVerificationResult {
   referencedLocalAssets: string[];
 }
 
+function hasValidSrcsetDescriptors(descriptors: string[]): boolean {
+  let hasWidth = false;
+  let hasDensity = false;
+  let hasHeight = false;
+  for (const descriptor of descriptors) {
+    if (/^\d+w$/.test(descriptor) && /[1-9]/.test(descriptor)) {
+      if (hasWidth || hasDensity) return false;
+      hasWidth = true;
+    } else if (/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x$/.test(descriptor)) {
+      const density = Number(descriptor.slice(0, -1));
+      if (hasWidth || hasDensity || hasHeight || !Number.isFinite(density) || density < 0) return false;
+      hasDensity = true;
+    } else if (/^\d+h$/.test(descriptor) && /[1-9]/.test(descriptor)) {
+      if (hasDensity || hasHeight) return false;
+      hasHeight = true;
+    } else {
+      return false;
+    }
+  }
+  return !hasHeight || hasWidth;
+}
+
+function* parseSrcsetUrls(value: string): IterableIterator<string> {
+  // WHATWG's URL token ends at ASCII whitespace. Interior commas belong to the
+  // URL, and trailing commas end a descriptor-free candidate.
+  const separators = /[\t\n\f\r ,]*/y;
+  const urlToken = /[^\t\n\f\r ]+/y;
+  const descriptorTail = /(?:[^,(]|\([^)]*(?:\)|$))*/y;
+  let position = 0;
+  while (position < value.length) {
+    separators.lastIndex = position;
+    separators.exec(value);
+    urlToken.lastIndex = separators.lastIndex;
+    const url = urlToken.exec(value)?.[0];
+    if (!url) return;
+    position = urlToken.lastIndex;
+    if (url.endsWith(",")) {
+      yield url.replace(/,+$/, "");
+      continue;
+    }
+
+    // Descriptors can contain parentheses. A comma inside them is not a separator.
+    descriptorTail.lastIndex = position;
+    const tail = descriptorTail.exec(value)?.[0] ?? "";
+    position = descriptorTail.lastIndex;
+    if (value[position] === ",") position++;
+    if (hasValidSrcsetDescriptors(tail.match(/[^\t\n\f\r ]+/g) ?? [])) yield url;
+  }
+}
+
 /**
  * Verifies an exported HTML5 ZIP is strictly self-contained and itch.io subdirectory-iframe compatible:
  * - Passes full PKZIP EOCD / Central Directory / Local Header / GP flags / CRC-32 validation
@@ -283,7 +333,7 @@ export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
   const referencedSet = new Set<string>();
   const validateRef = (rawRefInput: string, fromEntry: string, context: string) => {
     const rawRef = rawRefInput.trim();
-    if (!rawRef || rawRef.startsWith("#") || rawRef.startsWith("data:") || rawRef.startsWith("blob:")) {
+    if (!rawRef || rawRef.startsWith("#") || /^(?:data|blob):/i.test(rawRef)) {
       return;
     }
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawRef) || rawRef.startsWith("//")) {
@@ -328,28 +378,6 @@ export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
     for (const m of css.matchAll(importRe)) {
       validateRef(m[1] ?? m[2] ?? "", fromEntry, "css @import");
     }
-  };
-
-  const parseSrcsetUrls = (raw: string): string[] => {
-    const urls: string[] = [];
-    let i = 0;
-    const n = raw.length;
-    while (i < n) {
-      while (i < n && (raw[i] === "," || /\s/.test(raw[i]!))) i++;
-      if (i >= n) break;
-      const start = i;
-      if (raw.slice(i, i + 5).toLowerCase() === "data:") {
-        while (i < n && !/\s/.test(raw[i]!)) i++;
-        urls.push(raw.slice(start, i));
-        while (i < n && raw[i] !== ",") i++;
-      } else {
-        while (i < n && raw[i] !== "," && !/\s/.test(raw[i]!)) i++;
-        urls.push(raw.slice(start, i));
-        while (i < n && raw[i] !== ",") i++;
-      }
-      if (i < n && raw[i] === ",") i++;
-    }
-    return urls;
   };
 
   const scanHtml = (htmlRaw: string, fromEntry: string) => {

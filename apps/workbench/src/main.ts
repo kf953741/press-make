@@ -3,6 +3,7 @@ import {
   shouldSubmitComposerKeydown,
   type BridgeMode,
 } from "./bridge-client.js";
+import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
 import type {
   DesktopInfo,
@@ -39,13 +40,19 @@ interface DeferredAbCommit {
   displayedConfigValues: Record<string, number | boolean>;
 }
 
-interface DeferredMountRequest {
+interface PreviewMountOptions {
   projectSessionId?: string;
   revision?: number;
   seed?: number;
   sceneId?: string;
   captureFreeze?: boolean;
   abCommit?: DeferredAbCommit;
+}
+
+interface DeferredMountRequest extends PreviewMountOptions {
+  requestSeq: number;
+  projectSessionId: string;
+  preview?: PreviewSessionInfo;
 }
 
 const state = {
@@ -73,10 +80,13 @@ const state = {
   isMutatingTurn: false,
   workspaceSyncPending: false,
   pendingMount: null as DeferredMountRequest | null,
+  mountRequestSeq: 0,
   abRequestSeq: 0,
   diffRequestSeq: 0,
   imeComposing: false,
 };
+
+let mountingStage: { request: DeferredMountRequest; controller: AbortController } | null = null;
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -224,11 +234,16 @@ async function applyTheme(theme: WorkbenchTheme): Promise<{ ok: boolean; theme: 
 function hasUsableStageBox(): boolean {
   if (state.activeTab !== "game") return false;
   const rect = dom.stageFrameBox.getBoundingClientRect();
-  return rect.width >= 16 && rect.height >= 16;
+  return rect.width >= 16 && rect.height >= 16 && getComputedStyle(dom.stageFrameBox).visibility === "visible";
 }
 
 function setActiveTab(tab: WorkbenchTab): void {
   state.activeTab = tab;
+  if (tab !== "game" && mountingStage) {
+    const { request, controller } = mountingStage;
+    if (isCurrentMount(request)) state.pendingMount = request;
+    controller.abort();
+  }
   for (const btn of dom.stageTabs.querySelectorAll<HTMLButtonElement>(".tab")) {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   }
@@ -243,9 +258,14 @@ function setActiveTab(tab: WorkbenchTab): void {
   }
   if (tab === "game" && state.pendingMount) {
     const deferred = state.pendingMount;
-    state.pendingMount = null;
     window.requestAnimationFrame(() => {
-      void mountPreviewRevision(deferred);
+      if (state.pendingMount !== deferred || !hasUsableStageBox()) return;
+      state.pendingMount = null;
+      void mountPreviewRequest(deferred).catch((err) => {
+        if (isCurrentMount(deferred) && !/superseded/i.test(String(err))) {
+          showToast(`预览启动失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+        }
+      });
     });
   }
   if (tab === "diff") {
@@ -954,72 +974,88 @@ function setFreezeFrame(dataUrl: string | null): void {
   }
 }
 
-async function mountPreviewRevision(opts?: DeferredMountRequest): Promise<PreviewSessionInfo | null> {
+function isCurrentMount(request: DeferredMountRequest): boolean {
+  return request.requestSeq === state.mountRequestSeq &&
+    request.projectSessionId === state.snapshot?.projectSessionId &&
+    (!request.abCommit || request.abCommit.reqSeq === state.abRequestSeq);
+}
+
+async function mountPreviewRevision(opts: PreviewMountOptions = {}): Promise<PreviewSessionInfo | null> {
   const snap = state.snapshot;
   if (!snap) return null;
-  if (opts?.projectSessionId && opts.projectSessionId !== snap.projectSessionId) {
+  if (opts.projectSessionId && opts.projectSessionId !== snap.projectSessionId) {
     return null;
   }
-  if (opts?.abCommit && opts.abCommit.reqSeq !== state.abRequestSeq) {
-    return null;
-  }
-
-  // P0-1 & P0-3: Never initialize Phaser inside a hidden 0x0 tab container; preserve session & A/B commit metadata!
-  if (!hasUsableStageBox()) {
-    state.pendingMount = {
-      ...(opts ?? {}),
-      projectSessionId: snap.projectSessionId,
-    };
+  if (opts.abCommit && opts.abCommit.reqSeq !== state.abRequestSeq) {
     return null;
   }
   state.pendingMount = null;
-
-  const preview = await desktop.startPreview({
-    projectId: snap.project.projectId,
+  return mountPreviewRequest({
+    ...opts,
+    requestSeq: ++state.mountRequestSeq,
     projectSessionId: snap.projectSessionId,
-    ...(opts?.revision !== undefined ? { revision: opts.revision } : {}),
-    ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
-    ...(opts?.sceneId !== undefined ? { sceneId: opts.sceneId } : {}),
   });
+}
 
-  if (state.snapshot?.projectSessionId !== snap.projectSessionId) {
-    return null;
-  }
-  if (opts?.abCommit && opts.abCommit.reqSeq !== state.abRequestSeq) {
-    return null;
-  }
+async function mountPreviewRequest(request: DeferredMountRequest): Promise<PreviewSessionInfo | null> {
+  const snap = state.snapshot;
+  const canMount = () => {
+    if (!isCurrentMount(request)) return false;
+    if (hasUsableStageBox()) return true;
+    state.pendingMount = request;
+    return false;
+  };
+  if (!snap || !canMount()) return null;
+
+  const preview = request.preview ?? await desktop.startPreview({
+    projectId: snap.project.projectId,
+    projectSessionId: request.projectSessionId,
+    ...(request.revision !== undefined ? { revision: request.revision } : {}),
+    ...(request.seed !== undefined ? { seed: request.seed } : {}),
+    ...(request.sceneId !== undefined ? { sceneId: request.sceneId } : {}),
+  });
+  request.preview = preview;
+  if (preview.projectSessionId !== request.projectSessionId || !canMount()) return null;
 
   dom.welcomeOverlay.classList.add("hidden");
   clearSelectionUi();
 
-  const mountRes = await stage.mount(dom.stageFrame, {
-    preview,
-    enableBridge: true,
-    captureFreezeFrame: Boolean(opts?.captureFreeze),
-    onFreezeFrame: setFreezeFrame,
-    captureRect: captureStageFreezeUrl,
-  });
-
-  if (!mountRes.mounted) {
-    return null;
-  }
-  if (opts?.abCommit) {
-    if (opts.abCommit.reqSeq !== state.abRequestSeq || state.snapshot?.projectSessionId !== snap.projectSessionId) {
-      return null;
-    }
-    stage.setAbState({
-      active: true,
-      revA: opts.abCommit.revA,
-      revB: opts.abCommit.revB,
-      showing: opts.abCommit.side,
-      seed: opts.abCommit.seed,
-      sceneId: opts.abCommit.sceneId,
-      displayedConfigValues: { ...opts.abCommit.displayedConfigValues },
+  const controller = new AbortController();
+  mountingStage = { request, controller };
+  const ab = request.abCommit;
+  const tuningSpecs = snap.config?.specs;
+  let mounted: Awaited<ReturnType<SingleStageController["mount"]>>;
+  try {
+    mounted = await stage.mount(dom.stageFrame, {
+      preview,
+      enableBridge: true,
+      captureFreezeFrame: Boolean(request.captureFreeze),
+      onFreezeFrame: setFreezeFrame,
+      captureRect: captureStageFreezeUrl,
+      canMount,
+      signal: controller.signal,
+      ...(tuningSpecs ? { tuningSpecs } : {}),
+      ...(ab ? {
+        abState: {
+          active: true,
+          revA: ab.revA,
+          revB: ab.revB,
+          showing: ab.side,
+          seed: ab.seed,
+          sceneId: ab.sceneId,
+          displayedConfigValues: { ...ab.displayedConfigValues },
+        },
+      } : {}),
     });
-  } else if (mountRes.bridge.mode === "connected") {
+  } finally {
+    if (mountingStage?.controller === controller) mountingStage = null;
+  }
+  if (!mounted.mounted || !isCurrentMount(request)) return null;
+  if (!ab && mounted.bridge.mode === "connected") {
     const dirty = getDirtyPatch();
     if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
       await stage.bridge.tune(dirty);
+      if (!isCurrentMount(request)) return null;
     }
   }
 
@@ -1404,24 +1440,17 @@ async function handleRollback(targetRevision: number): Promise<void> {
         stage.setAbState(null);
         state.savedPreAbDraft = null;
         setActiveTab("game");
-        const mountT0 = performance.now();
-        await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-        if (stage.getBridgeMode() === "connected") {
-          for (let i = 0; i < 20; i++) {
-            const proj = stage.getLastProjection();
-            if (proj && proj.objects.length > 0) break;
-            await new Promise((r) => setTimeout(r, 40));
-          }
-        }
-        const firstInteractiveMs = Math.round(performance.now() - mountT0);
-        if (res.rollbackTimingMs) {
-          state.lastRollbackBadge = `SQL ${res.rollbackTimingMs.sqlCommitMs}ms / 宿主总计 ${res.rollbackTimingMs.totalMs}ms / 首帧可操作 ${firstInteractiveMs}ms`;
-        }
-        showToast(
-          res.rollbackTimingMs
-            ? `已回退至 v${targetRevision}（SQL ${res.rollbackTimingMs.sqlCommitMs}ms · 宿主总计 ${res.rollbackTimingMs.totalMs}ms · 首帧可操作 ${firstInteractiveMs}ms）`
-            : `已回退至 v${targetRevision}`,
+        const revision = res.revision.revision;
+        const firstInteractiveMs = await measureFirstInteractiveMs(
+          () => mountPreviewRevision({ revision, captureFreeze: true }),
+          (preview) => hasUsableStageBox() && stage.getCurrentPreview() === preview &&
+              stage.getBridgeMode() === "connected"
+            ? stage.getLastProjection()
+            : undefined,
         );
+        const timing = res.rollbackTimingMs && formatRollbackTiming(res.rollbackTimingMs, firstInteractiveMs);
+        state.lastRollbackBadge = timing ?? "";
+        showToast(`已回退至 v${targetRevision}${timing ? `（${timing}）` : ""}`);
       }
     } else if (res.errorCode === "TURN_CANCELLED") {
       showToast("回退已取消");

@@ -152,7 +152,13 @@ export function registerDesktopIpc(params: {
   let lifecycleQueue: Promise<unknown> = Promise.resolve();
 
   const runLifecycleSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = lifecycleQueue.then(fn, fn);
+    // Capture the request's order before any authorization I/O or queued operation can run.
+    const generation = ++projectRequestSequence;
+    const next = lifecycleQueue.then(() => {
+      if (generation < lifecycleGeneration) throw new Error("Project operation was superseded");
+      lifecycleGeneration = generation;
+      return fn();
+    });
     lifecycleQueue = next.then(
       () => undefined,
       () => undefined,
@@ -160,30 +166,27 @@ export function registerDesktopIpc(params: {
     return next;
   };
 
-  const switchProject = (generation: number, load: () => Promise<StudioProjectSnapshot>) =>
-    runLifecycleSerialized(async () => {
-      if (generation < lifecycleGeneration) throw new Error("Project operation was superseded");
-      lifecycleGeneration = generation;
-      const prevOrigin = activePreviewOrigin;
-      activeProject = null;
-      clearPreview();
-      try {
-        const snap = await load();
-        authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
-        activeProject = snap;
-        return snap;
-      } catch (err) {
-        const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
-        if (stillOpen) {
-          activeProject = stillOpen;
-          setPreviewOrigin(stillOpen.preview?.origin ?? prevOrigin);
-        } else {
-          activeProject = null;
-          clearPreview();
-        }
-        throw err;
+  const switchProject = async (load: () => Promise<StudioProjectSnapshot>) => {
+    const prevOrigin = activePreviewOrigin;
+    activeProject = null;
+    clearPreview();
+    try {
+      const snap = await load();
+      authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
+      activeProject = snap;
+      return snap;
+    } catch (err) {
+      const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
+      if (stillOpen) {
+        activeProject = stillOpen;
+        setPreviewOrigin(stillOpen.preview?.origin ?? prevOrigin);
+      } else {
+        activeProject = null;
+        clearPreview();
       }
-    });
+      throw err;
+    }
+  };
 
   const currentSessionFor = (req: { projectId: string; projectSessionId?: string | undefined }): string => {
     if (!activeProject || activeProject.project.projectId !== req.projectId) {
@@ -258,24 +261,22 @@ export function registerDesktopIpc(params: {
     params.worker.call<StudioProjectSnapshot>("getProjectState"),
   );
 
-  handle(IPC_CHANNELS.createManagedProject, async (_ev, rawReq) => {
+  handle(IPC_CHANNELS.createManagedProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
     const req = CreateManagedProjectRequestSchema.parse(rawReq ?? {});
-    const generation = ++projectRequestSequence;
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     const stamp = Date.now().toString(36);
     const targetDir = path.join(canonicalManagedRoot, `${sanitizeSlug(req.name)}-${stamp}`);
     authorizedProjectDirs.add(await canonicalize(targetDir));
-    return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("createProject", {
+    return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
       name: req.name,
       skeletonId: req.skeletonId,
       autoBootstrapV1: req.autoBootstrapV1,
     }));
-  });
+  }));
 
-  handle(IPC_CHANNELS.createProjectAtAuthorizedDir, async (_ev, rawReq) => {
+  handle(IPC_CHANNELS.createProjectAtAuthorizedDir, (_ev, rawReq) => runLifecycleSerialized(async () => {
     const req = CreateProjectRequestSchema.parse(rawReq);
-    const generation = ++projectRequestSequence;
     const canonicalTarget = await canonicalize(req.targetDir);
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     if (
@@ -284,12 +285,11 @@ export function registerDesktopIpc(params: {
     ) {
       throw new Error("Target directory was not authorized via native picker");
     }
-    return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("createProject", req));
-  });
+    return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", req));
+  }));
 
-  handle(IPC_CHANNELS.openProject, async (_ev, rawReq) => {
+  handle(IPC_CHANNELS.openProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
     const req = OpenProjectRequestSchema.parse(rawReq);
-    const generation = ++projectRequestSequence;
     const canonicalTarget = await canonicalize(req.projectDir);
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     if (
@@ -298,12 +298,11 @@ export function registerDesktopIpc(params: {
     ) {
       throw new Error("Project directory was not authorized via native picker");
     }
-    return switchProject(generation, () => params.worker.call<StudioProjectSnapshot>("openProject", req));
-  });
+    return switchProject(() => params.worker.call<StudioProjectSnapshot>("openProject", req));
+  }));
 
   handle(IPC_CHANNELS.closeProject, () =>
     runLifecycleSerialized(async () => {
-      lifecycleGeneration = ++projectRequestSequence;
       activeProject = null;
       clearPreview();
       return params.worker.call("closeProject");

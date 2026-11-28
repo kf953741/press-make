@@ -1,3 +1,4 @@
+import type { TuningParamSpec } from "@pressmake/protocol";
 import { PreviewBridgeClient, type BridgeConnectResult, type BridgeMode } from "./bridge-client.js";
 import type { PreviewSessionInfo, StageProjectionSnapshot } from "./types.js";
 
@@ -7,6 +8,10 @@ export interface StageMountOptions {
   captureFreezeFrame?: boolean;
   onFreezeFrame?: (dataUrl: string | null) => void;
   captureRect?: () => Promise<string | null>;
+  tuningSpecs?: readonly TuningParamSpec[];
+  canMount?: () => boolean;
+  signal?: AbortSignal;
+  abState?: AbCompareState;
 }
 
 export interface AbCompareState {
@@ -94,93 +99,92 @@ export class SingleStageController {
     opts: StageMountOptions,
   ): Promise<{ preview: PreviewSessionInfo; bridge: BridgeConnectResult; mounted: boolean }> {
     const seq = ++this.mountSeq;
+    const canContinue = () =>
+      seq === this.mountSeq && !opts.signal?.aborted && (opts.canMount?.() ?? true);
+    const superseded = { preview: opts.preview, bridge: { mode: "superseded" as const }, mounted: false };
+    if (!canContinue()) return superseded;
 
-    // 1. Optional smooth freeze-frame capture before tearing down outgoing revision
-    if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
-      const frozen = await opts.captureRect().catch(() => null);
-      if (seq !== this.mountSeq) {
-        return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
+    let cancelLoad: (() => void) | undefined;
+    const cancelNavigation = () => {
+      if (seq !== this.mountSeq) return;
+      cancelLoad?.();
+      this.bridge.disconnectImmediate();
+      this.currentPreview = null;
+      void this.unloadIframeToBlank(iframe);
+    };
+
+    try {
+      // Capture the outgoing revision before tearing it down.
+      if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
+        const frozen = await opts.captureRect().catch(() => null);
+        if (!canContinue()) return superseded;
+        if (frozen) opts.onFreezeFrame(frozen);
       }
-      if (frozen) {
-        opts.onFreezeFrame(frozen);
+
+      await this.bridge.teardown();
+      if (!canContinue()) return superseded;
+      const unloaded = await this.unloadIframeToBlank(iframe);
+      if (!canContinue()) return superseded;
+      if (!unloaded) {
+        throw new Error("Previous preview iframe did not finish unloading cleanly");
       }
-    }
 
-    // 2. Gracefully tear down active bridge (suspends WebAudio & clears stuck keys) and confirm old document unloaded
-    await this.bridge.teardown();
-    if (seq !== this.mountSeq) {
-      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
-    }
-    const unloaded = await this.unloadIframeToBlank(iframe);
-    if (seq !== this.mountSeq) {
-      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
-    }
-    if (!unloaded) {
-      if (opts.onFreezeFrame) opts.onFreezeFrame(null);
-      throw new Error("Previous preview iframe did not finish unloading cleanly");
-    }
+      // Leaving Game during load cancels the navigation before the stage is hidden.
+      opts.signal?.addEventListener("abort", cancelNavigation, { once: true });
+      const enableBridge = opts.enableBridge !== false;
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          iframe.removeEventListener("load", onLoad);
+          iframe.removeEventListener("error", onError);
+          clearTimeout(timer);
+          cancelLoad = undefined;
+        };
+        const onLoad = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = () => {
+          cleanup();
+          reject(new Error("Preview iframe failed to load"));
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error("Preview iframe load timed out"));
+        }, 15_000);
 
-    const enableBridge = opts.enableBridge !== false;
-    const targetUrl = this.buildPreviewUrl(opts.preview, enableBridge);
-
-    // 3. Load into our single iframe and wait for onload
-    await new Promise<void>((resolve, reject) => {
-      let done = false;
-      const cleanup = () => {
-        iframe.removeEventListener("load", onLoad);
-        iframe.removeEventListener("error", onError);
-        clearTimeout(timer);
-      };
-      const onLoad = () => {
-        if (done) return;
-        done = true;
-        cleanup();
-        resolve();
-      };
-      const onError = () => {
-        if (done) return;
-        done = true;
-        cleanup();
-        reject(new Error("Preview iframe failed to load"));
-      };
-      const timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        cleanup();
-        reject(new Error("Preview iframe load timed out"));
-      }, 15_000);
-
-      iframe.addEventListener("load", onLoad);
-      iframe.addEventListener("error", onError);
-      iframe.src = targetUrl;
-    });
-
-    if (seq !== this.mountSeq) {
-      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
-    }
-
-    this.currentPreview = opts.preview;
-
-    // 4. Establish MessageChannel + Nonce bridge (waits for Phaser scene ready; degrades gracefully for legacy Stage 1)
-    let bridgeResult: BridgeConnectResult = { mode: "legacy" };
-    if (enableBridge && iframe.contentWindow && opts.preview.bridgeNonce) {
-      bridgeResult = await this.bridge.connect({
-        targetWindow: iframe.contentWindow,
-        targetOrigin: opts.preview.origin,
-        nonce: opts.preview.bridgeNonce,
+        cancelLoad = onLoad;
+        iframe.addEventListener("load", onLoad);
+        iframe.addEventListener("error", onError);
+        iframe.src = this.buildPreviewUrl(opts.preview, enableBridge);
       });
-    }
 
-    if (seq !== this.mountSeq || bridgeResult.mode === "superseded") {
-      return { preview: opts.preview, bridge: { mode: "superseded" }, mounted: false };
-    }
+      if (!canContinue()) {
+        cancelNavigation();
+        return superseded;
+      }
 
-    // 5. Clear freeze-frame overlay smoothly
-    if (opts.onFreezeFrame) {
-      opts.onFreezeFrame(null);
-    }
+      let bridgeResult: BridgeConnectResult = { mode: "legacy" };
+      if (enableBridge && iframe.contentWindow && opts.preview.bridgeNonce) {
+        bridgeResult = await this.bridge.connect({
+          targetWindow: iframe.contentWindow,
+          targetOrigin: opts.preview.origin,
+          nonce: opts.preview.bridgeNonce,
+          ...(opts.tuningSpecs ? { tuningSpecs: opts.tuningSpecs } : {}),
+        });
+      }
 
-    return { preview: opts.preview, bridge: bridgeResult, mounted: true };
+      if (!canContinue() || bridgeResult.mode === "superseded") {
+        cancelNavigation();
+        return superseded;
+      }
+
+      this.currentPreview = opts.preview;
+      if (opts.abState) this.setAbState(opts.abState);
+      return { preview: opts.preview, bridge: bridgeResult, mounted: true };
+    } finally {
+      opts.signal?.removeEventListener("abort", cancelNavigation);
+      if (seq === this.mountSeq) opts.onFreezeFrame?.(null);
+    }
   }
 
   async unmount(iframe: HTMLIFrameElement): Promise<void> {

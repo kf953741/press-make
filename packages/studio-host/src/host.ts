@@ -205,7 +205,7 @@ export class StudioHost {
     settledPromise: Promise<TurnExecutionResult>;
   } | null = null;
   private bootstrapPromise: Promise<TurnExecutionResult> | null = null;
-  private lifecycleChain: Promise<void> = Promise.resolve();
+  private lifecycleChain: Promise<void> | null = null;
   private previewChain: Promise<void> = Promise.resolve();
   private previewGeneration = 0;
 
@@ -225,13 +225,15 @@ export class StudioHost {
   private async withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.lifecycleChain;
     let release!: () => void;
-    this.lifecycleChain = new Promise<void>((resolve) => {
+    const tail = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await prev.catch(() => {});
+    this.lifecycleChain = tail;
+    await prev;
     try {
       return await fn();
     } finally {
+      if (this.lifecycleChain === tail) this.lifecycleChain = null;
       release();
     }
   }
@@ -362,8 +364,9 @@ export class StudioHost {
 
   async createProject(rawReq: CreateProjectRequest): Promise<StudioProjectSnapshot> {
     const req = CreateProjectRequestSchema.parse(rawReq);
-    // Synchronously fence off the currently active project BEFORE the first `await`!
-    if (this.activeProject) {
+    // Fence an idle project's writes immediately. Queued switches fence when their turn starts,
+    // so they cannot invalidate an earlier open while it is preparing its snapshot.
+    if (!this.lifecycleChain && this.activeProject) {
       this.closingProjects.add(this.activeProject);
     }
     return this.withLifecycleLock(async () => {
@@ -405,12 +408,12 @@ export class StudioHost {
 
   async openProject(rawReq: OpenProjectRequest): Promise<StudioProjectSnapshot> {
     const req = OpenProjectRequestSchema.parse(rawReq);
-    // Validate target project directory BEFORE fencing or closing the currently active project!
-    await this.prevalidateOpenProjectDir(req.projectDir);
-    if (this.activeProject) {
-      this.closingProjects.add(this.activeProject);
-    }
-    return this.withLifecycleLock(() => this.openProjectUnlocked(req));
+    return this.withLifecycleLock(async () => {
+      // Preserve the active project when validation fails, without letting filesystem latency
+      // reorder this open with other opens, creates, or closes.
+      await this.prevalidateOpenProjectDir(req.projectDir);
+      return this.openProjectUnlocked(req);
+    });
   }
 
   private async openProjectUnlocked(req: OpenProjectRequest): Promise<StudioProjectSnapshot> {
@@ -424,33 +427,37 @@ export class StudioHost {
     });
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
 
-    const projRow = opened.ledger.getProject(opened.project.projectId);
-    if (
-      req.autoBootstrapV1 &&
-      !opened.needsRepair &&
-      !opened.busyByOtherProcess &&
-      projRow &&
-      projRow.pointers.previewRev === null
-    ) {
-      void this.ensureV1Bootstrapped({ projectId: opened.project.projectId }).catch(() => {
-        // Reflected in authoritative ledger/events
-      });
-    }
+    try {
+      const projRow = opened.ledger.getProject(opened.project.projectId);
+      if (
+        req.autoBootstrapV1 &&
+        !opened.needsRepair &&
+        !opened.busyByOtherProcess &&
+        projRow &&
+        projRow.pointers.previewRev === null
+      ) {
+        void this.ensureV1Bootstrapped({ projectId: opened.project.projectId }).catch(() => {
+          // Reflected in authoritative ledger/events
+        });
+      }
 
-    const snap = await this.getProjectState();
-    this.emit({
-      type: "project_state_changed",
-      bootstrapState: snap.bootstrapState,
-      previewRev: snap.pointers.previewRev,
-      casVersion: snap.pointers.casVersion,
-    });
-    return snap;
+      const snap = await this.getProjectState();
+      this.emit({
+        type: "project_state_changed",
+        bootstrapState: snap.bootstrapState,
+        previewRev: snap.pointers.previewRev,
+        casVersion: snap.pointers.casVersion,
+      });
+      return snap;
+    } catch (err) {
+      await this.closeProjectUnlocked();
+      throw err;
+    }
   }
 
   async closeProject(): Promise<void> {
-    // Synchronously fence off the currently active project BEFORE the first `await` so no turn
-    // can acquire a SQLite write lease while preview teardown or close is in progress!
-    if (this.activeProject) {
+    // An immediately closing project must reject new writes before the first await.
+    if (!this.lifecycleChain && this.activeProject) {
       this.closingProjects.add(this.activeProject);
     }
     return this.withLifecycleLock(() => this.closeProjectUnlocked());
@@ -475,16 +482,19 @@ export class StudioHost {
       ]);
     }
 
-    await this.stopPreview();
-    if (ctx) {
-      if (ctx.draftPreview) {
-        await rm(ctx.draftPreview.outDir, { recursive: true, force: true }).catch(() => {});
-        delete ctx.draftPreview;
-      }
-      try {
-        ctx.ledger.close();
-      } finally {
-        this.activeProject = null;
+    try {
+      await this.stopPreview();
+    } finally {
+      if (ctx) {
+        if (ctx.draftPreview) {
+          await rm(ctx.draftPreview.outDir, { recursive: true, force: true }).catch(() => {});
+          delete ctx.draftPreview;
+        }
+        try {
+          ctx.ledger.close();
+        } finally {
+          this.activeProject = null;
+        }
       }
     }
   }

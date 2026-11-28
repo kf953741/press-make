@@ -161,12 +161,17 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
 
   let disposed = false;
   let activePort: MessagePort | null = null;
+  let readyTimer: number | undefined;
   let projectionTimer: number | undefined;
   let selectedObjectId: string | null = null;
   let lastSentKey = "";
   let messageListener: ((ev: MessageEvent) => void) | null = null;
 
   const stopPort = () => {
+    if (readyTimer !== undefined) {
+      window.clearTimeout(readyTimer);
+      readyTimer = undefined;
+    }
     if (projectionTimer !== undefined) {
       window.clearInterval(projectionTimer);
       projectionTimer = undefined;
@@ -247,17 +252,8 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
       };
       if (disposed) return;
 
-      let readyAnnounced = false;
-      let readyTimer: number | undefined;
-      const clearReadyTimer = () => {
-        if (readyTimer !== undefined) {
-          window.clearTimeout(readyTimer);
-          readyTimer = undefined;
-        }
-      };
-
       messageListener = (ev: MessageEvent) => {
-        if (disposed || readyAnnounced) return;
+        if (disposed) return;
         const ok = validateBridgeHandshake({
           meta,
           origin: ev.origin,
@@ -267,13 +263,15 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         });
         if (!ok) return;
 
-        // If a slow boot superseded an earlier waiting handshake port, cleanly replace it instead of locking out retries!
-        clearReadyTimer();
+        // Ready may have been sent to an already timed-out port. Keep accepting retries
+        // from the exact same authenticated parent until teardown.
         stopPort();
         const port = ev.ports[0]!;
         activePort = port;
+        let ready = false;
 
         port.onmessage = (portEv: MessageEvent) => {
+          if (!ready || activePort !== port) return;
           const msg = portEv.data as Record<string, unknown> | null;
           if (!msg || typeof msg !== "object") return;
           const reqId = typeof msg.reqId === "string" ? msg.reqId : undefined;
@@ -351,13 +349,11 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
           if (msg.type === "pm:bridge:teardown") {
             deps.clearInputs();
             deps.suspendAudio();
-            selectedObjectId = null;
-            deps.setSelectedObjectId(null);
             port.postMessage({
               type: "pm:bridge:torn_down",
               ...(reqId ? { reqId } : {}),
             });
-            stopPort();
+            cleanup();
           }
         };
 
@@ -369,11 +365,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
             return;
           }
           readyTimer = undefined;
-          readyAnnounced = true;
-          if (messageListener) {
-            window.removeEventListener("message", messageListener);
-            messageListener = null;
-          }
+          ready = true;
           port.postMessage({
             type: "pm:bridge:ready",
             protocolVersion: 1,

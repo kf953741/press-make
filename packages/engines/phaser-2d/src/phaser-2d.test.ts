@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BuiltArtifactSchema, isValidBase32Digest } from "@pressmake/protocol";
 import { Phaser2DEngineAdapter } from "./adapter.js";
 import {
@@ -11,6 +11,7 @@ import {
 } from "../templates/sunlit-cove/src/game/sim.js";
 import {
   hitTestProjectedObjects,
+  initDormantPreviewBridge,
   isLocalPreviewBridgeHost,
   sanitizeWhitelistedTuningPatch,
   validateBridgeHandshake,
@@ -128,6 +129,105 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(simA.state.hull).toBe(3);
     expect(simA.state.passedRingIds).toEqual([]);
     expect(simA.state.player.y).toBe(level.spawn.y);
+  });
+
+  it.each([550, 720])("accepts a live retry when the scene becomes ready at %ims", async (readyAtMs) => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    const meta = {
+      protocolVersion: 1,
+      nonce: "deadbeef0123456789abcdef01234567",
+      parentOrigin: "pressmake://workbench",
+    };
+    const parent = {};
+    const previewWindow = Object.assign(new EventTarget(), {
+      parent,
+      location: new URL("http://127.0.0.1:45678/?pm_bridge=1"),
+      innerWidth: 800,
+      innerHeight: 450,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    });
+    vi.stubGlobal("window", previewWindow);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => meta }));
+    const sim = {
+      state: { sceneId: "cove-main", seed: 42, phase: "menu", tick: 0, score: 0,
+        passedRingIds: [], hull: 3, maxHull: 3, boostCharge: 1 },
+      level: { rings: [] },
+      getTuning: () => ({ turnRate: 3.1 }),
+    } as unknown as SunlitCoveSim;
+    const clearInputs = vi.fn();
+    const suspendAudio = vi.fn();
+    const dispose = initDormantPreviewBridge({
+      sim,
+      specs: [],
+      isReady: () => Date.now() - started >= readyAtMs,
+      projectObjects: () => [],
+      setSelectedObjectId: vi.fn(),
+      clearInputs,
+      suspendAudio,
+      restartRun: vi.fn(),
+    });
+    const postConnect = (port: object, origin = meta.parentOrigin, nonce = meta.nonce, source = parent) => {
+      previewWindow.dispatchEvent(Object.assign(new Event("message"), {
+        origin,
+        source,
+        data: { type: "pm:bridge:connect", nonce, protocolVersion: 1 },
+        ports: [port],
+      }));
+    };
+    const makePort = () => ({
+      onmessage: null as ((event: { data: object }) => void) | null,
+      start: vi.fn(),
+      close: vi.fn(),
+      postMessage: vi.fn(),
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const timedOut = makePort();
+      postConnect(timedOut);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(timedOut.postMessage).not.toHaveBeenCalled();
+
+      // The parent has closed its end. A ready announcement can be sent here,
+      // but it cannot be received by that attempt.
+      await vi.advanceTimersByTimeAsync(99);
+      if (readyAtMs < 599) {
+        expect(timedOut.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "pm:bridge:ready" }));
+      }
+      const retry = makePort();
+      postConnect(retry);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(timedOut.close).toHaveBeenCalledOnce();
+      expect(retry.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+        type: "pm:bridge:ready",
+        nonce: meta.nonce,
+      }));
+      expect(retry.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "pm:bridge:projection" }));
+
+      const rejected = makePort();
+      postConnect(rejected, "http://127.0.0.1:45678");
+      postConnect(rejected, meta.parentOrigin, "wrong-nonce");
+      postConnect(rejected, meta.parentOrigin, meta.nonce, {});
+      expect(rejected.start).not.toHaveBeenCalled();
+      expect(retry.close).not.toHaveBeenCalled();
+
+      retry.onmessage?.({ data: { type: "pm:bridge:teardown", reqId: "teardown" } });
+      expect(retry.postMessage).toHaveBeenCalledWith({ type: "pm:bridge:torn_down", reqId: "teardown" });
+      expect(retry.close).toHaveBeenCalledOnce();
+      expect(clearInputs).toHaveBeenCalledOnce();
+      expect(suspendAudio).toHaveBeenCalledOnce();
+      postConnect(rejected);
+      expect(rejected.start).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      dispose();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it("enforces dormant preview bridge security guards, whitelisted tuning clamping, and DPI-independent object picking", () => {
