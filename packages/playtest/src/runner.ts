@@ -114,6 +114,8 @@ export class PlaywrightPlaytestRunner {
             "--no-first-run",
             "--no-default-browser-check",
             "--no-pings",
+            "--mute-audio",
+            "--disable-extensions",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--disable-background-networking",
@@ -127,10 +129,14 @@ export class PlaywrightPlaytestRunner {
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             `--proxy-server=http://127.0.0.1:${server.port}`,
             `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-            // On headless Windows runners (especially Windows arm64 Edge / SwiftShader VMs),
-            // disabling GPU compositing when WebGL is not required prevents 2D Phaser canvas
-            // stalls in software D3D11/ANGLE while preserving full OS sandbox isolation!
-            ...(process.platform === "win32" && !params.profile.requiresWebGL ? ["--disable-gpu"] : []),
+            // On headless Windows runners (especially Windows arm64 Edge / x64 SwiftShader VMs),
+            // `--disable-gpu` alone leaves SwiftShader software WebGL enabled (causing ~10 FPS
+            // CPU starvation and modulo-3 tick skipping). Disabling WebGL when the profile does
+            // not require it lets Phaser.AUTO select crisp 60 FPS Canvas2D with full OS sandbox!
+            ...((process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1") &&
+            !params.profile.requiresWebGL
+              ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
+              : []),
           ],
         });
       } catch (err) {
@@ -1157,6 +1163,8 @@ export async function verifyAdoptedAssetRendered(
       ...(resolvedBin.executablePath ? { executablePath: resolvedBin.executablePath } : {}),
       args: [
         "--no-first-run",
+        "--mute-audio",
+        "--disable-extensions",
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
         "--disable-background-networking",
@@ -1165,7 +1173,9 @@ export async function verifyAdoptedAssetRendered(
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
         `--proxy-server=http://127.0.0.1:${server.port}`,
         `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-        ...(process.platform === "win32" ? ["--disable-gpu"] : []),
+        ...(process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1"
+          ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
+          : []),
       ],
     });
     const context = await browser.newContext({

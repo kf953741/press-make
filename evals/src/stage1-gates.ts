@@ -514,6 +514,11 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
       createdAt: new Date().toISOString(),
       expiresAt: futureExpiry,
     });
+    if (!t4.committed || !t4.revision) {
+      throw new Error(
+        `Gate 5 Turn 4 (adopt_asset) failed to commit: code=${t4.errorCode ?? "none"}, msg=${t4.errorMessage ?? "none"}`,
+      );
+    }
 
     // Turn 5: Tune boostDurationMs -> 1050 (REAL dual-viewport Playwright verification!)
     p = ledger.getProject(project.projectId)!.pointers;

@@ -47,8 +47,11 @@ if (IS_SMOKE_TEST) {
   };
   process.on("uncaughtException", (err) => reportFatalSmokeError("uncaughtException", err));
   process.on("unhandledRejection", (err) => reportFatalSmokeError("unhandledRejection", err));
+  app.commandLine.appendSwitch("mute-audio");
   if (process.platform === "win32" && process.env.CI === "true") {
     app.disableHardwareAcceleration();
+    app.commandLine.appendSwitch("disable-webgl");
+    app.commandLine.appendSwitch("disable-webgl2");
   }
 }
 
