@@ -3,8 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CodingRunResult, RuntimeEvent, TurnCommand } from "@pressmake/protocol";
+import * as codexImages from "./codex/images.js";
 import {
   BYOK_PRESETS,
   CodexCodingSession,
@@ -16,6 +17,7 @@ import {
   probeCodexStatus,
   readCodexImage,
   redactSecrets,
+  redactSessionSnapshot,
   testByokConnection,
 } from "./index.js";
 
@@ -125,6 +127,14 @@ rl.on("line", (line) => {
   if (msg.method === "turn/start") {
     const tid = msg.params.threadId;
     send({ id: msg.id, result: { turn: { id: "turn_1" } } });
+    if (mode === "inline-image") {
+      const notifications = [
+        { method: "item/completed", params: { threadId: tid, item: { id: "img_1", type: "imageGeneration", status: "completed", result: pngB64 } } },
+        { method: "turn/completed", params: { threadId: tid, turn: { status: "completed" } } },
+      ];
+      process.stdout.write(notifications.map((value) => JSON.stringify(value) + "\\n").join(""));
+      return;
+    }
     if (mode === "image-only") {
       // Assert dangerous tools were disabled & external MCP disabled & reference image received
       const cfg = lastStartParams?.config || {};
@@ -179,6 +189,69 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
 
   beforeEach(async () => {
     tempDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-codex-test-"));
+  });
+
+  it.each(["raw", "URL", "Base64"] as const)("holds back the full %s variant of a long credential", (encoding) => {
+    const secret = encoding === "URL"
+      ? "fixture/" + "密".repeat(800)
+      : "fixture-" + "abcDEF49".repeat(330) + "-tail";
+    const variant = {
+      raw: secret,
+      URL: encodeURIComponent(secret),
+      Base64: Buffer.from(secret).toString("base64"),
+    }[encoding];
+    expect(variant.length).toBeGreaterThan(2048);
+    const redactor = new StreamingSecretRedactor([secret]);
+    const input = "before " + variant + " after";
+    let output = "";
+    for (let i = 0; i < input.length; i += 137) {
+      output += redactor.push(input.slice(i, i + 137));
+    }
+    output += redactor.flush();
+    const expected = "before [REDACTED_SECRET] after";
+    expect(output).toHaveLength(expected.length);
+    expect(output).toBe(expected);
+  });
+
+  it("redacts escaped credentials in parsed snapshot strings and in malformed JSON", () => {
+    const secret = 'fixture "quoted" \\path\nnext line';
+    const snapshot = {
+      formatVersion: 1 as const,
+      adapterKind: "mock" as const,
+      provider: "mock",
+      modelId: "fixture",
+      activeLeafId: null,
+      savedAt: new Date().toISOString(),
+      headerJson: JSON.stringify({ description: secret, [secret]: null }),
+      entriesJson: JSON.stringify([{ content: [{ text: "before " + secret + " after" }] }]),
+    };
+    const redacted = redactSessionSnapshot(snapshot, [secret, "null"]);
+    if (redacted.adapterKind !== "mock") throw new Error("Expected a mock snapshot");
+    expect(JSON.parse(redacted.headerJson)).toEqual({
+      description: "[REDACTED_SECRET]",
+      "[REDACTED_SECRET]": null,
+    });
+    expect(JSON.parse(redacted.entriesJson)).toEqual([
+      { content: [{ text: "before [REDACTED_SECRET] after" }] },
+    ]);
+
+    const external = redactSessionSnapshot({
+      formatVersion: 1,
+      adapterKind: "codex-cli",
+      provider: "codex-cli",
+      modelId: snapshot.modelId,
+      restoreCapability: "transcript-only",
+      cliSessionId: null,
+      activeLeafId: null,
+      savedAt: snapshot.savedAt,
+      payloadJson: JSON.stringify({ transcript: [{ text: secret }] }),
+    }, [secret]);
+    if (external.adapterKind !== "codex-cli") throw new Error("Expected a Codex snapshot");
+    expect(JSON.parse(external.payloadJson)).toEqual({ transcript: [{ text: "[REDACTED_SECRET]" }] });
+
+    const malformed = redactSessionSnapshot({ ...snapshot, entriesJson: "[" + secret }, [secret]);
+    if (malformed.adapterKind !== "mock") throw new Error("Expected a mock snapshot");
+    expect(malformed.entriesJson).toBe("[[REDACTED_SECRET]");
   });
 
   afterEach(async () => {
@@ -367,6 +440,67 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     await expect(
       readCodexImage({ result: Buffer.from("not-an-image").toString("base64") }, "thr_safe", { CODEX_HOME: codexHome }),
     ).rejects.toThrow(/unsupported/i);
+  });
+
+  it.each(["session.cancel", "request.signal"])("cancels a held inline image read through %s", async (source) => {
+    const serverScript = path.join(tempDir, "fake-codex.mjs");
+    const workspaceDir = path.join(tempDir, "workspace");
+    await writeFile(serverScript, FAKE_CODEX_SERVER_JS, "utf8");
+    await mkdir(workspaceDir);
+    const png = makeRealPng();
+    const session = new CodexCodingSession({
+      sandboxBaseDir: path.join(tempDir, "sandbox"),
+      env: { ...buildCodexChildEnv(), FAKE_CODEX_MODE: "inline-image", FAKE_CODEX_PNG_B64: png.toString("base64") },
+      spawnSpec: { command: process.execPath, args: [serverScript] },
+    });
+    let markReadStarted!: (signal: AbortSignal) => void;
+    let releaseRead!: () => void;
+    const readStarted = new Promise<AbortSignal>((resolve) => { markReadStarted = resolve; });
+    const heldRead = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const read = vi.spyOn(codexImages, "readCodexImage").mockImplementationOnce(async (_item, _thread, _env, opts) => {
+      markReadStarted(opts!.signal!);
+      await heldRead;
+      return { bytes: png, mediaType: "image/png" };
+    });
+    const controller = new AbortController();
+    const attemptId = "att-image-cancel";
+    let outcome: CodingRunResult | undefined;
+    const run = session.run({
+      attemptId,
+      command: {
+        commandId: "cmd-image-cancel",
+        projectId: "proj-codex",
+        expectedRevision: 1,
+        expectedCasVersion: 1,
+        workerEpoch: 1,
+        kind: "edit",
+        prompt: "Generate a sailboat",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      workspaceDir,
+      systemPrompt: "Press Make agent",
+      userPrompt: "Generate a sailboat",
+      signal: controller.signal,
+    }).then((result) => { outcome = result; return result; });
+    try {
+      const signal = await Promise.race([
+        readStarted,
+        run.then((result) => { throw new Error("Run exited before image read: " + result.disposition); }),
+      ]);
+      const cancel = source === "session.cancel" ? session.cancel(attemptId) : controller.abort();
+      expect(signal.aborted).toBe(true);
+      await vi.waitFor(() => expect(outcome).toMatchObject({
+        disposition: "cancelled", cancelled: true, settled: false,
+      }), { timeout: 5_000 });
+      await cancel;
+      expect(outcome?.generatedImages).toBeUndefined();
+    } finally {
+      releaseRead();
+      controller.abort();
+      await run;
+      read.mockRestore();
+    }
   });
 
   it("drives CodexCodingSession dynamic tools, inline image capture, CodexImageProvider lockdown, and Pi migration", async () => {

@@ -190,6 +190,9 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
     }
   }
   if (snapshot.adapterKind === "pi-sdk") {
+    if (snapshot.activeLeafId === null) {
+      return { threadId: null, transcript: [] };
+    }
     // Preserve conversation continuity along ONLY the active branch (`activeLeafId` -> root),
     // never resurrecting rolled-back or abandoned sibling branches!
     try {
@@ -203,27 +206,21 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
       const entries = JSON.parse(snapshot.entriesJson) as RawPiEntry[];
       const transcript: CodexTranscriptEntry[] = [];
       if (Array.isArray(entries) && entries.length > 0) {
-        let activeChain: RawPiEntry[] = [];
-        if (snapshot.activeLeafId) {
-          const byId = new Map<string, RawPiEntry>();
-          for (const e of entries) {
-            if (typeof e?.id === "string" && e.id) byId.set(e.id, e);
-          }
-          const visited = new Set<string>();
-          let curId: string | null | undefined = snapshot.activeLeafId;
-          while (curId && !visited.has(curId)) {
-            visited.add(curId);
-            const node = byId.get(curId);
-            if (!node) break;
-            activeChain.push(node);
-            curId = node.parentId ?? null;
-          }
-          activeChain.reverse();
-        } else if (snapshot.activeLeafId === null) {
-          // Explicit null activeLeafId means root-reset empty branch (unless entries lack parent links)
-          const hasAnyParentLinks = entries.some((e) => typeof e?.parentId === "string");
-          activeChain = hasAnyParentLinks ? [] : entries;
+        const activeChain: RawPiEntry[] = [];
+        const byId = new Map<string, RawPiEntry>();
+        for (const e of entries) {
+          if (typeof e?.id === "string" && e.id) byId.set(e.id, e);
         }
+        const visited = new Set<string>();
+        let curId: string | null = snapshot.activeLeafId;
+        while (curId && !visited.has(curId)) {
+          visited.add(curId);
+          const node = byId.get(curId);
+          if (!node) break;
+          activeChain.push(node);
+          curId = node.parentId ?? null;
+        }
+        activeChain.reverse();
 
         for (const entry of activeChain) {
           if (entry?.type !== "message" || !entry.message) continue;
@@ -281,10 +278,8 @@ export class CodexCodingSession implements CodingSession {
     server: CodexAppServer | null;
     threadId: string | null;
     turnId: string | null;
-    aborted: boolean;
+    abort: () => Promise<void> | undefined;
     settleAbort: (() => void) | null;
-    settledPromise: Promise<void>;
-    resolveSettled: () => void;
   } | null = null;
   private readonly settledPromises = new Map<string, Promise<void>>();
 
@@ -307,37 +302,38 @@ export class CodexCodingSession implements CodingSession {
       resolveSettled = resolve;
     });
 
+    const attemptAbort = new AbortController();
     const attempt = {
       attemptId: request.attemptId,
       server: null as CodexAppServer | null,
       threadId: null as string | null,
       turnId: null as string | null,
-      aborted: Boolean(request.signal?.aborted),
       settleAbort: null as (() => void) | null,
-      settledPromise,
-      resolveSettled,
+      abort(): Promise<void> | undefined {
+        if (!attemptAbort.signal.aborted) {
+          attemptAbort.abort();
+          attempt.settleAbort?.();
+          if (attempt.server && attempt.threadId && attempt.turnId) {
+            void attempt.server
+              .request("turn/interrupt", { threadId: attempt.threadId, turnId: attempt.turnId }, 3_000)
+              .catch(() => {});
+          }
+        }
+        return attempt.server?.stop();
+      },
     };
     this.activeAttempt = attempt;
     this.settledPromises.set(request.attemptId, settledPromise);
 
-    const attemptAbort = new AbortController();
     const baseEnv = this.options.env ?? buildCodexChildEnv();
     const modelId = this.options.modelId?.trim() || "gpt-6.2-sol";
     const onAbort = () => {
-      attempt.aborted = true;
-      attemptAbort.abort();
-      attempt.settleAbort?.();
-      if (attempt.server && attempt.threadId && attempt.turnId) {
-        void attempt.server
-          .request("turn/interrupt", { threadId: attempt.threadId, turnId: attempt.turnId }, 3_000)
-          .catch(() => {});
-      }
-      void attempt.server?.stop();
+      void attempt.abort();
     };
-    if (!attempt.aborted) {
-      request.signal?.addEventListener("abort", onAbort, { once: true });
+    if (request.signal?.aborted) {
+      onAbort();
     } else {
-      attemptAbort.abort();
+      request.signal?.addEventListener("abort", onAbort, { once: true });
     }
 
     let stagedSkills: { root: string; cleanup: () => Promise<void> } | null = null;
@@ -345,7 +341,7 @@ export class CodexCodingSession implements CodingSession {
     const emit = (ev: RuntimeEvent) => onEvent?.(ev);
 
     try {
-      if (attempt.aborted) {
+      if (attemptAbort.signal.aborted) {
         return {
           attemptId: request.attemptId,
           disposition: "cancelled",
@@ -390,6 +386,7 @@ export class CodexCodingSession implements CodingSession {
       const ops = createRestrictedWorkspaceOps(realIsolatedWs);
 
       stagedSkills = await stageSkillsOutsideWorkspace(this.options.skillPaths ?? []);
+      attemptAbort.signal.throwIfAborted();
 
       let streamedText = "";
       let inputTokens = 0;
@@ -587,6 +584,7 @@ export class CodexCodingSession implements CodingSession {
                     signal: attemptAbort.signal,
                     maxBytes: remainingBudget,
                   });
+                  attemptAbort.signal.throwIfAborted();
                   totalImportedImageBytes += decoded.bytes.length;
                   const ext = decoded.mediaType === "image/jpeg" ? "jpg" : decoded.mediaType.slice(6);
                   const hash = createHash("sha256")
@@ -655,9 +653,7 @@ export class CodexCodingSession implements CodingSession {
       attempt.server = server;
 
       await server.initialize(20_000);
-      if (attempt.aborted) {
-        throw new Error("Turn cancelled");
-      }
+      attemptAbort.signal.throwIfAborted();
 
       const readCfg = await server.request<{ config?: Record<string, unknown> }>(
         "config/read",
@@ -800,7 +796,7 @@ export class CodexCodingSession implements CodingSession {
         idleTimer = null;
       }
 
-      if (attempt.aborted) {
+      if (attemptAbort.signal.aborted) {
         return {
           attemptId: request.attemptId,
           disposition: "cancelled",
@@ -846,9 +842,11 @@ export class CodexCodingSession implements CodingSession {
       const generatedImages = imageImports.size
         ? await Promise.race([Promise.all(imageImports.values()), abortGate])
         : [];
+      attemptAbort.signal.throwIfAborted();
 
       // Sync verified clean edits back from isolated sandbox into orchestrator candidate staging dir!
       await syncIsolatedWorkspaceBack(realIsolatedWs, request.workspaceDir);
+      attemptAbort.signal.throwIfAborted();
 
       this.threadId = activeThreadId;
       const now = new Date().toISOString();
@@ -877,7 +875,7 @@ export class CodexCodingSession implements CodingSession {
         ...(generatedImages.length ? { generatedImages } : {}),
       };
     } catch (err) {
-      const cancelled = attempt.aborted;
+      const cancelled = attemptAbort.signal.aborted;
       return {
         attemptId: request.attemptId,
         disposition: cancelled ? "cancelled" : "failed",
@@ -908,20 +906,8 @@ export class CodexCodingSession implements CodingSession {
   }
 
   async cancel(attemptId: string): Promise<void> {
-    if (this.activeAttempt && this.activeAttempt.attemptId === attemptId) {
-      this.activeAttempt.aborted = true;
-      this.activeAttempt.settleAbort?.();
-      if (this.activeAttempt.server && this.activeAttempt.threadId && this.activeAttempt.turnId) {
-        await this.activeAttempt.server
-          .request(
-            "turn/interrupt",
-            { threadId: this.activeAttempt.threadId, turnId: this.activeAttempt.turnId },
-            3_000,
-          )
-          .catch(() => {});
-      }
-      await this.activeAttempt.server?.stop();
-    }
+    const attempt = this.activeAttempt;
+    if (attempt?.attemptId === attemptId) await attempt.abort();
   }
 
   async awaitSettled(attemptId: string): Promise<void> {

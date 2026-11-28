@@ -300,6 +300,8 @@ export class LocalLedger {
       );
 
       CREATE INDEX IF NOT EXISTS idx_attempts_project ON attempts(project_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_attempts_committed_command ON attempts(project_id, command_id)
+        WHERE status = 'committed' AND committed_revision IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, revision DESC);
       CREATE INDEX IF NOT EXISTS idx_cost_project ON cost_ledger(project_id, created_at DESC);
     `);
@@ -845,6 +847,27 @@ export class LocalLedger {
     const row = this.db
       .prepare(`SELECT * FROM attempts WHERE command_id = ?`)
       .get(commandId) as Record<string, unknown> | undefined;
+    return row ? mapAttemptRow(row) : null;
+  }
+
+  getCommittedAttemptByCommandBase(projectId: string, commandId: string): AttemptRecord | null {
+    const retryPrefix = commandId + "-r";
+    // Binary bounds preserve exact prefix matching and keep SQLite on the command index.
+    const retryEnd = commandId + "-s";
+    const retryPattern = retryPrefix.replace(/[!%_]/g, "!$&") + "%";
+    const row = this.db
+      .prepare(
+        `SELECT * FROM attempts
+         WHERE project_id = $projectId
+           AND status = 'committed' AND committed_revision IS NOT NULL
+           AND command_id >= $commandId AND command_id < $retryEnd
+           AND (command_id = $commandId OR
+                (command_id >= $retryPrefix AND command_id LIKE $retryPattern ESCAPE '!'))
+         ORDER BY started_at DESC, command_id DESC LIMIT 1`,
+      )
+      .get({ projectId, commandId, retryPrefix, retryEnd, retryPattern }) as
+      | Record<string, unknown>
+      | undefined;
     return row ? mapAttemptRow(row) : null;
   }
 

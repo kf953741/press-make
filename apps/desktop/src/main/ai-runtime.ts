@@ -279,7 +279,7 @@ export class DesktopAiRuntime {
         }
         return;
       }
-      flushStreamRedactor();
+      // Tool events can occur between two fragments of the same assistant credential.
       onEvent(redactRuntimeEvent(ev, allSecrets));
     };
 

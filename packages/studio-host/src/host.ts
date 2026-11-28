@@ -174,7 +174,7 @@ export interface StudioHostOptions {
     params: StudioCodingSessionFactoryParams,
   ) => Promise<CodingSession> | CodingSession;
   /** Pluggable MediaProvider factory for idempotent AI asset generation (e.g., CodexImageProvider). */
-  mediaProviderFactory?: () =>
+  mediaProviderFactory?: (params: { turnToken: string | undefined }) =>
     | Promise<StudioMediaProviderHandle | null>
     | StudioMediaProviderHandle
     | null;
@@ -1235,7 +1235,7 @@ export class StudioHost {
 
     const turnRes = await this.trackProjectWrite(ctx, turnToken, async (abortController) => {
       const { signal } = abortController;
-      const handle = await this.mediaProviderFactory!();
+      const handle = await this.mediaProviderFactory!({ turnToken });
       if (!handle) {
         throw new Error("当前未启用生图引擎：请先在设置中启用本机 Codex 生图。");
       }
@@ -1281,14 +1281,10 @@ export class StudioHost {
       // exact idempotencyKey (e.g. process died right after commitVerifiedRevision before op receipt
       // was persisted), atomically backfill cost_ledger + completed_result_json and return it without
       // rejecting on stale CAS, committing a duplicate revision, or double-billing!
-      const priorCommittedAdopt = ctx.ledger
-        .listAttempts(ctx.project.projectId, 200)
-        .find(
-          (a) =>
-            (a.commandId === adoptCommandBase || a.commandId.startsWith(`${adoptCommandBase}-r`)) &&
-            a.status === "committed" &&
-            a.committedRevision !== undefined,
-        );
+      const priorCommittedAdopt = ctx.ledger.getCommittedAttemptByCommandBase(
+        ctx.project.projectId,
+        adoptCommandBase,
+      );
       if (priorCommittedAdopt && priorCommittedAdopt.committedRevision !== undefined) {
         const rev = ctx.ledger.getRevision(ctx.project.projectId, priorCommittedAdopt.committedRevision);
         const cand =

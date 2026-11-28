@@ -380,7 +380,6 @@ export class PiCodingSession implements CodingSession {
             break;
           }
           case "tool_execution_start": {
-            flushDeltaRedactor(ts);
             toolStartTimes.set(event.toolCallId, Date.now());
             emit({
               type: "tool_started",
@@ -392,7 +391,6 @@ export class PiCodingSession implements CodingSession {
             break;
           }
           case "tool_execution_end": {
-            flushDeltaRedactor(ts);
             const startedAt = toolStartTimes.get(event.toolCallId) ?? Date.now();
             toolStartTimes.delete(event.toolCallId);
             emit({

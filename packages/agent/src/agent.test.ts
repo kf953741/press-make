@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
-import { IsolatedPressMakeResourceLoader, PiCodingSession } from "./index.js";
+import { CodexCodingSession, IsolatedPressMakeResourceLoader, PiCodingSession } from "./index.js";
 
 function makeCmd(commandId: string, expectedRevision: number, prompt: string): TurnCommand {
   const base = {
@@ -45,6 +45,7 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
 
   async function setupFauxPi(
     retrySettings?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number },
+    apiKey?: string,
   ) {
     const faux = fauxProvider({
       provider: "faux-pressmake",
@@ -63,10 +64,40 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
       modelId: "faux-1",
       model,
       modelRuntime: runtime,
+      ...(apiKey ? { apiKey } : {}),
       retrySettings: retrySettings ?? { enabled: true, maxRetries: 2, baseDelayMs: 10, maxDelayMs: 20 },
     });
     return { faux, runtime, model, session };
   }
+
+  it("redacts a streamed Pi credential split across tool execution", async () => {
+    const secret = "fixture-key-9876";
+    const { faux, session } = await setupFauxPi(undefined, secret);
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxText("before " + secret.slice(0, 5)),
+        fauxToolCall("read_file", { path: "example.txt" }),
+      ]),
+      fauxAssistantMessage(secret.slice(5) + " after"),
+    ]);
+    await writeFile(path.join(workspaceDir, "example.txt"), "tool fixture");
+
+    const events: RuntimeEvent[] = [];
+    const result = await session.run({
+      attemptId: "att-redact",
+      command: makeCmd("cmd-redact", 1, "Check tool output"),
+      workspaceDir,
+      systemPrompt: "Game agent",
+      userPrompt: "Check tool output",
+    }, (event) => events.push(event));
+
+    expect(result.disposition).toBe("settled");
+    expect(events.map((event) => event.type)).toEqual([
+      "tool_started", "tool_finished", "assistant_delta",
+    ]);
+    const streamed = events.filter((event) => event.type === "assistant_delta");
+    expect(streamed.map((event) => event.text).join("")).toBe("before [REDACTED_SECRET] after");
+  });
 
   it("executes restricted tools, rejects ambiguous edit_file, blocks path escape, and isolates external resources", async () => {
     // Plant external Pi files that MUST NOT be auto-discovered (P1-3)
@@ -270,5 +301,26 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
 
     const ctx = JSON.stringify(restored.getInternalSessionManager().buildSessionContext().messages);
     expect(ctx).toContain("Summary of Turn 1 creative decisions");
+  });
+
+  it("exports no Codex transcript after Pi resets a branch with only root entries", async () => {
+    const { session } = await setupFauxPi();
+    const manager = session.getInternalSessionManager();
+    manager.appendMessage({
+      role: "user",
+      content: "Discarded first-branch prompt",
+      timestamp: Date.now(),
+    });
+    manager.resetLeaf();
+    const pi = await session.exportSnapshot();
+    if (pi.adapterKind !== "pi-sdk") throw new Error("Expected a Pi snapshot");
+    expect(pi.activeLeafId).toBeNull();
+    expect(JSON.parse(pi.entriesJson)).toEqual([
+      expect.objectContaining({ type: "message", parentId: null }),
+    ]);
+
+    const codex = await new CodexCodingSession({ initialSnapshot: pi }).exportSnapshot();
+    if (codex.adapterKind !== "codex-cli") throw new Error("Expected a Codex snapshot");
+    expect(JSON.parse(codex.payloadJson)).toEqual({ transcript: [] });
   });
 });

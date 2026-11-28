@@ -7,21 +7,7 @@ const GENERIC_SECRET_PATTERNS: readonly RegExp[] = [
   /(x-api-key|api[_-]?key|authorization)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?/gi,
 ];
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * Redacts explicit secret values (raw, URL-encoded, base64-encoded) AND common API key patterns
- * so provider errors, stream deltas, or persisted session snapshots can NEVER leak BYOK secrets
- * over IPC, into UtilityProcess, or into SQLite `attempts.error_message`.
- */
-export function redactSecrets(
-  text: string,
-  secrets: readonly (string | null | undefined)[] = [],
-): string {
-  if (!text) return text;
-  let out = text;
+function collectSecretVariants(secrets: readonly (string | null | undefined)[]): string[] {
   const variants = new Set<string>();
   for (const raw of secrets) {
     const s = raw?.trim();
@@ -36,9 +22,13 @@ export function redactSecrets(
     const b64 = Buffer.from(s, "utf8").toString("base64");
     if (b64.length >= 8) variants.add(b64);
   }
-  const ordered = [...variants].sort((a, b) => b.length - a.length);
-  for (const secret of ordered) {
-    out = out.replace(new RegExp(escapeRegExp(secret), "g"), "[REDACTED_SECRET]");
+  return [...variants].sort((a, b) => b.length - a.length);
+}
+
+function redactWithVariants(text: string, variants: readonly string[]): string {
+  let out = text;
+  for (const secret of variants) {
+    out = out.replaceAll(secret, "[REDACTED_SECRET]");
   }
   for (const pat of GENERIC_SECRET_PATTERNS) {
     out = out.replace(pat, (match) => {
@@ -52,20 +42,55 @@ export function redactSecrets(
   return out;
 }
 
+/** Redact known credential variants and common API key patterns. */
+export function redactSecrets(
+  text: string,
+  secrets: readonly (string | null | undefined)[] = [],
+): string {
+  return text ? redactWithVariants(text, collectSecretVariants(secrets)) : text;
+}
+
+function redactSnapshotJson(json: string, variants: readonly string[]): string {
+  const redact = (text: string) => redactWithVariants(text, variants);
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(JSON.parse(json, (_key, value: unknown) => {
+      if (typeof value === "string") return redact(value);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        return Object.fromEntries(Object.entries(value).map(([key, child]) => [redact(key), child]));
+      }
+      return value;
+    }));
+  } catch {
+    return redact(json);
+  }
+
+  const redacted = redact(serialized);
+  if (redacted === serialized) return serialized;
+  try {
+    JSON.parse(redacted);
+    return redacted;
+  } catch {
+    // A literal credential can coincide with JSON syntax, such as an unquoted null.
+    return serialized;
+  }
+}
+
 export function redactSessionSnapshot(
   snapshot: SessionSnapshot,
   secrets: readonly (string | null | undefined)[] = [],
 ): SessionSnapshot {
+  const variants = collectSecretVariants(secrets);
   if (snapshot.adapterKind === "pi-sdk" || snapshot.adapterKind === "mock") {
     return {
       ...snapshot,
-      headerJson: redactSecrets(snapshot.headerJson, secrets),
-      entriesJson: redactSecrets(snapshot.entriesJson, secrets),
+      headerJson: redactSnapshotJson(snapshot.headerJson, variants),
+      entriesJson: redactSnapshotJson(snapshot.entriesJson, variants),
     };
   }
   return {
     ...snapshot,
-    payloadJson: redactSecrets(snapshot.payloadJson, secrets),
+    payloadJson: redactSnapshotJson(snapshot.payloadJson, variants),
   };
 }
 
@@ -74,24 +99,18 @@ export function redactSessionSnapshot(
  * secrets split across arbitrary 1-char `assistant_delta` boundaries can NEVER leak!
  */
 export class StreamingSecretRedactor {
-  private readonly secrets: string[];
+  private readonly variants: string[];
   private readonly holdbackLen: number;
   private pending = "";
 
   constructor(secrets: readonly (string | null | undefined)[] = []) {
-    this.secrets = secrets
-      .map((s) => s?.trim() ?? "")
-      .filter((s) => s.length >= 4);
-    let maxLen = 96;
-    for (const s of this.secrets) {
-      maxLen = Math.max(maxLen, s.length * 3 + 16);
-    }
-    this.holdbackLen = Math.min(2048, maxLen);
+    this.variants = collectSecretVariants(secrets);
+    this.holdbackLen = Math.max(96, this.variants[0]?.length ?? 0);
   }
 
   push(chunk: string): string {
     if (!chunk) return "";
-    const redacted = redactSecrets(this.pending + chunk, this.secrets);
+    const redacted = redactWithVariants(this.pending + chunk, this.variants);
     if (redacted.length <= this.holdbackLen) {
       this.pending = redacted;
       return "";
@@ -104,7 +123,7 @@ export class StreamingSecretRedactor {
 
   flush(): string {
     if (!this.pending) return "";
-    const out = redactSecrets(this.pending, this.secrets);
+    const out = redactWithVariants(this.pending, this.variants);
     this.pending = "";
     return out;
   }

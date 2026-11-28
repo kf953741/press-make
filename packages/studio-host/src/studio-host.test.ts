@@ -1,6 +1,7 @@
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -9,7 +10,8 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "@pressmake/protocol";
-import { LocalCasStore, type LocalLedger, type PlaytestExecutor } from "@pressmake/core";
+import { sha256Hex } from "@pressmake/protocol/node";
+import { LocalCasStore, LocalLedger, type PlaytestExecutor } from "@pressmake/core";
 import {
   EncryptedFileSecretStore,
   StudioHost,
@@ -18,6 +20,7 @@ import {
   extractZipEntries,
   verifyItchHtml5Zip,
   type SecretCipherBackend,
+  type StudioMediaProviderHandle,
 } from "./index.js";
 
 function makeRealPng(width: number, height: number, rgb: [number, number, number]): Buffer {
@@ -65,6 +68,23 @@ function latch() {
   let resolve!: () => void;
   const promise = new Promise<void>((r) => { resolve = r; });
   return { promise, resolve };
+}
+
+function makeTestMediaProvider(
+  generateImage: StudioMediaProviderHandle["provider"]["generateImage"],
+): StudioMediaProviderHandle {
+  return {
+    providerAccountId: "fixture-account",
+    modelName: "fixture-image",
+    provider: {
+      id: "fixture-image",
+      displayName: "Fixture image provider",
+      kind: "local-cli",
+      guaranteesIdempotencyKeyDedup: true,
+      async isAvailable() { return true; },
+      generateImage,
+    },
+  };
 }
 
 function makePassingPlaytestExecutor(hooks?: {
@@ -1022,6 +1042,203 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     ]);
     expect(verifyItchHtml5Zip(zip).referencedLocalAssets).toEqual(["assets/boat.png", "assets/retina.png"]);
   });
+
+  it("passes each concurrent image turn's own token and cancels only its provider call", async () => {
+    const bothStarted = latch();
+    const started = new Map<string, { token: string | undefined; signal: AbortSignal }>();
+    const finishImage = new Map<string, () => void>();
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      mediaProviderFactory: ({ turnToken }) => makeTestMediaProvider(
+        (req, signal) => new Promise((resolve, reject) => {
+          signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+          finishImage.set(req.idempotencyKey, () => resolve({
+            outcome: "completed",
+            bytes: makeRealPng(64, 64, [240, 180, 60]),
+            mediaType: "image/png",
+            provider: "fixture-image",
+            model: "fixture-image",
+            costUsd: 0,
+          }));
+          started.set(req.idempotencyKey, { token: turnToken, signal: signal! });
+          if (started.size === 2) bothStarted.resolve();
+        }),
+      ),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir: path.join(tmpRoot, "image-turn-tokens"),
+        name: "Image turn tokens",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const project = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const v1 = await host.ensureV1Bootstrapped(project);
+      expect(v1?.committed).toBe(true);
+      const before = await host.getProjectState();
+      const req = {
+        ...project,
+        slotId: "hero-boat",
+        prompt: "Lantern boat",
+        useCurrentSlotAsReference: false,
+        expectedRevision: before.pointers.previewRev!,
+        expectedCasVersion: before.pointers.casVersion,
+      };
+      const a = host.generateAndAdoptAsset({ ...req, idempotencyKey: "image-A", turnToken: "token-A" });
+      const b = host.generateAndAdoptAsset({ ...req, idempotencyKey: "image-B" }, { turnToken: "token-B" });
+      await Promise.race([
+        bothStarted.promise,
+        a.then(() => { throw new Error("Image A finished before both started"); }),
+        b.then(() => { throw new Error("Image B finished before both started"); }),
+      ]);
+
+      expect(started.get("image-A")?.token).toBe("token-A");
+      expect(started.get("image-B")?.token).toBe("token-B");
+      await expect(host.cancelActiveTurn({ ...project, turnToken: "token-A" })).resolves.toMatchObject({
+        outcome: "cancelled",
+      });
+      await expect(a).rejects.toMatchObject({ name: "AbortError" });
+      expect(started.get("image-A")?.signal.aborted).toBe(true);
+      expect(started.get("image-B")?.signal.aborted).toBe(false);
+      finishImage.get("image-B")!();
+      await expect(b).resolves.toMatchObject({ committed: true, keptRevision: 2 });
+    } finally {
+      await host.closeProject();
+    }
+  });
+
+  it.each([
+    { command: "original", cas: "stale" },
+    { command: "retry", cas: "current" },
+  ])("recovers a committed $command image adoption using $cas CAS after 201 later attempts", async ({ command, cas }) => {
+    const projectDir = path.join(tmpRoot, "image-crash-recovery");
+    const provider = makeTestMediaProvider(vi.fn(async () => ({
+      outcome: "completed" as const,
+      bytes: makeRealPng(64, 64, [240, 180, 60]),
+      mediaType: "image/png" as const,
+      provider: "fixture-image",
+      model: "fixture-image",
+      costUsd: 0.025,
+    })));
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      mediaProviderFactory: () => provider,
+    });
+    const recordCompletion = vi.spyOn(LocalLedger.prototype, "recordAssetOpCompletion");
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "Image crash recovery",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const projectId = created.project.projectId;
+      expect((await host.ensureV1Bootstrapped({ projectId }))?.committed).toBe(true);
+      const before = await host.getProjectState();
+      const dbPath = path.join(before.workspaceDir, ".pressmake", "ledger.sqlite");
+      const req = {
+        projectId,
+        slotId: "hero-boat",
+        prompt: "Lantern boat",
+        useCurrentSlotAsReference: false,
+        idempotencyKey: "image-crash-key",
+        expectedRevision: before.pointers.previewRev!,
+        expectedCasVersion: before.pointers.casVersion,
+      };
+      const commandBase = "studio-genadopt-" + sha256Hex(
+        [projectId, provider.providerAccountId, req.idempotencyKey].join(":"),
+      ).slice(0, 24);
+      if (command === "retry") {
+        const ledger = new LocalLedger(dbPath);
+        try {
+          const workerEpoch = before.pointers.workerEpoch;
+          const original = {
+            commandId: commandBase,
+            projectId,
+            expectedRevision: req.expectedRevision,
+            expectedCasVersion: req.expectedCasVersion,
+            workerEpoch,
+            kind: "adopt_asset" as const,
+            adoptAsset: { slotId: req.slotId, candidateId: "unused-fixture" },
+            createdAt: new Date().toISOString(),
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+          const attempt = ledger.beginAttempt(original, "failed-first-adoption");
+          ledger.finishAttemptUnsuccessful({
+            ...original,
+            attemptId: attempt.attemptId,
+            expectedWorkerEpoch: workerEpoch,
+            status: "failed",
+            errorCode: "FIXTURE",
+            errorMessage: "Earlier adoption failed",
+          });
+        } finally {
+          ledger.close();
+        }
+      }
+
+      let committedAttemptId: string | undefined;
+      recordCompletion.mockImplementationOnce(({ costEntry }) => {
+        committedAttemptId = costEntry.attemptId;
+        throw new Error("Interrupted before image receipt");
+      });
+      await expect(host.generateAndAdoptAsset(req)).rejects.toThrow("Interrupted before image receipt");
+      const afterCrash = await host.getProjectState();
+      const committed = afterCrash.revisions[0]!;
+      expect(afterCrash.pointers.previewRev).toBe(2);
+      expect(afterCrash.costSummary.imageGenerations).toBe(0);
+      if (command === "original") {
+        expect(committed.commandId).toBe(commandBase);
+      } else {
+        expect(committed.commandId.startsWith(commandBase + "-r")).toBe(true);
+      }
+
+      await host.closeProject();
+      const db = new DatabaseSync(dbPath);
+      try {
+        const inserted = db.prepare(
+          "WITH RECURSIVE later(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM later WHERE n < 201) " +
+          "INSERT INTO attempts (attempt_id, command_id, request_fingerprint, project_id, " +
+          "base_revision, base_cas_version, worker_epoch, kind, status, started_at) " +
+          "SELECT 'later-attempt-' || n, 'later-command-' || n, request_fingerprint, project_id, " +
+          "base_revision, base_cas_version, worker_epoch, 'edit', 'failed', '2099-01-01T00:00:00.000Z' " +
+          "FROM attempts, later WHERE command_id = ?",
+        ).run(committed.commandId);
+        expect(inserted.changes).toBe(201);
+      } finally {
+        db.close();
+      }
+
+      const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+      const current = {
+        expectedRevision: reopened.pointers.previewRev!,
+        expectedCasVersion: reopened.pointers.casVersion,
+      };
+      const staleRequest = { ...req, projectSessionId: reopened.projectSessionId };
+      const currentRequest = { ...staleRequest, ...current };
+      const replay = await host.generateAndAdoptAsset(cas === "stale" ? staleRequest : currentRequest);
+      expect(replay).toMatchObject({
+        attemptId: committedAttemptId,
+        committed: true,
+        replayed: true,
+        keptRevision: 2,
+      });
+      expect(replay.candidateId).toBeTruthy();
+      const again = await host.generateAndAdoptAsset(cas === "stale" ? currentRequest : staleRequest);
+      expect(again).toEqual(replay);
+
+      const afterReplay = await host.getProjectState();
+      expect(afterReplay.revisions).toEqual(afterCrash.revisions);
+      expect(afterReplay.pointers.casVersion).toBe(reopened.pointers.casVersion);
+      expect(afterReplay.costSummary.imageGenerations).toBe(1);
+      expect(afterReplay.costSummary.totalUsd).toBeCloseTo(0.025);
+      expect(provider.provider.generateImage).toHaveBeenCalledTimes(1);
+    } finally {
+      recordCompletion.mockRestore();
+      await host.closeProject();
+    }
+  }, 60_000);
 
   it("M2: executes AI turns with self-repair, rule unlock, idempotent generated asset adoption, inline image adoption & cost tracking", async () => {
     const projectDir = path.join(tmpRoot, "m2-studio-proj");

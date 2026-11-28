@@ -261,7 +261,7 @@ function attachStudioHost(
       };
       return proxySession;
     },
-    mediaProviderFactory: () => ({
+    mediaProviderFactory: ({ turnToken }) => ({
       providerAccountId: "codex-default",
       modelName: "codex-image",
       provider: {
@@ -279,7 +279,6 @@ function attachStudioHost(
             return Promise.reject(err);
           }
           const runId = randomUUID();
-          const turnToken = hostRef?.getActiveTurnToken() ?? undefined;
           return new Promise((resolve, reject) => {
             const onAbort = () => post({ type: "cancel_image_gen", runId });
             signal?.addEventListener("abort", onAbort, { once: true });
