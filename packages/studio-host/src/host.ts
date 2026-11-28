@@ -149,6 +149,7 @@ type OpenProjectSession = OpenedStudioProject & {
 export interface StudioRollbackResult extends TurnExecutionResult {
   rollbackTimingMs?: {
     sqlCommitMs: number;
+    verifyAndSqlMs?: number;
     totalMs: number;
   };
 }
@@ -738,14 +739,14 @@ export class StudioHost {
 
     const turnToken = turnOpts?.turnToken;
     const t0 = performance.now();
-    let sqlCommitMs = 0;
+    let verifyAndSqlMs = 0;
     const res = await this.trackProjectWrite(ctx, turnToken, (abortController) => this.runOrchestratedTurn({
       ctx,
       kind: "rollback",
       turnToken,
       abortController,
       onSqlCommitted: () => {
-        sqlCommitMs = Math.round((performance.now() - t0) * 100) / 100;
+        verifyAndSqlMs = Math.round((performance.now() - t0) * 100) / 100;
       },
       command: {
         commandId: `studio-rb-${randomUUID().slice(0, 8)}`,
@@ -763,7 +764,8 @@ export class StudioHost {
     return {
       ...res,
       rollbackTimingMs: {
-        sqlCommitMs: sqlCommitMs || totalMs,
+        sqlCommitMs: res.sqlCommitMs ?? (verifyAndSqlMs || totalMs),
+        verifyAndSqlMs: verifyAndSqlMs || totalMs,
         totalMs,
       },
     };

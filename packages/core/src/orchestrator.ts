@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   DesignConstraintsSchema,
   GameConfigSchema,
@@ -64,6 +65,8 @@ export interface TurnExecutionResult {
   keptRevision: number | null;
   /** True when SQLite commit succeeded but post-commit workspace sync failed and remains pending self-heal. */
   workspaceSyncPending?: boolean;
+  /** Exact synchronous SQLite commit duration in milliseconds (measured for warm rollback SLA). */
+  sqlCommitMs?: number;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -262,6 +265,7 @@ export class TurnOrchestrator {
     let committedEvidence: PlaytestEvidence | undefined;
     let committedSummary = `${command.kind} update`;
     let sqlCommitted = false;
+    let sqlCommitMs: number | undefined;
 
     try {
       safeEmit({
@@ -304,6 +308,7 @@ export class TurnOrchestrator {
         // Final atomic pre-commit cancel check strictly AFTER the last await and BEFORE SQLite tx!
         assertNotAborted(options?.signal, "before rollback commit");
 
+        const sqlT0 = performance.now();
         const rolled = this.deps.ledger.rollbackPreviewPointer({
           projectId: command.projectId,
           attemptId,
@@ -313,6 +318,7 @@ export class TurnOrchestrator {
           expectedCasVersion: command.expectedCasVersion,
           expectedWorkerEpoch: command.workerEpoch,
         });
+        sqlCommitMs = Math.round((performance.now() - sqlT0) * 100) / 100;
         sqlCommitted = true;
         committedRevision = rolled.target;
         committedSummary = `Rolled back to v${rolled.target.revision}`;
@@ -680,6 +686,7 @@ export class TurnOrchestrator {
           revision: committedRevision,
           ...(committedArtifact ? { artifact: committedArtifact } : {}),
           ...(committedEvidence ? { evidence: committedEvidence } : {}),
+          ...(sqlCommitMs !== undefined ? { sqlCommitMs } : {}),
           keptRevision: committedRevision.revision,
         };
       }
@@ -764,6 +771,7 @@ export class TurnOrchestrator {
       revision: committedRevision,
       ...(committedArtifact ? { artifact: committedArtifact } : {}),
       ...(committedEvidence ? { evidence: committedEvidence } : {}),
+      ...(sqlCommitMs !== undefined ? { sqlCommitMs } : {}),
       keptRevision: committedRevision.revision,
     };
   }
