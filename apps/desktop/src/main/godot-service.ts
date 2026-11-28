@@ -87,7 +87,9 @@ export class DesktopGodotService {
 
   cancelInstall(): GodotTemplateInstallStatus {
     if (this.installController && this.installStatus.state === "running") {
-      this.installController.abort();
+      const ac = this.installController;
+      this.installController = null;
+      ac.abort();
       this.installStatus = {
         ...this.installStatus,
         state: "cancelled",

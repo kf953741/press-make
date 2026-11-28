@@ -25,12 +25,23 @@ function normKey(p: string): string {
 }
 
 function isInsideDir(parent: string, child: string): boolean {
-  const rel = path.relative(parent, child);
+  const rel = path.relative(normKey(parent), normKey(child));
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 export class RecentProjectsStore {
+  private writeChain: Promise<unknown> = Promise.resolve();
+
   constructor(private readonly filePath: string) {}
+
+  private serializeWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeChain.then(fn, fn);
+    this.writeChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   async readEntries(): Promise<RecentProjectRecord[]> {
     try {
@@ -54,21 +65,25 @@ export class RecentProjectsStore {
     await rename(tmp, this.filePath);
   }
 
-  async record(entry: RecentProjectRecord): Promise<void> {
-    const existing = await this.readEntries();
-    const key = normKey(entry.workspaceDir);
-    const filtered = existing.filter((e) => normKey(e.workspaceDir) !== key);
-    filtered.unshift(entry);
-    await this.writeEntries(filtered);
+  record(entry: RecentProjectRecord): Promise<void> {
+    return this.serializeWrite(async () => {
+      const existing = await this.readEntries();
+      const key = normKey(entry.workspaceDir);
+      const filtered = existing.filter((e) => normKey(e.workspaceDir) !== key);
+      filtered.unshift(entry);
+      await this.writeEntries(filtered);
+    });
   }
 
-  async remove(workspaceDir: string): Promise<void> {
-    const existing = await this.readEntries();
-    const key = normKey(workspaceDir);
-    const next = existing.filter((e) => normKey(e.workspaceDir) !== key);
-    if (next.length !== existing.length) {
-      await this.writeEntries(next);
-    }
+  remove(workspaceDir: string): Promise<void> {
+    return this.serializeWrite(async () => {
+      const existing = await this.readEntries();
+      const key = normKey(workspaceDir);
+      const next = existing.filter((e) => normKey(e.workspaceDir) !== key);
+      if (next.length !== existing.length) {
+        await this.writeEntries(next);
+      }
+    });
   }
 }
 
@@ -144,6 +159,9 @@ async function readCoverDataUrl(projectDir: string): Promise<string | null> {
       const st = await lstat(file);
       if (!st.isFile() || st.size <= 0 || st.size > 192 * 1024) continue;
       const buf = await readFile(file);
+      if (buf.length < 8 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+        continue;
+      }
       return `data:image/png;base64,${buf.toString("base64")}`;
     } catch {
       // try next
@@ -171,10 +189,17 @@ async function inspectProjectDir(
     };
     if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") return null;
     const canonicalDir = await realpath(dir);
-    const ledgerStats = readLedgerQuickStats(
-      path.join(canonicalDir, ".pressmake", "ledger.sqlite"),
-      parsed.projectId,
-    );
+    const ledgerPath = path.join(canonicalDir, ".pressmake", "ledger.sqlite");
+    let ledgerStats: { previewRev: number | null; revisionCount: number; updatedAt?: string } = {
+      previewRev: null,
+      revisionCount: 0,
+    };
+    try {
+      await assertNoSymlinkPath(ledgerPath, { leaf: "file" });
+      ledgerStats = readLedgerQuickStats(ledgerPath, parsed.projectId);
+    } catch {
+      // missing or symlinked ledger -> skip read
+    }
     const [diskBytes, coverDataUrl] = await Promise.all([
       measureDedupDirBytes(canonicalDir),
       readCoverDataUrl(canonicalDir),

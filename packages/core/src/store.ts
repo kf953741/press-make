@@ -76,6 +76,8 @@ export interface CasPrunePolicy {
   keepArtifactDigests: ReadonlySet<string>;
   keepEvidenceIds: ReadonlySet<string>;
   keepCandidateBasenames?: ReadonlySet<string>;
+  /** Active staging directory basenames (e.g., live draft preview) that MUST NOT be deleted. */
+  keepStagingBasenames?: ReadonlySet<string>;
   /** Minimum age (ms) before unreferenced objects are pruned; default 0 for explicit user cleanup. */
   minAgeMs?: number;
 }
@@ -284,14 +286,21 @@ export class LocalCasStore {
 
   /**
    * Stores immutable content bytes once under `blobs/<aa>/<sha256>` via atomic same-volume rename.
-   * Subsequent snapshots or artifacts referencing identical bytes reuse this single file on disk!
+   * Always verifies actual SHA-256 bytes before reusing an existing blob, self-healing corrupted
+   * same-length blobs atomically instead of silently hardlinking bad data!
    */
   private async ensureBlob(digestHex: string, bytes: Uint8Array): Promise<string> {
+    if (sha256Hex(bytes) !== digestHex) {
+      throw new Error(`Refusing to store CAS blob with mismatched content hash for ${digestHex}`);
+    }
     const target = await this.checkStorePath(this.blobPathFor(digestHex), "file", true);
     if (await this.exists(target)) {
       const st = await lstat(target);
       if (st.isFile() && st.size === bytes.byteLength) {
-        return target;
+        const existing = await readFile(target).catch(() => null);
+        if (existing && existing.byteLength === bytes.byteLength && sha256Hex(existing) === digestHex) {
+          return target;
+        }
       }
     }
     const shardDir = path.dirname(target);
@@ -307,10 +316,17 @@ export class LocalCasStore {
           (code === "EEXIST" || code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
           (await this.exists(target))
         ) {
-          await rm(tmp, { force: true }).catch(() => {});
-          return target;
+          const existing = await readFile(target).catch(() => null);
+          if (existing && existing.byteLength === bytes.byteLength && sha256Hex(existing) === digestHex) {
+            await rm(tmp, { force: true }).catch(() => {});
+            return target;
+          }
+          // Existing blob was corrupted; remove and retry atomic publish so bad bytes are never accepted!
+          await rm(target, { force: true }).catch(() => {});
+          await renameWithWindowsBackoff(tmp, target);
+        } else {
+          throw err;
         }
-        throw err;
       }
       await syncDir(shardDir);
       return target;
@@ -939,7 +955,12 @@ export class LocalCasStore {
     const artifactEntries = (await readdir(this.artifactsDir).catch(() => [])).filter((n) => isValidSha256Hex(n));
     const evidenceEntries = (await readdir(this.evidenceDir).catch(() => [])).filter((n) => !n.startsWith("."));
 
-    let reclaimableBytes = staging.bytes;
+    let reclaimableBytes = 0;
+    const stagingDirs = await readdir(this.stagingDir).catch(() => []);
+    for (const name of stagingDirs) {
+      if (policy?.keepStagingBasenames?.has(name)) continue;
+      reclaimableBytes += (await measureTree(path.join(this.stagingDir, name), false)).bytes;
+    }
     if (policy) {
       const now = Date.now();
       const minAge = policy.minAgeMs ?? 0;
@@ -1056,9 +1077,10 @@ export class LocalCasStore {
     let removedCandidates = 0;
     let removedBlobs = 0;
 
-    // 1. Clean abandoned staging dirs
+    // 1. Clean abandoned staging dirs (preserving any active staging entries such as live draft preview)
     const stagingEntries = await readdir(this.stagingDir).catch(() => []);
     for (const name of stagingEntries) {
+      if (policy.keepStagingBasenames?.has(name)) continue;
       const full = path.join(this.stagingDir, name);
       if (await isOldEnough(full)) {
         await rm(full, { recursive: true, force: true }).catch(() => {});
@@ -1119,53 +1141,97 @@ export class LocalCasStore {
       }
     }
 
-    // 6. Authoritative blob reachability sweep: scan EVERY surviving manifest on disk!
+    // 6. Fail-closed authoritative blob reachability sweep:
+    //    NEVER delete a single blob if ANY surviving source/artifact manifest or protectedSourceRev
+    //    is missing, unreadable, malformed, or digest-mismatched!
+    const abortBlobSweep = async (): Promise<CasPruneResult> => {
+      const usageAfter = await this.getStorageUsage(policy);
+      return {
+        freedBytes: Math.max(0, before.totalBytes - usageAfter.totalBytes),
+        removedSources,
+        removedArtifacts,
+        removedEvidence,
+        removedCandidates,
+        removedBlobs: 0,
+        usageAfter,
+      };
+    };
+
+    const readDirOrFailClosed = async (dir: string): Promise<string[] | null> => {
+      try {
+        return await readdir(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        return null;
+      }
+    };
+
     const liveBlobs = new Set<string>();
-    const survivingSources = await readdir(this.sourcesDir).catch(() => []);
+    const verifiedSurvivingSources = new Set<string>();
+    const survivingSources = await readDirOrFailClosed(this.sourcesDir);
+    if (!survivingSources) return abortBlobSweep();
     for (const rev of survivingSources) {
+      if (rev.startsWith(".tmp-")) return abortBlobSweep();
       if (!isValidSha256Hex(rev)) continue;
-      const raw = await readFile(path.join(this.sourcesDir, rev, "source-manifest.json"), "utf8").catch(() => null);
-      if (!raw) continue;
+      const manifestPath = path.join(this.sourcesDir, rev, "source-manifest.json");
+      let raw: string;
+      try {
+        raw = await readFile(manifestPath, "utf8");
+      } catch {
+        return abortBlobSweep();
+      }
       try {
         const parsed = JSON.parse(raw) as SourceSnapshotManifest;
-        for (const f of parsed.files ?? []) {
-          if (isValidSha256Hex(f.sha256Hex)) liveBlobs.add(f.sha256Hex);
+        if (
+          !parsed ||
+          parsed.schemaVersion !== 1 ||
+          !Array.isArray(parsed.files) ||
+          sha256Hex(canonicalJson(parsed)) !== rev
+        ) {
+          return abortBlobSweep();
         }
+        for (const f of parsed.files) {
+          if (!f || !isValidSha256Hex(f.sha256Hex)) return abortBlobSweep();
+          liveBlobs.add(f.sha256Hex);
+        }
+        verifiedSurvivingSources.add(rev);
       } catch {
-        // Keep everything if manifest unreadable — abort blob sweep safely!
-        const usageAfter = await this.getStorageUsage(policy);
-        return {
-          freedBytes: Math.max(0, before.totalBytes - usageAfter.totalBytes),
-          removedSources,
-          removedArtifacts,
-          removedEvidence,
-          removedCandidates,
-          removedBlobs: 0,
-          usageAfter,
-        };
+        return abortBlobSweep();
       }
     }
-    const survivingArtifacts = await readdir(this.artifactsDir).catch(() => []);
+    for (const protectedRev of policy.protectedSourceRevs) {
+      if (!verifiedSurvivingSources.has(protectedRev)) {
+        return abortBlobSweep();
+      }
+    }
+
+    const survivingArtifacts = await readDirOrFailClosed(this.artifactsDir);
+    if (!survivingArtifacts) return abortBlobSweep();
     for (const dig of survivingArtifacts) {
+      if (dig.startsWith(".tmp-")) return abortBlobSweep();
       if (!isValidSha256Hex(dig)) continue;
-      const raw = await readFile(path.join(this.artifactsDir, dig, "manifest.json"), "utf8").catch(() => null);
-      if (!raw) continue;
+      const manifestPath = path.join(this.artifactsDir, dig, "manifest.json");
+      let raw: string;
+      try {
+        raw = await readFile(manifestPath, "utf8");
+      } catch {
+        return abortBlobSweep();
+      }
       try {
         const parsed = JSON.parse(raw) as ArtifactManifest;
-        for (const f of parsed.files ?? []) {
-          if (isValidSha256Hex(f.sha256Hex)) liveBlobs.add(f.sha256Hex);
+        if (!parsed || !Array.isArray(parsed.files)) {
+          return abortBlobSweep();
+        }
+        const hashed = normalizeAndHashManifest(parsed);
+        if (hashed.artifactDigestHex !== dig) {
+          return abortBlobSweep();
+        }
+        for (const f of hashed.canonicalManifest.files) {
+          if (!isValidSha256Hex(f.sha256Hex)) return abortBlobSweep();
+          liveBlobs.add(f.sha256Hex);
         }
       } catch {
-        const usageAfter = await this.getStorageUsage(policy);
-        return {
-          freedBytes: Math.max(0, before.totalBytes - usageAfter.totalBytes),
-          removedSources,
-          removedArtifacts,
-          removedEvidence,
-          removedCandidates,
-          removedBlobs: 0,
-          usageAfter,
-        };
+        return abortBlobSweep();
       }
     }
 

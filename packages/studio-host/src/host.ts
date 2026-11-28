@@ -224,7 +224,7 @@ interface PendingProjectWrite {
   ctx: OpenProjectSession;
   turnToken: string | undefined;
   abortController: AbortController;
-  settledPromise: Promise<TurnExecutionResult>;
+  settledPromise: Promise<unknown>;
 }
 
 const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -252,6 +252,7 @@ export class StudioHost {
 
   private activeProject: OpenProjectSession | null = null;
   private readonly pendingWrites = new Set<PendingProjectWrite>();
+  private pruningCache = false;
   private readonly closingProjects = new WeakSet<OpenProjectSession>();
   private activePreview: {
     server: SealedArtifactServer;
@@ -592,6 +593,9 @@ export class StudioHost {
     run: (controller: AbortController) => Promise<TurnExecutionResult>,
   ): Promise<TurnExecutionResult> {
     this.assertNotClosing(ctx);
+    if (this.pruningCache) {
+      throw new Error("Cannot start write while project cache cleanup is running");
+    }
     if (turnToken && [...this.pendingWrites].some((write) => write.turnToken === turnToken)) {
       throw new Error(`Turn token "${turnToken}" is already active`);
     }
@@ -718,13 +722,34 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    const updated = ctx.ledger.renameProject(ctx.project.projectId, req.name);
-    const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
-    const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
-    await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
-    await rename(tmpPath, projectJsonPath);
-    ctx.project = updated;
-    return this.getProjectState();
+    const abortController = new AbortController();
+    const runPromise = (async () => {
+      this.assertNotClosing(ctx);
+      const updated = ctx.ledger.renameProject(ctx.project.projectId, req.name);
+      const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+      const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+      try {
+        await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+        await rename(tmpPath, projectJsonPath);
+      } catch (err) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+      }
+      ctx.project = updated;
+      return this.getProjectState();
+    })();
+    const write: PendingProjectWrite = {
+      ctx,
+      turnToken: undefined,
+      abortController,
+      settledPromise: runPromise.then(() => undefined, () => undefined),
+    };
+    this.pendingWrites.add(write);
+    try {
+      return await runPromise;
+    } finally {
+      this.pendingWrites.delete(write);
+    }
   }
 
   async getProjectStorageStats(rawReq: GetProjectStorageStatsRequest): Promise<CasStorageUsage> {
@@ -733,7 +758,17 @@ export class StudioHost {
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
-    return ctx.store.getStorageUsage({ ...refs, minAgeMs: 0 });
+    if (this.activePreview?.info.projectSessionId === ctx.projectSessionId) {
+      refs.keepArtifactDigests.add(this.activePreview.info.artifactDigestHex);
+    }
+    const keepStagingBasenames = ctx.draftPreview
+      ? new Set([path.basename(ctx.draftPreview.outDir)])
+      : undefined;
+    return ctx.store.getStorageUsage({
+      ...refs,
+      ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
+      minAgeMs: 0,
+    });
   }
 
   async pruneProjectCache(rawReq: PruneProjectCacheRequest): Promise<CasPruneResult> {
@@ -741,11 +776,40 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    if (this.activeTurnCtx || this.pendingWrites.size > 0) {
-      throw new Error("Cannot prune project cache while an AI or build operation is running");
+    if (this.pruningCache || this.activeTurnCtx || this.pendingWrites.size > 0 || this.bootstrapPromise) {
+      throw new Error("Cannot prune project cache while an AI, build, or maintenance operation is running");
     }
-    const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
-    return ctx.store.pruneCache({ ...refs, minAgeMs: req.minAgeMs });
+    // Synchronously lock out concurrent writes & wait for closeProject before first await!
+    this.pruningCache = true;
+    const abortController = new AbortController();
+    const runPromise = this.withPreviewLock(async () => {
+      this.assertNotClosing(ctx);
+      const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+      if (this.activePreview?.info.projectSessionId === ctx.projectSessionId) {
+        refs.keepArtifactDigests.add(this.activePreview.info.artifactDigestHex);
+      }
+      const keepStagingBasenames = ctx.draftPreview
+        ? new Set([path.basename(ctx.draftPreview.outDir)])
+        : undefined;
+      return ctx.store.pruneCache({
+        ...refs,
+        ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
+        minAgeMs: req.minAgeMs,
+      });
+    });
+    const write: PendingProjectWrite = {
+      ctx,
+      turnToken: undefined,
+      abortController,
+      settledPromise: runPromise.then(() => undefined, () => undefined),
+    };
+    this.pendingWrites.add(write);
+    try {
+      return await runPromise;
+    } finally {
+      this.pendingWrites.delete(write);
+      this.pruningCache = false;
+    }
   }
 
   async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {

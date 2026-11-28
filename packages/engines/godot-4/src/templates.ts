@@ -77,8 +77,8 @@ export async function hasGodotWebTemplates(
 ): Promise<boolean> {
   if (!version) return false;
   const folder = getGodotTemplatesFolder(version, opts);
-  const files = await readdir(folder).catch(() => []);
-  return files.some((f) => f === "web_nothreads_release.zip");
+  const files = new Set(await readdir(folder).catch(() => []));
+  return GODOT_WEB_TEMPLATE_FILES.every((required) => files.has(required));
 }
 
 /**
@@ -135,6 +135,16 @@ class HttpRangeReader {
       await res.body?.cancel().catch(() => {});
       throw new Error(`Godot templates server does not support HTTP Range requests (HTTP ${res.status})`);
     }
+    const contentRange = res.headers.get("content-range");
+    if (contentRange) {
+      const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim());
+      if (!m || Number(m[1]) !== start || Number(m[2]) !== end) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(
+          `Godot templates server returned unexpected Content-Range "${contentRange}" (expected bytes ${start}-${end}/*)`,
+        );
+      }
+    }
     const expectedLen = end - start + 1;
     const out = Buffer.alloc(expectedLen);
     let offset = 0;
@@ -149,6 +159,7 @@ class HttpRangeReader {
     }
     for await (const chunk of res.body as AsyncIterable<Uint8Array>) {
       if (offset + chunk.byteLength > expectedLen) {
+        await res.body.cancel().catch(() => {});
         throw new Error("Range response exceeded requested byte length");
       }
       out.set(chunk, offset);
@@ -285,6 +296,7 @@ export async function installGodotWebTemplates(
   const fetcher = opts.fetcher ?? fetch;
   const reader = new HttpRangeReader(url, fetcher, opts.signal);
 
+  const totalSize = await reader.size();
   const entries = await readZipCentralDirectory(reader);
   const targets: Array<{ basename: string; entry: ZipCentralEntry }> = [];
   for (const wanted of GODOT_WEB_TEMPLATE_FILES) {
@@ -305,6 +317,13 @@ export async function installGodotWebTemplates(
     if (found.compressionMethod !== 0 && found.compressionMethod !== 8) {
       throw new Error(`Unsupported ZIP compression method ${found.compressionMethod} for "${wanted}"`);
     }
+    if (
+      !Number.isSafeInteger(found.localHeaderOffset) ||
+      found.localHeaderOffset < 0 ||
+      found.localHeaderOffset + 30 > totalSize
+    ) {
+      throw new Error(`Invalid ZIP local header offset for "${wanted}": ${found.localHeaderOffset}`);
+    }
     targets.push({ basename: wanted, entry: found });
   }
 
@@ -313,50 +332,67 @@ export async function installGodotWebTemplates(
   opts.onProgress?.({ receivedBytes: 0, totalBytes });
 
   await mkdir(opts.folder, { recursive: true });
-  const installedFiles: string[] = [];
+  const staged: Array<{ tmp: string; dest: string }> = [];
 
-  for (const { basename, entry } of targets) {
-    opts.signal?.throwIfAborted();
-    // Read 30-byte local file header first to get exact data start offset
-    const localHeader = await reader.read(entry.localHeaderOffset, entry.localHeaderOffset + 29);
-    if (localHeader.readUInt32LE(0) !== 0x04034b50) {
-      throw new Error(`Corrupted ZIP local header for "${basename}"`);
-    }
-    const localNameLen = localHeader.readUInt16LE(26);
-    const localExtraLen = localHeader.readUInt16LE(28);
-    const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + entry.compressedSize - 1;
+  try {
+    // Phase 1: Download, decompress, CRC-32 verify, and stage ALL templates before publishing ANY!
+    for (const { basename, entry } of targets) {
+      opts.signal?.throwIfAborted();
+      const localHeader = await reader.read(entry.localHeaderOffset, entry.localHeaderOffset + 29);
+      if (localHeader.readUInt32LE(0) !== 0x04034b50) {
+        throw new Error(`Corrupted ZIP local header for "${basename}"`);
+      }
+      const localMethod = localHeader.readUInt16LE(8);
+      if (localMethod !== entry.compressionMethod) {
+        throw new Error(
+          `ZIP local header compression method mismatch for "${basename}": local=${localMethod}, central=${entry.compressionMethod}`,
+        );
+      }
+      const localNameLen = localHeader.readUInt16LE(26);
+      const localExtraLen = localHeader.readUInt16LE(28);
+      const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
+      const dataEnd = dataStart + entry.compressedSize - 1;
+      if (dataEnd >= totalSize) {
+        throw new Error(`ZIP entry "${basename}" extends beyond archive EOF (${dataEnd} >= ${totalSize})`);
+      }
 
-    const compressed = await reader.read(dataStart, dataEnd, (n) => {
-      receivedBytes += n;
-      opts.onProgress?.({ receivedBytes, totalBytes, currentFile: basename });
-    });
+      const compressed = await reader.read(dataStart, dataEnd, (n) => {
+        receivedBytes += n;
+        opts.onProgress?.({ receivedBytes, totalBytes, currentFile: basename });
+      });
 
-    const uncompressed =
-      entry.compressionMethod === 8 ? inflateRawSync(compressed) : compressed;
-    if (uncompressed.byteLength !== entry.uncompressedSize) {
-      throw new Error(
-        `Decompressed size mismatch for "${basename}": got ${uncompressed.byteLength}, expected ${entry.uncompressedSize}`,
-      );
-    }
-    const actualCrc = crc32(uncompressed) >>> 0;
-    if (actualCrc !== (entry.expectedCrc32 >>> 0)) {
-      throw new Error(
-        `CRC-32 mismatch for "${basename}": got 0x${actualCrc.toString(16)}, expected 0x${entry.expectedCrc32.toString(16)}`,
-      );
-    }
+      const uncompressed =
+        entry.compressionMethod === 8 ? inflateRawSync(compressed) : compressed;
+      if (uncompressed.byteLength !== entry.uncompressedSize) {
+        throw new Error(
+          `Decompressed size mismatch for "${basename}": got ${uncompressed.byteLength}, expected ${entry.uncompressedSize}`,
+        );
+      }
+      const actualCrc = crc32(uncompressed) >>> 0;
+      if (actualCrc !== (entry.expectedCrc32 >>> 0)) {
+        throw new Error(
+          `CRC-32 mismatch for "${basename}": got 0x${actualCrc.toString(16)}, expected 0x${entry.expectedCrc32.toString(16)}`,
+        );
+      }
 
-    const dest = path.join(opts.folder, basename);
-    const tmp = path.join(opts.folder, `.tmp-${randomUUID()}-${basename}`);
-    try {
+      const dest = path.join(opts.folder, basename);
+      const tmp = path.join(opts.folder, `.tmp-${randomUUID()}-${basename}`);
       await writeFile(tmp, uncompressed);
-      await rename(tmp, dest);
-      installedFiles.push(dest);
-    } catch (err) {
-      await rm(tmp, { force: true }).catch(() => {});
-      throw err;
+      staged.push({ tmp, dest });
     }
-  }
 
-  return { folder: opts.folder, installedFiles, totalBytes };
+    // Phase 2: All target templates verified — publish atomically!
+    opts.signal?.throwIfAborted();
+    const installedFiles: string[] = [];
+    for (const item of staged) {
+      await rename(item.tmp, item.dest);
+      installedFiles.push(item.dest);
+    }
+    return { folder: opts.folder, installedFiles, totalBytes };
+  } catch (err) {
+    for (const item of staged) {
+      await rm(item.tmp, { force: true }).catch(() => {});
+    }
+    throw err;
+  }
 }

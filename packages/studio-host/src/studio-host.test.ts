@@ -1648,4 +1648,56 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
     }
   }, 60_000);
+
+  it("M3.1 regression: serializes pruneProjectCache against concurrent writes and preserves live draft preview", async () => {
+    const projectDir = path.join(tmpRoot, "m3-prune-race");
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+    });
+    const pruneSpy = vi.spyOn(LocalCasStore.prototype, "pruneCache");
+    let holdPrune!: () => void;
+    const pruneStarted = latch();
+    const pruneGate = new Promise<void>((resolve) => {
+      holdPrune = resolve;
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "Prune Race",
+        engineId: "three-3d",
+        skeletonId: "skyward-drift",
+        autoBootstrapV1: false,
+      });
+      const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+
+      // Mount instant draft preview (lives in cas/staging/draft-preview-*) BEFORE v1 exists
+      const draftPrev = await host.startPreview({
+        ...base,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      expect(draftPrev.isPrebuiltSample).toBe(true);
+
+      // Hold pruneCache in-flight and attempt a concurrent write -> MUST reject cleanly!
+      const origPrune = LocalCasStore.prototype.pruneCache;
+      pruneSpy.mockImplementationOnce(async function (this: LocalCasStore, policy) {
+        pruneStarted.resolve();
+        await pruneGate;
+        return origPrune.call(this, policy);
+      });
+
+      const prunePromise = host.pruneProjectCache({ ...base, keepRecentArtifacts: 1 });
+      await pruneStarted.promise;
+      await expect(host.ensureV1Bootstrapped(base)).rejects.toThrow(/cache cleanup/i);
+      holdPrune();
+      await prunePromise;
+
+      // Draft preview endpoint MUST still serve index.html cleanly (staging dir was preserved!)
+      const res = await fetch(`${draftPrev.baseUrl}/index.html`);
+      expect(res.status).toBe(200);
+    } finally {
+      pruneSpy.mockRestore();
+      holdPrune?.();
+      await host.closeProject();
+    }
+  }, 45_000);
 });

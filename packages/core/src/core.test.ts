@@ -2189,4 +2189,75 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("M3.1 regression: rejects/heals same-length corrupted CAS blobs on rebuild and fails closed when a surviving manifest is missing/corrupt during GC", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-m3-cas-integrity-"));
+    try {
+      const ws = path.join(root, "ws");
+      const casDir = path.join(root, "cas");
+      await mkdir(path.join(ws, "src"), { recursive: true });
+      const store = new LocalCasStore(casDir);
+      await store.init();
+
+      await writeFile(path.join(ws, "src", "a.txt"), "hello-world-v1", "utf8");
+      const snap1 = await store.snapshotSource(ws);
+      await writeFile(path.join(ws, "src", "a.txt"), "hello-world-v2", "utf8");
+      const snap2 = await store.snapshotSource(ws);
+
+      // 1. Seal an artifact, prune it, corrupt the blob on disk with SAME-LENGTH garbage, then re-seal!
+      const rawOut = path.join(root, "out");
+      await mkdir(rawOut, { recursive: true });
+      const htmlBytes = Buffer.from("<!doctype html><title>SameLenTest</title>", "utf8");
+      const htmlDigest = sha256Hex(htmlBytes);
+      await writeFile(path.join(rawOut, "index.html"), htmlBytes);
+      const sealed1 = await store.sealBuiltOutput({
+        rawOutDir: rawOut,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        durationMs: 5,
+      });
+
+      // Prune the artifact directory, then overwrite the blob with same-length garbage
+      await rm(path.join(casDir, "artifacts", sealed1.artifactDigestHex), { recursive: true, force: true });
+      const blobPath = path.join(casDir, "blobs", htmlDigest.slice(0, 2), htmlDigest);
+      const garbageSameLen = Buffer.alloc(htmlBytes.byteLength, 0x78);
+      expect(garbageSameLen.byteLength).toBe(htmlBytes.byteLength);
+      await writeFile(blobPath, garbageSameLen);
+
+      // Re-sealing MUST NOT accept the same-length corrupted blob; it must self-heal and verify clean!
+      const sealed2 = await store.sealBuiltOutput({
+        rawOutDir: rawOut,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        durationMs: 5,
+        expectedArtifactDigestHex: sealed1.artifactDigestHex,
+      });
+      await store.verifySealedArtifact(sealed2.artifactDigestHex);
+      expect((await readFile(path.join(sealed2.outDir, "index.html"))).equals(htmlBytes)).toBe(true);
+      expect((await readFile(blobPath)).equals(htmlBytes)).toBe(true);
+
+      // 2. Fail-closed GC: delete one surviving source-manifest.json and verify pruneCache deletes ZERO blobs
+      //    so still-recoverable source blobs for snap1 stay intact!
+      await rm(path.join(casDir, "sources", snap2.sourceRev, "source-manifest.json"), { force: true });
+      const orphanBlobDigest = sha256Hex("orphan-blob-bytes");
+      const orphanBlobPath = path.join(casDir, "blobs", orphanBlobDigest.slice(0, 2), orphanBlobDigest);
+      await mkdir(path.dirname(orphanBlobPath), { recursive: true });
+      await writeFile(orphanBlobPath, "orphan-blob-bytes", "utf8");
+
+      const gc = await store.pruneCache({
+        protectedSourceRevs: new Set([snap1.sourceRev, snap2.sourceRev]),
+        keepArtifactDigests: new Set([sealed2.artifactDigestHex]),
+        keepEvidenceIds: new Set<string>(),
+        minAgeMs: 0,
+      });
+      expect(gc.removedBlobs).toBe(0);
+      // Both snap1's blobs and snap2's blobs remain untouched on disk!
+      await store.verifySealedSource(snap1.sourceRev);
+      expect(await readFile(orphanBlobPath, "utf8")).toBe("orphan-blob-bytes");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

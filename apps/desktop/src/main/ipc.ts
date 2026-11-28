@@ -218,7 +218,10 @@ export function registerDesktopIpc(params: {
     clearPreview();
     try {
       const snap = await load();
-      authorizedProjectDirs.add(normalizePathKey(snap.workspaceDir));
+      const canonicalWorkspace = await canonicalize(snap.workspaceDir).catch(() =>
+        normalizePathKey(snap.workspaceDir),
+      );
+      authorizedProjectDirs.add(canonicalWorkspace);
       activeProject = snap;
       void recentStore
         .record({
@@ -528,7 +531,8 @@ export function registerDesktopIpc(params: {
       recentStore,
     });
     for (const dir of validExternalDirs) {
-      authorizedProjectDirs.add(normalizePathKey(dir));
+      const canonicalDir = await canonicalize(dir).catch(() => normalizePathKey(dir));
+      authorizedProjectDirs.add(canonicalDir);
     }
     return projects;
   });
@@ -582,9 +586,12 @@ export function registerDesktopIpc(params: {
         throw new Error("Target directory is not a Press Make project");
       }
 
-      const isActive =
-        activeProject !== null &&
-        normalizePathKey(activeProject.workspaceDir) === canonicalTarget;
+      const activeCanonical = activeProject
+        ? await canonicalize(activeProject.workspaceDir).catch(() =>
+            normalizePathKey(activeProject!.workspaceDir),
+          )
+        : null;
+      const isActive = activeCanonical !== null && activeCanonical === canonicalTarget;
       if (isActive) {
         activeProject = null;
         clearPreview();
@@ -611,6 +618,7 @@ export function registerDesktopIpc(params: {
       }
 
       authorizedProjectDirs.delete(canonicalTarget);
+      await recentStore.remove(req.workspaceDir).catch(() => {});
       await recentStore.remove(canonicalTarget).catch(() => {});
       return { ok: true, mode: "trash" as const, closedActive: isActive };
     }),

@@ -204,8 +204,72 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
       await expect(
         installGodotWebTemplates("4.3.stable.official", { folder: path.join(root, "no-range"), url }),
       ).rejects.toThrow(/HTTP 200|Range/i);
+      disableRange = false;
+
+      // Aborted mid-download leaves ZERO installed or temporary files!
+      const ac = new AbortController();
+      ac.abort();
+      const abortDir = path.join(root, "aborted-tpl");
+      await expect(
+        installGodotWebTemplates("4.3.stable.official", { folder: abortDir, url, signal: ac.signal }),
+      ).rejects.toThrow();
+      const { readdir } = await import("node:fs/promises");
+      expect(await readdir(abortDir).catch(() => [])).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+
+    // Atomic multi-file commit: corrupted CRC-32 on 2nd template must NOT leave 1st template or .tmp-* behind!
+    const badArchive = buildTestZip([
+      { name: "templates/web_nothreads_release.zip", data: releasePayload, deflate: true },
+      { name: "templates/web_nothreads_debug.zip", data: debugPayload, deflate: false, corruptCrc: true },
+    ]);
+    const badSrv = createServer((req, res) => {
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "content-length": String(badArchive.length), "accept-ranges": "bytes" });
+        res.end();
+        return;
+      }
+      const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+      if (!m) {
+        res.writeHead(416);
+        res.end();
+        return;
+      }
+      const start = Number(m[1]);
+      const end = Math.min(badArchive.length - 1, Number(m[2]));
+      const slice = badArchive.subarray(start, end + 1);
+      res.writeHead(206, {
+        "content-range": `bytes ${start}-${end}/${badArchive.length}`,
+        "content-length": String(slice.length),
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => badSrv.listen(0, "127.0.0.1", resolve));
+    const badPort = (badSrv.address() as { port: number }).port;
+    try {
+      const atomicDir = getGodotTemplatesFolder("4.3.stable.official", {
+        platform: "linux",
+        env: { XDG_DATA_HOME: path.join(root, "xdg-atomic") },
+        home: root,
+      });
+      await expect(
+        installGodotWebTemplates("4.3.stable.official", {
+          folder: atomicDir,
+          url: `http://127.0.0.1:${badPort}/bad.tpz`,
+        }),
+      ).rejects.toThrow(/CRC-32/i);
+      const { readdir } = await import("node:fs/promises");
+      expect(await readdir(atomicDir).catch(() => [])).toEqual([]);
+      expect(
+        await hasGodotWebTemplates("4.3.stable.official", {
+          platform: "linux",
+          env: { XDG_DATA_HOME: path.join(root, "xdg-atomic") },
+          home: root,
+        }),
+      ).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => badSrv.close(() => resolve()));
     }
   });
 
