@@ -186,6 +186,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     // Node process running with the exact stripped `buildMinimalChildEnv()`!
     if (process.platform === "win32") {
       const { execFileSync } = await import("node:child_process");
+      const sandboxModuleUrl = new URL("../../core/dist/sandbox.js", import.meta.url).href;
       const minimalWinEnv = buildMinimalChildEnv({
         platform: "win32",
         controlledTempDir: tmpRoot,
@@ -195,7 +196,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         [
           "--input-type=module",
           "-e",
-          `import { assertLocalNonNetworkRootAsync } from "@pressmake/core"; await assertLocalNonNetworkRootAsync(${JSON.stringify(tmpRoot)}); console.log("OK");`,
+          `import { assertLocalNonNetworkRootAsync } from ${JSON.stringify(sandboxModuleUrl)}; await assertLocalNonNetworkRootAsync(${JSON.stringify(tmpRoot)}); console.log("OK");`,
         ],
         {
           env: minimalWinEnv,
