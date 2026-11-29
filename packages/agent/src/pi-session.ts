@@ -34,6 +34,7 @@ import {
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime, type ByokModelCapabilitiesMetadata } from "./byok-presets.js";
 import { createUnifiedPiHostTools, READ_ONLY_TOOLS, type UnifiedHostToolCallbacks } from "./host-tools.js";
+import { downscalePngDataUrlForAi } from "./media-tools.js";
 import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
@@ -41,12 +42,24 @@ const MAX_STAGE_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function parseStageScreenshotImage(dataUrl?: string): ImageContent | null {
   if (!dataUrl || typeof dataUrl !== "string") return null;
-  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
+  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
   if (!match) return null;
-  const mimeType = match[1]!;
-  const data = match[2]!;
-  if (data.length > Math.ceil(MAX_STAGE_IMAGE_BYTES / 3) * 4) return null;
+  const mimeType = match[1]!.toLowerCase();
+  const data = match[2]!.replace(/\s+/g, "");
+  if (!data || data.length > Math.ceil(MAX_STAGE_IMAGE_BYTES / 3) * 4) return null;
   return { type: "image", data, mimeType };
+}
+
+function truncateSingleLine(raw: string, maxLen: number): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function tailThinkingSnippet(raw: string, maxLen = 280): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `…${collapsed.slice(collapsed.length - (maxLen - 1)).trimStart()}`;
 }
 
 export interface PiCodingSessionOptions {
@@ -410,16 +423,29 @@ export class PiCodingSession implements CodingSession {
 
       let streamedText = "";
       let thinkingChars = 0;
+      let lastEmittedThinkingChars = 0;
+      let thinkingBuffer = "";
       let lastThinkingPulseAt = 0;
       const baselineStats = session.getSessionStats();
 
       const extractToolTarget = (args: unknown): string | undefined => {
         if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
         const rec = args as Record<string, unknown>;
-        for (const key of ["path", "file", "relPath", "slotId", "filename", "outPath"]) {
+        for (const key of [
+          "path",
+          "file",
+          "relPath",
+          "outputPath",
+          "targetPath",
+          "inputPath",
+          "slotId",
+          "filename",
+          "outPath",
+          "query",
+        ]) {
           const val = rec[key];
           if (typeof val === "string" && val.trim().length > 0) {
-            return redactSecrets(val.trim().slice(0, 140), secretValues);
+            return truncateSingleLine(redactSecrets(val.trim(), secretValues), 140);
           }
         }
         return undefined;
@@ -446,16 +472,33 @@ export class PiCodingSession implements CodingSession {
             const ame = event.assistantMessageEvent;
             if (ame.type === "thinking_delta" && ame.delta) {
               thinkingChars += ame.delta.length;
+              thinkingBuffer = `${thinkingBuffer}${ame.delta}`.slice(-1024);
               const now = Date.now();
-              if (now - lastThinkingPulseAt >= 2_000) {
+              if (lastThinkingPulseAt === 0 || now - lastThinkingPulseAt >= 1_500) {
                 lastThinkingPulseAt = now;
+                lastEmittedThinkingChars = thinkingChars;
+                const safeThinking = redactSecrets(thinkingBuffer, secretValues);
+                const thinkingSnippet = tailThinkingSnippet(safeThinking, 280);
                 emit({
                   type: "thinking_pulse",
                   attemptId: request.attemptId,
                   thinkingChars,
+                  ...(thinkingSnippet ? { thinkingSnippet } : {}),
                   timestamp: ts,
                 });
               }
+            } else if (ame.type === "thinking_end" && thinkingChars > lastEmittedThinkingChars) {
+              lastThinkingPulseAt = Date.now();
+              lastEmittedThinkingChars = thinkingChars;
+              const safeThinking = redactSecrets(thinkingBuffer, secretValues);
+              const thinkingSnippet = tailThinkingSnippet(safeThinking, 280);
+              emit({
+                type: "thinking_pulse",
+                attemptId: request.attemptId,
+                thinkingChars,
+                ...(thinkingSnippet ? { thinkingSnippet } : {}),
+                timestamp: ts,
+              });
             } else if (ame.type === "text_delta" && ame.delta) {
               const safeChunk = deltaRedactor.push(ame.delta);
               if (safeChunk) {
@@ -486,6 +529,10 @@ export class PiCodingSession implements CodingSession {
           case "tool_execution_end": {
             const startedAt = toolStartTimes.get(event.toolCallId) ?? Date.now();
             toolStartTimes.delete(event.toolCallId);
+            const rawResultText = extractToolResultSummary(event.result);
+            const summary = rawResultText
+              ? truncateSingleLine(redactSecrets(rawResultText.slice(0, 600), secretValues), 200)
+              : undefined;
             emit({
               type: "tool_finished",
               attemptId: request.attemptId,
@@ -493,6 +540,7 @@ export class PiCodingSession implements CodingSession {
               toolName: event.toolName,
               ok: !event.isError,
               durationMs: Math.max(0, Date.now() - startedAt),
+              ...(summary ? { summary } : {}),
               ...(event.isError
                 ? { errorMessage: redactSecrets(extractErrorText(event.result), secretValues) }
                 : {}),
@@ -516,17 +564,34 @@ export class PiCodingSession implements CodingSession {
       let runError: string | undefined;
 
       const promptImages: ImageContent[] = [];
+      const userAttachments = (request.userAttachments ?? []).slice(0, 4);
+      const attachedNames: string[] = [];
       if (model.input?.includes("image")) {
         const stageImage = parseStageScreenshotImage(request.stageScreenshotDataUrl);
         if (stageImage) promptImages.push(stageImage);
+        for (const att of userAttachments) {
+          const compact = downscalePngDataUrlForAi(att.dataUrl, 1280);
+          const attImg = parseStageScreenshotImage(compact);
+          if (attImg) {
+            promptImages.push(attImg);
+            attachedNames.push(att.name?.trim() || att.id);
+          }
+        }
         for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 2)) {
           const failImg = parseStageScreenshotImage(failUrl);
           if (failImg) promptImages.push(failImg);
         }
       }
 
+      const attachmentCaption = attachedNames.length
+        ? `[Attached creator reference images (${attachedNames.length}): ${attachedNames.join(", ")}]`
+        : "";
       const answersBlock = formatQuestionnaireAnswers(request.questionnaireAnswers, request.questionnaireQuestions);
-      const effectivePrompt = [`${this.pendingCrossEngineHandoff ?? ""}${request.userPrompt}`, answersBlock]
+      const effectivePrompt = [
+        `${this.pendingCrossEngineHandoff ?? ""}${request.userPrompt}`,
+        attachmentCaption,
+        answersBlock,
+      ]
         .filter(Boolean).join("\n\n");
       const promptAndWait = async (promptText: string, images?: ImageContent[]) => {
         agentSettledFired = false;
@@ -697,7 +762,9 @@ export class PiCodingSession implements CodingSession {
 }
 
 function extractExternalHandoffPrefix(snapshot?: SessionSnapshot): string | null {
-  if (!snapshot || snapshot.adapterKind !== "codex-cli") return null;
+  if (!snapshot || (snapshot.adapterKind !== "codex-cli" && snapshot.adapterKind !== "claude-code")) {
+    return null;
+  }
   try {
     const parsed = JSON.parse(snapshot.payloadJson) as {
       transcript?: Array<{ role?: string; text?: string }>;
@@ -756,7 +823,7 @@ function extractAssistantText(msg: AssistantMessage | undefined): string {
     .join("");
 }
 
-function extractErrorText(result: unknown): string {
+function extractToolResultSummary(result: unknown): string {
   if (typeof result === "string") return result;
   if (result && typeof result === "object" && "content" in result) {
     const content = (result as { content?: unknown }).content;
@@ -769,5 +836,10 @@ function extractErrorText(result: unknown): string {
         .join(" ");
     }
   }
-  return "Tool execution failed";
+  return "";
+}
+
+function extractErrorText(result: unknown): string {
+  const text = extractToolResultSummary(result);
+  return text || "Tool execution failed";
 }

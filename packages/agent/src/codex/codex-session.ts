@@ -29,6 +29,7 @@ import {
   executeUnifiedHostTool,
   type UnifiedHostToolCallbacks,
 } from "../host-tools.js";
+import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { redactSecrets } from "../redact.js";
 import {
   CodexAppServer,
@@ -244,10 +245,112 @@ async function stageSkillsOutsideWorkspace(
 
 function parseStageImageDataUrl(dataUrl?: string): string | null {
   if (!dataUrl || typeof dataUrl !== "string") return null;
-  const trimmed = dataUrl.trim();
-  if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) return null;
-  if (trimmed.length > 14 * 1024 * 1024) return null;
-  return trimmed;
+  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
+  if (!match) return null;
+  const mime = match[1]!.toLowerCase();
+  const cleanB64 = match[2]!.replace(/\s+/g, "");
+  if (!cleanB64) return null;
+  const normalized = `data:${mime};base64,${cleanB64}`;
+  if (normalized.length > 14 * 1024 * 1024) return null;
+  return normalized;
+}
+
+function truncateSingleLine(raw: string, maxLen: number): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function tailThinkingSnippet(raw: string, maxLen = 280): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `…${collapsed.slice(collapsed.length - (maxLen - 1)).trimStart()}`;
+}
+
+function extractCodexToolTarget(obj: Record<string, unknown> | undefined): string | undefined {
+  if (!obj) return undefined;
+  for (const key of [
+    "path",
+    "file_path",
+    "file",
+    "relPath",
+    "outputPath",
+    "targetPath",
+    "inputPath",
+    "command",
+    "query",
+    "prompt",
+    "slotId",
+    "assetId",
+    "sceneId",
+    "url",
+  ]) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return truncateSingleLine(val, 180);
+    }
+    if (Array.isArray(val) && val.every((v) => typeof v === "string")) {
+      const joined = val.join(" ").trim();
+      if (joined) return truncateSingleLine(joined, 180);
+    }
+  }
+  if (Array.isArray(obj.changes) && obj.changes.length > 0) {
+    const paths = obj.changes
+      .map((c) => asRecord(c)?.path)
+      .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+    if (paths.length > 0) return truncateSingleLine(paths.join(", "), 180);
+  }
+  return undefined;
+}
+
+function extractCodexItemSummary(item: Record<string, unknown> | undefined): string | undefined {
+  if (!item) return undefined;
+  for (const key of ["summary", "aggregatedOutput", "output", "result", "message"]) {
+    const val = item[key];
+    if (typeof val === "string" && val.trim()) {
+      return truncateSingleLine(val, 200);
+    }
+  }
+  if (Array.isArray(item.changes) && item.changes.length > 0) {
+    const paths = item.changes
+      .map((c) => asRecord(c)?.path)
+      .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+    if (paths.length > 0) {
+      return truncateSingleLine(`Updated ${paths.join(", ")}`, 200);
+    }
+  }
+  const cmd = item.command;
+  if (typeof cmd === "string" && cmd.trim()) {
+    const exitCode = typeof item.exitCode === "number" ? ` (exit ${item.exitCode})` : "";
+    return truncateSingleLine(`${cmd.trim()}${exitCode}`, 200);
+  }
+  if (typeof item.status === "string" && item.status.trim()) {
+    return truncateSingleLine(item.status, 200);
+  }
+  return undefined;
+}
+
+function extractCodexReasoningText(item: Record<string, unknown> | undefined): string {
+  if (!item) return "";
+  if (typeof item.text === "string" && item.text.trim()) return item.text.trim();
+  const parts: string[] = [];
+  for (const field of [item.summary, item.content]) {
+    if (Array.isArray(field)) {
+      for (const entry of field) {
+        if (typeof entry === "string" && entry.trim()) {
+          parts.push(entry.trim());
+        } else {
+          const rec = asRecord(entry);
+          if (typeof rec?.text === "string" && rec.text.trim()) {
+            parts.push(rec.text.trim());
+          }
+        }
+      }
+    } else if (typeof field === "string" && field.trim()) {
+      parts.push(field.trim());
+    }
+  }
+  return parts.join(" ").trim();
 }
 
 function isSelfRecursiveMcpName(name: string): boolean {
@@ -286,6 +389,26 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
       };
     } catch {
       return { threadId: snapshot.cliSessionId ?? null, lastTurnId: null, revision: null, transcript: [] };
+    }
+  }
+  if (snapshot.adapterKind === "claude-code") {
+    try {
+      const parsed = JSON.parse(snapshot.payloadJson) as Partial<CodexStoredPayload>;
+      const transcript = Array.isArray(parsed.transcript)
+        ? parsed.transcript
+            .filter(
+              (item): item is CodexTranscriptEntry =>
+                Boolean(
+                  item &&
+                    (item.role === "user" || item.role === "assistant") &&
+                    typeof item.text === "string",
+                ),
+            )
+            .slice(-12)
+        : [];
+      return { threadId: null, lastTurnId: null, revision: null, transcript };
+    } catch {
+      return { threadId: null, lastTurnId: null, revision: null, transcript: [] };
     }
   }
   if (snapshot.adapterKind === "pi-sdk") {
@@ -583,6 +706,9 @@ export class CodexCodingSession implements CodingSession {
       attemptAbort.signal.throwIfAborted();
 
       let streamedText = "";
+      let thinkingChars = 0;
+      let thinkingBuffer = "";
+      let lastThinkingEmitAt = 0;
       let inputTokens = 0;
       let cachedInputTokens = 0;
       let lastUsageTotal: string | undefined;
@@ -642,15 +768,18 @@ export class CodexCodingSession implements CodingSession {
               const toolName = String(params.tool ?? params.name ?? "");
               const rawArgs = asRecord(params.arguments) ?? {};
               const callId = String(params.callId ?? params.id ?? `dyn-${Date.now()}`);
+              const target = extractCodexToolTarget(rawArgs);
               const t0 = Date.now();
               emit({
                 type: "tool_started",
                 attemptId: request.attemptId,
                 callId,
                 toolName,
+                ...(target ? { target } : {}),
                 timestamp: new Date().toISOString(),
               });
               const result = await executeUnifiedHostTool(toolCtx, toolName, rawArgs);
+              const summary = result.text ? truncateSingleLine(result.text, 200) : undefined;
               emit({
                 type: "tool_finished",
                 attemptId: request.attemptId,
@@ -658,6 +787,7 @@ export class CodexCodingSession implements CodingSession {
                 toolName,
                 ok: result.ok,
                 durationMs: Math.max(0, Date.now() - t0),
+                ...(summary ? { summary } : {}),
                 ...(!result.ok ? { errorMessage: result.text } : {}),
                 timestamp: new Date().toISOString(),
               });
@@ -704,6 +834,36 @@ export class CodexCodingSession implements CodingSession {
             }
             return;
           }
+          if (
+            method === "item/reasoning/summaryTextDelta" ||
+            method === "item/reasoning/textDelta" ||
+            method === "item/reasoning/delta" ||
+            method === "reasoning/delta"
+          ) {
+            const delta =
+              typeof params.delta === "string"
+                ? params.delta
+                : typeof params.text === "string"
+                  ? params.text
+                  : "";
+            if (delta) {
+              thinkingChars += delta.length;
+              thinkingBuffer = `${thinkingBuffer}${delta}`.slice(-1024);
+              const now = Date.now();
+              if (lastThinkingEmitAt === 0 || now - lastThinkingEmitAt >= 1_500) {
+                lastThinkingEmitAt = now;
+                const thinkingSnippet = tailThinkingSnippet(thinkingBuffer, 280);
+                emit({
+                  type: "thinking_pulse",
+                  attemptId: request.attemptId,
+                  thinkingChars,
+                  ...(thinkingSnippet ? { thinkingSnippet } : {}),
+                  timestamp: ts,
+                });
+              }
+            }
+            return;
+          }
           if (method === "thread/tokenUsage/updated") {
             const usage = asRecord(params.tokenUsage);
             const last = asRecord(usage?.last ?? usage);
@@ -725,11 +885,13 @@ export class CodexCodingSession implements CodingSession {
             const itemType = typeof item?.type === "string" ? item.type : undefined;
             if (itemId && itemType && itemType !== "agentMessage" && itemType !== "reasoning") {
               toolStarts.set(itemId, Date.now());
+              const target = extractCodexToolTarget(item);
               emit({
                 type: "tool_started",
                 attemptId: request.attemptId,
                 callId: itemId,
                 toolName: itemType === "imageGeneration" ? "generate_image" : itemType,
+                ...(target ? { target } : {}),
                 timestamp: ts,
               });
             }
@@ -739,6 +901,23 @@ export class CodexCodingSession implements CodingSession {
             const item = asRecord(params.item);
             const itemId = typeof item?.id === "string" ? item.id : undefined;
             const itemType = typeof item?.type === "string" ? item.type : undefined;
+            if (itemType === "reasoning") {
+              const reasoningText = extractCodexReasoningText(item);
+              if (reasoningText && !thinkingBuffer.includes(reasoningText.slice(0, 48))) {
+                thinkingChars += reasoningText.length;
+                thinkingBuffer = `${thinkingBuffer} ${reasoningText}`.slice(-1024);
+                lastThinkingEmitAt = Date.now();
+                const thinkingSnippet = tailThinkingSnippet(thinkingBuffer, 280);
+                emit({
+                  type: "thinking_pulse",
+                  attemptId: request.attemptId,
+                  thinkingChars,
+                  ...(thinkingSnippet ? { thinkingSnippet } : {}),
+                  timestamp: ts,
+                });
+              }
+              return;
+            }
             if (itemType === "agentMessage" && typeof item?.text === "string" && !streamedText) {
               streamedText = item.text;
             }
@@ -779,6 +958,12 @@ export class CodexCodingSession implements CodingSession {
                   .slice(0, 16);
                 const revisedPrompt =
                   typeof item.revisedPrompt === "string" ? item.revisedPrompt : undefined;
+                const imgSummary = truncateSingleLine(
+                  revisedPrompt
+                    ? `Generated ${ext.toUpperCase()} (${revisedPrompt})`
+                    : `Generated ${ext.toUpperCase()} (${decoded.bytes.length} bytes)`,
+                  200,
+                );
                 emit({
                   type: "tool_finished",
                   attemptId: request.attemptId,
@@ -786,6 +971,7 @@ export class CodexCodingSession implements CodingSession {
                   toolName: "generate_image",
                   ok: true,
                   durationMs: Math.max(0, Date.now() - startMs),
+                  summary: imgSummary,
                   timestamp: new Date().toISOString(),
                 });
                 return {
@@ -805,6 +991,7 @@ export class CodexCodingSession implements CodingSession {
             if (itemId && itemType && itemType !== "agentMessage" && itemType !== "reasoning") {
               const startMs = toolStarts.get(itemId) ?? Date.now();
               toolStarts.delete(itemId);
+              const summary = extractCodexItemSummary(item);
               emit({
                 type: "tool_finished",
                 attemptId: request.attemptId,
@@ -812,6 +999,7 @@ export class CodexCodingSession implements CodingSession {
                 toolName: itemType,
                 ok: item?.status !== "failed",
                 durationMs: Math.max(0, Date.now() - startMs),
+                ...(summary ? { summary } : {}),
                 timestamp: ts,
               });
             }
@@ -1042,9 +1230,24 @@ export class CodexCodingSession implements CodingSession {
       }
       attempt.threadId = activeThreadId;
 
+      const userAttachments = (request.userAttachments ?? []).slice(0, 4);
+      const attachedNames: string[] = [];
+      const attachedImageUrls: string[] = [];
+      for (const att of userAttachments) {
+        const compact = downscalePngDataUrlForAi(att.dataUrl, 1280);
+        const parsedAtt = parseStageImageDataUrl(compact);
+        if (parsedAtt) {
+          attachedImageUrls.push(parsedAtt);
+          attachedNames.push(att.name?.trim() || att.id);
+        }
+      }
+      const attachmentCaption = attachedNames.length
+        ? `[Attached creator reference images (${attachedNames.length}): ${attachedNames.join(", ")}]`
+        : "";
       const answersBlock = formatQuestionnaireAnswers(request.questionnaireAnswers, request.questionnaireQuestions);
       const fullPrompt = [
         `${usedThreadContinuation ? "" : buildHandoffPrefix(this.transcript)}${request.userPrompt}`,
+        attachmentCaption,
         answersBlock,
       ].filter(Boolean).join("\n\n");
       const inputItems: Array<Record<string, unknown>> = [
@@ -1053,6 +1256,9 @@ export class CodexCodingSession implements CodingSession {
       const stageImg = parseStageImageDataUrl(request.stageScreenshotDataUrl);
       if (stageImg) {
         inputItems.push({ type: "image", url: stageImg });
+      }
+      for (const attUrl of attachedImageUrls) {
+        inputItems.push({ type: "image", url: attUrl });
       }
       // M3.3-3 Multimodal Repair: attach failed Playtest keyframe screenshots directly to the repair turn!
       for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 2)) {
