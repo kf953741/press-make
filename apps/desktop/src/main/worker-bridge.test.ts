@@ -188,3 +188,93 @@ it("cancels a timed-out manual edit using the same turn token sent to the Worker
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+it("M5: bridges run_tts_gen, LAN preview RPCs, and chat session reset/compact between Worker and Main", async () => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-m5-"));
+  fixture.attach = attachStudioHost;
+  const generateTts = vi.fn(async (params: { text: string; voice?: string }, _signal: AbortSignal) => {
+    const buf = Buffer.alloc(44 + 480);
+    buf.write("RIFF", 0, "ascii");
+    buf.writeUInt32LE(36 + 480, 4);
+    buf.write("WAVE", 8, "ascii");
+    buf.write("fmt ", 12, "ascii");
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(1, 22);
+    buf.writeUInt32LE(24_000, 24);
+    buf.writeUInt32LE(48_000, 28);
+    buf.writeUInt16LE(2, 32);
+    buf.writeUInt16LE(16, 34);
+    buf.write("data", 36, "ascii");
+    buf.writeUInt32LE(480, 40);
+    return {
+      bytesBase64: buf.toString("base64"),
+      mediaType: "audio/wav" as const,
+      sampleRate: 24_000,
+      durationSec: 0.01,
+      provider: "gemini-tts",
+      model: "gemini-3.1-flash-tts-preview",
+      voice: params.voice ?? "Sadaltager",
+      costUsd: 0.001,
+    };
+  });
+  const runtime = {
+    releaseTurnPin: vi.fn(),
+    disposeAll: vi.fn(async () => {}),
+    generateTts,
+    generateImage: vi.fn(async (params: {
+      prompt: string;
+      aspectRatio?: string;
+      transparentBackground?: boolean;
+    }) => {
+      void params;
+      throw new Error("expected-image-call-observed");
+    }),
+  } as unknown as DesktopAiRuntime;
+  const bridge = new StudioWorkerBridge({
+    workerEntryPath: "fixture",
+    engineOptions: {},
+    aiRuntime: runtime,
+    playtest: { suiteVersion: "1.0.0", async run() { throw new Error("Unexpected Playtest"); } },
+  });
+  try {
+    await bridge.start();
+    const workspaceDir = path.join(fixture.root, "proj");
+    const project = await bridge.call<StudioProjectSnapshot>("createProject", {
+      targetDir: workspaceDir,
+      name: "M5 Bridge",
+      engineId: "phaser-2d",
+      autoBootstrapV1: false,
+    });
+    const ids = {
+      projectId: project.project.projectId,
+      projectSessionId: project.projectSessionId,
+    };
+
+    const ttsRes = await bridge.call<{ tts: { voice: string; mediaType: string } }>("generateTtsAsset", {
+      ...ids,
+      text: "Bridge voice test",
+      voice: "Leda",
+      stylePrompt: "Calm narrator",
+      adoptIntoProject: false,
+    });
+    expect(ttsRes.tts).toMatchObject({ voice: "Leda", mediaType: "audio/wav" });
+    expect(generateTts).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Bridge voice test", voice: "Leda", stylePrompt: "Calm narrator" }),
+      expect.any(AbortSignal),
+    );
+
+    const lan = await bridge.call<{ active: boolean; qrSvg: string; port: number }>("startLanPreview", ids);
+    expect(lan.active).toBe(true);
+    expect(lan.qrSvg).toContain("<svg");
+    expect(await bridge.call("getLanPreviewStatus")).toMatchObject({ active: true, port: lan.port });
+    expect(await bridge.call("stopLanPreview")).toEqual({ ok: true });
+    expect(await bridge.call("getLanPreviewStatus")).toBeNull();
+
+    expect(await bridge.call("resetChatSession", ids)).toEqual({ ok: true });
+    expect(await bridge.call("compactChatSession", ids)).toMatchObject({ ok: true });
+  } finally {
+    await bridge.stop();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});

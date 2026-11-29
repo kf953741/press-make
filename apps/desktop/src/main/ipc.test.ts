@@ -732,3 +732,128 @@ it("passes only canonical clone and export paths and consumes export authorizati
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("M5: registers and validates all 8 new IPC channels and invalidates Codex project on chat session reset/compact", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-m5-"));
+  const projectDir = path.join(root, "m5-proj");
+  const projectSessionId = "33333333-3333-4333-8333-333333333333";
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+  const invokeUntrusted = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: { url: "https://evil.example/" } }, ...args);
+
+  const call = vi.fn(async (method: string, req?: unknown) => {
+    if (method === "openProject") {
+      return {
+        project: { projectId: "proj-m5", name: "M5", engineId: "phaser-2d", skeletonId: "sunlit-cove" },
+        projectSessionId,
+        workspaceDir: projectDir,
+      };
+    }
+    if (method === "startLanPreview") return { active: true, url: "http://192.168.1.10:5555/?seed=42&scene=main", allUrls: ["http://192.168.1.10:5555/?seed=42&scene=main"], hostIp: "192.168.1.10", port: 5555, revision: 1, artifactDigestLabel: "abc", seed: 42, sceneId: "main", qrSvg: "<svg/>" };
+    if (method === "getLanPreviewStatus") return { active: true };
+    if (method === "stopLanPreview") return { ok: true };
+    if (method === "resetChatSession") return { ok: true };
+    if (method === "compactChatSession") return { ok: true, adapterKind: "pi-sdk", beforeEntries: 10, afterEntries: 5, summary: "compacted" };
+    if (method === "generateTtsAsset") return { tts: { bytesBase64: "AAAA", mediaType: "audio/wav", sampleRate: 24000, durationSec: 1, provider: "gemini-tts", model: "gemini-3.1-flash-tts-preview", voice: "Sadaltager", costUsd: 0 }, outputPath: "assets/audio/tts-test.wav", req };
+    return {};
+  });
+
+  const aiRuntime = {
+    probeClaudeCode: vi.fn(async (opts) => ({ found: true, opts })),
+    getMediaCapabilities: vi.fn(async () => ({
+      imageAvailable: true,
+      activeImageProvider: "gemini" as const,
+      geminiImageReady: true,
+      codexImageReady: false,
+      geminiTtsReady: true,
+      geminiImageModel: "gemini-2.5-flash-image",
+      geminiTtsModel: "gemini-3.1-flash-tts-preview",
+      geminiTtsVoice: "Sadaltager",
+    })),
+    invalidateCodexProject: vi.fn(async () => {}),
+  } as unknown as DesktopAiRuntime;
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    aiRuntime,
+    managedProjectsRoot: root,
+    isPackaged: false,
+  });
+
+  try {
+    await mkdir(projectDir);
+    await controller.authorizeProjectDir(projectDir);
+    await invoke(IPC_CHANNELS.openProject, { projectDir, autoBootstrapV1: false });
+
+    // Reject untrusted sender
+    await expect(invokeUntrusted(IPC_CHANNELS.getMediaCapabilities)).rejects.toThrow(/non-main subframe|origin|sender/i);
+
+    // 1. probeClaudeCodeStatus
+    await expect(
+      invoke(IPC_CHANNELS.probeClaudeCodeStatus, { binaryPath: "/usr/local/bin/claude", forceRefresh: true }),
+    ).resolves.toMatchObject({ found: true, opts: { binaryPath: "/usr/local/bin/claude", forceRefresh: true } });
+
+    // 2. getMediaCapabilities
+    await expect(invoke(IPC_CHANNELS.getMediaCapabilities)).resolves.toMatchObject({
+      geminiTtsReady: true,
+      activeImageProvider: "gemini",
+    });
+
+    // 3. startLanPreview / getLanPreviewStatus / stopLanPreview
+    await expect(
+      invoke(IPC_CHANNELS.startLanPreview, { projectId: "proj-m5", projectSessionId, seed: 42 }),
+    ).resolves.toMatchObject({ active: true, port: 5555 });
+    expect(call).toHaveBeenCalledWith("startLanPreview", {
+      projectId: "proj-m5",
+      projectSessionId,
+      seed: 42,
+    });
+    await expect(invoke(IPC_CHANNELS.getLanPreviewStatus)).resolves.toMatchObject({ active: true });
+    await expect(invoke(IPC_CHANNELS.stopLanPreview)).resolves.toEqual({ ok: true });
+
+    // 4. generateTtsAsset
+    await expect(
+      invoke(IPC_CHANNELS.generateTtsAsset, {
+        projectId: "proj-m5",
+        projectSessionId,
+        text: "Hello captain",
+        voice: "Leda",
+        adoptIntoProject: false,
+      }),
+    ).resolves.toMatchObject({ outputPath: "assets/audio/tts-test.wav" });
+    expect(call).toHaveBeenCalledWith(
+      "generateTtsAsset",
+      expect.objectContaining({
+        projectId: "proj-m5",
+        projectSessionId,
+        text: "Hello captain",
+        voice: "Leda",
+        adoptIntoProject: false,
+      }),
+      300_000,
+    );
+
+    // 5. resetChatSession & compactChatSession invalidate Codex project threads!
+    await expect(
+      invoke(IPC_CHANNELS.resetChatSession, { projectId: "proj-m5", projectSessionId }),
+    ).resolves.toEqual({ ok: true });
+    expect(aiRuntime.invalidateCodexProject).toHaveBeenCalledWith("proj-m5", projectDir);
+
+    await expect(
+      invoke(IPC_CHANNELS.compactChatSession, {
+        projectId: "proj-m5",
+        projectSessionId,
+        customInstructions: "Keep combat balance",
+      }),
+    ).resolves.toMatchObject({ ok: true, adapterKind: "pi-sdk" });
+    expect(aiRuntime.invalidateCodexProject).toHaveBeenCalledTimes(2);
+  } finally {
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

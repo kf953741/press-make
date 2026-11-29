@@ -5,10 +5,13 @@ import { DatabaseSync } from "node:sqlite";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  PiSessionSnapshotSchema,
   PlaytestEvidenceSchema,
   type BuiltArtifact,
+  type CodingRunRequest,
   type PlaytestEvidence,
   type PlaytestProfile,
+  type SessionSnapshot,
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { LocalCasStore, LocalLedger, TurnOrchestrator, type PlaytestExecutor } from "@pressmake/core";
@@ -2497,6 +2500,493 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     } finally {
       releaseSlowFactory.resolve();
       releaseSlowPlan.resolve();
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M5: protects failed candidate CAS snapshot through pruneProjectCache and resumes directly via submitAgentTurn with attachments", async () => {
+    const targetDir = path.join(tmpRoot, "m5-resume-host");
+    let playtestShouldPass = true;
+    const playtest: PlaytestExecutor = {
+      suiteVersion: "1.0.0",
+      async run(params) {
+        await mkdir(path.join(params.evidenceOutputDir, "frames"), { recursive: true });
+        await writeFile(path.join(params.evidenceOutputDir, "frames", "desktop.png"), makeRealPng(16, 16, [20, 120, 220]));
+        await writeFile(path.join(params.evidenceOutputDir, "frames", "mobile.png"), makeRealPng(12, 20, [220, 120, 20]));
+        return PlaytestEvidenceSchema.parse({
+          evidenceId: `ev-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+          artifactDigestHex: params.artifact.artifactDigestHex,
+          testSuiteVersion: "1.0.0",
+          seed: params.seed,
+          startSceneId: params.startSceneId,
+          hookDetected: true,
+          verificationLevel: playtestShouldPass ? "gameplay_verified" : "failed",
+          promotable: playtestShouldPass,
+          environments: params.profile.viewports.map((vp) => ({
+            browserName: "chromium",
+            browserVersion: "136",
+            gpuBackend: "test",
+            renderMode: "software",
+            webgl2Available: true,
+            viewportId: vp.id,
+            viewportWidth: vp.width,
+            viewportHeight: vp.height,
+          })),
+          assertions: params.profile.viewports.flatMap((vp) =>
+            params.profile.mandatoryAssertions.map((id) => ({
+              id,
+              viewportId: vp.id,
+              name: id,
+              mandatory: true,
+              passed: playtestShouldPass || id !== "real_input_moves_player",
+              screenshotPath: `frames/${vp.id}.png`,
+              ...(!playtestShouldPass && id === "real_input_moves_player"
+                ? { message: `${vp.id} input frozen` }
+                : {}),
+            })),
+          ),
+          contactSheetPaths: ["frames/desktop.png", "frames/mobile.png"],
+          consoleErrors: [],
+          pageErrors: [],
+          durationMs: 25,
+          createdAt: new Date().toISOString(),
+        });
+      },
+    };
+
+    const capturedRequests: CodingRunRequest[] = [];
+    let observedCandidateMarker: string | null = null;
+    const host = new StudioHost({
+      playtest,
+      codingSessionFactory: ({ initialSnapshot }) => {
+        const base = createDeterministicStudioSession(initialSnapshot);
+        return {
+          adapterKind: base.adapterKind,
+          async run(req) {
+            capturedRequests.push(req);
+            if (req.mode === "plan") {
+              return {
+                attemptId: req.attemptId,
+                disposition: "settled",
+                settled: true,
+                cancelled: false,
+                finalText: "Planned with attachment",
+                inputTokens: 5,
+                outputTokens: 5,
+                costUsd: 0,
+                provider: "mock",
+                modelId: "mock",
+                snapshot: await base.exportSnapshot(),
+              };
+            }
+            const markerPath = path.join(req.workspaceDir, "src", "m5-marker.txt");
+            try {
+              observedCandidateMarker = await readFile(markerPath, "utf8");
+            } catch {
+              observedCandidateMarker = null;
+            }
+            if (!req.resumeFromCandidateSourceRev) {
+              await writeFile(markerPath, "from-failed-candidate", "utf8");
+            } else {
+              await writeFile(markerPath, `${observedCandidateMarker ?? ""}+repaired`, "utf8");
+            }
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled",
+              settled: true,
+              cancelled: false,
+              finalText: "Edited",
+              inputTokens: 10,
+              outputTokens: 10,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock",
+              snapshot: await base.exportSnapshot(),
+            };
+          },
+          cancel: (id) => base.cancel(id),
+          awaitSettled: (id) => base.awaitSettled(id),
+          exportSnapshot: () => base.exportSnapshot(),
+          restore: (s) => base.restore(s),
+        };
+      },
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M5 Resume",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const baseIds = {
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      };
+      const boot = await host.ensureV1Bootstrapped(baseIds);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const snap = await host.getProjectState();
+      const attachment = {
+        id: "img-ref-1",
+        name: "sketch.png",
+        mediaType: "image/png" as const,
+        dataUrl: `data:image/png;base64,${makeRealPng(4, 4, [10, 200, 100]).toString("base64")}`,
+      };
+
+      // Verify submitPlanTurn forwards userAttachments
+      const planRes = await host.submitPlanTurn({
+        ...baseIds,
+        prompt: "Inspect sketch",
+        expectedRevision: 1,
+        expectedCasVersion: snap.pointers.casVersion,
+        userAttachments: [attachment],
+      });
+      expect(planRes.ok).toBe(true);
+      expect(capturedRequests.at(-1)?.userAttachments).toEqual([attachment]);
+
+      // 1. Run agent turn that fails playtest -> produces failedDiagnosis with candidateSourceRev + frames
+      playtestShouldPass = false;
+      const failRes = await host.submitAgentTurn({
+        ...baseIds,
+        prompt: "Add drifting boss",
+        expectedRevision: 1,
+        expectedCasVersion: snap.pointers.casVersion,
+        maxAiRepairRounds: 0,
+      });
+      expect(failRes.committed).toBe(false);
+      expect(failRes.failedDiagnosis?.stage).toBe("playtest");
+      const failedSourceRev = failRes.failedDiagnosis?.candidateSourceRev;
+      expect(failedSourceRev).toMatch(/^[0-9a-f]{64}$/);
+      expect(failRes.failedDiagnosis?.frames.some((f) => f.viewportId === "desktop")).toBe(true);
+      expect(failRes.failedDiagnosis?.frames.some((f) => f.viewportId === "mobile")).toBe(true);
+
+      // 2. Run CAS prune with minAgeMs=0 -> failed candidate sourceRev MUST stay protected!
+      await host.pruneProjectCache({
+        ...baseIds,
+        keepRecentArtifacts: 1,
+        minAgeMs: 0,
+      });
+
+      // 3. Resume directly from failed candidate snapshot -> sees marker file & commits v2!
+      playtestShouldPass = true;
+      const repairRes = await host.submitAgentTurn({
+        ...baseIds,
+        prompt: "Fix input binding",
+        expectedRevision: 1,
+        expectedCasVersion: snap.pointers.casVersion,
+        userAttachments: [attachment],
+        resumeFromCandidateSourceRev: failedSourceRev!,
+        resumeFailureContext: {
+          stage: "playtest",
+          summary: failRes.failedDiagnosis!.summaryZh,
+          details: failRes.failedDiagnosis!.itemsZh,
+          screenshotDataUrls: failRes.failedDiagnosis!.frames.map((f) => f.dataUrl),
+        },
+        maxAiRepairRounds: 0,
+      });
+      expect(repairRes.committed, repairRes.errorMessage).toBe(true);
+      expect(repairRes.revision?.revision).toBe(2);
+      expect(observedCandidateMarker).toBe("from-failed-candidate");
+      expect(await readFile(path.join(targetDir, "src", "m5-marker.txt"), "utf8")).toBe("from-failed-candidate+repaired");
+      expect(capturedRequests.at(-1)?.userAttachments).toEqual([attachment]);
+      expect(capturedRequests.at(-1)?.resumeFromCandidateSourceRev).toBe(failedSourceRev);
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M5: supports resetChatSession and compactChatSession for pi-sdk and external CLI snapshots without mutating revisions", async () => {
+    const targetDir = path.join(tmpRoot, "m5-chat-session");
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M5 Chat Session",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(ids);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const snap = await host.getProjectState();
+      const revBefore = snap.pointers.previewRev;
+      const casBefore = snap.pointers.casVersion;
+
+      // Seed a pi-sdk snapshot with > 6 entries onto v1
+      const ledgerPath = path.join(targetDir, ".pressmake", "ledger.sqlite");
+      const now = new Date().toISOString();
+      const piEntries: Array<Record<string, unknown>> = [
+        { type: "model_change", id: "e0", parentId: null, timestamp: now, provider: "openai", modelId: "gpt-5" },
+        { type: "thinking_level_change", id: "e1", parentId: "e0", timestamp: now, thinkingLevel: "medium" },
+      ];
+      let prev = "e1";
+      for (let i = 0; i < 8; i++) {
+        const id = `m${i}`;
+        piEntries.push({
+          type: "message",
+          id,
+          parentId: prev,
+          timestamp: now,
+          message: i % 2 === 0
+            ? { role: "user", content: `Creator request #${i}: tune jump physics and add trails` }
+            : { role: "assistant", content: [{ type: "text", text: `Assistant response #${i}: updated physics` }] },
+        });
+        prev = id;
+      }
+      const piSnap = PiSessionSnapshotSchema.parse({
+        formatVersion: 1,
+        adapterKind: "pi-sdk",
+        provider: "openai",
+        modelId: "gpt-5",
+        headerJson: JSON.stringify({ type: "session", version: 3, id: "sess-1", timestamp: now, cwd: targetDir }),
+        entriesJson: JSON.stringify(piEntries),
+        activeLeafId: prev,
+        savedAt: now,
+      });
+
+      const extLedger = new LocalLedger(ledgerPath);
+      try {
+        extLedger.updateSessionSnapshot(snap.project.projectId, 1, piSnap);
+      } finally {
+        extLedger.close();
+      }
+
+      // Compact pi-sdk snapshot
+      const compactedPi = await host.compactChatSession({
+        ...ids,
+        customInstructions: "保留跳台物理参数决策",
+      });
+      expect(compactedPi.ok).toBe(true);
+      expect(compactedPi.adapterKind).toBe("pi-sdk");
+      expect(compactedPi.beforeEntries).toBe(10);
+      expect(compactedPi.afterEntries).toBeLessThan(10);
+      expect(compactedPi.summary).toContain("保留跳台物理参数决策");
+
+      // Verify persisted snapshot is valid PiSessionSnapshot with valid compaction entry & ancestor chain
+      const checkLedger1 = new LocalLedger(ledgerPath);
+      try {
+        const stored = checkLedger1.getSessionSnapshot(snap.project.projectId, 1);
+        expect(stored?.adapterKind).toBe("pi-sdk");
+        const parsedStored = PiSessionSnapshotSchema.parse(stored);
+        const storedEntries = JSON.parse(parsedStored.entriesJson) as Array<Record<string, unknown>>;
+        const compEntry = storedEntries.find((e) => e.type === "compaction");
+        expect(compEntry).toBeDefined();
+        expect(typeof compEntry?.firstKeptEntryId).toBe("string");
+      } finally {
+        checkLedger1.close();
+      }
+
+      // Calling compact again when entries <= 6 returns cleanly as already concise
+      const secondCompact = await host.compactChatSession(ids);
+      expect(secondCompact.ok).toBe(true);
+      expect(secondCompact.beforeEntries).toBe(secondCompact.afterEntries);
+
+      // Seed codex-cli snapshot and compact -> cliSessionId becomes null & restoreCapability becomes transcript-only
+      const codexSnap: SessionSnapshot = {
+        formatVersion: 1,
+        adapterKind: "codex-cli",
+        provider: "codex-cli",
+        modelId: "gpt-5.4",
+        restoreCapability: "full",
+        cliSessionId: "thread-abc-123",
+        payloadJson: JSON.stringify({
+          revision: 1,
+          transcript: [
+            { role: "user", content: "Add water shader" },
+            { role: "assistant", content: "Implemented water shader in src/main.ts" },
+          ],
+        }),
+        activeLeafId: null,
+        savedAt: now,
+      };
+      const extLedger2 = new LocalLedger(ledgerPath);
+      try {
+        extLedger2.updateSessionSnapshot(snap.project.projectId, 1, codexSnap);
+      } finally {
+        extLedger2.close();
+      }
+      const compactedCodex = await host.compactChatSession(ids);
+      expect(compactedCodex.ok).toBe(true);
+      expect(compactedCodex.adapterKind).toBe("codex-cli");
+      expect(compactedCodex.afterEntries).toBe(1);
+
+      const checkLedger2 = new LocalLedger(ledgerPath);
+      try {
+        const stored = checkLedger2.getSessionSnapshot(snap.project.projectId, 1);
+        expect(stored?.adapterKind).toBe("codex-cli");
+        if (stored?.adapterKind === "codex-cli") {
+          expect(stored.cliSessionId).toBeNull();
+          expect(stored.restoreCapability).toBe("transcript-only");
+          expect(stored.payloadJson).toContain("water shader");
+        }
+      } finally {
+        checkLedger2.close();
+      }
+
+      // Reset chat session -> replaces snapshot with empty mock snapshot & preserves revisions + casVersion
+      const resetRes = await host.resetChatSession(ids);
+      expect(resetRes).toEqual({ ok: true });
+      const snapAfter = await host.getProjectState();
+      expect(snapAfter.pointers.previewRev).toBe(revBefore);
+      expect(snapAfter.pointers.casVersion).toBe(casBefore);
+
+      const checkLedger3 = new LocalLedger(ledgerPath);
+      try {
+        const stored = checkLedger3.getSessionSnapshot(snap.project.projectId, 1);
+        expect(stored?.adapterKind).toBe("mock");
+        if (stored?.adapterKind === "mock") {
+          expect(stored.entriesJson).toBe("[]");
+        }
+      } finally {
+        checkLedger3.close();
+      }
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M5: manages LAN QR mobile preview lifecycle independently of desktop preview and closes cleanly on project close", async () => {
+    const targetDir = path.join(tmpRoot, "m5-lan-preview");
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M5 LAN Preview",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(ids);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+
+      expect(host.getLanPreviewStatus()).toBeNull();
+      const desktopPreview = await host.startPreview({
+        ...ids,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      const lan = await host.startLanPreview({
+        ...ids,
+        seed: 77,
+        sceneId: "cove-main",
+      });
+      expect(lan.active).toBe(true);
+      expect(lan.port).toBeGreaterThan(0);
+      expect(lan.port).not.toBe(new URL(desktopPreview.baseUrl).port ? Number(new URL(desktopPreview.baseUrl).port) : 0);
+      expect(lan.url).toContain(`:${lan.port}/?seed=77&scene=cove-main`);
+      expect(lan.allUrls.length).toBeGreaterThanOrEqual(1);
+      expect(lan.qrSvg).toContain("<svg");
+      expect(lan.qrSvg).toContain("</svg>");
+      expect(host.getLanPreviewStatus()).toEqual(lan);
+
+      // Verify LAN HTTP server serves game with strict frame-ancestors 'none' and NO desktop guard
+      const res = await fetch(`http://127.0.0.1:${lan.port}/`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      expect(await res.text()).not.toContain("/__pm_preview_guard.js");
+      expect((await fetch(`http://127.0.0.1:${lan.port}/__pm_bridge_nonce`)).status).toBe(404);
+
+      // Stop LAN preview -> desktop preview stays alive, LAN port closes
+      const stoppedPort = lan.port;
+      await host.stopLanPreview();
+      expect(host.getLanPreviewStatus()).toBeNull();
+      await expect(fetch(`http://127.0.0.1:${stoppedPort}/`)).rejects.toThrow();
+      expect((await fetch(`${desktopPreview.baseUrl}/`)).status).toBe(200);
+
+      // Restart LAN preview and closeProject -> guarantees zero leaked sockets
+      const lan2 = await host.startLanPreview(ids);
+      const port2 = lan2.port;
+      await host.closeProject();
+      expect(host.getLanPreviewStatus()).toBeNull();
+      await expect(fetch(`http://127.0.0.1:${port2}/`)).rejects.toThrow();
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M5: generates TTS WAV assets (preview-only and validated adoption into workspace + audio slot)", async () => {
+    const targetDir = path.join(tmpRoot, "m5-tts-asset");
+    const makeMinimalWavBase64 = () => {
+      const sampleRate = 24_000;
+      const numSamples = 2400; // 0.1s
+      const dataSize = numSamples * 2;
+      const buf = Buffer.alloc(44 + dataSize);
+      buf.write("RIFF", 0, "ascii");
+      buf.writeUInt32LE(36 + dataSize, 4);
+      buf.write("WAVE", 8, "ascii");
+      buf.write("fmt ", 12, "ascii");
+      buf.writeUInt32LE(16, 16);
+      buf.writeUInt16LE(1, 20); // PCM
+      buf.writeUInt16LE(1, 22); // mono
+      buf.writeUInt32LE(sampleRate, 24);
+      buf.writeUInt32LE(sampleRate * 2, 28);
+      buf.writeUInt16LE(2, 32);
+      buf.writeUInt16LE(16, 34);
+      buf.write("data", 36, "ascii");
+      buf.writeUInt32LE(dataSize, 40);
+      return buf.toString("base64");
+    };
+    const wavB64 = makeMinimalWavBase64();
+    const ttsCalls: Array<{ text: string; voice: string }> = [];
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      ttsProviderFactory: () => ({
+        async generateTts(req) {
+          ttsCalls.push({ text: req.text, voice: req.voice });
+          return {
+            bytesBase64: wavB64,
+            mediaType: "audio/wav",
+            sampleRate: 24_000,
+            durationSec: 0.1,
+            provider: "gemini-tts",
+            model: "gemini-3.1-flash-tts-preview",
+            voice: req.voice,
+            costUsd: 0.001,
+          };
+        },
+      }),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M5 TTS",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(ids);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const snap = await host.getProjectState();
+
+      // 1. Audition-only (adoptIntoProject: false) does not commit a revision
+      const previewOnly = await host.generateTtsAsset({
+        ...ids,
+        text: "欢迎来到阳光海湾",
+        voice: "Leda",
+        adoptIntoProject: false,
+      });
+      expect(previewOnly.tts.voice).toBe("Leda");
+      expect(previewOnly.outputPath).toBeUndefined();
+      expect(previewOnly.turnResult).toBeUndefined();
+      expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+
+      // 2. Adopt into project -> writes WAV and commits verified v2
+      const adopted = await host.generateTtsAsset({
+        ...ids,
+        text: "开始起航",
+        voice: "Sadaltager",
+        outputPath: "assets/audio/intro-voice.wav",
+        adoptIntoProject: true,
+        expectedRevision: 1,
+        expectedCasVersion: snap.pointers.casVersion,
+      });
+      expect(adopted.outputPath).toBe("assets/audio/intro-voice.wav");
+      expect(adopted.turnResult?.committed, adopted.turnResult?.errorMessage).toBe(true);
+      expect(adopted.turnResult?.revision?.revision).toBe(2);
+      const writtenWav = await readFile(path.join(targetDir, "assets", "audio", "intro-voice.wav"));
+      expect(writtenWav.toString("ascii", 0, 4)).toBe("RIFF");
+      expect(ttsCalls).toHaveLength(2);
+    } finally {
       await host.closeProject();
     }
   }, 60_000);

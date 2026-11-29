@@ -8,12 +8,14 @@ import {
   GameConfigSchema,
   TurnCommandSchema,
   evaluatePromotionGate,
+  formatPlaytestFailureDiagnosisZh,
   type AiRepairFeedback,
   type BuiltArtifact,
   type CodingSession,
   type DesignConstraints,
   type EngineAdapter,
   type FailedPlaytestDiagnosis,
+  type FailedPlaytestFrame,
   type GeneratedTurnImage,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -23,6 +25,7 @@ import {
   type SessionSnapshot,
   type TurnCommand,
   type UserPromptImageAttachment,
+  type ViewportId,
 } from "@pressmake/protocol";
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
@@ -114,6 +117,57 @@ export interface PlaytestExecutor {
 const MAX_REPAIR_SCREENSHOT_BYTES = 1_500_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
+async function readSafeEvidencePng(
+  raw: string,
+  evidenceOutDir: string,
+  root: string,
+  evidenceBaseDir: string | undefined,
+  seen: Set<string>,
+): Promise<{ name: string; dataUrl: string } | null> {
+  const paths = path.isAbsolute(raw)
+    ? [raw]
+    : [path.resolve(evidenceOutDir, raw), ...(evidenceBaseDir ? [path.resolve(evidenceBaseDir, raw)] : [])];
+  for (const candidate of paths) {
+    try {
+      const relative = path.relative(evidenceOutDir, candidate);
+      const canonicalRelative = path.relative(root, candidate);
+      if (isOutsideRoot(relative) && isOutsideRoot(canonicalRelative)) continue;
+      await assertNoSymlinkPath(candidate, { leaf: "file" });
+      const checked = await realpath(candidate);
+      const fromRoot = path.relative(root, checked);
+      if (!fromRoot || isOutsideRoot(fromRoot) || seen.has(checked)) continue;
+      seen.add(checked);
+      const st = await lstat(checked);
+      if (!st.isFile() || st.size <= 16 || st.size > MAX_REPAIR_SCREENSHOT_BYTES) continue;
+      const handle = await open(
+        checked, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+      );
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size !== st.size) continue;
+        const bytes = Buffer.alloc(st.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead === 0) break;
+          offset += bytesRead;
+        }
+        if (offset === st.size && bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+          return {
+            name: path.basename(checked),
+            dataUrl: `data:image/png;base64,${bytes.subarray(0, offset).toString("base64")}`,
+          };
+        }
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      // Evidence can be absent or unreadable without blocking repair.
+    }
+  }
+  return null;
+}
+
 /** Reads up to two bounded PNGs from this playtest's own evidence directory. */
 export async function readPlaytestScreenshotDataUrls(
   evidence: PlaytestEvidence,
@@ -137,46 +191,108 @@ export async function readPlaytestScreenshotDataUrls(
 
   for (const raw of candidates) {
     if (result.length === 2) break;
-    const paths = path.isAbsolute(raw)
-      ? [raw]
-      : [path.resolve(evidenceOutDir, raw), ...(evidenceBaseDir ? [path.resolve(evidenceBaseDir, raw)] : [])];
-    for (const candidate of paths) {
-      try {
-        const relative = path.relative(evidenceOutDir, candidate);
-        const canonicalRelative = path.relative(root, candidate);
-        if (isOutsideRoot(relative) && isOutsideRoot(canonicalRelative)) continue;
-        await assertNoSymlinkPath(candidate, { leaf: "file" });
-        const checked = await realpath(candidate);
-        const fromRoot = path.relative(root, checked);
-        if (!fromRoot || isOutsideRoot(fromRoot) || seen.has(checked)) continue;
-        seen.add(checked);
-        const st = await lstat(checked);
-        if (!st.isFile() || st.size <= 16 || st.size > MAX_REPAIR_SCREENSHOT_BYTES) continue;
-        const handle = await open(
-          checked, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
-        );
-        try {
-          const opened = await handle.stat();
-          if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size !== st.size) continue;
-          const bytes = Buffer.alloc(st.size + 1);
-          let offset = 0;
-          while (offset < bytes.length) {
-            const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-            if (bytesRead === 0) break;
-            offset += bytesRead;
-          }
-          if (offset === st.size && bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
-            result.push(`data:image/png;base64,${bytes.subarray(0, offset).toString("base64")}`);
-            break;
-          }
-        } finally {
-          await handle.close();
-        }
-      } catch {
-        // Evidence can be absent or unreadable without blocking repair.
-      }
+    const read = await readSafeEvidencePng(raw, evidenceOutDir, root, evidenceBaseDir, seen);
+    if (read) result.push(read.dataUrl);
+  }
+  return result;
+}
+
+/**
+ * Reads up to four bounded PNG frames from this playtest's own evidence directory for
+ * failure diagnosis UI & targeted resume-repair, prioritizing at least one desktop frame
+ * and one mobile frame whenever available.
+ */
+export async function readPlaytestFailedFrames(
+  evidence: PlaytestEvidence,
+  evidenceOutDir: string,
+  evidenceBaseDir?: string,
+): Promise<FailedPlaytestFrame[]> {
+  let root: string;
+  try {
+    await assertNoSymlinkPath(evidenceOutDir, { leaf: "directory" });
+    root = await realpath(evidenceOutDir);
+  } catch {
+    return [];
+  }
+
+  const assertionViewport = new Map<string, ViewportId>();
+  for (const a of evidence.assertions) {
+    if (a.screenshotPath && !assertionViewport.has(a.screenshotPath)) {
+      assertionViewport.set(a.screenshotPath, a.viewportId);
     }
   }
+  const inferViewport = (rawPath: string): ViewportId | undefined => {
+    const mapped = assertionViewport.get(rawPath);
+    if (mapped) return mapped;
+    const lower = path.basename(rawPath).toLowerCase();
+    if (lower.includes("mobile")) return "mobile";
+    if (lower.includes("desktop")) return "desktop";
+    return undefined;
+  };
+
+  interface FrameCandidate {
+    raw: string;
+    viewportId?: ViewportId;
+    failed: boolean;
+  }
+  const candidates: FrameCandidate[] = [];
+  const seenRaw = new Set<string>();
+  const pushCandidate = (raw: string | undefined, failed: boolean, explicitViewport?: ViewportId) => {
+    if (!raw || seenRaw.has(raw)) return;
+    seenRaw.add(raw);
+    const viewportId = explicitViewport ?? inferViewport(raw);
+    candidates.push({
+      raw,
+      ...(viewportId ? { viewportId } : {}),
+      failed,
+    });
+  };
+
+  for (const a of evidence.assertions) {
+    if (!a.passed && a.screenshotPath) pushCandidate(a.screenshotPath, true, a.viewportId);
+  }
+  for (const a of evidence.assertions) {
+    if (a.passed && a.screenshotPath) pushCandidate(a.screenshotPath, false, a.viewportId);
+  }
+  for (const framePath of evidence.contactSheetPaths ?? []) {
+    pushCandidate(framePath, false);
+  }
+
+  const result: FailedPlaytestFrame[] = [];
+  const usedRaw = new Set<string>();
+  const seenReal = new Set<string>();
+
+  const tryPick = async (predicate: (c: FrameCandidate) => boolean): Promise<boolean> => {
+    for (const c of candidates) {
+      if (usedRaw.has(c.raw) || !predicate(c)) continue;
+      usedRaw.add(c.raw);
+      const read = await readSafeEvidencePng(c.raw, evidenceOutDir, root, evidenceBaseDir, seenReal);
+      if (read) {
+        result.push({
+          name: read.name,
+          ...(c.viewportId ? { viewportId: c.viewportId } : {}),
+          dataUrl: read.dataUrl,
+        });
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Prioritize at least one desktop frame (failed first, then any) and one mobile frame (failed first, then any).
+  if (!(await tryPick((c) => c.viewportId === "desktop" && c.failed))) {
+    await tryPick((c) => c.viewportId === "desktop");
+  }
+  if (!(await tryPick((c) => c.viewportId === "mobile" && c.failed))) {
+    await tryPick((c) => c.viewportId === "mobile");
+  }
+  // Fill remaining slots (up to 4) prioritizing failed assertions, then remaining frames.
+  while (result.length < 4) {
+    if (await tryPick((c) => c.failed)) continue;
+    if (await tryPick(() => true)) continue;
+    break;
+  }
+
   return result;
 }
 
@@ -437,6 +553,7 @@ export class TurnOrchestrator {
     let assistantMessage: string | undefined;
     const generatedImages: GeneratedTurnImage[] = [];
     let turnUsage: TurnExecutionResult["usage"] | undefined;
+    let failedDiagnosis: FailedPlaytestDiagnosis | undefined;
 
     try {
       safeEmit({
@@ -523,9 +640,21 @@ export class TurnOrchestrator {
         }
         if (verifyActiveWorkspace) await verifyActiveWorkspace(baselineSourceRev);
 
+        let materializeSourceRev = baselineSourceRev;
+        if (options?.resumeFromCandidateSourceRev) {
+          try {
+            await this.deps.store.verifySealedSource(options.resumeFromCandidateSourceRev);
+          } catch (err) {
+            throw new Error(
+              `Cannot resume from failed candidate snapshot "${options.resumeFromCandidateSourceRev}" (missing or pruned): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          materializeSourceRev = options.resumeFromCandidateSourceRev;
+        }
+
         // P0-1 & M3.3: Materialize candidate ONCE via CoW/streaming (externally outside `.pressmake/` when configured)!
         attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(
-          baselineSourceRev,
+          materializeSourceRev,
           this.deps.externalStagingBaseDir
             ? { externalBaseDir: this.deps.externalStagingBaseDir }
             : undefined,
@@ -581,8 +710,30 @@ export class TurnOrchestrator {
               ? formatDesignConstraintsPromptBlock(baselineConstraints)
               : "";
             const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext);
+            const initialResumeFeedback: AiRepairFeedback | undefined =
+              round === 0 && options?.resumeFailureContext
+                ? {
+                    round: 1,
+                    stage: options.resumeFailureContext.stage ?? "playtest",
+                    summary: options.resumeFailureContext.summary,
+                    details: options.resumeFailureContext.details,
+                    ...(options.resumeFailureContext.screenshotDataUrls?.length
+                      ? { screenshotDataUrls: options.resumeFailureContext.screenshotDataUrls.slice(0, 4) }
+                      : {}),
+                  }
+                : undefined;
+            const activeRepairFeedback = repairFeedback ?? initialResumeFeedback;
+            const baseUserPrompt = repairFeedback
+              ? buildRepairPrompt(command, repairFeedback)
+              : initialResumeFeedback
+                ? buildResumeRepairPrompt(
+                    command,
+                    initialResumeFeedback,
+                    options?.resumeFromCandidateSourceRev,
+                  )
+                : buildUserPrompt(command);
             const userPrompt = [
-              repairFeedback ? buildRepairPrompt(command, repairFeedback) : buildUserPrompt(command),
+              baseUserPrompt,
               options?.approvedPlanContext,
             ].filter(Boolean).join("\n\n");
 
@@ -596,12 +747,18 @@ export class TurnOrchestrator {
                 baseRevision: attempt.baseRevision,
                 nextRevision,
                 baseSourceRev: baselineSourceRev,
+                ...(options?.resumeFromCandidateSourceRev
+                  ? { resumeFromCandidateSourceRev: options.resumeFromCandidateSourceRev }
+                  : {}),
                 systemPrompt,
                 userPrompt,
                 ...(round === 0 && options?.stageScreenshotDataUrl
                   ? { stageScreenshotDataUrl: options.stageScreenshotDataUrl }
                   : {}),
-                ...(repairFeedback ? { repairFeedback } : {}),
+                ...(round === 0 && options?.userAttachments?.length
+                  ? { userAttachments: [...options.userAttachments] }
+                  : {}),
+                ...(activeRepairFeedback ? { repairFeedback: activeRepairFeedback } : {}),
                 ...(options?.signal ? { signal: options.signal } : {}),
               },
               safeEmit,
@@ -768,8 +925,8 @@ export class TurnOrchestrator {
                 await verifyBuiltArtifactOnDisk(sealedArtifact);
               } catch (buildErr) {
                 assertNotAborted(options?.signal, "during build");
+                const errText = buildErr instanceof Error ? buildErr.message : String(buildErr);
                 if (round < maxAiRepairRounds) {
-                  const errText = buildErr instanceof Error ? buildErr.message : String(buildErr);
                   safeEmit({
                     type: "build_finished",
                     attemptId,
@@ -783,6 +940,11 @@ export class TurnOrchestrator {
                     details: [errText],
                   };
                 } else {
+                  failedDiagnosis = formatPlaytestFailureDiagnosisZh({
+                    stage: "build",
+                    reasons: [errText],
+                    candidateSourceRev: sourceRev,
+                  });
                   throw buildErr;
                 }
               }
@@ -809,6 +971,15 @@ export class TurnOrchestrator {
                 timestamp: new Date().toISOString(),
               });
               continue;
+            }
+            if (!options?.signal?.aborted) {
+              failedDiagnosis = formatPlaytestFailureDiagnosisZh({
+                stage: buildStageFailure.stage,
+                reasons: buildStageFailure.details.length
+                  ? buildStageFailure.details
+                  : [buildStageFailure.message],
+                candidateSourceRev: sourceRev,
+              });
             }
             throw new Error(buildStageFailure.message);
           }
@@ -909,6 +1080,19 @@ export class TurnOrchestrator {
             }
 
             const errMsg = `Playtest gate rejected candidate (${evidence.verificationLevel}): ${gate.reasons.join("; ")}`;
+            const failedFrames = await readPlaytestFailedFrames(
+              evidence,
+              evidenceOutDir,
+              this.deps.store.storeRoot,
+            );
+            const playtestDiagnosis = formatPlaytestFailureDiagnosisZh({
+              stage: "playtest",
+              reasons: gate.reasons,
+              evidence,
+              frames: failedFrames,
+              candidateSourceRev: sourceRev,
+              candidateDigestHex: sealedArtifact.artifactDigestHex,
+            });
             // Only restore in-memory session; live workspaceDir was NEVER mutated!
             if (baselineSnapshot) {
               await this.deps.session.restore(baselineSnapshot);
@@ -944,6 +1128,7 @@ export class TurnOrchestrator {
               ...(assistantMessage ? { assistantMessage } : {}),
               ...(generatedImages.length ? { generatedImages } : {}),
               ...(turnUsage ? { usage: turnUsage } : {}),
+              failedDiagnosis: playtestDiagnosis,
               errorCode: "PLAYTEST_REJECTED",
               errorMessage: errMsg,
             };
@@ -1105,6 +1290,7 @@ export class TurnOrchestrator {
         ...(assistantMessage ? { assistantMessage } : {}),
         ...(generatedImages.length ? { generatedImages } : {}),
         ...(turnUsage ? { usage: turnUsage } : {}),
+        ...(failedDiagnosis && !isCancelled ? { failedDiagnosis } : {}),
         errorCode: typedCode,
         errorMessage: message,
       };
@@ -1321,6 +1507,27 @@ function buildRepairPrompt(
     `Summary: ${feedback.summary}`,
     detailsBlock ? `Diagnostics:\n${detailsBlock}` : "",
     "Inspect the workspace files, fix the root cause without weakening safety or breaking restart/determinism, and keep locked rules in design-constraints.json intact.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function buildResumeRepairPrompt(
+  command: Extract<TurnCommand, { kind: "create" | "edit" }>,
+  feedback: AiRepairFeedback,
+  resumeFromCandidateSourceRev?: string,
+): string {
+  const detailsBlock = feedback.details.slice(0, 12).map((d) => `- ${d}`).join("\n");
+  return [
+    buildUserPrompt(command),
+    resumeFromCandidateSourceRev
+      ? `[Targeted Resume From Failed Candidate Snapshot ${resumeFromCandidateSourceRev.slice(0, 12)}]`
+      : "[Targeted Repair From Previous Failure Diagnosis]",
+    "The workspace is pre-populated with the exact files from the previous failed candidate (no unverified draft was committed). Repair directly on top of these files instead of rewriting from scratch.",
+    `Stage failed: ${feedback.stage}`,
+    `Summary: ${feedback.summary}`,
+    detailsBlock ? `Diagnostics:\n${detailsBlock}` : "",
+    "Preserve fixed-timestep determinism, restart/state-reset behavior, and keep locked rules in design-constraints.json intact.",
   ]
     .filter(Boolean)
     .join("\n\n");

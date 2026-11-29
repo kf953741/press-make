@@ -4,9 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { renderSVG } from "uqr";
 import {
+  AssetsManifestSchema,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
+  ExternalCliSnapshotSchema,
+  PiSessionSnapshotSchema,
+  TtsGenerationResultSchema,
+  assertSafeRelativePosixPath,
   evaluatePromotionGate,
   formatQuestionnaireAnswers,
   type AssetsManifest,
@@ -23,8 +29,11 @@ import {
   type RevisionRecord,
   type RuntimeEvent,
   type SessionSnapshot,
+  type TtsGenerationRequest,
+  type TtsGenerationResult,
   type TurnCommandKind,
   type TurnQuestionnaire,
+  type UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import {
   CommandPayloadMismatchError,
@@ -66,6 +75,7 @@ import {
   createStudioEngineAdapter,
   duplicateStudioProject,
   initStudioProject,
+  makeInitialEmptySessionSnapshot,
   openStudioProject,
   readWorkspaceMetadataFiles,
   type OpenedStudioProject,
@@ -74,6 +84,7 @@ import {
 import {
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
+  CompactChatSessionRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
   DuplicateProjectRequestSchema,
@@ -81,6 +92,7 @@ import {
   ExportRevisionZipRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  GenerateTtsAssetRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
@@ -92,7 +104,9 @@ import {
   ReadWorkspaceFileRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
+  ResetChatSessionRequestSchema,
   SetProviderSecretRequestSchema,
+  StartLanPreviewRequestSchema,
   StartPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
   SubmitManualFileEditRequestSchema,
@@ -102,6 +116,8 @@ import {
   UpdateLockedRulesRequestSchema,
   type AdoptInlineGeneratedImageRequest,
   type CancelActiveTurnRequest,
+  type CompactChatSessionRequest,
+  type CompactChatSessionResult,
   type CreateProjectRequest,
   type DeleteProviderSecretRequest,
   type DuplicateProjectRequest,
@@ -109,17 +125,22 @@ import {
   type ExportRevisionZipRequest,
   type ExportSourceZipRequest,
   type GenerateAndAdoptAssetRequest,
+  type GenerateTtsAssetRequest,
   type GetProjectStorageStatsRequest,
   type GetRevisionEvidenceRequest,
   type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
+  type LanPreviewSessionInfo,
   type ListWorkspaceFilesRequest,
   type OpenProjectRequest,
   type PruneProjectCacheRequest,
   type ReadWorkspaceFileRequest,
   type ReadWorkspaceMediaAssetRequest,
   type RenameProjectRequest,
+  type ResetChatSessionRequest,
+  type ResumeFailureContext,
   type SetProviderSecretRequest,
+  type StartLanPreviewRequest,
   type StartPreviewRequest,
   type SubmitAgentTurnRequest,
   type SubmitManualFileEditRequest,
@@ -253,6 +274,19 @@ export interface StudioMediaProviderHandle {
   providerAccountId: string;
 }
 
+export interface StudioTtsProvider {
+  generateTts(
+    request: TtsGenerationRequest,
+    signal?: AbortSignal,
+  ): Promise<TtsGenerationResult>;
+}
+
+export interface StudioTtsAssetResult {
+  tts: TtsGenerationResult;
+  outputPath?: string;
+  turnResult?: TurnExecutionResult;
+}
+
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
@@ -264,6 +298,11 @@ export interface StudioHostOptions {
   mediaProviderFactory?: (params: { turnToken: string | undefined }) =>
     | Promise<StudioMediaProviderHandle | null>
     | StudioMediaProviderHandle
+    | null;
+  /** Pluggable TTS provider factory for Gemini voiceover/dialogue WAV synthesis. */
+  ttsProviderFactory?: (params: { turnToken: string | undefined }) =>
+    | Promise<StudioTtsProvider | null>
+    | StudioTtsProvider
     | null;
   /** Optional pre-built verified sample artifact for instant zero-wait first-run preview while v1 bootstraps. */
   prebuiltSampleArtifact?: BuiltArtifact;
@@ -280,6 +319,7 @@ export interface StudioHostOptions {
 type OpenProjectSession = OpenedStudioProject & {
   projectSessionId: string;
   draftPreview?: { artifact: BuiltArtifact; outDir: string };
+  recentFailedCandidateSourceRevs?: string[];
 };
 
 export interface StudioRollbackResult extends TurnExecutionResult {
@@ -481,6 +521,7 @@ export class StudioHost {
   private readonly playtest: PlaytestExecutor;
   private readonly codingSessionFactory?: StudioHostOptions["codingSessionFactory"];
   private readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];
+  private readonly ttsProviderFactory?: StudioHostOptions["ttsProviderFactory"];
   private readonly secretStore: SecretStore;
   private readonly driveHelperPath?: string;
   private readonly engineOptions?: Phaser2DEngineOptions;
@@ -498,6 +539,12 @@ export class StudioHost {
     server: SealedArtifactServer;
     info: PreviewSessionInfo;
   } | null = null;
+  private activeLanPreview: {
+    server: SealedArtifactServer;
+    info: LanPreviewSessionInfo;
+    projectSessionId: string;
+    artifactDigestHex: string;
+  } | null = null;
   private activeTurnCtx: {
     state: ActiveTurnState;
     turnToken?: string;
@@ -512,6 +559,8 @@ export class StudioHost {
   >();
   private previewChain: Promise<void> = Promise.resolve();
   private previewGeneration = 0;
+  private lanPreviewChain: Promise<void> = Promise.resolve();
+  private lanPreviewGeneration = 0;
 
   private eventSeq = 0;
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
@@ -520,6 +569,7 @@ export class StudioHost {
     this.playtest = options.playtest;
     if (options.codingSessionFactory) this.codingSessionFactory = options.codingSessionFactory;
     if (options.mediaProviderFactory) this.mediaProviderFactory = options.mediaProviderFactory;
+    if (options.ttsProviderFactory) this.ttsProviderFactory = options.ttsProviderFactory;
     this.secretStore = options.secretStore ?? new InMemorySecretStore();
     if (options.engineOptions) this.engineOptions = options.engineOptions;
     if (options.enginesOptions) this.enginesOptions = options.enginesOptions;
@@ -582,6 +632,49 @@ export class StudioHost {
     } finally {
       release();
     }
+  }
+
+  private async withLanPreviewLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.lanPreviewChain;
+    let release!: () => void;
+    this.lanPreviewChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private recordFailedCandidateSourceRev(ctx: OpenProjectSession, sourceRev: string): void {
+    const list = ctx.recentFailedCandidateSourceRevs ?? [];
+    const filtered = list.filter((rev) => rev !== sourceRev);
+    filtered.push(sourceRev);
+    if (filtered.length > 16) {
+      filtered.splice(0, filtered.length - 16);
+    }
+    ctx.recentFailedCandidateSourceRevs = filtered;
+  }
+
+  private async addProtectedFailedCandidates(
+    ctx: OpenProjectSession,
+    protectedSourceRevs: Set<string>,
+  ): Promise<void> {
+    const list = ctx.recentFailedCandidateSourceRevs;
+    if (!list?.length) return;
+    const surviving: string[] = [];
+    for (const rev of list) {
+      try {
+        await ctx.store.verifySealedSource(rev);
+        protectedSourceRevs.add(rev);
+        surviving.push(rev);
+      } catch {
+        // Skip any externally deleted/corrupted candidate so fail-closed blob GC is never wedged.
+      }
+    }
+    ctx.recentFailedCandidateSourceRevs = surviving;
   }
 
   private assertMatchingProjectId(
@@ -817,7 +910,7 @@ export class StudioHost {
     }
 
     try {
-      await this.stopPreview();
+      await Promise.allSettled([this.stopPreview(), this.stopLanPreview()]);
     } finally {
       if (ctx) {
         if (ctx.draftPreview) {
@@ -1077,8 +1170,12 @@ export class StudioHost {
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+    await this.addProtectedFailedCandidates(ctx, refs.protectedSourceRevs);
     if (this.activePreview?.info.projectSessionId === ctx.projectSessionId) {
       refs.keepArtifactDigests.add(this.activePreview.info.artifactDigestHex);
+    }
+    if (this.activeLanPreview?.projectSessionId === ctx.projectSessionId) {
+      refs.keepArtifactDigests.add(this.activeLanPreview.artifactDigestHex);
     }
     const keepStagingBasenames = ctx.draftPreview
       ? new Set([path.basename(ctx.draftPreview.outDir)])
@@ -1107,8 +1204,12 @@ export class StudioHost {
       const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
       try {
         const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+        await this.addProtectedFailedCandidates(ctx, refs.protectedSourceRevs);
         if (this.activePreview?.info.projectSessionId === ctx.projectSessionId) {
           refs.keepArtifactDigests.add(this.activePreview.info.artifactDigestHex);
+        }
+        if (this.activeLanPreview?.projectSessionId === ctx.projectSessionId) {
+          refs.keepArtifactDigests.add(this.activeLanPreview.artifactDigestHex);
         }
         const keepStagingBasenames = ctx.draftPreview
           ? new Set([path.basename(ctx.draftPreview.outDir)])
@@ -1140,6 +1241,48 @@ export class StudioHost {
     }
   }
 
+  private async resolvePreviewArtifact(
+    ctx: OpenProjectSession,
+    requestedRevision?: number,
+  ): Promise<{ targetRevNum: number | null; artifact: BuiltArtifact; isPrebuiltSample: boolean }> {
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const targetRevNum = requestedRevision ?? proj.pointers.previewRev;
+    if (targetRevNum !== null) {
+      const rev = ctx.ledger.getRevision(ctx.project.projectId, targetRevNum);
+      if (!rev) {
+        throw new Error(`Revision v${targetRevNum} not found`);
+      }
+      const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
+      return { targetRevNum, artifact, isPrebuiltSample: false };
+    }
+    if (this.prebuiltSampleArtifact) {
+      return { targetRevNum: null, artifact: this.prebuiltSampleArtifact, isPrebuiltSample: true };
+    }
+    // Instant M1 zero-wait first-run draft preview: compile current workspace once into an
+    // isolated staging dir (~300ms) so the creator plays immediately while v1 bootstraps.
+    if (!ctx.draftPreview) {
+      const draftOutDir = path.join(
+        ctx.store.stagingDir,
+        `draft-preview-${ctx.projectSessionId.slice(0, 8)}-${Date.now().toString(36)}`,
+      );
+      await mkdir(draftOutDir, { recursive: true });
+      try {
+        const builtDraft = await ctx.engine.build(
+          ctx.canonicalWorkspaceDir,
+          draftOutDir,
+          { timeoutMs: 25_000, maxOutputBytes: 32 * 1024 * 1024 },
+        );
+        ctx.draftPreview = { artifact: builtDraft, outDir: draftOutDir };
+      } catch (err) {
+        await rm(draftOutDir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+    }
+    return { targetRevNum: null, artifact: ctx.draftPreview.artifact, isPrebuiltSample: true };
+  }
+
   async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {
     const req = StartPreviewRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
@@ -1148,47 +1291,10 @@ export class StudioHost {
     const myGen = ++this.previewGeneration;
     return this.withPreviewLock(async () => {
       this.assertNotClosing(ctx);
-      const proj = ctx.ledger.getProject(ctx.project.projectId);
-      if (!proj) throw new Error("Project missing from ledger");
-
-      const targetRevNum = req.revision ?? proj.pointers.previewRev;
-      let artifact: BuiltArtifact;
-      let isPrebuiltSample = false;
-
-      if (targetRevNum !== null) {
-        const rev = ctx.ledger.getRevision(ctx.project.projectId, targetRevNum);
-        if (!rev) {
-          throw new Error(`Revision v${targetRevNum} not found`);
-        }
-        artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
-      } else if (this.prebuiltSampleArtifact) {
-        artifact = this.prebuiltSampleArtifact;
-        isPrebuiltSample = true;
-      } else {
-        // Instant M1 zero-wait first-run draft preview: compile current workspace once into an
-        // isolated staging dir (~300ms) so the creator plays Sunlit Cove immediately while
-        // v1 builds + dual-viewport Playtest completes in the background!
-        if (!ctx.draftPreview) {
-          const draftOutDir = path.join(
-            ctx.store.stagingDir,
-            `draft-preview-${ctx.projectSessionId.slice(0, 8)}-${Date.now().toString(36)}`,
-          );
-          await mkdir(draftOutDir, { recursive: true });
-          try {
-            const builtDraft = await ctx.engine.build(
-              ctx.canonicalWorkspaceDir,
-              draftOutDir,
-              { timeoutMs: 25_000, maxOutputBytes: 32 * 1024 * 1024 },
-            );
-            ctx.draftPreview = { artifact: builtDraft, outDir: draftOutDir };
-          } catch (err) {
-            await rm(draftOutDir, { recursive: true, force: true }).catch(() => {});
-            throw err;
-          }
-        }
-        artifact = ctx.draftPreview.artifact;
-        isPrebuiltSample = true;
-      }
+      const { targetRevNum, artifact, isPrebuiltSample } = await this.resolvePreviewArtifact(
+        ctx,
+        req.revision,
+      );
 
       this.assertNotClosing(ctx);
       await this.stopPreviewUnlocked();
@@ -1237,6 +1343,171 @@ export class StudioHost {
     const prev = this.activePreview;
     this.activePreview = null;
     await prev.server.close().catch(() => {});
+  }
+
+  async startLanPreview(rawReq: StartLanPreviewRequest): Promise<LanPreviewSessionInfo> {
+    const req = StartLanPreviewRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const myGen = ++this.lanPreviewGeneration;
+    return this.withLanPreviewLock(async () => {
+      this.assertNotClosing(ctx);
+      const { targetRevNum, artifact } = await this.resolvePreviewArtifact(ctx, req.revision);
+
+      this.assertNotClosing(ctx);
+      await this.stopLanPreviewUnlocked();
+      this.assertNotClosing(ctx);
+
+      const server = await startSealedArtifactServer(artifact, {
+        mode: "lan-preview",
+        bindHost: "0.0.0.0",
+      });
+
+      if (
+        myGen !== this.lanPreviewGeneration ||
+        this.activeProject !== ctx ||
+        this.closingProjects.has(ctx)
+      ) {
+        await server.close().catch(() => {});
+        throw new Error("LAN preview start was superseded by a newer preview or project lifecycle operation");
+      }
+
+      const profile = ctx.engine.playtestProfile(ctx.project);
+      const seed = req.seed ?? profile.defaultSeed;
+      const sceneId = req.sceneId ?? profile.defaultSceneId;
+      const ips = detectLanIpv4Addresses();
+      const hostIp = ips[0]!;
+      const allUrls = ips.map(
+        (ip) => `http://${ip}:${server.port}/?seed=${seed}&scene=${encodeURIComponent(sceneId)}`,
+      );
+      const url = allUrls[0]!;
+      const qrSvg = renderSVG(url, { ecc: "M", border: 2 });
+
+      const info: LanPreviewSessionInfo = {
+        active: true,
+        url,
+        allUrls,
+        hostIp,
+        port: server.port,
+        revision: targetRevNum,
+        artifactDigestLabel: artifact.artifactDigestLabel,
+        seed,
+        sceneId,
+        qrSvg,
+      };
+      this.activeLanPreview = {
+        server,
+        info,
+        projectSessionId: ctx.projectSessionId,
+        artifactDigestHex: artifact.artifactDigestHex,
+      };
+      return { ...info, allUrls: [...info.allUrls] };
+    });
+  }
+
+  async stopLanPreview(): Promise<void> {
+    ++this.lanPreviewGeneration;
+    return this.withLanPreviewLock(() => this.stopLanPreviewUnlocked());
+  }
+
+  private async stopLanPreviewUnlocked(): Promise<void> {
+    if (!this.activeLanPreview) return;
+    const prev = this.activeLanPreview;
+    this.activeLanPreview = null;
+    await prev.server.close().catch(() => {});
+  }
+
+  getLanPreviewStatus(): LanPreviewSessionInfo | null {
+    if (!this.activeLanPreview) return null;
+    return {
+      ...this.activeLanPreview.info,
+      allUrls: [...this.activeLanPreview.info.allUrls],
+    };
+  }
+
+  async resetChatSession(rawReq: ResetChatSessionRequest): Promise<{ ok: true }> {
+    const req = ResetChatSessionRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (this.activeTurnCtx || this.pendingWrites.size > 0 || this.pruningCache || this.bootstrapPromise) {
+      throw new Error("Cannot reset chat session while a turn or maintenance operation is running");
+    }
+    if (this.refreshBusyFlag(ctx)) {
+      throw new Error(
+        `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
+      );
+    }
+
+    for (const [planId, pending] of this.pendingPlans) {
+      if (pending.projectId === ctx.project.projectId) {
+        this.pendingPlans.delete(planId);
+      }
+    }
+
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const targetRev = sync?.previewRev ?? 0;
+    ctx.ledger.updateSessionSnapshot(
+      ctx.project.projectId,
+      targetRev,
+      makeInitialEmptySessionSnapshot(),
+    );
+    return { ok: true };
+  }
+
+  async compactChatSession(rawReq: CompactChatSessionRequest): Promise<CompactChatSessionResult> {
+    const req = CompactChatSessionRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (this.activeTurnCtx || this.pendingWrites.size > 0 || this.pruningCache || this.bootstrapPromise) {
+      throw new Error("Cannot compact chat session while a turn or maintenance operation is running");
+    }
+    if (this.refreshBusyFlag(ctx)) {
+      throw new Error(
+        `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
+      );
+    }
+
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const targetRev = sync?.previewRev ?? 0;
+    const currentSnap =
+      targetRev > 0
+        ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, targetRev)
+        : (sync?.baselineSessionSnapshot ?? null);
+
+    if (!currentSnap) {
+      return {
+        ok: true,
+        adapterKind: "none",
+        beforeEntries: 0,
+        afterEntries: 0,
+        summary: "当前暂无可压缩的历史对话上下文。",
+        estimatedTokensBefore: 0,
+        estimatedTokensAfter: 0,
+      };
+    }
+
+    if (currentSnap.adapterKind === "pi-sdk") {
+      const compacted = compactPiSessionSnapshot(currentSnap, req.customInstructions);
+      if (compacted.nextSnapshot) {
+        ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, compacted.nextSnapshot);
+      }
+      return compacted.result;
+    }
+
+    if (currentSnap.adapterKind === "mock") {
+      const compacted = compactMockSessionSnapshot(currentSnap, req.customInstructions);
+      if (compacted.nextSnapshot) {
+        ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, compacted.nextSnapshot);
+      }
+      return compacted.result;
+    }
+
+    const compacted = compactExternalCliSnapshot(currentSnap, targetRev, req.customInstructions);
+    ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, compacted.nextSnapshot);
+    return compacted.result;
   }
 
   async submitTuningSave(
@@ -2213,6 +2484,7 @@ export class StudioHost {
               "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
             userPrompt: req.prompt,
             ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
+            ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
             command: {
               commandId: `studio-plan-${randomUUID().slice(0, 8)}`,
               projectId: ctx.project.projectId,
@@ -2366,6 +2638,11 @@ export class StudioHost {
         ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
         ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
+        ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
+        ...(req.resumeFromCandidateSourceRev
+          ? { resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev }
+          : {}),
+        ...(req.resumeFailureContext ? { resumeFailureContext: req.resumeFailureContext } : {}),
         maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
         command: isInitialCreate
           ? {
@@ -2416,6 +2693,200 @@ export class StudioHost {
         }
       }
       return res;
+    });
+  }
+
+  async generateTtsAsset(
+    rawReq: GenerateTtsAssetRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioTtsAssetResult> {
+    const req = GenerateTtsAssetRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (!this.ttsProviderFactory) {
+      throw new Error("未配置语音合成引擎：请在设置中填写 Google Gemini API Key。");
+    }
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    const ttsRequest: TtsGenerationRequest = {
+      text: req.text,
+      voice: req.voice,
+      ...(req.stylePrompt ? { stylePrompt: req.stylePrompt } : {}),
+      ...(req.model ? { model: req.model } : {}),
+      ...(req.speakers?.length ? { speakers: req.speakers } : {}),
+    };
+
+    if (!req.adoptIntoProject) {
+      return this.trackMaintenanceOp(ctx, async (abortController) => {
+        const provider = await this.ttsProviderFactory!({ turnToken });
+        if (!provider) {
+          throw new Error("当前未启用语音合成引擎：请先保存 Google Gemini API Key。");
+        }
+        abortController.signal.throwIfAborted();
+        const tts = TtsGenerationResultSchema.parse(
+          await provider.generateTts(ttsRequest, abortController.signal),
+        );
+        return { tts };
+      });
+    }
+
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before adopting TTS asset: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const outputPath = resolveSafeTtsOutputPath(req.outputPath, req.slotId, req.text, req.voice);
+
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      const currentRev = latestProj.pointers.previewRev;
+      const currentCas = latestProj.pointers.casVersion;
+      if (req.expectedRevision !== undefined && currentRev !== req.expectedRevision) {
+        throw new LedgerConflictError(
+          `Stale revision before TTS adoption (expected rev=${req.expectedRevision}, current rev=${String(currentRev)})`,
+        );
+      }
+      if (req.expectedCasVersion !== undefined && currentCas !== req.expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Stale CAS version before TTS adoption (expected cas=${req.expectedCasVersion}, current cas=${currentCas})`,
+        );
+      }
+
+      const provider = await this.ttsProviderFactory!({ turnToken });
+      if (!provider) {
+        throw new Error("当前未启用语音合成引擎：请先保存 Google Gemini API Key。");
+      }
+      abortController.signal.throwIfAborted();
+      const tts = TtsGenerationResultSchema.parse(
+        await provider.generateTts(ttsRequest, abortController.signal),
+      );
+      const wavBytes = Buffer.from(tts.bytesBase64, "base64");
+      if (wavBytes.byteLength < 44 || wavBytes.byteLength > 32 * 1024 * 1024 || !hasWavChunks(wavBytes)) {
+        throw new Error("TTS provider returned invalid or oversized WAV audio payload");
+      }
+
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const preservedSnap =
+        (sync && sync.previewRev !== null
+          ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+          : null) ?? makeInitialEmptySessionSnapshot();
+      const wavHash = sha256Hex(wavBytes);
+      const summary = `合成语音素材 ${outputPath} (${tts.voice}, ${tts.durationSec.toFixed(1)}s)`;
+
+      const ttsAdoptSession: CodingSession = {
+        adapterKind: preservedSnap.adapterKind,
+        async run(runReq, onEvent) {
+          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+          abortController.signal.throwIfAborted();
+          await ops.writeBytes(outputPath, wavBytes, { maxFileBytes: 32 * 1024 * 1024 });
+
+          if (req.slotId) {
+            let manifestExists = true;
+            try {
+              await ops.readText("src/assets.manifest.json");
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+                manifestExists = false;
+              } else {
+                throw err;
+              }
+            }
+            if (manifestExists) {
+              await ops.updateJsonFile("src/assets.manifest.json", (parsed) => {
+                const manifest = AssetsManifestSchema.parse(parsed);
+                const idx = manifest.slots.findIndex(
+                  (slot) => slot.slotId === req.slotId && slot.kind === "audio",
+                );
+                if (idx < 0) return manifest;
+                const prev = manifest.slots[idx]!;
+                const nextSlots = [...manifest.slots];
+                nextSlots[idx] = {
+                  ...prev,
+                  adoptedPath: outputPath,
+                  adoptedHash: wavHash,
+                  provenance: {
+                    source: "generated",
+                    license: "ai-generated",
+                    provider: tts.provider,
+                    model: tts.model,
+                    prompt: req.text.slice(0, 400),
+                  },
+                };
+                return AssetsManifestSchema.parse({
+                  ...manifest,
+                  slots: nextSlots,
+                });
+              });
+            }
+          }
+
+          onEvent?.({
+            type: "asset_generated",
+            attemptId: runReq.attemptId,
+            assetId: req.slotId ?? path.posix.basename(outputPath),
+            filename: outputPath,
+            mediaType: "audio/wav",
+            source: "gemini-tts",
+            prompt: req.text.slice(0, 240),
+            timestamp: new Date().toISOString(),
+          });
+
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: summary,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: tts.costUsd,
+            provider: tts.provider,
+            modelId: tts.model,
+            snapshot: preservedSnap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return preservedSnap;
+        },
+        async restore() {},
+      };
+
+      const expectedRevision = req.expectedRevision ?? (currentRev ?? 0);
+      const expectedCasVersion = req.expectedCasVersion ?? currentCas;
+      const isInitialCreate = expectedRevision === 0;
+      const turnResult = await this.runOrchestratedTurn({
+        ctx,
+        kind: isInitialCreate ? "create" : "edit",
+        turnToken,
+        abortController,
+        sessionOverride: ttsAdoptSession,
+        maxAiRepairRounds: 0,
+        command: isInitialCreate
+          ? {
+              commandId: `studio-tts-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion: 0,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "create",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-tts-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision,
+              expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "edit",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
+      });
+      return { tts, outputPath, turnResult };
     });
   }
 
@@ -2842,6 +3313,9 @@ export class StudioHost {
     verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
     authorizedRuleChangeIds?: readonly string[];
     stageScreenshotDataUrl?: string;
+    userAttachments?: readonly UserPromptImageAttachment[];
+    resumeFromCandidateSourceRev?: string;
+    resumeFailureContext?: ResumeFailureContext;
     maxAiRepairRounds?: number;
     approvedPlanContext?: string;
     consumePlanId?: string;
@@ -2932,12 +3406,33 @@ export class StudioHost {
           ...(params.stageScreenshotDataUrl
             ? { stageScreenshotDataUrl: params.stageScreenshotDataUrl }
             : {}),
+          ...(params.userAttachments?.length
+            ? { userAttachments: params.userAttachments }
+            : {}),
+          ...(params.resumeFromCandidateSourceRev
+            ? { resumeFromCandidateSourceRev: params.resumeFromCandidateSourceRev }
+            : {}),
+          ...(params.resumeFailureContext
+            ? {
+                resumeFailureContext: {
+                  ...(params.resumeFailureContext.stage ? { stage: params.resumeFailureContext.stage } : {}),
+                  summary: params.resumeFailureContext.summary,
+                  details: params.resumeFailureContext.details,
+                  ...(params.resumeFailureContext.screenshotDataUrls
+                    ? { screenshotDataUrls: params.resumeFailureContext.screenshotDataUrls }
+                    : {}),
+                },
+              }
+            : {}),
           ...(params.maxAiRepairRounds !== undefined
             ? { maxAiRepairRounds: params.maxAiRepairRounds }
             : {}),
         },
       )
       .then((res) => {
+        if (!res.committed && res.failedDiagnosis?.candidateSourceRev) {
+          this.recordFailedCandidateSourceRev(ctx, res.failedDiagnosis.candidateSourceRev);
+        }
         if (res.committed && res.workspaceSyncPending && res.revision) {
           this.emit(
             {
@@ -2973,4 +3468,386 @@ export class StudioHost {
     };
     return settledPromise;
   }
+}
+
+function lanIpv4Priority(ip: string): number {
+  if (ip.startsWith("192.168.")) return 0;
+  if (ip.startsWith("10.")) return 1;
+  const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
+  if (parts[0] === 172 && parts[1] !== undefined && parts[1] >= 16 && parts[1] <= 31) return 2;
+  if (!ip.startsWith("169.254.")) return 3;
+  return 4;
+}
+
+function detectLanIpv4Addresses(): string[] {
+  const ifaces = os.networkInterfaces();
+  const candidates: string[] = [];
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      const fam = String(entry.family);
+      if ((fam === "IPv4" || fam === "4") && !entry.internal && entry.address) {
+        candidates.push(entry.address);
+      }
+    }
+  }
+  const unique = [...new Set(candidates)];
+  unique.sort((a, b) => lanIpv4Priority(a) - lanIpv4Priority(b) || a.localeCompare(b));
+  return unique.length > 0 ? unique : ["127.0.0.1"];
+}
+
+function resolveSafeTtsOutputPath(
+  requestedPath: string | undefined,
+  slotId: string | undefined,
+  text: string,
+  voice: string,
+): string {
+  if (requestedPath && requestedPath.trim()) {
+    const cleaned = requestedPath.trim();
+    assertSafeRelativePosixPath(cleaned);
+    const lower = cleaned.toLowerCase();
+    if (!lower.endsWith(".wav")) {
+      throw new Error(`TTS outputPath must end with .wav (got "${cleaned}")`);
+    }
+    if (lower.startsWith(".pressmake/") || lower === ".pressmake" || lower.startsWith("node_modules/")) {
+      throw new Error(`TTS outputPath targets a protected directory: "${cleaned}"`);
+    }
+    return cleaned;
+  }
+  const rawBase = (slotId?.trim() || text.trim() || voice.trim())
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 36);
+  const slug = rawBase || `${voice.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "voice"}-${Date.now().toString(36)}`;
+  const candidate = `assets/audio/tts-${slug}.wav`;
+  assertSafeRelativePosixPath(candidate);
+  return candidate;
+}
+
+function estimateTokensFromText(text: string): number {
+  return Math.max(0, Math.ceil(text.length / 4));
+}
+
+function extractPiMessageSnippet(entry: Record<string, unknown>): string | null {
+  if (entry.type === "compaction" && typeof entry.summary === "string" && entry.summary.trim()) {
+    return `[历史压缩摘要] ${entry.summary.trim().slice(0, 260)}`;
+  }
+  if (entry.type !== "message") return null;
+  const msg = entry.message as Record<string, unknown> | undefined;
+  if (!msg || typeof msg !== "object") return null;
+  const role = typeof msg.role === "string" ? msg.role : "unknown";
+  if (role === "toolResult") {
+    const toolName = typeof msg.toolName === "string" ? msg.toolName : "tool";
+    return `[工具:${toolName}${msg.isError ? "(error)" : ""}]`;
+  }
+  if (typeof msg.content === "string") {
+    const text = msg.content.trim().replace(/\s+/g, " ");
+    return text ? `[${role}] ${text.slice(0, 180)}` : null;
+  }
+  if (Array.isArray(msg.content)) {
+    const textParts: string[] = [];
+    for (const blk of msg.content) {
+      if (!blk || typeof blk !== "object") continue;
+      const b = blk as Record<string, unknown>;
+      if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+        textParts.push(b.text.trim().replace(/\s+/g, " "));
+      } else if (b.type === "toolCall" && typeof b.name === "string") {
+        textParts.push(`调用工具 ${b.name}`);
+      }
+    }
+    const joined = textParts.join(" ").trim();
+    return joined ? `[${role}] ${joined.slice(0, 180)}` : null;
+  }
+  return null;
+}
+
+function compactPiSessionSnapshot(
+  snap: Extract<SessionSnapshot, { adapterKind: "pi-sdk" }>,
+  customInstructions?: string,
+): { nextSnapshot?: SessionSnapshot; result: CompactChatSessionResult } {
+  const entries = JSON.parse(snap.entriesJson) as Array<Record<string, unknown>>;
+  const beforeEntries = entries.length;
+  const estimatedTokensBefore = estimateTokensFromText(snap.entriesJson);
+
+  if (beforeEntries <= 6) {
+    return {
+      result: {
+        ok: true,
+        adapterKind: "pi-sdk",
+        beforeEntries,
+        afterEntries: beforeEntries,
+        summary: "当前对话上下文已经很精简（≤ 6 条记录），无需压缩。",
+        estimatedTokensBefore,
+        estimatedTokensAfter: estimatedTokensBefore,
+      },
+    };
+  }
+
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const e of entries) {
+    if (typeof e.id === "string") byId.set(e.id, e);
+  }
+  let branch: Array<Record<string, unknown>> = [];
+  if (snap.activeLeafId && byId.has(snap.activeLeafId)) {
+    const seen = new Set<string>();
+    let cur: string | null = snap.activeLeafId;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const node = byId.get(cur);
+      if (!node) break;
+      branch.push(node);
+      cur = typeof node.parentId === "string" ? node.parentId : null;
+    }
+    branch.reverse();
+  } else {
+    branch = [...entries];
+  }
+
+  // Keep latest essential metadata entries (model_change, thinking_level_change, session_info)
+  const latestMetaByType = new Map<string, number>();
+  for (let i = 0; i < branch.length; i++) {
+    const t = String(branch[i]!.type ?? "");
+    if (t === "model_change" || t === "thinking_level_change" || t === "session_info") {
+      latestMetaByType.set(t, i);
+    }
+  }
+  const essentialMetaIndices = new Set(latestMetaByType.values());
+  const essentialMeta = branch.filter((_, i) => essentialMetaIndices.has(i));
+
+  const messages = branch.filter((e) => e.type === "message");
+  let splitIdx = Math.max(0, messages.length - 4);
+  // Avoid starting kept messages on an orphaned toolResult whose assistant toolCall was dropped
+  while (
+    splitIdx < messages.length - 1 &&
+    (messages[splitIdx]?.message as { role?: string } | undefined)?.role === "toolResult"
+  ) {
+    splitIdx += 1;
+  }
+  const keptMessages = messages.slice(splitIdx);
+  const keptMessageIds = new Set(keptMessages.map((m) => String(m.id)));
+  const droppedEntries = branch.filter(
+    (e, i) => !essentialMetaIndices.has(i) && !keptMessageIds.has(String(e.id)),
+  );
+
+  const snippets: string[] = [];
+  for (const dropped of droppedEntries) {
+    const s = extractPiMessageSnippet(dropped);
+    if (s) snippets.push(s);
+  }
+  const summaryLines: string[] = [
+    `已压缩 ${droppedEntries.length} 条较早对话记录，保留最近 ${keptMessages.length} 条关键消息。`,
+  ];
+  if (customInstructions?.trim()) {
+    summaryLines.push(`保留重点：${customInstructions.trim()}`);
+  }
+  if (snippets.length > 0) {
+    summaryLines.push("关键历史摘要：");
+    for (const s of snippets.slice(-8)) {
+      summaryLines.push(`- ${s}`);
+    }
+  }
+  const summary = summaryLines.join("\n").slice(0, 2400);
+
+  const now = new Date().toISOString();
+  const nextEntries: Array<Record<string, unknown>> = [];
+  const usedIds = new Set<string>();
+  let prevId: string | null = null;
+  for (const entry of [...essentialMeta, ...keptMessages]) {
+    const id = String(entry.id);
+    usedIds.add(id);
+    nextEntries.push({
+      ...entry,
+      parentId: prevId,
+    });
+    prevId = id;
+  }
+
+  let compactionId = `cmp-${randomUUID().slice(0, 8)}`;
+  while (usedIds.has(compactionId)) {
+    compactionId = `cmp-${randomUUID().slice(0, 8)}`;
+  }
+  const firstKeptEntryId = keptMessages.length > 0 ? String(keptMessages[0]!.id) : null;
+  nextEntries.push({
+    type: "compaction",
+    id: compactionId,
+    parentId: prevId,
+    timestamp: now,
+    summary,
+    firstKeptEntryId,
+    tokensBefore: estimatedTokensBefore,
+  });
+
+  const nextEntriesJson = JSON.stringify(nextEntries);
+  const nextSnapshot = PiSessionSnapshotSchema.parse({
+    ...snap,
+    entriesJson: nextEntriesJson,
+    activeLeafId: compactionId,
+    savedAt: now,
+  });
+  const estimatedTokensAfter = estimateTokensFromText(nextEntriesJson);
+  return {
+    nextSnapshot,
+    result: {
+      ok: true,
+      adapterKind: "pi-sdk",
+      beforeEntries,
+      afterEntries: nextEntries.length,
+      summary,
+      estimatedTokensBefore,
+      estimatedTokensAfter,
+    },
+  };
+}
+
+function compactExternalCliSnapshot(
+  snap: Extract<SessionSnapshot, { adapterKind: "claude-code" | "codex-cli" | "opencode" }>,
+  targetRev: number,
+  customInstructions?: string,
+): { nextSnapshot: SessionSnapshot; result: CompactChatSessionResult } {
+  const estimatedTokensBefore = estimateTokensFromText(snap.payloadJson);
+  let beforeEntries = snap.cliSessionId ? 1 : 0;
+  const snippets: string[] = [];
+
+  try {
+    const parsed = JSON.parse(snap.payloadJson) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+        snippets.push(parsed.summary.trim().slice(0, 320));
+      }
+      const listCandidate =
+        (Array.isArray(parsed.transcript) && parsed.transcript) ||
+        (Array.isArray(parsed.messages) && parsed.messages) ||
+        (Array.isArray(parsed.turns) && parsed.turns) ||
+        (Array.isArray(parsed.history) && parsed.history) ||
+        null;
+      if (listCandidate) {
+        beforeEntries = Math.max(beforeEntries, listCandidate.length);
+        for (const item of listCandidate.slice(-8)) {
+          if (typeof item === "string" && item.trim()) {
+            snippets.push(item.trim().slice(0, 200));
+          } else if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            const role = typeof rec.role === "string" ? `[${rec.role}] ` : "";
+            const text =
+              (typeof rec.content === "string" && rec.content) ||
+              (typeof rec.text === "string" && rec.text) ||
+              (typeof rec.prompt === "string" && rec.prompt) ||
+              (typeof rec.summary === "string" && rec.summary) ||
+              "";
+            if (text.trim()) {
+              snippets.push(`${role}${text.trim().replace(/\s+/g, " ").slice(0, 200)}`);
+            }
+          }
+        }
+      }
+      if (typeof parsed.lastPrompt === "string" && parsed.lastPrompt.trim()) {
+        snippets.push(`[lastPrompt] ${parsed.lastPrompt.trim().slice(0, 200)}`);
+      }
+    }
+  } catch {
+    if (snap.payloadJson.trim()) {
+      snippets.push(snap.payloadJson.trim().slice(0, 240));
+    }
+  }
+
+  const lines: string[] = [
+    `已压缩 ${snap.adapterKind} 会话上下文，下一轮将以精简摘要开启干净线程（保留代码与版本历史）。`,
+  ];
+  if (customInstructions?.trim()) {
+    lines.push(`保留重点：${customInstructions.trim()}`);
+  }
+  if (snippets.length > 0) {
+    lines.push("提炼摘要：");
+    for (const s of snippets.slice(-8)) {
+      lines.push(`- ${s}`);
+    }
+  }
+  const summary = lines.join("\n").slice(0, 2000);
+  const now = new Date().toISOString();
+  const nextPayloadJson = JSON.stringify({
+    compacted: true,
+    compactedAt: now,
+    ...(targetRev > 0 ? { revision: targetRev } : {}),
+    ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
+    summary,
+    transcript: [{ role: "system", content: summary }],
+  });
+
+  const nextSnapshot = ExternalCliSnapshotSchema.parse({
+    formatVersion: 1,
+    adapterKind: snap.adapterKind,
+    provider: snap.provider,
+    modelId: snap.modelId,
+    restoreCapability: "transcript-only",
+    cliSessionId: null,
+    payloadJson: nextPayloadJson,
+    activeLeafId: null,
+    savedAt: now,
+  });
+
+  return {
+    nextSnapshot,
+    result: {
+      ok: true,
+      adapterKind: snap.adapterKind,
+      beforeEntries,
+      afterEntries: 1,
+      summary,
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimateTokensFromText(nextPayloadJson),
+    },
+  };
+}
+
+function compactMockSessionSnapshot(
+  snap: Extract<SessionSnapshot, { adapterKind: "mock" }>,
+  customInstructions?: string,
+): { nextSnapshot?: SessionSnapshot; result: CompactChatSessionResult } {
+  let entries: unknown[] = [];
+  try {
+    const parsed = JSON.parse(snap.entriesJson);
+    if (Array.isArray(parsed)) entries = parsed;
+  } catch {
+    entries = [];
+  }
+  const beforeEntries = entries.length;
+  const estimatedTokensBefore = estimateTokensFromText(snap.entriesJson);
+  if (beforeEntries <= 6) {
+    return {
+      result: {
+        ok: true,
+        adapterKind: "mock",
+        beforeEntries,
+        afterEntries: beforeEntries,
+        summary: "当前对话上下文已经很精简，无需压缩。",
+        estimatedTokensBefore,
+        estimatedTokensAfter: estimatedTokensBefore,
+      },
+    };
+  }
+  const kept = entries.slice(-4);
+  const summary = [
+    `已压缩 ${beforeEntries - kept.length} 条较早记录，保留最近 ${kept.length} 条记录。`,
+    ...(customInstructions?.trim() ? [`保留重点：${customInstructions.trim()}`] : []),
+  ].join("\n");
+  const nextEntries = [{ type: "compaction", summary, timestamp: new Date().toISOString() }, ...kept];
+  const nextEntriesJson = JSON.stringify(nextEntries);
+  const nextSnapshot: SessionSnapshot = {
+    ...snap,
+    entriesJson: nextEntriesJson,
+    savedAt: new Date().toISOString(),
+  };
+  return {
+    nextSnapshot,
+    result: {
+      ok: true,
+      adapterKind: "mock",
+      beforeEntries,
+      afterEntries: nextEntries.length,
+      summary,
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimateTokensFromText(nextEntriesJson),
+    },
+  };
 }

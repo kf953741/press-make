@@ -1736,6 +1736,54 @@ export class LocalLedger {
     return alignSnapshotRevision(SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json)), revision);
   }
 
+  updateSessionSnapshot(projectId: string, revision: number, snapshot: SessionSnapshot): void {
+    if (!Number.isInteger(revision) || revision < 0) {
+      throw new Error(`Invalid revision for updateSessionSnapshot: ${revision}`);
+    }
+    const parsed = SessionSnapshotSchema.parse(snapshot);
+    this.runTransaction(() => {
+      if (revision === 0) {
+        const proj = this.db
+          .prepare(`SELECT project_id FROM projects WHERE project_id = ?`)
+          .get(projectId) as { project_id: string } | undefined;
+        if (!proj) return;
+        this.db
+          .prepare(
+            `UPDATE projects
+             SET baseline_session_json = ?, updated_at = ?
+             WHERE project_id = ?`,
+          )
+          .run(JSON.stringify(parsed), new Date().toISOString(), projectId);
+        return;
+      }
+      const aligned = alignSnapshotRevision(parsed, revision);
+      this.db
+        .prepare(
+          `INSERT INTO session_snapshots (
+            project_id, revision, adapter_kind, provider, model_id,
+            active_leaf_id, snapshot_json, saved_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(project_id, revision) DO UPDATE SET
+            adapter_kind = excluded.adapter_kind,
+            provider = excluded.provider,
+            model_id = excluded.model_id,
+            active_leaf_id = excluded.active_leaf_id,
+            snapshot_json = excluded.snapshot_json,
+            saved_at = excluded.saved_at`,
+        )
+        .run(
+          projectId,
+          revision,
+          aligned.adapterKind,
+          aligned.provider,
+          aligned.modelId,
+          aligned.activeLeafId,
+          JSON.stringify(aligned),
+          aligned.savedAt,
+        );
+    });
+  }
+
   getEvidence(evidenceId: string): PlaytestEvidence | null {
     const row = this.db
       .prepare(`SELECT evidence_json FROM playtest_evidence WHERE evidence_id = ?`)
