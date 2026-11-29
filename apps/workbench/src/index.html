@@ -97,6 +97,12 @@
               <span>创作流</span>
             </span>
             <div class="pane-header-actions">
+              <button class="quiet-btn pane-header-btn" id="btn-chat-compact" type="button" title="压缩早期对话上下文，节省 Token" disabled>
+                压缩上下文
+              </button>
+              <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本完整保留）" disabled>
+                新开对话
+              </button>
               <button class="icon-btn" id="historyShortcut" title="版本历史与一键撤销">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
                   <circle cx="8" cy="8" r="5.5" />
@@ -140,20 +146,21 @@
               </div>
             </div>
 
-            <div class="composer">
+            <div class="composer" id="composer-box">
               <div class="composer-selection-chip" id="composer-selection-chip">
                 <span id="composer-selection-label">已选对象</span>
                 <button class="text-link" id="btn-clear-composer-selection" type="button">清除</button>
               </div>
+              <div class="composer-attachments-row hidden" id="composer-attachments-row"></div>
               <textarea
                 id="composer-input"
                 class="composer-input"
                 rows="2"
-                placeholder="说说你想怎么改这个游戏（点右侧画面可选中具体对象），例如“把小船改灵巧并加上浪花拖尾”…"
+                placeholder="说说你想怎么改这个游戏（支持粘贴/拖入参考图，点右侧画面可选中对象）…"
               ></textarea>
               <div class="composer-foot">
                 <div class="composer-foot-left">
-                  <button class="composer-ai-btn" id="btn-composer-ai" type="button" title="切换模型或配置 AI 引擎（Codex / API Key）">
+                  <button class="composer-ai-btn" id="btn-composer-ai" type="button" title="一键切换模型或配置 AI 引擎（BYOK / Codex / Claude Code）">
                     <span class="status-dot" id="composer-ai-dot"></span>
                     <span id="composer-mode-label">未连接 AI · 点击设置</span>
                     <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">▾</span>
@@ -161,6 +168,25 @@
                   <span class="composer-cost" id="composer-cost-label"></span>
                 </div>
                 <div class="composer-foot-right">
+                  <input
+                    id="inp-composer-file"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    multiple
+                    class="hidden"
+                  />
+                  <button
+                    class="icon-btn composer-attach-btn"
+                    id="btn-composer-attach"
+                    type="button"
+                    title="添加参考图片 / 截图（最多 4 张，也支持 Ctrl/Cmd+V 粘贴或拖拽）"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="2" y="3" width="12" height="10" rx="1.6" />
+                      <circle cx="5.6" cy="6.4" r="1.1" />
+                      <path d="M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6" />
+                    </svg>
+                  </button>
                   <div class="composer-mode-seg" id="composer-mode-seg" role="group" aria-label="创作模式">
                     <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收">执行</button>
                     <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动">规划</button>
@@ -194,12 +220,25 @@
               <button class="quiet-btn hidden" id="btn-godot-setup" title="查看本机 Godot 4 状态与 17MB Web 模板">
                 Godot 环境
               </button>
+              <button class="quiet-btn" id="btn-lan-preview" type="button" title="生成局域网二维码，手机扫码即玩" disabled>
+                手机扫码
+              </button>
+              <button class="quiet-btn console-toggle-btn" id="btn-console-toggle" type="button" title="展开/收起实时控制台与 JS 报错">
+                <span>控制台</span>
+                <span class="console-badge err hidden" id="console-err-badge">0</span>
+                <span class="console-badge warn hidden" id="console-warn-badge">0</span>
+              </button>
               <button class="quiet-btn" id="btn-diagnostics-toggle" title="展开/收起实时舞台遥测诊断">诊断</button>
               <button class="quiet-btn" id="btn-ab-toggle" title="同起点对比两个版本" disabled>对比</button>
               <button class="icon-btn" id="btn-aspect-toggle" title="切换桌面 16:9 / 手机 9:16 视口">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
                   <rect x="2" y="3" width="12" height="8.5" rx="1.2" />
                   <path d="M6 13.5h4" />
+                </svg>
+              </button>
+              <button class="icon-btn" id="btn-stage-fullscreen" type="button" title="全屏试玩 (Esc 退出)" disabled>
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
                 </svg>
               </button>
               <button class="icon-btn" id="btn-pick-mode" title="在画面中点选对象带入对话" disabled>
@@ -315,6 +354,9 @@
                   </div>
                 </div>
               </div>
+              <button class="fullscreen-exit-pill hidden" id="btn-exit-fullscreen" type="button" title="退出全屏试玩 (Esc)">
+                退出全屏 · Esc
+              </button>
             </div>
 
             <!-- M4.3 Collapsible Live Stage Telemetry Diagnostics Drawer -->
@@ -329,6 +371,28 @@
                 <span class="diag-kv"><span>对象</span><strong id="diag-objects">0</strong></span>
                 <span class="diag-kv"><span>视口</span><strong id="diag-viewport">--</strong></span>
                 <span class="diag-kv"><span>桥接</span><strong id="diag-bridge">idle</strong></span>
+              </div>
+            </div>
+
+            <!-- M5 Collapsible Live Runtime Console / JS Error Drawer -->
+            <div class="stage-console-drawer hidden" id="stage-console-drawer">
+              <div class="console-drawer-head">
+                <div class="console-filter-pills" id="console-filter-pills" role="tablist" aria-label="控制台级别筛选">
+                  <button class="filter-pill active" data-console-filter="all" type="button">全部</button>
+                  <button class="filter-pill" data-console-filter="error" type="button">错误</button>
+                  <button class="filter-pill" data-console-filter="warn" type="button">警告</button>
+                  <button class="filter-pill" data-console-filter="log" type="button">日志</button>
+                </div>
+                <div class="console-drawer-actions">
+                  <button class="outline-btn console-act-btn" id="btn-console-clear" type="button">清空</button>
+                  <button class="outline-btn console-act-btn" id="btn-console-copy" type="button">复制</button>
+                  <button class="primary-btn console-act-btn" id="btn-console-send-ai" type="button" disabled>
+                    把报错发给 AI 修复
+                  </button>
+                </div>
+              </div>
+              <div class="stage-console-list" id="stage-console-list">
+                <div class="console-empty">当前预览无运行期日志或报错。</div>
               </div>
             </div>
 
@@ -388,10 +452,66 @@
           <div class="stage-view" id="view-assets">
             <div class="clean-panel">
               <div class="panel-head">
-                <h3>视觉素材（海报 / 贴图 / 精灵）</h3>
-                <span>点击缩略图可放大预览，支持一键 AI 生成或导入本地图片</span>
+                <div class="panel-head-title-row">
+                  <h3>视觉素材（海报 / 贴图 / 精灵）</h3>
+                  <button class="secret-badge media-cap-badge" id="assets-img-cap-badge" type="button" title="查看或配置 AI 生图引擎">
+                    检测中…
+                  </button>
+                </div>
+                <span>点击缩略图可放大预览，支持 Gemini 原生生图 / 本机 Codex 生图或导入本地图片</span>
               </div>
               <div class="slot-grid" id="asset-slot-grid"></div>
+
+              <!-- M5 AI Voiceover / Gemini TTS Studio -->
+              <div class="tts-studio-section" id="assets-tts-section">
+                <div class="panel-head" style="margin-top:14px;">
+                  <div class="panel-head-title-row">
+                    <h4>AI 配音（Gemini TTS）</h4>
+                    <span class="secret-badge" id="tts-cap-badge">检测中…</span>
+                  </div>
+                  <span>直接合成无损 WAV 旁白/台词并试听或一键导入项目</span>
+                </div>
+
+                <div class="tts-unconfigured-banner hidden" id="tts-unconfigured-banner">
+                  <span class="agent-muted">尚未配置 Google Gemini API Key，添加后即可一键生成中英文自然配音（无需安装 ffmpeg）。</span>
+                  <button class="outline-btn" id="btn-tts-open-gemini-settings" type="button">去设置添加 Gemini Key</button>
+                </div>
+
+                <div class="tts-controls-card" id="tts-controls-box">
+                  <textarea
+                    id="tts-script-input"
+                    class="text-field tts-script-input"
+                    rows="2"
+                    placeholder="输入旁白、角色台词或系统提示语（例如：欢迎来到阳光海湾，准备扬帆起航！）…"
+                  ></textarea>
+                  <div class="tts-grid">
+                    <label class="field-label">
+                      <span>音色</span>
+                      <select id="tts-voice-select" class="text-field"></select>
+                    </label>
+                    <label class="field-label">
+                      <span>语气 / 表演指导（可选）</span>
+                      <input id="tts-style-input" class="text-field" type="text" placeholder="如：热情轻快、沉稳旁白、低沉神秘…" />
+                    </label>
+                    <label class="field-label">
+                      <span>项目内保存路径（.wav）</span>
+                      <input id="tts-output-path-input" class="text-field" type="text" value="assets/audio/voice_01.wav" placeholder="assets/audio/voice_01.wav" />
+                    </label>
+                  </div>
+                  <div class="tts-actions-row">
+                    <span class="agent-muted" id="tts-status-hint">支持 Gemini 3.1 Flash TTS 原生音频直出</span>
+                    <div class="tts-btn-group">
+                      <button class="outline-btn" id="btn-tts-preview" type="button">生成试听</button>
+                      <button class="primary-btn" id="btn-tts-adopt" type="button">生成并导入项目</button>
+                    </div>
+                  </div>
+                  <div class="tts-preview-box hidden" id="tts-preview-box">
+                    <div class="tts-preview-meta" id="tts-preview-meta"></div>
+                    <audio id="tts-preview-audio" controls></audio>
+                  </div>
+                </div>
+              </div>
+
               <div class="workspace-media-section" id="workspace-media-section">
                 <div class="panel-head" style="margin-top:14px;">
                   <h4>音效、音乐与 3D 模型（WAV / OGG / MP3 / GLB）</h4>
@@ -437,18 +557,17 @@
                     <span class="plan-rev-badge hidden" id="code-dirty-badge" role="status">未保存</span>
                   </div>
                   <div class="code-editor-actions">
+                    <button class="outline-btn" id="btn-code-find" type="button" disabled title="在当前文件中查找与替换 (Cmd/Ctrl+F)">查找</button>
                     <button class="outline-btn" id="btn-export-source-zip" type="button" disabled title="导出不含 .pressmake 缓存的纯净引擎源码 ZIP">导出源码 ZIP</button>
                     <button class="outline-btn" id="btn-code-revert" type="button" disabled>还原</button>
                     <button class="primary-btn" id="btn-code-save" type="button" disabled>验证并保存版本</button>
                   </div>
                 </div>
-                <textarea
-                  id="code-editor-area"
-                  class="code-editor-area"
-                  spellcheck="false"
-                  disabled
-                  placeholder="在左侧点击任意源码文件即可查看或手工编辑（Cmd/Ctrl+S 触发自动构建与双视口试玩门禁，绝不破坏当前可玩版本）…"
-                ></textarea>
+                <div id="code-editor-host" class="code-editor-host"></div>
+                <div class="code-editor-statusbar" id="code-editor-statusbar">
+                  <span id="code-lang-badge">未选择文件</span>
+                  <span id="code-cursor-pos">Ln 1, Col 1</span>
+                </div>
               </div>
             </div>
           </div>
@@ -613,19 +732,26 @@
             <aside class="settings-sidebar" id="ai-modal-tabs" aria-label="设置分类">
               <div class="settings-nav-group">
                 <div class="settings-nav-label">AI 创作模型</div>
+                <button class="modal-tab settings-nav-item" data-engine-tab="pi-byok" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title">API Key (BYOK)</span>
+                    <span class="settings-nav-badge" id="nav-badge-byok">未配置</span>
+                  </div>
+                  <span class="settings-nav-sub">多服务商独立 Key · Gemini 生图/配音</span>
+                </button>
                 <button class="modal-tab settings-nav-item active" data-engine-tab="codex-cli" type="button">
                   <div class="settings-nav-top">
-                    <span class="settings-nav-title">本机 Codex</span>
+                    <span class="settings-nav-title">本机 Codex CLI</span>
                     <span class="settings-nav-badge" id="nav-badge-codex">待检测</span>
                   </div>
                   <span class="settings-nav-sub">免 Key · 原生自动生图</span>
                 </button>
-                <button class="modal-tab settings-nav-item" data-engine-tab="pi-byok" type="button">
+                <button class="modal-tab settings-nav-item" data-engine-tab="claude-code" type="button">
                   <div class="settings-nav-top">
-                    <span class="settings-nav-title">API Key 密钥</span>
-                    <span class="settings-nav-badge" id="nav-badge-byok">未配置</span>
+                    <span class="settings-nav-title">本机 Claude Code CLI</span>
+                    <span class="settings-nav-badge" id="nav-badge-claude">待检测</span>
                   </div>
-                  <span class="settings-nav-sub">Gemini / OpenAI / Claude</span>
+                  <span class="settings-nav-sub">免 Key · 复用本机 Claude 登录</span>
                 </button>
               </div>
 
@@ -829,7 +955,102 @@
                 </section>
               </div>
 
-              <!-- Panel 3: Local Godot 4 Engine & 17 MB Web Templates -->
+              <!-- Panel 3: Local Claude Code CLI -->
+              <div class="modal-panel" id="ai-panel-claude">
+                <div class="settings-pane-head">
+                  <h4>本机 Claude Code CLI</h4>
+                  <p>复用你本机已登录的 Claude Code CLI（Claude Pro/Max 或本地配置），无需另填 API Key，直接在受控沙箱中创作和修改游戏。</p>
+                </div>
+
+                <section class="settings-section-card">
+                  <div class="codex-status-row" id="claude-status-box">
+                    <strong id="claude-status-title">正在检测本机 Claude Code CLI…</strong>
+                    <button class="outline-btn" id="btn-claude-recheck" type="button">重新检测</button>
+                  </div>
+                  <p id="claude-status-detail" class="agent-muted">自动检测本机 `claude` CLI 版本与登录状态，不读取也不会复制凭据。</p>
+                  <div class="settings-divider"></div>
+                  <div class="settings-toggle-stack">
+                    <label class="toggle-row">
+                      <input type="checkbox" id="chk-claude-enabled" />
+                      <span>启用本机 Claude Code CLI 作为对话改游引擎</span>
+                    </label>
+                  </div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">模型与推理力度</span>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field-label">
+                      <span>Claude 模型</span>
+                      <select id="sel-claude-model" class="text-field"></select>
+                    </label>
+                    <div class="field-label">
+                      <span>推理力度（Effort）</span>
+                      <div class="effort-pill-row" id="claude-effort-pills" role="radiogroup" aria-label="Claude Code 推理力度">
+                        <button type="button" class="switcher-thinking-pill active" data-claude-effort="">默认</button>
+                        <button type="button" class="switcher-thinking-pill" data-claude-effort="low">low</button>
+                        <button type="button" class="switcher-thinking-pill" data-claude-effort="medium">medium</button>
+                        <button type="button" class="switcher-thinking-pill" data-claude-effort="high">high</button>
+                        <button type="button" class="switcher-thinking-pill" data-claude-effort="max">max</button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">编辑权限模式与自定义路径</span>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field-label">
+                      <span>权限模式（Permission Mode）</span>
+                      <select id="sel-claude-permission" class="text-field">
+                        <option value="acceptEdits">acceptEdits（自动接受工作区修改，推荐）</option>
+                        <option value="default">default（标准默认权限）</option>
+                        <option value="bypassPermissions">bypassPermissions（沙箱内跳过确认）</option>
+                      </select>
+                    </label>
+                    <label class="field-label">
+                      <span>自定义 Claude 可执行路径（可选）</span>
+                      <input id="inp-claude-binary" class="text-field" type="text" placeholder="留空自动发现，如 /opt/homebrew/bin/claude" />
+                    </label>
+                  </div>
+                </section>
+              </div>
+
+              <!-- Shared Compact Media Generation / TTS Preferences (visible on AI tabs) -->
+              <section class="settings-section-card settings-media-card" id="settings-media-card">
+                <div class="settings-section-head">
+                  <span class="settings-section-title">媒体生图 / 配音（Gemini 原生 + Codex）</span>
+                  <span class="secret-badge" id="settings-media-status-badge">自动检测</span>
+                </div>
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span>AI 生图引擎偏好</span>
+                    <select id="sel-media-image-provider" class="text-field">
+                      <option value="auto">自动优先（Gemini 原生 &gt; 本机 Codex）</option>
+                      <option value="gemini">Google Gemini 原生生图（BYOK Key）</option>
+                      <option value="codex">本机 Codex CLI 生图</option>
+                    </select>
+                  </label>
+                  <label class="field-label">
+                    <span>Gemini 生图模型</span>
+                    <input id="inp-media-gemini-image-model" class="text-field" type="text" placeholder="gemini-2.5-flash-image" />
+                  </label>
+                  <label class="field-label">
+                    <span>Gemini 配音模型（TTS）</span>
+                    <input id="inp-media-gemini-tts-model" class="text-field" type="text" placeholder="gemini-3.1-flash-tts-preview" />
+                  </label>
+                  <label class="field-label">
+                    <span>Gemini 默认配音音色</span>
+                    <select id="sel-media-gemini-tts-voice" class="text-field"></select>
+                  </label>
+                </div>
+              </section>
+
+              <!-- Panel 4: Local Godot 4 Engine & 17 MB Web Templates -->
               <div class="modal-panel" id="ai-panel-godot">
                 <div class="settings-pane-head">
                   <h4>Godot 4 游戏引擎</h4>
@@ -881,6 +1102,43 @@
             <div style="display:flex;gap:8px;">
               <button class="outline-btn" id="btn-ai-cancel" type="button">取消</button>
               <button class="primary-btn" id="btn-ai-save-apply" type="button">保存并使用本机 Codex</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- LAN QR Code Mobile Playtest Modal -->
+      <div class="modal-backdrop" id="lan-preview-modal" aria-hidden="true">
+        <div class="modal-card lan-modal-card" role="dialog" aria-modal="true" aria-labelledby="lan-modal-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="lan-modal-title">手机扫码试玩（局域网）</h3>
+              <p class="modal-sub" id="lan-meta-label">同一 Wi-Fi 下的手机或平板扫码即可在浏览器直接试玩</p>
+            </div>
+            <button class="icon-btn" id="btn-close-lan-modal" type="button" title="关闭">×</button>
+          </div>
+          <div class="modal-body lan-modal-body">
+            <p class="agent-muted" id="lan-status-text">正在启动局域网预览服务…</p>
+            <div class="lan-qr-card hidden" id="lan-qr-card">
+              <img id="lan-qr-img" alt="局域网手机扫码试玩二维码" />
+            </div>
+            <div class="lan-url-controls hidden" id="lan-url-controls">
+              <label class="field-label hidden" id="lan-url-select-wrap">
+                <span>检测到多个局域网地址（切换网卡）</span>
+                <select id="lan-url-select" class="text-field"></select>
+              </label>
+              <div class="secret-row">
+                <input id="lan-url-input" class="text-field lan-url-input" type="text" readonly />
+                <button class="outline-btn" id="btn-lan-copy-url" type="button">复制链接</button>
+              </div>
+              <p class="agent-muted hidden" id="lan-alt-ip-hint"></p>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <span class="agent-muted">仅向本地局域网开放当前已验收版本，关闭后立即释放端口</span>
+            <div style="display:flex;gap:8px;">
+              <button class="outline-btn" id="btn-lan-close-keep" type="button">后台保持共享</button>
+              <button class="primary-btn" id="btn-lan-stop" type="button">停止共享</button>
             </div>
           </div>
         </div>
