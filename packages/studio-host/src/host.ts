@@ -733,6 +733,7 @@ export class StudioHost {
       const projRow = opened.ledger.getProject(opened.project.projectId);
       if (
         req.autoBootstrapV1 &&
+        opened.project.skeletonId !== "blank" &&
         !opened.needsRepair &&
         !opened.busyByOtherProcess &&
         projRow &&
@@ -1889,25 +1890,43 @@ export class StudioHost {
         async restore() {},
       };
 
+      const isInitialCreate = req.expectedRevision === 0;
+      if (isInitialCreate && req.expectedCasVersion !== 0) {
+        throw new LedgerConflictError(
+          `Initial v1 manual edit requires expectedCasVersion=0 (got ${req.expectedCasVersion})`,
+        );
+      }
       return this.runOrchestratedTurn({
         ctx,
-        kind: "edit",
+        kind: isInitialCreate ? "create" : "edit",
         turnToken,
         abortController,
         sessionOverride: manualSession,
         verifyActiveWorkspace,
         maxAiRepairRounds: 0,
-        command: {
-          commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
-          projectId: ctx.project.projectId,
-          expectedRevision: req.expectedRevision,
-          expectedCasVersion: req.expectedCasVersion,
-          workerEpoch: latestProj.pointers.workerEpoch,
-          kind: "edit",
-          prompt: fileSummary,
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-        },
+        command: isInitialCreate
+          ? {
+              commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion: 0,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "create",
+              prompt: fileSummary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: req.expectedRevision,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "edit",
+              prompt: fileSummary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
       });
     });
   }
@@ -2276,9 +2295,17 @@ export class StudioHost {
             formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
           ].filter(Boolean).join("\n")
         : undefined;
+      const isInitialCreate = req.expectedRevision === 0;
+      if (isInitialCreate && req.expectedCasVersion !== 0) {
+        throw new LedgerConflictError(
+          `Initial v1 AI turn requires expectedCasVersion=0 (got ${req.expectedCasVersion})`,
+        );
+      }
+      const turnPrompt = approved?.plan.prompt ?? req.prompt;
+      const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
       const res = await this.runOrchestratedTurn({
         ctx,
-        kind: "edit",
+        kind: isInitialCreate ? "create" : "edit",
         turnToken,
         abortController,
         sessionOverride: session,
@@ -2287,18 +2314,30 @@ export class StudioHost {
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
         ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
         maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
-        command: {
-          commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
-          projectId: ctx.project.projectId,
-          expectedRevision: req.expectedRevision,
-          expectedCasVersion: req.expectedCasVersion,
-          workerEpoch: ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch,
-          kind: "edit",
-          prompt: approved?.plan.prompt ?? req.prompt,
-          ...(selectedObject ? { selectedObject } : {}),
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-        },
+        command: isInitialCreate
+          ? {
+              commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion: 0,
+              workerEpoch,
+              kind: "create",
+              prompt: turnPrompt,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: req.expectedRevision,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch,
+              kind: "edit",
+              prompt: turnPrompt,
+              ...(selectedObject ? { selectedObject } : {}),
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
       }).catch((err) => {
         if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();
         throw err;

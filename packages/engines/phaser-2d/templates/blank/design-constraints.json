@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "My 2D Game",
+  "engineId": "phaser-2d",
+  "coreFantasy": "Blank Phaser 2D project ready for creator-defined gameplay.",
+  "coreLoop": "To be defined by the creator or AI plan.",
+  "keyChoices": [
+    "Creator-defined core mechanics and progression"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": ["#0D1117", "#E6EDF3"],
+    "camera": "2D camera defined per game genre",
+    "readabilityHierarchy": [
+      "Primary player & interactive elements"
+    ],
+    "uiSafeZones": "Keep center playfield unobstructed with clean responsive HUD.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "To be defined",
+    "eventCues": []
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

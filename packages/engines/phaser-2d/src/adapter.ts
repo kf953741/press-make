@@ -41,7 +41,7 @@ export interface Phaser2DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["sunlit-cove"]);
+const ALLOWED_SKELETONS = new Set(["blank", "sunlit-cove"]);
 const ALLOWED_ENGINE_PACKAGES = new Set(["phaser"]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -496,7 +496,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     };
   }
 
-  playtestProfile(_project: ProjectMeta): PlaytestProfile {
+  playtestProfile(project: ProjectMeta): PlaytestProfile {
     return {
       engineId: this.id,
       viewports: [
@@ -516,7 +516,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       defaultSeed: 42,
-      defaultSceneId: "cove-main",
+      defaultSceneId: project.skeletonId === "blank" ? "main" : "cove-main",
     };
   }
 }

@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "My Godot Game",
+  "engineId": "godot-4",
+  "coreFantasy": "Blank Godot 4 project ready for creator-defined gameplay.",
+  "coreLoop": "To be defined by the creator or AI plan.",
+  "keyChoices": [
+    "Creator-defined Godot 4 scenes, scripts, and mechanics"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": ["#0D1117", "#E6EDF3"],
+    "camera": "Godot 4 camera defined per game genre",
+    "readabilityHierarchy": [
+      "Primary player & interactive scene nodes"
+    ],
+    "uiSafeZones": "Keep center viewport clear with clean responsive HUD.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "To be defined",
+    "eventCues": []
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

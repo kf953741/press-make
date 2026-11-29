@@ -410,10 +410,11 @@ export function registerDesktopIpc(params: {
     const req = CreateManagedProjectRequestSchema.parse(rawReq ?? {});
     const managedRootFs = await getCanonicalManagedRootFs();
     const resolvedEngine = req.engineId ?? inferEngineIdForSkeleton(req.skeletonId);
-    const resolvedSkeleton =
-      req.engineId && req.skeletonId === "sunlit-cove" && req.engineId !== "phaser-2d"
+    const resolvedSkeleton = req.skeletonId
+      ? req.engineId && req.skeletonId === "sunlit-cove" && req.engineId !== "phaser-2d"
         ? defaultSkeletonForEngine(req.engineId)
-        : req.skeletonId;
+        : req.skeletonId
+      : defaultSkeletonForEngine(resolvedEngine);
     const stamp = Date.now().toString(36);
     const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.name)}-${stamp}`);
     authorizedProjectDirs.add(await canonicalize(targetDir));
@@ -422,7 +423,7 @@ export function registerDesktopIpc(params: {
       name: req.name,
       engineId: resolvedEngine,
       skeletonId: resolvedSkeleton,
-      autoBootstrapV1: req.autoBootstrapV1,
+      autoBootstrapV1: resolvedSkeleton === "blank" ? false : req.autoBootstrapV1,
     }));
   }));
 

@@ -1021,6 +1021,11 @@ body {
   min-width: 280px;
 }
 
+.quick-sliders-empty {
+  font-size: 11px;
+  color: var(--pm-text-3);
+}
+
 .quick-slider-item {
   display: flex;
   align-items: center;
@@ -1985,7 +1990,14 @@ body {
   background: rgba(225, 75, 92, 0.14);
 }
 
-/* New Project Modal Engine Cards */
+/* New Project Modal Starter Mode & Engine Cards */
+.starter-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .engine-card-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

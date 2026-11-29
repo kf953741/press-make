@@ -147,6 +147,9 @@ export interface StudioEngineCatalogItem {
   tagline: string;
   defaultSkeletonId: string;
   defaultProjectName: string;
+  blankSkeletonId?: string;
+  blankProjectName?: string;
+  blankTagline?: string;
   requiresLocalRuntime: boolean;
 }
 

@@ -163,7 +163,7 @@ export const SubmitAgentTurnRequestSchema = z
   .object({
     ...ProjectSessionFields,
     prompt: z.string().trim().min(1).max(12_000),
-    expectedRevision: z.number().int().positive(),
+    expectedRevision: z.number().int().nonnegative(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     selectedObject: StableObjectRefSchema.optional(),
     stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
@@ -261,7 +261,7 @@ export const MAX_MANUAL_EDIT_BYTES = 1024 * 1024;
 export const SubmitManualFileEditRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    expectedRevision: z.number().int().positive(),
+    expectedRevision: z.number().int().nonnegative(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     edits: z
       .array(

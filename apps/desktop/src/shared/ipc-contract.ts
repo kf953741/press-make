@@ -134,7 +134,7 @@ export const CreateManagedProjectRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(80).default("Sunlit Cove"),
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
-    skeletonId: z.string().trim().min(1).max(64).default("sunlit-cove"),
+    skeletonId: z.string().trim().min(1).max(64).optional(),
     autoBootstrapV1: z.boolean().default(true),
   })
   .strict();

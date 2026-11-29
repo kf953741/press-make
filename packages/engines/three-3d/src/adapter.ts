@@ -41,7 +41,7 @@ export interface Three3DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["skyward-drift"]);
+const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift"]);
 const ALLOWED_ENGINE_PACKAGES = new Set(["three"]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -464,7 +464,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
     };
   }
 
-  playtestProfile(_project: ProjectMeta): PlaytestProfile {
+  playtestProfile(project: ProjectMeta): PlaytestProfile {
     return {
       engineId: this.id,
       viewports: [
@@ -484,7 +484,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       defaultSeed: 42,
-      defaultSceneId: "sky-archipelago",
+      defaultSceneId: project.skeletonId === "blank" ? "main" : "sky-archipelago",
     };
   }
 }

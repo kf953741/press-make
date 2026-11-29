@@ -582,4 +582,68 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
       }
     },
   );
+
+  it("supports blank projects across Phaser 2D, Three.js 3D, and Godot 4 with pre-v1 edits and zero preset gameplay", async () => {
+    const host = new StudioHost({ playtest: makePassingPlaytest() });
+    try {
+      for (const engineId of ["phaser-2d", "three-3d", "godot-4"] as const) {
+        const ws = path.join(tmpRoot, `blank-${engineId}`);
+        const snap = await host.createProject({
+          targetDir: ws,
+          name: `Blank ${engineId}`,
+          engineId,
+          skeletonId: "blank",
+          autoBootstrapV1: true,
+        });
+        expect(snap.project.engineId).toBe(engineId);
+        expect(snap.project.skeletonId).toBe("blank");
+        expect(snap.pointers.previewRev).toBeNull();
+        expect(snap.config?.specs).toEqual([]);
+        expect(snap.config?.values).toEqual({});
+        expect(snap.assetsManifest?.slots).toEqual([]);
+        expect(snap.constraints?.lockedRules).toEqual([]);
+        expect(snap.constraints?.gameTitle).toBe(`Blank ${engineId}`);
+
+        const files = await host.listWorkspaceFiles({
+          projectId: snap.project.projectId,
+          projectSessionId: snap.projectSessionId,
+        });
+        expect(files.some((f) => f.path === "src/config.json")).toBe(true);
+        expect(files.some((f) => f.path.includes("hero-boat") || f.path.includes("hero-glider") || f.path.includes("hero-lantern"))).toBe(false);
+
+        if (engineId !== "godot-4") {
+          const mainFile = await host.readWorkspaceFile({
+            projectId: snap.project.projectId,
+            projectSessionId: snap.projectSessionId,
+            relPath: "src/main.ts",
+          });
+          const committed = await host.submitManualFileEdit({
+            projectId: snap.project.projectId,
+            projectSessionId: snap.projectSessionId,
+            expectedRevision: 0,
+            expectedCasVersion: snap.pointers.casVersion,
+            edits: [
+              {
+                path: "src/main.ts",
+                content: `${mainFile.content}\nexport const BLANK_CUSTOM_MARKER = "${engineId}";\n`,
+                expectedSha256Hex: mainFile.sha256Hex,
+              },
+            ],
+          });
+          expect(committed.committed).toBe(true);
+          expect(committed.revision?.revision).toBe(1);
+        }
+
+        const outZip = path.join(tmpRoot, `blank-${engineId}-source.zip`);
+        const zipRes = await host.exportSourceZip({
+          projectId: snap.project.projectId,
+          projectSessionId: snap.projectSessionId,
+          outZipPath: outZip,
+        });
+        expect(zipRes.fileCount).toBeGreaterThanOrEqual(6);
+      }
+    } finally {
+      await host.closeProject();
+    }
+  }, 45_000);
 });

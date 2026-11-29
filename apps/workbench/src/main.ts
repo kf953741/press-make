@@ -160,6 +160,7 @@ const state = {
   hubSort: "updated" as "updated" | "name" | "size",
   hubConfirmDeleteDir: null as string | null,
   hubRenamingProjectId: null as string | null,
+  newProjStarterMode: "blank" as "blank" | "template",
   newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
   newProjNameEdited: false,
   newProjUseCustomDir: false,
@@ -277,6 +278,13 @@ const dom = {
   btnGodotStageCancel: el<HTMLButtonElement>("btn-godot-stage-cancel"),
   btnGodotStageRebuild: el<HTMLButtonElement>("btn-godot-stage-rebuild"),
   btnGodotStageConfig: el<HTMLButtonElement>("btn-godot-stage-config"),
+  blankStageBanner: el<HTMLDivElement>("blank-stage-banner"),
+  blankStageTitle: el<HTMLElement>("blank-stage-title"),
+  blankStageBadge: el<HTMLSpanElement>("blank-stage-badge"),
+  blankStageDesc: el<HTMLParagraphElement>("blank-stage-desc"),
+  btnBlankStartAi: el<HTMLButtonElement>("btn-blank-start-ai"),
+  btnBlankStartPlan: el<HTMLButtonElement>("btn-blank-start-plan"),
+  btnBlankOpenCode: el<HTMLButtonElement>("btn-blank-open-code"),
   welcomeOverlay: el<HTMLDivElement>("welcome-overlay"),
   btnWelcomeStart: el<HTMLButtonElement>("btn-welcome-start"),
   btnWelcomeNew: el<HTMLButtonElement>("btn-welcome-new"),
@@ -370,6 +378,7 @@ const dom = {
   newProjectModal: el<HTMLDivElement>("new-project-modal"),
   btnCloseNewProjModal: el<HTMLButtonElement>("btn-close-new-proj-modal"),
   inpNewProjName: el<HTMLInputElement>("inp-new-proj-name"),
+  newProjStarterGrid: el<HTMLDivElement>("new-proj-starter-grid"),
   newProjEngineGrid: el<HTMLDivElement>("new-proj-engine-grid"),
   radLocManaged: el<HTMLInputElement>("rad-loc-managed"),
   radLocCustom: el<HTMLInputElement>("rad-loc-custom"),
@@ -618,8 +627,13 @@ const FALLBACK_QUICK_SPECS: readonly QuickSliderDescriptor[] = [
   { key: "boostMultiplier", label: "冲刺倍率", min: 1.25, max: 2.2, step: 0.05, defaultValue: 1.65, unit: "x" },
 ];
 
+function isBlankUninitializedProject(snap: StudioProjectSnapshot | null): boolean {
+  return Boolean(snap && snap.project.skeletonId === "blank" && snap.pointers.previewRev === null);
+}
+
 function getQuickSliderSpecs(): QuickSliderDescriptor[] {
-  const specs = state.snapshot?.config?.specs ?? [];
+  if (!state.snapshot) return [...FALLBACK_QUICK_SPECS];
+  const specs = state.snapshot.config?.specs ?? [];
   const numeric = specs
     .filter((s): s is Extract<typeof s, { type: "number" }> => s.type === "number")
     .slice(0, 3)
@@ -632,11 +646,23 @@ function getQuickSliderSpecs(): QuickSliderDescriptor[] {
       defaultValue: s.defaultValue,
       ...(s.unit ? { unit: s.unit } : {}),
     }));
-  return numeric.length > 0 ? numeric : [...FALLBACK_QUICK_SPECS];
+  if (numeric.length > 0) return numeric;
+  return state.snapshot.config ? [] : [...FALLBACK_QUICK_SPECS];
 }
 
 function renderQuickSliders(disabled: boolean): void {
   const descriptors = getQuickSliderSpecs();
+  if (descriptors.length === 0) {
+    if (dom.quickSliders.dataset.sig !== "__empty__") {
+      dom.quickSliders.dataset.sig = "__empty__";
+      dom.quickSliders.innerHTML = "";
+      const empty = document.createElement("span");
+      empty.className = "quick-sliders-empty";
+      empty.textContent = "暂无可调参数 · 生成游戏或在 src/config.json 定义参数后将自动显示实时滑条";
+      dom.quickSliders.appendChild(empty);
+    }
+    return;
+  }
   const signature = descriptors.map((d) => `${d.key}:${d.min}:${d.max}:${d.step}`).join("|");
   if (dom.quickSliders.dataset.sig !== signature) {
     dom.quickSliders.dataset.sig = signature;
@@ -711,8 +737,9 @@ function updateStatusChrome(): void {
   dom.btnOpenInGodot.classList.toggle("hidden", !isGodot);
   dom.btnGodotSetup.classList.toggle("hidden", !isGodot);
 
+  const isBlankPreV1 = isBlankUninitializedProject(snap);
   dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
-  dom.verBtnLabel.textContent = mountedRev !== null ? `v${mountedRev}` : "草稿";
+  dom.verBtnLabel.textContent = mountedRev !== null ? `v${mountedRev}` : isBlankPreV1 ? "空白" : "草稿";
   dom.btnTopRestart.disabled = !currentPreview;
   dom.btnStageRestart.disabled = !currentPreview;
   dom.btnPickMode.disabled = !currentPreview || bridgeMode !== "connected";
@@ -739,6 +766,9 @@ function updateStatusChrome(): void {
     dom.stageStateText.textContent = state.activeTurnPhase
       ? `${state.activeTurnPhase}…`
       : "正在更新…";
+  } else if (isBlankPreV1 && !currentPreview) {
+    dom.stageStateDot.classList.add("amber");
+    dom.stageStateText.textContent = "空白项目 · 待首版构建";
   } else if (hasDirty || currentPreview?.isPrebuiltSample || mountedRev === null) {
     dom.stageStateDot.classList.add("amber");
     dom.stageStateText.textContent =
@@ -813,6 +843,7 @@ function updateStatusChrome(): void {
     dom.abSeedLabel.textContent = `同随机起点 · seed=${ab.seed}`;
   }
 
+  renderBlankStageBanner();
   updateAiFooterChrome();
 }
 
@@ -1099,7 +1130,7 @@ function renderProjectsHubGrid(): void {
     const revSpan = document.createElement("span");
     revSpan.textContent = proj.previewRev
       ? `v${proj.previewRev}（共 ${proj.revisionCount ?? 1} 版）`
-      : "草稿未验收";
+      : "尚未生成 v1";
     const sizeSpan = document.createElement("span");
     sizeSpan.textContent = `${formatBytes(proj.diskBytes)} · ${formatRelativeTime(proj.updatedAt)}`;
     meta.append(revSpan, sizeSpan);
@@ -1256,35 +1287,68 @@ function renderProjectsHubGrid(): void {
   }
 }
 
+function getDefaultNewProjectName(
+  engineId: "phaser-2d" | "three-3d" | "godot-4",
+  mode: "blank" | "template",
+): string {
+  const matched = state.engineCatalog.find((e) => e.engineId === engineId);
+  if (mode === "blank") {
+    if (matched?.blankProjectName) return matched.blankProjectName;
+    if (engineId === "three-3d") return "My 3D Game";
+    if (engineId === "godot-4") return "My Godot Game";
+    return "My 2D Game";
+  }
+  if (matched?.defaultProjectName) return matched.defaultProjectName;
+  if (engineId === "three-3d") return "Skyward Drift";
+  if (engineId === "godot-4") return "Lantern Hopper";
+  return "Sunlit Cove";
+}
+
 function renderNewProjectEngineCards(): void {
-  const catalog = state.engineCatalog.length
+  const catalog: StudioEngineCatalogItem[] = state.engineCatalog.length
     ? state.engineCatalog
     : [
         {
-          engineId: "phaser-2d" as const,
+          engineId: "phaser-2d",
           displayName: "Phaser 2D",
-          tagline: "零依赖 2D Web 游戏（内置 Sunlit Cove 模板，开箱即玩）",
+          tagline: "内置 Sunlit Cove 2D 航海示例，创建后免 Key 即可试玩调参",
           defaultSkeletonId: "sunlit-cove",
           defaultProjectName: "Sunlit Cove",
+          blankSkeletonId: "blank",
+          blankProjectName: "My 2D Game",
+          blankTagline: "纯净 Phaser 3 空白画布骨架，无预设玩法与素材，适合从零创作",
           requiresLocalRuntime: false,
         },
         {
-          engineId: "three-3d" as const,
+          engineId: "three-3d",
           displayName: "Three.js 3D",
-          tagline: "零依赖 3D WebGL 轻游戏（内置 Skyward Drift 滑翔模板 + 3D 点选）",
+          tagline: "内置 Skyward Drift 3D 滑翔示例，支持 3D 点选与实时调参",
           defaultSkeletonId: "skyward-drift",
           defaultProjectName: "Skyward Drift",
+          blankSkeletonId: "blank",
+          blankProjectName: "My 3D Game",
+          blankTagline: "纯净 Three.js WebGL 空白场景骨架，无预设关卡，自由搭建 3D 玩法",
           requiresLocalRuntime: false,
         },
         {
-          engineId: "godot-4" as const,
+          engineId: "godot-4",
           displayName: "Godot 4",
-          tagline: "跨端 2D/3D 引擎（本机 Godot 4.3+ + 17 MB Web 导出 + 自动试玩门禁）",
+          tagline: "内置 Lantern Hopper 示例（需本机 Godot 4.3+ 与 17 MB Web 模板）",
           defaultSkeletonId: "lantern-hopper",
           defaultProjectName: "Lantern Hopper",
+          blankSkeletonId: "blank",
+          blankProjectName: "My Godot Game",
+          blankTagline: "纯净 Godot 4.3+ Compatibility 空白工程，随时用 AI 或本地 Godot 编辑",
           requiresLocalRuntime: true,
         },
       ];
+
+  for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
+    btn.classList.toggle("selected", btn.dataset.starterMode === state.newProjStarterMode);
+  }
+
+  const isBlank = state.newProjStarterMode === "blank";
+  dom.inpNewProjName.placeholder = `例如：${getDefaultNewProjectName(state.newProjEngineId, state.newProjStarterMode)}`;
 
   dom.newProjEngineGrid.innerHTML = "";
   for (const item of catalog) {
@@ -1308,22 +1372,25 @@ function renderNewProjectEngineCards(): void {
     head.append(nameSpan, badgeSpan);
     const descSpan = document.createElement("span");
     descSpan.className = "engine-card-desc";
-    descSpan.textContent = item.tagline;
+    descSpan.textContent = isBlank ? (item.blankTagline ?? item.tagline) : item.tagline;
     btn.append(head, descSpan);
     btn.addEventListener("click", () => {
       state.newProjEngineId = item.engineId;
       if (!state.newProjNameEdited) {
-        dom.inpNewProjName.value = item.defaultProjectName;
+        dom.inpNewProjName.value = getDefaultNewProjectName(item.engineId, state.newProjStarterMode);
       }
       renderNewProjectEngineCards();
     });
     dom.newProjEngineGrid.appendChild(btn);
   }
 
-  dom.newProjFootHint.textContent =
-    state.newProjEngineId === "godot-4"
-      ? "创建后支持一键下载 17 MB Web 模板与自动试玩，也可随时在本地 Godot 编辑器打开"
-      : "零依赖内置模板创建后即可立刻开玩并实时调手感";
+  dom.newProjFootHint.textContent = isBlank
+    ? state.newProjEngineId === "godot-4"
+      ? "纯净 Godot 4 空白工程，无预设示例，创建后可用 AI 对话或本地 Godot 从零开始"
+      : "纯净空白骨架，无预设玩法或素材，创建后直接用 AI 对话、Plan 模式或代码页从零创作"
+    : state.newProjEngineId === "godot-4"
+      ? "内置 Lantern Hopper 示例，支持一键下载 17 MB Web 模板与自动试玩"
+      : "内置演示模板创建后即可立刻开玩并实时调手感";
 }
 
 function updateNewProjectLocationUi(): void {
@@ -1338,17 +1405,20 @@ function updateNewProjectLocationUi(): void {
   }
 }
 
-async function openNewProjectModal(initialEngine?: "phaser-2d" | "three-3d" | "godot-4"): Promise<void> {
+async function openNewProjectModal(
+  initialEngine?: "phaser-2d" | "three-3d" | "godot-4",
+  initialMode: "blank" | "template" = "blank",
+): Promise<void> {
   closeProjectsHub();
   if (state.engineCatalog.length === 0) {
     state.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
   }
+  state.newProjStarterMode = initialMode;
   state.newProjEngineId = initialEngine ?? "phaser-2d";
   state.newProjNameEdited = false;
   state.newProjUseCustomDir = false;
   state.newProjCustomDir = "";
-  const matched = state.engineCatalog.find((e) => e.engineId === state.newProjEngineId);
-  dom.inpNewProjName.value = matched?.defaultProjectName ?? "Sunlit Cove";
+  dom.inpNewProjName.value = getDefaultNewProjectName(state.newProjEngineId, state.newProjStarterMode);
   updateNewProjectLocationUi();
   renderNewProjectEngineCards();
   dom.newProjectModal.classList.add("open");
@@ -1410,10 +1480,15 @@ function renderGodotUi(): void {
   dom.btnGodotInstallTpl.disabled = !canInstall;
   dom.btnGodotCancelTpl.classList.toggle("hidden", !isRunning);
 
-  // Stage setup overlay (only shown for Godot 4 project when no preview is mounted yet)
+  // Stage setup overlay (only shown for Godot 4 project when no preview is mounted yet;
+  // for a blank Godot 4 project, show it only when Godot runtime or Web templates still need setup!)
   const snap = state.snapshot;
+  const isBlankGodot = isBlankUninitializedProject(snap) && snap?.project.engineId === "godot-4";
   const showStageBanner = Boolean(
-    snap && snap.project.engineId === "godot-4" && !stage.getCurrentPreview(),
+    snap &&
+      snap.project.engineId === "godot-4" &&
+      !stage.getCurrentPreview() &&
+      (!isBlankGodot || !st?.available || isRunning),
   );
   dom.godotStageBanner.classList.toggle("hidden", !showStageBanner);
   if (showStageBanner) {
@@ -1427,15 +1502,37 @@ function renderGodotUi(): void {
         st?.details ?? "未检测到本机 Godot 4.3+，请点击下方「配置 Godot 路径」指定应用或可执行文件。";
     } else if (!st.webTemplatesInstalled) {
       dom.godotStageTitle.textContent = `已找到 Godot ${st.version ?? "4"} · 点击下载 17 MB Web 模板`;
-      dom.godotStageDesc.textContent =
-        "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后立即自动构建并试玩 Lantern Hopper。";
+      dom.godotStageDesc.textContent = isBlankGodot
+        ? "下载约 17 MB 的单线程 Web 模板后，即可在 Press Make 舞台中自动导出与试玩你的 Godot 4 游戏。"
+        : "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后立即自动构建并试玩 Lantern Hopper。";
     } else {
       dom.godotStageTitle.textContent = `Godot ${st.version ?? "4"} 与 Web 模板已就绪`;
       dom.godotStageDesc.textContent = "点击「构建并试玩 v1」运行 60 帧脚本检查与 Web 导出，即可在舞台中直接试玩与调参。";
     }
     dom.btnGodotStageInstall.classList.toggle("hidden", !canInstall);
     dom.btnGodotStageCancel.classList.toggle("hidden", !isRunning);
+    dom.btnGodotStageRebuild.classList.toggle("hidden", isBlankGodot);
     dom.btnGodotStageRebuild.disabled = !st?.available || isAnyWriteRunning();
+  }
+  renderBlankStageBanner();
+}
+
+function renderBlankStageBanner(): void {
+  const snap = state.snapshot;
+  const godotBannerVisible = !dom.godotStageBanner.classList.contains("hidden");
+  const show = Boolean(
+    isBlankUninitializedProject(snap) && !stage.getCurrentPreview() && !godotBannerVisible,
+  );
+  dom.blankStageBanner.classList.toggle("hidden", !show);
+  if (show && snap) {
+    dom.blankStageTitle.textContent = `${snap.project.name} · 空白项目已就绪`;
+    dom.blankStageBadge.textContent = `${engineDisplayName(snap.project.engineId)} · 空白`;
+    dom.blankStageDesc.textContent = isAnyWriteRunning()
+      ? `正在${state.activeTurnPhase ?? "生成首版游戏"}… 完成后将自动通过双视口试玩并保存为 v1。`
+      : "这是一个纯净的空白项目，没有预设游戏玩法或锁定规则。在左侧直接告诉 AI 你想做什么游戏（推荐先用 Plan 模式规划方案），或切到「代码」页开始编写；首版构建并通过双视口自动试玩后将自动保存为 v1 并呈现在此舞台。";
+    dom.btnBlankStartAi.disabled = isAnyWriteRunning();
+    dom.btnBlankStartPlan.disabled = isAnyWriteRunning();
+    dom.btnBlankOpenCode.disabled = isAnyWriteRunning();
   }
 }
 
@@ -1490,6 +1587,7 @@ function startGodotInstallPolling(): void {
           showToast("Godot Web 导出模板安装完成！");
           if (
             state.snapshot?.project.engineId === "godot-4" &&
+            state.snapshot.project.skeletonId !== "blank" &&
             state.snapshot.pointers.previewRev === null &&
             !isAnyWriteRunning()
           ) {
@@ -1794,7 +1892,8 @@ function selectedCodeDraft(): CodeDraft | undefined {
 }
 
 function canEditCode(snap: StudioProjectSnapshot): boolean {
-  return !state.projectSwitching && !state.codeLoading && snap.pointers.previewRev !== null &&
+  return !state.projectSwitching && !state.codeLoading &&
+    (snap.pointers.previewRev !== null || snap.project.skeletonId === "blank") &&
     !snap.needsRepair && !isAnyWriteRunning() && !isSyncPendingSnapshot(snap) && !stage.getAbState()?.active;
 }
 
@@ -1943,7 +2042,8 @@ async function handleSaveManualCodeEdit(): Promise<void> {
   const snap = state.snapshot;
   const targetPath = state.codeSelectedPath;
   const draft = selectedCodeDraft();
-  if (!snap || !targetPath || !draft || draft.revision === null || !canEditCode(snap) ||
+  if (!snap || !targetPath || !draft ||
+      (draft.revision === null && snap.project.skeletonId !== "blank") || !canEditCode(snap) ||
       !isDirtyCodeDraft(draft) || draft.diskChanged || !isDraftBoundToSnapshot(draft, snap)) return;
 
   const turnToken = makeTurnToken("manual");
@@ -1956,7 +2056,7 @@ async function handleSaveManualCodeEdit(): Promise<void> {
     const res = await desktop.submitManualFileEdit({
       projectId: snap.project.projectId,
       projectSessionId: draft.projectSessionId,
-      expectedRevision: draft.revision,
+      expectedRevision: draft.revision ?? 0,
       expectedCasVersion: draft.casVersion,
       edits: [{ path: targetPath, content: draft.content, expectedSha256Hex: draft.originalSha256 }],
       turnToken,
@@ -2647,7 +2747,7 @@ function renderStream(): void {
         pTitle.textContent = plan.title;
         const pBadge = document.createElement("span");
         pBadge.className = "plan-rev-badge";
-        pBadge.textContent = `基于 v${plan.baseRevision}`;
+        pBadge.textContent = plan.baseRevision > 0 ? `基于 v${plan.baseRevision}` : "基于空白项目";
         pHead.append(pTitle, pBadge);
         pCard.appendChild(pHead);
 
@@ -2929,6 +3029,7 @@ async function resetToNoProjectState(): Promise<void> {
   await stage.unmount(dom.stageFrame);
   clearSelectionUi();
   dom.godotStageBanner.classList.add("hidden");
+  dom.blankStageBanner.classList.add("hidden");
   dom.welcomeOverlay.classList.remove("hidden");
   renderStoragePopoverSection();
   renderRail();
@@ -3038,6 +3139,26 @@ async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<
   await refreshManagedProjects();
   void refreshStorageUsage();
 
+  if (isBlankUninitializedProject(snap)) {
+    dom.welcomeOverlay.classList.add("hidden");
+    state.isBootstrapping = false;
+    state.activeTurnPhase = null;
+    if (snap.project.engineId === "godot-4") {
+      await refreshGodotStatus();
+    }
+    updateStatusChrome();
+    renderGodotUi();
+    addNote(
+      "agent",
+      `已创建空白 ${engineDisplayName(snap.project.engineId)} 项目「${snap.project.name}」（无预设玩法、素材与锁定规则）。`,
+      {
+        subtext:
+          "直接在下方告诉 AI 你想做什么游戏（推荐先切到「规划」模式出方案），或点上方「代码」页查看和编写初始文件；首版通过自动试玩后会保存为 v1。",
+      },
+    );
+    return;
+  }
+
   if (snap.project.engineId === "godot-4") {
     dom.welcomeOverlay.classList.add("hidden");
     const st = await refreshGodotStatus();
@@ -3101,11 +3222,13 @@ async function handleCreateProjectFromModal(): Promise<void> {
   }
   const engineId = state.newProjEngineId;
   const skeletonId =
-    engineId === "three-3d"
-      ? "skyward-drift"
-      : engineId === "godot-4"
-        ? "lantern-hopper"
-        : "sunlit-cove";
+    state.newProjStarterMode === "blank"
+      ? "blank"
+      : engineId === "three-3d"
+        ? "skyward-drift"
+        : engineId === "godot-4"
+          ? "lantern-hopper"
+          : "sunlit-cove";
   if (state.newProjUseCustomDir && !state.newProjCustomDir) {
     showToast("请先选择自定义空文件夹");
     return;
@@ -3162,6 +3285,16 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     renderAssetsPanel();
     renderVersionPopover();
     renderStream();
+
+    if (isBlankUninitializedProject(snap)) {
+      dom.welcomeOverlay.classList.add("hidden");
+      if (snap.project.engineId === "godot-4") {
+        await refreshGodotStatus();
+      }
+      updateStatusChrome();
+      renderGodotUi();
+      return;
+    }
 
     if (snap.project.engineId === "godot-4" && snap.pointers.previewRev === null) {
       dom.welcomeOverlay.classList.add("hidden");
@@ -3785,7 +3918,7 @@ async function runAiPlanTurn(
     return false;
   }
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null) {
+  if (!snap || (snap.pointers.previewRev === null && snap.project.skeletonId !== "blank")) {
     addNote("agent", "请等待初始版本 v1 准备完成后再进入规划模式。");
     return false;
   }
@@ -3806,7 +3939,10 @@ async function runAiPlanTurn(
   renderStream();
 
   try {
-    const screenshot = hasUsableStageBox() ? await captureStageFreezeUrl().catch(() => null) : null;
+    const screenshot =
+      hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+        ? await captureStageFreezeUrl().catch(() => null)
+        : null;
     if (
       state.activeTurnCancelledLocally ||
       state.activeTurnToken !== turnToken ||
@@ -3819,7 +3955,7 @@ async function runAiPlanTurn(
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       prompt,
-      expectedRevision: snap.pointers.previewRev,
+      expectedRevision: snap.pointers.previewRev ?? 0,
       expectedCasVersion: snap.pointers.casVersion,
       ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
@@ -3899,7 +4035,7 @@ async function runAiAgentTurn(
   },
 ): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null) {
+  if (!snap || (snap.pointers.previewRev === null && snap.project.skeletonId !== "blank")) {
     addNote("agent", "请等待初始版本 v1 准备完成后再发送 AI 修改指令。");
     return;
   }
@@ -3923,7 +4059,10 @@ async function runAiAgentTurn(
 
   try {
     // Capture current stage screenshot so multimodal models & Codex can visually inspect the game!
-    const screenshot = hasUsableStageBox() ? await captureStageFreezeUrl().catch(() => null) : null;
+    const screenshot =
+      hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+        ? await captureStageFreezeUrl().catch(() => null)
+        : null;
     // If the user clicked Cancel or switched projects while capturing screenshot, abort BEFORE submitting!
     if (
       state.activeTurnCancelledLocally ||
@@ -3937,7 +4076,7 @@ async function runAiAgentTurn(
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       prompt,
-      expectedRevision: snap.pointers.previewRev,
+      expectedRevision: snap.pointers.previewRev ?? 0,
       expectedCasVersion: snap.pointers.casVersion,
       ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
@@ -4425,8 +4564,9 @@ async function handleComposerSubmit(): Promise<void> {
     return;
   }
 
-  // Zero-key local instant feel fallback when AI isn't connected yet
-  const intent = parseZeroKeyLocalFeelIntent(raw);
+  // Zero-key local instant feel fallback when AI isn't connected yet (only for projects with tuning sliders)
+  const hasTuningSpecs = (state.snapshot.config?.specs.length ?? 0) > 0;
+  const intent = hasTuningSpecs ? parseZeroKeyLocalFeelIntent(raw) : null;
   if (intent) {
     for (const [k, v] of Object.entries(intent.patch)) {
       await handleLiveParamChange(k, v);
@@ -4439,7 +4579,9 @@ async function handleComposerSubmit(): Promise<void> {
 
   addNote(
     "agent",
-    "尚未连接 AI 引擎：你可以直接拖动下方滑条微调手感，或 1 键连接本机 Codex（免 Key，支持改代码和自动生图）/ 填入自有 API Key。",
+    isBlankUninitializedProject(state.snapshot)
+      ? "当前空白项目尚未连接 AI 引擎：请先 1 键连接本机 Codex（免 Key）或填入自有 API Key，再让我从零生成游戏；也可以切到「代码」标签直接编写。"
+      : "尚未连接 AI 引擎：你可以直接拖动下方滑条微调手感，或 1 键连接本机 Codex（免 Key，支持改代码和自动生图）/ 填入自有 API Key。",
     {
       actionLabel: "连接本机 Codex / API Key",
       onAction: () => void openAiSettingsModal("codex-cli"),
@@ -4510,6 +4652,35 @@ function wireEvents(): void {
   });
   dom.inpNewProjName.addEventListener("input", () => {
     state.newProjNameEdited = true;
+  });
+  for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.starterMode === "template" ? "template" : "blank";
+      state.newProjStarterMode = mode;
+      if (!state.newProjNameEdited) {
+        dom.inpNewProjName.value = getDefaultNewProjectName(state.newProjEngineId, mode);
+      }
+      renderNewProjectEngineCards();
+    });
+  }
+  dom.btnBlankStartAi.addEventListener("click", () => {
+    if (!isAiReady()) {
+      void openAiSettingsModal("codex-cli");
+      return;
+    }
+    setComposerMode("execute");
+    dom.composerInput.focus();
+  });
+  dom.btnBlankStartPlan.addEventListener("click", () => {
+    if (!isAiReady()) {
+      void openAiSettingsModal("codex-cli");
+      return;
+    }
+    setComposerMode("plan");
+    dom.composerInput.focus();
+  });
+  dom.btnBlankOpenCode.addEventListener("click", () => {
+    setActiveTab("code");
   });
   dom.radLocManaged.addEventListener("change", () => {
     state.newProjUseCustomDir = false;
@@ -5136,7 +5307,14 @@ async function init(): Promise<void> {
       renderVersionPopover();
       renderStream();
       void refreshStorageUsage();
-      if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
+      if (isBlankUninitializedProject(existing)) {
+        dom.welcomeOverlay.classList.add("hidden");
+        if (existing.project.engineId === "godot-4") {
+          await refreshGodotStatus();
+        }
+        updateStatusChrome();
+        renderGodotUi();
+      } else if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
         dom.welcomeOverlay.classList.add("hidden");
         await refreshGodotStatus();
         updateStatusChrome();

@@ -254,16 +254,33 @@
                 </div>
               </div>
 
+              <div class="godot-stage-banner hidden" id="blank-stage-banner">
+                <div class="godot-stage-card">
+                  <div class="godot-stage-head">
+                    <strong id="blank-stage-title">空白项目已就绪</strong>
+                    <span class="secret-badge" id="blank-stage-badge">Phaser 2D · 空白</span>
+                  </div>
+                  <p id="blank-stage-desc" class="agent-muted">
+                    这是一个纯净的空白项目，没有预设游戏玩法或锁定规则。在左侧直接告诉 AI 你想做什么游戏（推荐先用 Plan 模式规划方案），或切到「代码」页开始编写；首版构建并通过双视口自动试玩后将自动保存为 v1 并呈现在此舞台。
+                  </p>
+                  <div class="welcome-actions">
+                    <button class="primary-btn" id="btn-blank-start-ai" type="button">用 AI 从零生成游戏</button>
+                    <button class="outline-btn" id="btn-blank-start-plan" type="button">Plan 模式先规划</button>
+                    <button class="outline-btn" id="btn-blank-open-code" type="button">打开「代码」查看初始文件</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="welcome-overlay" id="welcome-overlay">
                 <div class="welcome-card">
                   <h2>Press Make · 开始你的游戏</h2>
                   <p>
                     本地优先、零云端算力的多引擎 AI 游戏工作室：支持 Phaser 2D、Three.js 3D 与 Godot 4。
-                    拖动滑条实时调手感，或连接本机 Codex / 自带 API Key 自然语言改玩法，每次更新自动试玩验收并可一键撤销。
+                    可从纯净空白项目零门槛起手，也可先用内置演示模板免 Key 体验调参、自动试玩门禁与一键回退。
                   </p>
                   <div class="welcome-actions">
-                    <button class="primary-btn" id="btn-welcome-start" type="button">立即开玩（免 Key）</button>
-                    <button class="outline-btn" id="btn-welcome-new" type="button">新建项目（2D / 3D / Godot）</button>
+                    <button class="primary-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
+                    <button class="outline-btn" id="btn-welcome-start" type="button">体验演示模板（免 Key）</button>
                     <button class="outline-btn" id="btn-welcome-hub" type="button">全部项目</button>
                     <button class="outline-btn" id="btn-welcome-ai" type="button">连接 AI（Codex / Key）</button>
                     <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
@@ -479,7 +496,7 @@
           <div class="modal-head">
             <div>
               <h3 id="new-proj-modal-title">新建游戏项目</h3>
-              <p class="modal-sub">选择游戏引擎与本地保存位置，即刻开始创作与自动试玩</p>
+              <p class="modal-sub">支持从纯净空白项目零起步，或基于内置演示模板快速体验</p>
             </div>
             <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭">×</button>
           </div>
@@ -487,11 +504,31 @@
           <div class="modal-body">
             <label class="field-label">
               <span>项目名称</span>
-              <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：Sunlit Cove" />
+              <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：My 2D Game" />
             </label>
 
             <div class="field-label">
-              <span>选择游戏引擎与起始模板</span>
+              <span>起始方式</span>
+              <div class="starter-mode-grid" id="new-proj-starter-grid">
+                <button class="engine-card selected" type="button" data-starter-mode="blank">
+                  <div class="engine-card-head">
+                    <span class="engine-card-name">空白项目</span>
+                    <span class="secret-badge">推荐 · 从零开始</span>
+                  </div>
+                  <span class="engine-card-desc">纯净最小引擎骨架，无预设玩法、素材或锁定规则，直接由 AI 或代码从 0 构建</span>
+                </button>
+                <button class="engine-card" type="button" data-starter-mode="template">
+                  <div class="engine-card-head">
+                    <span class="engine-card-name">演示模板</span>
+                    <span class="secret-badge">开箱即玩</span>
+                  </div>
+                  <span class="engine-card-desc">附带可试玩的示例游戏与调参滑条，适合免 Key 体验热调与 A/B 对比</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="field-label">
+              <span>选择游戏引擎</span>
               <div class="engine-card-grid" id="new-proj-engine-grid"></div>
             </div>
 
@@ -515,7 +552,7 @@
           </div>
 
           <div class="modal-foot">
-            <span class="agent-muted" id="new-proj-foot-hint">零依赖内置模板创建后即可立刻开玩</span>
+            <span class="agent-muted" id="new-proj-foot-hint">纯净空白骨架，创建后直接用 AI 对话或代码标签从零开始创作</span>
             <div style="display:flex;gap:8px;">
               <button class="outline-btn" id="btn-cancel-new-proj" type="button">取消</button>
               <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建并开始</button>

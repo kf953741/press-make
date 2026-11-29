@@ -61,7 +61,7 @@ export interface GodotEnvironmentStatus extends EngineEnvironmentStatus {
   selfContained: boolean;
 }
 
-const ALLOWED_SKELETONS = new Set(["lantern-hopper"]);
+const ALLOWED_SKELETONS = new Set(["blank", "lantern-hopper"]);
 const REQUIRED_FILES = [
   "project.godot",
   "src/config.json",
@@ -349,7 +349,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
     };
   }
 
-  playtestProfile(_project: ProjectMeta): PlaytestProfile {
+  playtestProfile(project: ProjectMeta): PlaytestProfile {
     return {
       engineId: this.id,
       viewports: [
@@ -369,7 +369,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       defaultSeed: 42,
-      defaultSceneId: "lantern-main",
+      defaultSceneId: project.skeletonId === "blank" ? "main" : "lantern-main",
     };
   }
 

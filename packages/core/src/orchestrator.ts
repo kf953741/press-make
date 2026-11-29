@@ -1253,8 +1253,13 @@ function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
 }
 
 function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
+  const blankGuidance =
+    project.skeletonId === "blank"
+      ? "This project starts from a clean blank skeleton with no pre-built gameplay yet. Build a complete, responsive, playable game matching the creator's request: update design-constraints.json (keeping lockedRules unchanged unless explicitly authorized), add helpful numeric/boolean tuning sliders to src/config.json, and wire window.__PRESSMAKE__ (deterministic seed, start/restart lifecycle, movement input, and getState()) so Press Make's dual-viewport Playtest gate can verify v1 cleanly."
+      : "";
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
+    blankGuidance,
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Never modify or weaken tests outside the workspace, never alter locked rules in design-constraints.json, and never break restart/state-reset behavior.",

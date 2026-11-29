@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "My 3D Game",
+  "engineId": "three-3d",
+  "coreFantasy": "Blank Three.js 3D project ready for creator-defined gameplay.",
+  "coreLoop": "To be defined by the creator or AI plan.",
+  "keyChoices": [
+    "Creator-defined 3D mechanics and progression"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": ["#0D1117", "#E6EDF3"],
+    "camera": "3D camera defined per game genre",
+    "readabilityHierarchy": [
+      "Primary 3D character, environment & interactive targets"
+    ],
+    "uiSafeZones": "Keep center 3D viewport unobstructed with minimal HUD.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "To be defined",
+    "eventCues": []
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}
