@@ -254,13 +254,21 @@ it("M5: bridges run_tts_gen, LAN preview RPCs, and chat session reset/compact be
     const ttsRes = await bridge.call<{ tts: { voice: string; mediaType: string } }>("generateTtsAsset", {
       ...ids,
       text: "Bridge voice test",
-      voice: "Leda",
+      providerId: "openai",
+      model: "gpt-4o-mini-tts",
+      voice: "coral",
       stylePrompt: "Calm narrator",
       adoptIntoProject: false,
     });
-    expect(ttsRes.tts).toMatchObject({ voice: "Leda", mediaType: "audio/wav" });
+    expect(ttsRes.tts).toMatchObject({ voice: "coral", mediaType: "audio/wav" });
     expect(generateTts).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "Bridge voice test", voice: "Leda", stylePrompt: "Calm narrator" }),
+      expect.objectContaining({
+        text: "Bridge voice test",
+        providerId: "openai",
+        model: "gpt-4o-mini-tts",
+        voice: "coral",
+        stylePrompt: "Calm narrator",
+      }),
       expect.any(AbortSignal),
     );
 

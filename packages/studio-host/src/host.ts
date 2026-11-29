@@ -294,12 +294,12 @@ export interface StudioHostOptions {
   codingSessionFactory?: (
     params: StudioCodingSessionFactoryParams,
   ) => Promise<CodingSession> | CodingSession;
-  /** Pluggable MediaProvider factory for idempotent AI asset generation (e.g., CodexImageProvider). */
+  /** Pluggable MediaProvider factory for idempotent AI image generation. */
   mediaProviderFactory?: (params: { turnToken: string | undefined }) =>
     | Promise<StudioMediaProviderHandle | null>
     | StudioMediaProviderHandle
     | null;
-  /** Pluggable TTS provider factory for Gemini voiceover/dialogue WAV synthesis. */
+  /** Pluggable speech/TTS provider factory for voiceover/dialogue audio synthesis (.wav / .mp3). */
   ttsProviderFactory?: (params: { turnToken: string | undefined }) =>
     | Promise<StudioTtsProvider | null>
     | StudioTtsProvider
@@ -2715,12 +2715,13 @@ export class StudioHost {
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     if (!this.ttsProviderFactory) {
-      throw new Error("未配置语音合成引擎：请在设置中填写 Google Gemini API Key。");
+      throw new Error("未配置语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
     }
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
     const ttsRequest: TtsGenerationRequest = {
       text: req.text,
-      voice: req.voice,
+      ...(req.providerId ? { providerId: req.providerId } : {}),
+      ...(req.voice ? { voice: req.voice } : {}),
       ...(req.stylePrompt ? { stylePrompt: req.stylePrompt } : {}),
       ...(req.model ? { model: req.model } : {}),
       ...(req.speakers?.length ? { speakers: req.speakers } : {}),
@@ -2730,7 +2731,7 @@ export class StudioHost {
       return this.trackMaintenanceOp(ctx, async (abortController) => {
         const provider = await this.ttsProviderFactory!({ turnToken });
         if (!provider) {
-          throw new Error("当前未启用语音合成引擎：请先保存 Google Gemini API Key。");
+          throw new Error("当前未启用语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
         }
         abortController.signal.throwIfAborted();
         const tts = TtsGenerationResultSchema.parse(
@@ -2743,11 +2744,13 @@ export class StudioHost {
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before adopting TTS asset: ${ctx.repairReason ?? "unknown"}`);
     }
-    const outputPath = resolveSafeTtsOutputPath(
+    // Pre-validate requested outputPath BEFORE calling any external speech provider
+    resolveSafeTtsOutputPath(
       req.outputPath,
       req.slotId,
       req.text,
       req.voice ?? "speech",
+      "audio/wav",
     );
 
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
@@ -2768,23 +2771,37 @@ export class StudioHost {
 
       const provider = await this.ttsProviderFactory!({ turnToken });
       if (!provider) {
-        throw new Error("当前未启用语音合成引擎：请先保存 Google Gemini API Key。");
+        throw new Error("当前未启用语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
       }
       abortController.signal.throwIfAborted();
       const tts = TtsGenerationResultSchema.parse(
         await provider.generateTts(ttsRequest, abortController.signal),
       );
-      const wavBytes = Buffer.from(tts.bytesBase64, "base64");
-      if (wavBytes.byteLength < 44 || wavBytes.byteLength > 32 * 1024 * 1024 || !hasWavChunks(wavBytes)) {
-        throw new Error("TTS provider returned invalid or oversized WAV audio payload");
+      const audioBytes = Buffer.from(tts.bytesBase64, "base64");
+      const validAudio =
+        tts.mediaType === "audio/mpeg"
+          ? audioBytes.byteLength >= 4 && audioBytes.byteLength <= 32 * 1024 * 1024 && hasMp3Header(audioBytes)
+          : audioBytes.byteLength >= 44 && audioBytes.byteLength <= 32 * 1024 * 1024 && hasWavChunks(audioBytes);
+      if (!validAudio) {
+        throw new Error(
+          `TTS provider returned invalid or oversized ${tts.mediaType === "audio/mpeg" ? "MP3" : "WAV"} audio payload`,
+        );
       }
+
+      const outputPath = resolveSafeTtsOutputPath(
+        req.outputPath,
+        req.slotId,
+        req.text,
+        req.voice ?? tts.voice ?? "speech",
+        tts.mediaType,
+      );
 
       const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
       const preservedSnap =
         (sync && sync.previewRev !== null
           ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
           : null) ?? makeInitialEmptySessionSnapshot();
-      const wavHash = sha256Hex(wavBytes);
+      const audioHash = sha256Hex(audioBytes);
       const summary = `合成语音素材 ${outputPath} (${tts.voice}, ${tts.durationSec.toFixed(1)}s)`;
 
       const ttsAdoptSession: CodingSession = {
@@ -2792,7 +2809,7 @@ export class StudioHost {
         async run(runReq, onEvent) {
           const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
           abortController.signal.throwIfAborted();
-          await ops.writeBytes(outputPath, wavBytes, { maxFileBytes: 32 * 1024 * 1024 });
+          await ops.writeBytes(outputPath, audioBytes, { maxFileBytes: 32 * 1024 * 1024 });
 
           if (req.slotId) {
             let manifestExists = true;
@@ -2817,7 +2834,7 @@ export class StudioHost {
                 nextSlots[idx] = {
                   ...prev,
                   adoptedPath: outputPath,
-                  adoptedHash: wavHash,
+                  adoptedHash: audioHash,
                   provenance: {
                     source: "generated",
                     license: "ai-generated",
@@ -2839,8 +2856,8 @@ export class StudioHost {
             attemptId: runReq.attemptId,
             assetId: req.slotId ?? path.posix.basename(outputPath),
             filename: outputPath,
-            mediaType: "audio/wav",
-            source: "gemini-tts",
+            mediaType: tts.mediaType,
+            source: tts.provider === "google" || tts.provider === "gemini-tts" ? "gemini-tts" : "ai-speech",
             prompt: req.text.slice(0, 240),
             timestamp: new Date().toISOString(),
           });
@@ -2917,7 +2934,7 @@ export class StudioHost {
       throw new Error(`Project needs repair before generating asset: ${ctx.repairReason ?? "unknown"}`);
     }
     if (!this.mediaProviderFactory) {
-      throw new Error("未配置生图引擎：请在设置中填写 Google Gemini API Key 或启用本机 Codex 生图，即可一键生成游戏贴图。");
+      throw new Error("未配置生图引擎：请先在「设置 → 服务商」连接支持图片能力的服务商，即可一键生成游戏贴图。");
     }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
@@ -2930,7 +2947,7 @@ export class StudioHost {
       const { signal } = abortController;
       const handle = await this.mediaProviderFactory!({ turnToken });
       if (!handle) {
-        throw new Error("当前未启用生图引擎：请先在设置中保存 Google Gemini API Key 或启用本机 Codex 生图。");
+        throw new Error("当前未启用生图引擎：请先在「设置 → 服务商」连接支持图片能力的服务商。");
       }
       signal.throwIfAborted();
 
@@ -2943,6 +2960,8 @@ export class StudioHost {
           projectId: ctx.project.projectId,
           slotId: req.slotId,
           prompt: req.prompt,
+          ...(req.providerId ? { providerId: req.providerId } : {}),
+          ...(req.modelId ? { modelId: req.modelId } : {}),
           useCurrentSlotAsReference: req.useCurrentSlotAsReference,
           explicitRefHash,
         }),
@@ -3089,6 +3108,8 @@ export class StudioHost {
           request: {
             slotId: req.slotId,
             prompt: req.prompt,
+            ...(req.providerId ? { providerId: req.providerId } : {}),
+            ...(req.modelId ? { modelId: req.modelId } : {}),
             aspectRatio: "1:1",
             transparentBackground: true,
             references,
@@ -3520,16 +3541,23 @@ function resolveSafeTtsOutputPath(
   slotId: string | undefined,
   text: string,
   voice: string,
+  mediaType: "audio/wav" | "audio/mpeg" = "audio/wav",
 ): string {
+  const expectedExt = mediaType === "audio/mpeg" ? ".mp3" : ".wav";
   if (requestedPath && requestedPath.trim()) {
     const cleaned = requestedPath.trim();
     assertSafeRelativePosixPath(cleaned);
     const lower = cleaned.toLowerCase();
-    if (!lower.endsWith(".wav")) {
-      throw new Error(`TTS outputPath must end with .wav (got "${cleaned}")`);
+    if (!lower.endsWith(".wav") && !lower.endsWith(".mp3")) {
+      throw new Error(`TTS outputPath must end with .wav or .mp3 (got "${cleaned}")`);
     }
     if (lower.startsWith(".pressmake/") || lower === ".pressmake" || lower.startsWith("node_modules/")) {
       throw new Error(`TTS outputPath targets a protected directory: "${cleaned}"`);
+    }
+    if (!lower.endsWith(expectedExt)) {
+      const normalized = cleaned.replace(/\.(?:wav|mp3)$/i, expectedExt);
+      assertSafeRelativePosixPath(normalized);
+      return normalized;
     }
     return cleaned;
   }
@@ -3539,7 +3567,7 @@ function resolveSafeTtsOutputPath(
     .replace(/^-+|-+$/g, "")
     .slice(0, 36);
   const slug = rawBase || `${voice.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "voice"}-${Date.now().toString(36)}`;
-  const candidate = `assets/audio/tts-${slug}.wav`;
+  const candidate = `assets/audio/tts-${slug}${expectedExt}`;
   assertSafeRelativePosixPath(candidate);
   return candidate;
 }

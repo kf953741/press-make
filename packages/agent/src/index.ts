@@ -1,4 +1,6 @@
 export * from "./byok-presets.js";
+export * from "./provider-registry.js";
+export * from "./media-adapters.js";
 export * from "./redact.js";
 export * from "./tools.js";
 export * from "./media-tools.js";

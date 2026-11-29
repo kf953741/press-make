@@ -1,0 +1,726 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
+import {
+  AiSettingsSchema,
+  GEMINI_TTS_VOICES,
+  OPENAI_SPEECH_VOICES,
+} from "@pressmake/protocol";
+import {
+  BUILTIN_PROVIDER_DEFINITIONS,
+  encodePngRgba,
+  executeUnifiedHostTool,
+  generateImageViaProtocol,
+  generateImageWithOpenAiCompat,
+  generateImageWithOpenRouterChat,
+  generateSpeechViaProtocol,
+  generateSpeechWithOpenAiCompat,
+  isLoopbackBaseUrl,
+  resolveMediaCapabilitiesStatus,
+  validateCustomProviders,
+  wrapPcm16LeToWav,
+} from "./index.js";
+
+function makeTinyPng(): Buffer {
+  return encodePngRgba({
+    width: 4,
+    height: 4,
+    rgba: new Uint8Array(4 * 4 * 4).fill(180),
+  });
+}
+
+function makeFakeJpeg(): Buffer {
+  // Minimal JPEG magic bytes (FF D8 FF E0 ...) >= 12 bytes
+  return Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9,
+  ]);
+}
+
+function makeFakeMp3(payloadBytes = 3200): Buffer {
+  // Valid ID3v2.3 header (10 bytes, size=0) + MPEG1 Layer3 128kbps 44.1kHz frame sync (FF FB 90 00)
+  const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const frameHeader = Buffer.from([0xff, 0xfb, 0x90, 0x00]);
+  const body = Buffer.alloc(payloadBytes, 0xaa);
+  return Buffer.concat([id3, frameHeader, body]);
+}
+
+describe("Provider Registry (provider-registry.ts)", () => {
+  it("detects loopback URLs accurately and rejects spoofed remote hosts", () => {
+    expect(isLoopbackBaseUrl("http://127.0.0.1:8188/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("http://localhost:11434/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("http://[::1]:8000/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("http://kokoro.localhost:8880/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("https://127.0.0.2:9000/v1")).toBe(true);
+
+    expect(isLoopbackBaseUrl("https://api.openai.com/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("http://localhost.evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("http://127.0.0.1.evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("ftp://127.0.0.1/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("")).toBe(false);
+    expect(isLoopbackBaseUrl(undefined)).toBe(false);
+  });
+
+  it("exposes all 8 built-in provider definitions and validates custom provider IDs", () => {
+    const ids = BUILTIN_PROVIDER_DEFINITIONS.map((d) => d.id);
+    expect(ids).toEqual([
+      "openai",
+      "google",
+      "anthropic",
+      "deepseek",
+      "openrouter",
+      "codex-cli",
+      "claude-code",
+      "pressmake-procedural",
+    ]);
+
+    expect(() =>
+      validateCustomProviders([
+        {
+          id: "openai",
+          displayName: "Duplicate OpenAI",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:8000/v1",
+          capabilities: ["llm"],
+          llmProtocol: "openai-completions",
+          llmModels: ["m1"],
+          imageModels: [],
+          speechModels: [],
+        },
+      ]),
+    ).toThrow(/冲突/);
+
+    expect(() =>
+      validateCustomProviders([
+        {
+          id: "local-gw",
+          displayName: "GW 1",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:8000/v1",
+          capabilities: ["llm"],
+          llmProtocol: "openai-completions",
+          llmModels: ["m1"],
+          imageModels: [],
+          speechModels: [],
+        },
+        {
+          id: "local-gw",
+          displayName: "GW 2",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:8001/v1",
+          capabilities: ["image"],
+          llmProtocol: "openai-completions",
+          imageProtocol: "openai-images",
+          llmModels: [],
+          imageModels: ["flux"],
+          speechModels: [],
+        },
+      ]),
+    ).toThrow(/重复/);
+  });
+
+  it("resolves capabilities, voice lists, enable/disable toggles, keyless loopback custom providers, and legacy migration", () => {
+    // 1. Clean empty settings -> procedural audio always ready, image/speech unavailable
+    const empty = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({}),
+      configuredProviders: [],
+    });
+    expect(empty.imageAvailable).toBe(false);
+    expect(empty.speechAvailable).toBe(false);
+    expect(empty.sfxAvailable).toBe(true);
+    expect(empty.musicAvailable).toBe(true);
+    expect(empty.videoAvailable).toBe(false);
+    expect(empty.model3dAvailable).toBe(false);
+    expect(empty.resolvedDefaults.sfx?.providerId).toBe("pressmake-procedural");
+    expect(empty.resolvedDefaults.music?.providerId).toBe("pressmake-procedural");
+    expect(empty.activeImageProvider).toBe("none");
+
+    // 2. OpenAI connected -> populates OpenAI image + speech models with OPENAI_SPEECH_VOICES
+    const withOpenAi = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        providers: {
+          openai: {
+            imageModels: ["gpt-image-2-custom"],
+            speechModels: ["gpt-4o-mini-tts-hq"],
+            defaultSpeechVoice: "nova",
+          },
+        },
+      }),
+      configuredProviders: ["openai"],
+    });
+    expect(withOpenAi.imageAvailable).toBe(true);
+    expect(withOpenAi.speechAvailable).toBe(true);
+    expect(withOpenAi.activeImageProvider).toBe("openai");
+    expect(withOpenAi.availableModels.image.map((m) => m.modelId)).toEqual([
+      "gpt-image-1",
+      "gpt-image-1-mini",
+      "dall-e-3",
+      "gpt-image-2-custom",
+    ]);
+    expect(withOpenAi.availableModels.speech.map((m) => m.modelId)).toEqual([
+      "gpt-4o-mini-tts",
+      "tts-1",
+      "tts-1-hd",
+      "gpt-4o-mini-tts-hq",
+    ]);
+    expect(withOpenAi.resolvedDefaults.speech?.voices?.map((v) => v.id)).toEqual(
+      OPENAI_SPEECH_VOICES.map((v) => v.id),
+    );
+    expect(withOpenAi.resolvedDefaults.speech?.supportsFreeformVoice).toBe(true);
+
+    // 3. Disabling OpenAI falls back cleanly to Google Gemini (with GEMINI_TTS_VOICES)
+    const disabledOpenAi = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        providers: { openai: { enabled: false } },
+      }),
+      configuredProviders: ["openai", "google"],
+    });
+    expect(disabledOpenAi.resolvedDefaults.image?.providerId).toBe("google");
+    expect(disabledOpenAi.resolvedDefaults.speech?.providerId).toBe("google");
+    expect(disabledOpenAi.resolvedDefaults.speech?.voices?.map((v) => v.id)).toEqual(
+      GEMINI_TTS_VOICES.map((v) => v.id),
+    );
+    expect(disabledOpenAi.availableModels.image.some((m) => m.providerId === "openai")).toBe(false);
+
+    // 4. Keyless localhost custom provider + remote custom provider requiring secret
+    const withCustom = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        customProviders: [
+          {
+            id: "local-kokoro",
+            displayName: "Local Comfy & Kokoro",
+            enabled: true,
+            baseUrl: "http://127.0.0.1:8880/v1",
+            capabilities: ["llm", "image", "speech"],
+            llmProtocol: "openai-completions",
+            imageProtocol: "openai-images",
+            speechProtocol: "openai-speech",
+            llmModels: ["qwen2.5-coder"],
+            imageModels: ["flux-dev"],
+            speechModels: ["kokoro-v1"],
+            defaultSpeechVoice: "af_bella",
+          },
+          {
+            id: "remote-gw",
+            displayName: "Remote Gateway",
+            enabled: true,
+            baseUrl: "https://gateway.example.com/v1",
+            capabilities: ["image"],
+            llmProtocol: "openai-completions",
+            imageProtocol: "openai-images",
+            llmModels: [],
+            imageModels: ["sdxl"],
+            speechModels: [],
+          },
+        ],
+      }),
+      configuredProviders: [],
+    });
+    const localEntry = withCustom.providers.find((p) => p.id === "local-kokoro");
+    const remoteEntry = withCustom.providers.find((p) => p.id === "remote-gw");
+    expect(localEntry?.connected).toBe(true);
+    expect(localEntry?.requiresSecret).toBe(false);
+    expect(remoteEntry?.connected).toBe(false);
+    expect(remoteEntry?.requiresSecret).toBe(true);
+    expect(withCustom.resolvedDefaults.image).toMatchObject({
+      providerId: "local-kokoro",
+      modelId: "flux-dev",
+    });
+    expect(withCustom.resolvedDefaults.speech).toMatchObject({
+      providerId: "local-kokoro",
+      modelId: "kokoro-v1",
+      supportsFreeformVoice: true,
+    });
+
+    // 5. Legacy settings.media migration when mediaDefaults is unset
+    const legacyCodex = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        codex: { enabled: true, imageGenerationEnabled: true },
+        media: {
+          imageProvider: "codex",
+          geminiImageModel: "gemini-3.1-flash-image-preview",
+          geminiTtsModel: "gemini-3.1-flash-tts-preview",
+          geminiTtsVoice: "Leda",
+        },
+      }),
+      configuredProviders: ["google"],
+    });
+    expect(legacyCodex.resolvedDefaults.image).toMatchObject({
+      providerId: "codex-cli",
+      modelId: "codex-image",
+    });
+    expect(legacyCodex.activeImageProvider).toBe("codex");
+
+    const legacyGemini = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        codex: { enabled: true, imageGenerationEnabled: true },
+        media: {
+          imageProvider: "gemini",
+          geminiImageModel: "gemini-3.1-flash-image-preview",
+          geminiTtsModel: "gemini-2.5-flash-preview-tts",
+          geminiTtsVoice: "Leda",
+        },
+      }),
+      configuredProviders: ["openai", "google"],
+    });
+    expect(legacyGemini.resolvedDefaults.image).toMatchObject({
+      providerId: "google",
+      modelId: "gemini-3.1-flash-image-preview",
+    });
+    expect(legacyGemini.activeImageProvider).toBe("gemini");
+  });
+});
+
+describe("Protocol Media Adapters (media-adapters.ts)", () => {
+  it("generates images via OpenAI-compat /images/generations (b64_json, size mapping, transparent background, keyless loopback, URL download & redaction)", async () => {
+    const png = makeTinyPng();
+    const jpeg = makeFakeJpeg();
+    const secret = "sk-openai-media-secret-999999999";
+
+    const seenRequests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.endsWith("/images/generations")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenRequests.push({ url, auth: headers.get("authorization"), body });
+        if (body.model === "dall-e-3") {
+          return new Response(
+            JSON.stringify({ data: [{ url: "https://cdn.example.invalid/generated.jpg" }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ data: [{ b64_json: png.toString("base64") }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://cdn.example.invalid/generated.jpg") {
+        // Must NEVER forward Authorization header when downloading image URL
+        expect(headers.get("authorization")).toBeNull();
+        return new Response(new Uint8Array(jpeg), {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    // 1. gpt-image-1 with 16:9 + transparentBackground -> size 1536x1024 + background="transparent"
+    const res1 = await generateImageWithOpenAiCompat({
+      baseUrl: "https://api.openai.com/v1/",
+      apiKey: secret,
+      providerId: "openai",
+      model: "gpt-image-1",
+      prompt: "pixel art potion bottle",
+      aspectRatio: "16:9",
+      transparentBackground: true,
+      fetchImpl: fetchMock,
+    });
+    expect(res1.mediaType).toBe("image/png");
+    expect(res1.provider).toBe("openai");
+    expect(res1.model).toBe("gpt-image-1");
+    expect(seenRequests[0]).toMatchObject({
+      url: "https://api.openai.com/v1/images/generations",
+      auth: `Bearer ${secret}`,
+      body: {
+        model: "gpt-image-1",
+        size: "1536x1024",
+        background: "transparent",
+      },
+    });
+
+    // 2. dall-e-3 with 9:16 -> size 1024x1536, no background param, bounded URL download -> JPEG sniffed
+    const res2 = await generateImageWithOpenAiCompat({
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: secret,
+      providerId: "openai",
+      model: "dall-e-3",
+      prompt: "tall lighthouse",
+      aspectRatio: "9:16",
+      transparentBackground: true,
+      fetchImpl: fetchMock,
+    });
+    expect(res2.mediaType).toBe("image/jpeg");
+    expect(seenRequests[1]?.body.size).toBe("1024x1536");
+    expect(seenRequests[1]?.body.background).toBeUndefined();
+
+    // 3. Keyless localhost ComfyUI/Flux gateway omits Authorization header
+    const res3 = await generateImageWithOpenAiCompat({
+      baseUrl: "http://127.0.0.1:8188/v1",
+      providerId: "local-comfy",
+      model: "flux-dev",
+      prompt: "isometric grass tile",
+      aspectRatio: "4:3",
+      fetchImpl: fetchMock,
+    });
+    expect(res3.provider).toBe("local-comfy");
+    expect(seenRequests[2]?.auth).toBeNull();
+    expect(seenRequests[2]?.body.size).toBe("1536x1024");
+
+    // 4. Rejects oversized URL download (> 16 MiB)
+    const oversizedFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/images/generations")) {
+        return new Response(
+          JSON.stringify({ data: [{ url: "https://cdn.example.invalid/huge.png" }] }),
+          { status: 200 },
+        );
+      }
+      return new Response(new Uint8Array(10), {
+        status: 200,
+        headers: { "content-length": String(17 * 1024 * 1024) },
+      });
+    });
+    await expect(
+      generateImageWithOpenAiCompat({
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: secret,
+        prompt: "huge",
+        fetchImpl: oversizedFetch,
+      }),
+    ).rejects.toThrow(/exceeds maximum allowed limit/);
+
+    // 5. Redacts API key from HTTP errors
+    const errFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ error: { message: `Invalid token ${secret}` } }), { status: 401 }),
+    );
+    try {
+      await generateImageWithOpenAiCompat({
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: secret,
+        prompt: "secret leak check",
+        fetchImpl: errFetch,
+      });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain(secret);
+      expect(msg).toContain("[REDACTED_SECRET]");
+    }
+  });
+
+  it("generates images via OpenRouter /chat/completions with reference images, extracts from images[] and content[], and redacts keys", async () => {
+    const png = makeTinyPng();
+    const secret = "sk-or-v1-secret-openrouter-7777777";
+    let capturedBody: Record<string, unknown> | undefined;
+
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: "Here is your sprite.",
+                images: [
+                  {
+                    type: "image_url",
+                    image_url: { url: `data:image/png;base64,${png.toString("base64")}` },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const res1 = await generateImageWithOpenRouterChat({
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiKey: secret,
+      providerId: "openrouter",
+      model: "google/gemini-2.5-flash-image-preview",
+      prompt: "cozy fishing boat",
+      aspectRatio: "16:9",
+      referenceImages: [{ dataBase64: png.toString("base64"), mediaType: "image/png" }],
+      fetchImpl: fetchMock,
+    });
+    expect(res1.mediaType).toBe("image/png");
+    expect(res1.provider).toBe("openrouter");
+    expect(capturedBody?.modalities).toEqual(["image", "text"]);
+    expect(capturedBody?.image_config).toEqual({ aspect_ratio: "16:9" });
+    const msgContent = (capturedBody?.messages as Array<{ content: Array<{ type: string }> }>)[0]?.content;
+    expect(msgContent?.map((p) => p.type)).toEqual(["image_url", "text"]);
+
+    // Also handles image returned inside message.content array parts
+    const contentPartFetch = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  { type: "text", text: "Done" },
+                  {
+                    type: "image_url",
+                    image_url: { url: `data:image/png;base64,${png.toString("base64")}` },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    const res2 = await generateImageWithOpenRouterChat({
+      baseUrl: "https://openrouter.ai/api/v1",
+      apiKey: secret,
+      prompt: "treasure chest",
+      fetchImpl: contentPartFetch,
+    });
+    expect(res2.mediaType).toBe("image/png");
+
+    // Redacts key on error
+    const failFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ error: { message: `Denied ${secret}` } }), { status: 403 }),
+    );
+    try {
+      await generateImageWithOpenRouterChat({
+        baseUrl: "https://openrouter.ai/api/v1",
+        apiKey: secret,
+        prompt: "fail",
+        fetchImpl: failFetch,
+      });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain(secret);
+      expect(msg).toContain("[REDACTED_SECRET]");
+    }
+  });
+
+  it("generates speech via OpenAI-compat /audio/speech supporting WAV header parsing, MP3 fallback, keyless loopback, and redaction", async () => {
+    const wav = wrapPcm16LeToWav(Buffer.alloc(48000), 24000, 1); // 1.0s at 24kHz mono 16-bit
+    const mp3 = makeFakeMp3(16000);
+    const secret = "sk-openai-tts-secret-444444444";
+
+    let lastReq: { auth: string | null; body: Record<string, unknown> } | undefined;
+    const wavFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      lastReq = {
+        auth: headers.get("authorization"),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      };
+      return new Response(new Uint8Array(wav), {
+        status: 200,
+        headers: { "content-type": "audio/wav" },
+      });
+    });
+
+    const wavRes = await generateSpeechWithOpenAiCompat({
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: secret,
+      providerId: "openai",
+      model: "gpt-4o-mini-tts",
+      voice: "coral",
+      stylePrompt: "Warm game narrator",
+      text: "Welcome aboard!",
+      fetchImpl: wavFetch,
+    });
+    expect(wavRes.mediaType).toBe("audio/wav");
+    expect(wavRes.sampleRate).toBe(24000);
+    expect(wavRes.durationSec).toBeCloseTo(1.0, 5);
+    expect(wavRes.provider).toBe("openai");
+    expect(wavRes.voice).toBe("coral");
+    expect(lastReq?.auth).toBe(`Bearer ${secret}`);
+    expect(lastReq?.body).toMatchObject({
+      model: "gpt-4o-mini-tts",
+      voice: "coral",
+      response_format: "wav",
+      instructions: "Warm game narrator",
+    });
+
+    // MP3 fallback + keyless localhost gateway
+    const mp3Fetch = vi.fn<typeof fetch>(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBeNull();
+      return new Response(new Uint8Array(mp3), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      });
+    });
+    const mp3Res = await generateSpeechWithOpenAiCompat({
+      baseUrl: "http://127.0.0.1:8880/v1",
+      providerId: "local-kokoro",
+      model: "kokoro-v1",
+      voice: "af_bella",
+      text: "Local voice line",
+      fetchImpl: mp3Fetch,
+    });
+    expect(mp3Res.mediaType).toBe("audio/mpeg");
+    expect(mp3Res.sampleRate).toBe(44100);
+    expect(mp3Res.durationSec).toBeGreaterThan(0.5);
+    expect(mp3Res.provider).toBe("local-kokoro");
+
+    // Redacts key on error
+    const errFetch = vi.fn<typeof fetch>(async () =>
+      new Response(`Unauthorized key ${secret}`, { status: 401 }),
+    );
+    try {
+      await generateSpeechWithOpenAiCompat({
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: secret,
+        text: "fail",
+        fetchImpl: errFetch,
+      });
+      expect.unreachable("should have thrown");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain(secret);
+      expect(msg).toContain("[REDACTED_SECRET]");
+    }
+  });
+
+  it("dispatches all image and speech protocols via generateImageViaProtocol & generateSpeechViaProtocol", async () => {
+    const png = makeTinyPng();
+    const pcm = Buffer.alloc(24000);
+
+    // Codex CLI protocol dispatch
+    const codexMock = vi.fn(async () => ({ bytes: png, mediaType: "image/png" as const }));
+    const codexRes = await generateImageViaProtocol({
+      protocol: "codex-cli",
+      providerId: "codex-cli",
+      prompt: "shield icon",
+      codexImageImpl: codexMock,
+    });
+    expect(codexRes.provider).toBe("codex-cli");
+    expect(codexRes.model).toBe("codex-image");
+    expect(codexMock).toHaveBeenCalledTimes(1);
+
+    // Custom Gemini mirror baseUrl dispatch (both image & speech)
+    let seenMirrorUrl = "";
+    const geminiMirrorFetch = vi.fn<typeof fetch>(async (input, init) => {
+      seenMirrorUrl = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        generationConfig?: { responseModalities?: string[] };
+      };
+      if (body.generationConfig?.responseModalities?.includes("IMAGE")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ inlineData: { mimeType: "image/png", data: png.toString("base64") } }] } },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: pcm.toString("base64") } }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const mirrorImg = await generateImageViaProtocol({
+      protocol: "gemini-image",
+      providerId: "gemini-mirror",
+      baseUrl: "http://127.0.0.1:9001/v1beta",
+      model: "gemini-2.5-flash-image",
+      prompt: "castle",
+      fetchImpl: geminiMirrorFetch,
+    });
+    expect(mirrorImg.provider).toBe("gemini-mirror");
+    expect(seenMirrorUrl).toBe("http://127.0.0.1:9001/v1beta/models/gemini-2.5-flash-image:generateContent");
+
+    const mirrorTts = await generateSpeechViaProtocol({
+      protocol: "gemini-tts",
+      providerId: "gemini-mirror",
+      baseUrl: "http://127.0.0.1:9001/v1beta",
+      model: "gemini-3.1-flash-tts-preview",
+      voice: "Leda",
+      text: "Mirror voice test",
+      fetchImpl: geminiMirrorFetch,
+    });
+    expect(mirrorTts.provider).toBe("gemini-mirror");
+    expect(mirrorTts.mediaType).toBe("audio/wav");
+    expect(mirrorTts.durationSec).toBeCloseTo(0.5, 5);
+  });
+
+  it("supports providerId/modelId overrides and .mp3 audio output in unified host tools", async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pressmake-host-tools-mp3-"));
+    try {
+      const ops = createRestrictedWorkspaceOps(ws);
+      const png = makeTinyPng();
+      const mp3 = makeFakeMp3(2048);
+
+      const generateImage = vi.fn(async (args) => ({
+        bytesBase64: png.toString("base64"),
+        mediaType: "image/png" as const,
+        provider: args.providerId ?? "openai",
+        model: args.modelId ?? "gpt-image-1",
+        costUsd: 0,
+      }));
+      const generateTts = vi.fn(async (args) => ({
+        bytesBase64: mp3.toString("base64"),
+        mediaType: "audio/mpeg" as const,
+        sampleRate: 44100,
+        durationSec: 0.4,
+        provider: args.providerId ?? "local-kokoro",
+        model: args.model ?? "kokoro-v1",
+        voice: args.voice ?? "af_bella",
+        costUsd: 0,
+      }));
+
+      const ctx = { workspaceDir: ws, ops, mode: "execute" as const, callbacks: { generateImage, generateTts } };
+      const imgRes = await executeUnifiedHostTool(ctx, "pressmake_generate_image", {
+        prompt: "hero",
+        outputPath: "assets/hero.png",
+        providerId: "openrouter",
+        modelId: "openai/gpt-5-image-mini",
+      });
+      expect(imgRes.ok).toBe(true);
+      expect(generateImage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerId: "openrouter",
+          modelId: "openai/gpt-5-image-mini",
+        }),
+      );
+
+      const ttsRes = await executeUnifiedHostTool(ctx, "pressmake_generate_tts", {
+        text: "Stage clear!",
+        outputPath: "assets/audio/clear.mp3",
+        providerId: "local-kokoro",
+        modelId: "kokoro-v1",
+        voice: "af_bella",
+      });
+      expect(ttsRes.ok).toBe(true);
+      expect(ttsRes.details).toMatchObject({
+        outputPath: "assets/audio/clear.mp3",
+        mediaType: "audio/mpeg",
+        provider: "local-kokoro",
+        model: "kokoro-v1",
+      });
+      expect(generateTts).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerId: "local-kokoro",
+          model: "kokoro-v1",
+          voice: "af_bella",
+        }),
+      );
+      const written = await readFile(path.join(ws, "assets/audio/clear.mp3"));
+      expect(written.equals(mp3)).toBe(true);
+
+      // Mismatched extension (.wav for audio/mpeg) fails cleanly
+      const mismatch = await executeUnifiedHostTool(ctx, "pressmake_generate_tts", {
+        text: "Mismatch",
+        outputPath: "assets/audio/clear.wav",
+      });
+      expect(mismatch.ok).toBe(false);
+      expect(mismatch.text).toContain(".mp3");
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+  });
+});

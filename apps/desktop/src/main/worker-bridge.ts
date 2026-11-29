@@ -285,6 +285,8 @@ export class StudioWorkerBridge {
             .generateImage(
               {
                 prompt: msg.params.prompt,
+                ...(msg.params.providerId !== undefined ? { providerId: msg.params.providerId } : {}),
+                ...(msg.params.modelId !== undefined ? { modelId: msg.params.modelId } : {}),
                 ...(msg.params.aspectRatio !== undefined ? { aspectRatio: msg.params.aspectRatio } : {}),
                 ...(msg.params.transparentBackground !== undefined
                   ? { transparentBackground: msg.params.transparentBackground }

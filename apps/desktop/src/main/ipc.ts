@@ -46,11 +46,11 @@ import {
   type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
+import { resolveMediaCapabilitiesStatus } from "@pressmake/agent";
 import {
   AiSettingsSchema,
   ByokApiProtocolSchema,
   ByokPresetIdSchema,
-  DEFAULT_MEDIA_GENERATION_SETTINGS,
 } from "@pressmake/protocol";
 import {
   CaptureStageFrameRequestSchema,
@@ -79,7 +79,7 @@ const TestByokRequestSchema = z
   .object({
     presetId: ByokPresetIdSchema.optional(),
     providerId: z.string().min(1).max(64).optional(),
-    modelId: z.string().min(1).max(128).optional(),
+    modelId: z.string().min(1).max(160).optional(),
     baseUrl: z.string().trim().max(512).optional(),
     apiProtocol: ByokApiProtocolSchema.optional(),
   })
@@ -1150,16 +1150,10 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.getMediaCapabilities, () => {
     if (!params.aiRuntime) {
-      return {
-        imageAvailable: false,
-        activeImageProvider: "none" as const,
-        geminiImageReady: false,
-        codexImageReady: false,
-        geminiTtsReady: false,
-        geminiImageModel: DEFAULT_MEDIA_GENERATION_SETTINGS.geminiImageModel,
-        geminiTtsModel: DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel,
-        geminiTtsVoice: DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice,
-      };
+      return resolveMediaCapabilitiesStatus({
+        settings: AiSettingsSchema.parse({}),
+        configuredProviders: [],
+      });
     }
     return params.aiRuntime.getMediaCapabilities();
   });

@@ -11,15 +11,18 @@ import {
   PiCodingSession,
   StreamingSecretRedactor,
   discoverByokModels,
+  generateImageViaProtocol,
   generateImageWithCodex,
-  generateImageWithGemini,
-  generateTtsWithGemini,
+  generateSpeechViaProtocol,
+  isLoopbackBaseUrl,
   probeClaudeCodeStatus,
   probeCodexStatus,
   redactSecrets,
   redactSessionSnapshot,
   resolveByokEndpointConfig,
+  resolveMediaCapabilitiesStatus,
   testByokConnection,
+  validateCustomProviders,
   type ByokConnectionTestResult,
   type ByokModelDiscoveryResult,
   type ByokPresetDefinition,
@@ -33,6 +36,7 @@ import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
   DEFAULT_MEDIA_GENERATION_SETTINGS,
   type AiSettings,
+  type BuiltinProviderOverride,
   type ByokApiProtocol,
   type ByokPresetId,
   type ByokProviderProfile,
@@ -40,13 +44,23 @@ import {
   type CodingRunRequest,
   type CodingRunResult,
   type CodexDiscoveryStatus,
+  type CustomProviderConfig,
   type MediaCapabilitiesStatus,
   type ProjectMeta,
+  type ProviderCatalogEntry,
   type RuntimeEvent,
   type SessionSnapshot,
   type TtsSpeakerSpec,
 } from "@pressmake/protocol";
 import type { SecretStore } from "@pressmake/studio-host/main";
+
+const BUILTIN_BYOK_PRESETS = new Set<string>([
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "openrouter",
+]);
 
 export interface MainAgentTurnRequest {
   project: ProjectMeta;
@@ -55,6 +69,19 @@ export interface MainAgentTurnRequest {
   initialSnapshot?: SessionSnapshot;
   request: Omit<CodingRunRequest, "signal">;
   turnToken?: string;
+}
+
+export interface MainImageGenRequest {
+  prompt: string;
+  providerId?: string;
+  modelId?: string;
+  aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+  transparentBackground?: boolean;
+  referenceImages?: Array<{
+    dataBase64: string;
+    mediaType?: "image/png" | "image/jpeg" | "image/webp";
+  }>;
+  idempotencyKey?: string;
 }
 
 export interface MainImageGenResult {
@@ -84,6 +111,17 @@ export interface MainTtsGenResult {
   model: string;
   voice: string;
   costUsd: number;
+}
+
+interface ResolvedDesktopLlmEndpoint {
+  presetId: ByokPresetId;
+  providerId: string;
+  modelId: string;
+  baseUrl?: string;
+  apiProtocol: ByokApiProtocol;
+  allowBaseUrlOverride: boolean;
+  isCustomProvider: boolean;
+  suggestedModels?: readonly string[];
 }
 
 function redactStructuredStrings<T>(value: T, secrets: readonly string[]): T {
@@ -119,12 +157,38 @@ function redactRuntimeEvent(
   return event;
 }
 
+function normalizeProviderOverrides(
+  raw?: Record<string, BuiltinProviderOverride>,
+): Record<string, BuiltinProviderOverride> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, BuiltinProviderOverride> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || !entry) continue;
+    const baseUrl = entry.baseUrl?.trim() || undefined;
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+      throw new Error(`服务商 "${cleanKey}" 的 Base URL 无效：必须以 http:// 或 https:// 开头。`);
+    }
+    const imageModels = entry.imageModels?.map((m) => m.trim()).filter(Boolean);
+    const speechModels = entry.speechModels?.map((m) => m.trim()).filter(Boolean);
+    const defaultSpeechVoice = entry.defaultSpeechVoice?.trim() || undefined;
+    out[cleanKey] = {
+      ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(imageModels && imageModels.length > 0 ? { imageModels } : {}),
+      ...(speechModels && speechModels.length > 0 ? { speechModels } : {}),
+      ...(defaultSpeechVoice ? { defaultSpeechVoice } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Main-process-only AI runtime supervisor:
  * - Persists non-secret AI settings in `userData/ai-settings.json`
- * - Reads BYOK API keys exclusively from OS `safeStorage` (`SecretStore`) in Main memory;
+ * - Reads provider API keys exclusively from OS `safeStorage` (`SecretStore`) in Main memory;
  *   raw keys NEVER cross into UtilityProcess (`studio-worker`), Renderer, workspace, logs, SQLite, or Codex env!
- * - Strictly binds BYOK presets to their canonical endpoints (custom Base URL ONLY on `custom-openai`)
+ * - Routes LLM, image, and speech capabilities through the unified vendor-agnostic Provider Registry
  * - Pins engine & settings per `turnToken` across all self-repair rounds of a single turn
  * - Redacts every outgoing event, result, snapshot, and thrown error before crossing IPC / MessagePort
  */
@@ -212,6 +276,143 @@ export class DesktopAiRuntime {
     }
   }
 
+  private findCustomProvider(
+    settings: AiSettings,
+    providerId?: string,
+  ): CustomProviderConfig | undefined {
+    const trimmed = providerId?.trim();
+    if (!trimmed) return undefined;
+    return settings.customProviders?.find((p) => p.id === trimmed);
+  }
+
+  private resolveLlmEndpoint(
+    settings: AiSettings,
+    overrides?: {
+      presetId?: ByokPresetId;
+      providerId?: string;
+      modelId?: string;
+      baseUrl?: string;
+      apiProtocol?: ByokApiProtocol;
+    },
+  ): ResolvedDesktopLlmEndpoint {
+    const requestedProviderId = overrides?.providerId?.trim() || undefined;
+    const savedCustom =
+      this.findCustomProvider(settings, requestedProviderId) ??
+      (!overrides?.presetId && !requestedProviderId
+        ? this.findCustomProvider(settings, settings.byok.providerId)
+        : undefined);
+
+    if (savedCustom) {
+      const sameAsSaved = settings.byok.providerId === savedCustom.id;
+      const savedProfile = settings.byok.providerProfiles?.[savedCustom.id];
+      const modelId =
+        overrides?.modelId?.trim() ||
+        (sameAsSaved ? settings.byok.modelId : undefined) ||
+        savedProfile?.modelId ||
+        savedCustom.llmModels[0] ||
+        "default";
+      const baseUrl =
+        overrides?.baseUrl !== undefined
+          ? overrides.baseUrl.trim() || undefined
+          : savedCustom.baseUrl.trim();
+      const apiProtocol = overrides?.apiProtocol ?? savedCustom.llmProtocol;
+      return {
+        presetId: "custom-openai",
+        providerId: savedCustom.id,
+        modelId,
+        ...(baseUrl ? { baseUrl } : {}),
+        apiProtocol,
+        allowBaseUrlOverride: true,
+        isCustomProvider: true,
+        suggestedModels: savedCustom.llmModels,
+      };
+    }
+
+    // Unsaved custom provider being tested/discovered directly from the "+ Add Provider" dialog
+    if (
+      requestedProviderId &&
+      !BUILTIN_BYOK_PRESETS.has(requestedProviderId) &&
+      requestedProviderId !== "custom-openai"
+    ) {
+      const baseUrl = overrides?.baseUrl?.trim() || undefined;
+      return {
+        presetId: "custom-openai",
+        providerId: requestedProviderId,
+        modelId: overrides?.modelId?.trim() || "default",
+        ...(baseUrl ? { baseUrl } : {}),
+        apiProtocol: overrides?.apiProtocol ?? "openai-completions",
+        allowBaseUrlOverride: true,
+        isCustomProvider: true,
+      };
+    }
+
+    const requestedPresetId: ByokPresetId =
+      overrides?.presetId ??
+      (requestedProviderId && BUILTIN_BYOK_PRESETS.has(requestedProviderId)
+        ? (requestedProviderId as ByokPresetId)
+        : requestedProviderId === "custom-openai"
+          ? "custom-openai"
+          : settings.byok.presetId);
+    const samePresetAsSaved =
+      requestedPresetId === settings.byok.presetId &&
+      (requestedPresetId !== "custom-openai" ||
+        !requestedProviderId ||
+        requestedProviderId === settings.byok.providerId);
+    const savedProfile = settings.byok.providerProfiles?.[requestedPresetId];
+    const effectiveModelId =
+      overrides?.modelId ?? (samePresetAsSaved ? settings.byok.modelId : savedProfile?.modelId);
+
+    const builtinProviderOverrideBaseUrl =
+      requestedPresetId !== "custom-openai"
+        ? settings.providers?.[requestedPresetId]?.baseUrl?.trim() || undefined
+        : undefined;
+
+    let effectiveBaseUrl: string | undefined;
+    let allowBaseUrlOverride: boolean;
+    if (requestedPresetId === "custom-openai") {
+      effectiveBaseUrl =
+        overrides?.baseUrl !== undefined
+          ? overrides.baseUrl
+          : samePresetAsSaved
+            ? settings.byok.baseUrl
+            : savedProfile?.baseUrl;
+      allowBaseUrlOverride = true;
+    } else {
+      // Built-in providers ONLY accept their own provider-scoped override (or explicit test override),
+      // NEVER inheriting a stale `byok.baseUrl` from `custom-openai`!
+      effectiveBaseUrl =
+        overrides?.baseUrl !== undefined
+          ? overrides.baseUrl.trim() || undefined
+          : builtinProviderOverrideBaseUrl;
+      allowBaseUrlOverride = Boolean(effectiveBaseUrl);
+    }
+
+    const effectiveProtocol =
+      overrides?.apiProtocol !== undefined
+        ? overrides.apiProtocol
+        : samePresetAsSaved
+          ? settings.byok.apiProtocol
+          : savedProfile?.apiProtocol;
+
+    const resolved = resolveByokEndpointConfig({
+      presetId: requestedPresetId,
+      ...(requestedProviderId ? { providerId: requestedProviderId } : {}),
+      ...(effectiveModelId !== undefined ? { modelId: effectiveModelId } : {}),
+      ...(effectiveBaseUrl !== undefined ? { baseUrl: effectiveBaseUrl } : {}),
+      ...(effectiveProtocol !== undefined ? { apiProtocol: effectiveProtocol } : {}),
+      allowBaseUrlOverride,
+    });
+    return {
+      presetId: resolved.presetId,
+      providerId: resolved.providerId,
+      modelId: resolved.modelId,
+      ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+      apiProtocol: resolved.apiProtocol,
+      allowBaseUrlOverride,
+      isCustomProvider: false,
+    };
+  }
+
   async listByokModels(overrides?: {
     presetId?: ByokPresetId;
     providerId?: string;
@@ -220,27 +421,7 @@ export class DesktopAiRuntime {
     forceRefresh?: boolean;
   }): Promise<ByokModelDiscoveryResult> {
     const settings = await this.getSettings();
-    const requestedPresetId = overrides?.presetId ?? settings.byok.presetId;
-    const samePresetAsSaved = requestedPresetId === settings.byok.presetId;
-    const savedProfile = settings.byok.providerProfiles?.[requestedPresetId];
-    const effectiveBaseUrl =
-      overrides?.baseUrl !== undefined
-        ? overrides.baseUrl
-        : samePresetAsSaved
-          ? settings.byok.baseUrl
-          : savedProfile?.baseUrl;
-    const effectiveProtocol =
-      overrides?.apiProtocol !== undefined
-        ? overrides.apiProtocol
-        : samePresetAsSaved
-          ? settings.byok.apiProtocol
-          : savedProfile?.apiProtocol;
-    const effective = resolveByokEndpointConfig({
-      presetId: requestedPresetId,
-      ...(overrides?.providerId ? { providerId: overrides.providerId } : {}),
-      ...(effectiveBaseUrl !== undefined ? { baseUrl: effectiveBaseUrl } : {}),
-      ...(effectiveProtocol !== undefined ? { apiProtocol: effectiveProtocol } : {}),
-    });
+    const effective = this.resolveLlmEndpoint(settings, overrides);
 
     const apiKey = (await this.secretStore.getSecret(effective.providerId)) ?? "";
     const cacheKey = `${effective.providerId}:${effective.presetId}:${effective.baseUrl ?? ""}:${effective.apiProtocol}:${apiKey ? "key" : "nokey"}`;
@@ -255,7 +436,10 @@ export class DesktopAiRuntime {
       providerId: effective.providerId,
       ...(effective.baseUrl ? { baseUrl: effective.baseUrl } : {}),
       apiProtocol: effective.apiProtocol,
+      allowBaseUrlOverride: effective.allowBaseUrlOverride,
+      ...(effective.suggestedModels?.length ? { suggestedModels: effective.suggestedModels } : {}),
       ...(apiKey ? { apiKey } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
     });
     const result: ByokModelDiscoveryResult = {
       ...raw,
@@ -275,18 +459,30 @@ export class DesktopAiRuntime {
     parsed: AiSettings,
     existingProfiles?: Record<string, ByokProviderProfile>,
   ): AiSettings {
-    const resolved = resolveByokEndpointConfig({
-      presetId: parsed.byok.presetId,
-      providerId: parsed.byok.providerId,
-      modelId: parsed.byok.modelId,
-      ...(parsed.byok.baseUrl ? { baseUrl: parsed.byok.baseUrl } : {}),
-      ...(parsed.byok.apiProtocol ? { apiProtocol: parsed.byok.apiProtocol } : {}),
-    });
+    const customProviders = parsed.customProviders ?? [];
+    const customProviderIds = new Set(customProviders.map((p) => p.id));
+    const matchedCustom = customProviders.find((p) => p.id === parsed.byok.providerId);
+
+    const resolved = matchedCustom
+      ? {
+          presetId: "custom-openai" as ByokPresetId,
+          providerId: matchedCustom.id,
+          modelId: parsed.byok.modelId?.trim() || matchedCustom.llmModels[0] || "default",
+          baseUrl: parsed.byok.baseUrl?.trim() || matchedCustom.baseUrl.trim(),
+          apiProtocol: parsed.byok.apiProtocol ?? matchedCustom.llmProtocol,
+        }
+      : resolveByokEndpointConfig({
+          presetId: parsed.byok.presetId,
+          providerId: parsed.byok.providerId,
+          modelId: parsed.byok.modelId,
+          ...(parsed.byok.baseUrl ? { baseUrl: parsed.byok.baseUrl } : {}),
+          ...(parsed.byok.apiProtocol ? { apiProtocol: parsed.byok.apiProtocol } : {}),
+        });
 
     const mergedProfiles: Record<string, ByokProviderProfile> = {};
     const mergeProfileEntry = (key: string, profile: ByokProviderProfile | undefined) => {
       if (!profile) return;
-      const isCustom = key === "custom-openai";
+      const isCustom = key === "custom-openai" || customProviderIds.has(key);
       const cleanBaseUrl = isCustom && profile.baseUrl?.trim() ? profile.baseUrl.trim() : undefined;
       mergedProfiles[key] = {
         ...(profile.modelId?.trim() ? { modelId: profile.modelId.trim() } : {}),
@@ -307,12 +503,15 @@ export class DesktopAiRuntime {
       }
     }
 
-    mergedProfiles[resolved.presetId] = {
+    const activeProfileKey = matchedCustom ? matchedCustom.id : resolved.presetId;
+    mergedProfiles[activeProfileKey] = {
       modelId: resolved.modelId,
       ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
       apiProtocol: resolved.apiProtocol,
       ...(parsed.byok.thinkingLevel ? { thinkingLevel: parsed.byok.thinkingLevel } : {}),
     };
+
+    const normalizedProviders = normalizeProviderOverrides(parsed.providers);
 
     return {
       ...parsed,
@@ -329,6 +528,9 @@ export class DesktopAiRuntime {
         ...DEFAULT_CLAUDE_CODE_SETTINGS,
         ...(parsed.claudeCode ?? {}),
       },
+      ...(normalizedProviders ? { providers: normalizedProviders } : {}),
+      ...(parsed.customProviders !== undefined ? { customProviders: parsed.customProviders } : {}),
+      ...(parsed.mediaDefaults !== undefined ? { mediaDefaults: parsed.mediaDefaults } : {}),
       media: {
         ...DEFAULT_MEDIA_GENERATION_SETTINGS,
         ...(parsed.media ?? {}),
@@ -342,7 +544,7 @@ export class DesktopAiRuntime {
     modelId: string,
   ): { contextWindow?: number; maxTokens?: number; reasoning?: boolean; supportsImages?: boolean } | undefined {
     for (const entry of this.byokModelsCache.values()) {
-      if (entry.result.presetId !== presetId && entry.result.providerId !== providerId) continue;
+      if (entry.result.providerId !== providerId && entry.result.presetId !== presetId) continue;
       const found = entry.result.models.find((m) => m.id === modelId);
       if (found) {
         return {
@@ -378,12 +580,27 @@ export class DesktopAiRuntime {
       Object.hasOwn(rawObj, "claudeCode") && rawObj.claudeCode && typeof rawObj.claudeCode === "object";
     const hasMedia =
       Object.hasOwn(rawObj, "media") && rawObj.media && typeof rawObj.media === "object";
+    const hasProviders = Object.hasOwn(rawObj, "providers");
+    const hasCustomProviders = Object.hasOwn(rawObj, "customProviders");
+    const hasMediaDefaults = Object.hasOwn(rawObj, "mediaDefaults");
 
     const parsedInput = AiSettingsSchema.parse(raw ?? {});
+    if (hasCustomProviders) {
+      validateCustomProviders(parsedInput.customProviders);
+    }
+    if (hasProviders) {
+      normalizeProviderOverrides(parsedInput.providers);
+    }
 
     const write = this.settingsWrites.then(async () => {
       const saved = await this.getSettings();
       const existingProfiles = saved.byok.providerProfiles ?? {};
+      const nextCustomProviders = hasCustomProviders
+        ? (parsedInput.customProviders ?? [])
+        : saved.customProviders;
+      if (nextCustomProviders) {
+        validateCustomProviders(nextCustomProviders);
+      }
 
       // Merge BYOK carefully so switching presets or updating another tab NEVER overwrites saved providerProfiles!
       let effectiveByok = parsedInput.byok;
@@ -391,34 +608,68 @@ export class DesktopAiRuntime {
         effectiveByok = saved.byok;
       } else {
         const rawByok = rawObj.byok as Record<string, unknown>;
-        const targetPreset = parsedInput.byok.presetId;
-        const switchingPreset = targetPreset !== saved.byok.presetId;
+        const rawProviderId =
+          typeof rawByok.providerId === "string" && rawByok.providerId.trim().length > 0
+            ? rawByok.providerId.trim()
+            : undefined;
+        const matchedCustom = rawProviderId
+          ? nextCustomProviders?.find((p) => p.id === rawProviderId)
+          : undefined;
+
+        const targetPreset: ByokPresetId = matchedCustom ? "custom-openai" : parsedInput.byok.presetId;
+        const targetProfileKey = matchedCustom ? matchedCustom.id : targetPreset;
+        const switchingPreset =
+          targetPreset !== saved.byok.presetId ||
+          (matchedCustom !== undefined && matchedCustom.id !== saved.byok.providerId);
         const incomingProfiles = parsedInput.byok.providerProfiles ?? {};
-        const targetSavedProfile = incomingProfiles[targetPreset] ?? existingProfiles[targetPreset];
+        const targetSavedProfile =
+          incomingProfiles[targetProfileKey] ?? existingProfiles[targetProfileKey];
         const explicitModel =
           typeof rawByok.modelId === "string" && rawByok.modelId.trim().length > 0;
         const explicitBaseUrl = Object.hasOwn(rawByok, "baseUrl");
         const explicitProtocol = Object.hasOwn(rawByok, "apiProtocol");
         const explicitThinking = Object.hasOwn(rawByok, "thinkingLevel");
         const inheritOptionalFromProfile = switchingPreset || !explicitModel;
-        effectiveByok = {
-          ...parsedInput.byok,
-          ...(!explicitModel && targetSavedProfile?.modelId
-            ? { modelId: targetSavedProfile.modelId }
-            : {}),
-          ...(!explicitBaseUrl &&
-          inheritOptionalFromProfile &&
-          targetPreset === "custom-openai" &&
-          targetSavedProfile?.baseUrl
-            ? { baseUrl: targetSavedProfile.baseUrl }
-            : {}),
-          ...(!explicitProtocol && inheritOptionalFromProfile && targetSavedProfile?.apiProtocol
-            ? { apiProtocol: targetSavedProfile.apiProtocol }
-            : {}),
-          ...(!explicitThinking && inheritOptionalFromProfile && targetSavedProfile?.thinkingLevel
-            ? { thinkingLevel: targetSavedProfile.thinkingLevel }
-            : {}),
-        };
+
+        if (matchedCustom) {
+          effectiveByok = {
+            ...parsedInput.byok,
+            presetId: "custom-openai",
+            providerId: matchedCustom.id,
+            modelId:
+              explicitModel
+                ? parsedInput.byok.modelId
+                : (targetSavedProfile?.modelId ?? matchedCustom.llmModels[0] ?? parsedInput.byok.modelId),
+            baseUrl: explicitBaseUrl
+              ? parsedInput.byok.baseUrl
+              : (targetSavedProfile?.baseUrl ?? matchedCustom.baseUrl),
+            apiProtocol: explicitProtocol
+              ? parsedInput.byok.apiProtocol
+              : (targetSavedProfile?.apiProtocol ?? matchedCustom.llmProtocol),
+            ...(!explicitThinking && inheritOptionalFromProfile && targetSavedProfile?.thinkingLevel
+              ? { thinkingLevel: targetSavedProfile.thinkingLevel }
+              : {}),
+          };
+        } else {
+          effectiveByok = {
+            ...parsedInput.byok,
+            ...(!explicitModel && targetSavedProfile?.modelId
+              ? { modelId: targetSavedProfile.modelId }
+              : {}),
+            ...(!explicitBaseUrl &&
+            inheritOptionalFromProfile &&
+            targetPreset === "custom-openai" &&
+            targetSavedProfile?.baseUrl
+              ? { baseUrl: targetSavedProfile.baseUrl }
+              : {}),
+            ...(!explicitProtocol && inheritOptionalFromProfile && targetSavedProfile?.apiProtocol
+              ? { apiProtocol: targetSavedProfile.apiProtocol }
+              : {}),
+            ...(!explicitThinking && inheritOptionalFromProfile && targetSavedProfile?.thinkingLevel
+              ? { thinkingLevel: targetSavedProfile.thinkingLevel }
+              : {}),
+          };
+        }
       }
 
       const projectPermissions = { ...saved.codex.projectPermissions };
@@ -431,6 +682,9 @@ export class DesktopAiRuntime {
         });
       }
 
+      const nextProviders = hasProviders ? parsedInput.providers : saved.providers;
+      const nextMediaDefaults = hasMediaDefaults ? parsedInput.mediaDefaults : saved.mediaDefaults;
+
       const mergedRaw: AiSettings = {
         ...parsedInput,
         byok: effectiveByok,
@@ -438,6 +692,9 @@ export class DesktopAiRuntime {
         claudeCode: hasClaudeCode
           ? { ...DEFAULT_CLAUDE_CODE_SETTINGS, ...(parsedInput.claudeCode ?? {}) }
           : (saved.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS }),
+        ...(nextProviders !== undefined ? { providers: nextProviders } : {}),
+        ...(nextCustomProviders !== undefined ? { customProviders: nextCustomProviders } : {}),
+        ...(nextMediaDefaults !== undefined ? { mediaDefaults: nextMediaDefaults } : {}),
         media: hasMedia
           ? { ...DEFAULT_MEDIA_GENERATION_SETTINGS, ...(parsedInput.media ?? {}) }
           : (saved.media ?? { ...DEFAULT_MEDIA_GENERATION_SETTINGS }),
@@ -455,6 +712,9 @@ export class DesktopAiRuntime {
       this.cachedSettings = next;
       this.cachedCodexStatus = null;
       this.cachedClaudeCodeStatus = null;
+      if (hasProviders || hasCustomProviders) {
+        this.byokModelsCache.clear();
+      }
       await this.codexPool.retireAll();
       return next;
     });
@@ -496,34 +756,11 @@ export class DesktopAiRuntime {
     apiProtocol?: ByokApiProtocol;
   }): Promise<ByokConnectionTestResult> {
     const settings = await this.getSettings();
-    const requestedPresetId = overrides?.presetId ?? settings.byok.presetId;
-    const samePresetAsSaved = requestedPresetId === settings.byok.presetId;
-    const savedProfile = settings.byok.providerProfiles?.[requestedPresetId];
-    const effectiveModelId =
-      overrides?.modelId ?? (samePresetAsSaved ? settings.byok.modelId : savedProfile?.modelId);
-    const effectiveBaseUrl =
-      overrides?.baseUrl !== undefined
-        ? overrides.baseUrl
-        : samePresetAsSaved
-          ? settings.byok.baseUrl
-          : savedProfile?.baseUrl;
-    const effectiveProtocol =
-      overrides?.apiProtocol !== undefined
-        ? overrides.apiProtocol
-        : samePresetAsSaved
-          ? settings.byok.apiProtocol
-          : savedProfile?.apiProtocol;
-    // NEVER inherit saved custom baseUrl/apiProtocol when switching presets!
-    const effective = resolveByokEndpointConfig({
-      presetId: requestedPresetId,
-      ...(overrides?.providerId ? { providerId: overrides.providerId } : {}),
-      ...(effectiveModelId !== undefined ? { modelId: effectiveModelId } : {}),
-      ...(effectiveBaseUrl !== undefined ? { baseUrl: effectiveBaseUrl } : {}),
-      ...(effectiveProtocol !== undefined ? { apiProtocol: effectiveProtocol } : {}),
-    });
+    const effective = this.resolveLlmEndpoint(settings, overrides);
 
-    const apiKey = await this.secretStore.getSecret(effective.providerId);
-    if (!apiKey) {
+    const apiKey = (await this.secretStore.getSecret(effective.providerId))?.trim() || "";
+    const keylessAllowed = Boolean(effective.baseUrl && isLoopbackBaseUrl(effective.baseUrl));
+    if (!apiKey && !keylessAllowed) {
       return {
         ok: false,
         latencyMs: 0,
@@ -535,12 +772,13 @@ export class DesktopAiRuntime {
 
     const secrets = await this.collectAllStoredSecrets(apiKey);
     const res = await testByokConnection({
-      presetId: effective.presetId,
+      ...(effective.isCustomProvider ? {} : { presetId: effective.presetId }),
       providerId: effective.providerId,
       modelId: effective.modelId,
-      apiKey,
+      ...(apiKey ? { apiKey } : {}),
       ...(effective.baseUrl ? { baseUrl: effective.baseUrl } : {}),
       apiProtocol: effective.apiProtocol,
+      allowBaseUrlOverride: effective.allowBaseUrlOverride,
     });
     return {
       ...res,
@@ -571,23 +809,18 @@ export class DesktopAiRuntime {
     }
 
     const allSecrets = await this.collectAllStoredSecrets();
-    let byokEffective: ReturnType<typeof resolveByokEndpointConfig> | null = null;
-    let byokApiKey: string | null = null;
+    let byokEffective: ResolvedDesktopLlmEndpoint | null = null;
+    let byokApiKey = "";
     if (settings.activeEngine === "pi-byok") {
-      byokEffective = resolveByokEndpointConfig({
-        presetId: settings.byok.presetId,
-        providerId: settings.byok.providerId,
-        modelId: settings.byok.modelId,
-        ...(settings.byok.baseUrl ? { baseUrl: settings.byok.baseUrl } : {}),
-        ...(settings.byok.apiProtocol ? { apiProtocol: settings.byok.apiProtocol } : {}),
-      });
-      byokApiKey = await this.secretStore.getSecret(byokEffective.providerId);
-      if (!byokApiKey) {
+      byokEffective = this.resolveLlmEndpoint(settings);
+      byokApiKey = (await this.secretStore.getSecret(byokEffective.providerId))?.trim() || "";
+      const keylessAllowed = Boolean(byokEffective.baseUrl && isLoopbackBaseUrl(byokEffective.baseUrl));
+      if (!byokApiKey && !keylessAllowed) {
         throw new Error(
-          `尚未配置 "${byokEffective.providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex / Claude Code」。`,
+          `尚未配置 "${byokEffective.providerId}" 的 API Key：请打开「设置 → 服务商」填入 Key，或切换到本机 Codex / Claude Code / 本地免 Key 服务商。`,
         );
       }
-      if (!allSecrets.includes(byokApiKey)) allSecrets.push(byokApiKey);
+      if (byokApiKey && !allSecrets.includes(byokApiKey)) allSecrets.push(byokApiKey);
     }
 
     const streamRedactor = new StreamingSecretRedactor(allSecrets);
@@ -617,16 +850,8 @@ export class DesktopAiRuntime {
     };
 
     try {
-      const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
-      const googleKey = (await this.secretStore.getSecret("google"))?.trim() || "";
-      const geminiReady = Boolean(googleKey);
-      const codexImageReady = Boolean(settings.codex.enabled && settings.codex.imageGenerationEnabled);
-      const imageCapable =
-        media.imageProvider === "gemini"
-          ? geminiReady
-          : media.imageProvider === "codex"
-            ? codexImageReady
-            : geminiReady || codexImageReady;
+      const configuredProviders = await this.secretStore.listConfiguredProviders();
+      const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
 
       const hostToolCallbacks: UnifiedHostToolCallbacks = {
         libraryRoots: this.libraryRoots,
@@ -646,13 +871,15 @@ export class DesktopAiRuntime {
                 }),
             }
           : {}),
-        ...(imageCapable
+        ...(mediaCaps.imageAvailable
           ? {
               generateImage: (args) =>
                 this.generateImageWithSettings(
                   settings,
                   {
                     prompt: args.prompt,
+                    ...(args.providerId ? { providerId: args.providerId } : {}),
+                    ...(args.modelId ? { modelId: args.modelId } : {}),
                     ...(args.aspectRatio ? { aspectRatio: args.aspectRatio } : {}),
                     ...(args.transparentBackground !== undefined
                       ? { transparentBackground: args.transparentBackground }
@@ -663,13 +890,14 @@ export class DesktopAiRuntime {
                 ),
             }
           : {}),
-        ...(geminiReady
+        ...(mediaCaps.speechAvailable
           ? {
               generateTts: (args) =>
                 this.generateTtsWithSettings(
                   settings,
                   {
                     text: args.text,
+                    ...(args.providerId ? { providerId: args.providerId } : {}),
                     ...(args.voice ? { voice: args.voice } : {}),
                     ...(args.stylePrompt ? { stylePrompt: args.stylePrompt } : {}),
                     ...(args.model ? { model: args.model } : {}),
@@ -684,7 +912,7 @@ export class DesktopAiRuntime {
       let result: CodingRunResult;
       if (settings.activeEngine === "codex-cli") {
         if (!settings.codex.enabled) {
-          throw new Error("本机 Codex CLI 尚未启用，请在「AI 设置 → 本机 Codex」中先开启连接。");
+          throw new Error("本机 Codex CLI 尚未启用，请在「设置 → Agent / 服务商」中先开启连接。");
         }
         const sandboxBaseDir = path.join(app.getPath("userData"), "codex-work");
         const allPermissions = settings.codex.projectPermissions;
@@ -729,7 +957,7 @@ export class DesktopAiRuntime {
           ...(settings.claudeCode ?? {}),
         };
         if (!claudeCfg.enabled) {
-          throw new Error("本机 Claude Code CLI 尚未启用，请在「AI 设置 → 本机 Claude Code」中先开启连接。");
+          throw new Error("本机 Claude Code CLI 尚未启用，请在「设置 → Agent / 服务商」中先开启连接。");
         }
         const session = new ClaudeCodeCodingSession({
           ...(claudeCfg.binaryPath ? { binaryPath: claudeCfg.binaryPath } : {}),
@@ -746,16 +974,20 @@ export class DesktopAiRuntime {
           byokEffective!.providerId,
           byokEffective!.modelId,
         );
+        // Omit presetId when using a custom provider or explicit built-in baseUrl override so PiCodingSession honors baseUrl directly.
+        const useDirectEndpoint =
+          byokEffective!.isCustomProvider ||
+          (byokEffective!.allowBaseUrlOverride && Boolean(byokEffective!.baseUrl));
         const session = new PiCodingSession({
           cwd: params.request.workspaceDir,
-          presetId: byokEffective!.presetId,
+          ...(useDirectEndpoint ? {} : { presetId: byokEffective!.presetId }),
           provider: byokEffective!.providerId,
           modelId: byokEffective!.modelId,
           ...(byokEffective!.baseUrl ? { baseUrl: byokEffective!.baseUrl } : {}),
           apiProtocol: byokEffective!.apiProtocol,
           ...(settings.byok.thinkingLevel ? { thinkingLevel: settings.byok.thinkingLevel } : {}),
           ...(cachedMeta ? { modelMetadata: cachedMeta } : {}),
-          apiKey: byokApiKey!,
+          ...(byokApiKey ? { apiKey: byokApiKey } : {}),
           engineId: params.project.engineId,
           skillPaths: params.skillPaths,
           hostToolCallbacks,
@@ -802,121 +1034,201 @@ export class DesktopAiRuntime {
 
   async getMediaCapabilities(): Promise<MediaCapabilitiesStatus> {
     const settings = await this.getSettings();
-    const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
-    const googleKey = await this.secretStore.getSecret("google");
-    const geminiImageReady = Boolean(googleKey?.trim());
-    const codexImageReady = Boolean(settings.codex.enabled && settings.codex.imageGenerationEnabled);
-    const activeImageProvider: MediaCapabilitiesStatus["activeImageProvider"] =
-      media.imageProvider === "gemini"
-        ? geminiImageReady
-          ? "gemini"
-          : "none"
-        : media.imageProvider === "codex"
-          ? codexImageReady
-            ? "codex"
-            : "none"
-          : geminiImageReady
-            ? "gemini"
-            : codexImageReady
-              ? "codex"
-              : "none";
-    return {
-      providers: [],
-      availableModels: { image: [], video: [], model3d: [], speech: [], sfx: [], music: [] },
-      resolvedDefaults: { image: null, video: null, model3d: null, speech: null, sfx: null, music: null },
-      configuredDefaults: settings.mediaDefaults ?? {},
-      imageAvailable: activeImageProvider !== "none",
-      speechAvailable: geminiImageReady,
-      sfxAvailable: true,
-      musicAvailable: true,
-      videoAvailable: false,
-      model3dAvailable: false,
-      activeImageProvider,
-      geminiImageReady,
-      codexImageReady,
-      geminiTtsReady: geminiImageReady,
-      geminiImageModel: media.geminiImageModel,
-      geminiTtsModel: media.geminiTtsModel,
-      geminiTtsVoice: media.geminiTtsVoice,
-    };
+    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    return resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+  }
+
+  private resolveTargetImageProvider(
+    settings: AiSettings,
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider) {
+        throw new Error(`未找到生图服务商 "${cleanProviderId}"，请先在「设置 → 服务商」中添加。`);
+      }
+      if (!provider.capabilities.includes("image") || !provider.imageProtocol) {
+        throw new Error(`服务商「${provider.displayName}」不支持图片生成能力。`);
+      }
+      if (
+        !provider.connected ||
+        !provider.enabled ||
+        (provider.id === "codex-cli" && !settings.codex.imageGenerationEnabled)
+      ) {
+        throw new Error(
+          `服务商「${provider.displayName}」尚未连接或已停用，请先在「设置 → 服务商」中检查配置。`,
+        );
+      }
+      const modelId = cleanModelId || provider.imageModels[0] || "";
+      if (!modelId) {
+        throw new Error(`服务商「${provider.displayName}」未配置可用生图模型 ID，请先在设置中填写。`);
+      }
+      return { provider, modelId };
+    }
+
+    if (cleanModelId) {
+      const matched = caps.availableModels.image.find((m) => m.modelId === cleanModelId);
+      if (matched) {
+        const provider = providersById.get(matched.providerId);
+        if (provider) return { provider, modelId: matched.modelId };
+      }
+    }
+
+    const configuredImage = caps.configuredDefaults.image;
+    if (configuredImage) {
+      const configuredProvider = providersById.get(configuredImage.providerId);
+      const configuredReady = Boolean(
+        configuredProvider &&
+          configuredProvider.connected &&
+          configuredProvider.enabled &&
+          configuredProvider.imageProtocol &&
+          (configuredProvider.id !== "codex-cli" || settings.codex.imageGenerationEnabled),
+      );
+      if (configuredReady && configuredProvider) {
+        return {
+          provider: configuredProvider,
+          modelId: cleanModelId || configuredImage.modelId || configuredProvider.imageModels[0] || "",
+        };
+      }
+    }
+
+    if (caps.resolvedDefaults.image) {
+      const resolvedProvider = providersById.get(caps.resolvedDefaults.image.providerId);
+      if (resolvedProvider) {
+        return {
+          provider: resolvedProvider,
+          modelId: cleanModelId || caps.resolvedDefaults.image.modelId,
+        };
+      }
+    }
+
+    throw new Error(
+      "尚未连接支持图片生成的服务商：请先在「设置 → 服务商」连接支持图片能力的服务商（如 OpenAI、Google Gemini、OpenRouter、本机 Codex 或自定义生图网关）。",
+    );
+  }
+
+  private resolveTargetSpeechProvider(
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider) {
+        throw new Error(`未找到配音服务商 "${cleanProviderId}"，请先在「设置 → 服务商」中添加。`);
+      }
+      if (!provider.capabilities.includes("speech") || !provider.speechProtocol) {
+        throw new Error(`服务商「${provider.displayName}」不支持语音合成（配音）能力。`);
+      }
+      if (!provider.connected || !provider.enabled) {
+        throw new Error(
+          `服务商「${provider.displayName}」尚未连接或已停用，请先在「设置 → 服务商」中检查配置。`,
+        );
+      }
+      const modelId = cleanModelId || provider.speechModels[0] || "";
+      if (!modelId) {
+        throw new Error(`服务商「${provider.displayName}」未配置可用配音模型 ID，请先在设置中填写。`);
+      }
+      return { provider, modelId };
+    }
+
+    if (cleanModelId) {
+      const matched = caps.availableModels.speech.find((m) => m.modelId === cleanModelId);
+      if (matched) {
+        const provider = providersById.get(matched.providerId);
+        if (provider) return { provider, modelId: matched.modelId };
+      }
+    }
+
+    const configuredSpeech = caps.configuredDefaults.speech;
+    if (configuredSpeech) {
+      const configuredProvider = providersById.get(configuredSpeech.providerId);
+      if (
+        configuredProvider &&
+        configuredProvider.connected &&
+        configuredProvider.enabled &&
+        configuredProvider.speechProtocol
+      ) {
+        return {
+          provider: configuredProvider,
+          modelId: cleanModelId || configuredSpeech.modelId || configuredProvider.speechModels[0] || "",
+        };
+      }
+    }
+
+    if (caps.resolvedDefaults.speech) {
+      const resolvedProvider = providersById.get(caps.resolvedDefaults.speech.providerId);
+      if (resolvedProvider) {
+        return {
+          provider: resolvedProvider,
+          modelId: cleanModelId || caps.resolvedDefaults.speech.modelId,
+        };
+      }
+    }
+
+    throw new Error(
+      "尚未连接支持配音的服务商：请先在「设置 → 服务商」连接支持语音合成能力的服务商（如 OpenAI、Google Gemini 或自定义 TTS 网关）。",
+    );
   }
 
   private async generateImageWithSettings(
     settings: AiSettings,
-    params: {
-      prompt: string;
-      aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
-      transparentBackground?: boolean;
-      referenceImages?: Array<{ dataBase64: string; mediaType?: "image/png" | "image/jpeg" | "image/webp" }>;
-      idempotencyKey?: string;
-    },
+    params: MainImageGenRequest,
     signal: AbortSignal,
   ): Promise<MainImageGenResult> {
-    const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
-    const googleKey = (await this.secretStore.getSecret("google"))?.trim() || "";
-    const codexReady = Boolean(settings.codex.enabled && settings.codex.imageGenerationEnabled);
-    const allSecrets = await this.collectAllStoredSecrets(googleKey);
-
-    let chosenProvider: "gemini" | "codex";
-    if (media.imageProvider === "gemini") {
-      if (!googleKey) {
-        throw new Error(
-          "已选择 Gemini 原生生图，但尚未保存 Google Gemini API Key；请在「AI 设置 → API Key (BYOK) → Google Gemini」中保存 Key。",
-        );
-      }
-      chosenProvider = "gemini";
-    } else if (media.imageProvider === "codex") {
-      if (!codexReady) {
-        throw new Error(
-          "已选择本机 Codex 生图，请先在「AI 设置 → 本机 Codex」中启用本机 Codex 与自动生图。",
-        );
-      }
-      chosenProvider = "codex";
-    } else if (googleKey) {
-      chosenProvider = "gemini";
-    } else if (codexReady) {
-      chosenProvider = "codex";
-    } else {
+    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    const { provider, modelId } = this.resolveTargetImageProvider(
+      settings,
+      caps,
+      params.providerId,
+      params.modelId,
+    );
+    const protocol = provider.imageProtocol!;
+    const apiKey = (await this.secretStore.getSecret(provider.id))?.trim() || "";
+    const keylessAllowed =
+      !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
+    if (!apiKey && !keylessAllowed) {
       throw new Error(
-        "请先在「AI 设置」中保存 Google Gemini API Key（推荐，支持高速生图与配音），或在「本机 Codex」中启用自动生图。",
+        `服务商「${provider.displayName}」尚未保存 API Key，请先在「设置 → 服务商」中填写并保存。`,
       );
     }
 
+    const allSecrets = await this.collectAllStoredSecrets(apiKey);
     try {
-      if (chosenProvider === "gemini") {
-        const res = await generateImageWithGemini({
-          apiKey: googleKey,
-          prompt: params.prompt,
-          model: media.geminiImageModel,
-          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
-          ...(params.transparentBackground !== undefined
-            ? { transparentBackground: params.transparentBackground }
-            : {}),
-          ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
-          signal,
-          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-        });
-        return {
-          bytesBase64: res.bytesBase64,
-          mediaType: res.mediaType,
-          provider: res.provider,
-          model: res.model,
-          costUsd: res.costUsd,
-        };
-      }
-
-      const decoded = await generateImageWithCodex({
+      const res = await generateImageViaProtocol({
+        protocol,
+        providerId: provider.id,
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(apiKey ? { apiKey } : {}),
         prompt: params.prompt,
+        ...(modelId ? { model: modelId } : {}),
+        ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+        ...(params.transparentBackground !== undefined
+          ? { transparentBackground: params.transparentBackground }
+          : {}),
         ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
-        ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
+        ...(settings.codex.binaryPath ? { codexBinaryPath: settings.codex.binaryPath } : {}),
+        codexImageImpl: generateImageWithCodex,
         signal,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       });
       return {
-        bytesBase64: decoded.bytes.toString("base64"),
-        mediaType: decoded.mediaType,
-        provider: "codex-cli",
-        model: "codex-image",
-        costUsd: 0,
+        bytesBase64: res.bytesBase64,
+        mediaType: res.mediaType,
+        provider: res.provider,
+        model: res.model,
+        costUsd: res.costUsd,
       };
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
@@ -927,13 +1239,7 @@ export class DesktopAiRuntime {
   }
 
   async generateImage(
-    params: {
-      prompt: string;
-      aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
-      transparentBackground?: boolean;
-      referenceImages?: Array<{ dataBase64: string; mediaType?: "image/png" | "image/jpeg" | "image/webp" }>;
-      idempotencyKey?: string;
-    },
+    params: MainImageGenRequest,
     signal: AbortSignal,
   ): Promise<MainImageGenResult> {
     const settings = await this.getSettings();
@@ -945,26 +1251,47 @@ export class DesktopAiRuntime {
     params: MainTtsGenRequest,
     signal: AbortSignal,
   ): Promise<MainTtsGenResult> {
-    const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
-    const googleKey = (await this.secretStore.getSecret("google"))?.trim() || "";
-    if (!googleKey) {
+    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    const { provider, modelId } = this.resolveTargetSpeechProvider(
+      caps,
+      params.providerId,
+      params.model,
+    );
+    const protocol = provider.speechProtocol!;
+    const apiKey = (await this.secretStore.getSecret(provider.id))?.trim() || "";
+    const keylessAllowed =
+      !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
+    if (!apiKey && !keylessAllowed) {
       throw new Error(
-        "尚未保存 Google Gemini API Key：请在「AI 设置 → API Key (BYOK) → Google Gemini」中填入 Key 以使用 Gemini TTS 语音合成。",
+        `服务商「${provider.displayName}」尚未保存 API Key，请先在「设置 → 服务商」中填写并保存。`,
       );
     }
-    const allSecrets = await this.collectAllStoredSecrets(googleKey);
+
+    const legacyGeminiVoice =
+      protocol === "gemini-tts" ? settings.media?.geminiTtsVoice?.trim() || undefined : undefined;
+    const effectiveVoice =
+      params.voice?.trim() ||
+      settings.mediaDefaults?.defaultSpeechVoice?.trim() ||
+      legacyGeminiVoice ||
+      provider.defaultSpeechVoice?.trim() ||
+      (protocol === "gemini-tts" ? "Sadaltager" : "coral");
+
+    const allSecrets = await this.collectAllStoredSecrets(apiKey);
     try {
-      const res = await generateTtsWithGemini({
-        apiKey: googleKey,
+      return await generateSpeechViaProtocol({
+        protocol,
+        providerId: provider.id,
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(apiKey ? { apiKey } : {}),
         text: params.text,
-        voice: params.voice?.trim() || media.geminiTtsVoice,
+        voice: effectiveVoice,
         ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
-        model: params.model?.trim() || media.geminiTtsModel,
+        ...(modelId ? { model: modelId } : {}),
         ...(params.speakers ? { speakers: params.speakers } : {}),
         signal,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       });
-      return res;
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
       const sanitized = new Error(msg);
