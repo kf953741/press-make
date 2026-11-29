@@ -109,6 +109,8 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
       "gemini-image",
       "gemini-tts",
       "procedural-audio",
+      "ai-image",
+      "ai-speech",
     ]),
     prompt: z.string().optional(),
     timestamp: z.string().datetime(),
@@ -159,7 +161,7 @@ export const GeneratedTurnImageSchema = z.object({
   mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
   dataBase64: z.string().min(1),
   prompt: z.string().optional(),
-  source: z.enum(["codex-inline", "codex-image", "byok-image", "gemini-image"]),
+  source: z.enum(["codex-inline", "codex-image", "byok-image", "gemini-image", "ai-image"]),
 });
 export type GeneratedTurnImage = z.infer<typeof GeneratedTurnImageSchema>;
 
@@ -260,6 +262,128 @@ export const ClaudeCodePermissionModeSchema = z.enum([
 ]);
 export type ClaudeCodePermissionMode = z.infer<typeof ClaudeCodePermissionModeSchema>;
 
+export const ProviderCapabilitySchema = z.enum([
+  "llm",
+  "image",
+  "video",
+  "model3d",
+  "speech",
+  "sfx",
+  "music",
+]);
+export type ProviderCapability = z.infer<typeof ProviderCapabilitySchema>;
+
+export const ImageAdapterProtocolSchema = z.enum([
+  "openai-images",
+  "gemini-image",
+  "openrouter-chat-image",
+  "codex-cli",
+]);
+export type ImageAdapterProtocol = z.infer<typeof ImageAdapterProtocolSchema>;
+
+export const SpeechAdapterProtocolSchema = z.enum([
+  "openai-speech",
+  "gemini-tts",
+]);
+export type SpeechAdapterProtocol = z.infer<typeof SpeechAdapterProtocolSchema>;
+
+export const MediaModelRefSchema = z.object({
+  providerId: z.string().trim().min(1).max(64),
+  modelId: z.string().trim().min(1).max(160),
+});
+export type MediaModelRef = z.infer<typeof MediaModelRefSchema>;
+
+export const MediaDefaultsSchema = z.object({
+  image: MediaModelRefSchema.nullable().optional(),
+  video: MediaModelRefSchema.nullable().optional(),
+  model3d: MediaModelRefSchema.nullable().optional(),
+  speech: MediaModelRefSchema.nullable().optional(),
+  sfx: MediaModelRefSchema.nullable().optional(),
+  music: MediaModelRefSchema.nullable().optional(),
+  defaultSpeechVoice: z.string().trim().min(1).max(64).optional(),
+});
+export type MediaDefaults = z.infer<typeof MediaDefaultsSchema>;
+
+export const CustomProviderConfigSchema = z.object({
+  id: z
+    .string()
+    .trim()
+    .min(2)
+    .max(48)
+    .regex(/^[a-z0-9][a-z0-9._-]{1,47}$/, "Provider id must be lowercase alphanumeric / ._-"),
+  displayName: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(200).optional(),
+  enabled: z.boolean().default(true),
+  baseUrl: z
+    .string()
+    .trim()
+    .min(1)
+    .max(512)
+    .refine((v) => /^https?:\/\//i.test(v), "Base URL must start with http:// or https://"),
+  capabilities: z.array(ProviderCapabilitySchema).min(1).max(7),
+  llmProtocol: ByokApiProtocolSchema.default("openai-completions"),
+  imageProtocol: ImageAdapterProtocolSchema.optional(),
+  speechProtocol: SpeechAdapterProtocolSchema.optional(),
+  llmModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
+  imageModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
+  speechModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
+  defaultSpeechVoice: z.string().trim().min(1).max(64).optional(),
+});
+export type CustomProviderConfig = z.infer<typeof CustomProviderConfigSchema>;
+
+export const BuiltinProviderOverrideSchema = z.object({
+  enabled: z.boolean().optional(),
+  baseUrl: z.string().trim().max(512).optional(),
+  imageModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+  speechModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+  defaultSpeechVoice: z.string().trim().min(1).max(64).optional(),
+});
+export type BuiltinProviderOverride = z.infer<typeof BuiltinProviderOverrideSchema>;
+
+export const CapabilityVoiceOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  gender: z.enum(["male", "female", "neutral"]).optional(),
+  tone: z.string().optional(),
+});
+export type CapabilityVoiceOption = z.infer<typeof CapabilityVoiceOptionSchema>;
+
+export const CapabilityModelOptionSchema = z.object({
+  providerId: z.string().min(1),
+  providerName: z.string().min(1),
+  modelId: z.string().min(1),
+  displayName: z.string().min(1),
+  capability: ProviderCapabilitySchema,
+  protocol: z.string().min(1),
+  voices: z.array(CapabilityVoiceOptionSchema).optional(),
+  supportsFreeformVoice: z.boolean().optional(),
+});
+export type CapabilityModelOption = z.infer<typeof CapabilityModelOptionSchema>;
+
+export const ProviderCatalogEntrySchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  description: z.string().min(1),
+  kind: z.enum(["byok-cloud", "local-cli", "local-builtin", "custom"]),
+  builtIn: z.boolean(),
+  connected: z.boolean(),
+  enabled: z.boolean(),
+  hasSecret: z.boolean(),
+  requiresSecret: z.boolean(),
+  capabilities: z.array(ProviderCapabilitySchema),
+  baseUrl: z.string().optional(),
+  llmProtocol: ByokApiProtocolSchema.optional(),
+  imageProtocol: ImageAdapterProtocolSchema.optional(),
+  speechProtocol: SpeechAdapterProtocolSchema.optional(),
+  llmModels: z.array(z.string()).default([]),
+  imageModels: z.array(z.string()).default([]),
+  speechModels: z.array(z.string()).default([]),
+  defaultSpeechVoice: z.string().optional(),
+  statusHint: z.string().optional(),
+});
+export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;
+
+/** @deprecated Legacy M5.0 vendor-coupled settings retained strictly for automatic migration on read. */
 export const MediaGenerationSettingsSchema = z.object({
   imageProvider: z.enum(["auto", "gemini", "codex"]).default("auto"),
   geminiImageModel: z.string().trim().min(1).default("gemini-2.5-flash-image"),
@@ -269,14 +393,46 @@ export const MediaGenerationSettingsSchema = z.object({
 export type MediaGenerationSettings = z.infer<typeof MediaGenerationSettingsSchema>;
 
 export const MediaCapabilitiesStatusSchema = z.object({
+  /** Unified list of all built-in + user-added providers with connection status & capability tags. */
+  providers: z.array(ProviderCatalogEntrySchema).default([]),
+  /** Ready selectable models grouped by capability across all connected & enabled providers. */
+  availableModels: z
+    .object({
+      image: z.array(CapabilityModelOptionSchema).default([]),
+      video: z.array(CapabilityModelOptionSchema).default([]),
+      model3d: z.array(CapabilityModelOptionSchema).default([]),
+      speech: z.array(CapabilityModelOptionSchema).default([]),
+      sfx: z.array(CapabilityModelOptionSchema).default([]),
+      music: z.array(CapabilityModelOptionSchema).default([]),
+    })
+    .default({}),
+  /** Resolved effective default model per capability (null when no supporting provider is connected). */
+  resolvedDefaults: z
+    .object({
+      image: CapabilityModelOptionSchema.nullable().default(null),
+      video: CapabilityModelOptionSchema.nullable().default(null),
+      model3d: CapabilityModelOptionSchema.nullable().default(null),
+      speech: CapabilityModelOptionSchema.nullable().default(null),
+      sfx: CapabilityModelOptionSchema.nullable().default(null),
+      music: CapabilityModelOptionSchema.nullable().default(null),
+    })
+    .default({}),
+  /** Creator-selected capability defaults (null/undefined means auto). */
+  configuredDefaults: MediaDefaultsSchema.default({}),
   imageAvailable: z.boolean(),
-  activeImageProvider: z.enum(["gemini", "codex", "none"]),
-  geminiImageReady: z.boolean(),
-  codexImageReady: z.boolean(),
-  geminiTtsReady: z.boolean(),
-  geminiImageModel: z.string().min(1),
-  geminiTtsModel: z.string().min(1),
-  geminiTtsVoice: z.string().min(1),
+  speechAvailable: z.boolean().default(false),
+  sfxAvailable: z.boolean().default(true),
+  musicAvailable: z.boolean().default(true),
+  videoAvailable: z.boolean().default(false),
+  model3dAvailable: z.boolean().default(false),
+  /** Optional legacy summary fields kept purely for smooth transition; UI/runtime should use providers/resolvedDefaults. */
+  activeImageProvider: z.string().optional(),
+  geminiImageReady: z.boolean().optional(),
+  codexImageReady: z.boolean().optional(),
+  geminiTtsReady: z.boolean().optional(),
+  geminiImageModel: z.string().optional(),
+  geminiTtsModel: z.string().optional(),
+  geminiTtsVoice: z.string().optional(),
 });
 export type MediaCapabilitiesStatus = z.infer<typeof MediaCapabilitiesStatusSchema>;
 
@@ -333,6 +489,9 @@ export const AiSettingsSchema = z.object({
       permissionMode: ClaudeCodePermissionModeSchema.default("acceptEdits"),
     })
     .optional(),
+  providers: z.record(z.string().min(1).max(64), BuiltinProviderOverrideSchema).optional(),
+  customProviders: z.array(CustomProviderConfigSchema).max(32).optional(),
+  mediaDefaults: MediaDefaultsSchema.optional(),
   media: MediaGenerationSettingsSchema.optional(),
 });
 export type AiSettings = z.infer<typeof AiSettingsSchema>;

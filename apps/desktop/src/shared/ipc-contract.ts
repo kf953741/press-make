@@ -338,7 +338,7 @@ export interface MainToWorkerTtsGenResult {
   runId: string;
   ok: true;
   bytesBase64: string;
-  mediaType: "audio/wav";
+  mediaType: "audio/wav" | "audio/mpeg";
   sampleRate: number;
   durationSec: number;
   provider: string;
@@ -429,6 +429,8 @@ export interface WorkerToMainImageGenRun {
   turnToken?: string;
   params: {
     prompt: string;
+    providerId?: string;
+    modelId?: string;
     aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
     transparentBackground?: boolean;
     referenceImages?: Array<{ dataBase64: string; mediaType?: "image/png" | "image/jpeg" | "image/webp" }>;
@@ -447,6 +449,7 @@ export interface WorkerToMainTtsGenRun {
   turnToken?: string;
   params: {
     text: string;
+    providerId?: string;
     voice?: string;
     stylePrompt?: string;
     model?: string;

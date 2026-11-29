@@ -1,28 +1,49 @@
 import type {
   AiSettings,
   AssetsManifest,
+  BuiltinProviderOverride,
   ByokApiProtocol,
   ByokPresetId,
+  CapabilityModelOption,
   ClaudeCodeDiscoveryStatus,
   CodexDiscoveryStatus,
+  CustomProviderConfig,
   DesignConstraints,
   ExecutionPlanProposal,
   FailedPlaytestDiagnosis,
   GameConfig,
   GeneratedTurnImage,
+  ImageAdapterProtocol,
   LockedRule,
   MediaCapabilitiesStatus,
+  MediaDefaults,
+  MediaModelRef,
   PlaytestEvidence,
   ProjectCostSummary,
   ProjectMeta,
   ProjectPointers,
+  ProviderCapability,
+  ProviderCatalogEntry,
   RevisionRecord,
+  SpeechAdapterProtocol,
   StableObjectRef,
   TtsGenerationResult,
   TtsSpeakerSpec,
   TurnQuestionnaire,
   UserPromptImageAttachment,
 } from "@pressmake/protocol";
+
+export type {
+  BuiltinProviderOverride,
+  CapabilityModelOption,
+  CustomProviderConfig,
+  ImageAdapterProtocol,
+  MediaDefaults,
+  MediaModelRef,
+  ProviderCapability,
+  ProviderCatalogEntry,
+  SpeechAdapterProtocol,
+};
 
 export type WorkbenchTheme = "dark" | "light";
 export type WorkbenchTab = "game" | "tuning" | "assets" | "code" | "diff";
@@ -523,6 +544,8 @@ export interface PressMakeDesktopBridge {
     projectSessionId: string;
     slotId: string;
     prompt: string;
+    providerId?: string;
+    modelId?: string;
     useCurrentSlotAsReference?: boolean;
     referenceImageBase64?: string;
     idempotencyKey?: string;
@@ -534,6 +557,7 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     text: string;
+    providerId?: string;
     voice?: string;
     stylePrompt?: string;
     model?: string;

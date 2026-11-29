@@ -2743,7 +2743,12 @@ export class StudioHost {
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before adopting TTS asset: ${ctx.repairReason ?? "unknown"}`);
     }
-    const outputPath = resolveSafeTtsOutputPath(req.outputPath, req.slotId, req.text, req.voice);
+    const outputPath = resolveSafeTtsOutputPath(
+      req.outputPath,
+      req.slotId,
+      req.text,
+      req.voice ?? "speech",
+    );
 
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
       const latestProj = ctx.ledger.getProject(ctx.project.projectId);

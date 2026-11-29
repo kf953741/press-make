@@ -2991,7 +2991,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       playtest: makePassingPlaytestExecutor(),
       ttsProviderFactory: () => ({
         async generateTts(req) {
-          ttsCalls.push({ text: req.text, voice: req.voice });
+          const voice = req.voice ?? "Sadaltager";
+          ttsCalls.push({ text: req.text, voice });
           return {
             bytesBase64: wavB64,
             mediaType: "audio/wav",
@@ -2999,7 +3000,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
             durationSec: 0.1,
             provider: "gemini-tts",
             model: "gemini-3.1-flash-tts-preview",
-            voice: req.voice,
+            voice,
             costUsd: 0.001,
           };
         },

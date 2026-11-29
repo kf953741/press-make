@@ -34,6 +34,8 @@ export const ImageGenerationRequestSchema = z
     providerAccountId: z.string().min(1).default("default"),
     slotId: z.string().min(1),
     prompt: z.string().trim().min(1),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    modelId: z.string().trim().min(1).max(160).optional(),
     aspectRatio: z.enum(["1:1", "16:9", "9:16", "4:3", "3:4"]).default("1:1"),
     transparentBackground: z.boolean().default(false),
     references: z.array(MediaReferenceImageSchema).max(6).default([]),
@@ -131,14 +133,28 @@ export interface MediaProvider {
   ): Promise<MediaFetchedArtifact>;
 }
 
-export interface GeminiTtsVoiceInfo {
+export interface SpeechVoiceInfo {
   readonly id: string;
   readonly label: string;
   readonly gender: "male" | "female" | "neutral";
   readonly tone: string;
 }
 
-export const GEMINI_TTS_VOICES: readonly GeminiTtsVoiceInfo[] = [
+export type GeminiTtsVoiceInfo = SpeechVoiceInfo;
+
+export const OPENAI_SPEECH_VOICES: readonly SpeechVoiceInfo[] = [
+  { id: "coral", label: "Coral（自然女声·默认）", gender: "female", tone: "温暖清脆、游戏引导" },
+  { id: "alloy", label: "Alloy（中性·平衡）", gender: "neutral", tone: "清晰平衡、系统播报" },
+  { id: "ash", label: "Ash（男声·沉稳）", gender: "male", tone: "克制干练、策略旁白" },
+  { id: "echo", label: "Echo（男声·温和）", gender: "male", tone: "舒缓叙事、角色对话" },
+  { id: "fable", label: "Fable（中性·故事感）", gender: "neutral", tone: "富有表现力、剧情开场" },
+  { id: "nova", label: "Nova（女声·明快）", gender: "female", tone: "活力轻快、休闲互动" },
+  { id: "onyx", label: "Onyx（男声·低沉）", gender: "male", tone: "厚重有力、史诗战斗" },
+  { id: "sage", label: "Sage（女声·知性）", gender: "female", tone: "冷静清晰、新手教学" },
+  { id: "shimmer", label: "Shimmer（女声·柔和）", gender: "female", tone: "柔和明亮、治愈氛围" },
+] as const;
+
+export const GEMINI_TTS_VOICES: readonly SpeechVoiceInfo[] = [
   { id: "Sadaltager", label: "Sadaltager（男声·默认）", gender: "male", tone: "博学沉稳、口播旁白质感" },
   { id: "Leda", label: "Leda（女声·推荐）", gender: "female", tone: "年轻轻盈、清晰自然" },
   { id: "Puck", label: "Puck（男声·活泼）", gender: "male", tone: "轻松幽默、节奏明快" },
@@ -161,9 +177,10 @@ export type TtsSpeakerSpec = z.infer<typeof TtsSpeakerSpecSchema>;
 export const TtsGenerationRequestSchema = z
   .object({
     text: z.string().trim().min(1).max(4000),
-    voice: z.string().trim().min(1).max(64).default("Sadaltager"),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    voice: z.string().trim().min(1).max(64).optional(),
     stylePrompt: z.string().trim().max(600).optional(),
-    model: z.string().trim().min(1).max(120).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
     speakers: z.array(TtsSpeakerSpecSchema).max(4).optional(),
     idempotencyKey: z.string().trim().min(1).max(128).optional(),
   })
@@ -173,7 +190,7 @@ export type TtsGenerationRequest = z.infer<typeof TtsGenerationRequestSchema>;
 export const TtsGenerationResultSchema = z
   .object({
     bytesBase64: z.string().min(1),
-    mediaType: z.literal("audio/wav"),
+    mediaType: z.enum(["audio/wav", "audio/mpeg"]),
     sampleRate: z.number().int().positive(),
     durationSec: z.number().finite().nonnegative(),
     provider: z.string().min(1),

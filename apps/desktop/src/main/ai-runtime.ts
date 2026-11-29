@@ -67,6 +67,7 @@ export interface MainImageGenResult {
 
 export interface MainTtsGenRequest {
   text: string;
+  providerId?: string;
   voice?: string;
   stylePrompt?: string;
   model?: string;
@@ -76,7 +77,7 @@ export interface MainTtsGenRequest {
 
 export interface MainTtsGenResult {
   bytesBase64: string;
-  mediaType: "audio/wav";
+  mediaType: "audio/wav" | "audio/mpeg";
   sampleRate: number;
   durationSec: number;
   provider: string;
@@ -820,7 +821,16 @@ export class DesktopAiRuntime {
               ? "codex"
               : "none";
     return {
+      providers: [],
+      availableModels: { image: [], video: [], model3d: [], speech: [], sfx: [], music: [] },
+      resolvedDefaults: { image: null, video: null, model3d: null, speech: null, sfx: null, music: null },
+      configuredDefaults: settings.mediaDefaults ?? {},
       imageAvailable: activeImageProvider !== "none",
+      speechAvailable: geminiImageReady,
+      sfxAvailable: true,
+      musicAvailable: true,
+      videoAvailable: false,
+      model3dAvailable: false,
       activeImageProvider,
       geminiImageReady,
       codexImageReady,

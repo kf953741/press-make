@@ -214,6 +214,8 @@ export const GenerateAndAdoptAssetRequestSchema = z
     ...ProjectSessionFields,
     slotId: z.string().min(1).max(128),
     prompt: z.string().trim().min(1).max(4000),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    modelId: z.string().trim().min(1).max(160).optional(),
     useCurrentSlotAsReference: z.boolean().default(false),
     referenceImageBase64: z.string().max(16 * 1024 * 1024).optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
@@ -320,14 +322,15 @@ export const DuplicateProjectRequestSchema = z
   .strict();
 export type DuplicateProjectRequest = z.infer<typeof DuplicateProjectRequestSchema>;
 
-// M5: Gemini TTS voiceover asset synthesis, LAN QR preview, and chat session compact/reset
+// M5: Provider-agnostic speech/TTS asset synthesis, LAN QR preview, and chat session compact/reset
 export const GenerateTtsAssetRequestSchema = z
   .object({
     ...ProjectSessionFields,
     text: z.string().trim().min(1).max(4000),
-    voice: z.string().trim().min(1).max(64).default("Sadaltager"),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    voice: z.string().trim().min(1).max(64).optional(),
     stylePrompt: z.string().trim().max(600).optional(),
-    model: z.string().trim().min(1).max(120).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
     speakers: z.array(TtsSpeakerSpecSchema).max(4).optional(),
     slotId: z.string().trim().min(1).max(128).optional(),
     outputPath: z.string().trim().min(1).max(256).optional(),
