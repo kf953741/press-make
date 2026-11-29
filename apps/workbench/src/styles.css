@@ -2459,6 +2459,18 @@ body {
   font-size: 11.5px;
 }
 
+.model-chip.active {
+  border-color: var(--pm-accent, #f0ac00);
+  color: var(--pm-text);
+  background: var(--pm-bubble);
+}
+
+.byok-key-guide {
+  font-size: 10.5px;
+  color: var(--pm-text-3);
+  line-height: 1.45;
+}
+
 .media-audio-player-row {
   display: flex;
   align-items: center;

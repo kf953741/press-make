@@ -349,11 +349,12 @@ const dom = {
   selByokPreset: el<HTMLSelectElement>("sel-byok-preset"),
   inpByokModel: el<HTMLInputElement>("inp-byok-model"),
   byokModelChips: el<HTMLDivElement>("byok-model-chips"),
+  byokCustomEndpointBox: el<HTMLDivElement>("byok-custom-endpoint-box"),
   inpByokBaseUrl: el<HTMLInputElement>("inp-byok-baseurl"),
   selByokProtocol: el<HTMLSelectElement>("sel-byok-protocol"),
   byokKeyBadge: el<HTMLSpanElement>("byok-key-badge"),
   inpByokSecret: el<HTMLInputElement>("inp-byok-secret"),
-  btnByokSaveKey: el<HTMLButtonElement>("btn-byok-save-key"),
+  byokKeyGuide: el<HTMLDivElement>("byok-key-guide"),
   btnByokDeleteKey: el<HTMLButtonElement>("btn-byok-delete-key"),
   btnByokTest: el<HTMLButtonElement>("btn-byok-test"),
   byokTestStatus: el<HTMLSpanElement>("byok-test-status"),
@@ -4551,6 +4552,22 @@ function setAiModalTab(tab: SettingsModalTab): void {
   }
 }
 
+const BYOK_KEY_GUIDES: Record<string, string> = {
+  google: "获取或查看 Gemini API Key：aistudio.google.com/apikey（官方地址已内置，无需填 Base URL）",
+  openai: "获取 OpenAI API Key：platform.openai.com/api-keys（官方地址已内置，无需填 Base URL）",
+  anthropic: "获取 Claude API Key：console.anthropic.com/settings/keys（官方地址已内置）",
+  deepseek: "获取 DeepSeek API Key：platform.deepseek.com/api_keys（官方地址已内置）",
+  openrouter: "获取 OpenRouter API Key：openrouter.ai/keys（一个 Key 调用多家模型）",
+  "custom-openai": "兼容中转 / 本地 Ollama / 自建网关：请填写下方 Base URL 与协议后粘贴 Key。",
+};
+
+function syncByokModelChipHighlight(): void {
+  const cur = dom.inpByokModel.value.trim();
+  for (const chip of dom.byokModelChips.querySelectorAll<HTMLButtonElement>(".model-chip")) {
+    chip.classList.toggle("active", chip.textContent === cur);
+  }
+}
+
 function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = false): void {
   const preset = state.byokPresets.find((p) => p.id === presetId) ?? state.byokPresets[0];
   if (!preset) return;
@@ -4559,6 +4576,8 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
     dom.inpByokBaseUrl.value = "";
     dom.selByokProtocol.value = "";
   }
+  const isCustom = preset.id === "custom-openai";
+  dom.byokCustomEndpointBox.classList.toggle("hidden", !isCustom);
   dom.inpByokBaseUrl.placeholder = preset.defaultBaseUrl || "https://your-endpoint.example/v1";
 
   dom.byokModelChips.innerHTML = "";
@@ -4569,12 +4588,30 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
     chip.textContent = model;
     chip.addEventListener("click", () => {
       dom.inpByokModel.value = model;
+      syncByokModelChipHighlight();
     });
     dom.byokModelChips.appendChild(chip);
   }
+  syncByokModelChipHighlight();
 
   const hasKey = state.configuredProviders.includes(preset.providerId);
   dom.byokKeyBadge.textContent = hasKey ? "已加密保存" : "未保存";
+  dom.btnByokDeleteKey.classList.toggle("hidden", !hasKey);
+  dom.inpByokSecret.placeholder = hasKey
+    ? "已保存（如需更换，直接粘贴新 Key 后点保存即可覆盖）"
+    : "粘贴 API Key，点下方「保存并使用」即可自动加密存入…";
+  dom.byokKeyGuide.textContent = BYOK_KEY_GUIDES[preset.id] ?? "";
+}
+
+async function persistPendingByokSecretIfPresent(providerId: string): Promise<boolean> {
+  const pendingSecret = dom.inpByokSecret.value.trim();
+  if (!pendingSecret) return false;
+  const res = await desktop.setProviderSecret({ providerId, secret: pendingSecret });
+  state.configuredProviders = res.configuredProviders;
+  dom.inpByokSecret.value = "";
+  renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
+  updateAiFooterChrome();
+  return true;
 }
 
 function renderCodexStatusBox(initial?: { modelId: string; allowedMcpServers: readonly string[] }): void {
@@ -5052,27 +5089,10 @@ function wireEvents(): void {
     });
   }
   dom.selByokPreset.addEventListener("change", () => {
+    dom.byokTestStatus.textContent = "";
     renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, false);
   });
-  dom.btnByokSaveKey.addEventListener("click", async () => {
-    const secret = dom.inpByokSecret.value.trim();
-    if (!secret) {
-      showToast("请先粘贴 API Key");
-      return;
-    }
-    const preset = state.byokPresets.find((p) => p.id === dom.selByokPreset.value);
-    const providerId = preset?.providerId ?? dom.selByokPreset.value;
-    try {
-      const res = await desktop.setProviderSecret({ providerId, secret });
-      state.configuredProviders = res.configuredProviders;
-      dom.inpByokSecret.value = "";
-      renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
-      updateAiFooterChrome();
-      showToast(`已安全保存 ${providerId} API Key`);
-    } catch (err) {
-      showToast(`保存 Key 失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  });
+  dom.inpByokModel.addEventListener("input", () => syncByokModelChipHighlight());
   dom.btnByokDeleteKey.addEventListener("click", async () => {
     const preset = state.byokPresets.find((p) => p.id === dom.selByokPreset.value);
     const providerId = preset?.providerId ?? dom.selByokPreset.value;
@@ -5091,8 +5111,9 @@ function wireEvents(): void {
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
     const isCustom = presetId === "custom-openai";
-    dom.byokTestStatus.textContent = "正在测试连接…";
+    dom.byokTestStatus.textContent = "正在保存 Key 并测试连接…";
     try {
+      await persistPendingByokSecretIfPresent(providerId);
       const res = await desktop.testByokConnection({
         presetId,
         providerId,
@@ -5106,7 +5127,7 @@ function wireEvents(): void {
       });
       dom.byokTestStatus.textContent = res.ok
         ? `连接成功（${res.latencyMs}ms）`
-        : `连接失败：${res.errorMessage ?? "请检查 Key 或 Base URL"}`;
+        : `连接失败：${res.errorMessage ?? "请检查 API Key 或网络"}`;
     } catch (err) {
       dom.byokTestStatus.textContent = `测试异常：${err instanceof Error ? err.message : String(err)}`;
     }
@@ -5129,6 +5150,19 @@ function wireEvents(): void {
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
     const isCustom = presetId === "custom-openai";
+    try {
+      if (state.aiModalTab === "pi-byok") {
+        await persistPendingByokSecretIfPresent(providerId);
+        if (!state.configuredProviders.includes(providerId)) {
+          showToast("请先粘贴 API Key，再点保存并使用");
+          dom.inpByokSecret.focus();
+          return;
+        }
+      }
+    } catch (err) {
+      showToast(`保存 Key 失败：${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     const nextSettings: AiSettings = {
       activeEngine: state.aiModalTab,
       byok: {

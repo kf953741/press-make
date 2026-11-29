@@ -667,23 +667,23 @@
               </div>
             </div>
 
-            <!-- Panel 2: Universal BYOK -->
+            <!-- Panel 2: Universal BYOK (Simplified 2-Step Flow) -->
             <div class="modal-panel" id="ai-panel-byok">
               <div class="field-grid">
                 <label class="field-label">
-                  <span>模型服务商预设</span>
+                  <span>1. 选择模型服务商</span>
                   <select id="sel-byok-preset" class="text-field"></select>
                 </label>
                 <label class="field-label">
-                  <span>模型 ID</span>
-                  <input id="inp-byok-model" class="text-field" type="text" placeholder="gpt-4.1" />
+                  <span>选择模型</span>
+                  <input id="inp-byok-model" class="text-field" type="text" placeholder="gemini-2.5-pro" />
                 </label>
               </div>
               <div class="model-chips" id="byok-model-chips"></div>
 
-              <div class="field-grid">
+              <div class="field-grid hidden" id="byok-custom-endpoint-box">
                 <label class="field-label">
-                  <span>自定义 Base URL（中转/代理可选）</span>
+                  <span>自定义 Base URL（兼容接口必填）</span>
                   <input id="inp-byok-baseurl" class="text-field" type="text" placeholder="https://api.openai.com/v1" />
                 </label>
                 <label class="field-label">
@@ -700,14 +700,14 @@
 
               <div class="secret-box">
                 <div class="secret-head">
-                  <span>API Key（仅保存在系统钥匙串 / DPAPI，前端永不回显）</span>
+                  <span>2. 粘贴 API Key（加密保存在系统钥匙串，永不明文回显）</span>
                   <span class="secret-badge" id="byok-key-badge">未保存</span>
                 </div>
                 <div class="secret-row">
-                  <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key 后点击保存…" />
-                  <button class="outline-btn" id="btn-byok-save-key" type="button">保存 Key</button>
-                  <button class="outline-btn" id="btn-byok-delete-key" type="button">清除</button>
+                  <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key，点下方「保存并使用」即可自动存入…" />
+                  <button class="outline-btn hidden" id="btn-byok-delete-key" type="button">清除 Key</button>
                 </div>
+                <div class="byok-key-guide" id="byok-key-guide"></div>
               </div>
 
               <div class="test-conn-row">
