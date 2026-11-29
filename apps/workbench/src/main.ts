@@ -1,23 +1,32 @@
 import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
-  DEFAULT_MEDIA_GENERATION_SETTINGS,
   GEMINI_TTS_VOICES,
+  OPENAI_SPEECH_VOICES,
   type AiEngineMode,
   type AiSettings,
+  type BuiltinProviderOverride,
   type ByokApiProtocol,
   type ByokPresetId,
   type ByokProviderProfile,
   type ByokThinkingLevel,
+  type CapabilityModelOption,
+  type CapabilityVoiceOption,
   type ClaudeCodeDiscoveryStatus,
   type ClaudeCodeEffort,
   type ClaudeCodePermissionMode,
   type CodexDiscoveryStatus,
+  type CustomProviderConfig,
   type ExecutionPlanProposal,
   type FailedPlaytestDiagnosis,
   type GeneratedTurnImage,
+  type ImageAdapterProtocol,
   type LockedRule,
   type MediaCapabilitiesStatus,
-  type MediaGenerationSettings,
+  type MediaDefaults,
+  type MediaModelRef,
+  type ProviderCapability,
+  type ProviderCatalogEntry,
+  type SpeechAdapterProtocol,
   type StableObjectRef,
   type TtsGenerationResult,
   type TurnQuestionnaire,
@@ -57,7 +66,10 @@ import type {
   WorkspaceMediaAssetPreview,
 } from "./types.js";
 
-type SettingsModalTab = AiEngineMode | "godot-4";
+type SettingsModalTab = "agent" | "providers" | "godot-4";
+type LegacySettingsModalTarget = SettingsModalTab | AiEngineMode;
+export type ProviderCapabilityFilter = "all" | "llm" | "image" | "video" | "model3d" | "audio";
+export type MediaDefaultCapabilityKey = "image" | "video" | "model3d" | "speech" | "sfx" | "music";
 
 export const MAX_COMPOSER_ATTACHMENTS = 4;
 export const MAX_ATTACHMENT_DATA_URL_LENGTH = 12 * 1024 * 1024;
@@ -295,6 +307,670 @@ export function resolveByokProfileForPreset(
   return { modelId, baseUrl, apiProtocol, thinkingLevel };
 }
 
+export const BUILTIN_PROVIDER_IDS: readonly string[] = [
+  "openai",
+  "google",
+  "anthropic",
+  "deepseek",
+  "openrouter",
+  "codex-cli",
+  "claude-code",
+  "pressmake-procedural",
+] as const;
+
+export const PROVIDER_CAPABILITY_LABELS: Record<ProviderCapability, string> = {
+  llm: "语言",
+  image: "图片",
+  video: "视频",
+  model3d: "3D",
+  speech: "配音",
+  sfx: "音效",
+  music: "音乐",
+};
+
+const AUDIO_CAPABILITIES = new Set<ProviderCapability>(["speech", "sfx", "music"]);
+const CUSTOM_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
+
+export function isLoopbackBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function slugifyProviderId(displayName: string): string {
+  const normalized = displayName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-");
+  let slug = normalized.replace(/^[^a-z0-9]+/, "").slice(0, 48);
+  if (slug.length < 2) {
+    slug = slug.length === 1 ? `${slug}-api` : "custom-provider";
+  }
+  return slug;
+}
+
+export function parseModelIdList(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[\n,，;；]+/)) {
+    const item = part.trim().slice(0, 160);
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+    if (result.length >= 32) break;
+  }
+  return result;
+}
+
+export interface CustomProviderFormDraft {
+  id: string;
+  displayName: string;
+  description?: string;
+  enabled?: boolean;
+  baseUrl: string;
+  capabilities: readonly ProviderCapability[];
+  llmProtocol?: ByokApiProtocol;
+  imageProtocol?: ImageAdapterProtocol;
+  speechProtocol?: SpeechAdapterProtocol;
+  llmModelsRaw?: string;
+  imageModelsRaw?: string;
+  speechModelsRaw?: string;
+  defaultSpeechVoice?: string;
+}
+
+export function validateCustomProviderDraft(
+  draft: CustomProviderFormDraft,
+  existingProviderIds: readonly string[],
+  editingId?: string,
+): { ok: true; config: CustomProviderConfig } | { ok: false; error: string } {
+  const displayName = draft.displayName.trim();
+  if (!displayName || displayName.length > 80) {
+    return { ok: false, error: "请填写 1~80 字的服务商名称" };
+  }
+  const id = (draft.id.trim() || slugifyProviderId(displayName)).toLowerCase();
+  if (!CUSTOM_PROVIDER_ID_RE.test(id)) {
+    return { ok: false, error: "服务商 ID 需为 2~48 位小写字母、数字或 ._-，且以字母或数字开头" };
+  }
+  const normalizedEditing = editingId?.toLowerCase();
+  if (id !== normalizedEditing) {
+    if (BUILTIN_PROVIDER_IDS.includes(id)) {
+      return { ok: false, error: `服务商 ID「${id}」与内置服务商重名，请更换其他 ID` };
+    }
+    if (existingProviderIds.some((existing) => existing.toLowerCase() === id)) {
+      return { ok: false, error: `服务商 ID「${id}」已存在，请使用唯一 ID` };
+    }
+  }
+  const baseUrl = draft.baseUrl.trim();
+  if (!/^https?:\/\/\S+/i.test(baseUrl) || baseUrl.length > 512) {
+    return { ok: false, error: "Base URL 必须以 http:// 或 https:// 开头" };
+  }
+  try {
+    new URL(baseUrl);
+  } catch {
+    return { ok: false, error: "Base URL 格式无效，请填写完整地址（例如 https://api.example.com/v1）" };
+  }
+  const capabilities = Array.from(new Set(draft.capabilities));
+  if (capabilities.length === 0) {
+    return { ok: false, error: "请至少选择一项支持的能力（语言 / 图片 / 配音）" };
+  }
+  const llmModels = parseModelIdList(draft.llmModelsRaw ?? "");
+  const imageModels = parseModelIdList(draft.imageModelsRaw ?? "");
+  const speechModels = parseModelIdList(draft.speechModelsRaw ?? "");
+  const defaultSpeechVoice = draft.defaultSpeechVoice?.trim().slice(0, 64) || undefined;
+  const description = draft.description?.trim().slice(0, 200) || undefined;
+
+  const config: CustomProviderConfig = {
+    id,
+    displayName,
+    ...(description ? { description } : {}),
+    enabled: draft.enabled ?? true,
+    baseUrl: baseUrl.replace(/\/+$/, ""),
+    capabilities,
+    llmProtocol: draft.llmProtocol ?? "openai-completions",
+    ...(capabilities.includes("image")
+      ? { imageProtocol: draft.imageProtocol ?? "openai-images" }
+      : {}),
+    ...(capabilities.includes("speech")
+      ? { speechProtocol: draft.speechProtocol ?? "openai-speech" }
+      : {}),
+    llmModels: capabilities.includes("llm") ? llmModels : [],
+    imageModels: capabilities.includes("image") ? imageModels : [],
+    speechModels: capabilities.includes("speech") ? speechModels : [],
+    ...(capabilities.includes("speech") && defaultSpeechVoice ? { defaultSpeechVoice } : {}),
+  };
+  return { ok: true, config };
+}
+
+export function matchesProviderCapabilityFilter(
+  provider: ProviderCatalogEntry,
+  filter: ProviderCapabilityFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "audio") {
+    return provider.capabilities.some((cap) => AUDIO_CAPABILITIES.has(cap));
+  }
+  return provider.capabilities.includes(filter);
+}
+
+export function filterProvidersCatalog(
+  providers: readonly ProviderCatalogEntry[],
+  opts: { filter: ProviderCapabilityFilter; query?: string },
+): { connected: ProviderCatalogEntry[]; available: ProviderCatalogEntry[] } {
+  const q = (opts.query ?? "").trim().toLowerCase();
+  const connected: ProviderCatalogEntry[] = [];
+  const available: ProviderCatalogEntry[] = [];
+  for (const p of providers) {
+    if (!matchesProviderCapabilityFilter(p, opts.filter)) continue;
+    if (q) {
+      const capText = p.capabilities.map((c) => PROVIDER_CAPABILITY_LABELS[c] ?? c).join(" ");
+      const haystack = [
+        p.id,
+        p.displayName,
+        p.description,
+        p.statusHint ?? "",
+        capText,
+        ...p.llmModels,
+        ...p.imageModels,
+        ...p.speechModels,
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(q)) continue;
+    }
+    if (p.connected) connected.push(p);
+    else available.push(p);
+  }
+  return { connected, available };
+}
+
+export function encodeMediaModelRef(ref: MediaModelRef | null | undefined): string {
+  if (!ref?.providerId || !ref?.modelId) return "";
+  return `${ref.providerId}::${ref.modelId}`;
+}
+
+export function decodeMediaModelRef(raw: string): MediaModelRef | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const idx = trimmed.indexOf("::");
+  if (idx <= 0 || idx >= trimmed.length - 2) return null;
+  const providerId = trimmed.slice(0, idx).trim();
+  const modelId = trimmed.slice(idx + 2).trim();
+  if (!providerId || !modelId) return null;
+  return { providerId, modelId };
+}
+
+export function applyMediaDefaultChange(
+  settings: AiSettings,
+  capability: MediaDefaultCapabilityKey,
+  ref: MediaModelRef | null,
+): AiSettings {
+  const prevDefaults: MediaDefaults = { ...(settings.mediaDefaults ?? {}) };
+  prevDefaults[capability] = ref;
+  return {
+    ...settings,
+    mediaDefaults: prevDefaults,
+  };
+}
+
+export function removeCustomProviderFromSettings(
+  settings: AiSettings,
+  providerId: string,
+): AiSettings {
+  const nextCustom = (settings.customProviders ?? []).filter((c) => c.id !== providerId);
+  const prevDefaults = settings.mediaDefaults;
+  let nextDefaults: MediaDefaults | undefined = prevDefaults ? { ...prevDefaults } : undefined;
+  if (nextDefaults) {
+    const keys: readonly MediaDefaultCapabilityKey[] = [
+      "image",
+      "video",
+      "model3d",
+      "speech",
+      "sfx",
+      "music",
+    ];
+    for (const k of keys) {
+      if (nextDefaults[k]?.providerId === providerId) {
+        nextDefaults[k] = null;
+      }
+    }
+  }
+  let nextByok = settings.byok;
+  if (settings.byok.providerId === providerId) {
+    const nextProfiles = { ...(settings.byok.providerProfiles ?? {}) };
+    delete nextProfiles[providerId];
+    nextByok = {
+      presetId: "openai",
+      providerId: "openai",
+      modelId: nextProfiles.openai?.modelId ?? "gpt-4.1",
+      providerProfiles: nextProfiles,
+    };
+  }
+  return {
+    ...settings,
+    byok: nextByok,
+    customProviders: nextCustom,
+    ...(nextDefaults ? { mediaDefaults: nextDefaults } : {}),
+  };
+}
+
+export function resolveEffectiveImageModel(
+  caps: MediaCapabilitiesStatus | null,
+  overrideValue: string,
+): CapabilityModelOption | null {
+  if (!caps) return null;
+  const list = caps.availableModels.image;
+  const ref = decodeMediaModelRef(overrideValue);
+  if (ref) {
+    const matched = list.find((m) => m.providerId === ref.providerId && m.modelId === ref.modelId);
+    if (matched) return matched;
+  }
+  return caps.resolvedDefaults.image ?? list[0] ?? null;
+}
+
+export function resolveEffectiveSpeechModel(
+  caps: MediaCapabilitiesStatus | null,
+  overrideValue: string,
+): CapabilityModelOption | null {
+  if (!caps) return null;
+  const list = caps.availableModels.speech;
+  const ref = decodeMediaModelRef(overrideValue);
+  if (ref) {
+    const matched = list.find((m) => m.providerId === ref.providerId && m.modelId === ref.modelId);
+    if (matched) return matched;
+  }
+  return caps.resolvedDefaults.speech ?? list[0] ?? null;
+}
+
+export function resolveSpeechVoiceOptions(model: CapabilityModelOption | null): {
+  voices: readonly CapabilityVoiceOption[];
+  supportsFreeform: boolean;
+  defaultVoice: string;
+} {
+  if (!model) {
+    return { voices: [], supportsFreeform: true, defaultVoice: "" };
+  }
+  let voices: readonly CapabilityVoiceOption[] = model.voices ?? [];
+  if (voices.length === 0) {
+    if (model.protocol === "gemini-tts") {
+      voices = GEMINI_TTS_VOICES;
+    } else if (model.protocol === "openai-speech" && model.providerId === "openai") {
+      voices = OPENAI_SPEECH_VOICES;
+    }
+  }
+  const supportsFreeform = Boolean(model.supportsFreeformVoice) || voices.length === 0 || model.protocol === "openai-speech";
+  const defaultVoice =
+    voices[0]?.id ?? (model.protocol === "gemini-tts" ? "Sadaltager" : "coral");
+  return { voices, supportsFreeform, defaultVoice };
+}
+
+interface BuiltinFallbackProviderSpec {
+  id: string;
+  displayName: string;
+  description: string;
+  kind: ProviderCatalogEntry["kind"];
+  requiresSecret: boolean;
+  capabilities: ProviderCapability[];
+  baseUrl?: string;
+  llmProtocol?: ByokApiProtocol;
+  imageProtocol?: ImageAdapterProtocol;
+  speechProtocol?: SpeechAdapterProtocol;
+  llmModels: string[];
+  imageModels: string[];
+  speechModels: string[];
+  defaultSpeechVoice?: string;
+}
+
+const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
+  {
+    id: "openai",
+    displayName: "OpenAI",
+    description: "GPT 对话、GPT Image 生图与 OpenAI 语音合成",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm", "image", "speech"],
+    baseUrl: "https://api.openai.com/v1",
+    llmProtocol: "openai-responses",
+    imageProtocol: "openai-images",
+    speechProtocol: "openai-speech",
+    llmModels: ["gpt-4.1", "gpt-4.1-mini", "o3"],
+    imageModels: ["gpt-image-1", "gpt-image-1-mini", "dall-e-3"],
+    speechModels: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+    defaultSpeechVoice: "coral",
+  },
+  {
+    id: "google",
+    displayName: "Google Gemini",
+    description: "Gemini 对话、原生生图与多音色配音",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm", "image", "speech"],
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    llmProtocol: "google-generative-ai",
+    imageProtocol: "gemini-image",
+    speechProtocol: "gemini-tts",
+    llmModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    imageModels: ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"],
+    speechModels: ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"],
+    defaultSpeechVoice: "Sadaltager",
+  },
+  {
+    id: "anthropic",
+    displayName: "Anthropic (Claude)",
+    description: "Claude 系列编程与游戏创作模型",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm"],
+    baseUrl: "https://api.anthropic.com",
+    llmProtocol: "anthropic-messages",
+    llmModels: ["claude-sonnet-4-6", "claude-opus-4-6"],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "deepseek",
+    displayName: "DeepSeek",
+    description: "高性价比代码与逻辑推理模型",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm"],
+    baseUrl: "https://api.deepseek.com",
+    llmProtocol: "openai-completions",
+    llmModels: ["deepseek-chat", "deepseek-reasoner"],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "openrouter",
+    displayName: "OpenRouter",
+    description: "统一聚合路由，支持多家对话与生图模型",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm", "image"],
+    baseUrl: "https://openrouter.ai/api/v1",
+    llmProtocol: "openai-completions",
+    imageProtocol: "openrouter-chat-image",
+    llmModels: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro"],
+    imageModels: ["google/gemini-2.5-flash-image-preview", "openai/gpt-5-image-mini"],
+    speechModels: [],
+  },
+  {
+    id: "codex-cli",
+    displayName: "Codex CLI",
+    description: "复用本机已登录的 Codex CLI，免 API Key",
+    kind: "local-cli",
+    requiresSecret: false,
+    capabilities: ["llm", "image"],
+    imageProtocol: "codex-cli",
+    llmModels: [],
+    imageModels: ["codex-image"],
+    speechModels: [],
+  },
+  {
+    id: "claude-code",
+    displayName: "Claude Code CLI",
+    description: "复用本机已登录的 Claude Code CLI，免 API Key",
+    kind: "local-cli",
+    requiresSecret: false,
+    capabilities: ["llm"],
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "pressmake-procedural",
+    displayName: "内置程序化音频",
+    description: "离线零依赖实时合成游戏音效（SFX）与背景音乐（BGM）",
+    kind: "local-builtin",
+    requiresSecret: false,
+    capabilities: ["sfx", "music"],
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+  },
+];
+
+export function buildFallbackMediaCapabilities(
+  settings: AiSettings,
+  configuredProviders: readonly string[],
+  codexStatus?: CodexDiscoveryStatus | null,
+  claudeStatus?: ClaudeCodeDiscoveryStatus | null,
+): MediaCapabilitiesStatus {
+  const configuredSet = new Set(configuredProviders);
+  const providers: ProviderCatalogEntry[] = [];
+  const availableImage: CapabilityModelOption[] = [];
+  const availableSpeech: CapabilityModelOption[] = [];
+  const availableSfx: CapabilityModelOption[] = [];
+  const availableMusic: CapabilityModelOption[] = [];
+
+  for (const def of FALLBACK_BUILTIN_PROVIDERS) {
+    const override = settings.providers?.[def.id];
+    const hasSecret = configuredSet.has(def.id);
+    let connected = false;
+    let enabled = override?.enabled ?? true;
+    let statusHint: string | undefined;
+
+    if (def.kind === "byok-cloud") {
+      connected = hasSecret;
+      statusHint = hasSecret ? "已存 Key" : "未配置 Key";
+    } else if (def.id === "codex-cli") {
+      const cliReady = Boolean(codexStatus?.found && codexStatus.compatible && codexStatus.signedIn);
+      enabled = Boolean(settings.codex.enabled);
+      connected = enabled || cliReady;
+      statusHint = cliReady
+        ? `本机已就绪${codexStatus?.version ? ` (${codexStatus.version})` : ""}`
+        : enabled
+          ? "已启用"
+          : "本机 CLI 未就绪";
+    } else if (def.id === "claude-code") {
+      const cliReady = Boolean(claudeStatus?.found && claudeStatus.compatible && claudeStatus.signedIn);
+      enabled = Boolean(settings.claudeCode?.enabled);
+      connected = enabled || cliReady;
+      statusHint = cliReady
+        ? `本机已就绪${claudeStatus?.version ? ` (${claudeStatus.version})` : ""}`
+        : enabled
+          ? "已启用"
+          : "本机 CLI 未就绪";
+    } else if (def.kind === "local-builtin") {
+      connected = true;
+      enabled = override?.enabled ?? true;
+      statusHint = "内置离线可用";
+    }
+
+    const imageModels =
+      override?.imageModels && override.imageModels.length > 0 ? override.imageModels : def.imageModels;
+    const speechModels =
+      override?.speechModels && override.speechModels.length > 0 ? override.speechModels : def.speechModels;
+    const baseUrl = override?.baseUrl?.trim() || def.baseUrl;
+    const defaultSpeechVoice = override?.defaultSpeechVoice?.trim() || def.defaultSpeechVoice;
+
+    providers.push({
+      id: def.id,
+      displayName: def.displayName,
+      description: def.description,
+      kind: def.kind,
+      builtIn: true,
+      connected,
+      enabled,
+      hasSecret,
+      requiresSecret: def.requiresSecret,
+      capabilities: [...def.capabilities],
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(def.llmProtocol ? { llmProtocol: def.llmProtocol } : {}),
+      ...(def.imageProtocol ? { imageProtocol: def.imageProtocol } : {}),
+      ...(def.speechProtocol ? { speechProtocol: def.speechProtocol } : {}),
+      llmModels: [...def.llmModels],
+      imageModels: [...imageModels],
+      speechModels: [...speechModels],
+      ...(defaultSpeechVoice ? { defaultSpeechVoice } : {}),
+      ...(statusHint ? { statusHint } : {}),
+    });
+
+    const codexImageAllowed = def.id !== "codex-cli" || Boolean(settings.codex.imageGenerationEnabled);
+    if (connected && enabled && def.imageProtocol && codexImageAllowed) {
+      for (const modelId of imageModels) {
+        availableImage.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId === "codex-image" ? "Codex 原生生图" : modelId,
+          capability: "image",
+          protocol: def.imageProtocol,
+        });
+      }
+    }
+    if (connected && enabled && def.speechProtocol) {
+      const voices =
+        def.speechProtocol === "gemini-tts"
+          ? [...GEMINI_TTS_VOICES]
+          : [...OPENAI_SPEECH_VOICES];
+      for (const modelId of speechModels) {
+        availableSpeech.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "speech",
+          protocol: def.speechProtocol,
+          voices,
+          supportsFreeformVoice: def.speechProtocol === "openai-speech",
+        });
+      }
+    }
+    if (def.id === "pressmake-procedural" && enabled) {
+      availableSfx.push({
+        providerId: def.id,
+        providerName: def.displayName,
+        modelId: "procedural-sfx",
+        displayName: "内置程序化音效",
+        capability: "sfx",
+        protocol: "procedural-audio",
+      });
+      availableMusic.push({
+        providerId: def.id,
+        providerName: def.displayName,
+        modelId: "procedural-bgm",
+        displayName: "内置程序化音乐",
+        capability: "music",
+        protocol: "procedural-audio",
+      });
+    }
+  }
+
+  for (const custom of settings.customProviders ?? []) {
+    const hasSecret = configuredSet.has(custom.id);
+    const keylessLoopback = isLoopbackBaseUrl(custom.baseUrl);
+    const connected = hasSecret || keylessLoopback;
+    const enabled = custom.enabled !== false;
+    providers.push({
+      id: custom.id,
+      displayName: custom.displayName,
+      description: custom.description?.trim() || custom.baseUrl,
+      kind: "custom",
+      builtIn: false,
+      connected,
+      enabled,
+      hasSecret,
+      requiresSecret: !keylessLoopback,
+      capabilities: [...custom.capabilities],
+      baseUrl: custom.baseUrl,
+      llmProtocol: custom.llmProtocol,
+      ...(custom.imageProtocol ? { imageProtocol: custom.imageProtocol } : {}),
+      ...(custom.speechProtocol ? { speechProtocol: custom.speechProtocol } : {}),
+      llmModels: [...(custom.llmModels ?? [])],
+      imageModels: [...(custom.imageModels ?? [])],
+      speechModels: [...(custom.speechModels ?? [])],
+      ...(custom.defaultSpeechVoice ? { defaultSpeechVoice: custom.defaultSpeechVoice } : {}),
+      statusHint: hasSecret ? "已存 Key" : keylessLoopback ? "本机免 Key" : "未配置 Key",
+    });
+
+    if (connected && enabled && custom.capabilities.includes("image")) {
+      const proto = custom.imageProtocol ?? "openai-images";
+      const imgs = custom.imageModels.length > 0 ? custom.imageModels : ["default-image"];
+      for (const modelId of imgs) {
+        availableImage.push({
+          providerId: custom.id,
+          providerName: custom.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "image",
+          protocol: proto,
+        });
+      }
+    }
+    if (connected && enabled && custom.capabilities.includes("speech")) {
+      const proto = custom.speechProtocol ?? "openai-speech";
+      const speeches = custom.speechModels.length > 0 ? custom.speechModels : ["tts-1"];
+      const voices = proto === "gemini-tts" ? [...GEMINI_TTS_VOICES] : [...OPENAI_SPEECH_VOICES];
+      for (const modelId of speeches) {
+        availableSpeech.push({
+          providerId: custom.id,
+          providerName: custom.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "speech",
+          protocol: proto,
+          voices,
+          supportsFreeformVoice: true,
+        });
+      }
+    }
+  }
+
+  const pickDefault = (
+    list: readonly CapabilityModelOption[],
+    configured: MediaModelRef | null | undefined,
+  ): CapabilityModelOption | null => {
+    if (configured) {
+      const found = list.find(
+        (m) => m.providerId === configured.providerId && m.modelId === configured.modelId,
+      );
+      if (found) return found;
+    }
+    return list[0] ?? null;
+  };
+
+  const defaults = settings.mediaDefaults ?? {};
+  const resolvedImage = pickDefault(availableImage, defaults.image);
+  const resolvedSpeech = pickDefault(availableSpeech, defaults.speech);
+  const resolvedSfx = pickDefault(availableSfx, defaults.sfx);
+  const resolvedMusic = pickDefault(availableMusic, defaults.music);
+
+  return {
+    providers,
+    availableModels: {
+      image: availableImage,
+      video: [],
+      model3d: [],
+      speech: availableSpeech,
+      sfx: availableSfx,
+      music: availableMusic,
+    },
+    resolvedDefaults: {
+      image: resolvedImage,
+      video: null,
+      model3d: null,
+      speech: resolvedSpeech,
+      sfx: resolvedSfx,
+      music: resolvedMusic,
+    },
+    configuredDefaults: defaults,
+    imageAvailable: availableImage.length > 0,
+    speechAvailable: availableSpeech.length > 0,
+    sfxAvailable: availableSfx.length > 0,
+    musicAvailable: availableMusic.length > 0,
+    videoAvailable: false,
+    model3dAvailable: false,
+  };
+}
+
 const desktop: PressMakeDesktopBridge =
   typeof window !== "undefined"
     ? window.pressmakeDesktop
@@ -377,9 +1053,9 @@ const DEFAULT_AI_SETTINGS: AiSettings = {
   claudeCode: {
     ...DEFAULT_CLAUDE_CODE_SETTINGS,
   },
-  media: {
-    ...DEFAULT_MEDIA_GENERATION_SETTINGS,
-  },
+  providers: {},
+  customProviders: [],
+  mediaDefaults: {},
 };
 
 const state = {
@@ -443,7 +1119,17 @@ const state = {
   mediaCaps: null as MediaCapabilitiesStatus | null,
   ttsBusy: false,
   ttsLastResult: null as { tts: TtsGenerationResult; outputPath?: string } | null,
-  aiModalTab: "codex-cli" as SettingsModalTab,
+  assetImageModelOverride: "",
+  ttsModelOverride: "",
+  aiModalTab: "agent" as SettingsModalTab,
+  agentEngineTab: "codex-cli" as AiEngineMode,
+  providerFilter: "all" as ProviderCapabilityFilter,
+  providerSearch: "",
+  expandedProviderId: null as string | null,
+  providerAddOpen: false,
+  customProvIdManuallyEdited: false,
+  providerTestStatusById: new Map<string, string>(),
+  customLlmModelsById: new Map<string, ByokModelDiscoveryResult>(),
   aiModalProjectId: null as string | null,
   codexProbeSequence: 0,
   codexModelEdited: false,
@@ -629,13 +1315,17 @@ function bindWorkbenchDom() {
     btnFullReset: el<HTMLButtonElement>("btn-full-reset"),
     btnFullSave: el<HTMLButtonElement>("btn-full-save"),
     assetsImgCapBadge: el<HTMLButtonElement>("assets-img-cap-badge"),
+    assetsImgUnconfiguredBanner: el<HTMLDivElement>("assets-img-unconfigured-banner"),
+    btnAssetsOpenImageProviders: el<HTMLButtonElement>("btn-assets-open-image-providers"),
     assetSlotGrid: el<HTMLDivElement>("asset-slot-grid"),
-    ttsCapBadge: el<HTMLSpanElement>("tts-cap-badge"),
+    ttsCapBadge: el<HTMLButtonElement>("tts-cap-badge"),
     ttsUnconfiguredBanner: el<HTMLDivElement>("tts-unconfigured-banner"),
-    btnTtsOpenGeminiSettings: el<HTMLButtonElement>("btn-tts-open-gemini-settings"),
+    btnTtsOpenSpeechSettings: el<HTMLButtonElement>("btn-tts-open-speech-settings"),
     ttsControlsBox: el<HTMLDivElement>("tts-controls-box"),
     ttsScriptInput: el<HTMLTextAreaElement>("tts-script-input"),
+    ttsModelSelect: el<HTMLSelectElement>("tts-model-select"),
     ttsVoiceSelect: el<HTMLSelectElement>("tts-voice-select"),
+    ttsVoiceCustomInput: el<HTMLInputElement>("tts-voice-custom-input"),
     ttsStyleInput: el<HTMLInputElement>("tts-style-input"),
     ttsOutputPathInput: el<HTMLInputElement>("tts-output-path-input"),
     ttsStatusHint: el<HTMLSpanElement>("tts-status-hint"),
@@ -671,20 +1361,51 @@ function bindWorkbenchDom() {
     aiSettingsModal: el<HTMLDivElement>("ai-settings-modal"),
     btnCloseAiModal: el<HTMLButtonElement>("btn-close-ai-modal"),
     aiModalTabs: el<HTMLDivElement>("ai-modal-tabs"),
+    aiPanelAgent: el<HTMLDivElement>("ai-panel-agent"),
+    aiPanelProviders: el<HTMLDivElement>("ai-panel-providers"),
+    agentEngineTabs: el<HTMLDivElement>("agent-engine-tabs"),
     aiPanelCodex: el<HTMLDivElement>("ai-panel-codex"),
     aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
     aiPanelClaude: el<HTMLDivElement>("ai-panel-claude"),
     aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
-    settingsMediaCard: el<HTMLElement>("settings-media-card"),
-    settingsMediaStatusBadge: el<HTMLSpanElement>("settings-media-status-badge"),
-    selMediaImageProvider: el<HTMLSelectElement>("sel-media-image-provider"),
-    inpMediaGeminiImageModel: el<HTMLInputElement>("inp-media-gemini-image-model"),
-    inpMediaGeminiTtsModel: el<HTMLInputElement>("inp-media-gemini-tts-model"),
-    selMediaGeminiTtsVoice: el<HTMLSelectElement>("sel-media-gemini-tts-voice"),
+    navBadgeAgent: el<HTMLSpanElement>("nav-badge-agent"),
+    navBadgeProviders: el<HTMLSpanElement>("nav-badge-providers"),
     navBadgeCodex: el<HTMLSpanElement>("nav-badge-codex"),
     navBadgeByok: el<HTMLSpanElement>("nav-badge-byok"),
     navBadgeClaude: el<HTMLSpanElement>("nav-badge-claude"),
     navBadgeGodot: el<HTMLSpanElement>("nav-badge-godot"),
+    inpProviderSearch: el<HTMLInputElement>("inp-provider-search"),
+    btnProviderAdd: el<HTMLButtonElement>("btn-provider-add"),
+    providerCapFilters: el<HTMLDivElement>("provider-cap-filters"),
+    providerAddCard: el<HTMLElement>("provider-add-card"),
+    btnProviderAddClose: el<HTMLButtonElement>("btn-provider-add-close"),
+    inpCustomProvName: el<HTMLInputElement>("inp-custom-prov-name"),
+    inpCustomProvId: el<HTMLInputElement>("inp-custom-prov-id"),
+    inpCustomProvBaseUrl: el<HTMLInputElement>("inp-custom-prov-baseurl"),
+    inpCustomProvKey: el<HTMLInputElement>("inp-custom-prov-key"),
+    customProvKeyHint: el<HTMLParagraphElement>("custom-prov-key-hint"),
+    customProvCaps: el<HTMLDivElement>("custom-prov-caps"),
+    customProvLlmFields: el<HTMLDivElement>("custom-prov-llm-fields"),
+    selCustomProvLlmProto: el<HTMLSelectElement>("sel-custom-prov-llm-proto"),
+    inpCustomProvLlmModels: el<HTMLInputElement>("inp-custom-prov-llm-models"),
+    customProvImageFields: el<HTMLDivElement>("custom-prov-image-fields"),
+    selCustomProvImageProto: el<HTMLSelectElement>("sel-custom-prov-image-proto"),
+    inpCustomProvImageModels: el<HTMLInputElement>("inp-custom-prov-image-models"),
+    customProvSpeechFields: el<HTMLDivElement>("custom-prov-speech-fields"),
+    selCustomProvSpeechProto: el<HTMLSelectElement>("sel-custom-prov-speech-proto"),
+    inpCustomProvSpeechModels: el<HTMLInputElement>("inp-custom-prov-speech-models"),
+    inpCustomProvSpeechVoice: el<HTMLInputElement>("inp-custom-prov-speech-voice"),
+    customProvError: el<HTMLDivElement>("custom-prov-error"),
+    btnCustomProvCancel: el<HTMLButtonElement>("btn-custom-prov-cancel"),
+    btnCustomProvSubmit: el<HTMLButtonElement>("btn-custom-prov-submit"),
+    providerDefaultsRows: el<HTMLDivElement>("provider-defaults-rows"),
+    providersConnectedSection: el<HTMLElement>("providers-connected-section"),
+    providersConnectedCount: el<HTMLSpanElement>("providers-connected-count"),
+    providersConnectedList: el<HTMLDivElement>("providers-connected-list"),
+    providersAvailableSection: el<HTMLElement>("providers-available-section"),
+    providersAvailableCount: el<HTMLSpanElement>("providers-available-count"),
+    providersAvailableList: el<HTMLDivElement>("providers-available-list"),
+    providersEmptyState: el<HTMLDivElement>("providers-empty-state"),
     aiModalFootHint: el<HTMLSpanElement>("ai-modal-foot-hint"),
     codexStatusTitle: el<HTMLElement>("codex-status-title"),
     codexStatusDetail: el<HTMLParagraphElement>("codex-status-detail"),
@@ -978,6 +1699,27 @@ function isAnyWriteRunning(): boolean {
   return state.isBootstrapping || state.isMutatingTurn;
 }
 
+function getEffectiveMediaCapabilities(): MediaCapabilitiesStatus {
+  if (state.mediaCaps && Array.isArray(state.mediaCaps.providers) && state.mediaCaps.providers.length > 0) {
+    return state.mediaCaps;
+  }
+  return buildFallbackMediaCapabilities(
+    state.aiSettings,
+    state.configuredProviders,
+    state.codexStatus,
+    state.claudeStatus,
+  );
+}
+
+function getConnectedCustomLlmProviders(): CustomProviderConfig[] {
+  return (state.aiSettings.customProviders ?? []).filter(
+    (c) =>
+      c.enabled !== false &&
+      c.capabilities.includes("llm") &&
+      (state.configuredProviders.includes(c.id) || isLoopbackBaseUrl(c.baseUrl)),
+  );
+}
+
 function isAiReady(): boolean {
   if (state.aiSettings.activeEngine === "codex-cli") {
     return Boolean(state.aiSettings.codex.enabled);
@@ -985,12 +1727,18 @@ function isAiReady(): boolean {
   if (state.aiSettings.activeEngine === "claude-code") {
     return Boolean(state.aiSettings.claudeCode?.enabled);
   }
-  return state.configuredProviders.includes(state.aiSettings.byok.providerId);
+  const activeProviderId = state.aiSettings.byok.providerId;
+  if (state.configuredProviders.includes(activeProviderId)) return true;
+  const custom = (state.aiSettings.customProviders ?? []).find(
+    (c) => c.id === activeProviderId && c.enabled !== false && c.capabilities.includes("llm"),
+  );
+  return Boolean(custom && isLoopbackBaseUrl(custom.baseUrl));
 }
 
 function hasAnySwitcherCandidate(): boolean {
   if (isAiReady()) return true;
   if (state.configuredProviders.length > 0) return true;
+  if (getConnectedCustomLlmProviders().length > 0) return true;
   if (state.aiSettings.codex.enabled || (state.codexStatus?.found && state.codexStatus.compatible && state.codexStatus.signedIn)) {
     return true;
   }
@@ -1001,10 +1749,11 @@ function hasAnySwitcherCandidate(): boolean {
 }
 
 function isImageGenerationAvailable(): boolean {
-  if (state.mediaCaps) return state.mediaCaps.imageAvailable;
-  const codexOk = Boolean(state.aiSettings.codex.enabled && state.aiSettings.codex.imageGenerationEnabled);
-  const geminiOk = state.configuredProviders.includes("google");
-  return codexOk || geminiOk;
+  return getEffectiveMediaCapabilities().imageAvailable;
+}
+
+function isSpeechGenerationAvailable(): boolean {
+  return getEffectiveMediaCapabilities().speechAvailable;
 }
 
 function formatCompactTokens(total: number): string {
@@ -1017,6 +1766,41 @@ function resolveByokModelDisplayName(presetId: ByokPresetId, modelId: string): s
   const catalog = state.byokModelsByPreset.get(presetId);
   const found = catalog?.models.find((m) => m.id === modelId);
   return found?.name ?? modelId;
+}
+
+function getActiveConversationModelSummary(): string {
+  const ready = isAiReady();
+  if (state.aiSettings.activeEngine === "codex-cli") {
+    const modelId = state.aiSettings.codex.modelId || "Codex 默认模型";
+    const codexFound = state.codexStatus?.models.find((m) => m.id === modelId);
+    const modelLabel = codexFound?.displayName ?? modelId;
+    const eff = state.aiSettings.codex.reasoningEffort;
+    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
+    return state.aiSettings.codex.enabled
+      ? `本机 Codex · ${modelLabel}${effSuffix}`
+      : "本机 Codex（未开启）";
+  }
+  if (state.aiSettings.activeEngine === "claude-code") {
+    const cc = state.aiSettings.claudeCode;
+    const modelId = cc?.modelId || "Claude 默认模型";
+    const found = state.claudeStatus?.models.find((m) => m.id === modelId);
+    const modelLabel = found?.displayName ?? modelId;
+    const eff = cc?.effort;
+    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
+    return cc?.enabled ? `Claude Code · ${modelLabel}${effSuffix}` : "Claude Code（未开启）";
+  }
+  const custom = (state.aiSettings.customProviders ?? []).find(
+    (c) => c.id === state.aiSettings.byok.providerId,
+  );
+  const preset = state.byokPresets.find((p) => p.id === state.aiSettings.byok.presetId);
+  const label = custom?.displayName ?? preset?.displayName ?? state.aiSettings.byok.providerId;
+  const modelLabel = custom
+    ? state.customLlmModelsById.get(custom.id)?.models.find((m) => m.id === state.aiSettings.byok.modelId)?.name ??
+      state.aiSettings.byok.modelId
+    : resolveByokModelDisplayName(state.aiSettings.byok.presetId, state.aiSettings.byok.modelId);
+  const tl = state.aiSettings.byok.thinkingLevel;
+  const tlSuffix = tl ? ` · ${THINKING_SHORT_LABELS[tl] ?? tl}` : "";
+  return ready ? `${label} · ${modelLabel}${tlSuffix}` : "未连接 AI · 点击设置";
 }
 
 const THINKING_SHORT_LABELS: Record<string, string> = {
@@ -1034,47 +1818,21 @@ function updateAiFooterChrome(): void {
   const canOpenSwitcher = hasAnySwitcherCandidate();
   dom.composerAiDot.className = ready ? "status-dot" : "status-dot amber";
   dom.composerAiCaret.classList.toggle("hidden", !canOpenSwitcher);
-  if (state.aiSettings.activeEngine === "codex-cli") {
-    const modelId = state.aiSettings.codex.modelId || "Codex 默认模型";
-    const codexFound = state.codexStatus?.models.find((m) => m.id === modelId);
-    const modelLabel = codexFound?.displayName ?? modelId;
-    const eff = state.aiSettings.codex.reasoningEffort;
-    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
-    dom.composerModeLabel.textContent = state.aiSettings.codex.enabled
-      ? `本机 Codex · ${modelLabel}${effSuffix}`
-      : "本机 Codex（未开启）";
-  } else if (state.aiSettings.activeEngine === "claude-code") {
-    const cc = state.aiSettings.claudeCode;
-    const modelId = cc?.modelId || "Claude 默认模型";
-    const found = state.claudeStatus?.models.find((m) => m.id === modelId);
-    const modelLabel = found?.displayName ?? modelId;
-    const eff = cc?.effort;
-    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
-    dom.composerModeLabel.textContent = cc?.enabled
-      ? `Claude Code · ${modelLabel}${effSuffix}`
-      : "Claude Code（未开启）";
-  } else {
-    const preset = state.byokPresets.find((p) => p.id === state.aiSettings.byok.presetId);
-    const label = preset?.displayName ?? state.aiSettings.byok.providerId;
-    const modelLabel = resolveByokModelDisplayName(
-      state.aiSettings.byok.presetId,
-      state.aiSettings.byok.modelId,
-    );
-    const tl = state.aiSettings.byok.thinkingLevel;
-    const tlSuffix = tl ? ` · ${THINKING_SHORT_LABELS[tl] ?? tl}` : "";
-    dom.composerModeLabel.textContent = ready
-      ? `${label} · ${modelLabel}${tlSuffix}`
-      : "未连接 AI · 点击设置";
-  }
+  dom.composerModeLabel.textContent = getActiveConversationModelSummary();
 
   const cost = state.snapshot?.costSummary;
   if (!cost || (cost.totalInputTokens === 0 && cost.totalOutputTokens === 0 && cost.imageGenerations === 0)) {
+    const caps = getEffectiveMediaCapabilities();
     if (state.aiSettings.activeEngine === "codex-cli" && state.aiSettings.codex.enabled) {
-      dom.composerCostLabel.textContent = "本机 Codex 订阅 · 支持自动生图";
+      dom.composerCostLabel.textContent = caps.imageAvailable ? "本机 Codex · 生图已就绪" : "本机 Codex CLI";
     } else if (state.aiSettings.activeEngine === "claude-code" && state.aiSettings.claudeCode?.enabled) {
       dom.composerCostLabel.textContent = "本机 Claude Code CLI";
-    } else if (state.mediaCaps?.geminiImageReady && state.mediaCaps?.geminiTtsReady) {
-      dom.composerCostLabel.textContent = "Gemini 生图/配音已就绪";
+    } else if (caps.imageAvailable && caps.speechAvailable) {
+      dom.composerCostLabel.textContent = "AI 生图 / 配音已就绪";
+    } else if (caps.imageAvailable) {
+      dom.composerCostLabel.textContent = "AI 生图已就绪";
+    } else if (caps.speechAvailable) {
+      dom.composerCostLabel.textContent = "AI 配音已就绪";
     } else {
       dom.composerCostLabel.textContent = "";
     }
@@ -2318,67 +3076,133 @@ function populateImageSwatch(
     });
 }
 
-function populateTtsVoiceSelects(): void {
-  const selects = [dom.ttsVoiceSelect, dom.selMediaGeminiTtsVoice];
-  for (const sel of selects) {
-    if (!sel || sel.options.length > 0) continue;
-    for (const v of GEMINI_TTS_VOICES) {
-      const opt = document.createElement("option");
-      opt.value = v.id;
-      opt.textContent = `${v.label} · ${v.tone}`;
-      sel.appendChild(opt);
+const CUSTOM_SPEECH_VOICE_SENTINEL = "__custom__";
+
+function populateTtsModelAndVoiceSelects(): void {
+  const caps = getEffectiveMediaCapabilities();
+  const speechModels = caps.availableModels.speech;
+
+  // Validate current override still exists in availableModels.speech
+  if (state.ttsModelOverride) {
+    const ref = decodeMediaModelRef(state.ttsModelOverride);
+    const exists = Boolean(
+      ref && speechModels.some((m) => m.providerId === ref.providerId && m.modelId === ref.modelId),
+    );
+    if (!exists) {
+      state.ttsModelOverride = "";
     }
   }
-  const preferredVoice =
-    state.mediaCaps?.geminiTtsVoice ||
-    state.aiSettings.media?.geminiTtsVoice ||
-    DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
-  if (dom.ttsVoiceSelect && !dom.ttsVoiceSelect.dataset.userPicked) {
-    dom.ttsVoiceSelect.value = preferredVoice;
+
+  // Populate #tts-model-select
+  dom.ttsModelSelect.innerHTML = "";
+  const defaultOpt = document.createElement("option");
+  defaultOpt.value = "";
+  const resolvedDef = caps.resolvedDefaults.speech;
+  defaultOpt.textContent = resolvedDef
+    ? `默认（${resolvedDef.providerName} · ${resolvedDef.displayName}）`
+    : "默认（未配置配音模型）";
+  dom.ttsModelSelect.appendChild(defaultOpt);
+  for (const m of speechModels) {
+    const opt = document.createElement("option");
+    opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
+    opt.textContent = `${m.providerName} · ${m.displayName}`;
+    dom.ttsModelSelect.appendChild(opt);
   }
-  if (dom.selMediaGeminiTtsVoice) {
-    dom.selMediaGeminiTtsVoice.value =
-      state.aiSettings.media?.geminiTtsVoice ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
+  dom.ttsModelSelect.value = state.ttsModelOverride;
+  dom.ttsModelSelect.disabled = speechModels.length === 0;
+
+  // Populate dynamic voice selector for currently effective speech model
+  const activeModel = resolveEffectiveSpeechModel(caps, state.ttsModelOverride);
+  const voiceSpec = resolveSpeechVoiceOptions(activeModel);
+  const prevVoice = dom.ttsVoiceSelect.value;
+  const prevCustom = dom.ttsVoiceCustomInput.value.trim();
+
+  dom.ttsVoiceSelect.innerHTML = "";
+  if (voiceSpec.voices.length === 0) {
+    dom.ttsVoiceSelect.classList.add("hidden");
+    dom.ttsVoiceCustomInput.classList.remove("hidden");
+    if (!prevCustom && voiceSpec.defaultVoice) {
+      dom.ttsVoiceCustomInput.placeholder = `输入音色 ID（如 ${voiceSpec.defaultVoice}、af_heart）`;
+    }
+    return;
+  }
+
+  dom.ttsVoiceSelect.classList.remove("hidden");
+  for (const v of voiceSpec.voices) {
+    const opt = document.createElement("option");
+    opt.value = v.id;
+    opt.textContent = v.tone ? `${v.label} · ${v.tone}` : v.label;
+    dom.ttsVoiceSelect.appendChild(opt);
+  }
+  if (voiceSpec.supportsFreeform) {
+    const customOpt = document.createElement("option");
+    customOpt.value = CUSTOM_SPEECH_VOICE_SENTINEL;
+    customOpt.textContent = "自定义音色名…";
+    dom.ttsVoiceSelect.appendChild(customOpt);
+  }
+
+  const configuredDefaultVoice =
+    state.aiSettings.mediaDefaults?.defaultSpeechVoice ||
+    caps.providers.find((p) => p.id === activeModel?.providerId)?.defaultSpeechVoice ||
+    voiceSpec.defaultVoice;
+
+  if (prevVoice === CUSTOM_SPEECH_VOICE_SENTINEL && voiceSpec.supportsFreeform) {
+    dom.ttsVoiceSelect.value = CUSTOM_SPEECH_VOICE_SENTINEL;
+    dom.ttsVoiceCustomInput.classList.remove("hidden");
+  } else if (prevVoice && voiceSpec.voices.some((v) => v.id === prevVoice)) {
+    dom.ttsVoiceSelect.value = prevVoice;
+    dom.ttsVoiceCustomInput.classList.add("hidden");
+  } else if (configuredDefaultVoice && voiceSpec.voices.some((v) => v.id === configuredDefaultVoice)) {
+    dom.ttsVoiceSelect.value = configuredDefaultVoice;
+    dom.ttsVoiceCustomInput.classList.add("hidden");
+  } else {
+    dom.ttsVoiceSelect.value = voiceSpec.voices[0]!.id;
+    dom.ttsVoiceCustomInput.classList.add("hidden");
   }
 }
 
-function renderMediaCapabilitiesUi(): void {
-  populateTtsVoiceSelects();
-  const caps = state.mediaCaps;
-  const activeProvider =
-    caps?.activeImageProvider ??
-    (state.configuredProviders.includes("google")
-      ? "gemini"
-      : state.aiSettings.codex.enabled && state.aiSettings.codex.imageGenerationEnabled
-        ? "codex"
-        : "none");
+function getSelectedTtsVoiceValue(activeModel: CapabilityModelOption | null): string | undefined {
+  const voiceSpec = resolveSpeechVoiceOptions(activeModel);
+  if (voiceSpec.voices.length === 0 || dom.ttsVoiceSelect.value === CUSTOM_SPEECH_VOICE_SENTINEL) {
+    const custom = dom.ttsVoiceCustomInput.value.trim();
+    return custom || voiceSpec.defaultVoice || undefined;
+  }
+  return dom.ttsVoiceSelect.value.trim() || voiceSpec.defaultVoice || undefined;
+}
 
-  if (activeProvider === "gemini") {
-    const model = caps?.geminiImageModel ?? state.aiSettings.media?.geminiImageModel ?? "gemini-2.5-flash-image";
-    dom.assetsImgCapBadge.textContent = `Gemini 原生生图 · ${model}`;
-    dom.assetsImgCapBadge.classList.add("saved");
-    dom.assetsImgCapBadge.classList.remove("warn");
-  } else if (activeProvider === "codex") {
-    dom.assetsImgCapBadge.textContent = "本机 Codex 生图";
+function renderMediaCapabilitiesUi(): void {
+  const caps = getEffectiveMediaCapabilities();
+  populateTtsModelAndVoiceSelects();
+
+  // Image capability header badge & neutral unconfigured banner
+  const resolvedImg = caps.resolvedDefaults.image;
+  if (caps.imageAvailable && resolvedImg) {
+    dom.assetsImgCapBadge.textContent = `默认生图 · ${resolvedImg.providerName} / ${resolvedImg.displayName}`;
     dom.assetsImgCapBadge.classList.add("saved");
     dom.assetsImgCapBadge.classList.remove("warn");
   } else {
-    dom.assetsImgCapBadge.textContent = "未配置 — 去设置添加 Gemini Key";
+    dom.assetsImgCapBadge.textContent = "未连接生图服务商";
     dom.assetsImgCapBadge.classList.remove("saved");
     dom.assetsImgCapBadge.classList.add("warn");
   }
+  dom.assetsImgUnconfiguredBanner.classList.toggle("hidden", caps.imageAvailable);
 
-  const ttsReady = caps ? caps.geminiTtsReady : state.configuredProviders.includes("google");
-  const ttsModel = caps?.geminiTtsModel ?? state.aiSettings.media?.geminiTtsModel ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel;
-  dom.ttsCapBadge.textContent = ttsReady ? `已就绪 · ${ttsModel}` : "未配置 Gemini Key";
-  dom.ttsCapBadge.classList.toggle("saved", ttsReady);
-  dom.ttsUnconfiguredBanner.classList.toggle("hidden", ttsReady);
+  // Speech capability status & neutral unconfigured banner
+  const speechReady = caps.speechAvailable;
+  const activeSpeechModel = resolveEffectiveSpeechModel(caps, state.ttsModelOverride);
+  dom.ttsCapBadge.textContent =
+    speechReady && activeSpeechModel
+      ? `${activeSpeechModel.providerName} · ${activeSpeechModel.displayName}`
+      : "未连接配音服务商";
+  dom.ttsCapBadge.classList.toggle("saved", speechReady);
+  dom.ttsCapBadge.classList.toggle("warn", !speechReady);
+  dom.ttsUnconfiguredBanner.classList.toggle("hidden", speechReady);
 
   const snap = state.snapshot;
   const syncPending = isSyncPendingSnapshot(snap);
   const inAb = Boolean(stage.getAbState()?.active);
   const canAdopt = Boolean(
-    ttsReady &&
+    speechReady &&
       snap &&
       !state.ttsBusy &&
       !isAnyWriteRunning() &&
@@ -2387,21 +3211,13 @@ function renderMediaCapabilitiesUi(): void {
       !snap.needsRepair &&
       (snap.pointers.previewRev !== null || snap.project.skeletonId === "blank"),
   );
-  dom.btnTtsPreview.disabled = !ttsReady || !snap || state.ttsBusy;
+  dom.btnTtsPreview.disabled = !speechReady || !snap || state.ttsBusy;
   dom.btnTtsAdopt.disabled = !canAdopt;
   dom.ttsStatusHint.textContent = state.ttsBusy
-    ? "正在调用 Gemini TTS 合成无损 WAV 音频…"
-    : ttsReady
-      ? `模型：${ttsModel} · 24kHz WAV 直出，无需 ffmpeg`
-      : "配置 Google Gemini Key 后即可生成游戏旁白与角色配音";
-
-  const mediaParts: string[] = [];
-  if (activeProvider === "gemini") mediaParts.push("生图: Gemini");
-  else if (activeProvider === "codex") mediaParts.push("生图: Codex");
-  else mediaParts.push("生图: 未配置");
-  mediaParts.push(ttsReady ? "配音: Gemini TTS" : "配音: 未配置");
-  dom.settingsMediaStatusBadge.textContent = mediaParts.join(" · ");
-  dom.settingsMediaStatusBadge.classList.toggle("saved", activeProvider !== "none" || ttsReady);
+    ? `正在合成配音${activeSpeechModel ? `（${activeSpeechModel.providerName} · ${activeSpeechModel.displayName}）` : ""}…`
+    : speechReady && activeSpeechModel
+      ? `当前模型：${activeSpeechModel.providerName} · ${activeSpeechModel.displayName}（支持 WAV / MP3 试听与导入）`
+      : "先连接一个支持配音的服务商，即可生成游戏旁白与角色台词";
 }
 
 async function refreshMediaCapabilities(): Promise<void> {
@@ -2409,6 +3225,10 @@ async function refreshMediaCapabilities(): Promise<void> {
     state.mediaCaps = null;
     renderMediaCapabilitiesUi();
     updateAiFooterChrome();
+    if (dom.aiSettingsModal.classList.contains("open")) {
+      renderProvidersPanel();
+      updateSettingsNavBadges();
+    }
     return;
   }
   try {
@@ -2418,6 +3238,10 @@ async function refreshMediaCapabilities(): Promise<void> {
   }
   renderMediaCapabilitiesUi();
   updateAiFooterChrome();
+  if (dom.aiSettingsModal.classList.contains("open")) {
+    renderProvidersPanel();
+    updateSettingsNavBadges();
+  }
 }
 
 async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
@@ -2427,13 +3251,13 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
     return;
   }
   if (typeof desktop.generateTtsAsset !== "function") {
-    showToast("当前宿主暂不支持 Gemini TTS 配音");
+    showToast("当前宿主暂不支持 AI 配音");
     return;
   }
-  const ttsReady = state.mediaCaps ? state.mediaCaps.geminiTtsReady : state.configuredProviders.includes("google");
-  if (!ttsReady) {
-    showToast("请先配置 Google Gemini API Key");
-    void openAiSettingsModal("pi-byok", "google");
+  const caps = getEffectiveMediaCapabilities();
+  if (!caps.speechAvailable) {
+    showToast("先连接一个支持配音的服务商");
+    void openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
     return;
   }
   const text = dom.ttsScriptInput.value.trim();
@@ -2442,10 +3266,12 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
     dom.ttsScriptInput.focus();
     return;
   }
-  const voice = dom.ttsVoiceSelect.value || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
+  const overrideRef = decodeMediaModelRef(state.ttsModelOverride);
+  const activeSpeechModel = resolveEffectiveSpeechModel(caps, state.ttsModelOverride);
+  const voice = getSelectedTtsVoiceValue(activeSpeechModel);
   const stylePrompt = dom.ttsStyleInput.value.trim() || undefined;
   const rawPath = dom.ttsOutputPathInput.value.trim() || "assets/audio/voice_01.wav";
-  const outputPath = rawPath.toLowerCase().endsWith(".wav") ? rawPath : `${rawPath}.wav`;
+  const outputPath = /\.(wav|mp3)$/i.test(rawPath) ? rawPath : `${rawPath}.wav`;
   if (adoptIntoProject && isAnyWriteRunning()) {
     showToast("当前有其他写入任务正在运行，请稍候");
     return;
@@ -2456,7 +3282,7 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
   if (adoptIntoProject && turnToken) {
     state.isMutatingTurn = true;
     state.activeTurnToken = turnToken;
-    state.activeTurnPhase = "Gemini TTS 配音并导入项目";
+    state.activeTurnPhase = `AI 配音${activeSpeechModel ? `（${activeSpeechModel.displayName}）` : ""}并导入项目`;
     updateStatusChrome();
   }
   renderMediaCapabilitiesUi();
@@ -2466,7 +3292,8 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       text,
-      voice,
+      ...(overrideRef ? { providerId: overrideRef.providerId, model: overrideRef.modelId } : {}),
+      ...(voice ? { voice } : {}),
       ...(stylePrompt ? { stylePrompt } : {}),
       ...(adoptIntoProject ? { outputPath } : {}),
       adoptIntoProject,
@@ -2481,7 +3308,8 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
 
     state.ttsLastResult = { tts: res.tts, ...(res.outputPath ? { outputPath: res.outputPath } : {}) };
     dom.ttsPreviewAudio.src = `data:${res.tts.mediaType};base64,${res.tts.bytesBase64}`;
-    dom.ttsPreviewMeta.textContent = `${res.tts.voice} · ${formatAudioDuration(res.tts.durationSec)} · ${res.tts.sampleRate}Hz · ${res.tts.model}${res.outputPath ? ` · ${res.outputPath}` : ""}`;
+    const formatBadge = res.tts.mediaType === "audio/mpeg" ? "MP3" : "WAV";
+    dom.ttsPreviewMeta.textContent = `${res.tts.provider} · ${res.tts.model} · ${res.tts.voice} · ${formatBadge} · ${formatAudioDuration(res.tts.durationSec)}${res.tts.sampleRate ? ` · ${res.tts.sampleRate}Hz` : ""}${res.outputPath ? ` · ${res.outputPath}` : ""}`;
     dom.ttsPreviewBox.classList.remove("hidden");
 
     if (adoptIntoProject) {
@@ -2492,8 +3320,8 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
       void refreshWorkspaceMediaSection();
       const tr = res.turnResult;
       if (tr?.committed && tr.revision) {
-        addNote("agent", `已生成 Gemini 配音并写入 ${res.outputPath ?? outputPath}（保存为 v${tr.revision.revision}）。`, {
-          subtext: `${res.tts.voice} · ${formatAudioDuration(res.tts.durationSec)} · ${res.tts.model}`,
+        addNote("agent", `已生成 AI 配音并写入 ${res.outputPath ?? outputPath}（保存为 v${tr.revision.revision}）。`, {
+          subtext: `${res.tts.provider} · ${res.tts.model} · ${res.tts.voice} · ${formatAudioDuration(res.tts.durationSec)}`,
         });
         await mountPreviewRevision({ revision: tr.revision.revision, captureFreeze: true });
         showToast(`配音已导入项目（v${tr.revision.revision}）`);
@@ -2506,7 +3334,7 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
       showToast(`已生成试听音频（${formatAudioDuration(res.tts.durationSec)}）`);
     }
   } catch (err) {
-    showToast(`Gemini 配音生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    showToast(`AI 配音生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   } finally {
     state.ttsBusy = false;
     if (adoptIntoProject && turnToken && state.activeTurnToken === turnToken) {
@@ -2564,8 +3392,8 @@ function renderAssetsPanel(): void {
         const prompt =
           "请调用图像生成工具为当前游戏的开始界面生成一张高辨识度主视觉海报（保存为 assets/title-backdrop.png，画面留出标题和开始按钮安全区，不要在图里直接画文字），将其以 poster 槽位登记到 src/assets.manifest.json（含真实宽高与 sha256），并在游戏开始界面中实际渲染展示，保留现有玩法和试玩检查通过。";
         if (!isAiReady()) {
-          void openAiSettingsModal("codex-cli");
-          showToast("请先启用本机 Codex 或填写 API Key，再生成游戏海报");
+          void openAiSettingsModal("providers");
+          showToast("先连接一个 AI 服务商，再生成游戏海报");
           return;
         }
         setComposerMode("execute");
@@ -2637,12 +3465,59 @@ function renderAssetsPanel(): void {
     wrap.appendChild(topRow);
 
     if (state.openAssetGenSlotId === slot.slotId) {
+      const caps = getEffectiveMediaCapabilities();
+      const imageModels = caps.availableModels.image;
+      if (state.assetImageModelOverride) {
+        const ref = decodeMediaModelRef(state.assetImageModelOverride);
+        const exists = Boolean(
+          ref && imageModels.some((m) => m.providerId === ref.providerId && m.modelId === ref.modelId),
+        );
+        if (!exists) state.assetImageModelOverride = "";
+      }
+
       const genBox = document.createElement("div");
       genBox.className = "slot-gen-box";
       const promptInput = document.createElement("input");
       promptInput.className = "text-field";
       promptInput.type = "text";
       promptInput.placeholder = `描述想要的新「${slot.label}」（如：发光的蒸汽朋克飞艇，俯视角透明底）…`;
+
+      const modelRow = document.createElement("div");
+      modelRow.className = "slot-gen-model-row";
+      const modelLabel = document.createElement("span");
+      modelLabel.className = "slot-gen-model-label";
+      modelLabel.textContent = "生图模型";
+      const modelSelect = document.createElement("select");
+      modelSelect.className = "text-field slot-gen-model-select";
+      const defaultOpt = document.createElement("option");
+      defaultOpt.value = "";
+      defaultOpt.textContent = caps.resolvedDefaults.image
+        ? `默认（${caps.resolvedDefaults.image.providerName} · ${caps.resolvedDefaults.image.displayName}）`
+        : "默认（先连接支持生图的服务商）";
+      modelSelect.appendChild(defaultOpt);
+      for (const m of imageModels) {
+        const opt = document.createElement("option");
+        opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
+        opt.textContent = `${m.providerName} · ${m.displayName}`;
+        modelSelect.appendChild(opt);
+      }
+      modelSelect.value = state.assetImageModelOverride;
+      modelSelect.disabled = imageModels.length === 0;
+      modelSelect.addEventListener("change", () => {
+        state.assetImageModelOverride = modelSelect.value;
+      });
+      modelRow.append(modelLabel, modelSelect);
+
+      if (!caps.imageAvailable) {
+        const setupBtn = document.createElement("button");
+        setupBtn.type = "button";
+        setupBtn.className = "outline-btn";
+        setupBtn.textContent = "连接生图服务商";
+        setupBtn.addEventListener("click", () => {
+          void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
+        });
+        modelRow.appendChild(setupBtn);
+      }
 
       const row2 = document.createElement("div");
       row2.className = "slot-gen-row";
@@ -2666,11 +3541,11 @@ function renderAssetsPanel(): void {
           showToast("请先输入贴图描述");
           return;
         }
-        void handleGenerateAssetForSlot(slot.slotId, p, refCheck.checked);
+        void handleGenerateAssetForSlot(slot.slotId, p, refCheck.checked, modelSelect.value);
       });
 
       row2.append(refLabel, submitBtn);
-      genBox.append(promptInput, row2);
+      genBox.append(promptInput, modelRow, row2);
       wrap.appendChild(genBox);
     }
 
@@ -5938,21 +6813,27 @@ async function handleGenerateAssetForSlot(
   slotId: string,
   prompt: string,
   useCurrentSlotAsReference: boolean,
+  modelOverrideRaw = "",
 ): Promise<void> {
   const snap = state.snapshot;
   if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning()) return;
-  if (!isImageGenerationAvailable()) {
-    showToast("请先在设置中配置 Google Gemini API Key 或启用本机 Codex 生图");
-    void openAiSettingsModal("pi-byok", "google");
+  const caps = getEffectiveMediaCapabilities();
+  if (!caps.imageAvailable) {
+    showToast("先连接一个支持图片生成的服务商");
+    void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
     return;
   }
 
+  const overrideRef = decodeMediaModelRef(modelOverrideRaw);
+  const effectiveModel = resolveEffectiveImageModel(caps, modelOverrideRaw);
   const turnToken = makeTurnToken("gen-img");
-  const providerLabel = state.mediaCaps?.activeImageProvider === "gemini" ? "Gemini 原生生图" : "AI 生图";
+  const modelLabel = effectiveModel
+    ? `${effectiveModel.providerName} · ${effectiveModel.displayName}`
+    : "AI 生图";
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
-  state.activeTurnPhase = `${providerLabel}（${slotId}）`;
-  beginTurnTimeline(`正在使用 ${providerLabel} 为 ${slotId} 生成新贴图`);
+  state.activeTurnPhase = `AI 生图（${slotId}）`;
+  beginTurnTimeline(`正在使用 ${modelLabel} 为 ${slotId} 生成新贴图`);
   state.openAssetGenSlotId = null;
   updateStatusChrome();
   renderAssetsPanel();
@@ -5964,6 +6845,7 @@ async function handleGenerateAssetForSlot(
       projectSessionId: snap.projectSessionId,
       slotId,
       prompt,
+      ...(overrideRef ? { providerId: overrideRef.providerId, modelId: overrideRef.modelId } : {}),
       useCurrentSlotAsReference,
       idempotencyKey: `gen-${slotId}-${Date.now().toString(36)}`,
       expectedRevision: snap.pointers.previewRev,
@@ -6104,16 +6986,25 @@ async function refreshAiConfiguration(): Promise<void> {
 function updateSettingsFooterButton(): void {
   const tab = state.aiModalTab;
   if (tab === "godot-4") {
+    dom.btnAiCancel.classList.remove("hidden");
     dom.btnAiSaveApply.textContent = "保存 Godot 路径";
     dom.aiModalFootHint.textContent = "仅保存本机 Godot 4 路径，不影响当前 AI 模型设置";
     return;
   }
-  if (tab === "codex-cli") {
+  if (tab === "providers") {
+    dom.btnAiCancel.classList.add("hidden");
+    dom.btnAiSaveApply.textContent = "完成";
+    dom.aiModalFootHint.textContent = "服务商密钥、启用开关与默认模型变更均已实时保存";
+    return;
+  }
+  dom.btnAiCancel.classList.remove("hidden");
+  const engine = state.agentEngineTab;
+  if (engine === "codex-cli") {
     dom.btnAiSaveApply.textContent = "保存并使用本机 Codex";
     dom.aiModalFootHint.textContent = "保存后立即将底部创作对话切换为本机 Codex CLI";
     return;
   }
-  if (tab === "claude-code") {
+  if (engine === "claude-code") {
     dom.btnAiSaveApply.textContent = "保存并使用 Claude Code";
     dom.aiModalFootHint.textContent = "保存后立即将底部创作对话切换为本机 Claude Code CLI";
     return;
@@ -6121,7 +7012,7 @@ function updateSettingsFooterButton(): void {
   const preset = state.byokPresets.find((p) => p.id === dom.selByokPreset.value);
   const label = preset?.displayName ?? "此 API Key";
   dom.btnAiSaveApply.textContent = `保存并使用 ${label}`;
-  dom.aiModalFootHint.textContent = `保存后立即将底部创作对话切换为 ${label}（其他服务商 Key 与配置保持独立）`;
+  dom.aiModalFootHint.textContent = `保存后立即将底部创作对话切换为 ${label}（其他服务商 Key 与默认能力模型保持独立）`;
 }
 
 function setNavBadge(el: HTMLSpanElement, text: string, tone: "default" | "active" | "ready"): void {
@@ -6154,9 +7045,7 @@ function updateSettingsNavBadges(): void {
   }
 
   const keyCount = state.configuredProviders.length;
-  const byokInUse =
-    state.aiSettings.activeEngine === "pi-byok" &&
-    state.configuredProviders.includes(state.aiSettings.byok.providerId);
+  const byokInUse = state.aiSettings.activeEngine === "pi-byok" && isAiReady();
   if (byokInUse) {
     setNavBadge(dom.navBadgeByok, "使用中", "active");
   } else if (keyCount > 0) {
@@ -6164,6 +7053,27 @@ function updateSettingsNavBadges(): void {
   } else {
     setNavBadge(dom.navBadgeByok, "未配置", "default");
   }
+
+  // Top-level sidebar badges: Agent & Providers
+  if (codexInUse) {
+    setNavBadge(dom.navBadgeAgent, "Codex", "active");
+  } else if (claudeInUse) {
+    setNavBadge(dom.navBadgeAgent, "Claude", "active");
+  } else if (byokInUse) {
+    const custom = (state.aiSettings.customProviders ?? []).find((c) => c.id === state.aiSettings.byok.providerId);
+    const preset = state.byokPresets.find((p) => p.id === state.aiSettings.byok.presetId);
+    setNavBadge(dom.navBadgeAgent, custom?.displayName ?? preset?.displayName ?? "BYOK", "active");
+  } else {
+    setNavBadge(dom.navBadgeAgent, "未配置", "default");
+  }
+
+  const caps = getEffectiveMediaCapabilities();
+  const connectedCount = caps.providers.filter((p) => p.connected).length;
+  setNavBadge(
+    dom.navBadgeProviders,
+    `${connectedCount} 已连接`,
+    connectedCount > 1 ? "ready" : "default",
+  );
 
   const gst = state.godotStatus;
   if (!gst) {
@@ -6177,26 +7087,1348 @@ function updateSettingsNavBadges(): void {
   }
 }
 
+function setAgentEngineTab(engine: AiEngineMode): void {
+  state.agentEngineTab = engine;
+  for (const btn of dom.agentEngineTabs.querySelectorAll<HTMLButtonElement>("[data-agent-engine]")) {
+    const active = btn.dataset.agentEngine === engine;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  dom.aiPanelCodex.classList.toggle("active", engine === "codex-cli");
+  dom.aiPanelByok.classList.toggle("active", engine === "pi-byok");
+  dom.aiPanelClaude.classList.toggle("active", engine === "claude-code");
+  updateSettingsFooterButton();
+  if (state.aiModalTab === "agent") {
+    if (engine === "pi-byok") {
+      const curPreset = (dom.selByokPreset.value || state.aiSettings.byok.presetId) as ByokPresetId;
+      void loadByokModelsForPreset(curPreset, { forceRefresh: false });
+    } else if (engine === "claude-code") {
+      void probeClaudeCodeSettings();
+    }
+  }
+}
+
 function setAiModalTab(tab: SettingsModalTab): void {
   state.aiModalTab = tab;
   for (const btn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
-    btn.classList.toggle("active", btn.dataset.engineTab === tab);
+    btn.classList.toggle("active", btn.dataset.settingsTab === tab);
   }
-  dom.aiPanelCodex.classList.toggle("active", tab === "codex-cli");
-  dom.aiPanelByok.classList.toggle("active", tab === "pi-byok");
-  dom.aiPanelClaude.classList.toggle("active", tab === "claude-code");
+  dom.aiPanelAgent.classList.toggle("active", tab === "agent");
+  dom.aiPanelProviders.classList.toggle("active", tab === "providers");
   dom.aiPanelGodot.classList.toggle("active", tab === "godot-4");
-  dom.settingsMediaCard.classList.toggle("hidden", tab === "godot-4");
   updateSettingsFooterButton();
   updateSettingsNavBadges();
   if (tab === "godot-4") {
     void refreshGodotStatus();
-  } else if (tab === "pi-byok") {
-    const curPreset = (dom.selByokPreset.value || state.aiSettings.byok.presetId) as ByokPresetId;
-    void loadByokModelsForPreset(curPreset, { forceRefresh: false });
-  } else if (tab === "claude-code") {
-    void probeClaudeCodeSettings();
+  } else if (tab === "providers") {
+    renderProvidersPanel();
+  } else if (tab === "agent") {
+    setAgentEngineTab(state.agentEngineTab);
   }
+}
+
+/* ==================== CAPABILITY-DRIVEN PROVIDERS REGISTRY UI ==================== */
+
+function getProviderAvatarText(provider: ProviderCatalogEntry): string {
+  switch (provider.id) {
+    case "openai":
+      return "O";
+    case "google":
+      return "G";
+    case "anthropic":
+      return "A";
+    case "deepseek":
+      return "DS";
+    case "openrouter":
+      return "OR";
+    case "codex-cli":
+      return "CX";
+    case "claude-code":
+      return "CC";
+    case "pressmake-procedural":
+      return "♪";
+    default: {
+      const cleaned = provider.displayName.trim();
+      const ascii = cleaned.replace(/[^A-Za-z0-9]/g, "");
+      if (ascii.length >= 2) return ascii.slice(0, 2).toUpperCase();
+      return cleaned.slice(0, 1).toUpperCase() || "P";
+    }
+  }
+}
+
+async function persistMediaDefaultChange(
+  capability: MediaDefaultCapabilityKey,
+  ref: MediaModelRef | null,
+): Promise<void> {
+  const nextSettings = applyMediaDefaultChange(state.aiSettings, capability, ref);
+  try {
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    await refreshMediaCapabilities();
+    renderProvidersPanel();
+    renderAssetsPanel();
+    updateAiFooterChrome();
+    showToast(ref ? `已更新默认模型：${ref.modelId}` : "已切换为自动选择默认模型");
+  } catch (err) {
+    showToast(`保存默认模型失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    renderProvidersPanel();
+  }
+}
+
+function formatCapabilityModelLabel(m: CapabilityModelOption): string {
+  if (m.displayName === m.providerName || m.displayName.startsWith(m.providerName)) {
+    return m.displayName;
+  }
+  if (m.providerId === "pressmake-procedural") {
+    return m.displayName;
+  }
+  return `${m.providerName} · ${m.displayName}`;
+}
+
+function appendCapabilityDefaultSelectRow(
+  container: HTMLElement,
+  opts: {
+    label: string;
+    capability: MediaDefaultCapabilityKey;
+    models: readonly CapabilityModelOption[];
+    resolvedDefault: CapabilityModelOption | null;
+    configuredRef: MediaModelRef | null | undefined;
+    fallbackAutoLabel?: string;
+    subRow?: boolean;
+  },
+): void {
+  const row = document.createElement("div");
+  row.className = opts.subRow ? "provider-default-row sub-row" : "provider-default-row";
+
+  const labelEl = document.createElement("span");
+  labelEl.className = "provider-default-label";
+  labelEl.textContent = opts.label;
+
+  const ctrl = document.createElement("div");
+  ctrl.className = "provider-default-control";
+
+  const hasBuiltinAuto = Boolean(opts.fallbackAutoLabel);
+  if (opts.models.length === 0 && !hasBuiltinAuto) {
+    const empty = document.createElement("span");
+    empty.className = "provider-default-empty";
+    empty.textContent = "先连接一个支持它的服务商";
+    ctrl.appendChild(empty);
+  } else {
+    const sel = document.createElement("select");
+    sel.className = "text-field provider-default-select";
+    sel.dataset.defaultCapability = opts.capability;
+
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    const autoName = opts.resolvedDefault
+      ? formatCapabilityModelLabel(opts.resolvedDefault)
+      : opts.fallbackAutoLabel ?? "自动";
+    autoOpt.textContent = `自动 · ${autoName}`;
+    sel.appendChild(autoOpt);
+
+    // Group options cleanly by provider
+    const byProvider = new Map<string, { name: string; items: CapabilityModelOption[] }>();
+    for (const m of opts.models) {
+      let bucket = byProvider.get(m.providerId);
+      if (!bucket) {
+        bucket = { name: m.providerName, items: [] };
+        byProvider.set(m.providerId, bucket);
+      }
+      bucket.items.push(m);
+    }
+    if (byProvider.size <= 1) {
+      for (const m of opts.models) {
+        const opt = document.createElement("option");
+        opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
+        opt.textContent = formatCapabilityModelLabel(m);
+        sel.appendChild(opt);
+      }
+    } else {
+      for (const bucket of byProvider.values()) {
+        const group = document.createElement("optgroup");
+        group.label = bucket.name;
+        for (const m of bucket.items) {
+          const opt = document.createElement("option");
+          opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
+          opt.textContent = m.displayName;
+          group.appendChild(opt);
+        }
+        sel.appendChild(group);
+      }
+    }
+
+    const encodedConfigured = encodeMediaModelRef(opts.configuredRef);
+    const hasMatch = Boolean(
+      encodedConfigured &&
+        opts.models.some(
+          (m) =>
+            m.providerId === opts.configuredRef?.providerId &&
+            m.modelId === opts.configuredRef?.modelId,
+        ),
+    );
+    sel.value = hasMatch ? encodedConfigured : "";
+    sel.addEventListener("change", () => {
+      void persistMediaDefaultChange(opts.capability, decodeMediaModelRef(sel.value));
+    });
+    ctrl.appendChild(sel);
+  }
+
+  row.append(labelEl, ctrl);
+  container.appendChild(row);
+}
+
+function renderDefaultModelsCard(caps: MediaCapabilitiesStatus): void {
+  dom.providerDefaultsRows.innerHTML = "";
+  const configured = state.aiSettings.mediaDefaults ?? caps.configuredDefaults ?? {};
+
+  // 1. Conversation model row -> jumps directly to Agent tab
+  const chatRow = document.createElement("div");
+  chatRow.className = "provider-default-row";
+  const chatLabel = document.createElement("span");
+  chatLabel.className = "provider-default-label";
+  chatLabel.textContent = "对话模型";
+  const chatCtrl = document.createElement("div");
+  chatCtrl.className = "provider-default-control";
+  const chatBtn = document.createElement("button");
+  chatBtn.type = "button";
+  chatBtn.id = "btn-default-chat-jump";
+  chatBtn.className = "provider-default-chat-btn";
+  const chatSummary = document.createElement("span");
+  chatSummary.className = "provider-default-chat-summary";
+  chatSummary.textContent = getActiveConversationModelSummary();
+  const chatChevron = document.createElement("span");
+  chatChevron.className = "provider-default-chat-chevron";
+  chatChevron.setAttribute("aria-hidden", "true");
+  chatChevron.textContent = "›";
+  chatBtn.append(chatSummary, chatChevron);
+  chatBtn.addEventListener("click", () => {
+    setAiModalTab("agent");
+  });
+  chatCtrl.appendChild(chatBtn);
+  chatRow.append(chatLabel, chatCtrl);
+  dom.providerDefaultsRows.appendChild(chatRow);
+
+  // 2. Image / Video / 3D rows
+  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
+    label: "图片",
+    capability: "image",
+    models: caps.availableModels.image,
+    resolvedDefault: caps.resolvedDefaults.image,
+    configuredRef: configured.image,
+  });
+  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
+    label: "视频",
+    capability: "video",
+    models: caps.availableModels.video,
+    resolvedDefault: caps.resolvedDefaults.video,
+    configuredRef: configured.video,
+  });
+  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
+    label: "3D",
+    capability: "model3d",
+    models: caps.availableModels.model3d,
+    resolvedDefault: caps.resolvedDefaults.model3d,
+    configuredRef: configured.model3d,
+  });
+
+  // 3. Audio subgroup: 配音 / 音效 / 音乐
+  const audioHeader = document.createElement("div");
+  audioHeader.className = "provider-default-group-header";
+  audioHeader.textContent = "音频";
+  dom.providerDefaultsRows.appendChild(audioHeader);
+
+  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
+    label: "配音",
+    capability: "speech",
+    models: caps.availableModels.speech,
+    resolvedDefault: caps.resolvedDefaults.speech,
+    configuredRef: configured.speech,
+    subRow: true,
+  });
+  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
+    label: "音效",
+    capability: "sfx",
+    models: caps.availableModels.sfx,
+    resolvedDefault: caps.resolvedDefaults.sfx,
+    configuredRef: configured.sfx,
+    fallbackAutoLabel: "内置程序化音频",
+    subRow: true,
+  });
+  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
+    label: "音乐",
+    capability: "music",
+    models: caps.availableModels.music,
+    resolvedDefault: caps.resolvedDefaults.music,
+    configuredRef: configured.music,
+    fallbackAutoLabel: "内置程序化音频",
+    subRow: true,
+  });
+}
+
+async function handleToggleProviderEnabled(
+  provider: ProviderCatalogEntry,
+  nextEnabled: boolean,
+): Promise<void> {
+  if (provider.id === "codex-cli") {
+    const nextSettings: AiSettings = {
+      ...state.aiSettings,
+      codex: { ...state.aiSettings.codex, enabled: nextEnabled },
+    };
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    dom.chkCodexEnabled.checked = nextEnabled;
+    await refreshMediaCapabilities();
+    renderProvidersPanel();
+    renderAssetsPanel();
+    updateAiFooterChrome();
+    showToast(nextEnabled ? "已启用本机 Codex CLI" : "已停用本机 Codex CLI");
+    return;
+  }
+  if (provider.id === "claude-code") {
+    const prevClaude = state.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
+    const nextSettings: AiSettings = {
+      ...state.aiSettings,
+      claudeCode: { ...prevClaude, enabled: nextEnabled },
+    };
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    dom.chkClaudeEnabled.checked = nextEnabled;
+    await refreshMediaCapabilities();
+    renderProvidersPanel();
+    renderAssetsPanel();
+    updateAiFooterChrome();
+    showToast(nextEnabled ? "已启用本机 Claude Code CLI" : "已停用本机 Claude Code CLI");
+    return;
+  }
+  if (!provider.builtIn) {
+    const nextCustom = (state.aiSettings.customProviders ?? []).map((c) =>
+      c.id === provider.id ? { ...c, enabled: nextEnabled } : c,
+    );
+    const nextSettings: AiSettings = {
+      ...state.aiSettings,
+      customProviders: nextCustom,
+    };
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    await refreshMediaCapabilities();
+    renderProvidersPanel();
+    renderAssetsPanel();
+    updateAiFooterChrome();
+    if (nextEnabled && !provider.connected) {
+      state.expandedProviderId = provider.id;
+      renderProvidersPanel();
+      showToast(`请为「${provider.displayName}」填写 API Key 或本地地址`);
+    } else {
+      showToast(`${nextEnabled ? "已启用" : "已停用"} ${provider.displayName}`);
+    }
+    return;
+  }
+
+  // Built-in cloud BYOK or local-builtin override
+  const prevProviders: Record<string, BuiltinProviderOverride> = {
+    ...(state.aiSettings.providers ?? {}),
+  };
+  prevProviders[provider.id] = {
+    ...prevProviders[provider.id],
+    enabled: nextEnabled,
+  };
+  const nextSettings: AiSettings = {
+    ...state.aiSettings,
+    providers: prevProviders,
+  };
+  state.aiSettings = await desktop.saveAiSettings(nextSettings);
+  await refreshMediaCapabilities();
+  if (nextEnabled && provider.requiresSecret && !provider.hasSecret) {
+    state.expandedProviderId = provider.id;
+    showToast(`请展开配置为「${provider.displayName}」填写 API Key`);
+  } else {
+    showToast(`${nextEnabled ? "已启用" : "已停用"} ${provider.displayName}`);
+  }
+  renderProvidersPanel();
+  renderAssetsPanel();
+  updateAiFooterChrome();
+}
+
+function buildProviderConfigDrawer(provider: ProviderCatalogEntry): HTMLElement {
+  const drawer = document.createElement("div");
+  drawer.className = "provider-config-drawer";
+
+  if (provider.kind === "local-builtin") {
+    const note = document.createElement("p");
+    note.className = "agent-muted";
+    note.textContent =
+      "Press Make 内置零依赖程序化音频合成器（procedural-sfx / procedural-bgm），离线即开即用。如需外部音效或音乐模型，连接对应服务商后可在上方「默认模型」切换。";
+    drawer.appendChild(note);
+    return drawer;
+  }
+
+  if (provider.kind === "local-cli") {
+    const isCodex = provider.id === "codex-cli";
+    const statusRow = document.createElement("div");
+    statusRow.className = "codex-status-row";
+    const statusTitle = document.createElement("strong");
+    const statusDetail = document.createElement("p");
+    statusDetail.className = "agent-muted";
+
+    if (isCodex) {
+      const st = state.codexStatus;
+      statusTitle.textContent = !st
+        ? "等待检测本机 Codex CLI"
+        : st.found && st.compatible && st.signedIn
+          ? `已就绪 · Codex ${st.version ?? ""}${st.accountEmail ? ` (${st.accountEmail})` : ""}`
+          : st.found
+            ? `已检测到 Codex ${st.version ?? ""}（未登录或版本不兼容）`
+            : "未检测到本机 Codex CLI";
+      statusDetail.textContent =
+        st?.diagnostic ?? (st?.binaryPath ? `路径：${st.binaryPath}` : "复用本机已登录的 Codex CLI，免 API Key。");
+    } else {
+      const st = state.claudeStatus;
+      statusTitle.textContent = !st
+        ? "等待检测本机 Claude Code CLI"
+        : st.found && st.compatible && st.signedIn
+          ? `已就绪 · Claude Code ${st.version ?? ""}${st.accountEmail ? ` (${st.accountEmail})` : ""}`
+          : st.found
+            ? `已检测到 Claude Code ${st.version ?? ""}（未登录或版本不兼容）`
+            : "未检测到本机 Claude Code CLI";
+      statusDetail.textContent =
+        st?.diagnostic ?? (st?.binaryPath ? `路径：${st.binaryPath}` : "复用本机已登录的 Claude Code CLI，免 API Key。");
+    }
+
+    const recheckBtn = document.createElement("button");
+    recheckBtn.type = "button";
+    recheckBtn.className = "outline-btn";
+    recheckBtn.textContent = "重新检测";
+    recheckBtn.addEventListener("click", async () => {
+      recheckBtn.disabled = true;
+      recheckBtn.textContent = "检测中…";
+      try {
+        if (isCodex) {
+          await probeCodexSettings(true);
+        } else {
+          await probeClaudeCodeSettings(true);
+        }
+        await refreshMediaCapabilities();
+      } finally {
+        renderProvidersPanel();
+      }
+    });
+    statusRow.append(statusTitle, recheckBtn);
+    drawer.append(statusRow, statusDetail);
+
+    const binLabel = document.createElement("label");
+    binLabel.className = "field-label";
+    const binSpan = document.createElement("span");
+    binSpan.textContent = `自定义 ${provider.displayName} 可执行路径（留空自动发现）`;
+    const binInput = document.createElement("input");
+    binInput.className = "text-field";
+    binInput.type = "text";
+    binInput.placeholder = isCodex ? "/opt/homebrew/bin/codex" : "/opt/homebrew/bin/claude";
+    binInput.value = isCodex
+      ? state.aiSettings.codex.binaryPath ?? ""
+      : state.aiSettings.claudeCode?.binaryPath ?? "";
+    binLabel.append(binSpan, binInput);
+    drawer.appendChild(binLabel);
+
+    let imgCheck: HTMLInputElement | null = null;
+    if (isCodex) {
+      const imgLbl = document.createElement("label");
+      imgLbl.className = "toggle-row";
+      imgCheck = document.createElement("input");
+      imgCheck.type = "checkbox";
+      imgCheck.checked = Boolean(state.aiSettings.codex.imageGenerationEnabled);
+      const imgTxt = document.createElement("span");
+      imgTxt.textContent = "开放 Codex 图片生成能力供画布与 Agent 使用";
+      imgLbl.append(imgCheck, imgTxt);
+      drawer.appendChild(imgLbl);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "provider-config-actions";
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "outline-btn";
+    jumpBtn.textContent = "在 Agent 中管理模型与权限 →";
+    jumpBtn.addEventListener("click", () => {
+      state.agentEngineTab = isCodex ? "codex-cli" : "claude-code";
+      setAiModalTab("agent");
+    });
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "primary-btn";
+    saveBtn.textContent = "保存配置";
+    saveBtn.addEventListener("click", async () => {
+      const pathVal = binInput.value.trim();
+      let nextSettings: AiSettings;
+      if (isCodex) {
+        dom.inpCodexBinary.value = pathVal;
+        dom.chkCodexImage.checked = Boolean(imgCheck?.checked);
+        nextSettings = {
+          ...state.aiSettings,
+          codex: {
+            ...state.aiSettings.codex,
+            binaryPath: pathVal || undefined,
+            imageGenerationEnabled: Boolean(imgCheck?.checked),
+          },
+        };
+      } else {
+        const prevClaude = state.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
+        dom.inpClaudeBinary.value = pathVal;
+        nextSettings = {
+          ...state.aiSettings,
+          claudeCode: {
+            ...prevClaude,
+            binaryPath: pathVal || undefined,
+          },
+        };
+      }
+      try {
+        state.aiSettings = await desktop.saveAiSettings(nextSettings);
+        if (isCodex) await probeCodexSettings(true);
+        else await probeClaudeCodeSettings(true);
+        await refreshMediaCapabilities();
+        renderProvidersPanel();
+        showToast(`已保存 ${provider.displayName} 配置`);
+      } catch (err) {
+        showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+
+    const right = document.createElement("div");
+    right.className = "provider-config-actions-right";
+    right.appendChild(saveBtn);
+    actions.append(jumpBtn, right);
+    drawer.appendChild(actions);
+    return drawer;
+  }
+
+  if (provider.kind === "byok-cloud") {
+    const override = state.aiSettings.providers?.[provider.id];
+
+    // API Key Row (independent per provider.id!)
+    const keySection = document.createElement("div");
+    keySection.className = "field-label";
+    const keyHead = document.createElement("div");
+    keyHead.className = "settings-section-head";
+    const keyTitle = document.createElement("span");
+    keyTitle.textContent = `${provider.displayName} API Key`;
+    const keyBadge = document.createElement("span");
+    keyBadge.className = provider.hasSecret ? "secret-badge saved" : "secret-badge";
+    keyBadge.textContent = provider.hasSecret ? "已独立加密保存" : "未保存";
+    keyHead.append(keyTitle, keyBadge);
+
+    const keyRow = document.createElement("div");
+    keyRow.className = "secret-row";
+    const keyInput = document.createElement("input");
+    keyInput.className = "text-field";
+    keyInput.type = "password";
+    keyInput.autocomplete = "off";
+    keyInput.placeholder = provider.hasSecret
+      ? "已保存在系统钥匙串（粘贴新 Key 可覆盖）"
+      : `粘贴 ${provider.displayName} API Key…`;
+    const saveKeyBtn = document.createElement("button");
+    saveKeyBtn.type = "button";
+    saveKeyBtn.className = "primary-btn";
+    saveKeyBtn.textContent = "保存 Key";
+    saveKeyBtn.addEventListener("click", async () => {
+      const secret = keyInput.value.trim();
+      if (!secret) {
+        showToast("请先粘贴 API Key");
+        keyInput.focus();
+        return;
+      }
+      try {
+        const res = await desktop.setProviderSecret({ providerId: provider.id, secret });
+        state.configuredProviders = res.configuredProviders;
+        keyInput.value = "";
+        if (state.aiSettings.providers?.[provider.id]?.enabled === false) {
+          const prevProviders: Record<string, BuiltinProviderOverride> = {
+            ...(state.aiSettings.providers ?? {}),
+          };
+          prevProviders[provider.id] = { ...prevProviders[provider.id], enabled: true };
+          state.aiSettings = await desktop.saveAiSettings({
+            ...state.aiSettings,
+            providers: prevProviders,
+          });
+        }
+        await refreshMediaCapabilities();
+        renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
+        renderProvidersPanel();
+        renderAssetsPanel();
+        updateAiFooterChrome();
+        showToast(`已加密保存 ${provider.displayName} API Key`);
+      } catch (err) {
+        showToast(`保存 Key 失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    keyRow.append(keyInput, saveKeyBtn);
+    if (provider.hasSecret) {
+      const clearKeyBtn = document.createElement("button");
+      clearKeyBtn.type = "button";
+      clearKeyBtn.className = "outline-btn";
+      clearKeyBtn.textContent = "清除 Key";
+      clearKeyBtn.addEventListener("click", async () => {
+        try {
+          const res = await desktop.deleteProviderSecret({ providerId: provider.id });
+          state.configuredProviders = res.configuredProviders;
+          await refreshMediaCapabilities();
+          renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
+          renderProvidersPanel();
+          renderAssetsPanel();
+          updateAiFooterChrome();
+          showToast(`已清除 ${provider.displayName} API Key`);
+        } catch (err) {
+          showToast(`清除 Key 失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
+      keyRow.appendChild(clearKeyBtn);
+    }
+    keySection.append(keyHead, keyRow);
+    drawer.appendChild(keySection);
+
+    // Optional Base URL override
+    const baseUrlLabel = document.createElement("label");
+    baseUrlLabel.className = "field-label";
+    const baseUrlSpan = document.createElement("span");
+    baseUrlSpan.textContent = "自定义 Base URL（可选，用于代理或镜像覆盖，留空使用官方地址）";
+    const baseUrlInput = document.createElement("input");
+    baseUrlInput.className = "text-field";
+    baseUrlInput.type = "text";
+    baseUrlInput.value = override?.baseUrl ?? "";
+    baseUrlInput.placeholder = provider.baseUrl ?? "https://api.example.com/v1";
+    baseUrlLabel.append(baseUrlSpan, baseUrlInput);
+    drawer.appendChild(baseUrlLabel);
+
+    let imgModelsInput: HTMLInputElement | null = null;
+    if (provider.capabilities.includes("image")) {
+      const lbl = document.createElement("label");
+      lbl.className = "field-label";
+      const sp = document.createElement("span");
+      sp.textContent = "生图模型列表（逗号分隔，留空使用内置列表）";
+      imgModelsInput = document.createElement("input");
+      imgModelsInput.className = "text-field";
+      imgModelsInput.type = "text";
+      imgModelsInput.value = (override?.imageModels ?? provider.imageModels).join(", ");
+      imgModelsInput.placeholder = "例如：gpt-image-1, dall-e-3";
+      lbl.append(sp, imgModelsInput);
+      drawer.appendChild(lbl);
+    }
+
+    let speechModelsInput: HTMLInputElement | null = null;
+    let speechVoiceInput: HTMLInputElement | null = null;
+    if (provider.capabilities.includes("speech")) {
+      const grid = document.createElement("div");
+      grid.className = "field-grid";
+
+      const mLbl = document.createElement("label");
+      mLbl.className = "field-label";
+      const mSp = document.createElement("span");
+      mSp.textContent = "配音模型列表（逗号分隔）";
+      speechModelsInput = document.createElement("input");
+      speechModelsInput.className = "text-field";
+      speechModelsInput.type = "text";
+      speechModelsInput.value = (override?.speechModels ?? provider.speechModels).join(", ");
+      speechModelsInput.placeholder = "例如：gpt-4o-mini-tts, tts-1";
+      mLbl.append(mSp, speechModelsInput);
+
+      const vLbl = document.createElement("label");
+      vLbl.className = "field-label";
+      const vSp = document.createElement("span");
+      vSp.textContent = "默认音色（可选）";
+      speechVoiceInput = document.createElement("input");
+      speechVoiceInput.className = "text-field";
+      speechVoiceInput.type = "text";
+      speechVoiceInput.value = override?.defaultSpeechVoice ?? provider.defaultSpeechVoice ?? "";
+      speechVoiceInput.placeholder = provider.speechProtocol === "gemini-tts" ? "Sadaltager" : "coral";
+      vLbl.append(vSp, speechVoiceInput);
+
+      grid.append(mLbl, vLbl);
+      drawer.appendChild(grid);
+    }
+
+    const testStatus = document.createElement("span");
+    testStatus.className = "agent-muted";
+    testStatus.textContent = state.providerTestStatusById.get(provider.id) ?? "";
+
+    const actions = document.createElement("div");
+    actions.className = "provider-config-actions";
+
+    const testBtn = document.createElement("button");
+    testBtn.type = "button";
+    testBtn.className = "outline-btn";
+    testBtn.textContent = "测试连接";
+    testBtn.addEventListener("click", async () => {
+      const pendingKey = keyInput.value.trim();
+      state.providerTestStatusById.set(provider.id, "正在测试连接…");
+      testStatus.textContent = "正在测试连接…";
+      try {
+        if (pendingKey) {
+          const res = await desktop.setProviderSecret({ providerId: provider.id, secret: pendingKey });
+          state.configuredProviders = res.configuredProviders;
+          keyInput.value = "";
+        }
+        const preset = state.byokPresets.find((p) => p.providerId === provider.id);
+        const testRes = await desktop.testByokConnection({
+          ...(preset ? { presetId: preset.id } : {}),
+          providerId: provider.id,
+          modelId: preset?.defaultModelId ?? provider.llmModels[0] ?? "gpt-4.1",
+          ...(baseUrlInput.value.trim() ? { baseUrl: baseUrlInput.value.trim() } : {}),
+          ...(provider.llmProtocol ? { apiProtocol: provider.llmProtocol } : {}),
+        });
+        const msg = testRes.ok
+          ? `连接成功（${testRes.latencyMs}ms）`
+          : `连接失败：${testRes.errorMessage ?? "请检查 API Key 或网络"}`;
+        state.providerTestStatusById.set(provider.id, msg);
+        testStatus.textContent = msg;
+        if (pendingKey) {
+          await refreshMediaCapabilities();
+          renderProvidersPanel();
+        }
+      } catch (err) {
+        const msg = `测试异常：${err instanceof Error ? err.message : String(err)}`;
+        state.providerTestStatusById.set(provider.id, msg);
+        testStatus.textContent = msg;
+      }
+    });
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "primary-btn";
+    saveBtn.textContent = "保存配置";
+    saveBtn.addEventListener("click", async () => {
+      try {
+        const pendingKey = keyInput.value.trim();
+        if (pendingKey) {
+          const res = await desktop.setProviderSecret({ providerId: provider.id, secret: pendingKey });
+          state.configuredProviders = res.configuredProviders;
+          keyInput.value = "";
+        }
+        const customBase = baseUrlInput.value.trim();
+        if (customBase && !/^https?:\/\//i.test(customBase)) {
+          showToast("Base URL 必须以 http:// 或 https:// 开头");
+          return;
+        }
+        const imgList = imgModelsInput ? parseModelIdList(imgModelsInput.value) : undefined;
+        const speechList = speechModelsInput ? parseModelIdList(speechModelsInput.value) : undefined;
+        const voiceVal = speechVoiceInput?.value.trim() || undefined;
+        const prevProviders: Record<string, BuiltinProviderOverride> = {
+          ...(state.aiSettings.providers ?? {}),
+        };
+        prevProviders[provider.id] = {
+          ...prevProviders[provider.id],
+          enabled: prevProviders[provider.id]?.enabled ?? true,
+          ...(customBase ? { baseUrl: customBase.replace(/\/+$/, "") } : { baseUrl: undefined }),
+          ...(imgList && imgList.length > 0 ? { imageModels: imgList } : { imageModels: undefined }),
+          ...(speechList && speechList.length > 0 ? { speechModels: speechList } : { speechModels: undefined }),
+          ...(voiceVal ? { defaultSpeechVoice: voiceVal } : { defaultSpeechVoice: undefined }),
+        };
+        state.aiSettings = await desktop.saveAiSettings({
+          ...state.aiSettings,
+          providers: prevProviders,
+        });
+        await refreshMediaCapabilities();
+        renderProvidersPanel();
+        renderAssetsPanel();
+        updateAiFooterChrome();
+        showToast(`已保存 ${provider.displayName} 配置`);
+      } catch (err) {
+        showToast(`保存配置失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+
+    const right = document.createElement("div");
+    right.className = "provider-config-actions-right";
+    right.append(testBtn, saveBtn);
+    actions.append(testStatus, right);
+    drawer.appendChild(actions);
+    return drawer;
+  }
+
+  // Case: User-added Custom Provider (full edit + key + test + delete!)
+  const customCfg = (state.aiSettings.customProviders ?? []).find((c) => c.id === provider.id);
+  const gridTop = document.createElement("div");
+  gridTop.className = "field-grid";
+
+  const nameLbl = document.createElement("label");
+  nameLbl.className = "field-label";
+  const nameSp = document.createElement("span");
+  nameSp.textContent = "服务商名称";
+  const nameInput = document.createElement("input");
+  nameInput.className = "text-field";
+  nameInput.type = "text";
+  nameInput.value = customCfg?.displayName ?? provider.displayName;
+  nameLbl.append(nameSp, nameInput);
+
+  const urlLbl = document.createElement("label");
+  urlLbl.className = "field-label";
+  const urlSp = document.createElement("span");
+  urlSp.textContent = "Base URL";
+  const urlInput = document.createElement("input");
+  urlInput.className = "text-field";
+  urlInput.type = "text";
+  urlInput.value = customCfg?.baseUrl ?? provider.baseUrl ?? "";
+  urlLbl.append(urlSp, urlInput);
+
+  gridTop.append(nameLbl, urlLbl);
+  drawer.appendChild(gridTop);
+
+  // Key row
+  const keySection = document.createElement("div");
+  keySection.className = "field-label";
+  const keyHead = document.createElement("div");
+  keyHead.className = "settings-section-head";
+  const keySp = document.createElement("span");
+  keySp.textContent = "API Key（本地 127.0.0.1 / localhost 网关可留空）";
+  const keyBadge = document.createElement("span");
+  keyBadge.className = provider.hasSecret ? "secret-badge saved" : "secret-badge";
+  keyBadge.textContent = provider.hasSecret
+    ? "已独立加密保存"
+    : isLoopbackBaseUrl(urlInput.value)
+      ? "本地免 Key"
+      : "未保存";
+  keyHead.append(keySp, keyBadge);
+
+  const keyRow = document.createElement("div");
+  keyRow.className = "secret-row";
+  const keyInput = document.createElement("input");
+  keyInput.className = "text-field";
+  keyInput.type = "password";
+  keyInput.autocomplete = "off";
+  keyInput.placeholder = provider.hasSecret ? "已保存（粘贴新 Key 可覆盖）" : "可选：粘贴 API Key…";
+  keyRow.appendChild(keyInput);
+  if (provider.hasSecret) {
+    const clearKeyBtn = document.createElement("button");
+    clearKeyBtn.type = "button";
+    clearKeyBtn.className = "outline-btn";
+    clearKeyBtn.textContent = "清除 Key";
+    clearKeyBtn.addEventListener("click", async () => {
+      try {
+        const res = await desktop.deleteProviderSecret({ providerId: provider.id });
+        state.configuredProviders = res.configuredProviders;
+        await refreshMediaCapabilities();
+        renderProvidersPanel();
+        updateAiFooterChrome();
+        showToast(`已清除 ${provider.displayName} API Key`);
+      } catch (err) {
+        showToast(`清除 Key 失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    keyRow.appendChild(clearKeyBtn);
+  }
+  keySection.append(keyHead, keyRow);
+  drawer.appendChild(keySection);
+
+  // Capabilities checkboxes
+  const capWrap = document.createElement("div");
+  capWrap.className = "field-label";
+  const capLabel = document.createElement("span");
+  capLabel.textContent = "支持能力";
+  const capChecksRow = document.createElement("div");
+  capChecksRow.className = "provider-cap-checks";
+  const activeCaps = new Set<ProviderCapability>(customCfg?.capabilities ?? provider.capabilities);
+  const capInputs = new Map<ProviderCapability, HTMLInputElement>();
+  for (const cap of ["llm", "image", "speech"] as const) {
+    const pill = document.createElement("label");
+    pill.className = "cap-check-pill";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = cap;
+    cb.checked = activeCaps.has(cap);
+    capInputs.set(cap, cb);
+    const txt = document.createElement("span");
+    txt.textContent = PROVIDER_CAPABILITY_LABELS[cap];
+    pill.append(cb, txt);
+    capChecksRow.appendChild(pill);
+  }
+  capWrap.append(capLabel, capChecksRow);
+  drawer.appendChild(capWrap);
+
+  // Protocol & Model rows (LLM, Image, Speech)
+  const llmGrid = document.createElement("div");
+  llmGrid.className = "field-grid";
+  const llmProtoLbl = document.createElement("label");
+  llmProtoLbl.className = "field-label";
+  const llmProtoSp = document.createElement("span");
+  llmProtoSp.textContent = "语言协议";
+  const llmProtoSel = document.createElement("select");
+  llmProtoSel.className = "text-field";
+  for (const [val, text] of [
+    ["openai-completions", "OpenAI Chat Completions"],
+    ["openai-responses", "OpenAI Responses"],
+    ["anthropic-messages", "Anthropic Messages"],
+    ["google-generative-ai", "Google Gemini"],
+  ] as const) {
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = text;
+    llmProtoSel.appendChild(o);
+  }
+  llmProtoSel.value = customCfg?.llmProtocol ?? "openai-completions";
+  llmProtoLbl.append(llmProtoSp, llmProtoSel);
+
+  const llmModelsLbl = document.createElement("label");
+  llmModelsLbl.className = "field-label";
+  const llmModelsSp = document.createElement("span");
+  llmModelsSp.textContent = "语言模型 ID（逗号分隔）";
+  const llmModelsInput = document.createElement("input");
+  llmModelsInput.className = "text-field";
+  llmModelsInput.type = "text";
+  llmModelsInput.value = (customCfg?.llmModels ?? []).join(", ");
+  llmModelsInput.placeholder = "例如：qwen2.5-coder:32b, deepseek-chat";
+  llmModelsLbl.append(llmModelsSp, llmModelsInput);
+  llmGrid.append(llmProtoLbl, llmModelsLbl);
+  drawer.appendChild(llmGrid);
+
+  const imgGrid = document.createElement("div");
+  imgGrid.className = "field-grid";
+  const imgProtoLbl = document.createElement("label");
+  imgProtoLbl.className = "field-label";
+  const imgProtoSp = document.createElement("span");
+  imgProtoSp.textContent = "生图协议";
+  const imgProtoSel = document.createElement("select");
+  imgProtoSel.className = "text-field";
+  for (const [val, text] of [
+    ["openai-images", "OpenAI Images (/images/generations)"],
+    ["gemini-image", "Gemini Image (:generateContent)"],
+    ["openrouter-chat-image", "OpenRouter Chat Image"],
+  ] as const) {
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = text;
+    imgProtoSel.appendChild(o);
+  }
+  imgProtoSel.value = customCfg?.imageProtocol ?? "openai-images";
+  imgProtoLbl.append(imgProtoSp, imgProtoSel);
+
+  const imgModelsLbl = document.createElement("label");
+  imgModelsLbl.className = "field-label";
+  const imgModelsSp = document.createElement("span");
+  imgModelsSp.textContent = "生图模型 ID（逗号分隔）";
+  const imgModelsInput = document.createElement("input");
+  imgModelsInput.className = "text-field";
+  imgModelsInput.type = "text";
+  imgModelsInput.value = (customCfg?.imageModels ?? []).join(", ");
+  imgModelsInput.placeholder = "例如：gpt-image-1, flux-dev";
+  imgModelsLbl.append(imgModelsSp, imgModelsInput);
+  imgGrid.append(imgProtoLbl, imgModelsLbl);
+  drawer.appendChild(imgGrid);
+
+  const speechGrid = document.createElement("div");
+  speechGrid.className = "field-grid";
+  const speechProtoLbl = document.createElement("label");
+  speechProtoLbl.className = "field-label";
+  const speechProtoSp = document.createElement("span");
+  speechProtoSp.textContent = "配音协议";
+  const speechProtoSel = document.createElement("select");
+  speechProtoSel.className = "text-field";
+  for (const [val, text] of [
+    ["openai-speech", "OpenAI Speech (/audio/speech)"],
+    ["gemini-tts", "Gemini TTS (:generateContent)"],
+  ] as const) {
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = text;
+    speechProtoSel.appendChild(o);
+  }
+  speechProtoSel.value = customCfg?.speechProtocol ?? "openai-speech";
+  speechProtoLbl.append(speechProtoSp, speechProtoSel);
+
+  const speechModelsLbl = document.createElement("label");
+  speechModelsLbl.className = "field-label";
+  const speechModelsSp = document.createElement("span");
+  speechModelsSp.textContent = "配音模型 ID（逗号分隔）";
+  const speechModelsInput = document.createElement("input");
+  speechModelsInput.className = "text-field";
+  speechModelsInput.type = "text";
+  speechModelsInput.value = (customCfg?.speechModels ?? []).join(", ");
+  speechModelsInput.placeholder = "例如：kokoro-v1, tts-1";
+  speechModelsLbl.append(speechModelsSp, speechModelsInput);
+  speechGrid.append(speechProtoLbl, speechModelsLbl);
+  drawer.appendChild(speechGrid);
+
+  const voiceLbl = document.createElement("label");
+  voiceLbl.className = "field-label";
+  const voiceSp = document.createElement("span");
+  voiceSp.textContent = "默认音色（可选）";
+  const voiceInput = document.createElement("input");
+  voiceInput.className = "text-field";
+  voiceInput.type = "text";
+  voiceInput.value = customCfg?.defaultSpeechVoice ?? "";
+  voiceInput.placeholder = "例如：coral、af_heart";
+  voiceLbl.append(voiceSp, voiceInput);
+  drawer.appendChild(voiceLbl);
+
+  const errBox = document.createElement("div");
+  errBox.className = "provider-form-error hidden";
+  drawer.appendChild(errBox);
+
+  const statusLine = document.createElement("span");
+  statusLine.className = "agent-muted";
+  statusLine.textContent = state.providerTestStatusById.get(provider.id) ?? "";
+
+  const actions = document.createElement("div");
+  actions.className = "provider-config-actions";
+
+  const deleteBtn = document.createElement("button");
+  deleteBtn.type = "button";
+  deleteBtn.className = "provider-danger-btn";
+  deleteBtn.textContent = "删除服务商";
+  deleteBtn.addEventListener("click", async () => {
+    try {
+      const nextSettings = removeCustomProviderFromSettings(state.aiSettings, provider.id);
+      state.aiSettings = await desktop.saveAiSettings(nextSettings);
+      if (state.configuredProviders.includes(provider.id)) {
+        const res = await desktop.deleteProviderSecret({ providerId: provider.id }).catch(() => null);
+        if (res) state.configuredProviders = res.configuredProviders;
+      }
+      state.customLlmModelsById.delete(provider.id);
+      state.expandedProviderId = null;
+      await refreshMediaCapabilities();
+      renderProvidersPanel();
+      renderAssetsPanel();
+      updateAiFooterChrome();
+      showToast(`已删除自定义服务商「${provider.displayName}」并清理相关默认配置`);
+    } catch (err) {
+      showToast(`删除服务商失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  const testBtn = document.createElement("button");
+  testBtn.type = "button";
+  testBtn.className = "outline-btn";
+  testBtn.textContent = "测试连接";
+  testBtn.addEventListener("click", async () => {
+    const pendingKey = keyInput.value.trim();
+    statusLine.textContent = "正在测试连接…";
+    try {
+      if (pendingKey) {
+        const res = await desktop.setProviderSecret({ providerId: provider.id, secret: pendingKey });
+        state.configuredProviders = res.configuredProviders;
+        keyInput.value = "";
+      }
+      const models = parseModelIdList(llmModelsInput.value);
+      const res = await desktop.testByokConnection({
+        presetId: "custom-openai",
+        providerId: provider.id,
+        modelId: models[0] ?? "gpt-4.1",
+        baseUrl: urlInput.value.trim(),
+        apiProtocol: llmProtoSel.value as ByokApiProtocol,
+      });
+      const msg = res.ok
+        ? `连接成功（${res.latencyMs}ms）`
+        : `连接失败：${res.errorMessage ?? "请检查地址或 API Key"}`;
+      state.providerTestStatusById.set(provider.id, msg);
+      statusLine.textContent = msg;
+    } catch (err) {
+      const msg = `测试异常：${err instanceof Error ? err.message : String(err)}`;
+      state.providerTestStatusById.set(provider.id, msg);
+      statusLine.textContent = msg;
+    }
+  });
+
+  const syncVisibility = () => {
+    const hasLlm = Boolean(capInputs.get("llm")?.checked);
+    llmGrid.classList.toggle("hidden", !hasLlm);
+    testBtn.classList.toggle("hidden", !hasLlm);
+    imgGrid.classList.toggle("hidden", !capInputs.get("image")?.checked);
+    const hasSp = Boolean(capInputs.get("speech")?.checked);
+    speechGrid.classList.toggle("hidden", !hasSp);
+    voiceLbl.classList.toggle("hidden", !hasSp);
+  };
+  for (const cb of capInputs.values()) {
+    cb.addEventListener("change", syncVisibility);
+  }
+  syncVisibility();
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "primary-btn";
+  saveBtn.textContent = "保存修改";
+  saveBtn.addEventListener("click", async () => {
+    const selectedCaps: ProviderCapability[] = [];
+    for (const [cap, cb] of capInputs.entries()) {
+      if (cb.checked) selectedCaps.push(cap);
+    }
+    const existingIds = (state.aiSettings.customProviders ?? []).map((c) => c.id);
+    const validated = validateCustomProviderDraft(
+      {
+        id: provider.id,
+        displayName: nameInput.value,
+        enabled: customCfg?.enabled ?? true,
+        baseUrl: urlInput.value,
+        capabilities: selectedCaps,
+        llmProtocol: llmProtoSel.value as ByokApiProtocol,
+        imageProtocol: imgProtoSel.value as ImageAdapterProtocol,
+        speechProtocol: speechProtoSel.value as SpeechAdapterProtocol,
+        llmModelsRaw: llmModelsInput.value,
+        imageModelsRaw: imgModelsInput.value,
+        speechModelsRaw: speechModelsInput.value,
+        defaultSpeechVoice: voiceInput.value,
+      },
+      existingIds,
+      provider.id,
+    );
+    if (!validated.ok) {
+      errBox.textContent = validated.error;
+      errBox.classList.remove("hidden");
+      return;
+    }
+    errBox.classList.add("hidden");
+    try {
+      const pendingKey = keyInput.value.trim();
+      if (pendingKey) {
+        const res = await desktop.setProviderSecret({ providerId: provider.id, secret: pendingKey });
+        state.configuredProviders = res.configuredProviders;
+        keyInput.value = "";
+      }
+      const nextCustom = (state.aiSettings.customProviders ?? []).map((c) =>
+        c.id === provider.id ? validated.config : c,
+      );
+      state.aiSettings = await desktop.saveAiSettings({
+        ...state.aiSettings,
+        customProviders: nextCustom,
+      });
+      await refreshMediaCapabilities();
+      renderProvidersPanel();
+      renderAssetsPanel();
+      updateAiFooterChrome();
+      showToast(`已更新服务商「${validated.config.displayName}」`);
+    } catch (err) {
+      showToast(`保存修改失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  const right = document.createElement("div");
+  right.className = "provider-config-actions-right";
+  right.append(testBtn, saveBtn);
+  actions.append(deleteBtn, statusLine, right);
+  drawer.appendChild(actions);
+  return drawer;
+}
+
+function renderProviderCard(provider: ProviderCatalogEntry): HTMLElement {
+  const isExpanded = state.expandedProviderId === provider.id;
+  const wrap = document.createElement("div");
+  wrap.className = isExpanded ? "provider-card-wrap expanded" : "provider-card-wrap";
+  wrap.dataset.providerId = provider.id;
+
+  const card = document.createElement("div");
+  card.className = "provider-card";
+
+  const left = document.createElement("div");
+  left.className = "provider-card-left";
+
+  const avatar = document.createElement("div");
+  avatar.className = `provider-avatar kind-${provider.kind}`;
+  avatar.textContent = getProviderAvatarText(provider);
+
+  const info = document.createElement("div");
+  info.className = "provider-card-info";
+
+  const nameRow = document.createElement("div");
+  nameRow.className = "provider-card-name-row";
+  const nameEl = document.createElement("span");
+  nameEl.className = "provider-card-name";
+  nameEl.textContent = provider.displayName;
+  nameRow.appendChild(nameEl);
+
+  if (provider.statusHint) {
+    const statusBadge = document.createElement("span");
+    statusBadge.className = provider.connected && provider.enabled ? "secret-badge saved" : "secret-badge";
+    statusBadge.textContent = provider.statusHint;
+    nameRow.appendChild(statusBadge);
+  }
+
+  const desc = document.createElement("div");
+  desc.className = "provider-card-desc";
+  desc.textContent = provider.description;
+
+  const tags = document.createElement("div");
+  tags.className = "provider-cap-tags";
+  for (const cap of provider.capabilities) {
+    const tag = document.createElement("span");
+    tag.className = `provider-cap-tag cap-${cap}`;
+    tag.textContent = PROVIDER_CAPABILITY_LABELS[cap] ?? cap;
+    tags.appendChild(tag);
+  }
+  if (!provider.builtIn) {
+    const customTag = document.createElement("span");
+    customTag.className = "provider-cap-tag cap-custom";
+    customTag.textContent = "自定义";
+    tags.appendChild(customTag);
+  }
+
+  info.append(nameRow, desc, tags);
+  left.append(avatar, info);
+
+  const actions = document.createElement("div");
+  actions.className = "provider-card-actions";
+
+  // Accessible Toggle Switch
+  const switchLabel = document.createElement("label");
+  switchLabel.className = "pm-switch";
+  switchLabel.title = provider.enabled ? `停用 ${provider.displayName}` : `启用 ${provider.displayName}`;
+  const switchInput = document.createElement("input");
+  switchInput.type = "checkbox";
+  switchInput.checked = provider.connected ? provider.enabled : false;
+  switchInput.setAttribute("aria-label", `启用 ${provider.displayName}`);
+  switchInput.addEventListener("change", () => {
+    void handleToggleProviderEnabled(provider, switchInput.checked);
+  });
+  const switchTrack = document.createElement("span");
+  switchTrack.className = "pm-switch-track";
+  switchLabel.append(switchInput, switchTrack);
+
+  // Gear config button
+  const gearBtn = document.createElement("button");
+  gearBtn.type = "button";
+  gearBtn.className = isExpanded ? "provider-gear-btn active" : "provider-gear-btn";
+  gearBtn.title = `配置 ${provider.displayName}`;
+  gearBtn.setAttribute("aria-label", `配置 ${provider.displayName}`);
+  gearBtn.setAttribute("aria-expanded", String(isExpanded));
+  gearBtn.textContent = "⚙";
+  gearBtn.addEventListener("click", () => {
+    state.expandedProviderId = isExpanded ? null : provider.id;
+    renderProvidersPanel();
+  });
+
+  actions.append(switchLabel, gearBtn);
+  card.append(left, actions);
+  wrap.appendChild(card);
+
+  if (isExpanded) {
+    wrap.appendChild(buildProviderConfigDrawer(provider));
+  }
+  return wrap;
+}
+
+function syncCustomProviderAddFormUi(): void {
+  dom.providerAddCard.classList.toggle("hidden", !state.providerAddOpen);
+  const checked = new Set<string>();
+  for (const cb of dom.customProvCaps.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    if (cb.checked) checked.add(cb.value);
+  }
+  dom.customProvLlmFields.classList.toggle("hidden", !checked.has("llm"));
+  dom.customProvImageFields.classList.toggle("hidden", !checked.has("image"));
+  dom.customProvSpeechFields.classList.toggle("hidden", !checked.has("speech"));
+
+  const url = dom.inpCustomProvBaseUrl.value.trim();
+  if (isLoopbackBaseUrl(url)) {
+    dom.customProvKeyHint.textContent =
+      "检测到本机 loopback 地址（localhost / 127.0.0.1），API Key 可留空直接连接。";
+  } else {
+    dom.customProvKeyHint.textContent =
+      "支持任意 OpenAI 兼容中转或本机开源推理服务（如 Ollama / vLLM / Kokoro / Fish Speech）；填写 Key 将独立加密存储于系统钥匙串。";
+  }
+}
+
+function resetCustomProviderAddForm(): void {
+  state.customProvIdManuallyEdited = false;
+  dom.inpCustomProvName.value = "";
+  dom.inpCustomProvId.value = "";
+  dom.inpCustomProvBaseUrl.value = "";
+  dom.inpCustomProvKey.value = "";
+  for (const cb of dom.customProvCaps.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    cb.checked = cb.value === "llm";
+  }
+  dom.selCustomProvLlmProto.value = "openai-completions";
+  dom.inpCustomProvLlmModels.value = "";
+  dom.selCustomProvImageProto.value = "openai-images";
+  dom.inpCustomProvImageModels.value = "";
+  dom.selCustomProvSpeechProto.value = "openai-speech";
+  dom.inpCustomProvSpeechModels.value = "";
+  dom.inpCustomProvSpeechVoice.value = "";
+  dom.customProvError.textContent = "";
+  dom.customProvError.classList.add("hidden");
+  syncCustomProviderAddFormUi();
+}
+
+async function handleSubmitCustomProviderAdd(): Promise<void> {
+  const selectedCaps: ProviderCapability[] = [];
+  for (const cb of dom.customProvCaps.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    if (cb.checked) selectedCaps.push(cb.value as ProviderCapability);
+  }
+  const existingIds = (state.aiSettings.customProviders ?? []).map((c) => c.id);
+  const validated = validateCustomProviderDraft(
+    {
+      id: dom.inpCustomProvId.value,
+      displayName: dom.inpCustomProvName.value,
+      baseUrl: dom.inpCustomProvBaseUrl.value,
+      capabilities: selectedCaps,
+      llmProtocol: dom.selCustomProvLlmProto.value as ByokApiProtocol,
+      imageProtocol: dom.selCustomProvImageProto.value as ImageAdapterProtocol,
+      speechProtocol: dom.selCustomProvSpeechProto.value as SpeechAdapterProtocol,
+      llmModelsRaw: dom.inpCustomProvLlmModels.value,
+      imageModelsRaw: dom.inpCustomProvImageModels.value,
+      speechModelsRaw: dom.inpCustomProvSpeechModels.value,
+      defaultSpeechVoice: dom.inpCustomProvSpeechVoice.value,
+    },
+    existingIds,
+  );
+  if (!validated.ok) {
+    dom.customProvError.textContent = validated.error;
+    dom.customProvError.classList.remove("hidden");
+    return;
+  }
+  dom.customProvError.classList.add("hidden");
+  const cfg = validated.config;
+
+  try {
+    const rawKey = dom.inpCustomProvKey.value.trim();
+    if (rawKey) {
+      const secretRes = await desktop.setProviderSecret({ providerId: cfg.id, secret: rawKey });
+      state.configuredProviders = secretRes.configuredProviders;
+    }
+    const nextSettings: AiSettings = {
+      ...state.aiSettings,
+      customProviders: [...(state.aiSettings.customProviders ?? []), cfg],
+    };
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    state.providerAddOpen = false;
+    resetCustomProviderAddForm();
+    await refreshMediaCapabilities();
+    renderProvidersPanel();
+    renderAssetsPanel();
+    updateAiFooterChrome();
+    showToast(`已添加服务商「${cfg.displayName}」`);
+  } catch (err) {
+    dom.customProvError.textContent = `添加失败：${err instanceof Error ? err.message : String(err)}`;
+    dom.customProvError.classList.remove("hidden");
+  }
+}
+
+function renderProvidersPanel(): void {
+  const caps = getEffectiveMediaCapabilities();
+
+  // Sync capability filter pills active state
+  for (const pill of dom.providerCapFilters.querySelectorAll<HTMLButtonElement>("[data-cap-filter]")) {
+    const active = pill.dataset.capFilter === state.providerFilter;
+    pill.classList.toggle("active", active);
+    pill.setAttribute("aria-selected", String(active));
+  }
+  if (dom.inpProviderSearch.value !== state.providerSearch) {
+    dom.inpProviderSearch.value = state.providerSearch;
+  }
+  syncCustomProviderAddFormUi();
+  renderDefaultModelsCard(caps);
+
+  const { connected, available } = filterProvidersCatalog(caps.providers, {
+    filter: state.providerFilter,
+    query: state.providerSearch,
+  });
+
+  dom.providersConnectedCount.textContent = String(connected.length);
+  dom.providersConnectedSection.classList.toggle("hidden", connected.length === 0);
+  dom.providersConnectedList.innerHTML = "";
+  for (const p of connected) {
+    dom.providersConnectedList.appendChild(renderProviderCard(p));
+  }
+
+  dom.providersAvailableCount.textContent = String(available.length);
+  dom.providersAvailableSection.classList.toggle("hidden", available.length === 0);
+  dom.providersAvailableList.innerHTML = "";
+  for (const p of available) {
+    dom.providersAvailableList.appendChild(renderProviderCard(p));
+  }
+
+  dom.providersEmptyState.classList.toggle("hidden", connected.length + available.length > 0);
+  updateSettingsNavBadges();
 }
 
 const BYOK_KEY_GUIDES: Record<string, string> = {
@@ -6561,6 +8793,28 @@ function closeModelSwitcher(): void {
   dom.btnComposerAi.classList.remove("open");
 }
 
+async function loadCustomLlmModels(
+  custom: CustomProviderConfig,
+  opts?: { forceRefresh?: boolean },
+): Promise<ByokModelDiscoveryResult | null> {
+  if (typeof desktop.listByokModels !== "function") return null;
+  try {
+    const res = await desktop.listByokModels({
+      presetId: "custom-openai",
+      providerId: custom.id,
+      baseUrl: custom.baseUrl,
+      apiProtocol: custom.llmProtocol,
+      ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+    });
+    state.customLlmModelsById.set(custom.id, res);
+    if (state.modelSwitcherOpen) renderModelSwitcherList();
+    updateAiFooterChrome();
+    return res;
+  } catch {
+    return null;
+  }
+}
+
 function openModelSwitcher(): void {
   state.modelSwitcherOpen = true;
   state.modelSwitcherSearch = "";
@@ -6569,7 +8823,7 @@ function openModelSwitcher(): void {
   dom.btnComposerAi.classList.add("open");
   renderModelSwitcherList();
   dom.inpSwitcherSearch.focus();
-  // Background-refresh configured provider catalogs, Codex, and Claude Code if needed
+  // Background-refresh configured provider catalogs, custom LLM providers, Codex, and Claude Code if needed
   if (!state.codexStatus && state.aiSettings.codex.enabled) {
     void desktop.probeCodexStatus().then((st) => {
       state.codexStatus = st;
@@ -6588,6 +8842,69 @@ function openModelSwitcher(): void {
     if (state.configuredProviders.includes(preset.providerId) && !state.byokModelsByPreset.has(preset.id)) {
       void loadByokModelsForPreset(preset.id, { forceRefresh: false, silent: true });
     }
+  }
+  for (const custom of getConnectedCustomLlmProviders()) {
+    if (!state.customLlmModelsById.has(custom.id)) {
+      void loadCustomLlmModels(custom, { forceRefresh: false });
+    }
+  }
+}
+
+async function quickSwitchCustomLlmModel(
+  custom: CustomProviderConfig,
+  modelId: string,
+  modelName: string,
+): Promise<void> {
+  const prevProfiles: Record<string, ByokProviderProfile> = {
+    ...(state.aiSettings.byok.providerProfiles ?? {}),
+  };
+  const currentKey =
+    (state.aiSettings.customProviders ?? []).some((c) => c.id === state.aiSettings.byok.providerId)
+      ? state.aiSettings.byok.providerId
+      : state.aiSettings.byok.presetId;
+  prevProfiles[currentKey] = {
+    ...prevProfiles[currentKey],
+    modelId: state.aiSettings.byok.modelId,
+    ...(state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
+    ...(state.aiSettings.byok.apiProtocol ? { apiProtocol: state.aiSettings.byok.apiProtocol } : {}),
+    ...(state.aiSettings.byok.thinkingLevel ? { thinkingLevel: state.aiSettings.byok.thinkingLevel } : {}),
+  };
+
+  const savedCustomProfile = prevProfiles[custom.id];
+  const resolvedThinking =
+    state.aiSettings.byok.providerId === custom.id
+      ? state.aiSettings.byok.thinkingLevel ?? savedCustomProfile?.thinkingLevel
+      : savedCustomProfile?.thinkingLevel;
+
+  prevProfiles[custom.id] = {
+    ...prevProfiles[custom.id],
+    modelId,
+    baseUrl: custom.baseUrl,
+    apiProtocol: custom.llmProtocol,
+    ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
+  };
+
+  const nextSettings: AiSettings = {
+    ...state.aiSettings,
+    activeEngine: "pi-byok",
+    byok: {
+      presetId: "custom-openai",
+      providerId: custom.id,
+      modelId,
+      baseUrl: custom.baseUrl,
+      apiProtocol: custom.llmProtocol,
+      ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
+      providerProfiles: prevProfiles,
+    },
+  };
+  closeModelSwitcher();
+  try {
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    await refreshMediaCapabilities();
+    updateAiFooterChrome();
+    showToast(`已切换至 ${custom.displayName} · ${modelName}`);
+  } catch (err) {
+    showToast(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -6758,12 +9075,17 @@ function renderModelSwitcherThinkingPills(): void {
           },
         };
       } else {
-        const presetId = state.aiSettings.byok.presetId;
+        const isCustomActive = (state.aiSettings.customProviders ?? []).some(
+          (c) => c.id === state.aiSettings.byok.providerId,
+        );
+        const profileKey = isCustomActive
+          ? state.aiSettings.byok.providerId
+          : state.aiSettings.byok.presetId;
         const prevProfiles: Record<string, ByokProviderProfile> = {
           ...(state.aiSettings.byok.providerProfiles ?? {}),
         };
-        prevProfiles[presetId] = {
-          ...prevProfiles[presetId],
+        prevProfiles[profileKey] = {
+          ...prevProfiles[profileKey],
           modelId: state.aiSettings.byok.modelId,
           ...(opt.value
             ? { thinkingLevel: opt.value as ByokThinkingLevel }
@@ -6996,6 +9318,7 @@ function renderModelSwitcherList(): void {
     for (const m of matching.slice(0, 30)) {
       const active =
         state.aiSettings.activeEngine === "pi-byok" &&
+        state.aiSettings.byok.providerId === preset.providerId &&
         state.aiSettings.byok.presetId === preset.id &&
         state.aiSettings.byok.modelId === m.id;
       const btn = document.createElement("button");
@@ -7029,6 +9352,99 @@ function renderModelSwitcherList(): void {
     }
   }
 
+  // 3b. Connected Custom Providers with "llm" capability
+  const connectedCustomLlms = getConnectedCustomLlmProviders().sort((a, b) =>
+    a.id === state.aiSettings.byok.providerId
+      ? -1
+      : b.id === state.aiSettings.byok.providerId
+        ? 1
+        : 0,
+  );
+  for (const custom of connectedCustomLlms) {
+    const discovered = state.customLlmModelsById.get(custom.id);
+    const items: Array<{ id: string; name: string }> = [];
+    const seenIds = new Set<string>();
+    const addModel = (id: string, name?: string) => {
+      const trimmed = id.trim();
+      if (!trimmed || seenIds.has(trimmed)) return;
+      seenIds.add(trimmed);
+      items.push({ id: trimmed, name: name?.trim() || trimmed });
+    };
+    if (state.aiSettings.byok.providerId === custom.id && state.aiSettings.byok.modelId) {
+      addModel(state.aiSettings.byok.modelId);
+    }
+    for (const id of custom.llmModels ?? []) {
+      addModel(id);
+    }
+    for (const m of discovered?.models ?? []) {
+      addModel(m.id, m.name);
+    }
+    if (items.length === 0) continue;
+
+    const matching = q
+      ? items.filter(
+          (m) =>
+            m.id.toLowerCase().includes(q) ||
+            m.name.toLowerCase().includes(q) ||
+            custom.displayName.toLowerCase().includes(q) ||
+            custom.id.toLowerCase().includes(q),
+        )
+      : items;
+    if (matching.length === 0) continue;
+
+    const head = document.createElement("div");
+    head.className = "model-switcher-group-title";
+    const left = document.createElement("span");
+    left.textContent = custom.displayName;
+    const right = document.createElement("span");
+    right.style.display = "inline-flex";
+    right.style.alignItems = "center";
+    right.style.gap = "5px";
+    const badge = document.createElement("span");
+    badge.className = "switcher-key-badge";
+    badge.textContent = state.configuredProviders.includes(custom.id) ? "自定义 · 已存 Key" : "自定义 · 本机免 Key";
+    const countMeta = document.createElement("span");
+    countMeta.textContent = `${matching.length}`;
+    right.append(badge, countMeta);
+    head.append(left, right);
+    dom.modelSwitcherList.appendChild(head);
+
+    for (const m of matching.slice(0, 30)) {
+      const active =
+        state.aiSettings.activeEngine === "pi-byok" &&
+        state.aiSettings.byok.providerId === custom.id &&
+        state.aiSettings.byok.modelId === m.id;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "menuitemradio";
+      btn.className = "model-switcher-item";
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+      const main = document.createElement("div");
+      main.className = "model-switcher-item-main";
+      const nameEl = document.createElement("span");
+      nameEl.className = "model-switcher-item-name";
+      nameEl.textContent = m.name;
+      main.appendChild(nameEl);
+      if (m.name !== m.id) {
+        const idEl = document.createElement("span");
+        idEl.className = "model-switcher-item-id";
+        idEl.textContent = m.id;
+        main.appendChild(idEl);
+      }
+      btn.appendChild(main);
+      if (active) {
+        const chk = document.createElement("span");
+        chk.className = "model-switcher-check";
+        chk.textContent = "✓";
+        btn.appendChild(chk);
+      }
+      btn.addEventListener("click", () => void quickSwitchCustomLlmModel(custom, m.id, m.name));
+      dom.modelSwitcherList.appendChild(btn);
+      totalShown++;
+    }
+  }
+
   // 4. Unconfigured BYOK providers quick-jump when not searching or matching provider name
   const unconfiguredPresets = state.byokPresets.filter(
     (p) =>
@@ -7038,7 +9454,7 @@ function renderModelSwitcherList(): void {
   if (unconfiguredPresets.length > 0 && (!q || totalShown === 0)) {
     const head = document.createElement("div");
     head.className = "model-switcher-group-title";
-    head.textContent = "添加其他服务商 Key";
+    head.textContent = "连接更多服务商";
     dom.modelSwitcherList.appendChild(head);
     for (const preset of unconfiguredPresets) {
       const row = document.createElement("button");
@@ -7047,11 +9463,11 @@ function renderModelSwitcherList(): void {
       const nameSpan = document.createElement("span");
       nameSpan.textContent = preset.displayName;
       const hintSpan = document.createElement("span");
-      hintSpan.textContent = "去配置 Key →";
+      hintSpan.textContent = "去配置 →";
       row.append(nameSpan, hintSpan);
       row.addEventListener("click", () => {
         closeModelSwitcher();
-        void openAiSettingsModal("pi-byok", preset.id);
+        void openAiSettingsModal("providers", undefined, { expandProviderId: preset.providerId });
       });
       dom.modelSwitcherList.appendChild(row);
     }
@@ -7150,6 +9566,7 @@ async function probeCodexSettings(forceRefresh = false): Promise<void> {
     if (!isCurrent()) return;
     state.codexStatus = status;
     renderCodexStatusBox();
+    if (state.aiModalTab === "providers") renderProvidersPanel();
   } catch (err) {
     if (!isCurrent()) return;
     dom.codexStatusTitle.textContent = "检测失败";
@@ -7228,6 +9645,7 @@ async function probeClaudeCodeSettings(forceRefresh = false): Promise<void> {
     if (!isCurrent()) return;
     state.claudeStatus = status;
     renderClaudeCodeStatusBox();
+    if (state.aiModalTab === "providers") renderProvidersPanel();
   } catch (err) {
     if (!isCurrent()) return;
     dom.claudeStatusTitle.textContent = "检测失败";
@@ -7235,37 +9653,13 @@ async function probeClaudeCodeSettings(forceRefresh = false): Promise<void> {
   }
 }
 
-function syncMediaSettingsCardFromState(): void {
-  populateTtsVoiceSelects();
-  const media = state.aiSettings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
-  dom.selMediaImageProvider.value = media.imageProvider ?? "auto";
-  dom.inpMediaGeminiImageModel.value =
-    media.geminiImageModel ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiImageModel;
-  dom.inpMediaGeminiTtsModel.value =
-    media.geminiTtsModel ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel;
-  dom.selMediaGeminiTtsVoice.value =
-    media.geminiTtsVoice ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
-  renderMediaCapabilitiesUi();
-}
-
-function readMediaSettingsFromUi(): MediaGenerationSettings {
-  const rawProvider = dom.selMediaImageProvider.value;
-  const imageProvider: MediaGenerationSettings["imageProvider"] =
-    rawProvider === "gemini" || rawProvider === "codex" ? rawProvider : "auto";
-  return {
-    imageProvider,
-    geminiImageModel:
-      dom.inpMediaGeminiImageModel.value.trim() || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiImageModel,
-    geminiTtsModel:
-      dom.inpMediaGeminiTtsModel.value.trim() || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel,
-    geminiTtsVoice:
-      dom.selMediaGeminiTtsVoice.value.trim() || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice,
-  };
-}
-
 async function openAiSettingsModal(
-  preferredTab?: SettingsModalTab,
+  preferredTarget?: LegacySettingsModalTarget,
   preferredByokPreset?: ByokPresetId,
+  opts?: {
+    providerFilter?: ProviderCapabilityFilter;
+    expandProviderId?: string;
+  },
 ): Promise<void> {
   await refreshAiConfiguration();
   dom.selByokPreset.innerHTML = "";
@@ -7325,24 +9719,48 @@ async function openAiSettingsModal(
   state.claudeModelEdited = false;
   renderClaudeCodeStatusBox(cc.modelId ?? "");
 
-  syncMediaSettingsCardFromState();
+  if (opts?.providerFilter) {
+    state.providerFilter = opts.providerFilter;
+  } else if (preferredTarget === "providers") {
+    state.providerFilter = "all";
+  }
+  state.expandedProviderId = opts?.expandProviderId ?? null;
+  state.providerAddOpen = false;
+  resetCustomProviderAddForm();
 
-  const defaultTab: SettingsModalTab =
-    state.aiSettings.activeEngine === "pi-byok" &&
-    state.configuredProviders.includes(state.aiSettings.byok.providerId)
-      ? "pi-byok"
-      : state.aiSettings.activeEngine === "claude-code" && state.aiSettings.claudeCode?.enabled
-        ? "claude-code"
-        : state.aiSettings.codex.enabled
-          ? "codex-cli"
-          : state.aiSettings.activeEngine;
+  // Resolve top-level tab + Agent engine sub-tab cleanly (keeping legacy callers 100% compatible)
+  let resolvedTab: SettingsModalTab;
+  let resolvedAgentEngine: AiEngineMode = state.aiSettings.activeEngine;
+  if (preferredTarget === "pi-byok" || preferredTarget === "codex-cli" || preferredTarget === "claude-code") {
+    resolvedTab = "agent";
+    resolvedAgentEngine = preferredTarget;
+  } else if (preferredTarget === "agent" || preferredTarget === "providers" || preferredTarget === "godot-4") {
+    resolvedTab = preferredTarget;
+    resolvedAgentEngine =
+      state.aiSettings.activeEngine === "pi-byok" && isAiReady()
+        ? "pi-byok"
+        : state.aiSettings.activeEngine === "claude-code" && state.aiSettings.claudeCode?.enabled
+          ? "claude-code"
+          : state.aiSettings.codex.enabled
+            ? "codex-cli"
+            : state.aiSettings.activeEngine;
+  } else if (isAiReady()) {
+    resolvedTab = "agent";
+    resolvedAgentEngine = state.aiSettings.activeEngine;
+  } else {
+    resolvedTab = "providers";
+    resolvedAgentEngine = state.aiSettings.activeEngine;
+  }
+
+  state.agentEngineTab = resolvedAgentEngine;
   dom.aiSettingsModal.classList.add("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "false");
-  setAiModalTab(preferredTab ?? defaultTab);
   renderCodexStatusBox({
     modelId: state.aiSettings.codex.modelId ?? "",
     allowedMcpServers: projectPermissions?.allowedMcpServers ?? [],
   });
+  setAiModalTab(resolvedTab);
+  renderProvidersPanel();
   updateSettingsNavBadges();
   void probeCodexSettings();
   void probeClaudeCodeSettings();
@@ -7455,7 +9873,7 @@ function wireEvents(): void {
   dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal());
   dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
   dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
-  dom.btnWelcomeAi.addEventListener("click", () => void openAiSettingsModal("codex-cli"));
+  dom.btnWelcomeAi.addEventListener("click", () => void openAiSettingsModal("providers"));
   dom.btnRailHub.addEventListener("click", () => openProjectsHub());
   dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
   dom.btnRailAiSettings.addEventListener("click", () => void openAiSettingsModal());
@@ -7470,13 +9888,16 @@ function wireEvents(): void {
   });
   dom.btnSwitcherOpenSettings.addEventListener("click", () => {
     closeModelSwitcher();
-    void openAiSettingsModal(state.aiSettings.activeEngine);
+    void openAiSettingsModal("providers");
   });
   dom.btnSwitcherRefresh.addEventListener("click", () => {
     for (const preset of state.byokPresets) {
       if (state.configuredProviders.includes(preset.providerId)) {
         void loadByokModelsForPreset(preset.id, { forceRefresh: true, silent: true });
       }
+    }
+    for (const custom of getConnectedCustomLlmProviders()) {
+      void loadCustomLlmModels(custom, { forceRefresh: true });
     }
     if (state.aiSettings.codex.enabled) {
       void desktop.probeCodexStatus({ forceRefresh: true }).then((st) => {
@@ -7820,10 +10241,66 @@ function wireEvents(): void {
   });
   for (const tabBtn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
     tabBtn.addEventListener("click", () => {
-      const engine = tabBtn.dataset.engineTab as SettingsModalTab | undefined;
-      if (engine) setAiModalTab(engine);
+      const tab = tabBtn.dataset.settingsTab as SettingsModalTab | undefined;
+      if (tab) setAiModalTab(tab);
     });
   }
+  for (const engineBtn of dom.agentEngineTabs.querySelectorAll<HTMLButtonElement>("[data-agent-engine]")) {
+    engineBtn.addEventListener("click", () => {
+      const engine = engineBtn.dataset.agentEngine as AiEngineMode | undefined;
+      if (engine) setAgentEngineTab(engine);
+    });
+  }
+
+  // Capability-Driven Providers Panel events
+  dom.inpProviderSearch.addEventListener("input", () => {
+    state.providerSearch = dom.inpProviderSearch.value;
+    renderProvidersPanel();
+  });
+  for (const pill of dom.providerCapFilters.querySelectorAll<HTMLButtonElement>("[data-cap-filter]")) {
+    pill.addEventListener("click", () => {
+      const filter = pill.dataset.capFilter as ProviderCapabilityFilter | undefined;
+      if (!filter) return;
+      state.providerFilter = filter;
+      renderProvidersPanel();
+    });
+  }
+  dom.btnProviderAdd.addEventListener("click", () => {
+    state.providerAddOpen = !state.providerAddOpen;
+    if (state.providerAddOpen) {
+      resetCustomProviderAddForm();
+      syncCustomProviderAddFormUi();
+      dom.inpCustomProvName.focus();
+    } else {
+      syncCustomProviderAddFormUi();
+    }
+  });
+  dom.btnProviderAddClose.addEventListener("click", () => {
+    state.providerAddOpen = false;
+    syncCustomProviderAddFormUi();
+  });
+  dom.btnCustomProvCancel.addEventListener("click", () => {
+    state.providerAddOpen = false;
+    resetCustomProviderAddForm();
+    syncCustomProviderAddFormUi();
+  });
+  dom.inpCustomProvName.addEventListener("input", () => {
+    if (!state.customProvIdManuallyEdited) {
+      dom.inpCustomProvId.value = dom.inpCustomProvName.value.trim()
+        ? slugifyProviderId(dom.inpCustomProvName.value)
+        : "";
+    }
+  });
+  dom.inpCustomProvId.addEventListener("input", () => {
+    state.customProvIdManuallyEdited = dom.inpCustomProvId.value.trim().length > 0;
+  });
+  dom.inpCustomProvBaseUrl.addEventListener("input", () => {
+    syncCustomProviderAddFormUi();
+  });
+  for (const cb of dom.customProvCaps.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    cb.addEventListener("change", () => syncCustomProviderAddFormUi());
+  }
+  dom.btnCustomProvSubmit.addEventListener("click", () => void handleSubmitCustomProviderAdd());
   dom.selByokPreset.addEventListener("change", () => {
     dom.byokTestStatus.textContent = "";
     state.byokModelSearch = "";
@@ -7932,6 +10409,10 @@ function wireEvents(): void {
     });
   }
   dom.btnAiSaveApply.addEventListener("click", async () => {
+    if (state.aiModalTab === "providers") {
+      closeAiSettingsModal();
+      return;
+    }
     if (state.aiModalTab === "godot-4") {
       try {
         const st = await saveGodotPath(dom.inpGodotPath.value.trim());
@@ -7943,13 +10424,14 @@ function wireEvents(): void {
       }
       return;
     }
+    const targetEngine = state.agentEngineTab;
     snapshotCurrentByokProfileDraft();
     const presetId = dom.selByokPreset.value as ByokPresetId;
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
     const isCustom = presetId === "custom-openai";
     try {
-      if (state.aiModalTab === "pi-byok") {
+      if (targetEngine === "pi-byok") {
         await persistPendingByokSecretIfPresent(providerId);
         if (!state.configuredProviders.includes(providerId)) {
           showToast("请先粘贴 API Key，再点保存并使用");
@@ -7999,7 +10481,8 @@ function wireEvents(): void {
         : "acceptEdits";
 
     const nextSettings: AiSettings = {
-      activeEngine: state.aiModalTab,
+      ...state.aiSettings,
+      activeEngine: targetEngine,
       byok: {
         presetId,
         providerId,
@@ -8010,7 +10493,7 @@ function wireEvents(): void {
         providerProfiles: mergedProfiles,
       },
       codex: {
-        enabled: state.aiModalTab === "codex-cli" ? true : dom.chkCodexEnabled.checked,
+        enabled: targetEngine === "codex-cli" ? true : dom.chkCodexEnabled.checked,
         imageGenerationEnabled: dom.chkCodexImage.checked,
         webSearchMode: (dom.selCodexWebSearch.value as "cached" | "live" | "disabled") || "cached",
         projectPermissions: existingProjectPerms,
@@ -8019,13 +10502,12 @@ function wireEvents(): void {
         ...(dom.selCodexEffort.value ? { reasoningEffort: dom.selCodexEffort.value } : {}),
       },
       claudeCode: {
-        enabled: state.aiModalTab === "claude-code" ? true : dom.chkClaudeEnabled.checked,
+        enabled: targetEngine === "claude-code" ? true : dom.chkClaudeEnabled.checked,
         permissionMode: claudePermissionMode,
         ...(dom.inpClaudeBinary.value.trim() ? { binaryPath: dom.inpClaudeBinary.value.trim() } : {}),
         ...(dom.selClaudeModel.value ? { modelId: dom.selClaudeModel.value } : {}),
         ...(state.claudeEffortDraft ? { effort: state.claudeEffortDraft } : {}),
       },
-      media: readMediaSettingsFromUi(),
     };
     try {
       state.aiSettings = await desktop.saveAiSettings(nextSettings);
@@ -8180,16 +10662,29 @@ function wireEvents(): void {
   });
   dom.btnConsoleSendAi.addEventListener("click", () => void handleSendConsoleErrorsToAi());
 
-  // Assets Media Capabilities & Gemini TTS Studio
+  // Vendor-Agnostic Assets Media Capabilities & AI Voiceover Studio
   dom.assetsImgCapBadge.addEventListener("click", () => {
-    const goGemini = state.mediaCaps?.activeImageProvider !== "codex";
-    void openAiSettingsModal(goGemini ? "pi-byok" : "codex-cli", goGemini ? "google" : undefined);
+    void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
   });
-  dom.btnTtsOpenGeminiSettings.addEventListener("click", () => {
-    void openAiSettingsModal("pi-byok", "google");
+  dom.btnAssetsOpenImageProviders.addEventListener("click", () => {
+    void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
+  });
+  dom.ttsCapBadge.addEventListener("click", () => {
+    void openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
+  });
+  dom.btnTtsOpenSpeechSettings.addEventListener("click", () => {
+    void openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
+  });
+  dom.ttsModelSelect.addEventListener("change", () => {
+    state.ttsModelOverride = dom.ttsModelSelect.value;
+    renderMediaCapabilitiesUi();
   });
   dom.ttsVoiceSelect.addEventListener("change", () => {
-    dom.ttsVoiceSelect.dataset.userPicked = "1";
+    const isCustom = dom.ttsVoiceSelect.value === CUSTOM_SPEECH_VOICE_SENTINEL;
+    dom.ttsVoiceCustomInput.classList.toggle("hidden", !isCustom);
+    if (isCustom) {
+      dom.ttsVoiceCustomInput.focus();
+    }
   });
   dom.btnTtsPreview.addEventListener("click", () => void handleGenerateTts(false));
   dom.btnTtsAdopt.addEventListener("click", () => void handleGenerateTts(true));
@@ -8615,7 +11110,11 @@ function exposeTestHook(): void {
     setCodeEditorValue: (value: string) => {
       codeEditor?.replaceContent(value);
     },
-    openAiSettings: (tab?: SettingsModalTab, preset?: ByokPresetId) => openAiSettingsModal(tab, preset),
+    openAiSettings: (
+      tab?: LegacySettingsModalTarget,
+      preset?: ByokPresetId,
+      opts?: { providerFilter?: ProviderCapabilityFilter; expandProviderId?: string },
+    ) => openAiSettingsModal(tab, preset, opts),
     closeAiSettings: () => closeAiSettingsModal(),
     openProjectsHub: () => openProjectsHub(),
     closeProjectsHub: () => closeProjectsHub(),
@@ -8701,7 +11200,7 @@ async function init(): Promise<void> {
         dom.codeCursorPos.textContent = `Ln ${pos.line}, Col ${pos.col}`;
       },
     });
-    populateTtsVoiceSelects();
+    populateTtsModelAndVoiceSelects();
     wireEvents();
     exposeTestHook();
 
