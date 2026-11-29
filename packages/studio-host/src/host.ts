@@ -105,6 +105,7 @@ import {
   DuplicateProjectRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
+  ExportSingleFileHtmlRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GenerateTtsAssetRequestSchema,
@@ -142,6 +143,7 @@ import {
   type DuplicateProjectRequest,
   type EnsureV1BootstrappedRequest,
   type ExportRevisionZipRequest,
+  type ExportSingleFileHtmlRequest,
   type ExportSourceZipRequest,
   type GenerateAndAdoptAssetRequest,
   type GenerateTtsAssetRequest,
@@ -177,6 +179,10 @@ import {
   exportSealedArtifactToZip,
   type ExportArtifactZipResult,
 } from "./zip-export.js";
+import {
+  exportSealedArtifactToSingleHtml,
+  type ExportSingleFileHtmlResult,
+} from "./single-file-export.js";
 
 export type BootstrapState = "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
 
@@ -1939,7 +1945,10 @@ export class StudioHost {
     };
   }
 
-  async exportRevisionZip(rawReq: ExportRevisionZipRequest): Promise<ExportArtifactZipResult> {
+  async exportRevisionZip(
+    rawReq: ExportRevisionZipRequest,
+    authorizedRoot?: string,
+  ): Promise<ExportArtifactZipResult> {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
@@ -1957,7 +1966,42 @@ export class StudioHost {
           signal: ac.signal,
         });
         this.assertNotClosing(ctx);
-        return await exportSealedArtifactToZip(artifact, req.outZipPath);
+        return await exportSealedArtifactToZip(artifact, req.outZipPath, {
+          ...(authorizedRoot ? { authorizedRoot } : {}),
+          ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+          signal: ac.signal,
+        });
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
+  }
+
+  async exportSingleFileHtml(
+    rawReq: ExportSingleFileHtmlRequest,
+    authorizedRoot?: string,
+  ): Promise<ExportSingleFileHtmlResult> {
+    const req = ExportSingleFileHtmlRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev, {
+          alreadyHoldingMaintenanceLease: true,
+          signal: ac.signal,
+        });
+        this.assertNotClosing(ctx);
+        return await exportSealedArtifactToSingleHtml(artifact, req.outHtmlPath, {
+          ...(authorizedRoot ? { authorizedRoot } : {}),
+          ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+          signal: ac.signal,
+        });
       } finally {
         this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
       }

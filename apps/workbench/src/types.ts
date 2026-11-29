@@ -165,6 +165,7 @@ export interface DesktopInfo {
   workbenchOrigin: string;
   managedProjectsRoot: string;
   encryptionAvailable: boolean;
+  mcpCliPath?: string;
 }
 
 export interface ManagedProjectSummary {
@@ -707,6 +708,20 @@ export interface PressMakeDesktopBridge {
     zipBytes: number;
     artifactDigestLabel: string;
   }>;
+  exportSingleFileHtml?(req: {
+    projectId: string;
+    projectSessionId: string;
+    revision: number;
+    outHtmlPath: string;
+  }): Promise<{
+    outHtmlPath: string;
+    artifactDigestHex: string;
+    artifactDigestLabel: string;
+    inlinedEntryCount: number;
+    embeddedAssetCount: number;
+    htmlBytes: number;
+    htmlSha256Hex: string;
+  }>;
   exportSourceZip(req: {
     projectId: string;
     projectSessionId: string;
@@ -718,6 +733,35 @@ export interface PressMakeDesktopBridge {
     zipBytes: number;
     sourceRev: string;
     revision: number | null;
+  }>;
+  saveProjectCover?(req: {
+    projectId: string;
+    projectSessionId: string;
+    pngDataUrl: string;
+  }): Promise<{
+    ok: true;
+    coverDataUrl: string;
+    width: number;
+    height: number;
+    bytes: number;
+  }>;
+  saveStageClip?(req: {
+    projectId: string;
+    projectSessionId: string;
+    outClipPath: string;
+    bytesBase64: string;
+  }): Promise<{
+    ok: true;
+    outClipPath: string;
+    bytes: number;
+  }>;
+  exportDiagnosticsZip?(req: {
+    outZipPath: string;
+  }): Promise<{
+    ok: true;
+    outZipPath: string;
+    fileCount: number;
+    zipBytes: number;
   }>;
   duplicateProject(req: {
     sourceWorkspaceDir: string;
@@ -785,6 +829,7 @@ export interface PressMakeDesktopBridge {
     projectSessionId: string;
   }): Promise<{ started: true; executablePath: string; pid?: number }>;
   setWindowTheme(req: { theme: WorkbenchTheme }): Promise<{ ok: boolean; theme: WorkbenchTheme }>;
+  copyTextToClipboard?(text: string): Promise<{ ok: true }>;
   captureStageFrame(req: {
     rect: { x: number; y: number; width: number; height: number };
   }): Promise<{ dataUrl: string | null }>;
@@ -825,6 +870,15 @@ export interface PressMakeDesktopBridge {
   pickProjectDirectory(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickLocalImage(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickExportZipPath(
+    defaultFileName?: string,
+  ): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  pickExportHtmlPath?(
+    defaultFileName?: string,
+  ): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  pickExportClipPath?(
+    defaultFileName?: string,
+  ): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  pickExportDiagnosticsPath?(
     defaultFileName?: string,
   ): Promise<{ canceled: true } | { canceled: false; path: string }>;
   onStudioEvent(callback: (ev: SequencedStudioEvent) => void): () => void;

@@ -25,6 +25,8 @@ describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
       resourcesPath: path.resolve("/opt/pressmake/resources"),
     });
     expect(packagedPaths.isPackaged).toBe(true);
+    expect(packagedPaths.mcpCliPath).toBeUndefined();
+    expect(resolveDesktopRuntimePaths({ isPackaged: true, moduleUrl: fakeMainUrl }).mcpCliPath).toBeUndefined();
     expect(packagedPaths.preloadPath).toMatch(/dist[\\/]preload\.cjs$/);
     expect(packagedPaths.workerEntryPath).toMatch(/pressmake-runtime[\\/]worker[\\/]studio-worker\.mjs$/);
     expect(packagedPaths.engineOptions.templatesDir).toMatch(/pressmake-runtime[\\/]templates$/);

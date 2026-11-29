@@ -1,9 +1,10 @@
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { assertSafeRelativePosixPath, type BuiltArtifact } from "@pressmake/protocol";
 import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
+
+import { writeAtomicExportFile, type ExportDestinationOptions } from "./export-destination.js";
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -438,6 +439,7 @@ export function verifyItchHtml5Zip(zipBuf: Buffer): ItchZipVerificationResult {
 export async function exportSealedArtifactToZip(
   artifact: BuiltArtifact,
   outZipPath: string,
+  opts?: ExportDestinationOptions,
 ): Promise<ExportArtifactZipResult> {
   const verified = await verifyBuiltArtifactOnDisk(artifact);
   const zipInputs: ZipFileInput[] = [];
@@ -459,23 +461,7 @@ export async function exportSealedArtifactToZip(
   // Immediately verify ZIP integrity & itch.io relative subpath compatibility before writing!
   verifyItchHtml5Zip(zipBuf);
 
-  const resolvedOut = path.resolve(outZipPath);
-  const outDir = path.dirname(resolvedOut);
-  await mkdir(outDir, { recursive: true });
-  const tmpPath = path.join(outDir, `.pm-zip-${randomUUID()}.tmp`);
-  try {
-    const fh = await open(tmpPath, "w");
-    try {
-      await fh.writeFile(zipBuf);
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await rename(tmpPath, resolvedOut);
-  } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
-  }
+  const resolvedOut = await writeAtomicExportFile(outZipPath, zipBuf, opts);
 
   return {
     outZipPath: resolvedOut,

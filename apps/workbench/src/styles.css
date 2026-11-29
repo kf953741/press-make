@@ -5249,3 +5249,122 @@ body {
   color: var(--pm-text);
   font-weight: 600;
 }
+
+/* ============================================================================
+ * M8: Topbar Export Menu, Stage Recorder, MCP & Diagnostics Settings Panels
+ * ========================================================================== */
+.export-popover {
+  top: 44px;
+  right: 12px;
+  width: 264px;
+  padding: 6px;
+}
+
+.export-popover.open {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.export-menu-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pm-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.export-menu-item:hover:not(:disabled) {
+  background: var(--pm-hover);
+  border-color: var(--pm-line);
+}
+
+.export-menu-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.export-menu-item strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.export-menu-item span {
+  font-size: 10.5px;
+  color: var(--pm-text-3);
+  line-height: 1.4;
+}
+
+.quiet-btn.is-recording {
+  background: rgba(217, 119, 112, 0.2);
+  border-color: rgba(217, 119, 112, 0.55);
+  color: var(--pm-rose);
+  font-variant-numeric: tabular-nums;
+}
+
+.mcp-snippet-card,
+.diag-summary-card {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mcp-snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mcp-snippet-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--pm-pane);
+  border: 1px solid var(--pm-line);
+  font-family: var(--pm-font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--pm-text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.diag-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.diag-kv-item {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-pane);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.diag-kv-item span {
+  font-size: 10.5px;
+  color: var(--pm-text-3);
+}
+
+.diag-kv-item strong {
+  font-size: 11.5px;
+  font-family: var(--pm-font-mono);
+  color: var(--pm-text);
+}

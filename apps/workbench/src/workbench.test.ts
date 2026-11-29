@@ -18,7 +18,7 @@ import {
 } from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
-import { SFX_STUDIO_PRESETS } from "./workshop-helpers.js";
+import { SFX_STUDIO_PRESETS, buildMcpSetupSnippets } from "./workshop-helpers.js";
 import {
   BUILTIN_PROVIDER_IDS,
   CUSTOM_SPEECH_VOICE_SENTINEL,
@@ -1300,5 +1300,36 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     });
     expect(ctx.imageSmoothingEnabled).toBe(false);
     player.dispose();
+  });
+
+  it("M8: builds cross-platform copy-ready MCP setup snippets for Claude Code, Codex CLI, and mcp.json", () => {
+    const posix = buildMcpSetupSnippets({
+      workspaceDir: "/Users/dev/My Game's Dir",
+      mcpCliPath: "/repo/cli/dist/index.js",
+      platform: "darwin",
+    });
+    expect(posix.command).toBe("node");
+    expect(posix.args).toEqual(["/repo/cli/dist/index.js", "mcp", "--workspace", "/Users/dev/My Game's Dir"]);
+    expect(posix.claudeCliCommand).toContain("claude mcp add --transport stdio pressmake-studio --");
+    expect(posix.claudeCliCommand).toContain("'\\''");
+    expect(posix.codexCliCommand).toContain("codex mcp add pressmake-studio --");
+    const parsedJson = JSON.parse(posix.mcpJson) as {
+      mcpServers: { "pressmake-studio": { command: string; args: string[] } };
+    };
+    expect(parsedJson.mcpServers["pressmake-studio"]).toEqual({
+      command: "node",
+      args: ["/repo/cli/dist/index.js", "mcp", "--workspace", "/Users/dev/My Game's Dir"],
+    });
+
+    expect(posix.requiresCliInstall).toBe(false);
+    const workspaceDir = String.raw`C:\Games\My $Money Game's Folder`;
+    const win = buildMcpSetupSnippets({ workspaceDir, mcpCliPath: null, platform: "win32" });
+    expect(win.requiresCliInstall).toBe(true);
+    expect(win.command).toBe("pressmake");
+    expect(win.args).toEqual(["mcp", "--workspace", workspaceDir]);
+    for (const command of [win.claudeCliCommand, win.codexCliCommand]) {
+      expect(command).toContain(String.raw`'C:\Games\My $Money Game''s Folder'`);
+    }
+    expect(JSON.parse(win.mcpJson).mcpServers["pressmake-studio"].args).toEqual(win.args);
   });
 });

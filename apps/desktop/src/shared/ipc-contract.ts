@@ -75,7 +75,11 @@ export const IPC_CHANNELS = {
   getRevisionEvidence: "pressmake:getRevisionEvidence",
   getRevisionSummary: "pressmake:getRevisionSummary",
   exportRevisionZip: "pressmake:exportRevisionZip",
+  exportSingleFileHtml: "pressmake:exportSingleFileHtml",
   exportSourceZip: "pressmake:exportSourceZip",
+  saveProjectCover: "pressmake:saveProjectCover",
+  saveStageClip: "pressmake:saveStageClip",
+  exportDiagnosticsZip: "pressmake:exportDiagnosticsZip",
   duplicateProject: "pressmake:duplicateProject",
   listWorkspaceFiles: "pressmake:listWorkspaceFiles",
   readWorkspaceFile: "pressmake:readWorkspaceFile",
@@ -97,6 +101,7 @@ export const IPC_CHANNELS = {
   openProjectInGodot: "pressmake:openProjectInGodot",
   setWindowTheme: "pressmake:setWindowTheme",
   captureStageFrame: "pressmake:captureStageFrame",
+  copyTextToClipboard: "pressmake:copyTextToClipboard",
   listConfiguredProviders: "pressmake:listConfiguredProviders",
   setProviderSecret: "pressmake:setProviderSecret",
   deleteProviderSecret: "pressmake:deleteProviderSecret",
@@ -111,6 +116,9 @@ export const IPC_CHANNELS = {
   pickProjectDirectory: "pressmake:dialog:pickProjectDirectory",
   pickLocalImage: "pressmake:dialog:pickLocalImage",
   pickExportZipPath: "pressmake:dialog:pickExportZipPath",
+  pickExportHtmlPath: "pressmake:dialog:pickExportHtmlPath",
+  pickExportClipPath: "pressmake:dialog:pickExportClipPath",
+  pickExportDiagnosticsPath: "pressmake:dialog:pickExportDiagnosticsPath",
   studioEventPush: "pressmake:event",
 } as const;
 
@@ -125,8 +133,8 @@ export const CaptureStageFrameRequestSchema = z
   .object({
     rect: z
       .object({
-        x: z.number().finite().min(0),
-        y: z.number().finite().min(0),
+        x: z.number().finite(),
+        y: z.number().finite(),
         width: z.number().finite().positive().max(8192),
         height: z.number().finite().positive().max(8192),
       })
@@ -134,6 +142,34 @@ export const CaptureStageFrameRequestSchema = z
   })
   .strict();
 export type CaptureStageFrameRequest = z.infer<typeof CaptureStageFrameRequestSchema>;
+
+export const CopyTextToClipboardRequestSchema = z.string().min(1).max(256 * 1024);
+
+export const SaveProjectCoverRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    pngDataUrl: z.string().min(32).max(18 * 1024 * 1024),
+  })
+  .strict();
+export type SaveProjectCoverRequest = z.infer<typeof SaveProjectCoverRequestSchema>;
+
+export const SaveStageClipRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    outClipPath: z.string().min(1).max(1024),
+    bytesBase64: z.string().min(24).max(56 * 1024 * 1024),
+  })
+  .strict();
+export type SaveStageClipRequest = z.infer<typeof SaveStageClipRequestSchema>;
+
+export const ExportDiagnosticsZipRequestSchema = z
+  .object({
+    outZipPath: z.string().min(1).max(1024),
+  })
+  .strict();
+export type ExportDiagnosticsZipRequest = z.infer<typeof ExportDiagnosticsZipRequestSchema>;
 
 export interface ManagedProjectSummary {
   projectId: string;
@@ -235,6 +271,7 @@ export interface DesktopInfo {
   workbenchOrigin: string;
   managedProjectsRoot: string;
   encryptionAvailable: boolean;
+  mcpCliPath?: string;
 }
 
 export interface MainToWorkerRpcRequest {
@@ -272,6 +309,7 @@ export interface MainToWorkerRpcRequest {
     | "getRevisionEvidence"
     | "getRevisionSummary"
     | "exportRevisionZip"
+    | "exportSingleFileHtml"
     | "exportSourceZip"
     | "duplicateProject"
     | "listWorkspaceFiles"

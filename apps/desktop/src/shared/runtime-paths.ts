@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
@@ -12,6 +12,7 @@ export interface DesktopRuntimePaths {
   workerEntryPath: string;
   driveHelperPath?: string;
   studioSkillsDir?: string;
+  mcpCliPath?: string;
   engineOptions: Phaser2DEngineOptions;
   enginesOptions: StudioEnginesOptions;
 }
@@ -47,12 +48,13 @@ export function resolveDesktopRuntimePaths(opts?: {
     opts?.isPackaged ??
     Boolean(packagedRuntimeRoot && existsSync(path.join(packagedRuntimeRoot, "templates")));
 
-  if (isPackaged && packagedRuntimeRoot) {
+  if (isPackaged) {
+    const runtimeRoot = packagedRuntimeRoot ?? path.join(path.dirname(appRootDir), "pressmake-runtime");
     const rendererDir = path.join(appRootDir, "renderer");
     const preloadPath = path.join(appRootDir, "dist", "preload.cjs");
     // Studio UtilityProcess worker lives in unpacked `pressmake-runtime/worker/` alongside its
     // platform `esbuild` binary so child_process.spawn never sees an `app.asar` path on macOS/Windows!
-    const workerEntryPath = path.join(packagedRuntimeRoot, "worker", "studio-worker.mjs");
+    const workerEntryPath = path.join(runtimeRoot, "worker", "studio-worker.mjs");
     return {
       isPackaged: true,
       appRootDir,
@@ -60,29 +62,29 @@ export function resolveDesktopRuntimePaths(opts?: {
       preloadPath,
       workerEntryPath,
       ...(process.platform === "win32" ? {
-        driveHelperPath: path.join(packagedRuntimeRoot, "bin", "pressmake-drive-type.exe"),
+        driveHelperPath: path.join(runtimeRoot, "bin", "pressmake-drive-type.exe"),
       } : {}),
-      studioSkillsDir: path.join(packagedRuntimeRoot, "studio-skills"),
+      studioSkillsDir: path.join(runtimeRoot, "studio-skills"),
       engineOptions: {
-        templatesDir: path.join(packagedRuntimeRoot, "templates"),
-        skillsDir: path.join(packagedRuntimeRoot, "skills"),
+        templatesDir: path.join(runtimeRoot, "templates"),
+        skillsDir: path.join(runtimeRoot, "skills"),
         // Placed under `engine-libs` (not `node_modules`) so electron-builder never auto-prunes extraResources!
-        nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
+        nodeModulesDir: path.join(runtimeRoot, "engine-libs"),
       },
       enginesOptions: {
         phaser: {
-          templatesDir: path.join(packagedRuntimeRoot, "templates"),
-          skillsDir: path.join(packagedRuntimeRoot, "skills"),
-          nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
+          templatesDir: path.join(runtimeRoot, "templates"),
+          skillsDir: path.join(runtimeRoot, "skills"),
+          nodeModulesDir: path.join(runtimeRoot, "engine-libs"),
         },
         three: {
-          templatesDir: path.join(packagedRuntimeRoot, "three-templates"),
-          skillsDir: path.join(packagedRuntimeRoot, "three-skills"),
-          nodeModulesDir: path.join(packagedRuntimeRoot, "engine-libs"),
+          templatesDir: path.join(runtimeRoot, "three-templates"),
+          skillsDir: path.join(runtimeRoot, "three-skills"),
+          nodeModulesDir: path.join(runtimeRoot, "engine-libs"),
         },
         godot: {
-          templatesDir: path.join(packagedRuntimeRoot, "godot-templates"),
-          skillsDir: path.join(packagedRuntimeRoot, "godot-skills"),
+          templatesDir: path.join(runtimeRoot, "godot-templates"),
+          skillsDir: path.join(runtimeRoot, "godot-skills"),
         },
       },
     };
@@ -97,6 +99,13 @@ export function resolveDesktopRuntimePaths(opts?: {
   const rendererDir = existsSync(path.join(workbenchDistDir, "index.html"))
     ? workbenchDistDir
     : path.join(appRootDir, "renderer");
+  const cliEntryPath = path.join(repoRoot, "cli", "dist", "index.js");
+  let hasCliEntry = false;
+  try {
+    hasCliEntry = statSync(cliEntryPath, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    // Development also works without a locally readable CLI build.
+  }
   return {
     isPackaged: false,
     appRootDir,
@@ -107,6 +116,7 @@ export function resolveDesktopRuntimePaths(opts?: {
       driveHelperPath: path.join(repoRoot, "packages", "core", "dist", "bin", "pressmake-drive-type.exe"),
     } : {}),
     studioSkillsDir: path.join(repoRoot, "packages", "agent", "skills"),
+    ...(hasCliEntry ? { mcpCliPath: cliEntryPath } : {}),
     engineOptions: {
       templatesDir: path.join(phaserPkgRoot, "templates"),
       skillsDir: path.join(phaserPkgRoot, "skills"),

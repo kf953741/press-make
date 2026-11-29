@@ -1,15 +1,17 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { CodexCodingSession, type CodexCodingSessionOptions } from "@pressmake/agent";
-import { extractChatHistoryFromSnapshot } from "@pressmake/core";
+import { encodePngRgba, extractChatHistoryFromSnapshot } from "@pressmake/core";
 import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
-import { InMemorySecretStore } from "@pressmake/studio-host/main";
+import { InMemorySecretStore, extractZipEntries } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 import { DesktopGodotService } from "./godot-service.js";
+import { MAX_COVER_PNG_OUTPUT_BYTES, processProjectCoverPng } from "./diagnostics.js";
 import { registerDesktopIpc } from "./ipc.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
@@ -20,6 +22,7 @@ const trashItemMock = vi.hoisted(() => vi.fn(async (_target: string) => {}));
 const showItemInFolderMock = vi.hoisted(() => vi.fn((_target: string) => {}));
 const launchGodotEditorMock = vi.hoisted(() => vi.fn());
 const showSaveDialogMock = vi.hoisted(() => vi.fn());
+const writeClipboardMock = vi.hoisted(() => vi.fn());
 vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
   ...await importOriginal<typeof import("@pressmake/engine-godot-4")>(),
   launchGodotEditor: launchGodotEditorMock,
@@ -27,6 +30,7 @@ vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
 vi.mock("electron", () => ({
   app: { getPath: () => os.tmpdir() },
   dialog: { showSaveDialog: showSaveDialogMock },
+  clipboard: { writeText: writeClipboardMock },
   shell: {
     trashItem: trashItemMock,
     showItemInFolder: showItemInFolderMock,
@@ -978,4 +982,304 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
     controller.dispose();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it("M8: enforces kind-scoped HTML/clip export grants, writes custom covers with Hub priority, and exports secret-free diagnostics ZIP even after closing project", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-m8-"));
+  const managedRoot = path.join(root, "managed");
+  const projectDir = path.join(managedRoot, "m8-game");
+  const recentProjectsFilePath = path.join(root, "recents.json");
+  const projectSessionId = "44444444-4444-4444-8444-444444444444";
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+
+  const secretStore = new InMemorySecretStore();
+  const topSecretKey = "sk-pressmake-m8-supersecret-9876543210";
+  const shortSecret = "9182";
+  const macPath = "/Users/private-user/Dev/codex";
+  const windowsPath = String.raw`C:\Users\private-user\Apps\Godot.exe`;
+  const godotService = new DesktopGodotService(path.join(root, "godot.json"));
+  vi.spyOn(godotService, "probeStatus").mockResolvedValue({
+    ...godotStatus(windowsPath), version: `4.5.1.stable.official ${windowsPath}`,
+    details: `Install templates in ${windowsPath}. Last login ${shortSecret}.`,
+    problem: "custom",
+  });
+  await secretStore.setSecret("openai", topSecretKey);
+  await secretStore.setSecret("custom-provider-id-9182", shortSecret);
+
+  const call = vi.fn(async (method: string, req?: unknown) => {
+    if (method === "openProject") {
+      return {
+        project: {
+          projectId: "proj-m8",
+          name: "M8 Demo",
+          engineId: "phaser-2d",
+          skeletonId: "sunlit-cove",
+          servingProfile: "standard-static",
+          createdAt: new Date().toISOString(),
+        },
+        projectSessionId,
+        workspaceDir: projectDir,
+        pointers: { previewRev: 1, casVersion: 1, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null },
+        revisions: [{ revision: 1 }],
+        bootstrapState: "ready",
+      };
+    }
+    if (method === "closeProject") return { ok: true };
+    if (method === "exportSingleFileHtml") {
+      return {
+        outHtmlPath: (req as { outHtmlPath: string }).outHtmlPath,
+        artifactDigestHex: "a".repeat(64),
+        artifactDigestLabel: "abcd1234",
+        inlinedEntryCount: 3,
+        embeddedAssetCount: 2,
+        htmlBytes: 42_000,
+        htmlSha256Hex: "b".repeat(64),
+      };
+    }
+    return {};
+  });
+
+  const aiRuntime = {
+    getSettings: vi.fn(async () => ({
+      activeEngine: "pi-byok",
+      customProviders: [],
+      mediaDefaults: { image: { providerId: "private-provider-id", modelId: `${macPath}-${shortSecret}` }, speech: null },
+    })),
+    probeCodex: vi.fn(async () => ({
+      found: true,
+      compatible: true,
+      signedIn: false,
+      version: `1.${shortSecret}.0`,
+      diagnostic: `Auth failed at ${macPath} using ${topSecretKey} and sk-ant-api03-leak1234567890abcdef`,
+    })),
+    probeClaudeCode: vi.fn(async () => ({
+      found: true,
+      compatible: true,
+      signedIn: true,
+      version: "1.0.0",
+      diagnostic: null,
+    })),
+    invalidateCodexProject: vi.fn(async () => {}),
+  } as unknown as DesktopAiRuntime;
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore,
+    aiRuntime,
+    godotService,
+    managedProjectsRoot: managedRoot,
+    recentProjectsFilePath,
+    isPackaged: false,
+    mcpCliPath: "/fake/cli/dist/index.js",
+  });
+
+  try {
+    await mkdir(path.join(projectDir, ".pressmake"), { recursive: true });
+    await mkdir(path.join(projectDir, "assets"), { recursive: true });
+    await writeFile(
+      path.join(projectDir, ".pressmake", "project.json"),
+      JSON.stringify({
+        projectId: "proj-m8",
+        name: "M8 Demo",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        createdAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+    const defaultAssetPng = encodePngRgba({
+      width: 2,
+      height: 2,
+      rgba: new Uint8Array([10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]),
+    });
+    await writeFile(path.join(projectDir, "assets", "title-backdrop.png"), defaultAssetPng);
+
+    // 1. DesktopInfo surfaces mcpCliPath cleanly
+    const info = (await invoke(IPC_CHANNELS.getDesktopInfo)) as { mcpCliPath?: string };
+    expect(info.mcpCliPath).toBe("/fake/cli/dist/index.js");
+
+    await controller.authorizeProjectDir(projectDir);
+    await invoke(IPC_CHANNELS.openProject, { projectDir, autoBootstrapV1: false });
+
+    // 2. HTML export path grant cannot be misused for ZIP export and is one-shot
+    const htmlOut = path.join(root, "game.html");
+    showSaveDialogMock.mockResolvedValueOnce({ canceled: false, filePath: htmlOut });
+    const pickedHtml = (await invoke(IPC_CHANNELS.pickExportHtmlPath, "m8-demo.html")) as {
+      canceled: false;
+      path: string;
+    };
+    expect(pickedHtml.canceled).toBe(false);
+    await expect(
+      invoke(IPC_CHANNELS.exportRevisionZip, {
+        projectId: "proj-m8",
+        projectSessionId,
+        revision: 1,
+        outZipPath: pickedHtml.path,
+      }),
+    ).rejects.toThrow(/not authorized/);
+    await expect(
+      invoke(IPC_CHANNELS.exportSingleFileHtml, {
+        projectId: "proj-m8",
+        projectSessionId,
+        revision: 1,
+        outHtmlPath: pickedHtml.path,
+      }),
+    ).resolves.toMatchObject({ outHtmlPath: pickedHtml.path, embeddedAssetCount: 2 });
+    await expect(
+      invoke(IPC_CHANNELS.exportSingleFileHtml, {
+        projectId: "proj-m8",
+        projectSessionId,
+        revision: 1,
+        outHtmlPath: pickedHtml.path,
+      }),
+    ).rejects.toThrow(/not authorized/);
+
+    // 3. saveProjectCover writes .pressmake/cover.png and takes priority in listAllProjects()
+    const customCoverPng = encodePngRgba({
+      width: 4,
+      height: 4,
+      rgba: new Uint8Array(4 * 4 * 4).fill(220),
+    });
+    const coverRes = (await invoke(IPC_CHANNELS.saveProjectCover, {
+      projectId: "proj-m8",
+      projectSessionId,
+      pngDataUrl: `data:image/png;base64,${customCoverPng.toString("base64")}`,
+    })) as { ok: true; coverDataUrl: string };
+    expect(coverRes.ok).toBe(true);
+    const listed = await listAllProjects({
+      canonicalManagedRoot: await realpath(managedRoot),
+      recentStore: new RecentProjectsStore(recentProjectsFilePath),
+    });
+    expect(listed.projects.find((p) => p.projectId === "proj-m8")?.coverDataUrl).toBe(coverRes.coverDataUrl);
+
+    // 4. saveStageClip validates EBML magic header & consumes clip grant
+    const clipOut = path.join(root, "gameplay.webm");
+    showSaveDialogMock.mockResolvedValueOnce({ canceled: false, filePath: clipOut });
+    const pickedClip = (await invoke(IPC_CHANNELS.pickExportClipPath, "m8-clip.webm")) as {
+      canceled: false;
+      path: string;
+    };
+    await expect(
+      invoke(IPC_CHANNELS.saveStageClip, {
+        projectId: "proj-m8",
+        projectSessionId,
+        outClipPath: pickedClip.path,
+        bytesBase64: Buffer.from("NOT_A_WEBM_HEADER_000000").toString("base64"),
+      }),
+    ).rejects.toThrow(/WebM/);
+
+    showSaveDialogMock.mockResolvedValueOnce({ canceled: false, filePath: clipOut });
+    const pickedClip2 = (await invoke(IPC_CHANNELS.pickExportClipPath, "m8-clip.webm")) as {
+      canceled: false;
+      path: string;
+    };
+    const fakeWebm = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(32, 0x42)]);
+    await expect(
+      invoke(IPC_CHANNELS.saveStageClip, {
+        projectId: "proj-m8",
+        projectSessionId,
+        outClipPath: pickedClip2.path,
+        bytesBase64: fakeWebm.toString("base64"),
+      }),
+    ).resolves.toMatchObject({ ok: true, bytes: fakeWebm.byteLength });
+    expect(await readFile(pickedClip2.path)).toEqual(fakeWebm);
+
+    // 5. Diagnostics ZIP grant survives closeProject() and redacts all secrets
+    const diagOut = path.join(root, "diagnostics.zip");
+    showSaveDialogMock.mockResolvedValueOnce({ canceled: false, filePath: diagOut });
+    const pickedDiag = (await invoke(IPC_CHANNELS.pickExportDiagnosticsPath, "diag.zip")) as {
+      canceled: false;
+      path: string;
+    };
+    await invoke(IPC_CHANNELS.closeProject);
+    const diagRes = (await invoke(IPC_CHANNELS.exportDiagnosticsZip, {
+      outZipPath: pickedDiag.path,
+    })) as { ok: true; fileCount: number; zipBytes: number };
+    expect(diagRes.ok).toBe(true);
+    expect(diagRes.fileCount).toBe(2);
+    const zipEntries = extractZipEntries(await readFile(pickedDiag.path));
+    const diagText = zipEntries.get("diagnostics.json")?.toString("utf8") ?? "";
+    expect(diagText).toContain('"activeEngine": "pi-byok"');
+    expect(diagText).not.toContain(topSecretKey);
+    expect(diagText).not.toContain("sk-ant-api03-leak1234567890abcdef");
+    expect(diagText).not.toContain(shortSecret);
+    expect(diagText).not.toContain("private-user");
+    expect(diagText).not.toContain("private-provider-id");
+    expect(diagText).not.toMatch(/diagnostic"|details"|modelId"/);
+    expect(JSON.parse(diagText)).toMatchObject({
+      ai: {
+        configuredProviderIds: ["openai"],
+        mediaRouting: { imageDefaultConfigured: true, speechDefaultConfigured: false },
+        codex: { found: true, compatible: true, signedIn: false, available: false, version: null },
+        claudeCode: { available: true, version: "1.0.0" },
+      },
+      engines: { godot: { problem: "custom", webTemplatesInstalled: true, version: null } },
+      activeProject: null,
+    });
+    expect(zipEntries.get("README.txt")?.toString("utf8")).toContain("EXCLUDES");
+  } finally {
+    showSaveDialogMock.mockReset();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("scales capture rectangles by Electron zoom, clips their edges, and exposes only trusted clipboard writes", async () => {
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const capturePage = vi.fn(async () => ({ isEmpty: () => false, toPNG: () => Buffer.from("frame") }));
+  const sender = { mainFrame: frame, capturePage, getZoomFactor: () => 1.5 };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+  const controller = registerDesktopIpc({
+    mainWindow: {
+      isDestroyed: () => false, webContents: sender, getContentSize: () => [445, 310],
+    } as unknown as BrowserWindow,
+    worker: { onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: os.tmpdir(),
+    isPackaged: true,
+  });
+  try {
+    const capture = (x: number, y: number, width: number, height: number) =>
+      invoke(IPC_CHANNELS.captureStageFrame, { rect: { x, y, width, height } });
+    await expect(capture(100.4, 56.2, 222.9, 120.4)).resolves.toMatchObject({ dataUrl: expect.stringContaining("data:image/png") });
+    expect(capturePage).toHaveBeenLastCalledWith({ x: 150, y: 84, width: 295, height: 181 });
+    await capture(-10, 190, 50, 30);
+    expect(capturePage).toHaveBeenLastCalledWith({ x: 0, y: 285, width: 60, height: 25 });
+    await expect(capture(500, 0, 10, 10)).resolves.toEqual({ dataUrl: null });
+    expect(capturePage).toHaveBeenCalledTimes(2);
+
+    const copied = 'codex mcp add pressmake-studio -- pressmake mcp --workspace "/My Game"';
+    await expect(invoke(IPC_CHANNELS.copyTextToClipboard, copied)).resolves.toEqual({ ok: true });
+    await expect(invoke(IPC_CHANNELS.copyTextToClipboard, "a".repeat(256 * 1024 + 1))).rejects.toThrow();
+    await expect(invoke(IPC_CHANNELS.copyTextToClipboard, { text: copied })).rejects.toThrow();
+    const handler = handlers.get(IPC_CHANNELS.copyTextToClipboard)!;
+    await expect(handler({ sender, senderFrame: { url: frame.url } }, copied)).rejects.toThrow(/non-main subframe/);
+    await expect(handler({ sender: { mainFrame: frame }, senderFrame: frame }, copied)).rejects.toThrow(/unauthorized WebContents/);
+    frame.url = "pressmake://other/index.html";
+    await expect(invoke(IPC_CHANNELS.copyTextToClipboard, copied)).rejects.toThrow(/untrusted sender URL/);
+    expect(writeClipboardMock).toHaveBeenCalledExactlyOnceWith(copied);
+  } finally {
+    writeClipboardMock.mockClear();
+    controller.dispose();
+  }
+});
+
+it("bounds tall cover dimensions and retries high-entropy PNGs until they fit the Hub byte cap", () => {
+  const cover = (width: number, height: number) => {
+    const png = encodePngRgba({ width, height, rgba: randomBytes(width * height * 4) });
+    expect(png.byteLength).toBeGreaterThan(MAX_COVER_PNG_OUTPUT_BYTES);
+    return processProjectCoverPng(`data:image/png;base64,${png.toString("base64")}`);
+  };
+  const tall = cover(200, 4000);
+  expect(tall).toMatchObject({ width: 24, height: 480 });
+  expect(tall.pngBuffer.byteLength).toBeLessThanOrEqual(MAX_COVER_PNG_OUTPUT_BYTES);
+  const noisy = cover(480, 480);
+  expect(noisy.height).toBeLessThan(480);
+  expect(noisy.width).toBe(noisy.height);
+  expect(noisy.pngBuffer.byteLength).toBeLessThanOrEqual(MAX_COVER_PNG_OUTPUT_BYTES);
 });

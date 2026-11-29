@@ -28,8 +28,8 @@
             <span id="verBtnLabel">v0</span>
           </button>
           <button class="quiet-btn" id="btn-top-restart" title="重开当前关卡" disabled>重开</button>
-          <button class="primary-btn" id="btn-export-zip" title="导出可直接分享的 HTML5 ZIP" disabled>
-            导出 ZIP
+          <button class="primary-btn" id="btn-export-zip" title="导出游戏（itch.io ZIP / 单文件 HTML / 源码 ZIP）" disabled>
+            导出 ▾
           </button>
         </div>
       </header>
@@ -222,6 +222,12 @@
               </button>
               <button class="quiet-btn" id="btn-lan-preview" type="button" title="生成局域网二维码，手机扫码即玩" disabled>
                 手机扫码
+              </button>
+              <button class="quiet-btn" id="btn-capture-cover" type="button" title="截取当前舞台画面作为项目封面" disabled>
+                抓拍封面
+              </button>
+              <button class="quiet-btn" id="btn-record-clip" type="button" title="录制实机试玩短片（最长 30 秒 WebM）" disabled>
+                录制
               </button>
               <button class="quiet-btn console-toggle-btn" id="btn-console-toggle" type="button" title="展开/收起实时控制台与 JS 报错">
                 <span>控制台</span>
@@ -718,6 +724,22 @@
         <div id="ver-list"></div>
       </div>
 
+      <!-- Floating Export Formats Popover -->
+      <div class="popover export-popover" id="exportPopover" role="menu" aria-label="导出格式">
+        <button class="export-menu-item" id="btn-export-itch-zip" type="button" role="menuitem">
+          <strong>导出 itch.io HTML5 ZIP</strong>
+          <span>标准相对路径离线包，可直接上传 itch.io / CrazyGames</span>
+        </button>
+        <button class="export-menu-item" id="btn-export-single-html" type="button" role="menuitem">
+          <strong>导出单文件离线 HTML</strong>
+          <span id="export-single-html-sub">双击离线可玩单文件 .html（Phaser / Three.js）</span>
+        </button>
+        <button class="export-menu-item" id="btn-export-menu-source-zip" type="button" role="menuitem">
+          <strong>导出纯净引擎源码 ZIP</strong>
+          <span>不含 .pressmake 元数据，可随时脱离工具独立二次开发</span>
+        </button>
+      </div>
+
       <!-- Floating Local Compute & Sandbox Popover -->
       <div class="bridge-pop" id="bridgePopover">
         <strong id="bridge-pop-title">本机运行环境</strong>
@@ -884,6 +906,26 @@
                   <span class="settings-nav-sub">本地路径与 Web 模板</span>
                 </button>
                 <p class="settings-sidebar-note">Phaser 2D 与 Three.js 3D 已内置于应用，无需额外安装或配置。</p>
+              </div>
+
+              <div class="settings-nav-divider"></div>
+
+              <div class="settings-nav-group">
+                <div class="settings-nav-label">工作流与维护</div>
+                <button class="modal-tab settings-nav-item" data-settings-tab="mcp" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title">外部 Agent (MCP)</span>
+                    <span class="settings-nav-badge" id="nav-badge-mcp">13 工具</span>
+                  </div>
+                  <span class="settings-nav-sub">Claude Code · Codex · Cursor</span>
+                </button>
+                <button class="modal-tab settings-nav-item" data-settings-tab="diagnostics" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title">诊断与关于</span>
+                    <span class="settings-nav-badge" id="nav-badge-diagnostics">v0.1.0</span>
+                  </div>
+                  <span class="settings-nav-sub">运行信息 · 脱敏诊断包</span>
+                </button>
               </div>
             </aside>
 
@@ -1359,6 +1401,80 @@
                   <div class="test-conn-row">
                     <button class="outline-btn" id="btn-godot-install-tpl" type="button">一键下载 Web 模板（约 17 MB）</button>
                     <button class="outline-btn hidden" id="btn-godot-cancel-tpl" type="button">取消下载</button>
+                  </div>
+                </section>
+              </div>
+
+              <!-- Panel 4: External Agent MCP Server (Zero-Daemon Local Stdio) -->
+              <div class="modal-panel" id="ai-panel-mcp">
+                <div class="settings-pane-head">
+                  <h4>外部 Agent 接入（Press Make 本地 MCP Server）</h4>
+                  <p>
+                    通过零常驻进程本地 stdio MCP（<code>pressmake mcp</code>），让外部 Claude Code、Codex CLI、Cursor
+                    等直接调用 Press Make 的 13 项工坊工具，所有代码与素材写入仍强制经过独立隔离沙箱与双端自动试玩验收门禁。
+                  </p>
+                </div>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">当前目标项目目录</span>
+                    <span class="secret-badge">13 项标准 MCP 工具</span>
+                  </div>
+                  <code class="mcp-snippet-pre" id="mcp-workspace-label">请先打开一个项目，或将命令中的路径替换为你的 Press Make 项目目录</code>
+                </section>
+
+                <p id="mcp-cli-prerequisite" class="settings-section-card hidden" role="status"></p>
+
+                <section class="mcp-snippet-card">
+                  <div class="mcp-snippet-head">
+                    <span class="settings-section-title">Claude Code CLI（一行接入）</span>
+                    <button class="outline-btn" id="btn-copy-mcp-claude" type="button">复制命令</button>
+                  </div>
+                  <pre class="mcp-snippet-pre" id="mcp-claude-pre"></pre>
+                </section>
+
+                <section class="mcp-snippet-card">
+                  <div class="mcp-snippet-head">
+                    <span class="settings-section-title">Codex CLI（一行接入）</span>
+                    <button class="outline-btn" id="btn-copy-mcp-codex" type="button">复制命令</button>
+                  </div>
+                  <pre class="mcp-snippet-pre" id="mcp-codex-pre"></pre>
+                </section>
+
+                <section class="mcp-snippet-card">
+                  <div class="mcp-snippet-head">
+                    <span class="settings-section-title">通用 mcp.json（Cursor / Windsurf / Cline 等）</span>
+                    <button class="outline-btn" id="btn-copy-mcp-json" type="button">复制 JSON</button>
+                  </div>
+                  <pre class="mcp-snippet-pre" id="mcp-json-pre"></pre>
+                </section>
+              </div>
+
+              <!-- Panel 5: Diagnostics & About -->
+              <div class="modal-panel" id="ai-panel-diagnostics">
+                <div class="settings-pane-head">
+                  <h4>诊断与关于</h4>
+                  <p>查看本机 Electron / Chromium / Node 运行环境、加密钥匙串状态，并可一键导出不含任何密钥或源码的脱敏诊断包。</p>
+                </div>
+
+                <section class="diag-summary-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">本机运行摘要</span>
+                  </div>
+                  <div class="diag-kv-grid" id="diag-summary-grid"></div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">脱敏问题排查诊断包</span>
+                    <span class="secret-badge">零密钥 · 零源码 · 零聊天记录</span>
+                  </div>
+                  <p class="agent-muted">
+                    诊断包仅包含应用版本、系统与架构、引擎与 CLI 可用性状态及当前项目引擎摘要，自动剥离所有 API Key、登录凭据、源码文件与绝对路径。
+                  </p>
+                  <div class="test-conn-row">
+                    <button class="primary-btn" id="btn-export-diagnostics-zip" type="button">导出脱敏诊断包 (.zip)</button>
+                    <span class="agent-muted" id="diag-export-status"></span>
                   </div>
                 </section>
               </div>

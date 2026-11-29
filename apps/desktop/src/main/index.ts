@@ -2211,6 +2211,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     managedProjectsRoot,
     isPackaged: paths.isPackaged,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
+    ...(paths.mcpCliPath ? { mcpCliPath: paths.mcpCliPath } : {}),
   });
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);

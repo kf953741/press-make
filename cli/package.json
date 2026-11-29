@@ -16,6 +16,7 @@
     "@pressmake/core": "workspace:*",
     "@pressmake/engine-phaser-2d": "workspace:*",
     "@pressmake/playtest": "workspace:*",
-    "@pressmake/protocol": "workspace:*"
+    "@pressmake/protocol": "workspace:*",
+    "@pressmake/studio-host": "workspace:*"
   }
 }

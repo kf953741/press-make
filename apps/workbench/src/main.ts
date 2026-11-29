@@ -49,7 +49,8 @@ import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SpriteSheetPlayer } from "./sprite-animator.js";
 import { SingleStageController } from "./stage-controller.js";
-import { SFX_STUDIO_PRESETS } from "./workshop-helpers.js";
+import { StageClipRecorder } from "./stage-recorder.js";
+import { SFX_STUDIO_PRESETS, buildMcpSetupSnippets } from "./workshop-helpers.js";
 import type {
   ByokModelCatalogItem,
   ByokModelDiscoveryResult,
@@ -75,7 +76,7 @@ import type {
   WorkspaceMediaAssetPreview,
 } from "./types.js";
 
-type SettingsModalTab = "agent" | "providers" | "godot-4";
+type SettingsModalTab = "agent" | "providers" | "godot-4" | "mcp" | "diagnostics";
 type LegacySettingsModalTarget = SettingsModalTab | AiEngineMode;
 export type ProviderCapabilityFilter = "all" | "llm" | "image" | "video" | "model3d" | "audio";
 export type MediaDefaultCapabilityKey = "image" | "video" | "model3d" | "speech" | "sfx" | "music";
@@ -1281,11 +1282,25 @@ const state = {
   workspaceImages: [] as WorkspaceFileEntry[],
   mediaPreviewCache: new Map<string, WorkspaceMediaAssetPreview>(),
   mediaLoadSeq: 0,
+  stageRecordingSec: 0,
+  coverCaptureBusy: false,
+  diagnosticsExportBusy: false,
 };
 
 let godotInstallPollTimer: ReturnType<typeof setInterval> | null = null;
 let spritePlayer: SpriteSheetPlayer | null = null;
 let lightboxImageLoad: AbortController | null = null;
+interface ActiveStageRecording {
+  recorder: StageClipRecorder;
+  projectId: string;
+  projectSessionId: string;
+  projectName: string;
+  started: boolean;
+  finalizing: Promise<void> | null;
+}
+
+let stageRecording: ActiveStageRecording | null = null;
+let managedProjectsRefreshSeq = 0;
 
 let mountingStage: { request: DeferredMountRequest; controller: AbortController } | null = null;
 
@@ -1309,6 +1324,11 @@ function bindWorkbenchDom() {
     verBtnLabel: el<HTMLSpanElement>("verBtnLabel"),
     btnTopRestart: el<HTMLButtonElement>("btn-top-restart"),
     btnExportZip: el<HTMLButtonElement>("btn-export-zip"),
+    exportPopover: el<HTMLDivElement>("exportPopover"),
+    btnExportItchZip: el<HTMLButtonElement>("btn-export-itch-zip"),
+    btnExportSingleHtml: el<HTMLButtonElement>("btn-export-single-html"),
+    exportSingleHtmlSub: el<HTMLSpanElement>("export-single-html-sub"),
+    btnExportMenuSourceZip: el<HTMLButtonElement>("btn-export-menu-source-zip"),
     btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
     railProjects: el<HTMLDivElement>("rail-projects"),
     btnRailHub: el<HTMLButtonElement>("btn-rail-hub"),
@@ -1356,6 +1376,8 @@ function bindWorkbenchDom() {
     btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
     btnGodotSetup: el<HTMLButtonElement>("btn-godot-setup"),
     btnLanPreview: el<HTMLButtonElement>("btn-lan-preview"),
+    btnCaptureCover: el<HTMLButtonElement>("btn-capture-cover"),
+    btnRecordClip: el<HTMLButtonElement>("btn-record-clip"),
     btnConsoleToggle: el<HTMLButtonElement>("btn-console-toggle"),
     consoleErrBadge: el<HTMLSpanElement>("console-err-badge"),
     consoleWarnBadge: el<HTMLSpanElement>("console-warn-badge"),
@@ -1519,6 +1541,19 @@ function bindWorkbenchDom() {
     aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
     aiPanelClaude: el<HTMLDivElement>("ai-panel-claude"),
     aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
+    aiPanelMcp: el<HTMLDivElement>("ai-panel-mcp"),
+    aiPanelDiagnostics: el<HTMLDivElement>("ai-panel-diagnostics"),
+    mcpWorkspaceLabel: el<HTMLElement>("mcp-workspace-label"),
+  mcpCliPrerequisite: el<HTMLElement>("mcp-cli-prerequisite"),
+    mcpClaudePre: el<HTMLPreElement>("mcp-claude-pre"),
+    btnCopyMcpClaude: el<HTMLButtonElement>("btn-copy-mcp-claude"),
+    mcpCodexPre: el<HTMLPreElement>("mcp-codex-pre"),
+    btnCopyMcpCodex: el<HTMLButtonElement>("btn-copy-mcp-codex"),
+    mcpJsonPre: el<HTMLPreElement>("mcp-json-pre"),
+    btnCopyMcpJson: el<HTMLButtonElement>("btn-copy-mcp-json"),
+    diagSummaryGrid: el<HTMLDivElement>("diag-summary-grid"),
+    btnExportDiagnosticsZip: el<HTMLButtonElement>("btn-export-diagnostics-zip"),
+    diagExportStatus: el<HTMLSpanElement>("diag-export-status"),
     inpGlobalCustomInstructions: el<HTMLTextAreaElement>("inp-global-custom-instructions"),
     globalInstructionsCount: el<HTMLSpanElement>("global-instructions-count"),
     btnSaveGlobalInstructions: el<HTMLButtonElement>("btn-save-global-instructions"),
@@ -1528,6 +1563,8 @@ function bindWorkbenchDom() {
     navBadgeByok: el<HTMLSpanElement>("nav-badge-byok"),
     navBadgeClaude: el<HTMLSpanElement>("nav-badge-claude"),
     navBadgeGodot: el<HTMLSpanElement>("nav-badge-godot"),
+    navBadgeMcp: el<HTMLSpanElement>("nav-badge-mcp"),
+    navBadgeDiagnostics: el<HTMLSpanElement>("nav-badge-diagnostics"),
     inpProviderSearch: el<HTMLInputElement>("inp-provider-search"),
     btnProviderAdd: el<HTMLButtonElement>("btn-provider-add"),
     providerCapFilters: el<HTMLDivElement>("provider-cap-filters"),
@@ -1773,6 +1810,9 @@ function hasUsableStageBox(): boolean {
 
 function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
   state.activeTab = tab;
+  if (tab !== "game") {
+    cancelStageRecording();
+  }
   if (tab !== "game" && mountingStage) {
     const { request, controller } = mountingStage;
     if (isCurrentMount(request)) state.pendingMount = request;
@@ -2139,8 +2179,20 @@ function updateStatusChrome(): void {
   dom.btnStageFullscreen.classList.toggle("active", state.stageFullscreen);
   dom.btnLanPreview.disabled = !hasProject || (!currentPreview && snap?.pointers.previewRev === null);
   dom.btnLanPreview.classList.toggle("active", Boolean(state.lanPreview?.active));
+  dom.btnCaptureCover.disabled = !currentPreview || state.coverCaptureBusy || state.projectSwitching;
+  const recordingActive = Boolean(stageRecording?.started && !stageRecording.finalizing);
+  dom.btnRecordClip.disabled = state.projectSwitching || (stageRecording
+    ? !recordingActive : !currentPreview);
+  dom.btnRecordClip.classList.toggle("is-recording", recordingActive);
+  dom.btnRecordClip.textContent = recordingActive
+    ? `停止录制 · ${formatRecordingTimer(state.stageRecordingSec)}`
+    : stageRecording?.finalizing ? "正在保存录屏…" : stageRecording ? "正在启动录屏…" : "录制";
   dom.btnPickMode.disabled = !currentPreview || bridgeMode !== "connected";
-  dom.btnExportZip.disabled = !canCommit;
+  dom.btnExportZip.disabled =
+    !hasProject || isAnyWriteRunning() || state.projectSwitching || syncPending || Boolean(snap?.needsRepair);
+  if (dom.exportPopover.classList.contains("open")) {
+    renderExportPopover();
+  }
   dom.btnAbToggle.disabled =
     !snap || snap.revisions.length < 2 || isAnyWriteRunning() || syncPending;
   dom.btnAspectToggle.disabled = inAb;
@@ -5904,8 +5956,7 @@ function createAiErrorDiagnosisCardElement(
   copyBtn.className = "outline-btn";
   copyBtn.textContent = "复制脱敏诊断";
   copyBtn.addEventListener("click", () => {
-    void navigator.clipboard
-      .writeText(scrubCredentialPatterns(diag.diagnosticText))
+    void writeClipboardText(scrubCredentialPatterns(diag.diagnosticText))
       .then(() => showToast("已复制脱敏诊断信息"))
       .catch(() => showToast("复制失败，请展开下方原始报错手动复制", 3200));
   });
@@ -6488,10 +6539,10 @@ async function captureStageFreezeUrl(): Promise<string | null> {
   if (rect.width <= 1 || rect.height <= 1) return null;
   const res = await desktop.captureStageFrame({
     rect: {
-      x: Math.max(0, Math.round(rect.left)),
-      y: Math.max(0, Math.round(rect.top)),
-      width: Math.max(1, Math.round(rect.width)),
-      height: Math.max(1, Math.round(rect.height)),
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
     },
   });
   return res.dataUrl;
@@ -6606,6 +6657,8 @@ function invalidateCodeReads(): void {
 }
 
 function resetWorkspacePanels(): void {
+  cancelStageRecording();
+  dom.exportPopover.classList.remove("open");
   invalidateCodeReads();
   state.codeSelectedPath = null;
   state.codeDrafts.clear();
@@ -6707,7 +6760,10 @@ async function resetToNoProjectState(): Promise<void> {
 }
 
 async function refreshManagedProjects(): Promise<void> {
-  state.managedProjects = await desktop.listManagedProjects().catch(() => []);
+  const seq = ++managedProjectsRefreshSeq;
+  const projects = await desktop.listManagedProjects().catch(() => []);
+  if (seq !== managedProjectsRefreshSeq) return;
+  state.managedProjects = projects;
   renderRail();
 }
 
@@ -7456,6 +7512,327 @@ async function handleExportZip(): Promise<void> {
     showToast(`导出成功并通过 itch.io 校验（${res.fileCount} 个文件）`, 3600);
   } catch (err) {
     showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  }
+}
+
+function renderExportPopover(): void {
+  const snap = state.snapshot;
+  const currentPreview = stage.getCurrentPreview();
+  const hasRev = Boolean(currentPreview?.revision ?? snap?.pointers.previewRev ?? null);
+  const canExportBuilt =
+    Boolean(snap) &&
+    hasRev &&
+    !isAnyWriteRunning() &&
+    !state.projectSwitching &&
+    !isSyncPendingSnapshot(snap) &&
+    !snap?.needsRepair;
+  const canExportSource =
+    Boolean(snap) &&
+    !isAnyWriteRunning() &&
+    !state.projectSwitching &&
+    !isSyncPendingSnapshot(snap) &&
+    !snap?.needsRepair;
+  const isGodot = snap?.project.engineId === "godot-4";
+
+  dom.btnExportItchZip.disabled = !canExportBuilt;
+  dom.btnExportSingleHtml.disabled = !canExportBuilt || isGodot;
+  dom.exportSingleHtmlSub.textContent = isGodot
+    ? "Godot 4 项目请使用上方 itch.io ZIP"
+    : "双击离线可玩单文件 .html（Phaser / Three.js）";
+  dom.btnExportMenuSourceZip.disabled = !canExportSource;
+}
+
+async function handleExportSingleHtml(): Promise<void> {
+  dom.exportPopover.classList.remove("open");
+  const snap = state.snapshot;
+  const currentPreview = stage.getCurrentPreview();
+  const fixedRev = currentPreview?.revision ?? snap?.pointers.previewRev ?? null;
+  if (!snap || fixedRev === null || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) return;
+  if (snap.project.engineId === "godot-4") {
+    showToast("Godot 4 项目请使用「导出 itch.io HTML5 ZIP」", 3400);
+    return;
+  }
+  if (
+    typeof desktop.pickExportHtmlPath !== "function" ||
+    typeof desktop.exportSingleFileHtml !== "function"
+  ) {
+    showToast("当前桌面桥接暂不支持单文件 HTML 导出", 3200);
+    return;
+  }
+  const fixedProjectId = snap.project.projectId;
+  const fixedSessionId = snap.projectSessionId;
+  const slug = snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "pressmake-game";
+  const picked = await desktop.pickExportHtmlPath(`${slug}-v${fixedRev}.html`);
+  if (picked.canceled) return;
+
+  try {
+    const res = await desktop.exportSingleFileHtml({
+      projectId: fixedProjectId,
+      projectSessionId: fixedSessionId,
+      revision: fixedRev,
+      outHtmlPath: picked.path,
+    });
+    if (state.snapshot?.projectSessionId === fixedSessionId) {
+      addNote(
+        "agent",
+        `已导出单文件离线 HTML（v${fixedRev}，内嵌 ${res.embeddedAssetCount} 个运行资源，${Math.round(res.htmlBytes / 1024)} KB），无需服务器双击浏览器即可游玩。`,
+        { subtext: res.outHtmlPath },
+      );
+    }
+    showToast(`已导出单文件离线 HTML（${Math.round(res.htmlBytes / 1024)} KB）`, 3600);
+  } catch (err) {
+    showToast(`单文件 HTML 导出失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  }
+}
+
+async function handleCaptureProjectCover(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || !stage.getCurrentPreview() || state.coverCaptureBusy || state.projectSwitching) return;
+  if (typeof desktop.saveProjectCover !== "function") {
+    showToast("当前桌面桥接暂不支持保存项目封面", 3000);
+    return;
+  }
+  const fixedProjectId = snap.project.projectId;
+  const fixedSessionId = snap.projectSessionId;
+  state.coverCaptureBusy = true;
+  updateStatusChrome();
+  try {
+    const pngDataUrl = await captureStageFreezeUrl();
+    if (!pngDataUrl) {
+      showToast("未能截取到舞台画面，请确保游戏正在试玩页运行", 3200);
+      return;
+    }
+    if (state.snapshot?.projectSessionId !== fixedSessionId) return;
+    await desktop.saveProjectCover({
+      projectId: fixedProjectId,
+      projectSessionId: fixedSessionId,
+      pngDataUrl,
+    });
+    await refreshManagedProjects();
+    if (dom.projectsHubModal.classList.contains("open")) renderProjectsHubGrid();
+    if (state.snapshot?.projectSessionId === fixedSessionId) {
+      showToast("已更新项目封面（将显示在项目中心）", 3200);
+    }
+  } catch (err) {
+    showToast(`封面抓拍失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+  } finally {
+    state.coverCaptureBusy = false;
+    updateStatusChrome();
+  }
+}
+
+function formatRecordingTimer(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const mm = String(Math.floor(safe / 60)).padStart(2, "0");
+  const ss = String(safe % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function isCurrentRecording(recording: ActiveStageRecording): boolean {
+  return stageRecording === recording && state.activeTab === "game" && !state.projectSwitching &&
+    state.snapshot?.projectSessionId === recording.projectSessionId;
+}
+
+function cancelStageRecording(): void {
+  if (!stageRecording) return;
+  const { recorder } = stageRecording;
+  stageRecording = null;
+  recorder.cancel();
+  state.stageRecordingSec = 0;
+  updateStatusChrome();
+}
+
+function finalizeStageRecording(recording: ActiveStageRecording): Promise<void> {
+  if (recording.finalizing) return recording.finalizing;
+  if (!isCurrentRecording(recording)) return Promise.resolve();
+  recording.finalizing = Promise.resolve().then(async () => {
+    try {
+      if (!isCurrentRecording(recording)) return;
+      const clip = await recording.recorder.stop();
+      if (!isCurrentRecording(recording)) return;
+      if (!clip) {
+        showToast("录屏时长过短或已取消", 2400);
+        return;
+      }
+      if (typeof desktop.pickExportClipPath !== "function" || typeof desktop.saveStageClip !== "function") {
+        showToast("当前桌面桥接暂不支持保存录屏", 3000);
+        return;
+      }
+      const slug = recording.projectName.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "pressmake";
+      const picked = await desktop.pickExportClipPath(`${slug}-clip.webm`);
+      if (picked.canceled || !isCurrentRecording(recording)) return;
+
+      const saved = await desktop.saveStageClip({
+        projectId: recording.projectId,
+        projectSessionId: recording.projectSessionId,
+        outClipPath: picked.path,
+        bytesBase64: clip.bytesBase64,
+      });
+      if (isCurrentRecording(recording)) {
+        showToast(`已保存实机录屏（${clip.durationSec}s，${Math.round(saved.bytes / 1024)} KB）`, 3600);
+      }
+    } catch (err) {
+      if (isCurrentRecording(recording)) {
+        showToast(`保存录屏失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+      }
+    } finally {
+      if (isCurrentRecording(recording)) cancelStageRecording();
+    }
+  });
+  updateStatusChrome();
+  return recording.finalizing;
+}
+
+async function handleToggleStageRecording(): Promise<void> {
+  if (stageRecording) {
+    if (stageRecording.started) await finalizeStageRecording(stageRecording);
+    return;
+  }
+  const snap = state.snapshot;
+  if (!snap || !stage.getCurrentPreview() || state.activeTab !== "game" || state.projectSwitching) return;
+
+  const recorder = new StageClipRecorder({
+    captureFrame: () => isCurrentRecording(recording) ? captureStageFreezeUrl() : Promise.resolve(null),
+    fps: 12,
+    maxDurationSec: 30,
+    onTick: (sec) => {
+      if (!isCurrentRecording(recording) || recording.finalizing) return;
+      state.stageRecordingSec = sec;
+      updateStatusChrome();
+    },
+    onAutoStop: () => {
+      if (isCurrentRecording(recording)) void finalizeStageRecording(recording);
+    },
+  });
+  const recording: ActiveStageRecording = {
+    recorder,
+    projectId: snap.project.projectId,
+    projectSessionId: snap.projectSessionId,
+    projectName: snap.project.name,
+    started: false,
+    finalizing: null,
+  };
+  stageRecording = recording;
+  state.stageRecordingSec = 0;
+  updateStatusChrome();
+  try {
+    const started = await recorder.start();
+    if (!isCurrentRecording(recording)) {
+      recorder.cancel();
+      return;
+    }
+    if (!started) {
+      cancelStageRecording();
+      return;
+    }
+    recording.started = true;
+    updateStatusChrome();
+    showToast("开始录制舞台实机画面（最长 30 秒，再次点击停止保存）", 2600);
+  } catch (err) {
+    if (!isCurrentRecording(recording)) return;
+    cancelStageRecording();
+    showToast(`无法启动录屏：${err instanceof Error ? err.message : String(err)}`, 3600);
+  }
+}
+
+function renderMcpSettingsPanel(): void {
+  const workspaceDir = state.snapshot?.workspaceDir ?? null;
+  const snippets = buildMcpSetupSnippets({
+    workspaceDir,
+    mcpCliPath: state.desktopInfo?.mcpCliPath ?? null,
+    platform: state.desktopInfo?.platform ?? "darwin",
+  });
+  dom.mcpWorkspaceLabel.textContent = workspaceDir
+    ? workspaceDir
+    : "尚未打开项目（下方示例路径可替换为任意 Press Make 项目文件夹）";
+  dom.mcpCliPrerequisite.classList.toggle("hidden", !snippets.requiresCliInstall);
+  const launcherStatus = state.desktopInfo?.isPackaged
+    ? "桌面打包版需要另行准备 Press Make CLI。"
+    : "当前需要准备 Press Make CLI。";
+  dom.mcpCliPrerequisite.textContent = snippets.requiresCliInstall
+    ? `${launcherStatus}使用 Node.js 22.19+，在 Press Make 源码目录运行 pnpm install 和 pnpm build。请将 pressmake 加入 PATH，或在下方配置中用 node 和 cli/dist/index.js 的绝对路径替换 pressmake。自动试玩需要本机 Chromium，可运行 pnpm --filter @pressmake/playtest exec playwright-core install chromium 安装。`
+    : "";
+  dom.mcpClaudePre.textContent = snippets.claudeCliCommand;
+  dom.mcpCodexPre.textContent = snippets.codexCliCommand;
+  dom.mcpJsonPre.textContent = snippets.mcpJson;
+}
+
+function renderDiagnosticsSettingsPanel(): void {
+  const info = state.desktopInfo;
+  const caps = getEffectiveMediaCapabilities();
+  const connectedCount = caps.providers.filter((p) => p.connected).length;
+  const snap = state.snapshot;
+  const rows: Array<[string, string]> = [
+    ["Press Make 版本", `v${info?.appVersion ?? "0.1.0"}${info?.isPackaged ? " (打包版)" : " (开发版)"}`],
+    ["Electron / Chromium", `${info?.electronVersion ?? "--"} / ${info?.chromiumVersion ?? "--"}`],
+    ["Node.js / 系统架构", `${info?.nodeVersion ?? "--"} · ${info?.platform ?? "--"} (${info?.arch ?? "--"})`],
+    ["密钥保险箱加密", info?.encryptionAvailable ? "系统钥匙串/DPAPI 已启用" : "未就绪"],
+    ["当前对话引擎", state.aiSettings.activeEngine],
+    ["已连接服务商", `${connectedCount} 个（已存 Key ${state.configuredProviders.length} 个）`],
+    [
+      "当前项目状态",
+      snap
+        ? `${engineDisplayName(snap.project.engineId)} · v${snap.pointers.previewRev ?? 0}（${snap.revisions.length} 版）`
+        : "未打开项目",
+    ],
+  ];
+  dom.diagSummaryGrid.replaceChildren();
+  for (const [label, value] of rows) {
+    const item = document.createElement("div");
+    item.className = "diag-kv-item";
+    const span = document.createElement("span");
+    span.textContent = label;
+    const strong = document.createElement("strong");
+    strong.textContent = value;
+    item.append(span, strong);
+    dom.diagSummaryGrid.appendChild(item);
+  }
+  dom.btnExportDiagnosticsZip.disabled = state.diagnosticsExportBusy;
+}
+
+async function handleExportDiagnosticsZip(): Promise<void> {
+  if (state.diagnosticsExportBusy) return;
+  if (
+    typeof desktop.pickExportDiagnosticsPath !== "function" ||
+    typeof desktop.exportDiagnosticsZip !== "function"
+  ) {
+    showToast("当前桌面桥接暂不支持导出诊断包", 3000);
+    return;
+  }
+  const stamp = new Date().toISOString().slice(0, 10);
+  const picked = await desktop.pickExportDiagnosticsPath(`pressmake-diagnostics-${stamp}.zip`);
+  if (picked.canceled) return;
+  state.diagnosticsExportBusy = true;
+  dom.btnExportDiagnosticsZip.disabled = true;
+  dom.diagExportStatus.textContent = "正在生成脱敏诊断包…";
+  try {
+    const res = await desktop.exportDiagnosticsZip({ outZipPath: picked.path });
+    dom.diagExportStatus.textContent = `已导出（${res.fileCount} 个文件，${Math.max(1, Math.round(res.zipBytes / 1024))} KB，不含任何密钥或源码）`;
+    showToast("脱敏诊断包导出成功", 3200);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    dom.diagExportStatus.textContent = `导出失败：${msg}`;
+    showToast(`诊断包导出失败：${msg}`, 4000);
+  } finally {
+    state.diagnosticsExportBusy = false;
+    dom.btnExportDiagnosticsZip.disabled = false;
+  }
+}
+
+async function writeClipboardText(text: string): Promise<void> {
+  if (typeof desktop.copyTextToClipboard === "function") {
+    await desktop.copyTextToClipboard(text);
+  } else {
+    await navigator.clipboard.writeText(text);
+  }
+}
+
+async function copyTextWithToast(text: string, label: string): Promise<void> {
+  try {
+    await writeClipboardText(text);
+    showToast(`已复制 ${label}`);
+  } catch {
+    showToast("剪贴板复制失败，请手动选中复制");
   }
 }
 
@@ -8419,10 +8796,17 @@ function updateSettingsFooterButton(): void {
     dom.aiModalFootHint.textContent = "仅保存本机 Godot 4 路径，不影响当前 AI 模型设置";
     return;
   }
-  if (tab === "providers") {
+  if (tab === "providers" || tab === "mcp" || tab === "diagnostics") {
     dom.btnAiCancel.classList.add("hidden");
     dom.btnAiSaveApply.textContent = "完成";
-    dom.aiModalFootHint.textContent = "服务商密钥、启用开关与默认模型变更均已实时保存";
+    dom.aiModalFootHint.textContent =
+      tab === "providers"
+        ? "服务商密钥、启用开关与默认模型变更均已实时保存"
+        : tab === "mcp"
+          ? state.desktopInfo?.mcpCliPath
+            ? "可将 MCP 命令复制到外部 Agent 客户端使用"
+            : "准备 Press Make CLI 后，复制 MCP 命令到外部 Agent 客户端"
+          : "脱敏诊断包仅含运行环境信息，不含密钥、源码与对话内容";
     return;
   }
   dom.btnAiCancel.classList.remove("hidden");
@@ -8513,6 +8897,8 @@ function updateSettingsNavBadges(): void {
   } else {
     setNavBadge(dom.navBadgeGodot, "未安装", "default");
   }
+  setNavBadge(dom.navBadgeMcp, "13 工具", "ready");
+  setNavBadge(dom.navBadgeDiagnostics, `v${state.desktopInfo?.appVersion ?? "0.1.0"}`, "default");
 }
 
 function setAgentEngineTab(engine: AiEngineMode): void {
@@ -8544,12 +8930,18 @@ function setAiModalTab(tab: SettingsModalTab): void {
   dom.aiPanelAgent.classList.toggle("active", tab === "agent");
   dom.aiPanelProviders.classList.toggle("active", tab === "providers");
   dom.aiPanelGodot.classList.toggle("active", tab === "godot-4");
+  dom.aiPanelMcp.classList.toggle("active", tab === "mcp");
+  dom.aiPanelDiagnostics.classList.toggle("active", tab === "diagnostics");
   updateSettingsFooterButton();
   updateSettingsNavBadges();
   if (tab === "godot-4") {
     void refreshGodotStatus();
   } else if (tab === "providers") {
     renderProvidersPanel();
+  } else if (tab === "mcp") {
+    renderMcpSettingsPanel();
+  } else if (tab === "diagnostics") {
+    renderDiagnosticsSettingsPanel();
   } else if (tab === "agent") {
     setAgentEngineTab(state.agentEngineTab);
   }
@@ -11172,7 +11564,13 @@ async function openAiSettingsModal(
   if (preferredTarget === "pi-byok" || preferredTarget === "codex-cli" || preferredTarget === "claude-code") {
     resolvedTab = "agent";
     resolvedAgentEngine = preferredTarget;
-  } else if (preferredTarget === "agent" || preferredTarget === "providers" || preferredTarget === "godot-4") {
+  } else if (
+    preferredTarget === "agent" ||
+    preferredTarget === "providers" ||
+    preferredTarget === "godot-4" ||
+    preferredTarget === "mcp" ||
+    preferredTarget === "diagnostics"
+  ) {
     resolvedTab = preferredTarget;
     resolvedAgentEngine =
       state.aiSettings.activeEngine === "pi-byok" && isAiReady()
@@ -11559,18 +11957,21 @@ function wireEvents(): void {
   dom.verBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     dom.bridgePopover.classList.remove("open");
+    dom.exportPopover.classList.remove("open");
     renderVersionPopover();
     dom.verPopover.classList.toggle("open");
   });
   dom.historyShortcut.addEventListener("click", (e) => {
     e.stopPropagation();
     dom.bridgePopover.classList.remove("open");
+    dom.exportPopover.classList.remove("open");
     renderVersionPopover();
     dom.verPopover.classList.toggle("open");
   });
   dom.bridgeIcon.addEventListener("click", (e) => {
     e.stopPropagation();
     dom.verPopover.classList.remove("open");
+    dom.exportPopover.classList.remove("open");
     dom.bridgePopover.classList.toggle("open");
     if (dom.bridgePopover.classList.contains("open")) {
       void refreshStorageUsage();
@@ -11584,10 +11985,16 @@ function wireEvents(): void {
     if (target && !dom.bridgePopover.contains(target) && target !== dom.bridgeIcon) {
       dom.bridgePopover.classList.remove("open");
     }
+    if (target && !dom.exportPopover.contains(target) && target !== dom.btnExportZip) {
+      dom.exportPopover.classList.remove("open");
+    }
   });
 
   // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
-  window.addEventListener("beforeunload", () => stopGodotInstallPolling());
+  window.addEventListener("beforeunload", () => {
+    stopGodotInstallPolling();
+    cancelStageRecording();
+  });
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement && state.stageFullscreen) {
       setStageFullscreen(false);
@@ -11617,6 +12024,10 @@ function wireEvents(): void {
       }
       if (dom.aiSettingsModal.classList.contains("open")) {
         closeAiSettingsModal();
+        return;
+      }
+      if (dom.exportPopover.classList.contains("open")) {
+        dom.exportPopover.classList.remove("open");
         return;
       }
     }
@@ -11901,7 +12312,7 @@ function wireEvents(): void {
     });
   }
   dom.btnAiSaveApply.addEventListener("click", async () => {
-    if (state.aiModalTab === "providers") {
+    if (state.aiModalTab === "providers" || state.aiModalTab === "mcp" || state.aiModalTab === "diagnostics") {
       closeAiSettingsModal();
       return;
     }
@@ -12076,8 +12487,35 @@ function wireEvents(): void {
   dom.btnAbB.addEventListener("click", () => void switchAbSide("B"));
   dom.btnAbClose.addEventListener("click", () => void exitAbCompare());
 
-  dom.btnExportZip.addEventListener("click", () => void handleExportZip());
+  dom.btnExportZip.addEventListener("click", (e) => {
+    e.stopPropagation();
+    dom.verPopover.classList.remove("open");
+    dom.bridgePopover.classList.remove("open");
+    renderExportPopover();
+    dom.exportPopover.classList.toggle("open");
+  });
+  dom.btnExportItchZip.addEventListener("click", () => {
+    dom.exportPopover.classList.remove("open");
+    void handleExportZip();
+  });
+  dom.btnExportSingleHtml.addEventListener("click", () => void handleExportSingleHtml());
+  dom.btnExportMenuSourceZip.addEventListener("click", () => {
+    dom.exportPopover.classList.remove("open");
+    void handleExportSourceZip();
+  });
   dom.btnExportSourceZip.addEventListener("click", () => void handleExportSourceZip());
+  dom.btnCaptureCover.addEventListener("click", () => void handleCaptureProjectCover());
+  dom.btnRecordClip.addEventListener("click", () => void handleToggleStageRecording());
+  dom.btnCopyMcpClaude.addEventListener("click", () =>
+    void copyTextWithToast(dom.mcpClaudePre.textContent ?? "", "Claude Code MCP 命令"),
+  );
+  dom.btnCopyMcpCodex.addEventListener("click", () =>
+    void copyTextWithToast(dom.mcpCodexPre.textContent ?? "", "Codex CLI MCP 命令"),
+  );
+  dom.btnCopyMcpJson.addEventListener("click", () =>
+    void copyTextWithToast(dom.mcpJsonPre.textContent ?? "", "mcp.json 配置"),
+  );
+  dom.btnExportDiagnosticsZip.addEventListener("click", () => void handleExportDiagnosticsZip());
   dom.btnDiagnosticsToggle.addEventListener("click", () => {
     state.diagnosticsOpen = !state.diagnosticsOpen;
     renderDiagnosticsDrawer();
@@ -12112,7 +12550,7 @@ function wireEvents(): void {
     const text = dom.lanUrlInput.value.trim();
     if (!text) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
       showToast("已复制局域网试玩链接");
     } catch {
       dom.lanUrlInput.select();
@@ -12147,7 +12585,7 @@ function wireEvents(): void {
       .map((e) => `[${e.timestamp}] [${e.level.toUpperCase()}] ${e.message}${e.stack ? `\n${e.stack}` : ""}`)
       .join("\n\n");
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
       showToast(`已复制 ${entries.length} 条控制台日志`);
     } catch {
       showToast("复制失败，请检查系统剪贴板权限");

@@ -158,6 +158,15 @@ export const ExportRevisionZipRequestSchema = z
   .strict();
 export type ExportRevisionZipRequest = z.infer<typeof ExportRevisionZipRequestSchema>;
 
+export const ExportSingleFileHtmlRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+    outHtmlPath: z.string().min(1).max(1024),
+  })
+  .strict();
+export type ExportSingleFileHtmlRequest = z.infer<typeof ExportSingleFileHtmlRequestSchema>;
+
 export const SetProviderSecretRequestSchema = z
   .object({
     providerId: z.string().min(1).max(64),

@@ -518,6 +518,10 @@ export function attachStudioHost(
         );
       case "exportRevisionZip":
         return host.exportRevisionZip(req.params as Parameters<StudioHost["exportRevisionZip"]>[0]);
+      case "exportSingleFileHtml":
+        return host.exportSingleFileHtml(
+          req.params as Parameters<StudioHost["exportSingleFileHtml"]>[0],
+        );
       case "exportSourceZip":
         return host.exportSourceZip(req.params as Parameters<StudioHost["exportSourceZip"]>[0]);
       case "duplicateProject":

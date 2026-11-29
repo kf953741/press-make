@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { runCliCommand } from "./workspace.js";
 
 export * from "./workspace.js";
+export * from "./mcp-server.js";
 
 function isDirectEntrypoint(): boolean {
   if (!process.argv[1]) return false;

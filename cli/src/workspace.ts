@@ -18,6 +18,7 @@ import {
 } from "@pressmake/core";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
+import { createMcpStudioSession, servePressMakeMcpStdio } from "./mcp-server.js";
 
 export interface LocalProjectContext {
   workspaceDir: string;
@@ -321,6 +322,7 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
         "  pressmake tune [dir] <key=value>...",
         "  pressmake rollback [dir] <targetRevision>",
         "  pressmake publish [dir] [revision] [--domain pmplay.gg]",
+        "  pressmake mcp [--workspace <dir>]",
       ].join("\n"),
       stderr: "",
     };
@@ -704,6 +706,15 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
       } finally {
         ctx.ledger.close();
       }
+    }
+
+    if (cmd === "mcp") {
+      const workspaceFlag = readFlag(rest, "--workspace");
+      const positionalDir = rest.find((a, idx) => !a.startsWith("--") && rest[idx - 1] !== "--workspace");
+      const targetDir = workspaceFlag ?? positionalDir ?? ".";
+      const session = await createMcpStudioSession(targetDir);
+      await servePressMakeMcpStdio({ session }).done;
+      return { exitCode: 0, stdout: "", stderr: "" };
     }
 
     return { exitCode: 1, stdout: "", stderr: `Unknown command: ${cmd}` };

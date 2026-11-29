@@ -149,6 +149,7 @@ function readLedgerQuickStats(
 async function readCoverDataUrl(projectDir: string): Promise<string | null> {
   // Prefer lightweight backdrop or hero asset thumbnail (< 192 KiB) for instant hub cards
   const candidates = [
+    path.join(projectDir, ".pressmake", "cover.png"),
     path.join(projectDir, "assets", "title-backdrop.png"),
     path.join(projectDir, "assets", "hero-boat.png"),
     path.join(projectDir, "assets", "hero-glider.png"),

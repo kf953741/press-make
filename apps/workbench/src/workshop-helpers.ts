@@ -25,6 +25,7 @@ export const SFX_STUDIO_PRESETS: readonly SfxPresetDescriptor[] = [
 export interface McpSetupSnippets {
   serverName: string;
   command: string;
+  requiresCliInstall: boolean;
   args: string[];
   claudeCliCommand: string;
   codexCliCommand: string;
@@ -32,9 +33,7 @@ export interface McpSetupSnippets {
 }
 
 function quoteShellArg(arg: string, platform: string): string {
-  if (platform === "win32") {
-    return `"${arg.replace(/"/g, '\\"')}"`;
-  }
+  if (platform === "win32") return `'${arg.replace(/'/g, "''")}'`;
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -48,7 +47,8 @@ export function buildMcpSetupSnippets(params: {
   platform?: string;
 }): McpSetupSnippets {
   const platform = params.platform ?? "darwin";
-  const ws = params.workspaceDir?.trim() || "/path/to/your-pressmake-project";
+  const exampleWorkspace = platform === "win32" ? "C:\\path\\to\\your-pressmake-project" : "/path/to/your-pressmake-project";
+  const ws = params.workspaceDir || exampleWorkspace;
   const cliPath = params.mcpCliPath?.trim() || "";
   const command = cliPath ? "node" : "pressmake";
   const args = cliPath ? [cliPath, "mcp", "--workspace", ws] : ["mcp", "--workspace", ws];
@@ -73,6 +73,7 @@ export function buildMcpSetupSnippets(params: {
   return {
     serverName,
     command,
+    requiresCliInstall: !cliPath,
     args,
     claudeCliCommand,
     codexCliCommand,

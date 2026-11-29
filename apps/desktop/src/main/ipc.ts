@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
+import { app, clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 import {
   assertLocalNonNetworkRoot,
@@ -18,6 +18,7 @@ import {
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
+  ExportSingleFileHtmlRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GenerateTtsAssetRequestSchema,
@@ -60,14 +61,18 @@ import {
 } from "@pressmake/protocol";
 import {
   CaptureStageFrameRequestSchema,
+  CopyTextToClipboardRequestSchema,
   CreateManagedProjectRequestSchema,
   DeleteProjectRequestSchema,
   DuplicateManagedProjectRequestSchema,
+  ExportDiagnosticsZipRequestSchema,
   IPC_CHANNELS,
   OpenProjectInGodotRequestSchema,
   ProbeGodotRequestSchema,
   RevealProjectInFolderRequestSchema,
   SaveGodotPathRequestSchema,
+  SaveProjectCoverRequestSchema,
+  SaveStageClipRequestSchema,
   SetWindowThemeRequestSchema,
   StartDesktopPreviewRequestSchema,
   WORKBENCH_ORIGIN,
@@ -76,6 +81,13 @@ import {
   type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
 import { redactStructuredStrings, type DesktopAiRuntime } from "./ai-runtime.js";
+import {
+  buildRedactedDiagnosticsZip,
+  processProjectCoverPng,
+  verifyAndDecodeStageClipWebm,
+  writeFileAtomicBytes,
+  writeProjectCoverAtomic,
+} from "./diagnostics.js";
 import type { DesktopGodotService } from "./godot-service.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
@@ -249,11 +261,20 @@ export function registerDesktopIpc(params: {
   managedProjectsRoot: string;
   isPackaged: boolean;
   driveHelperPath?: string;
+  mcpCliPath?: string;
   onPreviewOriginChanged?: (origin: string | null) => void;
 }): DesktopIpcController {
+  type ExportGrantKind = "zip" | "html" | "clip" | "any";
   const authorizedProjectDirs = new Set<string>();
   const authorizedImportFiles = new Set<string>();
-  const authorizedExportPaths = new Map<string, { requestedKey: string; realPath: string }>();
+  const authorizedExportPaths = new Map<
+    string,
+    { requestedKey: string; realPath: string; kind: ExportGrantKind }
+  >();
+  const authorizedDiagnosticsExportPaths = new Map<
+    string,
+    { requestedKey: string; realPath: string }
+  >();
   const recentStore = new RecentProjectsStore(
     params.recentProjectsFilePath ??
       path.join(
@@ -271,21 +292,48 @@ export function registerDesktopIpc(params: {
 
   const canonicalizeRealFs = (target: string) => canonicalizeRealFsPath(target, params.driveHelperPath);
   const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
-  const authorizeExport = (chosen: string, realPath: string) => {
+  const authorizeExport = (chosen: string, realPath: string, kind: ExportGrantKind) => {
     authorizedExportPaths.set(normalizePathKey(realPath), {
       requestedKey: normalizePathKey(path.resolve(chosen)),
       realPath,
+      kind,
     });
   };
-  const consumeExportPath = async (requested: string): Promise<string> => {
+  const consumeExportPath = async (
+    requested: string,
+    expectedKind: Exclude<ExportGrantKind, "any">,
+  ): Promise<string> => {
     const key = normalizePathKey(path.resolve(requested));
     const grant = authorizedExportPaths.get(key) ??
       [...authorizedExportPaths.values()].find((entry) => entry.requestedKey === key);
-    if (!grant) throw new Error("Export ZIP path was not authorized via native save picker");
+    if (!grant || (grant.kind !== "any" && grant.kind !== expectedKind)) {
+      throw new Error(`Export ${expectedKind.toUpperCase()} path was not authorized via native save picker`);
+    }
     const approvedKey = normalizePathKey(grant.realPath);
     authorizedExportPaths.delete(approvedKey);
     const realPath = await canonicalizeRealFs(requested);
     if (normalizePathKey(realPath) !== approvedKey) throw new Error("Authorized export path changed");
+    return realPath;
+  };
+  const authorizeDiagnosticsExport = (chosen: string, realPath: string) => {
+    authorizedDiagnosticsExportPaths.set(normalizePathKey(realPath), {
+      requestedKey: normalizePathKey(path.resolve(chosen)),
+      realPath,
+    });
+  };
+  const consumeDiagnosticsExportPath = async (requested: string): Promise<string> => {
+    const key = normalizePathKey(path.resolve(requested));
+    const grant = authorizedDiagnosticsExportPaths.get(key) ??
+      [...authorizedDiagnosticsExportPaths.values()].find((entry) => entry.requestedKey === key);
+    if (!grant) {
+      throw new Error("Diagnostics ZIP path was not authorized via native save picker");
+    }
+    const approvedKey = normalizePathKey(grant.realPath);
+    authorizedDiagnosticsExportPaths.delete(approvedKey);
+    const realPath = await canonicalizeRealFs(requested);
+    if (normalizePathKey(realPath) !== approvedKey) {
+      throw new Error("Authorized diagnostics export path changed");
+    }
     return realPath;
   };
 
@@ -413,7 +461,7 @@ export function registerDesktopIpc(params: {
   };
 
   handle(IPC_CHANNELS.getDesktopInfo, async (): Promise<DesktopInfo> => ({
-    appVersion: app.getVersion(),
+    appVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.1.0",
     electronVersion: process.versions.electron || "unknown",
     chromiumVersion: process.versions.chrome || "unknown",
     nodeVersion: process.versions.node,
@@ -423,6 +471,7 @@ export function registerDesktopIpc(params: {
     workbenchOrigin: WORKBENCH_ORIGIN,
     managedProjectsRoot: params.managedProjectsRoot,
     encryptionAvailable: await params.secretStore.isEncryptionAvailable(),
+    ...(params.mcpCliPath ? { mcpCliPath: params.mcpCliPath } : {}),
   }));
 
   handle(IPC_CHANNELS.getHostStatus, async () => {
@@ -740,17 +789,147 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.exportRevisionZip, async (_ev, rawReq) => {
     const req = ExportRevisionZipRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    const realPath = await consumeExportPath(req.outZipPath);
+    const realPath = await consumeExportPath(req.outZipPath, "zip");
     currentSessionFor({ ...req, projectSessionId });
     return params.worker.call("exportRevisionZip", { ...req, outZipPath: realPath, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.exportSingleFileHtml, async (_ev, rawReq) => {
+    const req = ExportSingleFileHtmlRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const realPath = await consumeExportPath(req.outHtmlPath, "html");
+    currentSessionFor({ ...req, projectSessionId });
+    return params.worker.call(
+      "exportSingleFileHtml",
+      { ...req, outHtmlPath: realPath, projectSessionId },
+      180_000,
+    );
   });
 
   handle(IPC_CHANNELS.exportSourceZip, async (_ev, rawReq) => {
     const req = ExportSourceZipRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    const realPath = await consumeExportPath(req.outZipPath);
+    const realPath = await consumeExportPath(req.outZipPath, "zip");
     currentSessionFor({ ...req, projectSessionId });
     return params.worker.call("exportSourceZip", { ...req, outZipPath: realPath, projectSessionId }, 180_000);
+  });
+
+  handle(IPC_CHANNELS.saveProjectCover, async (_ev, rawReq) => {
+    const req = SaveProjectCoverRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const targetProject = activeProject;
+    if (!targetProject) throw new Error("No active Press Make project");
+    const processed = processProjectCoverPng(req.pngDataUrl);
+    currentSessionFor({ ...req, projectSessionId });
+    if (activeProject?.workspaceDir !== targetProject.workspaceDir) {
+      throw new Error("Active project changed while saving cover");
+    }
+    await writeProjectCoverAtomic(targetProject.workspaceDir, processed.pngBuffer);
+    return {
+      ok: true as const,
+      coverDataUrl: processed.coverDataUrl,
+      width: processed.width,
+      height: processed.height,
+      bytes: processed.pngBuffer.byteLength,
+    };
+  });
+
+  handle(IPC_CHANNELS.saveStageClip, async (_ev, rawReq) => {
+    const req = SaveStageClipRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const realPath = await consumeExportPath(req.outClipPath, "clip");
+    currentSessionFor({ ...req, projectSessionId });
+    const clipBuf = verifyAndDecodeStageClipWebm(req.bytesBase64);
+    const written = await writeFileAtomicBytes(
+      realPath,
+      clipBuf,
+      params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : undefined,
+    );
+    return { ok: true as const, outClipPath: written, bytes: clipBuf.byteLength };
+  });
+
+  handle(IPC_CHANNELS.exportDiagnosticsZip, async (_ev, rawReq) => {
+    const req = ExportDiagnosticsZipRequestSchema.parse(rawReq);
+    const realPath = await consumeDiagnosticsExportPath(req.outZipPath);
+    const configuredProviders = await params.secretStore.listConfiguredProviders().catch(() => []);
+    const knownSecrets: string[] = [];
+    for (const providerId of configuredProviders) {
+      const secret = await params.secretStore.getSecret(providerId).catch(() => null);
+      if (secret) knownSecrets.push(secret);
+    }
+    const settings = params.aiRuntime
+      ? await params.aiRuntime.getSettings().catch(() => AiSettingsSchema.parse({}))
+      : AiSettingsSchema.parse({});
+    const codexRaw =
+      params.aiRuntime && typeof params.aiRuntime.probeCodex === "function"
+        ? await params.aiRuntime.probeCodex().catch(() => null)
+        : null;
+    const claudeRaw =
+      params.aiRuntime && typeof params.aiRuntime.probeClaudeCode === "function"
+        ? await params.aiRuntime.probeClaudeCode().catch(() => null)
+        : null;
+    const godotRaw =
+      params.godotService && typeof params.godotService.probeStatus === "function"
+        ? await params.godotService.probeStatus().catch(() => null)
+        : null;
+    const cur = activeProject;
+    const { zipBuffer, fileCount } = buildRedactedDiagnosticsZip({
+      appVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.1.0",
+      isPackaged: params.isPackaged,
+      electronVersion: process.versions.electron || "unknown",
+      chromiumVersion: process.versions.chrome || "unknown",
+      encryptionAvailable: await params.secretStore.isEncryptionAvailable(),
+      activeEngine: settings.activeEngine,
+      configuredProviderIds: configuredProviders,
+      customProviderCount: settings.customProviders?.length ?? 0,
+      imageDefaultConfigured: Boolean(settings.mediaDefaults?.image),
+      speechDefaultConfigured: Boolean(settings.mediaDefaults?.speech),
+      codexStatus: codexRaw
+        ? {
+            found: codexRaw.found,
+            compatible: codexRaw.compatible,
+            signedIn: codexRaw.signedIn,
+            version: codexRaw.version,
+          }
+        : null,
+      claudeStatus: claudeRaw
+        ? {
+            found: claudeRaw.found,
+            compatible: claudeRaw.compatible,
+            signedIn: claudeRaw.signedIn,
+            version: claudeRaw.version,
+          }
+        : null,
+      godotStatus: godotRaw
+        ? {
+            available: godotRaw.available,
+            found: godotRaw.found,
+            version: godotRaw.version ?? null,
+            webTemplatesInstalled: godotRaw.webTemplatesInstalled,
+            problem: godotRaw.problem,
+          }
+        : null,
+      activeProject: cur
+        ? {
+            engineId: cur.project.engineId,
+            previewRev: cur.pointers.previewRev,
+            revisionCount: cur.revisions.length,
+            needsRepair: cur.bootstrapState === "needs_repair",
+          }
+        : null,
+      knownSecrets,
+    });
+    const written = await writeFileAtomicBytes(
+      realPath,
+      zipBuffer,
+      params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : undefined,
+    );
+    return {
+      ok: true as const,
+      outZipPath: written,
+      fileCount,
+      zipBytes: zipBuffer.byteLength,
+    };
   });
 
   handle(IPC_CHANNELS.duplicateProject, (_ev, rawReq) =>
@@ -1097,15 +1276,23 @@ export function registerDesktopIpc(params: {
     return { ok: true, theme: req.theme };
   });
 
+  handle(IPC_CHANNELS.copyTextToClipboard, (_ev, rawText) => {
+    clipboard.writeText(CopyTextToClipboardRequestSchema.parse(rawText));
+    return { ok: true as const };
+  });
+
   handle(IPC_CHANNELS.captureStageFrame, async (_ev, rawReq) => {
     const req = CaptureStageFrameRequestSchema.parse(rawReq);
     if (params.mainWindow.isDestroyed()) return { dataUrl: null };
     try {
       const [winW = 0, winH = 0] = params.mainWindow.getContentSize();
-      const x = Math.max(0, Math.min(Math.floor(req.rect.x), Math.max(0, winW - 1)));
-      const y = Math.max(0, Math.min(Math.floor(req.rect.y), Math.max(0, winH - 1)));
-      const width = Math.max(1, Math.min(Math.floor(req.rect.width), Math.max(1, winW - x)));
-      const height = Math.max(1, Math.min(Math.floor(req.rect.height), Math.max(1, winH - y)));
+      const zoom = params.mainWindow.webContents.getZoomFactor();
+      const { x: cssX, y: cssY, width: cssW, height: cssH } = req.rect;
+      const x = Math.max(0, Math.floor(cssX * zoom));
+      const y = Math.max(0, Math.floor(cssY * zoom));
+      const width = Math.min(winW, Math.ceil((cssX + cssW) * zoom)) - x;
+      const height = Math.min(winH, Math.ceil((cssY + cssH) * zoom)) - y;
+      if (width <= 0 || height <= 0) return { dataUrl: null };
       const img = await Promise.race([
         params.mainWindow.webContents.capturePage({ x, y, width, height }),
         new Promise<null>((r) => setTimeout(() => r(null), 1000)),
@@ -1255,7 +1442,59 @@ export function registerDesktopIpc(params: {
     const chosen = result.filePath;
     const realPath = await canonicalizeRealFs(chosen);
     if (activeProject?.projectSessionId !== exportSession) return { canceled: true as const };
-    authorizeExport(chosen, realPath);
+    authorizeExport(chosen, realPath, "zip");
+    return { canceled: false as const, path: realPath };
+  });
+
+  handle(IPC_CHANNELS.pickExportHtmlPath, async (_ev, rawDefaultName) => {
+    const defaultName = OptionalFileNameSchema.parse(rawDefaultName) ?? "pressmake-game.html";
+    const exportSession = activeProject?.projectSessionId;
+    const result = await dialog.showSaveDialog(params.mainWindow, {
+      title: "Export Standalone Single-File HTML",
+      defaultPath: defaultName.toLowerCase().endsWith(".html") ? defaultName : `${defaultName}.html`,
+      filters: [{ name: "Standalone HTML Game", extensions: ["html"] }],
+    });
+    if (result.canceled || !result.filePath) {
+      return { canceled: true as const };
+    }
+    const chosen = result.filePath;
+    const realPath = await canonicalizeRealFs(chosen);
+    if (activeProject?.projectSessionId !== exportSession) return { canceled: true as const };
+    authorizeExport(chosen, realPath, "html");
+    return { canceled: false as const, path: realPath };
+  });
+
+  handle(IPC_CHANNELS.pickExportClipPath, async (_ev, rawDefaultName) => {
+    const defaultName = OptionalFileNameSchema.parse(rawDefaultName) ?? "pressmake-clip.webm";
+    const exportSession = activeProject?.projectSessionId;
+    const result = await dialog.showSaveDialog(params.mainWindow, {
+      title: "Save Gameplay Clip (.webm)",
+      defaultPath: defaultName.toLowerCase().endsWith(".webm") ? defaultName : `${defaultName}.webm`,
+      filters: [{ name: "WebM Video", extensions: ["webm"] }],
+    });
+    if (result.canceled || !result.filePath) {
+      return { canceled: true as const };
+    }
+    const chosen = result.filePath;
+    const realPath = await canonicalizeRealFs(chosen);
+    if (activeProject?.projectSessionId !== exportSession) return { canceled: true as const };
+    authorizeExport(chosen, realPath, "clip");
+    return { canceled: false as const, path: realPath };
+  });
+
+  handle(IPC_CHANNELS.pickExportDiagnosticsPath, async (_ev, rawDefaultName) => {
+    const defaultName = OptionalFileNameSchema.parse(rawDefaultName) ?? "pressmake-diagnostics.zip";
+    const result = await dialog.showSaveDialog(params.mainWindow, {
+      title: "Export Redacted Diagnostics Bundle (.zip)",
+      defaultPath: defaultName.toLowerCase().endsWith(".zip") ? defaultName : `${defaultName}.zip`,
+      filters: [{ name: "Diagnostics ZIP Archive", extensions: ["zip"] }],
+    });
+    if (result.canceled || !result.filePath) {
+      return { canceled: true as const };
+    }
+    const chosen = result.filePath;
+    const realPath = await canonicalizeRealFs(chosen);
+    authorizeDiagnosticsExport(chosen, realPath);
     return { canceled: false as const, path: realPath };
   });
 
@@ -1274,11 +1513,12 @@ export function registerDesktopIpc(params: {
       authorizedImportFiles.add(await canonicalize(filePath));
     },
     authorizeExportPath: async (filePath) => {
-      authorizeExport(filePath, await canonicalizeRealFs(filePath));
+      authorizeExport(filePath, await canonicalizeRealFs(filePath), "any");
     },
     dispose: () => {
       unsubscribeEvents();
       authorizedExportPaths.clear();
+      authorizedDiagnosticsExportPaths.clear();
       for (const ch of registeredChannels) {
         ipcMain.removeHandler(ch);
       }

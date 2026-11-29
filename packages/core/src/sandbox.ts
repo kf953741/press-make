@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { constants as fsConstants, lstatSync, type Stats } from "node:fs";
+import { constants as fsConstants, lstatSync, renameSync, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -194,13 +194,21 @@ export function assertNoSymlinkPathSync(targetPath: string, options?: PathCheckO
   }
 }
 
-export async function renameWithWindowsRetry(src: string, dest: string, signal?: AbortSignal): Promise<void> {
+export async function renameWithWindowsRetry(
+  src: string,
+  dest: string,
+  signal?: AbortSignal,
+  beforeAttempt?: () => void,
+): Promise<void> {
   const maxAttempts = process.platform === "win32" ? 5 : 1;
   let delayMs = 20;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     signal?.throwIfAborted();
+    beforeAttempt?.();
     try {
-      await rename(src, dest);
+      // Avoid yielding between a caller's final filesystem checks and publication.
+      if (beforeAttempt) renameSync(src, dest);
+      else await rename(src, dest);
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;

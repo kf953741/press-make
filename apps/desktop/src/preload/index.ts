@@ -49,7 +49,13 @@ const api = {
   getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),
   exportRevisionZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportRevisionZip, req),
+  exportSingleFileHtml: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.exportSingleFileHtml, req),
   exportSourceZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportSourceZip, req),
+  saveProjectCover: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveProjectCover, req),
+  saveStageClip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveStageClip, req),
+  exportDiagnosticsZip: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.exportDiagnosticsZip, req),
   duplicateProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.duplicateProject, req),
   listWorkspaceFiles: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.listWorkspaceFiles, req),
   readWorkspaceFile: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.readWorkspaceFile, req),
@@ -77,6 +83,7 @@ const api = {
   openProjectInGodot: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openProjectInGodot, req),
   setWindowTheme: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setWindowTheme, req),
   captureStageFrame: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.captureStageFrame, req),
+  copyTextToClipboard: (text: string) => ipcRenderer.invoke(IPC_CHANNELS.copyTextToClipboard, text),
   listConfiguredProviders: () => ipcRenderer.invoke(IPC_CHANNELS.listConfiguredProviders),
   setProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setProviderSecret, req),
   deleteProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProviderSecret, req),
@@ -93,6 +100,12 @@ const api = {
   pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
   pickExportZipPath: (defaultFileName?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.pickExportZipPath, defaultFileName),
+  pickExportHtmlPath: (defaultFileName?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.pickExportHtmlPath, defaultFileName),
+  pickExportClipPath: (defaultFileName?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.pickExportClipPath, defaultFileName),
+  pickExportDiagnosticsPath: (defaultFileName?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.pickExportDiagnosticsPath, defaultFileName),
   onStudioEvent: (callback: (ev: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload);
     ipcRenderer.on(IPC_CHANNELS.studioEventPush, handler);
