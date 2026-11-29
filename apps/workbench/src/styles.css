@@ -1394,6 +1394,10 @@ body {
   flex-wrap: wrap;
 }
 
+.composer-wrap {
+  position: relative;
+}
+
 .composer-ai-btn {
   display: inline-flex;
   align-items: center;
@@ -1405,16 +1409,148 @@ body {
   color: var(--pm-text-2);
   font-size: 10.5px;
   cursor: pointer;
-  max-width: 210px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.composer-ai-btn:hover {
+.composer-ai-caret {
+  font-size: 9px;
+  opacity: 0.7;
+  margin-left: -2px;
+  flex-shrink: 0;
+}
+
+.composer-ai-btn:hover,
+.composer-ai-btn.open {
   border-color: var(--pm-line-strong);
   color: var(--pm-text);
   background: var(--pm-hover);
+}
+
+/* Quick Model Switcher Popover (above bottom chat composer) */
+.model-switcher-popover {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 4px);
+  max-width: 340px;
+  background: var(--pm-popover-bg);
+  border: 1px solid var(--pm-line-strong);
+  border-radius: 12px;
+  box-shadow: var(--pm-float-shadow);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.model-switcher-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--pm-line);
+  background: var(--pm-pane);
+}
+
+.model-switcher-search {
+  flex: 1;
+  min-width: 0;
+  height: 27px;
+  font-size: 11px;
+  background: var(--pm-surface);
+}
+
+.model-switcher-settings-btn {
+  height: 27px;
+  padding: 0 9px;
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.model-switcher-list {
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-switcher-group-title {
+  padding: 6px 8px 3px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--pm-text-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.model-switcher-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--pm-text);
+}
+
+.model-switcher-item:hover {
+  background: var(--pm-hover);
+}
+
+.model-switcher-item.active {
+  background: var(--pm-bubble);
+  border-color: var(--pm-line-strong);
+}
+
+.model-switcher-item-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.model-switcher-item-name {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pm-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-switcher-item-id {
+  font-family: var(--pm-font-mono);
+  font-size: 10px;
+  color: var(--pm-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-switcher-check {
+  color: var(--pm-amber);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.model-switcher-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--pm-text-3);
 }
 
 .composer-cost {
@@ -2742,6 +2878,200 @@ body {
 .byok-provider-status.saved::before {
   background: var(--pm-sage);
   opacity: 1;
+}
+
+/* Searchable Auto-Discovered BYOK Model Picker */
+.byok-inline-save-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.byok-models-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.byok-refresh-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 10.5px;
+}
+
+.byok-selected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+}
+
+.byok-selected-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.byok-selected-label {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(214, 173, 102, 0.16);
+  color: var(--pm-amber);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.byok-selected-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pm-text);
+}
+
+.byok-selected-id {
+  font-family: var(--pm-font-mono);
+  font-size: 10.5px;
+  color: var(--pm-text-3);
+  word-break: break-all;
+}
+
+.byok-feedback-line {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+}
+
+.byok-models-warning {
+  color: var(--pm-amber);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.byok-model-list {
+  max-height: 215px;
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.byok-model-row {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 7px;
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--pm-text);
+  transition: background 100ms ease, border-color 100ms ease;
+}
+
+.byok-model-row:hover {
+  background: var(--pm-hover);
+}
+
+.byok-model-row.selected {
+  background: var(--pm-bubble);
+  border-color: var(--pm-amber);
+}
+
+.byok-model-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.byok-model-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.byok-model-row-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--pm-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.byok-model-row-id {
+  font-family: var(--pm-font-mono);
+  font-size: 10px;
+  color: var(--pm-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.byok-model-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.byok-model-pill {
+  font-size: 9.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--pm-pane);
+  border: 1px solid var(--pm-line);
+  color: var(--pm-text-2);
+  white-space: nowrap;
+}
+
+.byok-model-pill.rec {
+  background: rgba(214, 173, 102, 0.14);
+  border-color: rgba(214, 173, 102, 0.32);
+  color: var(--pm-amber);
+  font-weight: 600;
+}
+
+.byok-model-pill.custom {
+  background: rgba(111, 182, 143, 0.14);
+  border-color: rgba(111, 182, 143, 0.32);
+  color: var(--pm-sage);
+}
+
+.byok-model-check {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--pm-amber);
+  min-width: 14px;
+  text-align: right;
+}
+
+.byok-model-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--pm-text-3);
+}
+
+.byok-model-row.custom-entry {
+  border: 1px dashed var(--pm-line-strong);
 }
 
 @media (max-width: 720px) {

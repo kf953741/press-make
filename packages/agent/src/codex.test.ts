@@ -19,6 +19,7 @@ import {
   buildCodexChildEnv,
   createConfiguredModelRuntime,
   decodePngRgba,
+  discoverByokModels,
   executeUnifiedHostTool,
   encodePngRgba,
   generateImageWithCodex,
@@ -407,6 +408,90 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
+  });
+
+  it("discovers BYOK models from built-in catalog and paginated live provider endpoints with redaction", async () => {
+    // 1. Without a key, returns up-to-date built-in Gemini models (including 3.8 Flash & 4 Argon) sorted newest-first
+    const builtinGoogle = await discoverByokModels({ presetId: "google" });
+    expect(builtinGoogle.source).toBe("builtin");
+    expect(builtinGoogle.models.some((m) => m.id === "gemini-3.8-flash")).toBe(true);
+    expect(builtinGoogle.models.some((m) => m.id === "gemini-4-argon")).toBe(true);
+    expect(builtinGoogle.models[0]?.recommended).toBe(true);
+
+    // 2. Live Google Gemini paginated discovery uses x-goog-api-key, strips `models/`, filters embeddings
+    const googleCalls: Array<{ url: string; keyHeader: string | null }> = [];
+    const googleFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      googleCalls.push({ url, keyHeader: headers.get("x-goog-api-key") });
+      if (!url.includes("pageToken=p2")) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: "models/gemini-2.5-flash",
+                displayName: "Gemini 2.5 Flash",
+                inputTokenLimit: 1_048_576,
+                supportedGenerationMethods: ["generateContent"],
+              },
+              {
+                name: "models/text-embedding-004",
+                displayName: "Text Embedding 004",
+                supportedGenerationMethods: ["embedContent"],
+              },
+            ],
+            nextPageToken: "p2",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              name: "models/gemini-3.8-flash",
+              displayName: "Gemini 3.8 Flash",
+              inputTokenLimit: 1_048_576,
+              thinking: true,
+              supportedGenerationMethods: ["generateContent"],
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const liveGoogle = await discoverByokModels({
+      presetId: "google",
+      apiKey: "AIza-fake-gemini-key",
+      fetchImpl: googleFetch,
+    });
+    expect(liveGoogle.source).toBe("live");
+    expect(googleCalls).toHaveLength(2);
+    expect(googleCalls.every((c) => c.keyHeader === "AIza-fake-gemini-key")).toBe(true);
+    expect(liveGoogle.models.map((m) => m.id)).toEqual(["gemini-3.8-flash", "gemini-2.5-flash"]);
+    expect(liveGoogle.models[0]?.name).toBe("Gemini 3.8 Flash");
+
+    // 3. Failed live discovery on custom endpoint redacts echoed API key and falls back cleanly
+    const secretCanary = "sk-discovery-leak-canary-55555";
+    const failingFetch = (async () =>
+      new Response(JSON.stringify({ error: `Bad key: ${secretCanary}` }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    const failedCustom = await discoverByokModels({
+      presetId: "custom-openai",
+      baseUrl: "https://proxy.example.invalid/v1",
+      apiProtocol: "openai-completions",
+      apiKey: secretCanary,
+      fetchImpl: failingFetch,
+    });
+    expect(failedCustom.source).toBe("preset");
+    expect(failedCustom.models.length).toBeGreaterThan(0);
+    expect(failedCustom.warning).toBeDefined();
+    expect(failedCustom.warning).not.toContain(secretCanary);
+    expect(failedCustom.errorMessage).not.toContain(secretCanary);
+    expect(failedCustom.errorMessage).toContain("[REDACTED_SECRET]");
   });
 
   it("enforces strict thread-scoped realpath and magic-byte validation in readCodexImage", async () => {

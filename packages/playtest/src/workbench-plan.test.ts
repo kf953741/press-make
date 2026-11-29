@@ -210,3 +210,103 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
     await browser.close();
   }
 }, 40_000);
+
+it("auto-discovers selectable BYOK models in Settings and supports 1-click quick switching from the composer", async () => {
+  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
+  const pages = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1380, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const origin = "http://workbench.fixture";
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === "/") return route.fulfill({ body: pages[0]!, contentType: "text/html" });
+      if (url.pathname === "/app.js") return route.fulfill({ body: pages[1]!, contentType: "application/javascript" });
+      if (url.pathname === "/styles.css") return route.fulfill({ body: pages[2]!, contentType: "text/css" });
+      return route.abort();
+    });
+    await page.addInitScript(() => {
+      const qa = {
+        configuredProviders: ["google"],
+        settings: {
+          activeEngine: "pi-byok",
+          byok: { presetId: "google", providerId: "google", modelId: "gemini-2.5-flash" },
+          codex: { enabled: false, imageGenerationEnabled: true, webSearchMode: "cached", projectPermissions: {} },
+        } as AiSettings,
+      };
+      Object.assign(window, {
+        qa,
+        pressmakeDesktop: {
+          setWindowTheme: async () => ({}),
+          onStudioEvent() {},
+          getDesktopInfo: async () => null,
+          getAiSettings: async () => qa.settings,
+          getByokPresets: async () => [
+            {
+              id: "google",
+              providerId: "google",
+              displayName: "Google Gemini",
+              defaultModelId: "gemini-3.8-flash",
+              suggestedModels: ["gemini-4-argon", "gemini-3.8-flash"],
+              defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+              defaultApiProtocol: "google-generative-ai",
+              requiresBaseUrl: false,
+            },
+          ],
+          listConfiguredProviders: async () => qa.configuredProviders,
+          listByokModels: async () => ({
+            presetId: "google",
+            providerId: "google",
+            source: "live",
+            fetchedAt: new Date().toISOString(),
+            models: [
+              { id: "gemini-4-argon", name: "Gemini 4 Argon", providerId: "google", contextWindow: 1_048_576, reasoning: true, supportsImages: true, source: "live", recommended: true },
+              { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", providerId: "google", contextWindow: 1_048_576, reasoning: true, supportsImages: true, source: "live", recommended: true },
+              { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", providerId: "google", contextWindow: 1_048_576, reasoning: true, supportsImages: true, source: "live" },
+            ],
+          }),
+          listEngineCatalog: async () => [],
+          listManagedProjects: async () => [],
+          getProjectStorageStats: async () => null,
+          captureStageFrame: async () => null,
+          getProjectState: async () => null,
+          probeCodexStatus: async () => ({
+            found: false, compatible: false, signedIn: false, binaryPath: null, realPath: null,
+            source: "none", version: null, accountEmail: null, imageGenerationAvailable: false,
+            diagnostic: null, checkedAt: new Date().toISOString(), discoveredMcpServers: [],
+            capabilities: { apps: false, hooks: false, multiAgent: false }, models: [],
+          }),
+          saveAiSettings: async (settings: AiSettings) => {
+            qa.settings = settings;
+            return settings;
+          },
+        },
+      });
+    });
+    await page.goto(origin);
+    await page.evaluate(() => (window as unknown as WorkbenchWindow).__PM_WORKBENCH_TEST__.waitForInit());
+
+    // 1. Open Settings via left rail -> lands directly on API Key tab with live models loaded
+    await page.locator("#btn-rail-ai-settings").click();
+    await page.locator("#byok-models-source").filter({ hasText: "在线同步 · 3 个模型" }).waitFor();
+    await page.locator("#inp-byok-model-search").fill("3.8");
+    const flashRow = page.locator('#byok-model-list button[data-model-id="gemini-3.8-flash"]');
+    await flashRow.click();
+    expect(await page.locator("#byok-selected-model-name").textContent()).toBe("Gemini 3.8 Flash");
+    await page.locator("#btn-ai-save-apply").click();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash" }).waitFor();
+
+    // 2. Click bottom composer model pill -> opens quick switcher -> 1-click switch to Gemini 4 Argon!
+    await page.locator("#btn-composer-ai").click();
+    await page.locator("#model-switcher-popover:not(.hidden)").waitFor();
+    await page.locator("#inp-switcher-search").fill("argon");
+    await page.locator("#model-switcher-list button", { hasText: "Gemini 4 Argon" }).click();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 4 Argon" }).waitFor();
+    expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.settings.byok.modelId)).toBe("gemini-4-argon");
+  } finally {
+    await browser.close();
+  }
+}, 40_000);

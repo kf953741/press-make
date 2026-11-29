@@ -19,6 +19,8 @@ import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
 import type {
+  ByokModelCatalogItem,
+  ByokModelDiscoveryResult,
   ByokPresetDefinition,
   CasStorageUsage,
   DesktopInfo,
@@ -144,6 +146,12 @@ const state = {
   imeComposing: false,
   aiSettings: { ...DEFAULT_AI_SETTINGS } as AiSettings,
   byokPresets: [] as ByokPresetDefinition[],
+  byokModelsByPreset: new Map<ByokPresetId, ByokModelDiscoveryResult>(),
+  byokModelsLoadingPreset: null as ByokPresetId | null,
+  byokModelLoadSeq: 0,
+  byokModelSearch: "",
+  modelSwitcherOpen: false,
+  modelSwitcherSearch: "",
   configuredProviders: [] as string[],
   codexStatus: null as CodexDiscoveryStatus | null,
   aiModalTab: "codex-cli" as SettingsModalTab,
@@ -231,7 +239,13 @@ const dom = {
   btnComposerAi: el<HTMLButtonElement>("btn-composer-ai"),
   composerAiDot: el<HTMLSpanElement>("composer-ai-dot"),
   composerModeLabel: el<HTMLSpanElement>("composer-mode-label"),
+  composerAiCaret: el<HTMLSpanElement>("composer-ai-caret"),
   composerCostLabel: el<HTMLSpanElement>("composer-cost-label"),
+  modelSwitcherPopover: el<HTMLDivElement>("model-switcher-popover"),
+  inpSwitcherSearch: el<HTMLInputElement>("inp-switcher-search"),
+  btnSwitcherRefresh: el<HTMLButtonElement>("btn-switcher-refresh"),
+  btnSwitcherOpenSettings: el<HTMLButtonElement>("btn-switcher-open-settings"),
+  modelSwitcherList: el<HTMLDivElement>("model-switcher-list"),
   btnModeExecute: el<HTMLButtonElement>("btn-mode-execute"),
   btnModePlan: el<HTMLButtonElement>("btn-mode-plan"),
   btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
@@ -353,12 +367,20 @@ const dom = {
   byokProviderGrid: el<HTMLDivElement>("byok-provider-grid"),
   byokSecretSectionTitle: el<HTMLSpanElement>("byok-secret-section-title"),
   inpByokModel: el<HTMLInputElement>("inp-byok-model"),
-  byokModelChips: el<HTMLDivElement>("byok-model-chips"),
+  inpByokModelSearch: el<HTMLInputElement>("inp-byok-model-search"),
+  byokModelList: el<HTMLDivElement>("byok-model-list"),
+  byokModelsSource: el<HTMLSpanElement>("byok-models-source"),
+  btnByokRefreshModels: el<HTMLButtonElement>("btn-byok-refresh-models"),
+  byokSelectedModelName: el<HTMLElement>("byok-selected-model-name"),
+  byokSelectedModelId: el<HTMLElement>("byok-selected-model-id"),
+  byokFeedbackLine: el<HTMLDivElement>("byok-feedback-line"),
+  byokModelsWarning: el<HTMLSpanElement>("byok-models-warning"),
   byokCustomEndpointBox: el<HTMLDivElement>("byok-custom-endpoint-box"),
   inpByokBaseUrl: el<HTMLInputElement>("inp-byok-baseurl"),
   selByokProtocol: el<HTMLSelectElement>("sel-byok-protocol"),
   byokKeyBadge: el<HTMLSpanElement>("byok-key-badge"),
   inpByokSecret: el<HTMLInputElement>("inp-byok-secret"),
+  btnByokSaveFetch: el<HTMLButtonElement>("btn-byok-save-fetch"),
   byokKeyGuide: el<HTMLDivElement>("byok-key-guide"),
   btnByokDeleteKey: el<HTMLButtonElement>("btn-byok-delete-key"),
   btnByokTest: el<HTMLButtonElement>("btn-byok-test"),
@@ -592,19 +614,32 @@ function formatCompactTokens(total: number): string {
   return String(total);
 }
 
+function resolveByokModelDisplayName(presetId: ByokPresetId, modelId: string): string {
+  const catalog = state.byokModelsByPreset.get(presetId);
+  const found = catalog?.models.find((m) => m.id === modelId);
+  return found?.name ?? modelId;
+}
+
 function updateAiFooterChrome(): void {
   const ready = isAiReady();
   dom.composerAiDot.className = ready ? "status-dot" : "status-dot amber";
+  dom.composerAiCaret.classList.toggle("hidden", !ready);
   if (state.aiSettings.activeEngine === "codex-cli") {
-    const model = state.aiSettings.codex.modelId || "Codex 默认模型";
+    const modelId = state.aiSettings.codex.modelId || "Codex 默认模型";
+    const codexFound = state.codexStatus?.models.find((m) => m.id === modelId);
+    const modelLabel = codexFound?.displayName ?? modelId;
     dom.composerModeLabel.textContent = state.aiSettings.codex.enabled
-      ? `本机 Codex · ${model}`
+      ? `本机 Codex · ${modelLabel}`
       : "本机 Codex（未开启）";
   } else {
     const preset = state.byokPresets.find((p) => p.id === state.aiSettings.byok.presetId);
     const label = preset?.displayName ?? state.aiSettings.byok.providerId;
+    const modelLabel = resolveByokModelDisplayName(
+      state.aiSettings.byok.presetId,
+      state.aiSettings.byok.modelId,
+    );
     dom.composerModeLabel.textContent = ready
-      ? `${label} · ${state.aiSettings.byok.modelId}`
+      ? `${label} · ${modelLabel}`
       : "未连接 AI · 点击设置";
   }
 
@@ -4538,6 +4573,13 @@ async function refreshAiConfiguration(): Promise<void> {
   state.byokPresets = presets;
   state.configuredProviders = configured;
   updateAiFooterChrome();
+  if (
+    settings.activeEngine === "pi-byok" &&
+    configured.includes(settings.byok.providerId) &&
+    !state.byokModelsByPreset.has(settings.byok.presetId)
+  ) {
+    void loadByokModelsForPreset(settings.byok.presetId, { silent: true });
+  }
 }
 
 function updateSettingsFooterButton(): void {
@@ -4612,17 +4654,270 @@ function setAiModalTab(tab: SettingsModalTab): void {
   updateSettingsNavBadges();
   if (tab === "godot-4") {
     void refreshGodotStatus();
+  } else if (tab === "pi-byok") {
+    const curPreset = (dom.selByokPreset.value || state.aiSettings.byok.presetId) as ByokPresetId;
+    void loadByokModelsForPreset(curPreset, { forceRefresh: false });
   }
 }
 
 const BYOK_KEY_GUIDES: Record<string, string> = {
-  google: "获取或查看 Gemini API Key：aistudio.google.com/apikey（官方地址已内置，无需填 Base URL）",
-  openai: "获取 OpenAI API Key：platform.openai.com/api-keys（官方地址已内置，无需填 Base URL）",
+  google: "获取或查看 Gemini API Key：aistudio.google.com/apikey（官方地址已内置，保存后自动拉取全部可用模型）",
+  openai: "获取 OpenAI API Key：platform.openai.com/api-keys（官方地址已内置，保存后自动拉取模型列表）",
   anthropic: "获取 Claude API Key：console.anthropic.com/settings/keys（官方地址已内置）",
   deepseek: "获取 DeepSeek API Key：platform.deepseek.com/api_keys（官方地址已内置）",
   openrouter: "获取 OpenRouter API Key：openrouter.ai/keys（一个 Key 调用多家模型）",
-  "custom-openai": "兼容中转 / 本地 Ollama / 自建网关：请填写下方 Base URL 与协议后粘贴 Key。",
+  "custom-openai": "兼容中转 / 本地 Ollama / 自建网关：填写下方 Base URL 后可点「刷新模型」自动拉取列表。",
 };
+
+function formatContextBadge(tokens?: number): string | null {
+  if (!tokens || tokens <= 0) return null;
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${m >= 2 || Math.abs(m - Math.round(m)) < 0.08 ? Math.round(m) : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
+}
+
+function getFallbackCatalogForPreset(presetId: ByokPresetId): ByokModelDiscoveryResult {
+  const preset = state.byokPresets.find((p) => p.id === presetId) ?? state.byokPresets[0];
+  const models: ByokModelCatalogItem[] = (preset?.suggestedModels ?? []).map((id) => ({
+    id,
+    name: id,
+    providerId: preset?.providerId ?? presetId,
+    source: "preset",
+    recommended: true,
+  }));
+  return {
+    presetId,
+    providerId: preset?.providerId ?? presetId,
+    source: "preset",
+    models,
+    fetchedAt: "",
+  };
+}
+
+function syncByokFeedbackVisibility(): void {
+  const hasTest = dom.byokTestStatus.textContent?.trim().length ?? 0;
+  const hasWarn = dom.byokModelsWarning.textContent?.trim().length ?? 0;
+  dom.byokFeedbackLine.classList.toggle("hidden", hasTest === 0 && hasWarn === 0);
+}
+
+function syncByokSelectedSummary(presetId: ByokPresetId): void {
+  const selectedId = dom.inpByokModel.value.trim();
+  const catalog = state.byokModelsByPreset.get(presetId) ?? getFallbackCatalogForPreset(presetId);
+  const found = catalog.models.find((m) => m.id === selectedId);
+  dom.byokSelectedModelName.textContent = found?.name ?? (selectedId || "未选择");
+  dom.byokSelectedModelId.textContent =
+    selectedId && found && found.name !== selectedId ? selectedId : selectedId ? "" : "";
+  if (selectedId && (!found || found.name !== selectedId)) {
+    dom.byokSelectedModelId.textContent = selectedId;
+  }
+}
+
+function renderByokModelPicker(presetId: ByokPresetId): void {
+  const catalog = state.byokModelsByPreset.get(presetId) ?? getFallbackCatalogForPreset(presetId);
+  const loading = state.byokModelsLoadingPreset === presetId;
+  const selectedId = dom.inpByokModel.value.trim();
+  const query = state.byokModelSearch.trim();
+  const qLower = query.toLowerCase();
+
+  if (loading) {
+    dom.byokModelsSource.textContent = "正在拉取模型…";
+    dom.byokModelsSource.classList.remove("saved");
+  } else if (catalog.source === "live") {
+    dom.byokModelsSource.textContent = `在线同步 · ${catalog.models.length} 个模型`;
+    dom.byokModelsSource.classList.add("saved");
+  } else if (catalog.source === "builtin") {
+    dom.byokModelsSource.textContent = `内置目录 · ${catalog.models.length} 个模型`;
+    dom.byokModelsSource.classList.remove("saved");
+  } else {
+    dom.byokModelsSource.textContent = `预设推荐 · ${catalog.models.length} 个`;
+    dom.byokModelsSource.classList.remove("saved");
+  }
+  dom.btnByokRefreshModels.disabled = loading;
+  dom.byokModelsWarning.textContent = catalog.warning ?? "";
+  syncByokFeedbackVisibility();
+  syncByokSelectedSummary(presetId);
+
+  const listItems: ByokModelCatalogItem[] = [...catalog.models];
+  if (selectedId && !listItems.some((m) => m.id === selectedId)) {
+    listItems.unshift({
+      id: selectedId,
+      name: selectedId,
+      providerId: catalog.providerId,
+      source: "preset",
+    });
+  }
+
+  const filtered = qLower
+    ? listItems.filter(
+        (m) => m.id.toLowerCase().includes(qLower) || m.name.toLowerCase().includes(qLower),
+      )
+    : listItems;
+
+  dom.byokModelList.innerHTML = "";
+  const capped = filtered.slice(0, 150);
+
+  for (const model of capped) {
+    const isSelected = model.id === selectedId;
+    const isCustomPinned = !catalog.models.some((m) => m.id === model.id);
+    const row = document.createElement("button");
+    row.type = "button";
+    row.role = "option";
+    row.className = "byok-model-row";
+    row.classList.toggle("selected", isSelected);
+    row.setAttribute("aria-selected", String(isSelected));
+    row.dataset.modelId = model.id;
+
+    const main = document.createElement("div");
+    main.className = "byok-model-row-main";
+    const top = document.createElement("div");
+    top.className = "byok-model-row-top";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "byok-model-row-name";
+    nameSpan.textContent = model.name;
+    top.appendChild(nameSpan);
+    if (model.recommended) {
+      const rec = document.createElement("span");
+      rec.className = "byok-model-pill rec";
+      rec.textContent = "推荐";
+      top.appendChild(rec);
+    } else if (isCustomPinned) {
+      const cust = document.createElement("span");
+      cust.className = "byok-model-pill custom";
+      cust.textContent = "自定义";
+      top.appendChild(cust);
+    }
+    main.appendChild(top);
+    if (model.name !== model.id) {
+      const idSpan = document.createElement("span");
+      idSpan.className = "byok-model-row-id";
+      idSpan.textContent = model.id;
+      main.appendChild(idSpan);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "byok-model-row-meta";
+    const ctx = formatContextBadge(model.contextWindow);
+    if (ctx) {
+      const p = document.createElement("span");
+      p.className = "byok-model-pill";
+      p.textContent = ctx;
+      meta.appendChild(p);
+    }
+    if (model.reasoning) {
+      const p = document.createElement("span");
+      p.className = "byok-model-pill";
+      p.textContent = "思考";
+      meta.appendChild(p);
+    }
+    if (model.supportsImages) {
+      const p = document.createElement("span");
+      p.className = "byok-model-pill";
+      p.textContent = "视觉";
+      meta.appendChild(p);
+    }
+    const check = document.createElement("span");
+    check.className = "byok-model-check";
+    check.textContent = isSelected ? "✓" : "";
+    meta.appendChild(check);
+
+    row.append(main, meta);
+    row.addEventListener("click", () => {
+      dom.inpByokModel.value = model.id;
+      dom.byokTestStatus.textContent = "";
+      renderByokModelPicker(presetId);
+    });
+    dom.byokModelList.appendChild(row);
+  }
+
+  // Allow 1-click custom model ID entry whenever user's search query isn't an exact match
+  if (query && !listItems.some((m) => m.id.toLowerCase() === qLower)) {
+    const customRow = document.createElement("button");
+    customRow.type = "button";
+    customRow.className = "byok-model-row custom-entry";
+    const main = document.createElement("div");
+    main.className = "byok-model-row-main";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "byok-model-row-name";
+    nameSpan.textContent = `使用自定义模型 ID：「${query}」`;
+    const idSpan = document.createElement("span");
+    idSpan.className = "byok-model-row-id";
+    idSpan.textContent = "列表未收录的预览版或私有中转模型也可直接使用";
+    main.append(nameSpan, idSpan);
+    customRow.appendChild(main);
+    customRow.addEventListener("click", () => {
+      dom.inpByokModel.value = query;
+      state.byokModelSearch = "";
+      dom.inpByokModelSearch.value = "";
+      dom.byokTestStatus.textContent = "";
+      renderByokModelPicker(presetId);
+    });
+    dom.byokModelList.appendChild(customRow);
+  } else if (capped.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "byok-model-empty";
+    empty.textContent = loading ? "正在从服务商拉取模型列表…" : "暂无匹配模型";
+    dom.byokModelList.appendChild(empty);
+  } else if (filtered.length > capped.length) {
+    const more = document.createElement("div");
+    more.className = "byok-model-empty";
+    more.textContent = `仅展示前 ${capped.length} 个（共 ${filtered.length} 个），请输入关键词快速筛选`;
+    dom.byokModelList.appendChild(more);
+  }
+}
+
+async function loadByokModelsForPreset(
+  presetId: ByokPresetId,
+  opts?: { forceRefresh?: boolean; silent?: boolean },
+): Promise<ByokModelDiscoveryResult | null> {
+  if (typeof desktop.listByokModels !== "function") {
+    return null;
+  }
+  const preset = state.byokPresets.find((p) => p.id === presetId);
+  const isCustom = presetId === "custom-openai";
+  const seq = ++state.byokModelLoadSeq;
+  if (!opts?.silent) {
+    state.byokModelsLoadingPreset = presetId;
+    if (dom.selByokPreset.value === presetId) {
+      renderByokModelPicker(presetId);
+    }
+  }
+  try {
+    const res = await desktop.listByokModels({
+      presetId,
+      ...(preset ? { providerId: preset.providerId } : {}),
+      ...(isCustom && dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
+      ...(isCustom && dom.selByokProtocol.value
+        ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol }
+        : preset?.defaultApiProtocol
+          ? { apiProtocol: preset.defaultApiProtocol }
+          : {}),
+      ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+    });
+    state.byokModelsByPreset.set(presetId, res);
+    if (seq === state.byokModelLoadSeq && state.byokModelsLoadingPreset === presetId) {
+      state.byokModelsLoadingPreset = null;
+    }
+    if (dom.aiSettingsModal.classList.contains("open") && dom.selByokPreset.value === presetId) {
+      renderByokModelPicker(presetId);
+    }
+    if (state.modelSwitcherOpen) {
+      renderModelSwitcherList();
+    }
+    updateAiFooterChrome();
+    return res;
+  } catch {
+    if (seq === state.byokModelLoadSeq && state.byokModelsLoadingPreset === presetId) {
+      state.byokModelsLoadingPreset = null;
+    }
+    if (dom.aiSettingsModal.classList.contains("open") && dom.selByokPreset.value === presetId) {
+      renderByokModelPicker(presetId);
+    }
+    return null;
+  }
+}
 
 function renderByokProviderCards(selectedId: ByokPresetId): void {
   dom.byokProviderGrid.innerHTML = "";
@@ -4644,16 +4939,12 @@ function renderByokProviderCards(selectedId: ByokPresetId): void {
       if (dom.selByokPreset.value === preset.id) return;
       dom.selByokPreset.value = preset.id;
       dom.byokTestStatus.textContent = "";
+      state.byokModelSearch = "";
+      dom.inpByokModelSearch.value = "";
       renderByokPresetFields(preset.id, false);
+      void loadByokModelsForPreset(preset.id, { forceRefresh: false });
     });
     dom.byokProviderGrid.appendChild(card);
-  }
-}
-
-function syncByokModelChipHighlight(): void {
-  const cur = dom.inpByokModel.value.trim();
-  for (const chip of dom.byokModelChips.querySelectorAll<HTMLButtonElement>(".model-chip")) {
-    chip.classList.toggle("active", chip.textContent === cur);
   }
 }
 
@@ -4661,38 +4952,35 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
   const preset = state.byokPresets.find((p) => p.id === presetId) ?? state.byokPresets[0];
   if (!preset) return;
   if (!keepExistingValues) {
-    dom.inpByokModel.value = preset.defaultModelId;
-    dom.inpByokBaseUrl.value = "";
-    dom.selByokProtocol.value = "";
+    dom.inpByokModel.value =
+      state.aiSettings.byok.presetId === preset.id && state.aiSettings.byok.modelId
+        ? state.aiSettings.byok.modelId
+        : preset.defaultModelId;
+    dom.inpByokBaseUrl.value =
+      preset.id === "custom-openai" && state.aiSettings.byok.presetId === "custom-openai"
+        ? state.aiSettings.byok.baseUrl ?? ""
+        : "";
+    dom.selByokProtocol.value =
+      preset.id === "custom-openai" && state.aiSettings.byok.presetId === "custom-openai"
+        ? state.aiSettings.byok.apiProtocol ?? ""
+        : "";
   }
   const isCustom = preset.id === "custom-openai";
   dom.byokCustomEndpointBox.classList.toggle("hidden", !isCustom);
   dom.inpByokBaseUrl.placeholder = preset.defaultBaseUrl || "https://your-endpoint.example/v1";
 
   renderByokProviderCards(preset.id);
-
-  dom.byokModelChips.innerHTML = "";
-  for (const model of preset.suggestedModels) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "model-chip";
-    chip.textContent = model;
-    chip.addEventListener("click", () => {
-      dom.inpByokModel.value = model;
-      syncByokModelChipHighlight();
-    });
-    dom.byokModelChips.appendChild(chip);
-  }
-  syncByokModelChipHighlight();
+  renderByokModelPicker(preset.id);
 
   const hasKey = state.configuredProviders.includes(preset.providerId);
   dom.byokSecretSectionTitle.textContent = `2. ${preset.displayName} API Key`;
   dom.byokKeyBadge.textContent = hasKey ? "已加密保存" : "未保存";
   dom.byokKeyBadge.classList.toggle("saved", hasKey);
   dom.btnByokDeleteKey.classList.toggle("hidden", !hasKey);
+  dom.btnByokSaveFetch.classList.toggle("hidden", dom.inpByokSecret.value.trim().length === 0);
   dom.inpByokSecret.placeholder = hasKey
-    ? "已保存（如需更换，直接粘贴新 Key 后点保存即可覆盖）"
-    : `粘贴 ${preset.displayName} API Key，点下方保存即可自动加密存入…`;
+    ? "已保存（如需更换，粘贴新 Key 后点右侧「保存并拉取模型」覆盖）"
+    : `粘贴 ${preset.displayName} API Key，点右侧保存并自动拉取全部模型…`;
   dom.byokKeyGuide.textContent = BYOK_KEY_GUIDES[preset.id] ?? "";
   updateSettingsFooterButton();
   updateSettingsNavBadges();
@@ -4704,9 +4992,238 @@ async function persistPendingByokSecretIfPresent(providerId: string): Promise<bo
   const res = await desktop.setProviderSecret({ providerId, secret: pendingSecret });
   state.configuredProviders = res.configuredProviders;
   dom.inpByokSecret.value = "";
+  dom.btnByokSaveFetch.classList.add("hidden");
   renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
   updateAiFooterChrome();
   return true;
+}
+
+function closeModelSwitcher(): void {
+  if (!state.modelSwitcherOpen) return;
+  state.modelSwitcherOpen = false;
+  dom.modelSwitcherPopover.classList.add("hidden");
+  dom.btnComposerAi.classList.remove("open");
+}
+
+function openModelSwitcher(): void {
+  state.modelSwitcherOpen = true;
+  state.modelSwitcherSearch = "";
+  dom.inpSwitcherSearch.value = "";
+  dom.modelSwitcherPopover.classList.remove("hidden");
+  dom.btnComposerAi.classList.add("open");
+  renderModelSwitcherList();
+  dom.inpSwitcherSearch.focus();
+  // Background-refresh configured provider catalogs & Codex if needed
+  if (!state.codexStatus && state.aiSettings.codex.enabled) {
+    void desktop.probeCodexStatus().then((st) => {
+      state.codexStatus = st;
+      if (state.modelSwitcherOpen) renderModelSwitcherList();
+      updateAiFooterChrome();
+    }).catch(() => {});
+  }
+  for (const preset of state.byokPresets) {
+    if (state.configuredProviders.includes(preset.providerId) && !state.byokModelsByPreset.has(preset.id)) {
+      void loadByokModelsForPreset(preset.id, { forceRefresh: false, silent: true });
+    }
+  }
+}
+
+async function quickSwitchCodexModel(modelId: string, label: string): Promise<void> {
+  const nextSettings: AiSettings = {
+    ...state.aiSettings,
+    activeEngine: "codex-cli",
+    codex: {
+      ...state.aiSettings.codex,
+      enabled: true,
+      modelId,
+    },
+  };
+  closeModelSwitcher();
+  try {
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    updateAiFooterChrome();
+    showToast(`已切换至 本机 Codex · ${label}`);
+  } catch (err) {
+    showToast(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function quickSwitchByokModel(
+  preset: ByokPresetDefinition,
+  model: ByokModelCatalogItem,
+): Promise<void> {
+  const keepCustom =
+    preset.id === "custom-openai" && state.aiSettings.byok.presetId === "custom-openai";
+  const nextSettings: AiSettings = {
+    ...state.aiSettings,
+    activeEngine: "pi-byok",
+    byok: {
+      presetId: preset.id,
+      providerId: preset.providerId,
+      modelId: model.id,
+      ...(keepCustom && state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
+      apiProtocol:
+        (keepCustom ? state.aiSettings.byok.apiProtocol : undefined) ?? preset.defaultApiProtocol,
+    },
+  };
+  closeModelSwitcher();
+  try {
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    updateAiFooterChrome();
+    showToast(`已切换至 ${preset.displayName} · ${model.name}`);
+  } catch (err) {
+    showToast(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function renderModelSwitcherList(): void {
+  const q = state.modelSwitcherSearch.trim().toLowerCase();
+  dom.modelSwitcherList.innerHTML = "";
+  let totalShown = 0;
+
+  // 1. Local Codex group (when enabled or already detected & signed in)
+  const showCodex =
+    state.aiSettings.codex.enabled ||
+    Boolean(state.codexStatus?.found && state.codexStatus.compatible && state.codexStatus.signedIn);
+  if (showCodex) {
+    const codexModels = [...(state.codexStatus?.models ?? [])];
+    const currentCodexId = state.aiSettings.codex.modelId ?? "";
+    if (currentCodexId && !codexModels.some((m) => m.id === currentCodexId)) {
+      codexModels.unshift({ id: currentCodexId, displayName: currentCodexId, reasoningEfforts: [] });
+    }
+    if (codexModels.length === 0) {
+      codexModels.push({ id: "gpt-6.2-sol", displayName: "默认模型", reasoningEfforts: [] });
+    }
+    const matchingCodex = q
+      ? codexModels.filter(
+          (m) =>
+            m.id.toLowerCase().includes(q) ||
+            m.displayName.toLowerCase().includes(q) ||
+            "codex".includes(q),
+        )
+      : codexModels;
+    if (matchingCodex.length > 0) {
+      const head = document.createElement("div");
+      head.className = "model-switcher-group-title";
+      head.textContent = "本机 Codex（免 Key）";
+      dom.modelSwitcherList.appendChild(head);
+      for (const m of matchingCodex.slice(0, 12)) {
+        const active =
+          state.aiSettings.activeEngine === "codex-cli" &&
+          state.aiSettings.codex.enabled &&
+          (state.aiSettings.codex.modelId === m.id || (!state.aiSettings.codex.modelId && m === matchingCodex[0]));
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.role = "menuitemradio";
+        btn.className = "model-switcher-item";
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", String(active));
+        const main = document.createElement("div");
+        main.className = "model-switcher-item-main";
+        const nameEl = document.createElement("span");
+        nameEl.className = "model-switcher-item-name";
+        nameEl.textContent = m.displayName;
+        main.appendChild(nameEl);
+        if (m.displayName !== m.id) {
+          const idEl = document.createElement("span");
+          idEl.className = "model-switcher-item-id";
+          idEl.textContent = m.id;
+          main.appendChild(idEl);
+        }
+        btn.appendChild(main);
+        if (active) {
+          const chk = document.createElement("span");
+          chk.className = "model-switcher-check";
+          chk.textContent = "✓";
+          btn.appendChild(chk);
+        }
+        btn.addEventListener("click", () => void quickSwitchCodexModel(m.id, m.displayName));
+        dom.modelSwitcherList.appendChild(btn);
+        totalShown++;
+      }
+    }
+  }
+
+  // 2. Every configured BYOK provider (active provider pinned first)
+  const configuredPresets = state.byokPresets
+    .filter((p) => state.configuredProviders.includes(p.providerId))
+    .sort((a, b) =>
+      a.id === state.aiSettings.byok.presetId ? -1 : b.id === state.aiSettings.byok.presetId ? 1 : 0,
+    );
+
+  for (const preset of configuredPresets) {
+    const catalog = state.byokModelsByPreset.get(preset.id) ?? getFallbackCatalogForPreset(preset.id);
+    const items = [...catalog.models];
+    if (
+      state.aiSettings.byok.presetId === preset.id &&
+      state.aiSettings.byok.modelId &&
+      !items.some((m) => m.id === state.aiSettings.byok.modelId)
+    ) {
+      items.unshift({
+        id: state.aiSettings.byok.modelId,
+        name: state.aiSettings.byok.modelId,
+        providerId: preset.providerId,
+        source: "preset",
+      });
+    }
+    const matching = q
+      ? items.filter(
+          (m) =>
+            m.id.toLowerCase().includes(q) ||
+            m.name.toLowerCase().includes(q) ||
+            preset.displayName.toLowerCase().includes(q),
+        )
+      : items;
+    if (matching.length === 0) continue;
+
+    const head = document.createElement("div");
+    head.className = "model-switcher-group-title";
+    const srcLabel = catalog.source === "live" ? "在线" : catalog.source === "builtin" ? "目录" : "推荐";
+    head.innerHTML = `<span>${preset.displayName}</span><span>${srcLabel} · ${matching.length}</span>`;
+    dom.modelSwitcherList.appendChild(head);
+
+    for (const m of matching.slice(0, 30)) {
+      const active =
+        state.aiSettings.activeEngine === "pi-byok" &&
+        state.aiSettings.byok.presetId === preset.id &&
+        state.aiSettings.byok.modelId === m.id;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "menuitemradio";
+      btn.className = "model-switcher-item";
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+      const main = document.createElement("div");
+      main.className = "model-switcher-item-main";
+      const nameEl = document.createElement("span");
+      nameEl.className = "model-switcher-item-name";
+      nameEl.textContent = m.name;
+      main.appendChild(nameEl);
+      if (m.name !== m.id) {
+        const idEl = document.createElement("span");
+        idEl.className = "model-switcher-item-id";
+        idEl.textContent = m.id;
+        main.appendChild(idEl);
+      }
+      btn.appendChild(main);
+      if (active) {
+        const chk = document.createElement("span");
+        chk.className = "model-switcher-check";
+        chk.textContent = "✓";
+        btn.appendChild(chk);
+      }
+      btn.addEventListener("click", () => void quickSwitchByokModel(preset, m));
+      dom.modelSwitcherList.appendChild(btn);
+      totalShown++;
+    }
+  }
+
+  if (totalShown === 0) {
+    const empty = document.createElement("div");
+    empty.className = "model-switcher-empty";
+    empty.textContent = q ? "未找到匹配的模型" : "尚未配置可用模型，点击右上角「设置」添加";
+    dom.modelSwitcherList.appendChild(empty);
+  }
 }
 
 function renderCodexStatusBox(initial?: { modelId: string; allowedMcpServers: readonly string[] }): void {
@@ -4816,6 +5333,8 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   dom.selByokProtocol.value = state.aiSettings.byok.apiProtocol ?? "";
   dom.inpByokSecret.value = "";
   dom.byokTestStatus.textContent = "";
+  state.byokModelSearch = "";
+  dom.inpByokModelSearch.value = "";
   renderByokPresetFields(state.aiSettings.byok.presetId, true);
 
   dom.chkCodexEnabled.checked = state.aiSettings.codex.enabled;
@@ -4832,9 +5351,16 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   dom.selCodexNetwork.value = projectPermissions?.shellNetworkMode ?? "disabled";
   dom.selCodexNetwork.disabled = projectId === null;
 
-  setAiModalTab(preferredTab ?? (state.aiSettings.codex.enabled ? "codex-cli" : state.aiSettings.activeEngine));
+  const defaultTab: SettingsModalTab =
+    state.aiSettings.activeEngine === "pi-byok" &&
+    state.configuredProviders.includes(state.aiSettings.byok.providerId)
+      ? "pi-byok"
+      : state.aiSettings.codex.enabled
+        ? "codex-cli"
+        : state.aiSettings.activeEngine;
   dom.aiSettingsModal.classList.add("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "false");
+  setAiModalTab(preferredTab ?? defaultTab);
   renderCodexStatusBox({
     modelId: state.aiSettings.codex.modelId ?? "",
     allowedMcpServers: projectPermissions?.allowedMcpServers ?? [],
@@ -4942,7 +5468,50 @@ function wireEvents(): void {
   dom.btnRailHub.addEventListener("click", () => openProjectsHub());
   dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
   dom.btnRailAiSettings.addEventListener("click", () => void openAiSettingsModal());
-  dom.btnComposerAi.addEventListener("click", () => void openAiSettingsModal());
+  dom.btnComposerAi.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (!isAiReady()) {
+      void openAiSettingsModal();
+      return;
+    }
+    if (state.modelSwitcherOpen) closeModelSwitcher();
+    else openModelSwitcher();
+  });
+  dom.btnSwitcherOpenSettings.addEventListener("click", () => {
+    closeModelSwitcher();
+    void openAiSettingsModal(state.aiSettings.activeEngine === "pi-byok" ? "pi-byok" : "codex-cli");
+  });
+  dom.btnSwitcherRefresh.addEventListener("click", () => {
+    for (const preset of state.byokPresets) {
+      if (state.configuredProviders.includes(preset.providerId)) {
+        void loadByokModelsForPreset(preset.id, { forceRefresh: true, silent: true });
+      }
+    }
+    if (state.aiSettings.codex.enabled) {
+      void desktop.probeCodexStatus({ forceRefresh: true }).then((st) => {
+        state.codexStatus = st;
+        if (state.modelSwitcherOpen) renderModelSwitcherList();
+        updateAiFooterChrome();
+      }).catch(() => {});
+    }
+    showToast("正在刷新在线模型列表…");
+  });
+  dom.inpSwitcherSearch.addEventListener("input", () => {
+    state.modelSwitcherSearch = dom.inpSwitcherSearch.value;
+    renderModelSwitcherList();
+  });
+  document.addEventListener("click", (ev) => {
+    if (!state.modelSwitcherOpen) return;
+    const target = ev.target as Node | null;
+    if (target && !dom.modelSwitcherPopover.contains(target) && !dom.btnComposerAi.contains(target)) {
+      closeModelSwitcher();
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.modelSwitcherOpen) {
+      closeModelSwitcher();
+    }
+  });
 
   const openPickerFlow = async () => {
     const picked = await desktop.pickProjectDirectory();
@@ -5187,16 +5756,61 @@ function wireEvents(): void {
   }
   dom.selByokPreset.addEventListener("change", () => {
     dom.byokTestStatus.textContent = "";
-    renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, false);
+    state.byokModelSearch = "";
+    dom.inpByokModelSearch.value = "";
+    const presetId = dom.selByokPreset.value as ByokPresetId;
+    renderByokPresetFields(presetId, false);
+    void loadByokModelsForPreset(presetId, { forceRefresh: false });
   });
-  dom.inpByokModel.addEventListener("input", () => syncByokModelChipHighlight());
+  dom.inpByokModelSearch.addEventListener("input", () => {
+    state.byokModelSearch = dom.inpByokModelSearch.value;
+    renderByokModelPicker(dom.selByokPreset.value as ByokPresetId);
+  });
+  dom.inpByokSecret.addEventListener("input", () => {
+    dom.btnByokSaveFetch.classList.toggle("hidden", dom.inpByokSecret.value.trim().length === 0);
+  });
+  dom.btnByokSaveFetch.addEventListener("click", async () => {
+    const presetId = dom.selByokPreset.value as ByokPresetId;
+    const preset = state.byokPresets.find((p) => p.id === presetId);
+    const providerId = preset?.providerId ?? presetId;
+    try {
+      const saved = await persistPendingByokSecretIfPresent(providerId);
+      if (saved) {
+        showToast(`已加密保存 ${preset?.displayName ?? providerId} API Key，正在拉取可用模型…`);
+      }
+      const res = await loadByokModelsForPreset(presetId, { forceRefresh: true });
+      if (res && res.source === "live") {
+        showToast(`已在线拉取 ${res.models.length} 个可用模型`);
+      }
+    } catch (err) {
+      showToast(`保存 Key 失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+  dom.btnByokRefreshModels.addEventListener("click", async () => {
+    const presetId = dom.selByokPreset.value as ByokPresetId;
+    const preset = state.byokPresets.find((p) => p.id === presetId);
+    const providerId = preset?.providerId ?? presetId;
+    try {
+      await persistPendingByokSecretIfPresent(providerId);
+      const res = await loadByokModelsForPreset(presetId, { forceRefresh: true });
+      if (res?.source === "live") {
+        showToast(`已同步 ${res.models.length} 个在线模型`);
+      } else if (res?.warning) {
+        showToast(res.warning, 3600);
+      }
+    } catch (err) {
+      showToast(`刷新模型列表失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
   dom.btnByokDeleteKey.addEventListener("click", async () => {
     const preset = state.byokPresets.find((p) => p.id === dom.selByokPreset.value);
     const providerId = preset?.providerId ?? dom.selByokPreset.value;
     try {
       const res = await desktop.deleteProviderSecret({ providerId });
       state.configuredProviders = res.configuredProviders;
+      state.byokModelsByPreset.delete(dom.selByokPreset.value as ByokPresetId);
       renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
+      void loadByokModelsForPreset(dom.selByokPreset.value as ByokPresetId, { forceRefresh: true });
       updateAiFooterChrome();
       showToast(`已清除 ${providerId} API Key`);
     } catch (err) {
@@ -5209,12 +5823,16 @@ function wireEvents(): void {
     const providerId = preset?.providerId ?? presetId;
     const isCustom = presetId === "custom-openai";
     dom.byokTestStatus.textContent = "正在保存 Key 并测试连接…";
+    syncByokFeedbackVisibility();
     try {
-      await persistPendingByokSecretIfPresent(providerId);
+      const savedKey = await persistPendingByokSecretIfPresent(providerId);
+      if (savedKey) {
+        void loadByokModelsForPreset(presetId, { forceRefresh: true });
+      }
       const res = await desktop.testByokConnection({
         presetId,
         providerId,
-        modelId: dom.inpByokModel.value.trim() || preset?.defaultModelId || "gpt-4.1",
+        modelId: dom.inpByokModel.value.trim() || preset?.defaultModelId || "gpt-6.1-sol",
         ...(isCustom && dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
         ...(isCustom && dom.selByokProtocol.value
           ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol }
@@ -5225,8 +5843,10 @@ function wireEvents(): void {
       dom.byokTestStatus.textContent = res.ok
         ? `连接成功（${res.latencyMs}ms）`
         : `连接失败：${res.errorMessage ?? "请检查 API Key 或网络"}`;
+      syncByokFeedbackVisibility();
     } catch (err) {
       dom.byokTestStatus.textContent = `测试异常：${err instanceof Error ? err.message : String(err)}`;
+      syncByokFeedbackVisibility();
     }
   });
   dom.selCodexModel.addEventListener("change", () => { state.codexModelEdited = true; });

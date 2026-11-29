@@ -9,6 +9,7 @@ import {
   codexProjectPoolKey,
   PiCodingSession,
   StreamingSecretRedactor,
+  discoverByokModels,
   generateImageWithCodex,
   probeCodexStatus,
   redactSecrets,
@@ -16,6 +17,7 @@ import {
   resolveByokEndpointConfig,
   testByokConnection,
   type ByokConnectionTestResult,
+  type ByokModelDiscoveryResult,
   type ByokPresetDefinition,
   type CandidatePlaytestToolOutput,
   type GodotControlledToolsCallbacks,
@@ -104,6 +106,10 @@ export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
   private cachedCodexStatus: CodexDiscoveryStatus | null = null;
+  private readonly byokModelsCache = new Map<
+    string,
+    { expiresAt: number; result: ByokModelDiscoveryResult }
+  >();
   private settingsWrites: Promise<void> = Promise.resolve();
   private readonly pinnedTurnSettings = new Map<string, { projectKey: string; settings: AiSettings }>();
   private readonly codexAttempts = new Map<string, { session: CodexCodingSession; turnToken?: string }>();
@@ -146,6 +152,76 @@ export class DesktopAiRuntime {
 
   getByokPresets(): readonly ByokPresetDefinition[] {
     return BYOK_PRESETS;
+  }
+
+  invalidateByokModelCache(providerId?: string): void {
+    if (!providerId) {
+      this.byokModelsCache.clear();
+      return;
+    }
+    for (const key of this.byokModelsCache.keys()) {
+      if (key.startsWith(`${providerId}:`)) {
+        this.byokModelsCache.delete(key);
+      }
+    }
+  }
+
+  async listByokModels(overrides?: {
+    presetId?: ByokPresetId;
+    providerId?: string;
+    baseUrl?: string;
+    apiProtocol?: ByokApiProtocol;
+    forceRefresh?: boolean;
+  }): Promise<ByokModelDiscoveryResult> {
+    const settings = await this.getSettings();
+    const requestedPresetId = overrides?.presetId ?? settings.byok.presetId;
+    const samePresetAsSaved = requestedPresetId === settings.byok.presetId;
+    const effectiveBaseUrl =
+      overrides?.baseUrl !== undefined
+        ? overrides.baseUrl
+        : samePresetAsSaved
+          ? settings.byok.baseUrl
+          : undefined;
+    const effectiveProtocol =
+      overrides?.apiProtocol !== undefined
+        ? overrides.apiProtocol
+        : samePresetAsSaved
+          ? settings.byok.apiProtocol
+          : undefined;
+    const effective = resolveByokEndpointConfig({
+      presetId: requestedPresetId,
+      ...(overrides?.providerId ? { providerId: overrides.providerId } : {}),
+      ...(effectiveBaseUrl !== undefined ? { baseUrl: effectiveBaseUrl } : {}),
+      ...(effectiveProtocol !== undefined ? { apiProtocol: effectiveProtocol } : {}),
+    });
+
+    const apiKey = (await this.secretStore.getSecret(effective.providerId)) ?? "";
+    const cacheKey = `${effective.providerId}:${effective.presetId}:${effective.baseUrl ?? ""}:${effective.apiProtocol}:${apiKey ? "key" : "nokey"}`;
+    const cached = this.byokModelsCache.get(cacheKey);
+    if (!overrides?.forceRefresh && cached && Date.now() < cached.expiresAt) {
+      return cached.result;
+    }
+
+    const secrets = await this.collectAllStoredSecrets(apiKey);
+    const raw = await discoverByokModels({
+      presetId: effective.presetId,
+      providerId: effective.providerId,
+      ...(effective.baseUrl ? { baseUrl: effective.baseUrl } : {}),
+      apiProtocol: effective.apiProtocol,
+      ...(apiKey ? { apiKey } : {}),
+    });
+    const result: ByokModelDiscoveryResult = {
+      ...raw,
+      ...(raw.warning ? { warning: redactSecrets(raw.warning, secrets) } : {}),
+      ...(raw.errorMessage ? { errorMessage: redactSecrets(raw.errorMessage, secrets) } : {}),
+    };
+    if (!result.errorMessage) {
+      this.byokModelsCache.set(cacheKey, {
+        expiresAt: Date.now() + 5 * 60_000,
+        result,
+      });
+    }
+    return result;
   }
 
   private normalizeSettings(parsed: AiSettings): AiSettings {

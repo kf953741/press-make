@@ -86,6 +86,7 @@ export const IPC_CHANNELS = {
   getAiSettings: "pressmake:getAiSettings",
   saveAiSettings: "pressmake:saveAiSettings",
   getByokPresets: "pressmake:getByokPresets",
+  listByokModels: "pressmake:listByokModels",
   testByokConnection: "pressmake:testByokConnection",
   probeCodexStatus: "pressmake:probeCodexStatus",
   pickProjectDirectory: "pressmake:dialog:pickProjectDirectory",

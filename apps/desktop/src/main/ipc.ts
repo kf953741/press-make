@@ -76,6 +76,16 @@ const TestByokRequestSchema = z
   })
   .strict()
   .optional();
+const ListByokModelsRequestSchema = z
+  .object({
+    presetId: ByokPresetIdSchema.optional(),
+    providerId: z.string().min(1).max(64).optional(),
+    baseUrl: z.string().trim().max(512).optional(),
+    apiProtocol: ByokApiProtocolSchema.optional(),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
 const ProbeCodexRequestSchema = z
   .object({
     binaryPath: z.string().trim().max(1024).optional(),
@@ -1006,12 +1016,14 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.setProviderSecret, async (_ev, rawReq) => {
     const req = SetProviderSecretRequestSchema.parse(rawReq);
     await params.secretStore.setSecret(req.providerId, req.secret);
+    params.aiRuntime?.invalidateByokModelCache(req.providerId);
     return { configuredProviders: await params.secretStore.listConfiguredProviders() };
   });
 
   handle(IPC_CHANNELS.deleteProviderSecret, async (_ev, rawReq) => {
     const req = DeleteProviderSecretRequestSchema.parse(rawReq);
     await params.secretStore.deleteSecret(req.providerId);
+    params.aiRuntime?.invalidateByokModelCache(req.providerId);
     return { configuredProviders: await params.secretStore.listConfiguredProviders() };
   });
 
@@ -1028,6 +1040,21 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.getByokPresets, () => {
     if (!params.aiRuntime) return [];
     return params.aiRuntime.getByokPresets();
+  });
+
+  handle(IPC_CHANNELS.listByokModels, (_ev, rawReq) => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    const parsed = ListByokModelsRequestSchema.parse(rawReq);
+    const opts = parsed
+      ? {
+          ...(parsed.presetId !== undefined ? { presetId: parsed.presetId } : {}),
+          ...(parsed.providerId !== undefined ? { providerId: parsed.providerId } : {}),
+          ...(parsed.baseUrl !== undefined ? { baseUrl: parsed.baseUrl } : {}),
+          ...(parsed.apiProtocol !== undefined ? { apiProtocol: parsed.apiProtocol } : {}),
+          ...(parsed.forceRefresh !== undefined ? { forceRefresh: parsed.forceRefresh } : {}),
+        }
+      : undefined;
+    return params.aiRuntime.listByokModels(opts);
   });
 
   handle(IPC_CHANNELS.testByokConnection, (_ev, rawReq) => {

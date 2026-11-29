@@ -80,6 +80,28 @@ export interface ByokPresetDefinition {
   requiresBaseUrl: boolean;
 }
 
+export interface ByokModelCatalogItem {
+  id: string;
+  name: string;
+  providerId: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  supportsImages?: boolean;
+  source: "live" | "builtin" | "preset";
+  recommended?: boolean;
+}
+
+export interface ByokModelDiscoveryResult {
+  presetId: ByokPresetId;
+  providerId: string;
+  source: "live" | "builtin" | "preset";
+  models: ByokModelCatalogItem[];
+  fetchedAt: string;
+  warning?: string;
+  errorMessage?: string;
+}
+
 export interface ByokConnectionTestResult {
   ok: boolean;
   latencyMs: number;
@@ -575,6 +597,13 @@ export interface PressMakeDesktopBridge {
   getAiSettings(): Promise<AiSettings>;
   saveAiSettings(req: AiSettings): Promise<AiSettings>;
   getByokPresets(): Promise<ByokPresetDefinition[]>;
+  listByokModels(req?: {
+    presetId?: ByokPresetId;
+    providerId?: string;
+    baseUrl?: string;
+    apiProtocol?: ByokApiProtocol;
+    forceRefresh?: boolean;
+  }): Promise<ByokModelDiscoveryResult>;
   testByokConnection(req?: {
     presetId?: ByokPresetId;
     providerId?: string;

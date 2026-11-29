@@ -70,6 +70,7 @@ const api = {
   getAiSettings: () => ipcRenderer.invoke(IPC_CHANNELS.getAiSettings),
   saveAiSettings: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveAiSettings, req),
   getByokPresets: () => ipcRenderer.invoke(IPC_CHANNELS.getByokPresets),
+  listByokModels: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.listByokModels, req),
   testByokConnection: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.testByokConnection, req),
   probeCodexStatus: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.probeCodexStatus, req),
   pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),

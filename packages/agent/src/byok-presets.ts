@@ -26,8 +26,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "openai",
     displayName: "OpenAI",
     providerId: "openai",
-    defaultModelId: "gpt-4.1",
-    suggestedModels: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"],
+    defaultModelId: "gpt-6.1-sol",
+    suggestedModels: ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.5", "gpt-5.4-mini"],
     defaultBaseUrl: "https://api.openai.com/v1",
     defaultApiProtocol: "openai-responses",
     requiresBaseUrl: false,
@@ -36,8 +36,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "anthropic",
     displayName: "Anthropic (Claude)",
     providerId: "anthropic",
-    defaultModelId: "claude-sonnet-4-20250514",
-    suggestedModels: ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
+    defaultModelId: "claude-sonnet-5-5",
+    suggestedModels: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-4-6"],
     defaultBaseUrl: "https://api.anthropic.com",
     defaultApiProtocol: "anthropic-messages",
     requiresBaseUrl: false,
@@ -46,8 +46,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "google",
     displayName: "Google Gemini",
     providerId: "google",
-    defaultModelId: "gemini-2.5-flash",
-    suggestedModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    defaultModelId: "gemini-3.8-flash",
+    suggestedModels: ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-flash-latest"],
     defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     defaultApiProtocol: "google-generative-ai",
     requiresBaseUrl: false,
@@ -56,8 +56,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "deepseek",
     displayName: "DeepSeek",
     providerId: "deepseek",
-    defaultModelId: "deepseek-chat",
-    suggestedModels: ["deepseek-chat", "deepseek-reasoner"],
+    defaultModelId: "deepseek-flash",
+    suggestedModels: ["deepseek-flash", "deepseek-v4-pro"],
     defaultBaseUrl: "https://api.deepseek.com",
     defaultApiProtocol: "openai-completions",
     requiresBaseUrl: false,
@@ -66,8 +66,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "openrouter",
     displayName: "OpenRouter",
     providerId: "openrouter",
-    defaultModelId: "anthropic/claude-sonnet-4",
-    suggestedModels: ["anthropic/claude-sonnet-4", "openai/gpt-4.1", "google/gemini-2.5-pro"],
+    defaultModelId: "anthropic/claude-sonnet-5.5",
+    suggestedModels: ["anthropic/claude-sonnet-5.5", "google/gemini-3.8-flash", "openai/gpt-6.1-sol"],
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     defaultApiProtocol: "openai-completions",
     requiresBaseUrl: false,
@@ -77,7 +77,7 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     displayName: "自定义 OpenAI 兼容接口",
     providerId: "custom-openai",
     defaultModelId: "gpt-4o-mini",
-    suggestedModels: ["gpt-4o-mini", "deepseek-chat", "qwen-max"],
+    suggestedModels: ["gpt-4o-mini", "deepseek-flash", "qwen-max"],
     defaultBaseUrl: "",
     defaultApiProtocol: "openai-completions",
     requiresBaseUrl: true,
@@ -290,5 +290,423 @@ export async function testByokConnection(
     };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export interface ByokModelCatalogItem {
+  id: string;
+  name: string;
+  providerId: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  supportsImages?: boolean;
+  source: "live" | "builtin" | "preset";
+  recommended?: boolean;
+}
+
+export interface ByokModelDiscoveryResult {
+  presetId: ByokPresetId;
+  providerId: string;
+  source: "live" | "builtin" | "preset";
+  models: ByokModelCatalogItem[];
+  fetchedAt: string;
+  warning?: string;
+  errorMessage?: string;
+}
+
+export interface DiscoverByokModelsParams {
+  presetId?: ByokPresetId;
+  providerId?: string;
+  baseUrl?: string;
+  apiProtocol?: ByokApiProtocol;
+  apiKey?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+const MAX_DISCOVERY_PAGES = 10;
+const MAX_DISCOVERED_MODELS = 500;
+const NOT_CHAT_MODEL_RE =
+  /(?:^|[-/_.:])(?:embed|embedding|embeddings|aqa|imagen|veo|lyria|chirp|rerank|reranker|bge|tts|stt|asr|whisper|transcribe|transcription|moderation|omni-moderation|realtime|live-preview|native-audio|computer-use|dall-e|sora|babbage|davinci|audio-preview|search-preview|flux|sdxl|stable-diffusion)(?=$|[-/_.\d])|-image(?:-|$)/i;
+const NOT_CHAT_KIND_RE =
+  /^(?:embed|embedding|embeddings|rerank|reranker|tts|stt|asr|speech|transcription|moderation|image|video|audio)$/i;
+const CHAT_KIND_RE = /^(?:chat|llm|text|text-generation|completion|vlm|reasoning)$/i;
+
+let builtinPiModelsPromise: Promise<Map<string, Map<string, Model<Api>>>> | null = null;
+
+async function getBuiltinPiModelsByProvider(): Promise<Map<string, Map<string, Model<Api>>>> {
+  if (!builtinPiModelsPromise) {
+    builtinPiModelsPromise = ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      modelsStore: new InMemoryModelsStore(),
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    })
+      .then((runtime) => {
+        const grouped = new Map<string, Map<string, Model<Api>>>();
+        for (const m of runtime.getModels()) {
+          let byId = grouped.get(m.provider);
+          if (!byId) {
+            byId = new Map<string, Model<Api>>();
+            grouped.set(m.provider, byId);
+          }
+          byId.set(m.id, m);
+        }
+        return grouped;
+      })
+      .catch(() => new Map<string, Map<string, Model<Api>>>());
+  }
+  return builtinPiModelsPromise;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function safeTokenLimit(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 100_000_000
+    ? value
+    : undefined;
+}
+
+function parseVersionScore(id: string): [number, number] {
+  // Match patterns like gemini-3.8-flash, gpt-6.1-sol, claude-sonnet-5-5, claude-opus-4-8, gemini-4-argon
+  const dotted = id.match(/(?:^|[-/_])(\d{1,2})\.(\d{1,2})(?=$|[-/_a-z])/i);
+  if (dotted) return [Number(dotted[1]), Number(dotted[2])];
+  const dashed = id.match(/(?:sonnet|opus|haiku|fable|gemini|gpt|o|v|r|deepseek|qwen)-(\d{1,2})-(\d{1,2})(?=$|[-/_])/i);
+  if (dashed && Number(dashed[2]) < 20) return [Number(dashed[1]), Number(dashed[2])];
+  const single = id.match(/(?:gemini|gpt|sonnet|opus|haiku|fable|gemma|deepseek|o)-?(\d{1,2})(?=$|[-/_])/i);
+  if (single) return [Number(single[1]), 0];
+  return [0, 0];
+}
+
+function isDatedSnapshot(id: string): boolean {
+  return /-(?:20\d{2}-?\d{2}-?\d{2}|0\d{3}|\d{4})$/.test(id);
+}
+
+function sortByokModels(
+  items: ByokModelCatalogItem[],
+  preset: ByokPresetDefinition,
+): ByokModelCatalogItem[] {
+  const suggestedIdx = new Map<string, number>();
+  preset.suggestedModels.forEach((id, idx) => suggestedIdx.set(id, idx));
+
+  const enriched = items.map((item) => ({
+    ...item,
+    ...(suggestedIdx.has(item.id) ? { recommended: true } : {}),
+  }));
+
+  enriched.sort((a, b) => {
+    const sa = suggestedIdx.get(a.id);
+    const sb = suggestedIdx.get(b.id);
+    if (sa !== undefined && sb !== undefined) return sa - sb;
+    if (sa !== undefined) return -1;
+    if (sb !== undefined) return 1;
+
+    const [vaMaj, vaMin] = parseVersionScore(a.id);
+    const [vbMaj, vbMin] = parseVersionScore(b.id);
+    if (vaMaj !== vbMaj) return vbMaj - vaMaj;
+    if (vaMin !== vbMin) return vbMin - vaMin;
+
+    const da = isDatedSnapshot(a.id) ? 1 : 0;
+    const db = isDatedSnapshot(b.id) ? 1 : 0;
+    if (da !== db) return da - db;
+
+    const pa = /preview|exp|experimental/i.test(a.id) ? 1 : 0;
+    const pb = /preview|exp|experimental/i.test(b.id) ? 1 : 0;
+    if (pa !== pb) return pa - pb;
+
+    return a.id.localeCompare(b.id);
+  });
+
+  return enriched;
+}
+
+export async function listBuiltinByokModels(
+  presetId: ByokPresetId,
+): Promise<{ source: "builtin" | "preset"; models: ByokModelCatalogItem[] }> {
+  const preset = getByokPreset(presetId);
+  const grouped = await getBuiltinPiModelsByProvider();
+  const providerModels = grouped.get(preset.providerId);
+  if (providerModels && providerModels.size > 0) {
+    const items: ByokModelCatalogItem[] = [];
+    for (const m of providerModels.values()) {
+      if (NOT_CHAT_MODEL_RE.test(m.id)) continue;
+      items.push({
+        id: m.id,
+        name: m.name || m.id,
+        providerId: preset.providerId,
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+        reasoning: Boolean(m.reasoning),
+        supportsImages: Array.isArray(m.input) && m.input.includes("image"),
+        source: "builtin",
+      });
+    }
+    if (items.length > 0) {
+      return { source: "builtin", models: sortByokModels(items, preset) };
+    }
+  }
+  const fallback: ByokModelCatalogItem[] = preset.suggestedModels.map((id) => ({
+    id,
+    name: id,
+    providerId: preset.providerId,
+    source: "preset",
+    recommended: true,
+  }));
+  return { source: "preset", models: fallback };
+}
+
+function buildModelsListUrl(
+  baseUrl: string,
+  protocol: ByokApiProtocol,
+  cursor?: string,
+): URL {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const endpoint =
+    protocol === "anthropic-messages"
+      ? normalizedBase.endsWith("/v1")
+        ? `${normalizedBase}/models`
+        : `${normalizedBase}/v1/models`
+      : `${normalizedBase}/models`;
+  const url = new URL(endpoint);
+  if (protocol === "google-generative-ai") {
+    url.searchParams.set("pageSize", "100");
+    if (cursor) url.searchParams.set("pageToken", cursor);
+  } else if (protocol === "anthropic-messages") {
+    url.searchParams.set("limit", "100");
+    if (cursor) url.searchParams.set("after_id", cursor);
+  }
+  return url;
+}
+
+function parseLiveModelEntry(
+  entry: unknown,
+  protocol: ByokApiProtocol,
+  providerId: string,
+  builtinMap?: Map<string, Model<Api>>,
+): ByokModelCatalogItem | null {
+  if (!isPlainRecord(entry)) return null;
+  const isGoogle = protocol === "google-generative-ai";
+
+  // Respect explicit provider type/modality tags if present
+  const rawKinds = [entry.model_type, entry.type]
+    .filter((v): v is string => typeof v === "string" && v !== "model")
+    .map((v) => v.toLowerCase());
+  if (rawKinds.some((k) => NOT_CHAT_KIND_RE.test(k)) && !rawKinds.some((k) => CHAT_KIND_RE.test(k))) {
+    return null;
+  }
+
+  if (isGoogle) {
+    const methods = Array.isArray(entry.supportedGenerationMethods)
+      ? entry.supportedGenerationMethods.filter((m): m is string => typeof m === "string")
+      : undefined;
+    if (methods && methods.length > 0 && !methods.includes("generateContent")) {
+      return null;
+    }
+  }
+
+  const rawId = nonEmptyString(isGoogle ? entry.name : entry.id);
+  const id = isGoogle ? rawId?.replace(/^models\//, "") : rawId;
+  if (!id || id.length > 200 || /[\s\x00-\x1f]/.test(id)) return null;
+  if (NOT_CHAT_MODEL_RE.test(id)) return null;
+
+  const arch = isPlainRecord(entry.architecture) ? entry.architecture : undefined;
+  const outputModalities = Array.isArray(arch?.output_modalities)
+    ? arch.output_modalities.filter((m): m is string => typeof m === "string")
+    : undefined;
+  if (outputModalities && outputModalities.length > 0 && !outputModalities.includes("text")) {
+    return null;
+  }
+
+  const known = builtinMap?.get(id);
+  const displayName = (
+    nonEmptyString(entry.displayName) ??
+    nonEmptyString(entry.display_name) ??
+    nonEmptyString(entry.name && !isGoogle ? entry.name : undefined) ??
+    known?.name ??
+    id
+  ).slice(0, 200);
+
+  const contextWindow =
+    safeTokenLimit(entry.contextWindow ?? entry.context_length ?? entry.inputTokenLimit) ??
+    known?.contextWindow;
+  const topProvider = isPlainRecord(entry.top_provider) ? entry.top_provider : undefined;
+  const maxTokens =
+    safeTokenLimit(
+      entry.maxTokens ??
+        entry.max_tokens ??
+        entry.outputTokenLimit ??
+        topProvider?.max_completion_tokens,
+    ) ?? known?.maxTokens;
+  const reasoning =
+    typeof entry.thinking === "boolean"
+      ? entry.thinking
+      : typeof entry.reasoning === "boolean"
+        ? entry.reasoning
+        : Array.isArray(entry.supported_parameters)
+          ? entry.supported_parameters.some((p) => p === "reasoning" || p === "reasoning_effort")
+          : known?.reasoning;
+  const supportsImages = Array.isArray(arch?.input_modalities)
+    ? arch.input_modalities.includes("image")
+    : Array.isArray(entry.input)
+      ? entry.input.includes("image")
+      : known
+        ? Array.isArray(known.input) && known.input.includes("image")
+        : undefined;
+
+  return {
+    id,
+    name: displayName,
+    providerId,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(supportsImages !== undefined ? { supportsImages } : {}),
+    source: "live",
+  };
+}
+
+/**
+ * Discovers selectable chat/coding models for a BYOK provider:
+ * - If an API key (and valid Base URL) is available, queries the provider's official `/models` API
+ *   using protocol-accurate auth (`x-goog-api-key` for Gemini, `x-api-key` + `anthropic-version` for Claude,
+ *   `Authorization: Bearer` for OpenAI/DeepSeek/OpenRouter/Custom) and pagination, enriching with
+ *   built-in Pi metadata (display name, context window, reasoning, vision).
+ * - If no key is saved yet or remote discovery fails, gracefully returns the up-to-date built-in catalog
+ *   with a redacted non-blocking warning so users can still pick models without typing raw IDs.
+ */
+export async function discoverByokModels(
+  params: DiscoverByokModelsParams,
+): Promise<ByokModelDiscoveryResult> {
+  const fetchedAt = new Date().toISOString();
+  const resolved = resolveByokEndpointConfig({
+    ...(params.presetId !== undefined ? { presetId: params.presetId } : {}),
+    ...(params.providerId !== undefined ? { providerId: params.providerId } : {}),
+    ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
+    ...(params.apiProtocol !== undefined ? { apiProtocol: params.apiProtocol } : {}),
+  });
+  const preset = getByokPreset(resolved.presetId);
+  const builtin = await listBuiltinByokModels(resolved.presetId);
+  const effectiveBaseUrl = resolved.baseUrl?.trim() || preset.defaultBaseUrl;
+  const apiKey = params.apiKey?.trim() || "";
+  const secrets = apiKey ? [apiKey] : [];
+
+  if (!effectiveBaseUrl || !/^https?:\/\//i.test(effectiveBaseUrl)) {
+    return {
+      presetId: resolved.presetId,
+      providerId: resolved.providerId,
+      source: builtin.source,
+      models: builtin.models,
+      fetchedAt,
+      ...(resolved.presetId === "custom-openai"
+        ? { warning: "填写 Base URL 与 API Key 后可点击「刷新模型」自动拉取列表。" }
+        : {}),
+    };
+  }
+
+  // Without an API key, return the rich built-in catalog immediately (zero wasted 401s).
+  if (!apiKey) {
+    return {
+      presetId: resolved.presetId,
+      providerId: resolved.providerId,
+      source: builtin.source,
+      models: builtin.models,
+      fetchedAt,
+    };
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (resolved.apiProtocol === "google-generative-ai") {
+    headers["x-goog-api-key"] = apiKey;
+  } else if (resolved.apiProtocol === "anthropic-messages") {
+    headers["x-api-key"] = apiKey;
+    headers["anthropic-version"] = "2023-06-01";
+  } else {
+    headers["authorization"] = `Bearer ${apiKey}`;
+  }
+
+  const groupedBuiltin = await getBuiltinPiModelsByProvider();
+  const builtinMap = groupedBuiltin.get(resolved.providerId);
+  const discovered = new Map<string, ByokModelCatalogItem>();
+  const seenCursors = new Set<string>();
+  const signal = AbortSignal.timeout(params.timeoutMs ?? 12_000);
+
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_DISCOVERY_PAGES; page += 1) {
+      const url = buildModelsListUrl(effectiveBaseUrl, resolved.apiProtocol, cursor);
+      const response = await fetchFn(url, { headers, signal, redirect: "error" });
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => "");
+        const detail = bodyText ? `：${bodyText.slice(0, 160)}` : "";
+        throw new Error(`HTTP ${response.status}${detail}`);
+      }
+      const body: unknown = await response.json();
+      const entries = isPlainRecord(body)
+        ? resolved.apiProtocol === "google-generative-ai"
+          ? body.models
+          : body.data
+        : undefined;
+      if (!Array.isArray(entries)) {
+        throw new Error("服务商未返回标准模型列表格式");
+      }
+      for (const entry of entries) {
+        const parsed = parseLiveModelEntry(entry, resolved.apiProtocol, resolved.providerId, builtinMap);
+        if (parsed) {
+          discovered.set(parsed.id, parsed);
+        }
+        if (discovered.size >= MAX_DISCOVERED_MODELS) break;
+      }
+      if (discovered.size >= MAX_DISCOVERED_MODELS) break;
+
+      cursor = isPlainRecord(body)
+        ? resolved.apiProtocol === "google-generative-ai"
+          ? nonEmptyString(body.nextPageToken)
+          : resolved.apiProtocol === "anthropic-messages" && body.has_more === true
+            ? nonEmptyString(body.last_id)
+            : undefined
+        : undefined;
+      if (!cursor || seenCursors.has(cursor)) break;
+      seenCursors.add(cursor);
+    }
+
+    if (discovered.size > 0) {
+      return {
+        presetId: resolved.presetId,
+        providerId: resolved.providerId,
+        source: "live",
+        models: sortByokModels([...discovered.values()], preset),
+        fetchedAt,
+      };
+    }
+
+    return {
+      presetId: resolved.presetId,
+      providerId: resolved.providerId,
+      source: builtin.source,
+      models: builtin.models,
+      fetchedAt,
+      warning: "在线未返回可用对话模型，已显示内置目录。",
+    };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleanMsg = redactSecrets(rawMsg, secrets);
+    return {
+      presetId: resolved.presetId,
+      providerId: resolved.providerId,
+      source: builtin.source,
+      models: builtin.models,
+      fetchedAt,
+      warning: `在线拉取失败（${cleanMsg}），已显示内置目录。`,
+      errorMessage: cleanMsg,
+    };
   }
 }

@@ -120,6 +120,22 @@
 
           <!-- Always Visible IME-Safe Bottom Composer -->
           <div class="composer-wrap">
+            <!-- Quick Model Switcher Popover (anchored above composer) -->
+            <div class="model-switcher-popover hidden" id="model-switcher-popover" role="dialog" aria-label="快速切换模型">
+              <div class="model-switcher-head">
+                <input
+                  id="inp-switcher-search"
+                  class="text-field model-switcher-search"
+                  type="text"
+                  placeholder="搜索可用模型（如 3.8、flash、sonnet…）"
+                  autocomplete="off"
+                />
+                <button class="icon-btn" id="btn-switcher-refresh" type="button" title="刷新在线模型列表">↻</button>
+                <button class="outline-btn model-switcher-settings-btn" id="btn-switcher-open-settings" type="button" title="管理 API Key 与本地引擎">设置</button>
+              </div>
+              <div class="model-switcher-list" id="model-switcher-list" role="menu"></div>
+            </div>
+
             <div class="composer">
               <div class="composer-selection-chip" id="composer-selection-chip">
                 <span id="composer-selection-label">已选对象</span>
@@ -133,9 +149,10 @@
               ></textarea>
               <div class="composer-foot">
                 <div class="composer-foot-left">
-                  <button class="composer-ai-btn" id="btn-composer-ai" type="button" title="切换或配置 AI 引擎（Codex / API Key）">
+                  <button class="composer-ai-btn" id="btn-composer-ai" type="button" title="切换模型或配置 AI 引擎（Codex / API Key）">
                     <span class="status-dot" id="composer-ai-dot"></span>
                     <span id="composer-mode-label">未连接 AI · 点击设置</span>
+                    <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">▾</span>
                   </button>
                   <span class="composer-cost" id="composer-cost-label"></span>
                 </div>
@@ -733,7 +750,8 @@
                     <span class="secret-badge" id="byok-key-badge">未保存</span>
                   </div>
                   <div class="secret-row">
-                    <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key，点下方保存即可自动加密存入…" />
+                    <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key，点右侧保存并自动拉取模型…" />
+                    <button class="primary-btn byok-inline-save-btn hidden" id="btn-byok-save-fetch" type="button">保存并拉取模型</button>
                     <button class="outline-btn hidden" id="btn-byok-delete-key" type="button">清除 Key</button>
                   </div>
                   <div class="byok-key-guide" id="byok-key-guide"></div>
@@ -741,13 +759,12 @@
 
                 <section class="settings-section-card">
                   <div class="settings-section-head">
-                    <span class="settings-section-title">3. 选择模型与连通性检查</span>
+                    <span class="settings-section-title">3. 选择模型</span>
+                    <div class="byok-models-head-actions">
+                      <span class="secret-badge" id="byok-models-source">加载中…</span>
+                      <button class="outline-btn byok-refresh-btn" id="btn-byok-refresh-models" type="button">刷新模型</button>
+                    </div>
                   </div>
-                  <label class="field-label">
-                    <span>模型 ID</span>
-                    <input id="inp-byok-model" class="text-field" type="text" placeholder="gemini-2.5-pro" />
-                  </label>
-                  <div class="model-chips" id="byok-model-chips"></div>
 
                   <div class="field-grid hidden" id="byok-custom-endpoint-box">
                     <label class="field-label">
@@ -766,10 +783,31 @@
                     </label>
                   </div>
 
-                  <div class="test-conn-row">
+                  <div class="byok-selected-bar">
+                    <div class="byok-selected-info">
+                      <span class="byok-selected-label">当前已选</span>
+                      <strong class="byok-selected-name" id="byok-selected-model-name">未选择</strong>
+                      <code class="byok-selected-id" id="byok-selected-model-id"></code>
+                    </div>
                     <button class="outline-btn" id="btn-byok-test" type="button">测试连接</button>
-                    <span id="byok-test-status" class="agent-muted"></span>
                   </div>
+
+                  <div class="byok-feedback-line hidden" id="byok-feedback-line">
+                    <span id="byok-test-status" class="agent-muted"></span>
+                    <span id="byok-models-warning" class="byok-models-warning"></span>
+                  </div>
+
+                  <input id="inp-byok-model" type="hidden" value="" />
+                  <div class="byok-model-search-row">
+                    <input
+                      id="inp-byok-model-search"
+                      class="text-field"
+                      type="text"
+                      autocomplete="off"
+                      placeholder="搜索模型名称或 ID（如 3.8、flash、pro、sonnet…），或直接输入自定义 ID"
+                    />
+                  </div>
+                  <div class="byok-model-list" id="byok-model-list" role="listbox" aria-label="可选模型列表"></div>
                 </section>
               </div>
 
