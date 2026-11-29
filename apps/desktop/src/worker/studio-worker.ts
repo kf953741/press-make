@@ -286,12 +286,12 @@ export function attachStudioHost(
       return proxySession;
     },
     mediaProviderFactory: ({ turnToken }) => ({
-      providerAccountId: "codex-default",
-      modelName: "codex-image",
+      providerAccountId: "media-default",
+      modelName: "auto-image",
       provider: {
-        id: "codex-cli",
-        displayName: "Codex Image",
-        kind: "local-cli",
+        id: "media-router",
+        displayName: "Media Image Generator",
+        kind: "byok-http",
         guaranteesIdempotencyKeyDedup: false,
         async isAvailable() {
           return true;

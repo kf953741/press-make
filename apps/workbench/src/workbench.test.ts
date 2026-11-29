@@ -699,6 +699,46 @@ describe("@pressmake/workbench M5 — CodeMirror 6, console bridge, attachments,
     expect(payload.prompt).toContain(diagnosis.headlineZh);
   });
 
+  it("caps oversized multi-error failure diagnoses so repair payloads always satisfy RPC Zod bounds", () => {
+    const candidateRev = "b".repeat(64);
+    const oversizedItems = Array.from({ length: 12 }, (_, idx) => `item-${idx}-${"x".repeat(1400)}`);
+    const oversizedRaw = Array.from({ length: 12 }, (_, idx) => `raw-${idx}-${"y".repeat(1500)}`);
+    const oversizedPageErrs = Array.from({ length: 10 }, (_, idx) => `page-${idx}-${"z".repeat(1300)}`);
+    const oversizedConsoleErrs = Array.from({ length: 10 }, (_, idx) => `console-${idx}-${"w".repeat(1200)}`);
+    const frames = Array.from({ length: 6 }, (_, idx) => ({
+      name: `frame-${idx}.png`,
+      viewportId: (idx % 2 === 0 ? "desktop" : "mobile") as "desktop" | "mobile",
+      dataUrl: `data:image/png;base64,${"A".repeat(64 + idx * 4)}`,
+    }));
+
+    const oversizedDiagnosis: FailedPlaytestDiagnosis = {
+      stage: "build",
+      headlineZh: `编译失败-${"标".repeat(4000)}`,
+      summaryZh: `摘要-${"错".repeat(3500)}`,
+      itemsZh: oversizedItems,
+      rawReasons: oversizedRaw,
+      failedAssertions: [],
+      pageErrors: oversizedPageErrs,
+      consoleErrors: oversizedConsoleErrs,
+      frames,
+      candidateSourceRev: candidateRev,
+    };
+
+    const payload = buildFailureDiagnosisRepairPayload(oversizedDiagnosis);
+    expect(payload.resumeFromCandidateSourceRev).toBe(candidateRev);
+    expect(payload.prompt.length).toBeGreaterThan(0);
+    expect(payload.prompt.length).toBeLessThanOrEqual(12_000);
+    expect(payload.resumeFailureContext.summary.length).toBeGreaterThan(0);
+    expect(payload.resumeFailureContext.summary.length).toBeLessThanOrEqual(2000);
+    expect(payload.resumeFailureContext.details.length).toBeLessThanOrEqual(24);
+    expect(payload.resumeFailureContext.details).toHaveLength(24);
+    for (const detail of payload.resumeFailureContext.details) {
+      expect(detail.length).toBeGreaterThan(0);
+      expect(detail.length).toBeLessThanOrEqual(1000);
+    }
+    expect(payload.resumeFailureContext.screenshotDataUrls).toHaveLength(4);
+  });
+
   it("deduplicates runtime console errors for AI repair, encodes QR SVG safely, and preserves per-provider BYOK profiles", () => {
     const dupErr: StageConsoleEntry = {
       id: "c1",

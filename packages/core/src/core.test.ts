@@ -3476,4 +3476,107 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await rm(root, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("M5: updates candidate provider/model from actual generation outcome so Gemini provenance persists into assets.manifest.json", async () => {
+    const root = await makeTempDir();
+    try {
+      const projDir = path.join(root, "proj-gemini-prov");
+      await mkdir(path.join(projDir, "src"), { recursive: true });
+      await mkdir(path.join(projDir, "assets"), { recursive: true });
+      const origPng = makeRealValidPng(64, 64);
+      const genPng = makeRealValidPng(64, 64);
+      await writeFile(path.join(projDir, "assets", "hero.png"), origPng);
+      await writeFile(
+        path.join(projDir, "src", "assets.manifest.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          slots: [
+            {
+              slotId: "hero_boat",
+              kind: "sprite",
+              label: "Hero Boat",
+              adoptedHash: sha256Hex(origPng),
+              adoptedPath: "assets/hero.png",
+              expectedWidth: 64,
+              expectedHeight: 64,
+              maxAspectDelta: 0.15,
+              provenance: { source: "procedural", license: "mit" },
+            },
+          ],
+        }, null, 2),
+        "utf8",
+      );
+
+      const ledger = new LocalLedger(path.join(projDir, ".pressmake", "ledger.sqlite"));
+      const store = new LocalCasStore(path.join(projDir, ".pressmake", "cas"));
+      await store.init();
+      const projectId = "proj-gemini-prov";
+      ledger.createProject({
+        projectId,
+        name: "Gemini Prov",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: new Date().toISOString(),
+      });
+
+      const routerProvider: MediaProvider = {
+        id: "media-router",
+        displayName: "Media Image Generator",
+        kind: "byok-http",
+        guaranteesIdempotencyKeyDedup: false,
+        async isAvailable() { return true; },
+        async generateImage() {
+          return {
+            outcome: "completed",
+            bytes: genPng,
+            mediaType: "image/png",
+            provider: "google",
+            model: "gemini-2.5-flash-image",
+            providerJobId: "gem-job-1",
+            costUsd: 0.039,
+          };
+        },
+      };
+
+      try {
+        const candidate = await generateCandidateAsset({
+          projectId,
+          provider: routerProvider,
+          modelName: "auto-image",
+          request: {
+            idempotencyKey: "gem-prov-key-1",
+            providerAccountId: "media-default",
+            slotId: "hero_boat",
+            prompt: "Sunlit wooden sailboat sprite",
+            aspectRatio: "1:1",
+            transparentBackground: true,
+            references: [],
+          },
+          ledger,
+          store,
+        });
+        expect(candidate.status).toBe("ready");
+        expect(candidate.provider).toBe("google");
+        expect(candidate.model).toBe("gemini-2.5-flash-image");
+
+        const adopted = await adoptCandidateIntoSlot({
+          projectId,
+          workspaceDir: projDir,
+          slotId: "hero_boat",
+          candidate,
+        });
+        const slot = adopted.manifest.slots.find((s) => s.slotId === "hero_boat");
+        expect(slot?.provenance).toMatchObject({
+          source: "generated",
+          provider: "google",
+          model: "gemini-2.5-flash-image",
+        });
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

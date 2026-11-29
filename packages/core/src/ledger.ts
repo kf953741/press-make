@@ -2361,6 +2361,8 @@ export class LocalLedger {
       width?: number;
       height?: number;
       costUsd?: number;
+      provider?: string;
+      model?: string;
       providerJobId?: string;
       errorMessage?: string;
       updatedAt: string;
@@ -2387,6 +2389,8 @@ export class LocalLedger {
         ...(patch.width !== undefined ? { width: patch.width } : {}),
         ...(patch.height !== undefined ? { height: patch.height } : {}),
         ...(patch.costUsd !== undefined ? { costUsd: patch.costUsd } : {}),
+        ...(patch.provider !== undefined && patch.provider.trim() ? { provider: patch.provider } : {}),
+        ...(patch.model !== undefined && patch.model.trim() ? { model: patch.model } : {}),
         ...(patch.providerJobId !== undefined ? { providerJobId: patch.providerJobId } : {}),
         ...(patch.errorMessage !== undefined ? { errorMessage: patch.errorMessage } : {}),
         version: expectedVersion + 1,
@@ -2399,7 +2403,7 @@ export class LocalLedger {
           `UPDATE asset_candidates
            SET status = ?, remote_status = ?, local_state = ?, fetch_owner_pid = ?, version = ?,
                content_hash = ?, local_path = ?, width = ?, height = ?,
-               cost_usd = ?, provider_job_id = ?, error_message = ?, updated_at = ?
+               cost_usd = ?, provider = ?, model = ?, provider_job_id = ?, error_message = ?, updated_at = ?
            WHERE candidate_id = ? AND version = ?`,
         )
         .run(
@@ -2413,6 +2417,8 @@ export class LocalLedger {
           next.width ?? null,
           next.height ?? null,
           next.costUsd ?? null,
+          next.provider,
+          next.model,
           next.providerJobId ?? null,
           next.errorMessage ?? null,
           next.updatedAt,

@@ -2682,8 +2682,18 @@ export class StudioHost {
           const clean = img.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
           const hash = sha256Hex(Buffer.from(clean, "base64"));
           this.verifiedInlineImages.set(hash, {
-            provider: img.source === "codex-inline" ? "codex-cli" : "ai-inline",
-            model: img.source === "codex-inline" ? "codex-image" : "inline-image",
+            provider:
+              img.source === "gemini-image"
+                ? "google"
+                : img.source === "codex-inline"
+                  ? "codex-cli"
+                  : "ai-inline",
+            model:
+              img.source === "gemini-image"
+                ? "gemini-image"
+                : img.source === "codex-inline"
+                  ? "codex-image"
+                  : "inline-image",
             ...(img.prompt ? { prompt: img.prompt } : {}),
           });
           if (this.verifiedInlineImages.size > 64) {
@@ -2902,7 +2912,7 @@ export class StudioHost {
       throw new Error(`Project needs repair before generating asset: ${ctx.repairReason ?? "unknown"}`);
     }
     if (!this.mediaProviderFactory) {
-      throw new Error("未配置生图引擎：请在设置中连接本机 Codex 后即可一键生成游戏贴图。");
+      throw new Error("未配置生图引擎：请在设置中填写 Google Gemini API Key 或启用本机 Codex 生图，即可一键生成游戏贴图。");
     }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
@@ -2915,7 +2925,7 @@ export class StudioHost {
       const { signal } = abortController;
       const handle = await this.mediaProviderFactory!({ turnToken });
       if (!handle) {
-        throw new Error("当前未启用生图引擎：请先在设置中启用本机 Codex 生图。");
+        throw new Error("当前未启用生图引擎：请先在设置中保存 Google Gemini API Key 或启用本机 Codex 生图。");
       }
       signal.throwIfAborted();
 
@@ -2981,6 +2991,8 @@ export class StudioHost {
           ...(rev ? { revision: rev } : {}),
         };
         if (candidateId) {
+          const recoveredProvider = cand?.provider ?? existingOp?.provider ?? handle.provider.id;
+          const recoveredModel = cand?.model ?? existingOp?.model ?? handle.modelName;
           ctx.ledger.recordAssetOpCompletion({
             projectId: ctx.project.projectId,
             providerAccountId: handle.providerAccountId,
@@ -2988,16 +3000,16 @@ export class StudioHost {
             logicalFingerprint,
             slotId: req.slotId,
             candidateId,
-            provider: existingOp?.provider ?? cand?.provider ?? handle.provider.id,
-            model: existingOp?.model ?? cand?.model ?? handle.modelName,
+            provider: recoveredProvider,
+            model: recoveredModel,
             costUsd: existingOp?.costUsd ?? cand?.costUsd ?? 0,
             costEntry: {
               entryId: randomUUID(),
               projectId: ctx.project.projectId,
               attemptId: priorCommittedAdopt.attemptId,
               category: "image",
-              provider: existingOp?.provider ?? cand?.provider ?? handle.provider.id,
-              model: existingOp?.model ?? cand?.model ?? handle.modelName,
+              provider: recoveredProvider,
+              model: recoveredModel,
               inputTokens: 0,
               outputTokens: 0,
               costUsd: existingOp?.costUsd ?? cand?.costUsd ?? 0,
@@ -3093,12 +3105,14 @@ export class StudioHost {
           logicalFingerprint,
           slotId: req.slotId,
           candidateId: candidate.candidateId,
-          provider: handle.provider.id,
-          model: handle.modelName,
+          provider: candidate.provider,
+          model: candidate.model,
           costUsd: candidate.costUsd ?? 0,
         });
       }
       candidateId = candidate.candidateId;
+      const resolvedProvider = candidate.provider || handle.provider.id;
+      const resolvedModel = candidate.model || handle.modelName;
 
       const adoptCommandId = ctx.ledger.getAttemptByCommandId(adoptCommandBase)
         ? `${adoptCommandBase}-r${randomUUID().slice(0, 8)}`
@@ -3133,16 +3147,16 @@ export class StudioHost {
         logicalFingerprint,
         slotId: req.slotId,
         candidateId: candidate.candidateId,
-        provider: handle.provider.id,
-        model: handle.modelName,
+        provider: resolvedProvider,
+        model: resolvedModel,
         costUsd: candidate.costUsd ?? 0,
         costEntry: {
           entryId: randomUUID(),
           projectId: ctx.project.projectId,
           attemptId: res.attemptId,
           category: "image",
-          provider: handle.provider.id,
-          model: handle.modelName,
+          provider: resolvedProvider,
+          model: resolvedModel,
           inputTokens: 0,
           outputTokens: 0,
           costUsd: candidate.costUsd ?? 0,
@@ -3771,7 +3785,7 @@ function compactExternalCliSnapshot(
     ...(targetRev > 0 ? { revision: targetRev } : {}),
     ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
     summary,
-    transcript: [{ role: "system", content: summary }],
+    transcript: [{ role: "assistant", text: summary, at: now }],
   });
 
   const nextSnapshot = ExternalCliSnapshotSchema.parse({

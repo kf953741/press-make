@@ -141,6 +141,20 @@ export function appendComposerAttachment(
   return { ok: true, next: [...list, validated.attachment] };
 }
 
+const MAX_RESUME_SUMMARY_CHARS = 2000;
+const MAX_RESUME_DETAIL_ITEMS = 24;
+const MAX_RESUME_DETAIL_CHARS = 1000;
+const MAX_RESUME_SCREENSHOTS = 4;
+const MAX_RESUME_SCREENSHOT_CHARS = 4 * 1024 * 1024;
+const MAX_AGENT_PROMPT_CHARS = 12_000;
+
+function truncateBoundedText(raw: string, maxChars: number): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 1) return trimmed.slice(0, maxChars);
+  return `${trimmed.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
 export function buildFailureDiagnosisRepairPayload(
   diagnosis: FailedPlaytestDiagnosis,
 ): FailureDiagnosisRepairPayload {
@@ -152,35 +166,48 @@ export function buildFailureDiagnosisRepairPayload(
         ...diagnosis.pageErrors,
         ...diagnosis.consoleErrors,
       ]
-        .map((line) => line.trim())
+        .map((line) => truncateBoundedText(line, MAX_RESUME_DETAIL_CHARS))
         .filter(Boolean),
     ),
-  );
+  ).slice(0, MAX_RESUME_DETAIL_ITEMS);
+
   const screenshotDataUrls = diagnosis.frames
     .map((f) => f.dataUrl.trim())
-    .filter((u) => /^data:image\//i.test(u))
-    .slice(0, 4);
+    .filter((u) => /^data:image\//i.test(u) && u.length <= MAX_RESUME_SCREENSHOT_CHARS)
+    .slice(0, MAX_RESUME_SCREENSHOTS);
 
-  const issueBrief = diagnosis.itemsZh.slice(0, 4).join("；") || diagnosis.summaryZh;
+  const summary =
+    truncateBoundedText(
+      diagnosis.summaryZh || diagnosis.headlineZh || "候选版本未通过验收",
+      MAX_RESUME_SUMMARY_CHARS,
+    ) || "候选版本未通过验收";
+
+  const issueBrief = diagnosis.itemsZh.slice(0, 4).join("；") || summary;
   const stageLabel =
     diagnosis.stage === "build"
       ? "构建编译"
       : diagnosis.stage === "validation"
         ? "静态校验"
         : "自动试玩验收";
-  const prompt = [
-    `请基于上一轮未通过${stageLabel}的候选代码继续定向续修，不要推翻重写，只精准修复以下问题并确保桌面端与移动端试玩全部通过：`,
-    `${diagnosis.headlineZh}：${issueBrief}`,
-  ].join("\n");
+  const prompt = truncateBoundedText(
+    [
+      `请基于上一轮未通过${stageLabel}的候选代码继续定向续修，不要推翻重写，只精准修复以下问题并确保桌面端与移动端试玩全部通过：`,
+      `${diagnosis.headlineZh}：${issueBrief}`,
+    ].join("\n"),
+    MAX_AGENT_PROMPT_CHARS,
+  );
+
+  const validCandidateRev =
+    diagnosis.candidateSourceRev && /^[0-9a-f]{64}$/i.test(diagnosis.candidateSourceRev.trim())
+      ? diagnosis.candidateSourceRev.trim()
+      : undefined;
 
   return {
     prompt,
-    ...(diagnosis.candidateSourceRev
-      ? { resumeFromCandidateSourceRev: diagnosis.candidateSourceRev }
-      : {}),
+    ...(validCandidateRev ? { resumeFromCandidateSourceRev: validCandidateRev } : {}),
     resumeFailureContext: {
       stage: diagnosis.stage,
-      summary: diagnosis.summaryZh,
+      summary,
       details,
       ...(screenshotDataUrls.length > 0 ? { screenshotDataUrls } : {}),
     },
@@ -211,10 +238,13 @@ export function buildRuntimeConsoleRepairPrompt(
     if (uniqueBlocks.length >= 6) break;
   }
 
-  return [
-    "游戏在试玩舞台运行期间触发了以下实时控制台报错，请定位根因并彻底修复，保持现有玩法不变且通过桌面端与移动端自动试玩检查：",
-    ...uniqueBlocks,
-  ].join("\n\n");
+  return truncateBoundedText(
+    [
+      "游戏在试玩舞台运行期间触发了以下实时控制台报错，请定位根因并彻底修复，保持现有玩法不变且通过桌面端与移动端自动试玩检查：",
+      ...uniqueBlocks,
+    ].join("\n\n"),
+    MAX_AGENT_PROMPT_CHARS,
+  );
 }
 
 export function formatQrSvgDataUrl(qrSvg: string): string {

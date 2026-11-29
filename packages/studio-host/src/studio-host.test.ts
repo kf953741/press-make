@@ -2818,9 +2818,69 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           expect(stored.cliSessionId).toBeNull();
           expect(stored.restoreCapability).toBe("transcript-only");
           expect(stored.payloadJson).toContain("water shader");
+          const payload = JSON.parse(stored.payloadJson) as {
+            transcript?: Array<{ role?: string; text?: string; at?: string }>;
+          };
+          const adapterReadable = (payload.transcript ?? []).filter(
+            (item) => (item.role === "user" || item.role === "assistant") && typeof item.text === "string",
+          );
+          expect(adapterReadable).toHaveLength(1);
+          expect(adapterReadable[0]).toMatchObject({
+            role: "assistant",
+            text: expect.stringContaining("water shader"),
+            at: expect.any(String),
+          });
         }
       } finally {
         checkLedger2.close();
+      }
+
+      // Also verify claude-code compaction emits the exact adapter-readable transcript format
+      const claudeSnap: SessionSnapshot = {
+        formatVersion: 1,
+        adapterKind: "claude-code",
+        provider: "claude-code",
+        modelId: "claude-sonnet-4-6",
+        restoreCapability: "full",
+        cliSessionId: "claude-sess-42",
+        payloadJson: JSON.stringify({
+          transcript: [
+            { role: "user", text: "Add neon drift trail", at: now },
+            { role: "assistant", text: "Added neon trail emitter", at: now },
+          ],
+        }),
+        activeLeafId: null,
+        savedAt: now,
+      };
+      const extLedgerClaude = new LocalLedger(ledgerPath);
+      try {
+        extLedgerClaude.updateSessionSnapshot(snap.project.projectId, 1, claudeSnap);
+      } finally {
+        extLedgerClaude.close();
+      }
+      const compactedClaude = await host.compactChatSession(ids);
+      expect(compactedClaude.ok).toBe(true);
+      expect(compactedClaude.adapterKind).toBe("claude-code");
+      const checkLedgerClaude = new LocalLedger(ledgerPath);
+      try {
+        const stored = checkLedgerClaude.getSessionSnapshot(snap.project.projectId, 1);
+        expect(stored?.adapterKind).toBe("claude-code");
+        if (stored?.adapterKind === "claude-code") {
+          expect(stored.cliSessionId).toBeNull();
+          expect(stored.restoreCapability).toBe("transcript-only");
+          const payload = JSON.parse(stored.payloadJson) as {
+            transcript?: Array<{ role?: string; text?: string; at?: string }>;
+          };
+          expect(payload.transcript).toEqual([
+            {
+              role: "assistant",
+              text: expect.stringContaining("neon drift trail"),
+              at: expect.any(String),
+            },
+          ]);
+        }
+      } finally {
+        checkLedgerClaude.close();
       }
 
       // Reset chat session -> replaces snapshot with empty mock snapshot & preserves revisions + casVersion
@@ -2986,6 +3046,116 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const writtenWav = await readFile(path.join(targetDir, "assets", "audio", "intro-voice.wav"));
       expect(writtenWav.toString("ascii", 0, 4)).toBe("RIFF");
       expect(ttsCalls).toHaveLength(2);
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M5: persists actual Gemini provider/model provenance across ledger ops, cost ledger, and adopted assets.manifest.json", async () => {
+    const targetDir = path.join(tmpRoot, "m5-gemini-image-prov");
+    const unconfiguredHost = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    try {
+      const created0 = await unconfiguredHost.createProject({
+        targetDir: path.join(tmpRoot, "m5-no-media"),
+        name: "No Media",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      await unconfiguredHost.ensureV1Bootstrapped({
+        projectId: created0.project.projectId,
+        projectSessionId: created0.projectSessionId,
+      });
+      const s0 = await unconfiguredHost.getProjectState();
+      await expect(
+        unconfiguredHost.generateAndAdoptAsset({
+          projectId: s0.project.projectId,
+          projectSessionId: s0.projectSessionId,
+          slotId: s0.assetsManifest!.slots[0]!.slotId,
+          prompt: "boat",
+          useCurrentSlotAsReference: false,
+          expectedRevision: 1,
+          expectedCasVersion: s0.pointers.casVersion,
+        }),
+      ).rejects.toThrow(/Google Gemini API Key.*Codex/i);
+    } finally {
+      await unconfiguredHost.closeProject();
+    }
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      mediaProviderFactory: () => ({
+        providerAccountId: "media-default",
+        modelName: "auto-image",
+        provider: {
+          id: "media-router",
+          displayName: "Media Image Generator",
+          kind: "byok-http",
+          guaranteesIdempotencyKeyDedup: false,
+          async isAvailable() { return true; },
+          async generateImage() {
+            return {
+              outcome: "completed",
+              bytes: makeRealPng(128, 128, [30, 180, 240]),
+              mediaType: "image/png",
+              provider: "google",
+              model: "gemini-2.5-flash-image",
+              providerJobId: "gemini-img-job-1",
+              costUsd: 0.04,
+            };
+          },
+        },
+      }),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M5 Gemini Prov",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(ids);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const snapV1 = await host.getProjectState();
+      const targetSlot = snapV1.assetsManifest!.slots.find((s) => s.kind === "sprite" || s.kind === "poster")!;
+
+      const genRes = await host.generateAndAdoptAsset({
+        ...ids,
+        slotId: targetSlot.slotId,
+        prompt: "Crisp Mediterranean harbor sprite",
+        useCurrentSlotAsReference: false,
+        idempotencyKey: "gemini-prov-e2e-1",
+        expectedRevision: 1,
+        expectedCasVersion: snapV1.pointers.casVersion,
+      });
+      expect(genRes.committed, genRes.errorMessage).toBe(true);
+      expect(genRes.revision?.revision).toBe(2);
+
+      // Verify adopted src/assets.manifest.json records actual Gemini provenance
+      const snapV2 = await host.getProjectState();
+      const adoptedSlot = snapV2.assetsManifest?.slots.find((s) => s.slotId === targetSlot.slotId);
+      expect(adoptedSlot?.provenance).toMatchObject({
+        source: "generated",
+        provider: "google",
+        model: "gemini-2.5-flash-image",
+      });
+
+      // Verify SQLite asset_generation_ops & cost_ledger record actual Gemini provider/model (NOT media-router/codex)
+      const db = new DatabaseSync(path.join(targetDir, ".pressmake", "ledger.sqlite"), { readOnly: true });
+      try {
+        const opRow = db
+          .prepare(`SELECT provider, model FROM asset_generation_ops WHERE project_id = ? AND idempotency_key = ?`)
+          .get(ids.projectId, "gemini-prov-e2e-1") as { provider: string; model: string } | undefined;
+        expect(opRow).toEqual({ provider: "google", model: "gemini-2.5-flash-image" });
+
+        const costRow = db
+          .prepare(`SELECT provider, model FROM cost_ledger WHERE project_id = ? AND category = 'image' ORDER BY created_at DESC LIMIT 1`)
+          .get(ids.projectId) as { provider: string; model: string } | undefined;
+        expect(costRow).toEqual({ provider: "google", model: "gemini-2.5-flash-image" });
+      } finally {
+        db.close();
+      }
     } finally {
       await host.closeProject();
     }

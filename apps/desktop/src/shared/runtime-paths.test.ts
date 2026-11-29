@@ -36,6 +36,10 @@ describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
     expect(WORKBENCH_ORIGIN).toBe("pressmake://workbench");
     expect(CreateManagedProjectRequestSchema.parse({})).toEqual({
       name: "Sunlit Cove",
+      autoBootstrapV1: true,
+    });
+    expect(CreateManagedProjectRequestSchema.parse({ skeletonId: "sunlit-cove" })).toEqual({
+      name: "Sunlit Cove",
       skeletonId: "sunlit-cove",
       autoBootstrapV1: true,
     });

@@ -37,6 +37,8 @@ export interface AdoptAssetResult {
 async function persistCompletedRemoteBytes(params: {
   candidate: AssetCandidate;
   bytes: Uint8Array;
+  provider?: string;
+  model?: string;
   providerJobId?: string;
   costUsd?: number;
   ledger: LocalLedger;
@@ -51,6 +53,8 @@ async function persistCompletedRemoteBytes(params: {
       status: "pending",
       remoteStatus: "completed",
       localState: "fetching",
+      ...(params.provider !== undefined && params.provider.trim() ? { provider: params.provider } : {}),
+      ...(params.model !== undefined && params.model.trim() ? { model: params.model } : {}),
       ...(params.providerJobId !== undefined ? { providerJobId: params.providerJobId } : {}),
       ...(params.costUsd !== undefined ? { costUsd: params.costUsd } : {}),
       updatedAt: new Date().toISOString(),
@@ -327,6 +331,8 @@ export async function generateCandidateAsset(params: {
       return await persistCompletedRemoteBytes({
         candidate: tracked,
         bytes: outcome.bytes,
+        ...(outcome.provider ? { provider: outcome.provider } : {}),
+        ...(outcome.model ? { model: outcome.model } : {}),
         ...(outcome.providerJobId !== undefined ? { providerJobId: outcome.providerJobId } : {}),
         ...(outcome.costUsd !== undefined ? { costUsd: outcome.costUsd } : {}),
         ledger: params.ledger,
@@ -338,6 +344,8 @@ export async function generateCandidateAsset(params: {
       return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
         status: "pending",
         remoteStatus: "pending",
+        ...(outcome.provider ? { provider: outcome.provider } : {}),
+        ...(outcome.model ? { model: outcome.model } : {}),
         providerJobId: outcome.providerJobId,
         updatedAt: new Date().toISOString(),
       });
@@ -347,6 +355,8 @@ export async function generateCandidateAsset(params: {
       return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
         status: "unknown_outcome",
         remoteStatus: "unknown_outcome",
+        ...(outcome.provider ? { provider: outcome.provider } : {}),
+        ...(outcome.model ? { model: outcome.model } : {}),
         errorMessage: outcome.errorMessage,
         ...(outcome.providerJobId !== undefined ? { providerJobId: outcome.providerJobId } : {}),
         updatedAt: new Date().toISOString(),
@@ -356,6 +366,8 @@ export async function generateCandidateAsset(params: {
     return params.ledger.updateAssetCandidateVersioned(tracked.candidateId, tracked.version, {
       status: "failed",
       remoteStatus: "failed",
+      ...(outcome.provider ? { provider: outcome.provider } : {}),
+      ...(outcome.model ? { model: outcome.model } : {}),
       errorMessage: outcome.errorMessage,
       ...(outcome.providerJobId !== undefined ? { providerJobId: outcome.providerJobId } : {}),
       updatedAt: new Date().toISOString(),
