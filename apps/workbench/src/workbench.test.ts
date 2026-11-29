@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AiSettings, FailedPlaytestDiagnosis } from "@pressmake/protocol";
+import {
+  GEMINI_TTS_VOICES,
+  OPENAI_SPEECH_VOICES,
+  type AiSettings,
+  type CapabilityModelOption,
+  type FailedPlaytestDiagnosis,
+} from "@pressmake/protocol";
 import {
   PreviewBridgeClient,
   clientPointToNormalizedStageCoords,
@@ -14,11 +20,25 @@ import { createGodotStatusRequestGate } from "./godot-status.js";
 import {
   MAX_COMPOSER_ATTACHMENTS,
   appendComposerAttachment,
+  applyMediaDefaultChange,
   buildFailureDiagnosisRepairPayload,
+  buildFallbackMediaCapabilities,
   buildRuntimeConsoleRepairPrompt,
+  decodeMediaModelRef,
+  encodeMediaModelRef,
+  filterProvidersCatalog,
   formatQrSvgDataUrl,
+  isLoopbackBaseUrl,
+  matchesProviderCapabilityFilter,
+  parseModelIdList,
+  removeCustomProviderFromSettings,
   resolveByokProfileForPreset,
+  resolveEffectiveImageModel,
+  resolveEffectiveSpeechModel,
+  resolveSpeechVoiceOptions,
+  slugifyProviderId,
   validateComposerAttachment,
+  validateCustomProviderDraft,
 } from "./main.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
@@ -806,5 +826,288 @@ describe("@pressmake/workbench M5 — CodeMirror 6, console bridge, attachments,
     const googleProfile = resolveByokProfileForPreset(settings, presets, "google");
     expect(googleProfile.modelId).toBe("gemini-3.8-flash");
     expect(googleProfile.thinkingLevel).toBe("high");
+  });
+});
+
+describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Default Routing, Custom Providers & Dynamic Voices", () => {
+  const baseSettings: AiSettings = {
+    activeEngine: "pi-byok",
+    byok: {
+      presetId: "openai",
+      providerId: "openai",
+      modelId: "gpt-4.1",
+    },
+    codex: {
+      enabled: false,
+      imageGenerationEnabled: true,
+      webSearchMode: "cached",
+      projectPermissions: {},
+    },
+    customProviders: [
+      {
+        id: "local-kokoro",
+        displayName: "Local Kokoro TTS",
+        enabled: true,
+        baseUrl: "http://127.0.0.1:8880/v1",
+        capabilities: ["speech"],
+        llmProtocol: "openai-completions",
+        speechProtocol: "openai-speech",
+        llmModels: [],
+        imageModels: [],
+        speechModels: ["kokoro-v1"],
+        defaultSpeechVoice: "af_heart",
+      },
+      {
+        id: "local-ollama",
+        displayName: "Local Ollama",
+        enabled: true,
+        baseUrl: "http://localhost:11434/v1",
+        capabilities: ["llm"],
+        llmProtocol: "openai-completions",
+        llmModels: ["qwen2.5-coder:32b"],
+        imageModels: [],
+        speechModels: [],
+      },
+    ],
+    mediaDefaults: {},
+  };
+
+  it("filters providers by capability pills (including audio grouping) and search query while partitioning connected vs available", () => {
+    const caps = buildFallbackMediaCapabilities(baseSettings, ["openai"]);
+
+    // Audio pill matches speech, sfx, and music providers
+    const audio = filterProvidersCatalog(caps.providers, { filter: "audio" });
+    expect(audio.connected.map((p) => p.id)).toEqual(
+      expect.arrayContaining(["openai", "pressmake-procedural", "local-kokoro"]),
+    );
+    expect(audio.available.map((p) => p.id)).toContain("google");
+    expect(audio.connected.some((p) => p.id === "local-ollama")).toBe(false);
+
+    // Image pill excludes pure LLM/audio providers
+    const image = filterProvidersCatalog(caps.providers, { filter: "image" });
+    expect(image.connected.map((p) => p.id)).toContain("openai");
+    expect(image.available.map((p) => p.id)).toEqual(
+      expect.arrayContaining(["google", "openrouter", "codex-cli"]),
+    );
+    expect(image.connected.some((p) => p.id === "pressmake-procedural")).toBe(false);
+
+    // Search query matches by name, model ID, or capability label
+    const byModel = filterProvidersCatalog(caps.providers, { filter: "all", query: "kokoro" });
+    expect(byModel.connected.map((p) => p.id)).toEqual(["local-kokoro"]);
+    expect(byModel.available).toHaveLength(0);
+
+    // Video/3D filters return empty when no providers declare those capabilities
+    const video = filterProvidersCatalog(caps.providers, { filter: "video" });
+    expect(video.connected).toHaveLength(0);
+    expect(video.available).toHaveLength(0);
+
+    const proc = caps.providers.find((p) => p.id === "pressmake-procedural")!;
+    expect(matchesProviderCapabilityFilter(proc, "audio")).toBe(true);
+    expect(matchesProviderCapabilityFilter(proc, "llm")).toBe(false);
+  });
+
+  it("handles capability default routing, per-request overrides, and cleanup on custom provider removal", () => {
+    expect(encodeMediaModelRef({ providerId: "openai", modelId: "gpt-image-1" })).toBe(
+      "openai::gpt-image-1",
+    );
+    expect(encodeMediaModelRef(null)).toBe("");
+    expect(decodeMediaModelRef("openai::gpt-image-1")).toEqual({
+      providerId: "openai",
+      modelId: "gpt-image-1",
+    });
+    expect(decodeMediaModelRef("")).toBeNull();
+    expect(decodeMediaModelRef("malformed")).toBeNull();
+
+    // Update mediaDefaults.image & mediaDefaults.speech
+    const withImageDefault = applyMediaDefaultChange(baseSettings, "image", {
+      providerId: "openai",
+      modelId: "dall-e-3",
+    });
+    const withBothDefaults = applyMediaDefaultChange(withImageDefault, "speech", {
+      providerId: "local-kokoro",
+      modelId: "kokoro-v1",
+    });
+    const caps = buildFallbackMediaCapabilities(withBothDefaults, ["openai", "google"]);
+
+    expect(caps.resolvedDefaults.image?.providerId).toBe("openai");
+    expect(caps.resolvedDefaults.image?.modelId).toBe("dall-e-3");
+    expect(caps.resolvedDefaults.speech?.providerId).toBe("local-kokoro");
+    expect(caps.resolvedDefaults.speech?.modelId).toBe("kokoro-v1");
+
+    // Per-request override takes priority over default; invalid override falls back to default
+    const imgOverride = resolveEffectiveImageModel(caps, "google::gemini-2.5-flash-image");
+    expect(imgOverride?.providerId).toBe("google");
+    expect(imgOverride?.modelId).toBe("gemini-2.5-flash-image");
+    expect(resolveEffectiveImageModel(caps, "missing::model")?.modelId).toBe("dall-e-3");
+    expect(resolveEffectiveImageModel(caps, "")?.modelId).toBe("dall-e-3");
+
+    const speechOverride = resolveEffectiveSpeechModel(caps, "google::gemini-3.1-flash-tts-preview");
+    expect(speechOverride?.providerId).toBe("google");
+    expect(resolveEffectiveSpeechModel(caps, "")?.providerId).toBe("local-kokoro");
+
+    // Deleting custom provider removes it from customProviders, clears mediaDefaults references, and resets active byok if targeted
+    const activeOnCustom: AiSettings = {
+      ...withBothDefaults,
+      byok: {
+        presetId: "custom-openai",
+        providerId: "local-kokoro",
+        modelId: "kokoro-v1",
+      },
+    };
+    const cleaned = removeCustomProviderFromSettings(activeOnCustom, "local-kokoro");
+    expect(cleaned.customProviders?.some((c) => c.id === "local-kokoro")).toBe(false);
+    expect(cleaned.mediaDefaults?.speech).toBeNull();
+    expect(cleaned.mediaDefaults?.image).toEqual({ providerId: "openai", modelId: "dall-e-3" });
+    expect(cleaned.byok.providerId).toBe("openai");
+  });
+
+  it("validates custom provider drafts, slugifies names cleanly, and detects loopback URLs", () => {
+    expect(slugifyProviderId("Local ComfyUI Gateway")).toBe("local-comfyui-gateway");
+    expect(slugifyProviderId("SiliconFlow / 硅基流动")).toBe("siliconflow");
+    expect(slugifyProviderId("纯中文网关")).toBe("custom-provider");
+    expect(slugifyProviderId("a")).toBe("a-api");
+
+    expect(isLoopbackBaseUrl("http://127.0.0.1:8880/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("http://localhost:11434/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("http://[::1]:8000/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("https://api.openai.com/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("not-a-url")).toBe(false);
+
+    expect(parseModelIdList("gpt-image-1, flux-dev，flux-dev\n sdxl")).toEqual([
+      "gpt-image-1",
+      "flux-dev",
+      "sdxl",
+    ]);
+
+    // Valid custom provider
+    const okRes = validateCustomProviderDraft(
+      {
+        id: "",
+        displayName: "SiliconFlow Studio",
+        baseUrl: "https://api.siliconflow.cn/v1/",
+        capabilities: ["llm", "image", "speech"],
+        llmProtocol: "openai-completions",
+        imageProtocol: "openai-images",
+        speechProtocol: "openai-speech",
+        llmModelsRaw: "deepseek-ai/DeepSeek-V3",
+        imageModelsRaw: "black-forest-labs/FLUX.1-schnell, flux-dev",
+        speechModelsRaw: "FunAudioLLM/CosyVoice2-0.5B",
+        defaultSpeechVoice: "alex",
+      },
+      ["local-kokoro"],
+    );
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.config.id).toBe("siliconflow-studio");
+      expect(okRes.config.baseUrl).toBe("https://api.siliconflow.cn/v1");
+      expect(okRes.config.imageModels).toEqual(["black-forest-labs/FLUX.1-schnell", "flux-dev"]);
+      expect(okRes.config.speechModels).toEqual(["FunAudioLLM/CosyVoice2-0.5B"]);
+      expect(okRes.config.defaultSpeechVoice).toBe("alex");
+    }
+
+    // Rejects built-in ID collision
+    expect(
+      validateCustomProviderDraft(
+        {
+          id: "openai",
+          displayName: "My OpenAI",
+          baseUrl: "https://mirror.example.com/v1",
+          capabilities: ["llm"],
+        },
+        [],
+      ).ok,
+    ).toBe(false);
+
+    // Rejects duplicate custom ID unless editing same ID
+    expect(
+      validateCustomProviderDraft(
+        {
+          id: "local-kokoro",
+          displayName: "Dup",
+          baseUrl: "http://127.0.0.1:8880/v1",
+          capabilities: ["speech"],
+        },
+        ["local-kokoro"],
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateCustomProviderDraft(
+        {
+          id: "local-kokoro",
+          displayName: "Edited Kokoro",
+          baseUrl: "http://127.0.0.1:8880/v1",
+          capabilities: ["speech"],
+        },
+        ["local-kokoro"],
+        "local-kokoro",
+      ).ok,
+    ).toBe(true);
+
+    // Rejects non-http(s) URL and empty capabilities
+    expect(
+      validateCustomProviderDraft(
+        {
+          id: "bad-url",
+          displayName: "Bad URL",
+          baseUrl: "ftp://example.com/v1",
+          capabilities: ["llm"],
+        },
+        [],
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateCustomProviderDraft(
+        {
+          id: "no-caps",
+          displayName: "No Caps",
+          baseUrl: "https://example.com/v1",
+          capabilities: [],
+        },
+        [],
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("dynamically selects preset and freeform speech voices per model protocol", () => {
+    const openaiModel: CapabilityModelOption = {
+      providerId: "openai",
+      providerName: "OpenAI",
+      modelId: "gpt-4o-mini-tts",
+      displayName: "gpt-4o-mini-tts",
+      capability: "speech",
+      protocol: "openai-speech",
+    };
+    const openaiVoices = resolveSpeechVoiceOptions(openaiModel);
+    expect(openaiVoices.voices).toEqual(OPENAI_SPEECH_VOICES);
+    expect(openaiVoices.defaultVoice).toBe("coral");
+    expect(openaiVoices.supportsFreeform).toBe(true);
+
+    const geminiModel: CapabilityModelOption = {
+      providerId: "google",
+      providerName: "Google Gemini",
+      modelId: "gemini-3.1-flash-tts-preview",
+      displayName: "gemini-3.1-flash-tts-preview",
+      capability: "speech",
+      protocol: "gemini-tts",
+    };
+    const geminiVoices = resolveSpeechVoiceOptions(geminiModel);
+    expect(geminiVoices.voices).toEqual(GEMINI_TTS_VOICES);
+    expect(geminiVoices.defaultVoice).toBe("Sadaltager");
+    expect(geminiVoices.supportsFreeform).toBe(false);
+
+    // Open-source local TTS gateway with no preset voices -> supportsFreeform = true
+    const kokoroModel: CapabilityModelOption = {
+      providerId: "local-kokoro",
+      providerName: "Local Kokoro",
+      modelId: "kokoro-v1",
+      displayName: "kokoro-v1",
+      capability: "speech",
+      protocol: "openai-speech",
+      voices: [],
+      supportsFreeformVoice: true,
+    };
+    const kokoroVoices = resolveSpeechVoiceOptions(kokoroModel);
+    expect(kokoroVoices.voices).toHaveLength(0);
+    expect(kokoroVoices.supportsFreeform).toBe(true);
   });
 });
