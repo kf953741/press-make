@@ -816,13 +816,15 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
     await expect(invoke(IPC_CHANNELS.getLanPreviewStatus)).resolves.toMatchObject({ active: true });
     await expect(invoke(IPC_CHANNELS.stopLanPreview)).resolves.toEqual({ ok: true });
 
-    // 4. generateTtsAsset
+    // 4. generateTtsAsset & generateAndAdoptAsset forward providerId/modelId overrides
     await expect(
       invoke(IPC_CHANNELS.generateTtsAsset, {
         projectId: "proj-m5",
         projectSessionId,
         text: "Hello captain",
-        voice: "Leda",
+        providerId: "openai",
+        model: "gpt-4o-mini-tts",
+        voice: "coral",
         adoptIntoProject: false,
       }),
     ).resolves.toMatchObject({ outputPath: "assets/audio/tts-test.wav" });
@@ -832,8 +834,33 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
         projectId: "proj-m5",
         projectSessionId,
         text: "Hello captain",
-        voice: "Leda",
+        providerId: "openai",
+        model: "gpt-4o-mini-tts",
+        voice: "coral",
         adoptIntoProject: false,
+      }),
+      300_000,
+    );
+
+    await invoke(IPC_CHANNELS.generateAndAdoptAsset, {
+      projectId: "proj-m5",
+      projectSessionId,
+      slotId: "hero",
+      prompt: "Captain portrait",
+      providerId: "openrouter",
+      modelId: "openai/gpt-5-image-mini",
+      useCurrentSlotAsReference: false,
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+    });
+    expect(call).toHaveBeenCalledWith(
+      "generateAndAdoptAsset",
+      expect.objectContaining({
+        projectId: "proj-m5",
+        projectSessionId,
+        slotId: "hero",
+        providerId: "openrouter",
+        modelId: "openai/gpt-5-image-mini",
       }),
       300_000,
     );

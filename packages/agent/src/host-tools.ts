@@ -41,6 +41,8 @@ export interface CandidatePlaytestToolOutput {
 
 export interface UnifiedHostGenerateImageArgs {
   prompt: string;
+  providerId?: string;
+  modelId?: string;
   aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
   transparentBackground?: boolean;
   referenceImages?: Array<{
@@ -60,6 +62,7 @@ export interface UnifiedHostGenerateImageOutput {
 
 export interface UnifiedHostGenerateTtsArgs {
   text: string;
+  providerId?: string;
   voice?: string;
   stylePrompt?: string;
   model?: string;
@@ -392,7 +395,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
       type: "function",
       name: "pressmake_generate_image",
       description:
-        "Generate a custom 2D game sprite, icon, tile, or background image directly into the candidate workspace (args: prompt, outputPath, aspectRatio?, transparentBackground?, referencePaths?). When transparentBackground=true on PNG output, automatically applies alpha background removal.",
+        "Generate a custom 2D game sprite, icon, tile, or background image directly into the candidate workspace via the configured image provider (args: prompt, outputPath, providerId?, modelId?, aspectRatio?, transparentBackground?, referencePaths?). When transparentBackground=true on PNG output, automatically applies alpha background removal.",
       inputSchema: {
         type: "object",
         properties: {
@@ -400,6 +403,14 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           outputPath: {
             type: "string",
             description: "Workspace-relative image path ending in .png, .jpg, .jpeg, or .webp",
+          },
+          providerId: {
+            type: "string",
+            description: "Optional connected image provider ID override (defaults to creator's configured image provider)",
+          },
+          modelId: {
+            type: "string",
+            description: "Optional image model ID override for the selected provider",
           },
           aspectRatio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] },
           transparentBackground: { type: "boolean" },
@@ -420,21 +431,32 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
       type: "function",
       name: "pressmake_generate_tts",
       description:
-        "Synthesize natural voiceover, character dialogue, or announcer lines as a Web-ready 16-bit PCM .wav file via Gemini TTS (args: text, outputPath, voice?, stylePrompt?, model?, speakers?).",
+        "Synthesize natural voiceover, character dialogue, or announcer lines as a Web-ready .wav or .mp3 audio file via the configured speech provider (args: text, outputPath, providerId?, modelId?, model?, voice?, stylePrompt?, speakers?).",
       inputSchema: {
         type: "object",
         properties: {
           text: { type: "string", description: "Spoken script text to synthesize (1-4000 chars)" },
           outputPath: {
             type: "string",
-            description: "Workspace-relative .wav output path (e.g. assets/audio/voice_intro.wav)",
+            description: "Workspace-relative .wav or .mp3 output path (e.g. assets/audio/voice_intro.wav)",
+          },
+          providerId: {
+            type: "string",
+            description: "Optional connected speech provider ID override (defaults to creator's configured speech provider)",
+          },
+          modelId: {
+            type: "string",
+            description: "Optional speech model ID override",
+          },
+          model: {
+            type: "string",
+            description: "Alias for modelId: optional speech model override",
           },
           voice: {
             type: "string",
-            description: "Prebuilt Gemini voice (default Sadaltager; e.g. Sadaltager, Leda, Puck, Kore, Fenrir, Zephyr, Charon, Aoede, Orus)",
+            description: "Optional voice name supported by the active speech provider (e.g. coral/alloy/nova, Sadaltager/Leda, or a custom local voice ID)",
           },
-          stylePrompt: { type: "string", description: "Optional performance direction or emotion prompt" },
-          model: { type: "string", description: "Optional Gemini TTS model override" },
+          stylePrompt: { type: "string", description: "Optional performance direction or tone prompt" },
           speakers: {
             type: "array",
             maxItems: 4,
@@ -646,8 +668,19 @@ export async function executeUnifiedHostTool(
         }
       }
 
+      const providerId =
+        typeof rawArgs.providerId === "string" && rawArgs.providerId.trim()
+          ? rawArgs.providerId.trim()
+          : undefined;
+      const modelId =
+        typeof rawArgs.modelId === "string" && rawArgs.modelId.trim()
+          ? rawArgs.modelId.trim()
+          : undefined;
+
       const generated = await ctx.callbacks.generateImage({
         prompt,
+        ...(providerId ? { providerId } : {}),
+        ...(modelId ? { modelId } : {}),
         ...(aspectRatio ? { aspectRatio } : {}),
         ...(transparentBackground !== undefined ? { transparentBackground } : {}),
         ...(referenceImages.length ? { referenceImages } : {}),
@@ -701,15 +734,22 @@ export async function executeUnifiedHostTool(
         throw new Error("text exceeds maximum length of 4000 characters");
       }
       const safeOutputPath = assertSafeRelativePosixPath(rawOutputPath);
-      if (!safeOutputPath.toLowerCase().endsWith(".wav")) {
-        throw new Error("outputPath must be a workspace-relative .wav file path");
+      const lowerOut = safeOutputPath.toLowerCase();
+      if (!lowerOut.endsWith(".wav") && !lowerOut.endsWith(".mp3")) {
+        throw new Error("outputPath must be a workspace-relative .wav or .mp3 file path");
       }
+      const providerId =
+        typeof rawArgs.providerId === "string" && rawArgs.providerId.trim()
+          ? rawArgs.providerId.trim()
+          : undefined;
       const voice = typeof rawArgs.voice === "string" && rawArgs.voice.trim() ? rawArgs.voice.trim() : undefined;
       const stylePrompt =
         typeof rawArgs.stylePrompt === "string" && rawArgs.stylePrompt.trim()
           ? rawArgs.stylePrompt.trim()
           : undefined;
-      const model = typeof rawArgs.model === "string" && rawArgs.model.trim() ? rawArgs.model.trim() : undefined;
+      const rawModel =
+        (typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? rawArgs.modelId.trim() : undefined) ??
+        (typeof rawArgs.model === "string" && rawArgs.model.trim() ? rawArgs.model.trim() : undefined);
       let speakers: TtsSpeakerSpec[] | undefined;
       if (Array.isArray(rawArgs.speakers) && rawArgs.speakers.length > 0) {
         speakers = rawArgs.speakers.slice(0, 4).map((s) => TtsSpeakerSpecSchema.parse(s));
@@ -717,24 +757,37 @@ export async function executeUnifiedHostTool(
 
       const generated = await ctx.callbacks.generateTts({
         text,
+        ...(providerId ? { providerId } : {}),
         ...(voice ? { voice } : {}),
         ...(stylePrompt ? { stylePrompt } : {}),
-        ...(model ? { model } : {}),
+        ...(rawModel ? { model: rawModel } : {}),
         ...(speakers?.length ? { speakers } : {}),
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
-      const wavBytes = Buffer.from(generated.bytesBase64, "base64");
-      if (wavBytes.byteLength === 0) {
-        throw new Error("TTS generator returned empty WAV bytes");
+      if (generated.mediaType === "audio/wav" && !lowerOut.endsWith(".wav")) {
+        throw new Error(
+          `Speech provider returned audio/wav, so outputPath must end with .wav (got "${safeOutputPath}")`,
+        );
       }
-      await ctx.ops.writeBytes(safeOutputPath, wavBytes, { maxFileBytes: 16 * 1024 * 1024 });
+      if (generated.mediaType === "audio/mpeg" && !lowerOut.endsWith(".mp3")) {
+        throw new Error(
+          `Speech provider returned audio/mpeg, so outputPath must end with .mp3 (got "${safeOutputPath}")`,
+        );
+      }
+      const audioBytes = Buffer.from(generated.bytesBase64, "base64");
+      if (audioBytes.byteLength === 0) {
+        throw new Error("TTS generator returned empty audio bytes");
+      }
+      await ctx.ops.writeBytes(safeOutputPath, audioBytes, { maxFileBytes: 16 * 1024 * 1024 });
       const summary = {
         outputPath: safeOutputPath,
+        mediaType: generated.mediaType,
+        provider: generated.provider,
         durationSec: generated.durationSec,
         sampleRate: generated.sampleRate,
         voice: generated.voice,
         model: generated.model,
-        bytes: wavBytes.byteLength,
+        bytes: audioBytes.byteLength,
       };
       return {
         ok: true,

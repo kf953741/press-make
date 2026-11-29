@@ -330,6 +330,8 @@ export function attachStudioHost(
               ...(turnToken ? { turnToken } : {}),
               params: {
                 prompt: req.prompt,
+                ...(req.providerId ? { providerId: req.providerId } : {}),
+                ...(req.modelId ? { modelId: req.modelId } : {}),
                 aspectRatio: req.aspectRatio,
                 transparentBackground: req.transparentBackground,
                 idempotencyKey: req.idempotencyKey,
@@ -374,6 +376,7 @@ export function attachStudioHost(
             ...(turnToken ? { turnToken } : {}),
             params: {
               text: req.text,
+              ...(req.providerId ? { providerId: req.providerId } : {}),
               ...(req.voice ? { voice: req.voice } : {}),
               ...(req.stylePrompt ? { stylePrompt: req.stylePrompt } : {}),
               ...(req.model ? { model: req.model } : {}),

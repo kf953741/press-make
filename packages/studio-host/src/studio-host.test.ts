@@ -3052,6 +3052,112 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     }
   }, 60_000);
 
+  it("M5R: forwards providerId/modelId overrides and adopts MP3 speech output (.mp3)", async () => {
+    const targetDir = path.join(tmpRoot, "m5r-provider-overrides");
+    const fakeMp3 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+      Buffer.from([0xff, 0xfb, 0x90, 0x00]),
+      Buffer.alloc(2048, 0x42),
+    ]);
+    let seenImageReq: { providerId?: string; modelId?: string } | undefined;
+    let seenTtsReq: { providerId?: string; model?: string } | undefined;
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      mediaProviderFactory: () => ({
+        providerAccountId: "media-default",
+        modelName: "auto-image",
+        provider: {
+          id: "media-router",
+          displayName: "Media Image Generator",
+          kind: "byok-http",
+          guaranteesIdempotencyKeyDedup: false,
+          async isAvailable() { return true; },
+          async generateImage(req) {
+            seenImageReq = {
+              ...(req.providerId ? { providerId: req.providerId } : {}),
+              ...(req.modelId ? { modelId: req.modelId } : {}),
+            };
+            return {
+              outcome: "completed",
+              bytes: makeRealPng(128, 128, [240, 120, 40]),
+              mediaType: "image/png",
+              provider: req.providerId ?? "openai",
+              model: req.modelId ?? "gpt-image-1",
+              providerJobId: "openai-job-1",
+              costUsd: 0.02,
+            };
+          },
+        },
+      }),
+      ttsProviderFactory: () => ({
+        async generateTts(req) {
+          seenTtsReq = {
+            ...(req.providerId ? { providerId: req.providerId } : {}),
+            ...(req.model ? { model: req.model } : {}),
+          };
+          return {
+            bytesBase64: fakeMp3.toString("base64"),
+            mediaType: "audio/mpeg",
+            sampleRate: 44100,
+            durationSec: 0.25,
+            provider: req.providerId ?? "local-kokoro",
+            model: req.model ?? "kokoro-v1",
+            voice: req.voice ?? "af_bella",
+            costUsd: 0,
+          };
+        },
+      }),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M5R Overrides",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(ids);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const s1 = await host.getProjectState();
+      const slot = s1.assetsManifest!.slots.find((s) => s.kind === "sprite" || s.kind === "poster")!;
+
+      const imgRes = await host.generateAndAdoptAsset({
+        ...ids,
+        slotId: slot.slotId,
+        prompt: "Golden compass",
+        providerId: "openai",
+        modelId: "gpt-image-1-mini",
+        useCurrentSlotAsReference: false,
+        expectedRevision: 1,
+        expectedCasVersion: s1.pointers.casVersion,
+      });
+      expect(imgRes.committed, imgRes.errorMessage).toBe(true);
+      expect(seenImageReq).toEqual({ providerId: "openai", modelId: "gpt-image-1-mini" });
+
+      const s2 = await host.getProjectState();
+      const ttsRes = await host.generateTtsAsset({
+        ...ids,
+        text: "New high score!",
+        providerId: "local-kokoro",
+        model: "kokoro-v1",
+        voice: "af_bella",
+        outputPath: "assets/audio/highscore.wav",
+        adoptIntoProject: true,
+        expectedRevision: 2,
+        expectedCasVersion: s2.pointers.casVersion,
+      });
+      expect(seenTtsReq).toEqual({ providerId: "local-kokoro", model: "kokoro-v1" });
+      expect(ttsRes.outputPath).toBe("assets/audio/highscore.mp3");
+      expect(ttsRes.turnResult?.committed, ttsRes.turnResult?.errorMessage).toBe(true);
+      const writtenMp3 = await readFile(path.join(targetDir, "assets", "audio", "highscore.mp3"));
+      expect(writtenMp3.subarray(0, 3).toString("ascii")).toBe("ID3");
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
   it("M5: persists actual Gemini provider/model provenance across ledger ops, cost ledger, and adopted assets.manifest.json", async () => {
     const targetDir = path.join(tmpRoot, "m5-gemini-image-prov");
     const unconfiguredHost = new StudioHost({ playtest: makePassingPlaytestExecutor() });
@@ -3077,7 +3183,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           expectedRevision: 1,
           expectedCasVersion: s0.pointers.casVersion,
         }),
-      ).rejects.toThrow(/Google Gemini API Key.*Codex/i);
+      ).rejects.toThrow(/设置.*服务商/);
     } finally {
       await unconfiguredHost.closeProject();
     }

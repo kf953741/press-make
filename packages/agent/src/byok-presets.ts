@@ -6,7 +6,16 @@ import {
 } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ByokApiProtocol, ByokPresetId } from "@pressmake/protocol";
+import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { redactSecrets } from "./redact.js";
+
+const BUILTIN_BYOK_PRESET_IDS = new Set<string>([
+  "openai",
+  "anthropic",
+  "google",
+  "deepseek",
+  "openrouter",
+]);
 
 type ProviderConfigInput = Parameters<ModelRuntime["registerProvider"]>[1];
 
@@ -102,6 +111,7 @@ export interface CreateConfiguredRuntimeParams {
   apiKey?: string;
   baseUrl?: string;
   apiProtocol?: ByokApiProtocol;
+  allowBaseUrlOverride?: boolean;
   modelMetadata?: ByokModelCapabilitiesMetadata;
 }
 
@@ -210,22 +220,33 @@ export function resolveByokEndpointConfig(params: {
   modelId?: string;
   baseUrl?: string;
   apiProtocol?: ByokApiProtocol;
+  allowBaseUrlOverride?: boolean;
 }): ResolvedByokEndpoint {
-  const presetId: ByokPresetId = params.presetId ?? "openai";
+  const rawProviderId = params.providerId?.trim();
+  const presetId: ByokPresetId =
+    params.presetId ??
+    (rawProviderId && !BUILTIN_BYOK_PRESET_IDS.has(rawProviderId) ? "custom-openai" : "openai");
   const preset = getByokPreset(presetId);
   const modelId = params.modelId?.trim() || preset.defaultModelId;
   if (presetId !== "custom-openai") {
+    const overrideBaseUrl =
+      params.allowBaseUrlOverride === true && params.baseUrl?.trim()
+        ? params.baseUrl.trim()
+        : undefined;
     return {
       presetId,
       providerId: preset.providerId,
       modelId,
+      ...(overrideBaseUrl ? { baseUrl: overrideBaseUrl } : {}),
       apiProtocol: preset.defaultApiProtocol,
     };
   }
   const trimmedBaseUrl = params.baseUrl?.trim() || undefined;
+  const effectiveProviderId =
+    rawProviderId && !BUILTIN_BYOK_PRESET_IDS.has(rawProviderId) ? rawProviderId : "custom-openai";
   return {
     presetId: "custom-openai",
-    providerId: "custom-openai",
+    providerId: effectiveProviderId,
     modelId,
     ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
     apiProtocol: params.apiProtocol ?? preset.defaultApiProtocol,
@@ -281,6 +302,10 @@ export async function createConfiguredModelRuntime(
     throw new Error(`Invalid Base URL "${effectiveBaseUrl}": must start with http:// or https://`);
   }
 
+  const runtimeApiKey =
+    params.apiKey?.trim() ||
+    (isLoopbackBaseUrl(effectiveBaseUrl) ? "pressmake-local-no-key" : undefined);
+
   const inferred = inferFallbackModelCapabilities(
     resolvedCfg.modelId,
     resolvedCfg.apiProtocol,
@@ -291,7 +316,7 @@ export async function createConfiguredModelRuntime(
     name: preset?.displayName ?? resolvedCfg.providerId,
     baseUrl: effectiveBaseUrl,
     api: effectiveProtocol,
-    ...(params.apiKey ? { apiKey: params.apiKey } : {}),
+    ...(runtimeApiKey ? { apiKey: runtimeApiKey } : {}),
     models: [
       {
         id: resolvedCfg.modelId,
@@ -309,8 +334,8 @@ export async function createConfiguredModelRuntime(
   };
 
   runtime.registerProvider(customProviderId, providerConfig);
-  if (params.apiKey) {
-    await runtime.setRuntimeApiKey(customProviderId, params.apiKey);
+  if (runtimeApiKey) {
+    await runtime.setRuntimeApiKey(customProviderId, runtimeApiKey);
   }
 
   const resolved = runtime.getModel(customProviderId, resolvedCfg.modelId);
@@ -330,11 +355,12 @@ export interface ByokConnectionTestResult {
 }
 
 export async function testByokConnection(
-  params: CreateConfiguredRuntimeParams & { apiKey: string; timeoutMs?: number },
+  params: CreateConfiguredRuntimeParams & { apiKey?: string; timeoutMs?: number },
 ): Promise<ByokConnectionTestResult> {
   const startedAt = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 15_000);
+  const secretList = params.apiKey ? [params.apiKey] : [];
   try {
     const { runtime, model } = await createConfiguredModelRuntime(params);
     const msg = await runtime.completeSimple(
@@ -356,9 +382,7 @@ export async function testByokConnection(
         latencyMs: Date.now() - startedAt,
         providerId: params.providerId,
         modelId: params.modelId,
-        errorMessage: redactSecrets(msg.errorMessage || "Model returned an error response", [
-          params.apiKey,
-        ]),
+        errorMessage: redactSecrets(msg.errorMessage || "Model returned an error response", secretList),
       };
     }
     const text = redactSecrets(
@@ -368,7 +392,7 @@ export async function testByokConnection(
         .join("")
         .trim()
         .slice(0, 80),
-      [params.apiKey],
+      secretList,
     );
     return {
       ok: true,
@@ -383,9 +407,7 @@ export async function testByokConnection(
       latencyMs: Date.now() - startedAt,
       providerId: params.providerId,
       modelId: params.modelId,
-      errorMessage: redactSecrets(err instanceof Error ? err.message : String(err), [
-        params.apiKey,
-      ]),
+      errorMessage: redactSecrets(err instanceof Error ? err.message : String(err), secretList),
     };
   } finally {
     clearTimeout(timer);
@@ -419,6 +441,8 @@ export interface DiscoverByokModelsParams {
   providerId?: string;
   baseUrl?: string;
   apiProtocol?: ByokApiProtocol;
+  allowBaseUrlOverride?: boolean;
+  suggestedModels?: readonly string[];
   apiKey?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -691,19 +715,38 @@ export async function discoverByokModels(
     ...(params.providerId !== undefined ? { providerId: params.providerId } : {}),
     ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
     ...(params.apiProtocol !== undefined ? { apiProtocol: params.apiProtocol } : {}),
+    ...(params.allowBaseUrlOverride !== undefined
+      ? { allowBaseUrlOverride: params.allowBaseUrlOverride }
+      : {}),
   });
   const preset = getByokPreset(resolved.presetId);
   const builtin = await listBuiltinByokModels(resolved.presetId);
+  const customFallbackModels: ByokModelCatalogItem[] | null =
+    params.suggestedModels && params.suggestedModels.length > 0
+      ? params.suggestedModels
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .map((id) => ({
+            id,
+            name: id,
+            providerId: resolved.providerId,
+            source: "preset" as const,
+            recommended: true,
+          }))
+      : null;
+  const fallbackSource: "builtin" | "preset" = customFallbackModels ? "preset" : builtin.source;
+  const fallbackModels = customFallbackModels ?? builtin.models;
   const effectiveBaseUrl = resolved.baseUrl?.trim() || preset.defaultBaseUrl;
   const apiKey = params.apiKey?.trim() || "";
+  const loopback = isLoopbackBaseUrl(effectiveBaseUrl);
   const secrets = apiKey ? [apiKey] : [];
 
   if (!effectiveBaseUrl || !/^https?:\/\//i.test(effectiveBaseUrl)) {
     return {
       presetId: resolved.presetId,
       providerId: resolved.providerId,
-      source: builtin.source,
-      models: builtin.models,
+      source: fallbackSource,
+      models: fallbackModels,
       fetchedAt,
       ...(resolved.presetId === "custom-openai"
         ? { warning: "填写 Base URL 与 API Key 后可点击「刷新模型」自动拉取列表。" }
@@ -711,13 +754,13 @@ export async function discoverByokModels(
     };
   }
 
-  // Without an API key, return the rich built-in catalog immediately (zero wasted 401s).
-  if (!apiKey) {
+  // Without an API key (and not a keyless local loopback gateway), return built-in/preset catalog immediately.
+  if (!apiKey && !loopback) {
     return {
       presetId: resolved.presetId,
       providerId: resolved.providerId,
-      source: builtin.source,
-      models: builtin.models,
+      source: fallbackSource,
+      models: fallbackModels,
       fetchedAt,
     };
   }
@@ -725,11 +768,11 @@ export async function discoverByokModels(
   const fetchFn = params.fetchImpl ?? fetch;
   const headers: Record<string, string> = { accept: "application/json" };
   if (resolved.apiProtocol === "google-generative-ai") {
-    headers["x-goog-api-key"] = apiKey;
+    if (apiKey) headers["x-goog-api-key"] = apiKey;
   } else if (resolved.apiProtocol === "anthropic-messages") {
-    headers["x-api-key"] = apiKey;
+    if (apiKey) headers["x-api-key"] = apiKey;
     headers["anthropic-version"] = "2023-06-01";
-  } else {
+  } else if (apiKey) {
     headers["authorization"] = `Bearer ${apiKey}`;
   }
 
@@ -779,11 +822,14 @@ export async function discoverByokModels(
     }
 
     if (discovered.size > 0) {
+      const sortPreset: ByokPresetDefinition = customFallbackModels
+        ? { ...preset, suggestedModels: params.suggestedModels ?? [] }
+        : preset;
       return {
         presetId: resolved.presetId,
         providerId: resolved.providerId,
         source: "live",
-        models: sortByokModels([...discovered.values()], preset),
+        models: sortByokModels([...discovered.values()], sortPreset),
         fetchedAt,
       };
     }
@@ -791,8 +837,8 @@ export async function discoverByokModels(
     return {
       presetId: resolved.presetId,
       providerId: resolved.providerId,
-      source: builtin.source,
-      models: builtin.models,
+      source: fallbackSource,
+      models: fallbackModels,
       fetchedAt,
       warning: "在线未返回可用对话模型，已显示内置目录。",
     };
@@ -802,8 +848,8 @@ export async function discoverByokModels(
     return {
       presetId: resolved.presetId,
       providerId: resolved.providerId,
-      source: builtin.source,
-      models: builtin.models,
+      source: fallbackSource,
+      models: fallbackModels,
       fetchedAt,
       warning: `在线拉取失败（${cleanMsg}），已显示内置目录。`,
       errorMessage: cleanMsg,

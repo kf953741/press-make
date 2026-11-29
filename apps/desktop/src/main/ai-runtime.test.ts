@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import {
   ClaudeCodeCodingSession,
   PiCodingSession,
   encodePngRgba,
+  wrapPcm16LeToWav,
   type ClaudeCodeCodingSessionOptions,
   type PiCodingSessionOptions,
 } from "@pressmake/agent";
@@ -263,9 +265,282 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
       expect(msg).toContain("[REDACTED_SECRET]");
     }
 
-    // Delete Google key while imageProvider="gemini" -> rejects cleanly even though Codex is enabled
+    // Delete Google key -> explicit providerId="google" rejects cleanly even while Codex is enabled,
+    // and auto gracefully falls back to Codex until Codex is also disabled!
     await secretStore.deleteSecret("google");
-    await expect(runtime.generateImage({ prompt: "star" }, new AbortController().signal)).rejects.toThrow(/Google Gemini API Key/);
+    await expect(
+      runtime.generateImage({ prompt: "star", providerId: "google" }, new AbortController().signal),
+    ).rejects.toThrow(/尚未连接|设置 → 服务商/);
+    const fallbackCodex = await runtime.generateImage({ prompt: "star" }, new AbortController().signal);
+    expect(fallbackCodex.provider).toBe("codex-cli");
+    await runtime.saveSettings({ codex: { enabled: false, imageGenerationEnabled: false } });
+    await expect(runtime.generateImage({ prompt: "star" }, new AbortController().signal)).rejects.toThrow(
+      /设置 → 服务商/,
+    );
+
+    await runtime.disposeAll();
+  });
+
+  it("routes multi-provider image/speech (OpenAI, OpenRouter, keyless localhost custom), per-request overrides, and custom LLM providers", async () => {
+    const png = makeTinyPng();
+    const wav = wrapPcm16LeToWav(Buffer.alloc(24000), 24000, 1);
+    const mp3 = Buffer.concat([
+      Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+      Buffer.from([0xff, 0xfb, 0x90, 0x00]),
+      Buffer.alloc(4096, 0x55),
+    ]);
+    const openAiSecret = "sk-openai-multi-secret-1234567890";
+    const openRouterSecret = "sk-or-v1-multi-secret-9876543210";
+
+    const seenCalls: Array<{ url: string; auth: string | null; body?: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const auth = headers.get("authorization");
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      seenCalls.push({ url, auth, ...(body ? { body } : {}) });
+
+      if (url.endsWith("/images/generations")) {
+        return new Response(JSON.stringify({ data: [{ b64_json: png.toString("base64") }] }), { status: 200 });
+      }
+      if (url.endsWith("/chat/completions")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  images: [{ image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://api.openai.com/v1/audio/speech") {
+        return new Response(new Uint8Array(wav), { status: 200, headers: { "content-type": "audio/wav" } });
+      }
+      if (url === "http://127.0.0.1:8880/v1/audio/speech") {
+        return new Response(new Uint8Array(mp3), { status: 200, headers: { "content-type": "audio/mpeg" } });
+      }
+      if (url === "http://127.0.0.1:11434/v1/models") {
+        return new Response(
+          JSON.stringify({ data: [{ id: "qwen2.5-coder:14b" }, { id: "llama3.3:8b" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(`Unexpected ${url}`, { status: 404 });
+    });
+
+    await secretStore.setSecret("openai", openAiSecret);
+    await secretStore.setSecret("openrouter", openRouterSecret);
+
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath, fetchImpl: fetchMock });
+
+    // Rejects colliding or duplicate customProvider IDs
+    await expect(
+      runtime.saveSettings({
+        customProviders: [
+          {
+            id: "openai",
+            displayName: "Bad",
+            enabled: true,
+            baseUrl: "http://127.0.0.1:8000/v1",
+            capabilities: ["llm"],
+            llmProtocol: "openai-completions",
+            llmModels: ["x"],
+            imageModels: [],
+            speechModels: [],
+          },
+        ],
+      }),
+    ).rejects.toThrow(/冲突/);
+
+    // Save custom keyless loopback providers + mediaDefaults + built-in override
+    await runtime.saveSettings({
+      providers: {
+        openai: { baseUrl: "https://api.openai.com/v1", defaultSpeechVoice: "coral" },
+      },
+      customProviders: [
+        {
+          id: "local-kokoro",
+          displayName: "Local Kokoro & Flux",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:8880/v1",
+          capabilities: ["image", "speech"],
+          llmProtocol: "openai-completions",
+          imageProtocol: "openai-images",
+          speechProtocol: "openai-speech",
+          llmModels: [],
+          imageModels: ["flux-schnell"],
+          speechModels: ["kokoro-v1"],
+          defaultSpeechVoice: "af_bella",
+        },
+        {
+          id: "local-ollama",
+          displayName: "Local Ollama",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:11434/v1",
+          capabilities: ["llm"],
+          llmProtocol: "openai-completions",
+          llmModels: ["qwen2.5-coder:14b"],
+          imageModels: [],
+          speechModels: [],
+        },
+      ],
+      mediaDefaults: {
+        image: { providerId: "openai", modelId: "gpt-image-1" },
+        speech: { providerId: "openai", modelId: "gpt-4o-mini-tts" },
+      },
+    });
+
+    const caps = await runtime.getMediaCapabilities();
+    expect(caps.imageAvailable).toBe(true);
+    expect(caps.speechAvailable).toBe(true);
+    expect(caps.resolvedDefaults.image).toMatchObject({ providerId: "openai", modelId: "gpt-image-1" });
+    expect(caps.resolvedDefaults.speech).toMatchObject({ providerId: "openai", modelId: "gpt-4o-mini-tts" });
+
+    // 1. Default image -> OpenAI gpt-image-1; per-request override -> OpenRouter & keyless localhost Flux
+    const openAiImg = await runtime.generateImage({ prompt: "coin", transparentBackground: true }, new AbortController().signal);
+    expect(openAiImg.provider).toBe("openai");
+    expect(openAiImg.model).toBe("gpt-image-1");
+
+    const orImg = await runtime.generateImage(
+      { prompt: "dragon", providerId: "openrouter", modelId: "openai/gpt-5-image-mini" },
+      new AbortController().signal,
+    );
+    expect(orImg.provider).toBe("openrouter");
+    expect(orImg.model).toBe("openai/gpt-5-image-mini");
+
+    const localImg = await runtime.generateImage(
+      { prompt: "forest tile", providerId: "local-kokoro", modelId: "flux-schnell" },
+      new AbortController().signal,
+    );
+    expect(localImg.provider).toBe("local-kokoro");
+    expect(localImg.model).toBe("flux-schnell");
+    const localImgCall = seenCalls.find((c) => c.url === "http://127.0.0.1:8880/v1/images/generations");
+    expect(localImgCall?.auth).toBeNull();
+
+    // 2. Default speech -> OpenAI coral WAV; per-request override -> keyless localhost Kokoro MP3 with default voice af_bella
+    const openAiSpeech = await runtime.generateTts({ text: "Welcome!" }, new AbortController().signal);
+    expect(openAiSpeech.provider).toBe("openai");
+    expect(openAiSpeech.voice).toBe("coral");
+    expect(openAiSpeech.mediaType).toBe("audio/wav");
+
+    const localSpeech = await runtime.generateTts(
+      { text: "Ready!", providerId: "local-kokoro", model: "kokoro-v1" },
+      new AbortController().signal,
+    );
+    expect(localSpeech.provider).toBe("local-kokoro");
+    expect(localSpeech.voice).toBe("af_bella");
+    expect(localSpeech.mediaType).toBe("audio/mpeg");
+
+    // 3. Keyless custom LLM provider discovery via listByokModels
+    const discovered = await runtime.listByokModels({ providerId: "local-ollama", forceRefresh: true });
+    expect(discovered.source).toBe("live");
+    expect(discovered.providerId).toBe("local-ollama");
+    expect(discovered.models.map((m) => m.id)).toContain("qwen2.5-coder:14b");
+
+    // 4. Keyless custom LLM provider live testByok + PiCodingSession runAgentTurn!
+    const localLlmServer = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        'data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"qwen2.5-coder:14b","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      );
+    });
+    await new Promise<void>((resolve) => localLlmServer.listen(0, "127.0.0.1", resolve));
+    const llmPort = (localLlmServer.address() as { port: number }).port;
+    try {
+      await runtime.saveSettings({
+        customProviders: [
+          {
+            id: "local-ollama",
+            displayName: "Local Ollama",
+            enabled: true,
+            baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+            capabilities: ["llm"],
+            llmProtocol: "openai-completions",
+            llmModels: ["qwen2.5-coder:14b"],
+            imageModels: [],
+            speechModels: [],
+          },
+        ],
+        activeEngine: "pi-byok",
+        byok: {
+          presetId: "custom-openai",
+          providerId: "local-ollama",
+          modelId: "qwen2.5-coder:14b",
+        },
+      });
+
+      const testRes = await runtime.testByok({ providerId: "local-ollama" });
+      expect(testRes.ok, testRes.errorMessage).toBe(true);
+      expect(testRes.providerId).toBe("local-ollama");
+      expect(testRes.replyPreview).toContain("OK");
+
+      // Verify runAgentTurn passes keyless custom provider cleanly to PiCodingSession
+      let seenCustomPiOpts: PiCodingSessionOptions | undefined;
+      vi.spyOn(PiCodingSession.prototype, "run").mockImplementationOnce(async function (
+        this: PiCodingSession,
+        req,
+      ) {
+        seenCustomPiOpts = (this as unknown as { options: PiCodingSessionOptions }).options;
+        return {
+          attemptId: req.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: "local ok",
+          inputTokens: 1,
+          outputTokens: 1,
+          costUsd: 0,
+          provider: "local-ollama",
+          modelId: "qwen2.5-coder:14b",
+          snapshot: await this.exportSnapshot(),
+        };
+      });
+      const ts = new Date().toISOString();
+      const turn = await runtime.runAgentTurn(
+        {
+          project: {
+            projectId: "proj-local-llm",
+            name: "Local LLM Game",
+            engineId: "phaser-2d",
+            skeletonId: "sunlit-cove",
+            servingProfile: "standard-static",
+            createdAt: ts,
+          },
+          workspaceDir: tempDir,
+          skillPaths: [],
+          request: {
+            attemptId: "att-local-llm",
+            workspaceDir: tempDir,
+            userPrompt: "Check speed",
+            systemPrompt: "Studio system",
+            command: {
+              commandId: "att-local-llm",
+              kind: "edit",
+              projectId: "proj-local-llm",
+              expectedCasVersion: 1,
+              expectedRevision: 1,
+              workerEpoch: 1,
+              createdAt: ts,
+              expiresAt: "2099-01-01T00:00:00.000Z",
+              prompt: "Check speed",
+            },
+          },
+        },
+        () => {},
+        new AbortController().signal,
+      );
+      expect(turn.settled).toBe(true);
+      expect(seenCustomPiOpts?.provider).toBe("local-ollama");
+      expect(seenCustomPiOpts?.baseUrl).toBe(`http://127.0.0.1:${llmPort}/v1`);
+      expect(seenCustomPiOpts?.presetId).toBeUndefined();
+      expect(seenCustomPiOpts?.apiKey).toBeUndefined();
+    } finally {
+      await new Promise<void>((resolve) => localLlmServer.close(() => resolve()));
+    }
 
     await runtime.disposeAll();
   });
