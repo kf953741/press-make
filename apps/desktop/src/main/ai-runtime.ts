@@ -4,6 +4,7 @@ import path from "node:path";
 import { app } from "electron";
 import {
   BYOK_PRESETS,
+  ClaudeCodeCodingSession,
   CodexCodingSession,
   CodexServerPool,
   codexProjectPoolKey,
@@ -11,6 +12,9 @@ import {
   StreamingSecretRedactor,
   discoverByokModels,
   generateImageWithCodex,
+  generateImageWithGemini,
+  generateTtsWithGemini,
+  probeClaudeCodeStatus,
   probeCodexStatus,
   redactSecrets,
   redactSessionSnapshot,
@@ -26,10 +30,12 @@ import {
 import {
   AiSettingsSchema,
   CodexProjectPermissionsSchema,
+  DEFAULT_CLAUDE_CODE_SETTINGS,
   DEFAULT_MEDIA_GENERATION_SETTINGS,
   type AiSettings,
   type ByokApiProtocol,
   type ByokPresetId,
+  type ByokProviderProfile,
   type ClaudeCodeDiscoveryStatus,
   type CodingRunRequest,
   type CodingRunResult,
@@ -92,11 +98,19 @@ function redactRuntimeEvent(
   if (event.type === "assistant_delta") {
     return { ...event, text: redactSecrets(event.text, secrets) };
   }
+  if (event.type === "thinking_pulse" && event.thinkingSnippet) {
+    return { ...event, thinkingSnippet: redactSecrets(event.thinkingSnippet, secrets) };
+  }
   if (event.type === "tool_started" && event.target) {
     return { ...event, target: redactSecrets(event.target, secrets) };
   }
-  if (event.type === "tool_finished" && event.errorMessage) {
-    return { ...event, errorMessage: redactSecrets(event.errorMessage, secrets) };
+  if (event.type === "tool_finished") {
+    if (!event.errorMessage && !event.summary) return event;
+    return {
+      ...event,
+      ...(event.summary ? { summary: redactSecrets(event.summary, secrets) } : {}),
+      ...(event.errorMessage ? { errorMessage: redactSecrets(event.errorMessage, secrets) } : {}),
+    };
   }
   if (event.type === "plan_proposed" || event.type === "questionnaire_requested") {
     return redactStructuredStrings(event, secrets);
@@ -133,6 +147,7 @@ export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
   private cachedCodexStatus: CodexDiscoveryStatus | null = null;
+  private cachedClaudeCodeStatus: ClaudeCodeDiscoveryStatus | null = null;
   private readonly byokModelsCache = new Map<
     string,
     { expiresAt: number; result: ByokModelDiscoveryResult }
@@ -145,6 +160,7 @@ export class DesktopAiRuntime {
   private readonly libraryRoots: readonly string[];
   private readonly godotToolsProvider?: DesktopGodotToolsProvider | undefined;
   private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
+  private readonly fetchImpl?: typeof fetch | undefined;
 
   constructor(
     private readonly secretStore: SecretStore,
@@ -153,6 +169,7 @@ export class DesktopAiRuntime {
       libraryRoots?: readonly string[];
       godotToolsProvider?: DesktopGodotToolsProvider;
       candidatePlaytestProvider?: DesktopCandidatePlaytestProvider;
+      fetchImpl?: typeof fetch;
     },
   ) {
     this.settingsPath =
@@ -160,6 +177,7 @@ export class DesktopAiRuntime {
     this.libraryRoots = opts?.libraryRoots ?? [];
     this.godotToolsProvider = opts?.godotToolsProvider;
     this.candidatePlaytestProvider = opts?.candidatePlaytestProvider;
+    this.fetchImpl = opts?.fetchImpl;
   }
 
   setCandidatePlaytestProvider(provider: DesktopCandidatePlaytestProvider): void {
@@ -203,18 +221,19 @@ export class DesktopAiRuntime {
     const settings = await this.getSettings();
     const requestedPresetId = overrides?.presetId ?? settings.byok.presetId;
     const samePresetAsSaved = requestedPresetId === settings.byok.presetId;
+    const savedProfile = settings.byok.providerProfiles?.[requestedPresetId];
     const effectiveBaseUrl =
       overrides?.baseUrl !== undefined
         ? overrides.baseUrl
         : samePresetAsSaved
           ? settings.byok.baseUrl
-          : undefined;
+          : savedProfile?.baseUrl;
     const effectiveProtocol =
       overrides?.apiProtocol !== undefined
         ? overrides.apiProtocol
         : samePresetAsSaved
           ? settings.byok.apiProtocol
-          : undefined;
+          : savedProfile?.apiProtocol;
     const effective = resolveByokEndpointConfig({
       presetId: requestedPresetId,
       ...(overrides?.providerId ? { providerId: overrides.providerId } : {}),
@@ -251,7 +270,10 @@ export class DesktopAiRuntime {
     return result;
   }
 
-  private normalizeSettings(parsed: AiSettings): AiSettings {
+  private normalizeSettings(
+    parsed: AiSettings,
+    existingProfiles?: Record<string, ByokProviderProfile>,
+  ): AiSettings {
     const resolved = resolveByokEndpointConfig({
       presetId: parsed.byok.presetId,
       providerId: parsed.byok.providerId,
@@ -259,6 +281,38 @@ export class DesktopAiRuntime {
       ...(parsed.byok.baseUrl ? { baseUrl: parsed.byok.baseUrl } : {}),
       ...(parsed.byok.apiProtocol ? { apiProtocol: parsed.byok.apiProtocol } : {}),
     });
+
+    const mergedProfiles: Record<string, ByokProviderProfile> = {};
+    const mergeProfileEntry = (key: string, profile: ByokProviderProfile | undefined) => {
+      if (!profile) return;
+      const isCustom = key === "custom-openai";
+      const cleanBaseUrl = isCustom && profile.baseUrl?.trim() ? profile.baseUrl.trim() : undefined;
+      mergedProfiles[key] = {
+        ...(profile.modelId?.trim() ? { modelId: profile.modelId.trim() } : {}),
+        ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+        ...(profile.apiProtocol ? { apiProtocol: profile.apiProtocol } : {}),
+        ...(profile.thinkingLevel ? { thinkingLevel: profile.thinkingLevel } : {}),
+      };
+    };
+
+    if (existingProfiles) {
+      for (const [k, v] of Object.entries(existingProfiles)) {
+        mergeProfileEntry(k, v);
+      }
+    }
+    if (parsed.byok.providerProfiles) {
+      for (const [k, v] of Object.entries(parsed.byok.providerProfiles)) {
+        mergeProfileEntry(k, v);
+      }
+    }
+
+    mergedProfiles[resolved.presetId] = {
+      modelId: resolved.modelId,
+      ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+      apiProtocol: resolved.apiProtocol,
+      ...(parsed.byok.thinkingLevel ? { thinkingLevel: parsed.byok.thinkingLevel } : {}),
+    };
+
     return {
       ...parsed,
       byok: {
@@ -268,6 +322,15 @@ export class DesktopAiRuntime {
         ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
         apiProtocol: resolved.apiProtocol,
         ...(parsed.byok.thinkingLevel ? { thinkingLevel: parsed.byok.thinkingLevel } : {}),
+        providerProfiles: mergedProfiles,
+      },
+      claudeCode: {
+        ...DEFAULT_CLAUDE_CODE_SETTINGS,
+        ...(parsed.claudeCode ?? {}),
+      },
+      media: {
+        ...DEFAULT_MEDIA_GENERATION_SETTINGS,
+        ...(parsed.media ?? {}),
       },
     };
   }
@@ -304,16 +367,82 @@ export class DesktopAiRuntime {
   }
 
   async saveSettings(raw: unknown, activeProjectId?: string): Promise<AiSettings> {
-    const parsed = this.normalizeSettings(AiSettingsSchema.parse(raw ?? {}));
+    const rawObj =
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+    const hasByok = Object.hasOwn(rawObj, "byok") && rawObj.byok && typeof rawObj.byok === "object";
+    const hasCodex = Object.hasOwn(rawObj, "codex") && rawObj.codex && typeof rawObj.codex === "object";
+    const hasClaudeCode =
+      Object.hasOwn(rawObj, "claudeCode") && rawObj.claudeCode && typeof rawObj.claudeCode === "object";
+    const hasMedia =
+      Object.hasOwn(rawObj, "media") && rawObj.media && typeof rawObj.media === "object";
+
+    const parsedInput = AiSettingsSchema.parse(raw ?? {});
+
     const write = this.settingsWrites.then(async () => {
       const saved = await this.getSettings();
+      const existingProfiles = saved.byok.providerProfiles ?? {};
+
+      // Merge BYOK carefully so switching presets or updating another tab NEVER overwrites saved providerProfiles!
+      let effectiveByok = parsedInput.byok;
+      if (!hasByok) {
+        effectiveByok = saved.byok;
+      } else {
+        const rawByok = rawObj.byok as Record<string, unknown>;
+        const targetPreset = parsedInput.byok.presetId;
+        const switchingPreset = targetPreset !== saved.byok.presetId;
+        const incomingProfiles = parsedInput.byok.providerProfiles ?? {};
+        const targetSavedProfile = incomingProfiles[targetPreset] ?? existingProfiles[targetPreset];
+        const explicitModel =
+          typeof rawByok.modelId === "string" && rawByok.modelId.trim().length > 0;
+        const explicitBaseUrl = Object.hasOwn(rawByok, "baseUrl");
+        const explicitProtocol = Object.hasOwn(rawByok, "apiProtocol");
+        const explicitThinking = Object.hasOwn(rawByok, "thinkingLevel");
+        const inheritOptionalFromProfile = switchingPreset || !explicitModel;
+        effectiveByok = {
+          ...parsedInput.byok,
+          ...(!explicitModel && targetSavedProfile?.modelId
+            ? { modelId: targetSavedProfile.modelId }
+            : {}),
+          ...(!explicitBaseUrl &&
+          inheritOptionalFromProfile &&
+          targetPreset === "custom-openai" &&
+          targetSavedProfile?.baseUrl
+            ? { baseUrl: targetSavedProfile.baseUrl }
+            : {}),
+          ...(!explicitProtocol && inheritOptionalFromProfile && targetSavedProfile?.apiProtocol
+            ? { apiProtocol: targetSavedProfile.apiProtocol }
+            : {}),
+          ...(!explicitThinking && inheritOptionalFromProfile && targetSavedProfile?.thinkingLevel
+            ? { thinkingLevel: targetSavedProfile.thinkingLevel }
+            : {}),
+        };
+      }
+
       const projectPermissions = { ...saved.codex.projectPermissions };
-      if (activeProjectId && Object.hasOwn(parsed.codex.projectPermissions, activeProjectId)) {
+      if (hasCodex && activeProjectId && Object.hasOwn(parsedInput.codex.projectPermissions, activeProjectId)) {
         Object.defineProperty(projectPermissions, activeProjectId, {
-          value: parsed.codex.projectPermissions[activeProjectId], enumerable: true, configurable: true, writable: true,
+          value: parsedInput.codex.projectPermissions[activeProjectId],
+          enumerable: true,
+          configurable: true,
+          writable: true,
         });
       }
-      const next = { ...parsed, codex: { ...parsed.codex, projectPermissions } };
+
+      const mergedRaw: AiSettings = {
+        ...parsedInput,
+        byok: effectiveByok,
+        codex: hasCodex ? { ...parsedInput.codex, projectPermissions } : { ...saved.codex, projectPermissions },
+        claudeCode: hasClaudeCode
+          ? { ...DEFAULT_CLAUDE_CODE_SETTINGS, ...(parsedInput.claudeCode ?? {}) }
+          : (saved.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS }),
+        media: hasMedia
+          ? { ...DEFAULT_MEDIA_GENERATION_SETTINGS, ...(parsedInput.media ?? {}) }
+          : (saved.media ?? { ...DEFAULT_MEDIA_GENERATION_SETTINGS }),
+      };
+
+      const next = this.normalizeSettings(mergedRaw, existingProfiles);
       await mkdir(path.dirname(this.settingsPath), { recursive: true });
       const tmpPath = `${this.settingsPath}.${randomUUID()}.tmp`;
       try {
@@ -324,6 +453,7 @@ export class DesktopAiRuntime {
       }
       this.cachedSettings = next;
       this.cachedCodexStatus = null;
+      this.cachedClaudeCodeStatus = null;
       await this.codexPool.retireAll();
       return next;
     });
@@ -367,20 +497,21 @@ export class DesktopAiRuntime {
     const settings = await this.getSettings();
     const requestedPresetId = overrides?.presetId ?? settings.byok.presetId;
     const samePresetAsSaved = requestedPresetId === settings.byok.presetId;
+    const savedProfile = settings.byok.providerProfiles?.[requestedPresetId];
     const effectiveModelId =
-      overrides?.modelId ?? (samePresetAsSaved ? settings.byok.modelId : undefined);
+      overrides?.modelId ?? (samePresetAsSaved ? settings.byok.modelId : savedProfile?.modelId);
     const effectiveBaseUrl =
       overrides?.baseUrl !== undefined
         ? overrides.baseUrl
         : samePresetAsSaved
           ? settings.byok.baseUrl
-          : undefined;
+          : savedProfile?.baseUrl;
     const effectiveProtocol =
       overrides?.apiProtocol !== undefined
         ? overrides.apiProtocol
         : samePresetAsSaved
           ? settings.byok.apiProtocol
-          : undefined;
+          : savedProfile?.apiProtocol;
     // NEVER inherit saved custom baseUrl/apiProtocol when switching presets!
     const effective = resolveByokEndpointConfig({
       presetId: requestedPresetId,
@@ -441,7 +572,7 @@ export class DesktopAiRuntime {
     const allSecrets = await this.collectAllStoredSecrets();
     let byokEffective: ReturnType<typeof resolveByokEndpointConfig> | null = null;
     let byokApiKey: string | null = null;
-    if (settings.activeEngine !== "codex-cli") {
+    if (settings.activeEngine === "pi-byok") {
       byokEffective = resolveByokEndpointConfig({
         presetId: settings.byok.presetId,
         providerId: settings.byok.providerId,
@@ -452,7 +583,7 @@ export class DesktopAiRuntime {
       byokApiKey = await this.secretStore.getSecret(byokEffective.providerId);
       if (!byokApiKey) {
         throw new Error(
-          `尚未配置 "${byokEffective.providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex」。`,
+          `尚未配置 "${byokEffective.providerId}" 的 API Key：请点击左下角「AI 设置」填入 Key，或切换到免 Key 的「本机 Codex / Claude Code」。`,
         );
       }
       if (!allSecrets.includes(byokApiKey)) allSecrets.push(byokApiKey);
@@ -485,6 +616,17 @@ export class DesktopAiRuntime {
     };
 
     try {
+      const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
+      const googleKey = (await this.secretStore.getSecret("google"))?.trim() || "";
+      const geminiReady = Boolean(googleKey);
+      const codexImageReady = Boolean(settings.codex.enabled && settings.codex.imageGenerationEnabled);
+      const imageCapable =
+        media.imageProvider === "gemini"
+          ? geminiReady
+          : media.imageProvider === "codex"
+            ? codexImageReady
+            : geminiReady || codexImageReady;
+
       const hostToolCallbacks: UnifiedHostToolCallbacks = {
         libraryRoots: this.libraryRoots,
         ...(params.project.engineId === "godot-4" && this.godotToolsProvider
@@ -501,6 +643,39 @@ export class DesktopAiRuntime {
                   ...(opts?.viewports ? { viewports: opts.viewports } : {}),
                   signal: opts?.signal ?? signal,
                 }),
+            }
+          : {}),
+        ...(imageCapable
+          ? {
+              generateImage: (args) =>
+                this.generateImageWithSettings(
+                  settings,
+                  {
+                    prompt: args.prompt,
+                    ...(args.aspectRatio ? { aspectRatio: args.aspectRatio } : {}),
+                    ...(args.transparentBackground !== undefined
+                      ? { transparentBackground: args.transparentBackground }
+                      : {}),
+                    ...(args.referenceImages ? { referenceImages: args.referenceImages } : {}),
+                  },
+                  args.signal ?? signal,
+                ),
+            }
+          : {}),
+        ...(geminiReady
+          ? {
+              generateTts: (args) =>
+                this.generateTtsWithSettings(
+                  settings,
+                  {
+                    text: args.text,
+                    ...(args.voice ? { voice: args.voice } : {}),
+                    ...(args.stylePrompt ? { stylePrompt: args.stylePrompt } : {}),
+                    ...(args.model ? { model: args.model } : {}),
+                    ...(args.speakers ? { speakers: args.speakers } : {}),
+                  },
+                  args.signal ?? signal,
+                ),
             }
           : {}),
       };
@@ -547,6 +722,23 @@ export class DesktopAiRuntime {
           }
         }
         result = await activeSession.run({ ...params.request, signal }, safeOnEvent, hostToolCallbacks);
+      } else if (settings.activeEngine === "claude-code") {
+        const claudeCfg: NonNullable<AiSettings["claudeCode"]> = {
+          ...DEFAULT_CLAUDE_CODE_SETTINGS,
+          ...(settings.claudeCode ?? {}),
+        };
+        if (!claudeCfg.enabled) {
+          throw new Error("本机 Claude Code CLI 尚未启用，请在「AI 设置 → 本机 Claude Code」中先开启连接。");
+        }
+        const session = new ClaudeCodeCodingSession({
+          ...(claudeCfg.binaryPath ? { binaryPath: claudeCfg.binaryPath } : {}),
+          ...(claudeCfg.modelId ? { modelId: claudeCfg.modelId } : {}),
+          ...(claudeCfg.effort ? { effort: claudeCfg.effort } : {}),
+          permissionMode: claudeCfg.permissionMode,
+          skillPaths: params.skillPaths,
+          ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
+        });
+        result = await session.run({ ...params.request, signal }, safeOnEvent);
       } else {
         const cachedMeta = this.findCachedByokModelMetadata(
           byokEffective!.presetId,
@@ -595,21 +787,16 @@ export class DesktopAiRuntime {
     binaryPath?: string;
     forceRefresh?: boolean;
   }): Promise<ClaudeCodeDiscoveryStatus> {
-    void opts;
-    return {
-      found: false,
-      binaryPath: null,
-      realPath: null,
-      source: "none",
-      version: null,
-      compatible: false,
-      signedIn: false,
-      accountEmail: null,
-      subscriptionType: null,
-      models: [],
-      diagnostic: "Claude Code CLI 探测初始化中。",
-      checkedAt: new Date().toISOString(),
-    };
+    if (!opts?.forceRefresh && !opts?.binaryPath && this.cachedClaudeCodeStatus) {
+      return this.cachedClaudeCodeStatus;
+    }
+    const settings = await this.getSettings();
+    const binaryPath = opts?.binaryPath ?? settings.claudeCode?.binaryPath;
+    const status = await probeClaudeCodeStatus(binaryPath ? { binaryPath } : undefined);
+    if (!opts?.binaryPath || opts.binaryPath === settings.claudeCode?.binaryPath) {
+      this.cachedClaudeCodeStatus = status;
+    }
+    return status;
   }
 
   async getMediaCapabilities(): Promise<MediaCapabilitiesStatus> {
@@ -644,6 +831,91 @@ export class DesktopAiRuntime {
     };
   }
 
+  private async generateImageWithSettings(
+    settings: AiSettings,
+    params: {
+      prompt: string;
+      aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+      transparentBackground?: boolean;
+      referenceImages?: Array<{ dataBase64: string; mediaType?: "image/png" | "image/jpeg" | "image/webp" }>;
+      idempotencyKey?: string;
+    },
+    signal: AbortSignal,
+  ): Promise<MainImageGenResult> {
+    const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
+    const googleKey = (await this.secretStore.getSecret("google"))?.trim() || "";
+    const codexReady = Boolean(settings.codex.enabled && settings.codex.imageGenerationEnabled);
+    const allSecrets = await this.collectAllStoredSecrets(googleKey);
+
+    let chosenProvider: "gemini" | "codex";
+    if (media.imageProvider === "gemini") {
+      if (!googleKey) {
+        throw new Error(
+          "已选择 Gemini 原生生图，但尚未保存 Google Gemini API Key；请在「AI 设置 → API Key (BYOK) → Google Gemini」中保存 Key。",
+        );
+      }
+      chosenProvider = "gemini";
+    } else if (media.imageProvider === "codex") {
+      if (!codexReady) {
+        throw new Error(
+          "已选择本机 Codex 生图，请先在「AI 设置 → 本机 Codex」中启用本机 Codex 与自动生图。",
+        );
+      }
+      chosenProvider = "codex";
+    } else if (googleKey) {
+      chosenProvider = "gemini";
+    } else if (codexReady) {
+      chosenProvider = "codex";
+    } else {
+      throw new Error(
+        "请先在「AI 设置」中保存 Google Gemini API Key（推荐，支持高速生图与配音），或在「本机 Codex」中启用自动生图。",
+      );
+    }
+
+    try {
+      if (chosenProvider === "gemini") {
+        const res = await generateImageWithGemini({
+          apiKey: googleKey,
+          prompt: params.prompt,
+          model: media.geminiImageModel,
+          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+          ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
+          signal,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        });
+        return {
+          bytesBase64: res.bytesBase64,
+          mediaType: res.mediaType,
+          provider: res.provider,
+          model: res.model,
+          costUsd: res.costUsd,
+        };
+      }
+
+      const decoded = await generateImageWithCodex({
+        prompt: params.prompt,
+        ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
+        ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
+        signal,
+      });
+      return {
+        bytesBase64: decoded.bytes.toString("base64"),
+        mediaType: decoded.mediaType,
+        provider: "codex-cli",
+        model: "codex-image",
+        costUsd: 0,
+      };
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
+      const sanitized = new Error(msg);
+      if (err instanceof Error && err.name) sanitized.name = err.name;
+      throw sanitized;
+    }
+  }
+
   async generateImage(
     params: {
       prompt: string;
@@ -655,32 +927,47 @@ export class DesktopAiRuntime {
     signal: AbortSignal,
   ): Promise<MainImageGenResult> {
     const settings = await this.getSettings();
-    if (!settings.codex.enabled || !settings.codex.imageGenerationEnabled) {
+    return this.generateImageWithSettings(settings, params, signal);
+  }
+
+  private async generateTtsWithSettings(
+    settings: AiSettings,
+    params: MainTtsGenRequest,
+    signal: AbortSignal,
+  ): Promise<MainTtsGenResult> {
+    const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
+    const googleKey = (await this.secretStore.getSecret("google"))?.trim() || "";
+    if (!googleKey) {
       throw new Error(
-        "请先在「AI 设置 → 本机 Codex」中启用本机 Codex 与自动生图，或保存 Google Gemini API Key。",
+        "尚未保存 Google Gemini API Key：请在「AI 设置 → API Key (BYOK) → Google Gemini」中填入 Key 以使用 Gemini TTS 语音合成。",
       );
     }
-    const decoded = await generateImageWithCodex({
-      prompt: params.prompt,
-      ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
-      ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
-      signal,
-    });
-    return {
-      bytesBase64: decoded.bytes.toString("base64"),
-      mediaType: decoded.mediaType,
-      provider: "codex-cli",
-      model: "codex-image",
-      costUsd: 0,
-    };
+    const allSecrets = await this.collectAllStoredSecrets(googleKey);
+    try {
+      const res = await generateTtsWithGemini({
+        apiKey: googleKey,
+        text: params.text,
+        voice: params.voice?.trim() || media.geminiTtsVoice,
+        ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
+        model: params.model?.trim() || media.geminiTtsModel,
+        ...(params.speakers ? { speakers: params.speakers } : {}),
+        signal,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      });
+      return res;
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
+      const sanitized = new Error(msg);
+      if (err instanceof Error && err.name) sanitized.name = err.name;
+      throw sanitized;
+    }
   }
 
   async generateTts(
     params: MainTtsGenRequest,
     signal: AbortSignal,
   ): Promise<MainTtsGenResult> {
-    void params;
-    void signal;
-    throw new Error("Gemini TTS 运行时初始化中：请保存 Google Gemini API Key。");
+    const settings = await this.getSettings();
+    return this.generateTtsWithSettings(settings, params, signal);
   }
 }

@@ -6,10 +6,15 @@ import {
   ExecutionPlanProposalSchema,
   GameConfigSchema,
   TurnQuestionnaireSchema,
+  TtsSpeakerSpecSchema,
+  assertSafeRelativePosixPath,
   type ExecutionPlanProposal,
+  type TtsGenerationResult,
+  type TtsSpeakerSpec,
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
+import { sniffImageMediaType } from "./codex/images.js";
 import {
   AUDIO_PRESETS,
   downscalePngDataUrlForAi,
@@ -34,6 +39,34 @@ export interface CandidatePlaytestToolOutput {
   screenshotDataUrls: string[];
 }
 
+export interface UnifiedHostGenerateImageArgs {
+  prompt: string;
+  aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+  transparentBackground?: boolean;
+  referenceImages?: Array<{
+    dataBase64: string;
+    mediaType?: "image/png" | "image/jpeg" | "image/webp";
+  }>;
+  signal?: AbortSignal;
+}
+
+export interface UnifiedHostGenerateImageOutput {
+  bytesBase64: string;
+  mediaType: "image/png" | "image/jpeg" | "image/webp";
+  provider: string;
+  model: string;
+  costUsd?: number;
+}
+
+export interface UnifiedHostGenerateTtsArgs {
+  text: string;
+  voice?: string;
+  stylePrompt?: string;
+  model?: string;
+  speakers?: TtsSpeakerSpec[];
+  signal?: AbortSignal;
+}
+
 export interface UnifiedHostToolCallbacks {
   godot?: GodotControlledToolsCallbacks & {
     exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
@@ -45,6 +78,8 @@ export interface UnifiedHostToolCallbacks {
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
   }) => Promise<CandidatePlaytestToolOutput>;
+  generateImage?: (args: UnifiedHostGenerateImageArgs) => Promise<UnifiedHostGenerateImageOutput>;
+  generateTts?: (args: UnifiedHostGenerateTtsArgs) => Promise<TtsGenerationResult>;
   libraryRoots?: readonly string[];
   onQuestionnaire?: (q: TurnQuestionnaire) => void;
   onPlanProposed?: (p: ExecutionPlanProposal) => void;
@@ -352,6 +387,72 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
     },
   );
 
+  if (ctx.callbacks?.generateImage) {
+    tools.push({
+      type: "function",
+      name: "pressmake_generate_image",
+      description:
+        "Generate a custom 2D game sprite, icon, tile, or background image directly into the candidate workspace (args: prompt, outputPath, aspectRatio?, transparentBackground?, referencePaths?). When transparentBackground=true on PNG output, automatically applies alpha background removal.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          prompt: { type: "string", description: "Detailed visual description of the image to generate" },
+          outputPath: {
+            type: "string",
+            description: "Workspace-relative image path ending in .png, .jpg, .jpeg, or .webp",
+          },
+          aspectRatio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] },
+          transparentBackground: { type: "boolean" },
+          referencePaths: {
+            type: "array",
+            maxItems: 6,
+            items: { type: "string" },
+            description: "Optional workspace-relative reference image paths (up to 6) for visual consistency",
+          },
+        },
+        required: ["prompt", "outputPath"],
+      },
+    });
+  }
+
+  if (ctx.callbacks?.generateTts) {
+    tools.push({
+      type: "function",
+      name: "pressmake_generate_tts",
+      description:
+        "Synthesize natural voiceover, character dialogue, or announcer lines as a Web-ready 16-bit PCM .wav file via Gemini TTS (args: text, outputPath, voice?, stylePrompt?, model?, speakers?).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "Spoken script text to synthesize (1-4000 chars)" },
+          outputPath: {
+            type: "string",
+            description: "Workspace-relative .wav output path (e.g. assets/audio/voice_intro.wav)",
+          },
+          voice: {
+            type: "string",
+            description: "Prebuilt Gemini voice (default Sadaltager; e.g. Sadaltager, Leda, Puck, Kore, Fenrir, Zephyr, Charon, Aoede, Orus)",
+          },
+          stylePrompt: { type: "string", description: "Optional performance direction or emotion prompt" },
+          model: { type: "string", description: "Optional Gemini TTS model override" },
+          speakers: {
+            type: "array",
+            maxItems: 4,
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string" },
+                voice: { type: "string" },
+              },
+              required: ["label", "voice"],
+            },
+          },
+        },
+        required: ["text", "outputPath"],
+      },
+    });
+  }
+
   if (ctx.callbacks?.godot?.exportWeb) {
     tools.push({
       type: "function",
@@ -501,6 +602,145 @@ export async function executeUnifiedHostTool(
         ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
       });
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
+    }
+
+    if (toolName === "pressmake_generate_image") {
+      if (!ctx.callbacks?.generateImage) {
+        throw new Error("Image generation is not configured for this session");
+      }
+      const prompt = String(rawArgs.prompt ?? "").trim();
+      const rawOutputPath = String(rawArgs.outputPath ?? "").trim();
+      if (!prompt || !rawOutputPath) {
+        throw new Error("prompt and outputPath are required");
+      }
+      const safeOutputPath = assertSafeRelativePosixPath(rawOutputPath);
+      if (!/\.(?:png|jpe?g|webp)$/i.test(safeOutputPath)) {
+        throw new Error("outputPath must end with .png, .jpg, .jpeg, or .webp");
+      }
+      const rawAspect = typeof rawArgs.aspectRatio === "string" ? rawArgs.aspectRatio.trim() : undefined;
+      const validAspects = new Set(["1:1", "16:9", "9:16", "4:3", "3:4"]);
+      const aspectRatio =
+        rawAspect && validAspects.has(rawAspect)
+          ? (rawAspect as "1:1" | "16:9" | "9:16" | "4:3" | "3:4")
+          : undefined;
+      const transparentBackground =
+        typeof rawArgs.transparentBackground === "boolean" ? rawArgs.transparentBackground : undefined;
+
+      const referenceImages: Array<{
+        dataBase64: string;
+        mediaType?: "image/png" | "image/jpeg" | "image/webp";
+      }> = [];
+      if (Array.isArray(rawArgs.referencePaths)) {
+        for (const item of rawArgs.referencePaths.slice(0, 6)) {
+          if (typeof item !== "string" || !item.trim()) continue;
+          const safeRef = assertSafeRelativePosixPath(item.trim());
+          const refBytes = await ctx.ops.readBytes(safeRef, { maxFileBytes: 16 * 1024 * 1024 });
+          const sniffed = sniffImageMediaType(refBytes);
+          if (!sniffed) {
+            throw new Error(`Reference image "${safeRef}" is not a valid PNG, JPEG, or WebP file`);
+          }
+          referenceImages.push({
+            dataBase64: refBytes.toString("base64"),
+            mediaType: sniffed,
+          });
+        }
+      }
+
+      const generated = await ctx.callbacks.generateImage({
+        prompt,
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+        ...(referenceImages.length ? { referenceImages } : {}),
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      let finalBuf: Buffer = Buffer.from(generated.bytesBase64, "base64");
+      if (finalBuf.byteLength === 0) {
+        throw new Error("Image generator returned empty bytes");
+      }
+      await ctx.ops.writeBytes(safeOutputPath, finalBuf, { maxFileBytes: 16 * 1024 * 1024 });
+
+      if (transparentBackground === true && generated.mediaType === "image/png") {
+        await processImageInWorkspace(ctx.ops, {
+          op: "bg_remove",
+          inputPath: safeOutputPath,
+          outputPath: safeOutputPath,
+        });
+        finalBuf = await ctx.ops.readBytes(safeOutputPath, { maxFileBytes: 16 * 1024 * 1024 });
+      }
+
+      const rawDataUrl = `data:${generated.mediaType};base64,${finalBuf.toString("base64")}`;
+      const compactUrl = downscalePngDataUrlForAi(rawDataUrl, 512);
+      const parsedPreview = parseImageDataUrl(compactUrl);
+      const summary = {
+        outputPath: safeOutputPath,
+        mediaType: generated.mediaType,
+        bytes: finalBuf.byteLength,
+        provider: generated.provider,
+        model: generated.model,
+      };
+      return {
+        ok: true,
+        text: JSON.stringify(summary, null, 2),
+        ...(parsedPreview
+          ? { images: [{ dataUrl: parsedPreview.dataUrl, mediaType: parsedPreview.mediaType }] }
+          : {}),
+        details: summary,
+      };
+    }
+
+    if (toolName === "pressmake_generate_tts") {
+      if (!ctx.callbacks?.generateTts) {
+        throw new Error("TTS generation is not configured for this session");
+      }
+      const text = String(rawArgs.text ?? "").trim();
+      const rawOutputPath = String(rawArgs.outputPath ?? "").trim();
+      if (!text || !rawOutputPath) {
+        throw new Error("text and outputPath are required");
+      }
+      if (text.length > 4000) {
+        throw new Error("text exceeds maximum length of 4000 characters");
+      }
+      const safeOutputPath = assertSafeRelativePosixPath(rawOutputPath);
+      if (!safeOutputPath.toLowerCase().endsWith(".wav")) {
+        throw new Error("outputPath must be a workspace-relative .wav file path");
+      }
+      const voice = typeof rawArgs.voice === "string" && rawArgs.voice.trim() ? rawArgs.voice.trim() : undefined;
+      const stylePrompt =
+        typeof rawArgs.stylePrompt === "string" && rawArgs.stylePrompt.trim()
+          ? rawArgs.stylePrompt.trim()
+          : undefined;
+      const model = typeof rawArgs.model === "string" && rawArgs.model.trim() ? rawArgs.model.trim() : undefined;
+      let speakers: TtsSpeakerSpec[] | undefined;
+      if (Array.isArray(rawArgs.speakers) && rawArgs.speakers.length > 0) {
+        speakers = rawArgs.speakers.slice(0, 4).map((s) => TtsSpeakerSpecSchema.parse(s));
+      }
+
+      const generated = await ctx.callbacks.generateTts({
+        text,
+        ...(voice ? { voice } : {}),
+        ...(stylePrompt ? { stylePrompt } : {}),
+        ...(model ? { model } : {}),
+        ...(speakers?.length ? { speakers } : {}),
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      const wavBytes = Buffer.from(generated.bytesBase64, "base64");
+      if (wavBytes.byteLength === 0) {
+        throw new Error("TTS generator returned empty WAV bytes");
+      }
+      await ctx.ops.writeBytes(safeOutputPath, wavBytes, { maxFileBytes: 16 * 1024 * 1024 });
+      const summary = {
+        outputPath: safeOutputPath,
+        durationSec: generated.durationSec,
+        sampleRate: generated.sampleRate,
+        voice: generated.voice,
+        model: generated.model,
+        bytes: wavBytes.byteLength,
+      };
+      return {
+        ok: true,
+        text: JSON.stringify(summary, null, 2),
+        details: summary,
+      };
     }
 
     if (toolName === "pressmake_inspect_glb") {

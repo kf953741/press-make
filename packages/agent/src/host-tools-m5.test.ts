@@ -1,0 +1,395 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
+import { RuntimeEventSchema, type RuntimeEvent, type TurnCommand } from "@pressmake/protocol";
+import {
+  CodexCodingSession,
+  PiCodingSession,
+  READ_ONLY_TOOLS,
+  buildCodexDynamicToolSpecs,
+  createUnifiedPiHostTools,
+  decodePngRgba,
+  encodePngRgba,
+  executeUnifiedHostTool,
+  wrapPcm16LeToWav,
+} from "./index.js";
+
+function makeCmd(commandId: string, prompt: string): TurnCommand {
+  return {
+    commandId,
+    kind: "edit",
+    projectId: "proj-m5-tools",
+    expectedRevision: 1,
+    expectedCasVersion: 1,
+    workerEpoch: 1,
+    prompt,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    createdAt: "2026-11-29T16:30:00.000Z",
+  };
+}
+
+function makeSpriteWithSolidBackground(w = 16, h = 16): Buffer {
+  // White border background + red center square (4..11)
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const inCenter = x >= 4 && x < w - 4 && y >= 4 && y < h - 4;
+      rgba[idx] = inCenter ? 220 : 255;
+      rgba[idx + 1] = inCenter ? 40 : 255;
+      rgba[idx + 2] = inCenter ? 40 : 255;
+      rgba[idx + 3] = 255;
+    }
+  }
+  return encodePngRgba({ width: w, height: h, rgba });
+}
+
+describe("M5 unified media host tools, userAttachments forwarding & enriched timeline events", () => {
+  let tempRoot: string;
+  let workspaceDir: string;
+
+  beforeEach(async () => {
+    tempRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-m5-tools-"));
+    workspaceDir = path.join(tempRoot, "ws");
+    await mkdir(workspaceDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it("exposes pressmake_generate_image & pressmake_generate_tts ONLY in execute mode and NEVER in plan mode", async () => {
+    expect(READ_ONLY_TOOLS.has("pressmake_generate_image")).toBe(false);
+    expect(READ_ONLY_TOOLS.has("pressmake_generate_tts")).toBe(false);
+
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const pngBuf = makeSpriteWithSolidBackground(16, 16);
+    const wavBuf = wrapPcm16LeToWav(Buffer.alloc(24000), 24000, 1);
+
+    const generateImage = vi.fn(async () => ({
+      bytesBase64: pngBuf.toString("base64"),
+      mediaType: "image/png" as const,
+      provider: "google",
+      model: "gemini-2.5-flash-image",
+      costUsd: 0,
+    }));
+    const generateTts = vi.fn(async () => ({
+      bytesBase64: wavBuf.toString("base64"),
+      mediaType: "audio/wav" as const,
+      sampleRate: 24000,
+      durationSec: 0.5,
+      provider: "google",
+      model: "gemini-3.1-flash-tts-preview",
+      voice: "Sadaltager",
+      costUsd: 0,
+    }));
+
+    const baseCtx = {
+      workspaceDir,
+      ops,
+      callbacks: { generateImage, generateTts },
+    };
+
+    // Execute mode exposes both to Codex dynamic tools AND Pi custom tools
+    const execSpecs = buildCodexDynamicToolSpecs({ ...baseCtx, mode: "execute" });
+    expect(execSpecs.map((s) => s.name)).toContain("pressmake_generate_image");
+    expect(execSpecs.map((s) => s.name)).toContain("pressmake_generate_tts");
+
+    const piExecTools = createUnifiedPiHostTools({ ...baseCtx, mode: "execute" });
+    expect(piExecTools.map((t) => t.name)).toContain("pressmake_generate_image");
+    expect(piExecTools.map((t) => t.name)).toContain("pressmake_generate_tts");
+
+    // Plan mode NEVER exposes them and blocks direct execution
+    const planSpecs = buildCodexDynamicToolSpecs({ ...baseCtx, mode: "plan" });
+    expect(planSpecs.map((s) => s.name)).not.toContain("pressmake_generate_image");
+    expect(planSpecs.map((s) => s.name)).not.toContain("pressmake_generate_tts");
+
+    const piPlanTools = createUnifiedPiHostTools({ ...baseCtx, mode: "plan" });
+    expect(piPlanTools.map((t) => t.name)).not.toContain("pressmake_generate_image");
+    expect(piPlanTools.map((t) => t.name)).not.toContain("pressmake_generate_tts");
+
+    const blockedImg = await executeUnifiedHostTool({ ...baseCtx, mode: "plan" }, "pressmake_generate_image", {
+      prompt: "hero",
+      outputPath: "assets/hero.png",
+    });
+    expect(blockedImg.ok).toBe(false);
+    expect(blockedImg.text).toContain("blocked in Plan Mode");
+
+    const blockedTts = await executeUnifiedHostTool({ ...baseCtx, mode: "plan" }, "pressmake_generate_tts", {
+      text: "hello",
+      outputPath: "assets/hello.wav",
+    });
+    expect(blockedTts.ok).toBe(false);
+    expect(blockedTts.text).toContain("blocked in Plan Mode");
+
+    // Execute pressmake_generate_image with transparentBackground=true -> applies bg_remove!
+    const imgRes = await executeUnifiedHostTool({ ...baseCtx, mode: "execute" }, "pressmake_generate_image", {
+      prompt: "red crystal gem sprite",
+      outputPath: "assets/sprites/gem.png",
+      aspectRatio: "1:1",
+      transparentBackground: true,
+    });
+    expect(imgRes.ok).toBe(true);
+    expect(imgRes.images).toHaveLength(1);
+    expect(imgRes.details).toMatchObject({
+      outputPath: "assets/sprites/gem.png",
+      mediaType: "image/png",
+      provider: "google",
+      model: "gemini-2.5-flash-image",
+    });
+
+    const writtenPng = await readFile(path.join(workspaceDir, "assets/sprites/gem.png"));
+    const decoded = decodePngRgba(writtenPng);
+    // Top-left background pixel (0,0) became transparent; center pixel (8,8) stayed opaque
+    expect(decoded.rgba[3]).toBe(0);
+    const centerAlpha = decoded.rgba[(8 * 16 + 8) * 4 + 3];
+    expect(centerAlpha).toBe(255);
+
+    // Execute pressmake_generate_tts: validates .wav path & writes WAV bytes
+    const badPath = await executeUnifiedHostTool({ ...baseCtx, mode: "execute" }, "pressmake_generate_tts", {
+      text: "Victory!",
+      outputPath: "assets/audio/victory.mp3",
+    });
+    expect(badPath.ok).toBe(false);
+    expect(badPath.text).toContain(".wav");
+
+    const ttsRes = await executeUnifiedHostTool({ ...baseCtx, mode: "execute" }, "pressmake_generate_tts", {
+      text: "Victory achieved!",
+      outputPath: "assets/audio/victory.wav",
+      voice: "Leda",
+      stylePrompt: "Triumphant game announcer:",
+    });
+    expect(ttsRes.ok).toBe(true);
+    expect(ttsRes.details).toMatchObject({
+      outputPath: "assets/audio/victory.wav",
+      durationSec: 0.5,
+      sampleRate: 24000,
+      voice: "Sadaltager",
+      model: "gemini-3.1-flash-tts-preview",
+      bytes: wavBuf.byteLength,
+    });
+    const writtenWav = await readFile(path.join(workspaceDir, "assets/audio/victory.wav"));
+    expect(writtenWav.equals(wavBuf)).toBe(true);
+  });
+
+  it("forwards userAttachments into PiCodingSession and emits thinkingSnippet & tool_finished summary", async () => {
+    const faux = fauxProvider({
+      provider: "faux-m5",
+      models: [{ id: "faux-vision-1", name: "Faux Vision 1", input: ["text", "image"] }],
+    });
+    const runtime = await ModelRuntime.create({ allowModelNetwork: false, refreshOnCreate: false });
+    runtime.registerNativeProvider(faux.provider);
+    const model = faux.getModel();
+
+    const wavBuf = wrapPcm16LeToWav(Buffer.alloc(4800), 24000, 1);
+    const secret = "AIzaSyPiSecretRedactionCheck999999";
+
+    const session = new PiCodingSession({
+      cwd: workspaceDir,
+      provider: "faux-m5",
+      modelId: "faux-vision-1",
+      model,
+      modelRuntime: runtime,
+      apiKey: secret,
+      hostToolCallbacks: {
+        generateTts: async () => ({
+          bytesBase64: wavBuf.toString("base64"),
+          mediaType: "audio/wav",
+          sampleRate: 24000,
+          durationSec: 0.1,
+          provider: "google",
+          model: "gemini-3.1-flash-tts-preview",
+          voice: "Leda",
+          costUsd: 0,
+        }),
+      },
+      retrySettings: { enabled: false },
+    });
+
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxThinking(`Analyzing attached reference sketch and checking secret ${secret} handling.`),
+        fauxToolCall("pressmake_generate_tts", {
+          text: "Ready, set, go!",
+          outputPath: "assets/audio/start.wav",
+        }),
+      ]),
+      fauxAssistantMessage([fauxText("Synthesized start countdown voiceover.")]),
+    ]);
+
+    const attachmentPng = makeSpriteWithSolidBackground(16, 16);
+    const attUrl = `data:image/png;base64,${attachmentPng.toString("base64")}`;
+    const events: RuntimeEvent[] = [];
+
+    const res = await session.run(
+      {
+        attemptId: "att-pi-m5",
+        command: makeCmd("cmd-pi-m5", "Add countdown voice"),
+        workspaceDir,
+        systemPrompt: "Press Make agent",
+        userPrompt: "Add countdown voice based on attached art",
+        userAttachments: [
+          { id: "u1", name: "countdown-mockup.png", mediaType: "image/png", dataUrl: attUrl },
+          { id: "u2", name: "palette.png", mediaType: "image/png", dataUrl: attUrl },
+        ],
+      },
+      (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+    );
+
+    expect(res.settled).toBe(true);
+    // Verify the user message stored in Pi SessionManager contains BOTH image attachments + filename caption!
+    const entries = session.getInternalSessionManager().getEntries();
+    const userMsgEntry = entries.find(
+      (e) => e.type === "message" && e.message.role === "user",
+    );
+    expect(userMsgEntry).toBeDefined();
+    if (
+      userMsgEntry &&
+      userMsgEntry.type === "message" &&
+      userMsgEntry.message.role === "user" &&
+      Array.isArray(userMsgEntry.message.content)
+    ) {
+      const imageBlocks = userMsgEntry.message.content.filter((b) => b.type === "image");
+      const textBlocks = userMsgEntry.message.content.filter((b) => b.type === "text");
+      expect(imageBlocks).toHaveLength(2);
+      const joinedText = textBlocks.map((b) => ("text" in b ? b.text : "")).join("\n");
+      expect(joinedText).toContain("countdown-mockup.png");
+      expect(joinedText).toContain("palette.png");
+    } else {
+      expect.unreachable("Expected multimodal user message with image blocks");
+    }
+
+    // Verify thinking_pulse has redacted thinkingSnippet <= 280 chars (none leak secret, final contains redacted marker)
+    const pulses = events.filter((e) => e.type === "thinking_pulse");
+    expect(pulses.length).toBeGreaterThan(0);
+    for (const p of pulses) {
+      expect(p.thinkingSnippet ?? "").not.toContain(secret);
+      expect((p.thinkingSnippet ?? "").length).toBeLessThanOrEqual(280);
+    }
+    const lastPulse = pulses[pulses.length - 1]!;
+    expect(lastPulse.thinkingSnippet).toContain("[REDACTED_SECRET]");
+
+    // Verify tool_started target & tool_finished summary <= 200 chars
+    const started = events.find((e) => e.type === "tool_started");
+    expect(started?.type === "tool_started" && started.target).toBe("assets/audio/start.wav");
+    const finished = events.find((e) => e.type === "tool_finished");
+    expect(finished?.type === "tool_finished" && finished.ok).toBe(true);
+    expect(finished?.type === "tool_finished" && finished.summary).toContain("assets/audio/start.wav");
+    expect((finished?.type === "tool_finished" ? finished.summary?.length ?? 0 : 0)).toBeLessThanOrEqual(200);
+  });
+
+  it("forwards userAttachments into CodexCodingSession and emits thinkingSnippet & tool summary", async () => {
+    const capturePath = path.join(tempRoot, "codex-turn-input.json");
+    const fakeCodex = path.join(tempRoot, "fake-codex-m5.mjs");
+    await writeFile(
+      fakeCodex,
+      `
+import readline from "node:readline";
+import fs from "node:fs";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { userAgent: "fake-codex/0.172.0" } });
+  if (msg.method === "config/read") return send({ id: msg.id, result: { config: {} } });
+  if (msg.method === "thread/start") {
+    const profile = msg.params.permissions;
+    const fsPerm = msg.params.config.permissions[profile].filesystem;
+    const writableRoots = Object.entries(fsPerm).filter(([, v]) => v === "write").map(([k]) => k);
+    return send({
+      id: msg.id,
+      result: {
+        thread: { id: "thr-m5" },
+        activePermissionProfile: { id: profile },
+        sandbox: { type: "workspaceWrite", writableRoots, networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+      },
+    });
+  }
+  if (msg.method === "turn/start") {
+    fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(msg.params.input));
+    send({ id: msg.id, result: { turn: { id: "turn-m5" } } });
+    send({
+      method: "item/reasoning/summaryTextDelta",
+      params: { threadId: "thr-m5", turnId: "turn-m5", delta: "Checking attached style reference and HUD spacing." },
+    });
+    send({
+      method: "item/started",
+      params: { threadId: "thr-m5", turnId: "turn-m5", item: { id: "cmd-1", type: "commandExecution", command: "ls src" } },
+    });
+    send({
+      method: "item/completed",
+      params: {
+        threadId: "thr-m5",
+        turnId: "turn-m5",
+        item: { id: "cmd-1", type: "commandExecution", command: "ls src", status: "completed", aggregatedOutput: "main.ts config.json" },
+      },
+    });
+    send({
+      method: "item/agentMessage/delta",
+      params: { threadId: "thr-m5", turnId: "turn-m5", delta: "Updated style based on reference." },
+    });
+    send({
+      method: "turn/completed",
+      params: { threadId: "thr-m5", turn: { id: "turn-m5", status: "completed" } },
+    });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const pngUrl = `data:image/png;base64,${makeSpriteWithSolidBackground(8, 8).toString("base64")}`;
+    const events: RuntimeEvent[] = [];
+    const session = new CodexCodingSession({
+      sandboxBaseDir: path.join(tempRoot, "codex-sandbox"),
+      spawnSpec: { command: process.execPath, args: [fakeCodex] },
+    });
+
+    const res = await session.run(
+      {
+        attemptId: "att-codex-m5",
+        command: makeCmd("cmd-codex-m5", "Match reference palette"),
+        workspaceDir,
+        systemPrompt: "System",
+        userPrompt: "Match reference palette",
+        stageScreenshotDataUrl: pngUrl,
+        userAttachments: [
+          { id: "att-1", name: "style-ref.png", mediaType: "image/png", dataUrl: pngUrl },
+        ],
+      },
+      (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+    );
+
+    expect(res.settled).toBe(true);
+    const inputItems = JSON.parse(await readFile(capturePath, "utf8")) as Array<Record<string, unknown>>;
+    // 1 text item + 1 stageScreenshot + 1 userAttachment = 3 items
+    expect(inputItems).toHaveLength(3);
+    expect(String(inputItems[0]!.text)).toContain("style-ref.png");
+    expect(inputItems[1]!.type).toBe("image");
+    expect(inputItems[2]!.type).toBe("image");
+
+    const think = events.find((e) => e.type === "thinking_pulse");
+    expect(think?.type === "thinking_pulse" && think.thinkingSnippet).toContain("Checking attached style reference");
+    const toolStart = events.find((e) => e.type === "tool_started");
+    expect(toolStart?.type === "tool_started" && toolStart.target).toBe("ls src");
+    const toolEnd = events.find((e) => e.type === "tool_finished");
+    expect(toolEnd?.type === "tool_finished" && toolEnd.summary).toContain("main.ts config.json");
+  });
+});
