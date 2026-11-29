@@ -68,6 +68,9 @@ function redactRuntimeEvent(
   if (event.type === "assistant_delta") {
     return { ...event, text: redactSecrets(event.text, secrets) };
   }
+  if (event.type === "tool_started" && event.target) {
+    return { ...event, target: redactSecrets(event.target, secrets) };
+  }
   if (event.type === "tool_finished" && event.errorMessage) {
     return { ...event, errorMessage: redactSecrets(event.errorMessage, secrets) };
   }

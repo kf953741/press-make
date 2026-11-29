@@ -134,8 +134,11 @@ const state = {
   lastRollbackBadge: "",
   activeTurnPhase: null as string | null,
   activeTurnToken: null as string | null,
+  activeTurnStartedAtMs: null as number | null,
+  liveProgressTimerId: null as number | null,
   activeTurnCancelledLocally: false,
   liveStreamText: "",
+  liveThinkingChars: 0,
   liveStreamSteps: [] as string[],
   isBootstrapping: false,
   isMutatingTurn: false,
@@ -3081,9 +3084,21 @@ function renderStream(): void {
     const dot = document.createElement("span");
     dot.className = "status-dot pulse";
     const label = document.createElement("span");
-    label.textContent = state.activeTurnPhase ? `正在${state.activeTurnPhase}…` : "AI 正在处理…";
+    const elapsedSec = state.activeTurnStartedAtMs
+      ? Math.max(0, Math.floor((Date.now() - state.activeTurnStartedAtMs) / 1000))
+      : 0;
+    const mins = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+    const secs = String(elapsedSec % 60).padStart(2, "0");
+    const phaseLabel = state.activeTurnPhase ? `正在${state.activeTurnPhase}…` : "AI 正在处理…";
+    label.textContent = state.activeTurnStartedAtMs ? `${phaseLabel} · 已运行 ${mins}:${secs}` : phaseLabel;
     head.append(dot, label);
     live.appendChild(head);
+    if (state.liveThinkingChars > 0 && !state.liveStreamText) {
+      const thinkLine = document.createElement("div");
+      thinkLine.className = "agent-muted";
+      thinkLine.textContent = `深度思考活跃中（已推演 ${formatCompactTokens(state.liveThinkingChars)} 字）…`;
+      live.appendChild(thinkLine);
+    }
     if (state.liveStreamText) {
       const text = document.createElement("div");
       text.className = "agent-prose";
@@ -3093,7 +3108,11 @@ function renderStream(): void {
     if (state.liveStreamSteps.length > 0) {
       const steps = document.createElement("div");
       steps.className = "agent-muted";
-      steps.textContent = state.liveStreamSteps.slice(-3).join(" → ");
+      steps.style.whiteSpace = "pre-line";
+      steps.textContent = state.liveStreamSteps
+        .slice(-5)
+        .map((s, idx, arr) => `${idx === arr.length - 1 ? "▸" : "✓"} ${s}`)
+        .join("\n");
       live.appendChild(steps);
     }
     dom.chatScroll.appendChild(live);
@@ -4279,9 +4298,15 @@ async function runAiPlanTurn(
     if (state.activeTurnToken === turnToken) {
       state.isMutatingTurn = false;
       state.activeTurnToken = null;
+      state.activeTurnStartedAtMs = null;
+      if (state.liveProgressTimerId !== null) {
+        window.clearInterval(state.liveProgressTimerId);
+        state.liveProgressTimerId = null;
+      }
       state.activeTurnCancelledLocally = false;
       state.activeTurnPhase = null;
       state.liveStreamText = "";
+      state.liveThinkingChars = 0;
       state.liveStreamSteps = [];
     }
     updateStatusChrome();
@@ -4311,10 +4336,16 @@ async function runAiAgentTurn(
   const origSessionId = snap.projectSessionId;
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
+  state.activeTurnStartedAtMs = Date.now();
   state.activeTurnCancelledLocally = false;
   state.activeTurnPhase = "思考与修改代码";
   state.liveStreamText = "";
+  state.liveThinkingChars = 0;
   state.liveStreamSteps = ["准备隔离候选环境"];
+  if (state.liveProgressTimerId !== null) window.clearInterval(state.liveProgressTimerId);
+  state.liveProgressTimerId = window.setInterval(() => {
+    if (state.isMutatingTurn) renderStream();
+  }, 1000);
   updateStatusChrome();
   renderTuningPanel();
   renderAssetsPanel();
@@ -4428,9 +4459,15 @@ async function runAiAgentTurn(
     if (state.activeTurnToken === turnToken) {
       state.isMutatingTurn = false;
       state.activeTurnToken = null;
+      state.activeTurnStartedAtMs = null;
+      if (state.liveProgressTimerId !== null) {
+        window.clearInterval(state.liveProgressTimerId);
+        state.liveProgressTimerId = null;
+      }
       state.activeTurnCancelledLocally = false;
       state.activeTurnPhase = null;
       state.liveStreamText = "";
+      state.liveThinkingChars = 0;
       state.liveStreamSteps = [];
     }
     updateStatusChrome();
@@ -6198,24 +6235,40 @@ function wireEvents(): void {
       renderStream();
       return;
     }
+    if (type === "thinking_pulse" && typeof ev.thinkingChars === "number" && state.isMutatingTurn) {
+      state.liveThinkingChars = ev.thinkingChars;
+      renderStream();
+      return;
+    }
     if (type === "tool_started" && typeof ev.toolName === "string" && state.isMutatingTurn) {
+      const target = typeof ev.target === "string" && ev.target.trim() ? ` ${ev.target.trim()}` : "";
       const friendly =
         ev.toolName === "generate_image"
           ? "正在生成贴图"
           : ev.toolName === "pressmake_playtest_candidate"
             ? "正在候选试玩截图自检"
             : ev.toolName === "pressmake_image_process"
-              ? "正在处理精灵贴图（去背/裁切）"
+              ? `正在处理精灵贴图${target}`
               : ev.toolName === "pressmake_generate_audio"
-                ? "正在合成游戏音效"
+                ? `正在合成游戏音效${target}`
                 : ev.toolName === "pressmake_submit_plan"
                   ? "正在整理执行方案"
                   : ev.toolName === "pressmake_ask_questionnaire"
                     ? "正在生成澄清短问卷"
-                    : ev.toolName.includes("tuning")
-                      ? "正在微调参数"
-                      : `正在执行 ${ev.toolName}`;
-      state.liveStreamSteps.push(friendly);
+                    : ev.toolName === "write_file"
+                      ? `正在写入${target || "文件"}`
+                      : ev.toolName === "edit_file"
+                        ? `正在修改${target || "文件"}`
+                        : ev.toolName === "read_file"
+                          ? `正在读取${target || "文件"}`
+                          : ev.toolName === "list_files"
+                            ? "正在扫描项目文件"
+                            : ev.toolName.includes("tuning")
+                              ? "正在微调参数"
+                              : `正在执行 ${ev.toolName}${target}`;
+      if (state.liveStreamSteps[state.liveStreamSteps.length - 1] !== friendly) {
+        state.liveStreamSteps.push(friendly);
+      }
       renderStream();
       return;
     }

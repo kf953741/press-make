@@ -21,10 +21,17 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     timestamp: z.string().datetime(),
   }),
   z.object({
+    type: z.literal("thinking_pulse"),
+    attemptId: z.string().min(1),
+    thinkingChars: SafeNonNegativeIntSchema,
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
     type: z.literal("tool_started"),
     attemptId: z.string().min(1),
     callId: z.string().min(1),
     toolName: z.string().min(1),
+    target: z.string().max(180).optional(),
     timestamp: z.string().datetime(),
   }),
   z.object({

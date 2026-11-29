@@ -702,15 +702,48 @@ export class PlaywrightPlaytestRunner {
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
             const startTick = snapInputStart?.tick ?? 1;
+            let sentCanonicalTouch = false;
             if ((await touchBoost.count()) > 0 && (await touchBoost.isVisible())) {
+              sentCanonicalTouch = true;
               trace.push({ tick: startTick, action: "click_selector", selector: "#touch-boost" });
               await nativeTouchHoldUntilTick(inputContext, page, touchBoost.first(), startTick + 10, 2200);
             }
             const midSnapRes = await readSnapshotSafe(page);
             const midTick = midSnapRes.ok ? midSnapRes.snapshot.tick : startTick + 10;
             if ((await touchRight.count()) > 0 && (await touchRight.isVisible())) {
+              sentCanonicalTouch = true;
               trace.push({ tick: midTick, action: "click_selector", selector: "#touch-right" });
               await nativeTouchHoldUntilTick(inputContext, page, touchRight.first(), midTick + 14, 2500);
+            }
+            if (!sentCanonicalTouch) {
+              // Blank-project / custom games often name mobile D-pad buttons or canvas drag differently.
+              // Discover visible generic directional touch controls first, then fall back to a real
+              // native CDP touch-drag on the game canvas so trusted mobile input is always exercised!
+              const genericTouch = await findGenericMobileTouchTarget(page);
+              if (genericTouch) {
+                trace.push({ tick: startTick, action: "click_selector", selector: genericTouch.selectorLabel });
+                await nativeTouchHoldUntilTick(inputContext, page, genericTouch.locator, startTick + 18, 2800);
+              }
+              const afterBtnSnap = await readSnapshotSafe(page);
+              const movedAfterBtn =
+                snapInputStart && afterBtnSnap.ok
+                  ? Math.hypot(
+                      (typeof afterBtnSnap.snapshot.metrics.playerX === "number" ? afterBtnSnap.snapshot.metrics.playerX : 0) -
+                        (typeof snapInputStart.metrics.playerX === "number" ? snapInputStart.metrics.playerX : 0),
+                      (typeof afterBtnSnap.snapshot.metrics.playerY === "number" ? afterBtnSnap.snapshot.metrics.playerY : 0) -
+                        (typeof snapInputStart.metrics.playerY === "number" ? snapInputStart.metrics.playerY : 0),
+                    )
+                  : 0;
+              if (!genericTouch || movedAfterBtn < 0.25) {
+                const dragStartTick = afterBtnSnap.ok ? afterBtnSnap.snapshot.tick : startTick + 12;
+                trace.push({ tick: dragStartTick, action: "pointer_tap", xRatio: 0.5, yRatio: 0.55 });
+                await nativeTouchDragHoldUntilTick(
+                  inputContext,
+                  page,
+                  Math.max(dragStartTick + 16, 28),
+                  2800,
+                );
+              }
             }
             await waitForRecordedTick(page, 28, 3000);
             const drained = await drainRecordedTrajectory(page);
@@ -935,6 +968,89 @@ async function nativeTouchHoldUntilTick(
       touchPoints: [{ x, y, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
     });
     const minHoldEnd = Date.now() + 180;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      const snap = await readSnapshotSafe(page);
+      if (snap.ok && snap.snapshot.tick >= targetTick && Date.now() >= minHoldEnd) {
+        break;
+      }
+      await page.waitForTimeout(25);
+    }
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+async function findGenericMobileTouchTarget(
+  page: Page,
+): Promise<{ selectorLabel: string; locator: Locator } | null> {
+  const candidates: Array<{ label: string; selector: string }> = [
+    { label: "[data-touch='right']", selector: "[data-touch='right'], [data-dir='right'], [data-direction='right']" },
+    { label: ".touch-right", selector: ".touch-right, .dpad-right, .touch-btn.right, button[class*='right']" },
+    { label: ".touch-pad button", selector: ".touch-pad button, .dpad button, .mobile-controls button, [data-mobile-controls] button" },
+  ];
+  for (const cand of candidates) {
+    const loc = page.locator(cand.selector);
+    const count = await loc.count().catch(() => 0);
+    if (count === 0) continue;
+    let fallbackIdx = -1;
+    for (let i = 0; i < Math.min(count, 12); i += 1) {
+      const item = loc.nth(i);
+      if (!(await isLocatorUnobscured(item))) continue;
+      const meta = await item
+        .evaluate((el) => `${el.id} ${el.className} ${el.getAttribute("aria-label") ?? ""} ${el.textContent ?? ""}`)
+        .catch(() => "");
+      if (/pause|mute|audio|sound|setting|restart|menu|close/i.test(meta)) continue;
+      if (/right|east|→|▶|►|右|\bd\b/i.test(meta)) {
+        return { selectorLabel: cand.label, locator: item };
+      }
+      if (fallbackIdx === -1) fallbackIdx = i;
+    }
+    if (fallbackIdx !== -1) {
+      return { selectorLabel: cand.label, locator: loc.nth(fallbackIdx) };
+    }
+  }
+  return null;
+}
+
+async function nativeTouchDragHoldUntilTick(
+  context: BrowserContext,
+  page: Page,
+  targetTick: number,
+  maxMs: number,
+): Promise<void> {
+  const canvas = page.locator("canvas").first();
+  const box = (await canvas.count().catch(() => 0)) > 0
+    ? await canvas.boundingBox({ timeout: 4_000 }).catch(() => null)
+    : null;
+  const vpSize = page.viewportSize() ?? { width: 390, height: 844 };
+  const startX = Math.round(box ? box.x + box.width * 0.42 : vpSize.width * 0.42);
+  const startY = Math.round(box ? box.y + box.height * 0.56 : vpSize.height * 0.56);
+  const endX = Math.min(vpSize.width - 20, startX + 84);
+  const endY = Math.max(40, startY - 26);
+
+  const cdp = await context.newCDPSession(page);
+  try {
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: startX, y: startY, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
+    });
+    const steps = 6;
+    for (let s = 1; s <= steps; s += 1) {
+      const frac = s / steps;
+      const x = Math.round(startX + (endX - startX) * frac);
+      const y = Math.round(startY + (endY - startY) * frac);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x, y, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
+      });
+      await page.waitForTimeout(24);
+    }
+    const minHoldEnd = Date.now() + 240;
     const deadline = Date.now() + maxMs;
     while (Date.now() < deadline) {
       const snap = await readSnapshotSafe(page);

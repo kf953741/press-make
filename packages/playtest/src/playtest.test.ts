@@ -1094,4 +1094,131 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       await rm(tmpDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it("exercises generic mobile touch controls and canvas touch-drag when #touch-boost/#touch-right are absent", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-mobile-generic-"));
+    try {
+      const html = `<!doctype html><html><body style="margin:0;overflow:hidden;background:#102030;">
+        <canvas id="c" width="360" height="600" style="display:block;width:100vw;height:100vh;"></canvas>
+        <button id="btn-start" style="position:fixed;top:40%;left:35%;width:120px;height:44px;z-index:10;">Start</button>
+        <button id="btn-hud-restart" hidden style="position:fixed;top:12px;right:12px;width:90px;height:36px;z-index:10;">Restart</button>
+        <div class="mobile-controls" style="position:fixed;bottom:24px;left:16px;z-index:10;">
+          <div class="touch-pad">
+            <button type="button" class="touch-btn right" style="width:64px;height:64px;">→</button>
+          </div>
+        </div>
+        <script>
+          const params = new URLSearchParams(location.search);
+          const seed = Number(params.get("seed") || 42);
+          const sceneId = params.get("scene") || "main";
+          const ctx = document.getElementById("c").getContext("2d");
+          const state = { phase: "menu", tick: 0, score: 0, hull: 3, maxHull: 3, ringsPassed: 0, upgradeCount: 0, boostCharge: 1, playerX: 180, playerY: 300, recentEvents: [] };
+          let moveRight = false;
+          const btnStart = document.getElementById("btn-start");
+          const btnRestart = document.getElementById("btn-hud-restart");
+          const btnPadRight = document.querySelector(".touch-btn.right");
+          btnStart.addEventListener("click", () => { state.phase = "playing"; btnStart.hidden = true; btnRestart.hidden = false; });
+          btnRestart.addEventListener("click", () => {
+            state.phase = "playing"; state.tick = 0; state.score = 0; state.hull = 3; state.ringsPassed = 0;
+            state.upgradeCount = 0; state.boostCharge = 1; state.playerX = 180; state.playerY = 300;
+            state.recentEvents = ["game_restart"]; moveRight = false;
+          });
+          window.addEventListener("keydown", (e) => { if (e.code === "ArrowRight") moveRight = true; });
+          window.addEventListener("keyup", (e) => { if (e.code === "ArrowRight") moveRight = false; });
+          btnPadRight.addEventListener("touchstart", () => { moveRight = true; }, { passive: true });
+          btnPadRight.addEventListener("touchend", () => { moveRight = false; }, { passive: true });
+          function loop() {
+            if (state.phase === "playing") {
+              state.tick += 1;
+              if (moveRight) state.playerX += 3.5;
+              if (state.tick >= 20) state.score = 10;
+            }
+            ctx.fillStyle = "#102030"; ctx.fillRect(0, 0, 360, 600);
+            ctx.fillStyle = "#ffd93d"; ctx.fillRect(state.playerX, state.playerY, 24, 24);
+            requestAnimationFrame(loop);
+          }
+          requestAnimationFrame(loop);
+          window.__PRESSMAKE__ = {
+            schemaVersion: 1,
+            getSnapshot() {
+              return {
+                schemaVersion: 1, phase: state.phase, tick: state.tick, seed, sceneId,
+                metrics: {
+                  score: state.score, hull: state.hull, maxHull: state.maxHull,
+                  ringsPassed: state.ringsPassed, upgradeCount: state.upgradeCount,
+                  boostCharge: state.boostCharge, playerX: state.playerX, playerY: state.playerY,
+                },
+                recentEvents: [...state.recentEvents],
+                objects: [],
+              };
+            },
+          };
+        </script></body></html>`;
+      const distDir = path.join(tmpDir, "dist");
+      await mkdir(distDir, { recursive: true });
+      const htmlBuf = Buffer.from(html, "utf8");
+      await writeFile(path.join(distDir, "index.html"), htmlBuf);
+      const hashed = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "three-3d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          {
+            path: "index.html",
+            bytes: htmlBuf.byteLength,
+            sha256Hex: sha256Hex(htmlBuf),
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        totalBytes: htmlBuf.byteLength,
+      });
+      const art: BuiltArtifact = {
+        manifest: hashed.canonicalManifest,
+        artifactDigestHex: hashed.artifactDigestHex,
+        artifactDigestLabel: hashed.artifactDigestLabel,
+        outDir: distDir,
+        durationMs: 5,
+        warnings: [],
+      };
+      const profile: PlaytestProfile = {
+        engineId: "three-3d",
+        viewports: [
+          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+        ],
+        bootTimeoutMs: 12_000,
+        requiresWebGL: false,
+        requiresPressMakeHook: true,
+        allowSmokePromotion: false,
+        mandatoryAssertions: [
+          "boot_no_errors",
+          "seed_and_scene_bound",
+          "start_transitions_to_playing",
+          "real_input_moves_player",
+          "restart_resets_state_cleanly",
+          "no_horizontal_overflow",
+        ],
+        defaultSeed: 42,
+        defaultSceneId: "main",
+      };
+      const runner = new PlaywrightPlaytestRunner();
+      const ev = await runner.run({
+        artifact: art,
+        profile,
+        seed: 42,
+        startSceneId: "main",
+        evidenceOutputDir: path.join(tmpDir, "ev"),
+      });
+      const gate = evaluatePromotionGate(ev, profile, {
+        artifactDigestHex: art.artifactDigestHex,
+        testSuiteVersion: runner.suiteVersion,
+        seed: 42,
+        startSceneId: "main",
+      });
+      expect(gate.promotable, gate.reasons.join(" | ")).toBe(true);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

@@ -409,7 +409,21 @@ export class PiCodingSession implements CodingSession {
       });
 
       let streamedText = "";
+      let thinkingChars = 0;
+      let lastThinkingPulseAt = 0;
       const baselineStats = session.getSessionStats();
+
+      const extractToolTarget = (args: unknown): string | undefined => {
+        if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+        const rec = args as Record<string, unknown>;
+        for (const key of ["path", "file", "relPath", "slotId", "filename", "outPath"]) {
+          const val = rec[key];
+          if (typeof val === "string" && val.trim().length > 0) {
+            return redactSecrets(val.trim().slice(0, 140), secretValues);
+          }
+        }
+        return undefined;
+      };
 
       const secretValues = [this.options.apiKey];
       const deltaRedactor = new StreamingSecretRedactor(secretValues);
@@ -430,7 +444,19 @@ export class PiCodingSession implements CodingSession {
         switch (event.type) {
           case "message_update": {
             const ame = event.assistantMessageEvent;
-            if (ame.type === "text_delta" && ame.delta) {
+            if (ame.type === "thinking_delta" && ame.delta) {
+              thinkingChars += ame.delta.length;
+              const now = Date.now();
+              if (now - lastThinkingPulseAt >= 2_000) {
+                lastThinkingPulseAt = now;
+                emit({
+                  type: "thinking_pulse",
+                  attemptId: request.attemptId,
+                  thinkingChars,
+                  timestamp: ts,
+                });
+              }
+            } else if (ame.type === "text_delta" && ame.delta) {
               const safeChunk = deltaRedactor.push(ame.delta);
               if (safeChunk) {
                 streamedText += safeChunk;
@@ -446,11 +472,13 @@ export class PiCodingSession implements CodingSession {
           }
           case "tool_execution_start": {
             toolStartTimes.set(event.toolCallId, Date.now());
+            const target = extractToolTarget((event as { args?: unknown }).args);
             emit({
               type: "tool_started",
               attemptId: request.attemptId,
               callId: event.toolCallId,
               toolName: event.toolName,
+              ...(target ? { target } : {}),
               timestamp: ts,
             });
             break;
