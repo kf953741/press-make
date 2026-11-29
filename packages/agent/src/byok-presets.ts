@@ -26,8 +26,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "openai",
     displayName: "OpenAI",
     providerId: "openai",
-    defaultModelId: "gpt-6.1-sol",
-    suggestedModels: ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.5", "gpt-5.4-mini"],
+    defaultModelId: "gpt-6.2-sol",
+    suggestedModels: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-5.4-mini"],
     defaultBaseUrl: "https://api.openai.com/v1",
     defaultApiProtocol: "openai-responses",
     requiresBaseUrl: false,
@@ -37,7 +37,7 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     displayName: "Anthropic (Claude)",
     providerId: "anthropic",
     defaultModelId: "claude-sonnet-5-5",
-    suggestedModels: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-4-6"],
+    suggestedModels: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
     defaultBaseUrl: "https://api.anthropic.com",
     defaultApiProtocol: "anthropic-messages",
     requiresBaseUrl: false,
@@ -46,8 +46,8 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     id: "google",
     displayName: "Google Gemini",
     providerId: "google",
-    defaultModelId: "gemini-3.8-flash",
-    suggestedModels: ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-flash-latest"],
+    defaultModelId: "gemini-4-hydrogen",
+    suggestedModels: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "gemini-4-argon"],
     defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     defaultApiProtocol: "google-generative-ai",
     requiresBaseUrl: false,
@@ -67,7 +67,7 @@ export const BYOK_PRESETS: readonly ByokPresetDefinition[] = [
     displayName: "OpenRouter",
     providerId: "openrouter",
     defaultModelId: "anthropic/claude-sonnet-5.5",
-    suggestedModels: ["anthropic/claude-sonnet-5.5", "google/gemini-3.8-flash", "openai/gpt-6.1-sol"],
+    suggestedModels: ["anthropic/claude-sonnet-5.5", "google/gemini-4-hydrogen", "openai/gpt-6.2-sol"],
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     defaultApiProtocol: "openai-completions",
     requiresBaseUrl: false,
@@ -125,8 +125,8 @@ export function inferFallbackModelCapabilities(
   const input: ("text" | "image")[] = supportsImages ? ["text", "image"] : ["text"];
 
   if (protocol === "google-generative-ai" || /gemini|gemma-?4/i.test(id)) {
-    const isGemini4Or3Pro =
-      /gemini-(?:[4-9]|[1-9]\d)/.test(id) || /gemini-3(?:\.\d+)?-pro/.test(id);
+    const isGemini4 = /gemini-(?:[4-9]|[1-9]\d)/.test(id);
+    const isGemini3Pro = /gemini-3(?:\.\d+)?-pro/.test(id);
     const isGemini3Flash =
       /gemini-3(?:\.\d+)?-flash/.test(id) ||
       id === "gemini-flash-latest" ||
@@ -135,17 +135,19 @@ export function inferFallbackModelCapabilities(
     const isGemini25 = /gemini-2\.5/.test(id);
     const reasoning =
       metadata?.reasoning ??
-      (isGemini4Or3Pro || isGemini3Flash || isGemma4 || isGemini25 || /thinking|deep-research/.test(id));
-    const thinkingLevelMap: ThinkingLevelMapSpec | undefined = isGemini4Or3Pro
-      ? { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null }
-      : isGemini3Flash
-        ? { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null }
-        : isGemma4
-          ? { off: null, minimal: "MINIMAL", low: null, medium: null, high: "HIGH" }
-          : undefined;
+      (isGemini4 || isGemini3Pro || isGemini3Flash || isGemma4 || isGemini25 || /thinking|deep-research/.test(id));
+    const thinkingLevelMap: ThinkingLevelMapSpec | undefined = isGemini4
+      ? { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null }
+      : isGemini3Pro
+        ? { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null }
+        : isGemini3Flash
+          ? { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null }
+          : isGemma4
+            ? { off: null, minimal: "MINIMAL", low: null, medium: null, high: "HIGH" }
+            : undefined;
     return {
       contextWindow: metadata?.contextWindow ?? (isGemma4 ? 262_144 : 1_048_576),
-      maxTokens: Math.max(32_768, metadata?.maxTokens ?? 65_536),
+      maxTokens: metadata?.maxTokens ?? 65_536,
       reasoning,
       input,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
@@ -158,7 +160,7 @@ export function inferFallbackModelCapabilities(
     const reasoning = metadata?.reasoning ?? isModernClaude;
     return {
       contextWindow: metadata?.contextWindow ?? (isClaude5Or46Plus ? 1_000_000 : 200_000),
-      maxTokens: Math.max(32_768, metadata?.maxTokens ?? 64_000),
+      maxTokens: metadata?.maxTokens ?? (isClaude5Or46Plus ? 128_000 : 64_000),
       reasoning,
       input,
       ...(isClaude5Or46Plus
@@ -181,8 +183,8 @@ export function inferFallbackModelCapabilities(
     /(?:^|\/)(?:gpt-[5-9]|o[134](?:$|[-.])|deepseek-(?:reasoner|flash|v4|r1))|reasoning|thinking/.test(id);
   const reasoning = metadata?.reasoning ?? isReasoningOpenAiOrDeepSeek;
   return {
-    contextWindow: metadata?.contextWindow ?? (isReasoningOpenAiOrDeepSeek ? 200_000 : 128_000),
-    maxTokens: Math.max(32_768, metadata?.maxTokens ?? 65_536),
+    contextWindow: metadata?.contextWindow ?? (isReasoningOpenAiOrDeepSeek ? 272_000 : 128_000),
+    maxTokens: metadata?.maxTokens ?? (isReasoningOpenAiOrDeepSeek ? 128_000 : 65_536),
     reasoning,
     input,
   };

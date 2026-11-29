@@ -1,4 +1,4 @@
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import { GameConfigSchema } from "@pressmake/protocol";

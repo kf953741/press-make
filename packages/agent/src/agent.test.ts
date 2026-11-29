@@ -2,8 +2,8 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Type } from "typebox";
 import {
-  Type,
   fauxAssistantMessage,
   fauxProvider,
   fauxText,

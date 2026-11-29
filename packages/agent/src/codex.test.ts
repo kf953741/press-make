@@ -493,17 +493,34 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(failedCustom.errorMessage).not.toContain(secretCanary);
     expect(failedCustom.errorMessage).toContain("[REDACTED_SECRET]");
 
-    // 4. Live-discovered Gemini 4 model (not yet in static pi-ai list) gets full reasoning + 65K maxTokens + thinkingLevelMap
-    const liveGemini4 = await createConfiguredModelRuntime({
+    // 4. Native pi-ai@1.7.0 Gemini 4 Hydrogen + fallback future Gemini 4 model both get full 65K maxTokens & xhigh thinking!
+    const builtinGemini4 = await createConfiguredModelRuntime({
       presetId: "google",
       providerId: "google",
       modelId: "gemini-4-hydrogen",
       apiKey: "AIza-fake-key",
     });
-    expect(liveGemini4.model.reasoning).toBe(true);
-    expect(liveGemini4.model.maxTokens).toBeGreaterThanOrEqual(65_536);
-    expect(liveGemini4.model.contextWindow).toBe(1_048_576);
-    expect(liveGemini4.model.thinkingLevelMap).toMatchObject({ low: "low", medium: "medium", high: "high" });
+    expect(builtinGemini4.model.provider).toBe("google");
+    expect(builtinGemini4.model.reasoning).toBe(true);
+    expect(builtinGemini4.model.maxTokens).toBeGreaterThanOrEqual(65_536);
+    expect(builtinGemini4.model.contextWindow).toBe(1_048_576);
+    expect(builtinGemini4.model.thinkingLevelMap).toMatchObject({
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+    });
+
+    const futureGemini4 = await createConfiguredModelRuntime({
+      presetId: "google",
+      providerId: "google",
+      modelId: "gemini-4-xenon-preview",
+      apiKey: "AIza-fake-key",
+      modelMetadata: { contextWindow: 1_048_576, maxTokens: 131_072, reasoning: true },
+    });
+    expect(futureGemini4.model.reasoning).toBe(true);
+    expect(futureGemini4.model.maxTokens).toBe(131_072);
+    expect(futureGemini4.model.contextWindow).toBe(1_048_576);
   });
 
   it("enforces strict thread-scoped realpath and magic-byte validation in readCodexImage", async () => {
