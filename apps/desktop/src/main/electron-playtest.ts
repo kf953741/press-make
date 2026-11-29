@@ -879,8 +879,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           const firstInputTraceIndex = trace.length;
           if (vp.hasTouch) {
             const startTick = snapInputStart?.tick ?? 1;
+            let sentCanonicalTouch = false;
             const boostEl = await locateElementCenter(inputHandle, "#touch-boost", params.signal);
             if (boostEl.found && boostEl.visible && boostEl.enabled) {
+              sentCanonicalTouch = true;
               trace.push({ tick: startTick, action: "click_selector", selector: "#touch-boost" });
               await cdpTouchHoldUntilTick(
                 inputHandle,
@@ -895,6 +897,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             const midTick = midSnap.ok ? midSnap.snapshot.tick : startTick + 10;
             const rightEl = await locateElementCenter(inputHandle, "#touch-right", params.signal);
             if (rightEl.found && rightEl.visible && rightEl.enabled) {
+              sentCanonicalTouch = true;
               trace.push({
                 tick: midTick,
                 action: "click_selector",
@@ -908,6 +911,48 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                 2500,
                 params.signal,
               );
+            }
+            if (!sentCanonicalTouch) {
+              // Blank-project / custom games often name mobile D-pad buttons or canvas drag differently.
+              // Discover visible generic directional touch controls first, then fall back to a real
+              // native CDP touch-drag on the game canvas so trusted mobile input is always exercised!
+              const genericEl = await locateGenericMobileTouchTarget(inputHandle, params.signal);
+              if (genericEl.found && genericEl.visible && genericEl.enabled) {
+                trace.push({
+                  tick: startTick,
+                  action: "click_selector",
+                  selector: genericEl.selectorLabel || ".mobile-controls button",
+                });
+                await cdpTouchHoldUntilTick(
+                  inputHandle,
+                  genericEl.x,
+                  genericEl.y,
+                  startTick + 18,
+                  2800,
+                  params.signal,
+                );
+              }
+              const afterBtnSnap = await readSnapshotSafe(inputHandle, params.signal);
+              const movedAfterBtn =
+                snapInputStart && afterBtnSnap.ok
+                  ? Math.hypot(
+                      (typeof afterBtnSnap.snapshot.metrics.playerX === "number" ? afterBtnSnap.snapshot.metrics.playerX : 0) -
+                        (typeof snapInputStart.metrics.playerX === "number" ? snapInputStart.metrics.playerX : 0),
+                      (typeof afterBtnSnap.snapshot.metrics.playerY === "number" ? afterBtnSnap.snapshot.metrics.playerY : 0) -
+                        (typeof snapInputStart.metrics.playerY === "number" ? snapInputStart.metrics.playerY : 0),
+                    )
+                  : 0;
+              if (!(genericEl.found && genericEl.visible && genericEl.enabled) || movedAfterBtn < 0.25) {
+                const dragStartTick = afterBtnSnap.ok ? afterBtnSnap.snapshot.tick : startTick + 12;
+                trace.push({ tick: dragStartTick, action: "pointer_tap", xRatio: 0.5, yRatio: 0.55 });
+                await cdpTouchDragHoldUntilTick(
+                  inputHandle,
+                  vp,
+                  Math.max(dragStartTick + 16, 28),
+                  2800,
+                  params.signal,
+                );
+              }
             }
             const reachedIn = await waitForRecordedTick(inputHandle, 28, 3000, params.signal);
             const drained = await drainRecordedTrajectory(inputHandle, params.signal);
@@ -1391,6 +1436,113 @@ async function cdpTouchHoldUntilTick(
   );
   try {
     const minHoldEnd = Date.now() + 180;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw makeAbortError();
+      const remaining = Math.max(250, Math.min(2_000, deadline - Date.now()));
+      const snap = await readSnapshotSafe(handle, signal, remaining);
+      if (snap.ok && snap.snapshot.tick >= targetTick && Date.now() >= minHoldEnd) {
+        break;
+      }
+      await sleep(25, signal);
+    }
+  } finally {
+    await cdpSendWithTimeout(
+      handle,
+      "Input.dispatchTouchEvent",
+      { type: "touchEnd", touchPoints: [] },
+      8000,
+      signal,
+    ).catch(() => {});
+  }
+}
+
+async function locateGenericMobileTouchTarget(
+  handle: ElectronPlaytestPageHandle,
+  signal?: AbortSignal,
+): Promise<ElementCenterResult & { selectorLabel?: string }> {
+  return evalJson<ElementCenterResult & { selectorLabel?: string }>(
+    handle,
+    `(() => {
+      const groups = [
+        { label: "[data-touch='right']", sel: "[data-touch='right'], [data-dir='right'], [data-direction='right']" },
+        { label: ".touch-right", sel: ".touch-right, .dpad-right, .touch-btn.right, button[class*='right']" },
+        { label: ".touch-pad button", sel: ".touch-pad button, .dpad button, .mobile-controls button, [data-mobile-controls] button" },
+      ];
+      for (const g of groups) {
+        const list = Array.from(document.querySelectorAll(g.sel)).slice(0, 12);
+        let fallback = null;
+        for (const el of list) {
+          const style = window.getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          const visible = style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) > 0 && rect.width > 1 && rect.height > 1;
+          if (!visible) continue;
+          const cx = Math.round(rect.left + rect.width / 2);
+          const cy = Math.round(rect.top + rect.height / 2);
+          const hit = document.elementFromPoint(cx, cy);
+          if (!hit || (hit !== el && !el.contains(hit))) continue;
+          const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || style.pointerEvents === "none";
+          if (disabled) continue;
+          const meta = (el.id || "") + " " + (el.className || "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.textContent || "");
+          if (/pause|mute|audio|sound|setting|restart|menu|close/i.test(meta)) continue;
+          const entry = { found: true, visible: true, enabled: true, x: cx, y: cy, selectorLabel: g.label };
+          if (/right|east|→|▶|►|右|\\bd\\b/i.test(meta)) return entry;
+          if (!fallback) fallback = entry;
+        }
+        if (fallback) return fallback;
+      }
+      return { found: false, visible: false, enabled: false, x: 0, y: 0 };
+    })()`,
+    signal,
+  );
+}
+
+async function cdpTouchDragHoldUntilTick(
+  handle: ElectronPlaytestPageHandle,
+  vp: ViewportPreset,
+  targetTick: number,
+  maxMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const canvasBox = await evalJson<{ x: number; y: number; width: number; height: number } | null>(
+    handle,
+    `(() => {
+      const c = document.querySelector("canvas");
+      if (!c) return null;
+      const r = c.getBoundingClientRect();
+      return r.width > 10 && r.height > 10 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+    })()`,
+    signal,
+  ).catch(() => null);
+  const startX = Math.round(canvasBox ? canvasBox.x + canvasBox.width * 0.42 : vp.width * 0.42);
+  const startY = Math.round(canvasBox ? canvasBox.y + canvasBox.height * 0.56 : vp.height * 0.56);
+  const endX = Math.min(vp.width - 20, startX + 84);
+  const endY = Math.max(40, startY - 26);
+
+  await cdpSendWithTimeout(
+    handle,
+    "Input.dispatchTouchEvent",
+    { type: "touchStart", touchPoints: [{ x: startX, y: startY, id: 1, radiusX: 14, radiusY: 14, force: 1 }] },
+    8000,
+    signal,
+  );
+  try {
+    const steps = 6;
+    for (let s = 1; s <= steps; s += 1) {
+      if (signal?.aborted) throw makeAbortError();
+      const frac = s / steps;
+      const x = Math.round(startX + (endX - startX) * frac);
+      const y = Math.round(startY + (endY - startY) * frac);
+      await cdpSendWithTimeout(
+        handle,
+        "Input.dispatchTouchEvent",
+        { type: "touchMove", touchPoints: [{ x, y, id: 1, radiusX: 14, radiusY: 14, force: 1 }] },
+        8000,
+        signal,
+      );
+      await sleep(24, signal);
+    }
+    const minHoldEnd = Date.now() + 240;
     const deadline = Date.now() + maxMs;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw makeAbortError();
