@@ -1,21 +1,34 @@
-import type {
-  AiEngineMode,
-  AiSettings,
-  ByokApiProtocol,
-  ByokPresetId,
-  ByokThinkingLevel,
-  CodexDiscoveryStatus,
-  ExecutionPlanProposal,
-  GeneratedTurnImage,
-  LockedRule,
-  StableObjectRef,
-  TurnQuestionnaire,
+import {
+  DEFAULT_CLAUDE_CODE_SETTINGS,
+  DEFAULT_MEDIA_GENERATION_SETTINGS,
+  GEMINI_TTS_VOICES,
+  type AiEngineMode,
+  type AiSettings,
+  type ByokApiProtocol,
+  type ByokPresetId,
+  type ByokProviderProfile,
+  type ByokThinkingLevel,
+  type ClaudeCodeDiscoveryStatus,
+  type ClaudeCodeEffort,
+  type ClaudeCodePermissionMode,
+  type CodexDiscoveryStatus,
+  type ExecutionPlanProposal,
+  type FailedPlaytestDiagnosis,
+  type GeneratedTurnImage,
+  type LockedRule,
+  type MediaCapabilitiesStatus,
+  type MediaGenerationSettings,
+  type StableObjectRef,
+  type TtsGenerationResult,
+  type TurnQuestionnaire,
+  type UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import {
   clientPointToNormalizedStageCoords,
   shouldSubmitComposerKeydown,
   type BridgeMode,
 } from "./bridge-client.js";
+import { CodeEditorController } from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
@@ -27,11 +40,14 @@ import type {
   DesktopInfo,
   GodotEnvironmentStatus,
   GodotTemplateInstallStatus,
+  LanPreviewSessionInfo,
   ManagedProjectSummary,
+  PressMakeDesktopBridge,
   PreviewSessionInfo,
   ProjectedStageObject,
   RevisionDiffSummary,
   RevisionEvidenceResponse,
+  StageConsoleEntry,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
   TurnExecutionResult,
@@ -43,20 +59,236 @@ import type {
 
 type SettingsModalTab = AiEngineMode | "godot-4";
 
-const desktop = window.pressmakeDesktop;
+export const MAX_COMPOSER_ATTACHMENTS = 4;
+export const MAX_ATTACHMENT_DATA_URL_LENGTH = 12 * 1024 * 1024;
+export const ALLOWED_ATTACHMENT_MIME_TYPES = new Set<UserPromptImageAttachment["mediaType"]>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+
+export interface TurnTimelineStep {
+  id: string;
+  kind: "phase" | "thinking" | "tool" | "build" | "playtest" | "repair" | "asset";
+  label: string;
+  target?: string;
+  snippet?: string;
+  summary?: string;
+  status: "running" | "done" | "error";
+  callId?: string;
+  durationMs?: number;
+  startedAtMs: number;
+}
+
+export interface FailureDiagnosisRepairPayload {
+  prompt: string;
+  resumeFromCandidateSourceRev?: string;
+  resumeFailureContext: {
+    stage: "validation" | "build" | "playtest";
+    summary: string;
+    details: string[];
+    screenshotDataUrls?: string[];
+  };
+}
+
+export function validateComposerAttachment(
+  input: unknown,
+): { ok: true; attachment: UserPromptImageAttachment } | { ok: false; reason: string } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, reason: "附件格式无效" };
+  }
+  const obj = input as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  if (!id || id.length > 64) {
+    return { ok: false, reason: "附件 ID 无效" };
+  }
+  const mediaType = typeof obj.mediaType === "string" ? obj.mediaType.toLowerCase() : "";
+  if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(mediaType as UserPromptImageAttachment["mediaType"])) {
+    return { ok: false, reason: "仅支持 PNG、JPEG 或 WebP 格式图片" };
+  }
+  const dataUrl = typeof obj.dataUrl === "string" ? obj.dataUrl.trim() : "";
+  if (dataUrl.length < 20 || dataUrl.length > MAX_ATTACHMENT_DATA_URL_LENGTH) {
+    return { ok: false, reason: "图片大小超出限制" };
+  }
+  const prefixMatch = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+  if (!prefixMatch) {
+    return { ok: false, reason: "图片必须是有效的 base64 PNG/JPEG/WebP Data URL" };
+  }
+  if (prefixMatch[1]!.toLowerCase() !== mediaType) {
+    return { ok: false, reason: "图片 MIME 类型与 Data URL 不一致" };
+  }
+  const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 160) : undefined;
+  return {
+    ok: true,
+    attachment: {
+      id,
+      ...(name ? { name } : {}),
+      mediaType: mediaType as UserPromptImageAttachment["mediaType"],
+      dataUrl,
+    },
+  };
+}
+
+export function appendComposerAttachment(
+  list: readonly UserPromptImageAttachment[],
+  candidate: unknown,
+): { ok: true; next: UserPromptImageAttachment[] } | { ok: false; reason: string } {
+  if (list.length >= MAX_COMPOSER_ATTACHMENTS) {
+    return { ok: false, reason: `最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张参考图片` };
+  }
+  const validated = validateComposerAttachment(candidate);
+  if (!validated.ok) return validated;
+  return { ok: true, next: [...list, validated.attachment] };
+}
+
+export function buildFailureDiagnosisRepairPayload(
+  diagnosis: FailedPlaytestDiagnosis,
+): FailureDiagnosisRepairPayload {
+  const details = Array.from(
+    new Set(
+      [
+        ...diagnosis.itemsZh,
+        ...diagnosis.rawReasons,
+        ...diagnosis.pageErrors,
+        ...diagnosis.consoleErrors,
+      ]
+        .map((line) => line.trim())
+        .filter(Boolean),
+    ),
+  );
+  const screenshotDataUrls = diagnosis.frames
+    .map((f) => f.dataUrl.trim())
+    .filter((u) => /^data:image\//i.test(u))
+    .slice(0, 4);
+
+  const issueBrief = diagnosis.itemsZh.slice(0, 4).join("；") || diagnosis.summaryZh;
+  const stageLabel =
+    diagnosis.stage === "build"
+      ? "构建编译"
+      : diagnosis.stage === "validation"
+        ? "静态校验"
+        : "自动试玩验收";
+  const prompt = [
+    `请基于上一轮未通过${stageLabel}的候选代码继续定向续修，不要推翻重写，只精准修复以下问题并确保桌面端与移动端试玩全部通过：`,
+    `${diagnosis.headlineZh}：${issueBrief}`,
+  ].join("\n");
+
+  return {
+    prompt,
+    ...(diagnosis.candidateSourceRev
+      ? { resumeFromCandidateSourceRev: diagnosis.candidateSourceRev }
+      : {}),
+    resumeFailureContext: {
+      stage: diagnosis.stage,
+      summary: diagnosis.summaryZh,
+      details,
+      ...(screenshotDataUrls.length > 0 ? { screenshotDataUrls } : {}),
+    },
+  };
+}
+
+export function buildRuntimeConsoleRepairPrompt(
+  entries: readonly StageConsoleEntry[],
+): string | null {
+  const errs = entries.filter((e) => e.level === "error");
+  const target = errs.length > 0 ? errs : entries.filter((e) => e.level === "warn");
+  if (target.length === 0) return null;
+
+  const seen = new Set<string>();
+  const uniqueBlocks: string[] = [];
+  for (const item of target) {
+    const loc = item.filename
+      ? `${item.filename}${item.lineno !== undefined ? `:${item.lineno}` : ""}${item.colno !== undefined ? `:${item.colno}` : ""}`
+      : "";
+    const sig = `${item.level}|${item.source}|${item.message}|${loc}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    const lines = [`[${item.level.toUpperCase()} · ${item.source}] ${item.message}${loc ? ` (${loc})` : ""}`];
+    if (item.stack) {
+      lines.push(item.stack.split("\n").slice(0, 8).join("\n"));
+    }
+    uniqueBlocks.push(lines.join("\n"));
+    if (uniqueBlocks.length >= 6) break;
+  }
+
+  return [
+    "游戏在试玩舞台运行期间触发了以下实时控制台报错，请定位根因并彻底修复，保持现有玩法不变且通过桌面端与移动端自动试玩检查：",
+    ...uniqueBlocks,
+  ].join("\n\n");
+}
+
+export function formatQrSvgDataUrl(qrSvg: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
+}
+
+export function resolveByokProfileForPreset(
+  settings: AiSettings,
+  presets: readonly ByokPresetDefinition[],
+  presetId: ByokPresetId,
+  drafts?: Readonly<Record<string, ByokProviderProfile>>,
+): {
+  modelId: string;
+  baseUrl: string;
+  apiProtocol: ByokApiProtocol | "";
+  thinkingLevel: ByokThinkingLevel | "";
+} {
+  const preset = presets.find((p) => p.id === presetId);
+  const draft = drafts && Object.hasOwn(drafts, presetId) ? drafts[presetId] : undefined;
+  const savedProfile =
+    settings.byok.providerProfiles && Object.hasOwn(settings.byok.providerProfiles, presetId)
+      ? settings.byok.providerProfiles[presetId]
+      : undefined;
+  const isCurrentActive = settings.byok.presetId === presetId;
+
+  const modelId =
+    draft?.modelId ||
+    savedProfile?.modelId ||
+    (isCurrentActive ? settings.byok.modelId : "") ||
+    preset?.defaultModelId ||
+    "gpt-4.1";
+
+  const baseUrl =
+    draft?.baseUrl ??
+    savedProfile?.baseUrl ??
+    (isCurrentActive ? settings.byok.baseUrl ?? "" : "");
+
+  const apiProtocol =
+    draft?.apiProtocol ??
+    savedProfile?.apiProtocol ??
+    (isCurrentActive ? settings.byok.apiProtocol ?? "" : "");
+
+  const thinkingLevel =
+    draft?.thinkingLevel ??
+    savedProfile?.thinkingLevel ??
+    (isCurrentActive ? settings.byok.thinkingLevel ?? "" : "");
+
+  return { modelId, baseUrl, apiProtocol, thinkingLevel };
+}
+
+const desktop: PressMakeDesktopBridge =
+  typeof window !== "undefined"
+    ? window.pressmakeDesktop
+    : (undefined as unknown as PressMakeDesktopBridge);
 const stage = new SingleStageController();
 const requestGodotStatus = createGodotStatusRequestGate();
+let codeEditor: CodeEditorController | null = null;
 
 interface StreamNote {
   id: string;
-  role: "user" | "agent";
+  role: "user" | "agent" | "divider";
   text: string;
   subtext?: string;
   images?: GeneratedTurnImage[];
+  userAttachments?: UserPromptImageAttachment[];
   plan?: ExecutionPlanProposal;
   questionnaire?: TurnQuestionnaire;
   planPrompt?: string;
   planSelectedObject?: StableObjectRef;
+  planUserAttachments?: UserPromptImageAttachment[];
+  failedDiagnosis?: FailedPlaytestDiagnosis;
+  timeline?: TurnTimelineStep[];
+  timelineDurationSec?: number;
+  timelineStatus?: "done" | "error" | "cancelled";
   actionLabel?: string;
   onAction?: () => void;
   secondaryActionLabel?: string;
@@ -104,12 +336,19 @@ const DEFAULT_AI_SETTINGS: AiSettings = {
     presetId: "openai",
     providerId: "openai",
     modelId: "gpt-4.1",
+    providerProfiles: {},
   },
   codex: {
     enabled: false,
     imageGenerationEnabled: true,
     webSearchMode: "cached",
     projectPermissions: {},
+  },
+  claudeCode: {
+    ...DEFAULT_CLAUDE_CODE_SETTINGS,
+  },
+  media: {
+    ...DEFAULT_MEDIA_GENERATION_SETTINGS,
   },
 };
 
@@ -127,6 +366,10 @@ const state = {
   } | null,
   pickMode: false,
   mobileAspect: false,
+  stageFullscreen: false,
+  lanPreview: null as LanPreviewSessionInfo | null,
+  consoleOpen: false,
+  consoleFilter: "all" as "all" | "error" | "warn" | "log",
   selectedObject: null as ProjectedStageObject | null,
   evidenceCache: new Map<number, RevisionEvidenceResponse>(),
   openProofRevs: new Set<number>(),
@@ -140,6 +383,10 @@ const state = {
   liveStreamText: "",
   liveThinkingChars: 0,
   liveStreamSteps: [] as string[],
+  liveTimeline: [] as TurnTimelineStep[],
+  liveTimelineExpanded: true,
+  expandedTimelineNoteIds: new Set<string>(),
+  composerAttachments: [] as UserPromptImageAttachment[],
   isBootstrapping: false,
   isMutatingTurn: false,
   workspaceSyncPending: false,
@@ -154,10 +401,18 @@ const state = {
   byokModelsLoadingPreset: null as ByokPresetId | null,
   byokModelLoadSeq: 0,
   byokModelSearch: "",
+  byokProfileDrafts: {} as Record<string, ByokProviderProfile>,
   modelSwitcherOpen: false,
   modelSwitcherSearch: "",
   configuredProviders: [] as string[],
   codexStatus: null as CodexDiscoveryStatus | null,
+  claudeStatus: null as ClaudeCodeDiscoveryStatus | null,
+  claudeProbeSequence: 0,
+  claudeModelEdited: false,
+  claudeEffortDraft: "" as "" | ClaudeCodeEffort,
+  mediaCaps: null as MediaCapabilitiesStatus | null,
+  ttsBusy: false,
+  ttsLastResult: null as { tts: TtsGenerationResult; outputPath?: string } | null,
   aiModalTab: "codex-cli" as SettingsModalTab,
   aiModalProjectId: null as string | null,
   codexProbeSequence: 0,
@@ -204,231 +459,304 @@ function el<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
-const dom = {
-  appWindow: el<HTMLDivElement>("appWindow"),
-  topProjectName: el<HTMLSpanElement>("top-project-name"),
-  topProjectEngine: el<HTMLSpanElement>("top-project-engine"),
-  stageStatePill: el<HTMLSpanElement>("stage-state-pill"),
-  stageStateDot: el<HTMLSpanElement>("stage-state-dot"),
-  stageStateText: el<HTMLSpanElement>("stage-state-text"),
-  btnThemeToggle: el<HTMLButtonElement>("btn-theme-toggle"),
-  verBtn: el<HTMLButtonElement>("verBtn"),
-  verBtnDot: el<HTMLSpanElement>("verBtnDot"),
-  verBtnLabel: el<HTMLSpanElement>("verBtnLabel"),
-  btnTopRestart: el<HTMLButtonElement>("btn-top-restart"),
-  btnExportZip: el<HTMLButtonElement>("btn-export-zip"),
-  btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
-  railProjects: el<HTMLDivElement>("rail-projects"),
-  btnRailHub: el<HTMLButtonElement>("btn-rail-hub"),
-  btnRailNew: el<HTMLButtonElement>("btn-rail-new"),
-  btnRailAiSettings: el<HTMLButtonElement>("btn-rail-ai-settings"),
-  btnRailOpen: el<HTMLButtonElement>("btn-rail-open"),
-  bridgeIcon: el<HTMLButtonElement>("bridgeIcon"),
-  bridgePopover: el<HTMLDivElement>("bridgePopover"),
-  bridgePopTitle: el<HTMLElement>("bridge-pop-title"),
-  bridgePopBody: el<HTMLParagraphElement>("bridge-pop-body"),
-  bridgeCasSection: el<HTMLDivElement>("bridge-cas-section"),
-  bridgeCasSize: el<HTMLSpanElement>("bridge-cas-size"),
-  bridgeCasDetail: el<HTMLParagraphElement>("bridge-cas-detail"),
-  btnBridgePruneCache: el<HTMLButtonElement>("btn-bridge-prune-cache"),
-  historyShortcut: el<HTMLButtonElement>("historyShortcut"),
-  turnProgressBanner: el<HTMLDivElement>("turn-progress-banner"),
-  turnProgressLabel: el<HTMLSpanElement>("turn-progress-label"),
-  btnCancelTurn: el<HTMLButtonElement>("btn-cancel-turn"),
-  chatScroll: el<HTMLDivElement>("chat-scroll"),
-  composerSelectionChip: el<HTMLDivElement>("composer-selection-chip"),
-  composerSelectionLabel: el<HTMLSpanElement>("composer-selection-label"),
-  btnClearComposerSelection: el<HTMLButtonElement>("btn-clear-composer-selection"),
-  composerInput: el<HTMLTextAreaElement>("composer-input"),
-  btnComposerAi: el<HTMLButtonElement>("btn-composer-ai"),
-  composerAiDot: el<HTMLSpanElement>("composer-ai-dot"),
-  composerModeLabel: el<HTMLSpanElement>("composer-mode-label"),
-  composerAiCaret: el<HTMLSpanElement>("composer-ai-caret"),
-  composerCostLabel: el<HTMLSpanElement>("composer-cost-label"),
-  modelSwitcherPopover: el<HTMLDivElement>("model-switcher-popover"),
-  inpSwitcherSearch: el<HTMLInputElement>("inp-switcher-search"),
-  btnSwitcherRefresh: el<HTMLButtonElement>("btn-switcher-refresh"),
-  btnSwitcherOpenSettings: el<HTMLButtonElement>("btn-switcher-open-settings"),
-  modelSwitcherList: el<HTMLDivElement>("model-switcher-list"),
-  modelSwitcherThinkingPills: el<HTMLDivElement>("model-switcher-thinking-pills"),
-  btnModeExecute: el<HTMLButtonElement>("btn-mode-execute"),
-  btnModePlan: el<HTMLButtonElement>("btn-mode-plan"),
-  btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
-  stageTabs: el<HTMLDivElement>("stage-tabs"),
-  btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
-  btnGodotSetup: el<HTMLButtonElement>("btn-godot-setup"),
-  btnDiagnosticsToggle: el<HTMLButtonElement>("btn-diagnostics-toggle"),
-  btnAbToggle: el<HTMLButtonElement>("btn-ab-toggle"),
-  btnAspectToggle: el<HTMLButtonElement>("btn-aspect-toggle"),
-  btnPickMode: el<HTMLButtonElement>("btn-pick-mode"),
-  btnStageRestart: el<HTMLButtonElement>("btn-stage-restart"),
-  stageDiagDrawer: el<HTMLDivElement>("stage-diag-drawer"),
-  diagRevision: el<HTMLElement>("diag-revision"),
-  diagPhase: el<HTMLElement>("diag-phase"),
-  diagScene: el<HTMLElement>("diag-scene"),
-  diagTick: el<HTMLElement>("diag-tick"),
-  diagSeed: el<HTMLElement>("diag-seed"),
-  diagScore: el<HTMLElement>("diag-score"),
-  diagObjects: el<HTMLElement>("diag-objects"),
-  diagViewport: el<HTMLElement>("diag-viewport"),
-  diagBridge: el<HTMLElement>("diag-bridge"),
-  abBar: el<HTMLDivElement>("ab-bar"),
-  btnAbA: el<HTMLButtonElement>("btn-ab-a"),
-  btnAbB: el<HTMLButtonElement>("btn-ab-b"),
-  abSeedLabel: el<HTMLSpanElement>("ab-seed-label"),
-  btnAbClose: el<HTMLButtonElement>("btn-ab-close"),
-  stageFrameBox: el<HTMLDivElement>("stage-frame-box"),
-  stageFrame: el<HTMLIFrameElement>("stage-frame"),
-  freezeOverlay: el<HTMLImageElement>("freeze-overlay"),
-  pickOverlay: el<HTMLDivElement>("pick-overlay"),
-  pickReticle: el<HTMLDivElement>("pick-reticle"),
-  selectionChip: el<HTMLDivElement>("selection-chip"),
-  selectionChipText: el<HTMLSpanElement>("selection-chip-text"),
-  btnSelTune: el<HTMLButtonElement>("btn-sel-tune"),
-  btnSelAsset: el<HTMLButtonElement>("btn-sel-asset"),
-  btnSelClear: el<HTMLButtonElement>("btn-sel-clear"),
-  godotStageBanner: el<HTMLDivElement>("godot-stage-banner"),
-  godotStageTitle: el<HTMLElement>("godot-stage-title"),
-  godotStageBadge: el<HTMLSpanElement>("godot-stage-badge"),
-  godotStageDesc: el<HTMLParagraphElement>("godot-stage-desc"),
-  godotStageProgressWrap: el<HTMLDivElement>("godot-stage-progress-wrap"),
-  godotStageProgressFill: el<HTMLDivElement>("godot-stage-progress-fill"),
-  godotStageProgressText: el<HTMLSpanElement>("godot-stage-progress-text"),
-  btnGodotStageInstall: el<HTMLButtonElement>("btn-godot-stage-install"),
-  btnGodotStageCancel: el<HTMLButtonElement>("btn-godot-stage-cancel"),
-  btnGodotStageRebuild: el<HTMLButtonElement>("btn-godot-stage-rebuild"),
-  btnGodotStageConfig: el<HTMLButtonElement>("btn-godot-stage-config"),
-  blankStageBanner: el<HTMLDivElement>("blank-stage-banner"),
-  blankStageTitle: el<HTMLElement>("blank-stage-title"),
-  blankStageBadge: el<HTMLSpanElement>("blank-stage-badge"),
-  blankStageDesc: el<HTMLParagraphElement>("blank-stage-desc"),
-  btnBlankStartAi: el<HTMLButtonElement>("btn-blank-start-ai"),
-  btnBlankStartPlan: el<HTMLButtonElement>("btn-blank-start-plan"),
-  btnBlankOpenCode: el<HTMLButtonElement>("btn-blank-open-code"),
-  welcomeOverlay: el<HTMLDivElement>("welcome-overlay"),
-  btnWelcomeStart: el<HTMLButtonElement>("btn-welcome-start"),
-  btnWelcomeNew: el<HTMLButtonElement>("btn-welcome-new"),
-  btnWelcomeHub: el<HTMLButtonElement>("btn-welcome-hub"),
-  btnWelcomeAi: el<HTMLButtonElement>("btn-welcome-ai"),
-  btnWelcomeOpen: el<HTMLButtonElement>("btn-welcome-open"),
-  welcomeRecents: el<HTMLDivElement>("welcome-recents"),
-  welcomeRecentsList: el<HTMLDivElement>("welcome-recents-list"),
-  btnWelcomeSeeAll: el<HTMLButtonElement>("btn-welcome-see-all"),
-  quickSliders: el<HTMLDivElement>("quick-sliders"),
-  btnQuickReset: el<HTMLButtonElement>("btn-quick-reset"),
-  btnQuickSave: el<HTMLButtonElement>("btn-quick-save"),
-  fullTuneList: el<HTMLDivElement>("full-tune-list"),
-  guardrailsList: el<HTMLDivElement>("guardrails-list"),
-  guardrailNewInput: el<HTMLInputElement>("guardrail-new-input"),
-  btnAddGuardrail: el<HTMLButtonElement>("btn-add-guardrail"),
-  tuningFootHint: el<HTMLSpanElement>("tuning-foot-hint"),
-  btnFullReset: el<HTMLButtonElement>("btn-full-reset"),
-  btnFullSave: el<HTMLButtonElement>("btn-full-save"),
-  assetSlotGrid: el<HTMLDivElement>("asset-slot-grid"),
-  workspaceMediaList: el<HTMLDivElement>("workspace-media-list"),
-  btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
-  assetLightboxModal: el<HTMLDivElement>("asset-lightbox-modal"),
-  btnCloseLightbox: el<HTMLButtonElement>("btn-close-lightbox"),
-  lightboxTitle: el<HTMLElement>("lightbox-title"),
-  lightboxMeta: el<HTMLParagraphElement>("lightbox-meta"),
-  lightboxImg: el<HTMLImageElement>("lightbox-img"),
-  btnCodeRefresh: el<HTMLButtonElement>("btn-code-refresh"),
-  codeFileTree: el<HTMLDivElement>("code-file-tree"),
-  codeActivePath: el<HTMLElement>("code-active-path"),
-  codeDirtyBadge: el<HTMLSpanElement>("code-dirty-badge"),
-  btnExportSourceZip: el<HTMLButtonElement>("btn-export-source-zip"),
-  btnCodeRevert: el<HTMLButtonElement>("btn-code-revert"),
-  btnCodeSave: el<HTMLButtonElement>("btn-code-save"),
-  codeEditorArea: el<HTMLTextAreaElement>("code-editor-area"),
-  diffHeading: el<HTMLHeadingElement>("diff-heading"),
-  diffMeta: el<HTMLSpanElement>("diff-meta"),
-  diffBody: el<HTMLDivElement>("diff-body"),
-  verPopover: el<HTMLDivElement>("verPopover"),
-  verList: el<HTMLDivElement>("ver-list"),
-  rollbackLatencyBadge: el<HTMLSpanElement>("rollback-latency-badge"),
-  aiSettingsModal: el<HTMLDivElement>("ai-settings-modal"),
-  btnCloseAiModal: el<HTMLButtonElement>("btn-close-ai-modal"),
-  aiModalTabs: el<HTMLDivElement>("ai-modal-tabs"),
-  aiPanelCodex: el<HTMLDivElement>("ai-panel-codex"),
-  aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
-  aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
-  navBadgeCodex: el<HTMLSpanElement>("nav-badge-codex"),
-  navBadgeByok: el<HTMLSpanElement>("nav-badge-byok"),
-  navBadgeGodot: el<HTMLSpanElement>("nav-badge-godot"),
-  aiModalFootHint: el<HTMLSpanElement>("ai-modal-foot-hint"),
-  codexStatusTitle: el<HTMLElement>("codex-status-title"),
-  codexStatusDetail: el<HTMLParagraphElement>("codex-status-detail"),
-  btnCodexRecheck: el<HTMLButtonElement>("btn-codex-recheck"),
-  chkCodexEnabled: el<HTMLInputElement>("chk-codex-enabled"),
-  chkCodexImage: el<HTMLInputElement>("chk-codex-image"),
-  selCodexModel: el<HTMLSelectElement>("sel-codex-model"),
-  selCodexEffort: el<HTMLSelectElement>("sel-codex-effort"),
-  inpCodexBinary: el<HTMLInputElement>("inp-codex-binary"),
-  selCodexWebSearch: el<HTMLSelectElement>("sel-codex-websearch"),
-  selCodexNetwork: el<HTMLSelectElement>("sel-codex-network"),
-  codexMcpList: el<HTMLDivElement>("codex-mcp-list"),
-  codexCapabilitiesBadge: el<HTMLSpanElement>("codex-capabilities-badge"),
-  selByokPreset: el<HTMLSelectElement>("sel-byok-preset"),
-  byokProviderGrid: el<HTMLDivElement>("byok-provider-grid"),
-  byokSecretSectionTitle: el<HTMLSpanElement>("byok-secret-section-title"),
-  inpByokModel: el<HTMLInputElement>("inp-byok-model"),
-  inpByokModelSearch: el<HTMLInputElement>("inp-byok-model-search"),
-  byokModelList: el<HTMLDivElement>("byok-model-list"),
-  byokModelsSource: el<HTMLSpanElement>("byok-models-source"),
-  btnByokRefreshModels: el<HTMLButtonElement>("btn-byok-refresh-models"),
-  byokSelectedModelName: el<HTMLElement>("byok-selected-model-name"),
-  byokSelectedModelId: el<HTMLElement>("byok-selected-model-id"),
-  selByokThinking: el<HTMLSelectElement>("sel-byok-thinking"),
-  byokFeedbackLine: el<HTMLDivElement>("byok-feedback-line"),
-  byokModelsWarning: el<HTMLSpanElement>("byok-models-warning"),
-  byokCustomEndpointBox: el<HTMLDivElement>("byok-custom-endpoint-box"),
-  inpByokBaseUrl: el<HTMLInputElement>("inp-byok-baseurl"),
-  selByokProtocol: el<HTMLSelectElement>("sel-byok-protocol"),
-  byokKeyBadge: el<HTMLSpanElement>("byok-key-badge"),
-  inpByokSecret: el<HTMLInputElement>("inp-byok-secret"),
-  btnByokSaveFetch: el<HTMLButtonElement>("btn-byok-save-fetch"),
-  byokKeyGuide: el<HTMLDivElement>("byok-key-guide"),
-  btnByokDeleteKey: el<HTMLButtonElement>("btn-byok-delete-key"),
-  btnByokTest: el<HTMLButtonElement>("btn-byok-test"),
-  byokTestStatus: el<HTMLSpanElement>("byok-test-status"),
-  godotStatusTitle: el<HTMLElement>("godot-status-title"),
-  godotStatusDetail: el<HTMLParagraphElement>("godot-status-detail"),
-  btnGodotRecheck: el<HTMLButtonElement>("btn-godot-recheck"),
-  inpGodotPath: el<HTMLInputElement>("inp-godot-path"),
-  btnGodotPick: el<HTMLButtonElement>("btn-godot-pick"),
-  btnGodotSavePath: el<HTMLButtonElement>("btn-godot-save-path"),
-  godotTplBadge: el<HTMLSpanElement>("godot-tpl-badge"),
-  godotTplDetail: el<HTMLParagraphElement>("godot-tpl-detail"),
-  godotTplProgressWrap: el<HTMLDivElement>("godot-tpl-progress-wrap"),
-  godotTplProgressFill: el<HTMLDivElement>("godot-tpl-progress-fill"),
-  godotTplProgressText: el<HTMLSpanElement>("godot-tpl-progress-text"),
-  btnGodotInstallTpl: el<HTMLButtonElement>("btn-godot-install-tpl"),
-  btnGodotCancelTpl: el<HTMLButtonElement>("btn-godot-cancel-tpl"),
-  btnAiCancel: el<HTMLButtonElement>("btn-ai-cancel"),
-  btnAiSaveApply: el<HTMLButtonElement>("btn-ai-save-apply"),
-  projectsHubModal: el<HTMLDivElement>("projects-hub-modal"),
-  hubModalSub: el<HTMLParagraphElement>("hub-modal-sub"),
-  btnHubOpenFolder: el<HTMLButtonElement>("btn-hub-open-folder"),
-  btnHubNewProject: el<HTMLButtonElement>("btn-hub-new-project"),
-  btnCloseHubModal: el<HTMLButtonElement>("btn-close-hub-modal"),
-  hubSearchInput: el<HTMLInputElement>("hub-search-input"),
-  hubFilterPills: el<HTMLDivElement>("hub-filter-pills"),
-  hubSortSelect: el<HTMLSelectElement>("hub-sort-select"),
-  hubProjectGrid: el<HTMLDivElement>("hub-project-grid"),
-  newProjectModal: el<HTMLDivElement>("new-project-modal"),
-  btnCloseNewProjModal: el<HTMLButtonElement>("btn-close-new-proj-modal"),
-  inpNewProjName: el<HTMLInputElement>("inp-new-proj-name"),
-  newProjStarterGrid: el<HTMLDivElement>("new-proj-starter-grid"),
-  newProjEngineGrid: el<HTMLDivElement>("new-proj-engine-grid"),
-  radLocManaged: el<HTMLInputElement>("rad-loc-managed"),
-  radLocCustom: el<HTMLInputElement>("rad-loc-custom"),
-  inpNewProjDir: el<HTMLInputElement>("inp-new-proj-dir"),
-  btnPickNewProjDir: el<HTMLButtonElement>("btn-pick-new-proj-dir"),
-  newProjFootHint: el<HTMLSpanElement>("new-proj-foot-hint"),
-  btnCancelNewProj: el<HTMLButtonElement>("btn-cancel-new-proj"),
-  btnConfirmNewProj: el<HTMLButtonElement>("btn-confirm-new-proj"),
-  toast: el<HTMLDivElement>("toast"),
-};
+function bindWorkbenchDom() {
+  return {
+    appWindow: el<HTMLDivElement>("appWindow"),
+    topProjectName: el<HTMLSpanElement>("top-project-name"),
+    topProjectEngine: el<HTMLSpanElement>("top-project-engine"),
+    stageStatePill: el<HTMLSpanElement>("stage-state-pill"),
+    stageStateDot: el<HTMLSpanElement>("stage-state-dot"),
+    stageStateText: el<HTMLSpanElement>("stage-state-text"),
+    btnThemeToggle: el<HTMLButtonElement>("btn-theme-toggle"),
+    verBtn: el<HTMLButtonElement>("verBtn"),
+    verBtnDot: el<HTMLSpanElement>("verBtnDot"),
+    verBtnLabel: el<HTMLSpanElement>("verBtnLabel"),
+    btnTopRestart: el<HTMLButtonElement>("btn-top-restart"),
+    btnExportZip: el<HTMLButtonElement>("btn-export-zip"),
+    btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
+    railProjects: el<HTMLDivElement>("rail-projects"),
+    btnRailHub: el<HTMLButtonElement>("btn-rail-hub"),
+    btnRailNew: el<HTMLButtonElement>("btn-rail-new"),
+    btnRailAiSettings: el<HTMLButtonElement>("btn-rail-ai-settings"),
+    btnRailOpen: el<HTMLButtonElement>("btn-rail-open"),
+    bridgeIcon: el<HTMLButtonElement>("bridgeIcon"),
+    bridgePopover: el<HTMLDivElement>("bridgePopover"),
+    bridgePopTitle: el<HTMLElement>("bridge-pop-title"),
+    bridgePopBody: el<HTMLParagraphElement>("bridge-pop-body"),
+    bridgeCasSection: el<HTMLDivElement>("bridge-cas-section"),
+    bridgeCasSize: el<HTMLSpanElement>("bridge-cas-size"),
+    bridgeCasDetail: el<HTMLParagraphElement>("bridge-cas-detail"),
+    btnBridgePruneCache: el<HTMLButtonElement>("btn-bridge-prune-cache"),
+    btnChatCompact: el<HTMLButtonElement>("btn-chat-compact"),
+    btnChatNew: el<HTMLButtonElement>("btn-chat-new"),
+    historyShortcut: el<HTMLButtonElement>("historyShortcut"),
+    turnProgressBanner: el<HTMLDivElement>("turn-progress-banner"),
+    turnProgressLabel: el<HTMLSpanElement>("turn-progress-label"),
+    btnCancelTurn: el<HTMLButtonElement>("btn-cancel-turn"),
+    chatScroll: el<HTMLDivElement>("chat-scroll"),
+    composerBox: el<HTMLDivElement>("composer-box"),
+    composerSelectionChip: el<HTMLDivElement>("composer-selection-chip"),
+    composerSelectionLabel: el<HTMLSpanElement>("composer-selection-label"),
+    btnClearComposerSelection: el<HTMLButtonElement>("btn-clear-composer-selection"),
+    composerAttachmentsRow: el<HTMLDivElement>("composer-attachments-row"),
+    composerInput: el<HTMLTextAreaElement>("composer-input"),
+    inpComposerFile: el<HTMLInputElement>("inp-composer-file"),
+    btnComposerAttach: el<HTMLButtonElement>("btn-composer-attach"),
+    btnComposerAi: el<HTMLButtonElement>("btn-composer-ai"),
+    composerAiDot: el<HTMLSpanElement>("composer-ai-dot"),
+    composerModeLabel: el<HTMLSpanElement>("composer-mode-label"),
+    composerAiCaret: el<HTMLSpanElement>("composer-ai-caret"),
+    composerCostLabel: el<HTMLSpanElement>("composer-cost-label"),
+    modelSwitcherPopover: el<HTMLDivElement>("model-switcher-popover"),
+    inpSwitcherSearch: el<HTMLInputElement>("inp-switcher-search"),
+    btnSwitcherRefresh: el<HTMLButtonElement>("btn-switcher-refresh"),
+    btnSwitcherOpenSettings: el<HTMLButtonElement>("btn-switcher-open-settings"),
+    modelSwitcherList: el<HTMLDivElement>("model-switcher-list"),
+    modelSwitcherThinkingPills: el<HTMLDivElement>("model-switcher-thinking-pills"),
+    btnModeExecute: el<HTMLButtonElement>("btn-mode-execute"),
+    btnModePlan: el<HTMLButtonElement>("btn-mode-plan"),
+    btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
+    stageTabs: el<HTMLDivElement>("stage-tabs"),
+    btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
+    btnGodotSetup: el<HTMLButtonElement>("btn-godot-setup"),
+    btnLanPreview: el<HTMLButtonElement>("btn-lan-preview"),
+    btnConsoleToggle: el<HTMLButtonElement>("btn-console-toggle"),
+    consoleErrBadge: el<HTMLSpanElement>("console-err-badge"),
+    consoleWarnBadge: el<HTMLSpanElement>("console-warn-badge"),
+    btnDiagnosticsToggle: el<HTMLButtonElement>("btn-diagnostics-toggle"),
+    btnAbToggle: el<HTMLButtonElement>("btn-ab-toggle"),
+    btnAspectToggle: el<HTMLButtonElement>("btn-aspect-toggle"),
+    btnStageFullscreen: el<HTMLButtonElement>("btn-stage-fullscreen"),
+    btnExitFullscreen: el<HTMLButtonElement>("btn-exit-fullscreen"),
+    btnPickMode: el<HTMLButtonElement>("btn-pick-mode"),
+    btnStageRestart: el<HTMLButtonElement>("btn-stage-restart"),
+    stageDiagDrawer: el<HTMLDivElement>("stage-diag-drawer"),
+    diagRevision: el<HTMLElement>("diag-revision"),
+    diagPhase: el<HTMLElement>("diag-phase"),
+    diagScene: el<HTMLElement>("diag-scene"),
+    diagTick: el<HTMLElement>("diag-tick"),
+    diagSeed: el<HTMLElement>("diag-seed"),
+    diagScore: el<HTMLElement>("diag-score"),
+    diagObjects: el<HTMLElement>("diag-objects"),
+    diagViewport: el<HTMLElement>("diag-viewport"),
+    diagBridge: el<HTMLElement>("diag-bridge"),
+    stageConsoleDrawer: el<HTMLDivElement>("stage-console-drawer"),
+    consoleFilterPills: el<HTMLDivElement>("console-filter-pills"),
+    btnConsoleClear: el<HTMLButtonElement>("btn-console-clear"),
+    btnConsoleCopy: el<HTMLButtonElement>("btn-console-copy"),
+    btnConsoleSendAi: el<HTMLButtonElement>("btn-console-send-ai"),
+    stageConsoleList: el<HTMLDivElement>("stage-console-list"),
+    abBar: el<HTMLDivElement>("ab-bar"),
+    btnAbA: el<HTMLButtonElement>("btn-ab-a"),
+    btnAbB: el<HTMLButtonElement>("btn-ab-b"),
+    abSeedLabel: el<HTMLSpanElement>("ab-seed-label"),
+    btnAbClose: el<HTMLButtonElement>("btn-ab-close"),
+    stageFrameBox: el<HTMLDivElement>("stage-frame-box"),
+    stageFrame: el<HTMLIFrameElement>("stage-frame"),
+    freezeOverlay: el<HTMLImageElement>("freeze-overlay"),
+    pickOverlay: el<HTMLDivElement>("pick-overlay"),
+    pickReticle: el<HTMLDivElement>("pick-reticle"),
+    selectionChip: el<HTMLDivElement>("selection-chip"),
+    selectionChipText: el<HTMLSpanElement>("selection-chip-text"),
+    btnSelTune: el<HTMLButtonElement>("btn-sel-tune"),
+    btnSelAsset: el<HTMLButtonElement>("btn-sel-asset"),
+    btnSelClear: el<HTMLButtonElement>("btn-sel-clear"),
+    godotStageBanner: el<HTMLDivElement>("godot-stage-banner"),
+    godotStageTitle: el<HTMLElement>("godot-stage-title"),
+    godotStageBadge: el<HTMLSpanElement>("godot-stage-badge"),
+    godotStageDesc: el<HTMLParagraphElement>("godot-stage-desc"),
+    godotStageProgressWrap: el<HTMLDivElement>("godot-stage-progress-wrap"),
+    godotStageProgressFill: el<HTMLDivElement>("godot-stage-progress-fill"),
+    godotStageProgressText: el<HTMLSpanElement>("godot-stage-progress-text"),
+    btnGodotStageInstall: el<HTMLButtonElement>("btn-godot-stage-install"),
+    btnGodotStageCancel: el<HTMLButtonElement>("btn-godot-stage-cancel"),
+    btnGodotStageRebuild: el<HTMLButtonElement>("btn-godot-stage-rebuild"),
+    btnGodotStageConfig: el<HTMLButtonElement>("btn-godot-stage-config"),
+    blankStageBanner: el<HTMLDivElement>("blank-stage-banner"),
+    blankStageTitle: el<HTMLElement>("blank-stage-title"),
+    blankStageBadge: el<HTMLSpanElement>("blank-stage-badge"),
+    blankStageDesc: el<HTMLParagraphElement>("blank-stage-desc"),
+    btnBlankStartAi: el<HTMLButtonElement>("btn-blank-start-ai"),
+    btnBlankStartPlan: el<HTMLButtonElement>("btn-blank-start-plan"),
+    btnBlankOpenCode: el<HTMLButtonElement>("btn-blank-open-code"),
+    welcomeOverlay: el<HTMLDivElement>("welcome-overlay"),
+    btnWelcomeStart: el<HTMLButtonElement>("btn-welcome-start"),
+    btnWelcomeNew: el<HTMLButtonElement>("btn-welcome-new"),
+    btnWelcomeHub: el<HTMLButtonElement>("btn-welcome-hub"),
+    btnWelcomeAi: el<HTMLButtonElement>("btn-welcome-ai"),
+    btnWelcomeOpen: el<HTMLButtonElement>("btn-welcome-open"),
+    welcomeRecents: el<HTMLDivElement>("welcome-recents"),
+    welcomeRecentsList: el<HTMLDivElement>("welcome-recents-list"),
+    btnWelcomeSeeAll: el<HTMLButtonElement>("btn-welcome-see-all"),
+    quickSliders: el<HTMLDivElement>("quick-sliders"),
+    btnQuickReset: el<HTMLButtonElement>("btn-quick-reset"),
+    btnQuickSave: el<HTMLButtonElement>("btn-quick-save"),
+    fullTuneList: el<HTMLDivElement>("full-tune-list"),
+    guardrailsList: el<HTMLDivElement>("guardrails-list"),
+    guardrailNewInput: el<HTMLInputElement>("guardrail-new-input"),
+    btnAddGuardrail: el<HTMLButtonElement>("btn-add-guardrail"),
+    tuningFootHint: el<HTMLSpanElement>("tuning-foot-hint"),
+    btnFullReset: el<HTMLButtonElement>("btn-full-reset"),
+    btnFullSave: el<HTMLButtonElement>("btn-full-save"),
+    assetsImgCapBadge: el<HTMLButtonElement>("assets-img-cap-badge"),
+    assetSlotGrid: el<HTMLDivElement>("asset-slot-grid"),
+    ttsCapBadge: el<HTMLSpanElement>("tts-cap-badge"),
+    ttsUnconfiguredBanner: el<HTMLDivElement>("tts-unconfigured-banner"),
+    btnTtsOpenGeminiSettings: el<HTMLButtonElement>("btn-tts-open-gemini-settings"),
+    ttsControlsBox: el<HTMLDivElement>("tts-controls-box"),
+    ttsScriptInput: el<HTMLTextAreaElement>("tts-script-input"),
+    ttsVoiceSelect: el<HTMLSelectElement>("tts-voice-select"),
+    ttsStyleInput: el<HTMLInputElement>("tts-style-input"),
+    ttsOutputPathInput: el<HTMLInputElement>("tts-output-path-input"),
+    ttsStatusHint: el<HTMLSpanElement>("tts-status-hint"),
+    btnTtsPreview: el<HTMLButtonElement>("btn-tts-preview"),
+    btnTtsAdopt: el<HTMLButtonElement>("btn-tts-adopt"),
+    ttsPreviewBox: el<HTMLDivElement>("tts-preview-box"),
+    ttsPreviewMeta: el<HTMLDivElement>("tts-preview-meta"),
+    ttsPreviewAudio: el<HTMLAudioElement>("tts-preview-audio"),
+    workspaceMediaList: el<HTMLDivElement>("workspace-media-list"),
+    btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
+    assetLightboxModal: el<HTMLDivElement>("asset-lightbox-modal"),
+    btnCloseLightbox: el<HTMLButtonElement>("btn-close-lightbox"),
+    lightboxTitle: el<HTMLElement>("lightbox-title"),
+    lightboxMeta: el<HTMLParagraphElement>("lightbox-meta"),
+    lightboxImg: el<HTMLImageElement>("lightbox-img"),
+    btnCodeRefresh: el<HTMLButtonElement>("btn-code-refresh"),
+    codeFileTree: el<HTMLDivElement>("code-file-tree"),
+    codeActivePath: el<HTMLElement>("code-active-path"),
+    codeDirtyBadge: el<HTMLSpanElement>("code-dirty-badge"),
+    btnCodeFind: el<HTMLButtonElement>("btn-code-find"),
+    btnExportSourceZip: el<HTMLButtonElement>("btn-export-source-zip"),
+    btnCodeRevert: el<HTMLButtonElement>("btn-code-revert"),
+    btnCodeSave: el<HTMLButtonElement>("btn-code-save"),
+    codeEditorHost: el<HTMLDivElement>("code-editor-host"),
+    codeLangBadge: el<HTMLSpanElement>("code-lang-badge"),
+    codeCursorPos: el<HTMLSpanElement>("code-cursor-pos"),
+    diffHeading: el<HTMLHeadingElement>("diff-heading"),
+    diffMeta: el<HTMLSpanElement>("diff-meta"),
+    diffBody: el<HTMLDivElement>("diff-body"),
+    verPopover: el<HTMLDivElement>("verPopover"),
+    verList: el<HTMLDivElement>("ver-list"),
+    rollbackLatencyBadge: el<HTMLSpanElement>("rollback-latency-badge"),
+    aiSettingsModal: el<HTMLDivElement>("ai-settings-modal"),
+    btnCloseAiModal: el<HTMLButtonElement>("btn-close-ai-modal"),
+    aiModalTabs: el<HTMLDivElement>("ai-modal-tabs"),
+    aiPanelCodex: el<HTMLDivElement>("ai-panel-codex"),
+    aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
+    aiPanelClaude: el<HTMLDivElement>("ai-panel-claude"),
+    aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
+    settingsMediaCard: el<HTMLElement>("settings-media-card"),
+    settingsMediaStatusBadge: el<HTMLSpanElement>("settings-media-status-badge"),
+    selMediaImageProvider: el<HTMLSelectElement>("sel-media-image-provider"),
+    inpMediaGeminiImageModel: el<HTMLInputElement>("inp-media-gemini-image-model"),
+    inpMediaGeminiTtsModel: el<HTMLInputElement>("inp-media-gemini-tts-model"),
+    selMediaGeminiTtsVoice: el<HTMLSelectElement>("sel-media-gemini-tts-voice"),
+    navBadgeCodex: el<HTMLSpanElement>("nav-badge-codex"),
+    navBadgeByok: el<HTMLSpanElement>("nav-badge-byok"),
+    navBadgeClaude: el<HTMLSpanElement>("nav-badge-claude"),
+    navBadgeGodot: el<HTMLSpanElement>("nav-badge-godot"),
+    aiModalFootHint: el<HTMLSpanElement>("ai-modal-foot-hint"),
+    codexStatusTitle: el<HTMLElement>("codex-status-title"),
+    codexStatusDetail: el<HTMLParagraphElement>("codex-status-detail"),
+    btnCodexRecheck: el<HTMLButtonElement>("btn-codex-recheck"),
+    chkCodexEnabled: el<HTMLInputElement>("chk-codex-enabled"),
+    chkCodexImage: el<HTMLInputElement>("chk-codex-image"),
+    selCodexModel: el<HTMLSelectElement>("sel-codex-model"),
+    selCodexEffort: el<HTMLSelectElement>("sel-codex-effort"),
+    inpCodexBinary: el<HTMLInputElement>("inp-codex-binary"),
+    selCodexWebSearch: el<HTMLSelectElement>("sel-codex-websearch"),
+    selCodexNetwork: el<HTMLSelectElement>("sel-codex-network"),
+    codexMcpList: el<HTMLDivElement>("codex-mcp-list"),
+    codexCapabilitiesBadge: el<HTMLSpanElement>("codex-capabilities-badge"),
+    claudeStatusTitle: el<HTMLElement>("claude-status-title"),
+    claudeStatusDetail: el<HTMLParagraphElement>("claude-status-detail"),
+    btnClaudeRecheck: el<HTMLButtonElement>("btn-claude-recheck"),
+    chkClaudeEnabled: el<HTMLInputElement>("chk-claude-enabled"),
+    selClaudeModel: el<HTMLSelectElement>("sel-claude-model"),
+    claudeEffortPills: el<HTMLDivElement>("claude-effort-pills"),
+    selClaudePermission: el<HTMLSelectElement>("sel-claude-permission"),
+    inpClaudeBinary: el<HTMLInputElement>("inp-claude-binary"),
+    selByokPreset: el<HTMLSelectElement>("sel-byok-preset"),
+    byokProviderGrid: el<HTMLDivElement>("byok-provider-grid"),
+    byokSecretSectionTitle: el<HTMLSpanElement>("byok-secret-section-title"),
+    inpByokModel: el<HTMLInputElement>("inp-byok-model"),
+    inpByokModelSearch: el<HTMLInputElement>("inp-byok-model-search"),
+    byokModelList: el<HTMLDivElement>("byok-model-list"),
+    byokModelsSource: el<HTMLSpanElement>("byok-models-source"),
+    btnByokRefreshModels: el<HTMLButtonElement>("btn-byok-refresh-models"),
+    byokSelectedModelName: el<HTMLElement>("byok-selected-model-name"),
+    byokSelectedModelId: el<HTMLElement>("byok-selected-model-id"),
+    selByokThinking: el<HTMLSelectElement>("sel-byok-thinking"),
+    byokFeedbackLine: el<HTMLDivElement>("byok-feedback-line"),
+    byokModelsWarning: el<HTMLSpanElement>("byok-models-warning"),
+    byokCustomEndpointBox: el<HTMLDivElement>("byok-custom-endpoint-box"),
+    inpByokBaseUrl: el<HTMLInputElement>("inp-byok-baseurl"),
+    selByokProtocol: el<HTMLSelectElement>("sel-byok-protocol"),
+    byokKeyBadge: el<HTMLSpanElement>("byok-key-badge"),
+    inpByokSecret: el<HTMLInputElement>("inp-byok-secret"),
+    btnByokSaveFetch: el<HTMLButtonElement>("btn-byok-save-fetch"),
+    byokKeyGuide: el<HTMLDivElement>("byok-key-guide"),
+    btnByokDeleteKey: el<HTMLButtonElement>("btn-byok-delete-key"),
+    btnByokTest: el<HTMLButtonElement>("btn-byok-test"),
+    byokTestStatus: el<HTMLSpanElement>("byok-test-status"),
+    godotStatusTitle: el<HTMLElement>("godot-status-title"),
+    godotStatusDetail: el<HTMLParagraphElement>("godot-status-detail"),
+    btnGodotRecheck: el<HTMLButtonElement>("btn-godot-recheck"),
+    inpGodotPath: el<HTMLInputElement>("inp-godot-path"),
+    btnGodotPick: el<HTMLButtonElement>("btn-godot-pick"),
+    btnGodotSavePath: el<HTMLButtonElement>("btn-godot-save-path"),
+    godotTplBadge: el<HTMLSpanElement>("godot-tpl-badge"),
+    godotTplDetail: el<HTMLParagraphElement>("godot-tpl-detail"),
+    godotTplProgressWrap: el<HTMLDivElement>("godot-tpl-progress-wrap"),
+    godotTplProgressFill: el<HTMLDivElement>("godot-tpl-progress-fill"),
+    godotTplProgressText: el<HTMLSpanElement>("godot-tpl-progress-text"),
+    btnGodotInstallTpl: el<HTMLButtonElement>("btn-godot-install-tpl"),
+    btnGodotCancelTpl: el<HTMLButtonElement>("btn-godot-cancel-tpl"),
+    btnAiCancel: el<HTMLButtonElement>("btn-ai-cancel"),
+    btnAiSaveApply: el<HTMLButtonElement>("btn-ai-save-apply"),
+    lanPreviewModal: el<HTMLDivElement>("lan-preview-modal"),
+    btnCloseLanModal: el<HTMLButtonElement>("btn-close-lan-modal"),
+    lanMetaLabel: el<HTMLParagraphElement>("lan-meta-label"),
+    lanStatusText: el<HTMLParagraphElement>("lan-status-text"),
+    lanQrCard: el<HTMLDivElement>("lan-qr-card"),
+    lanQrImg: el<HTMLImageElement>("lan-qr-img"),
+    lanUrlControls: el<HTMLDivElement>("lan-url-controls"),
+    lanUrlSelectWrap: el<HTMLLabelElement>("lan-url-select-wrap"),
+    lanUrlSelect: el<HTMLSelectElement>("lan-url-select"),
+    lanUrlInput: el<HTMLInputElement>("lan-url-input"),
+    btnLanCopyUrl: el<HTMLButtonElement>("btn-lan-copy-url"),
+    lanAltIpHint: el<HTMLParagraphElement>("lan-alt-ip-hint"),
+    btnLanCloseKeep: el<HTMLButtonElement>("btn-lan-close-keep"),
+    btnLanStop: el<HTMLButtonElement>("btn-lan-stop"),
+    projectsHubModal: el<HTMLDivElement>("projects-hub-modal"),
+    hubModalSub: el<HTMLParagraphElement>("hub-modal-sub"),
+    btnHubOpenFolder: el<HTMLButtonElement>("btn-hub-open-folder"),
+    btnHubNewProject: el<HTMLButtonElement>("btn-hub-new-project"),
+    btnCloseHubModal: el<HTMLButtonElement>("btn-close-hub-modal"),
+    hubSearchInput: el<HTMLInputElement>("hub-search-input"),
+    hubFilterPills: el<HTMLDivElement>("hub-filter-pills"),
+    hubSortSelect: el<HTMLSelectElement>("hub-sort-select"),
+    hubProjectGrid: el<HTMLDivElement>("hub-project-grid"),
+    newProjectModal: el<HTMLDivElement>("new-project-modal"),
+    btnCloseNewProjModal: el<HTMLButtonElement>("btn-close-new-proj-modal"),
+    inpNewProjName: el<HTMLInputElement>("inp-new-proj-name"),
+    newProjStarterGrid: el<HTMLDivElement>("new-proj-starter-grid"),
+    newProjEngineGrid: el<HTMLDivElement>("new-proj-engine-grid"),
+    radLocManaged: el<HTMLInputElement>("rad-loc-managed"),
+    radLocCustom: el<HTMLInputElement>("rad-loc-custom"),
+    inpNewProjDir: el<HTMLInputElement>("inp-new-proj-dir"),
+    btnPickNewProjDir: el<HTMLButtonElement>("btn-pick-new-proj-dir"),
+    newProjFootHint: el<HTMLSpanElement>("new-proj-foot-hint"),
+    btnCancelNewProj: el<HTMLButtonElement>("btn-cancel-new-proj"),
+    btnConfirmNewProj: el<HTMLButtonElement>("btn-confirm-new-proj"),
+    toast: el<HTMLDivElement>("toast"),
+  };
+}
+
+const dom: ReturnType<typeof bindWorkbenchDom> =
+  typeof document !== "undefined"
+    ? bindWorkbenchDom()
+    : ({} as ReturnType<typeof bindWorkbenchDom>);
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 function showToast(message: string, durationMs = 2800): void {
@@ -443,17 +771,23 @@ function makeTurnToken(prefix: string): string {
 }
 
 function addNote(
-  role: "user" | "agent",
+  role: "user" | "agent" | "divider",
   text: string,
   opts?: Partial<
     Pick<
       StreamNote,
       | "subtext"
       | "images"
+      | "userAttachments"
       | "plan"
       | "questionnaire"
       | "planPrompt"
       | "planSelectedObject"
+      | "planUserAttachments"
+      | "failedDiagnosis"
+      | "timeline"
+      | "timelineDurationSec"
+      | "timelineStatus"
       | "actionLabel"
       | "onAction"
       | "secondaryActionLabel"
@@ -467,10 +801,16 @@ function addNote(
     text,
     ...(opts?.subtext ? { subtext: opts.subtext } : {}),
     ...(opts?.images?.length ? { images: opts.images } : {}),
+    ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
     ...(opts?.plan ? { plan: opts.plan } : {}),
     ...(opts?.questionnaire ? { questionnaire: opts.questionnaire } : {}),
     ...(opts?.planPrompt ? { planPrompt: opts.planPrompt } : {}),
     ...(opts?.planSelectedObject ? { planSelectedObject: opts.planSelectedObject } : {}),
+    ...(opts?.planUserAttachments?.length ? { planUserAttachments: opts.planUserAttachments } : {}),
+    ...(opts?.failedDiagnosis ? { failedDiagnosis: opts.failedDiagnosis } : {}),
+    ...(opts?.timeline?.length ? { timeline: opts.timeline } : {}),
+    ...(opts?.timelineDurationSec !== undefined ? { timelineDurationSec: opts.timelineDurationSec } : {}),
+    ...(opts?.timelineStatus ? { timelineStatus: opts.timelineStatus } : {}),
     ...(opts?.actionLabel && opts?.onAction
       ? { actionLabel: opts.actionLabel, onAction: opts.onAction }
       : {}),
@@ -507,6 +847,7 @@ async function applyTheme(theme: WorkbenchTheme): Promise<{ ok: boolean; theme: 
   state.theme = res.theme;
   dom.appWindow.setAttribute("data-theme", res.theme);
   dom.btnThemeToggle.textContent = res.theme === "dark" ? "暖白" : "暗色";
+  codeEditor?.setTheme(res.theme);
   try {
     window.localStorage.setItem("pressmake.theme", res.theme);
   } catch {
@@ -611,7 +952,29 @@ function isAiReady(): boolean {
   if (state.aiSettings.activeEngine === "codex-cli") {
     return Boolean(state.aiSettings.codex.enabled);
   }
+  if (state.aiSettings.activeEngine === "claude-code") {
+    return Boolean(state.aiSettings.claudeCode?.enabled);
+  }
   return state.configuredProviders.includes(state.aiSettings.byok.providerId);
+}
+
+function hasAnySwitcherCandidate(): boolean {
+  if (isAiReady()) return true;
+  if (state.configuredProviders.length > 0) return true;
+  if (state.aiSettings.codex.enabled || (state.codexStatus?.found && state.codexStatus.compatible && state.codexStatus.signedIn)) {
+    return true;
+  }
+  if (state.aiSettings.claudeCode?.enabled || (state.claudeStatus?.found && state.claudeStatus.compatible && state.claudeStatus.signedIn)) {
+    return true;
+  }
+  return false;
+}
+
+function isImageGenerationAvailable(): boolean {
+  if (state.mediaCaps) return state.mediaCaps.imageAvailable;
+  const codexOk = Boolean(state.aiSettings.codex.enabled && state.aiSettings.codex.imageGenerationEnabled);
+  const geminiOk = state.configuredProviders.includes("google");
+  return codexOk || geminiOk;
 }
 
 function formatCompactTokens(total: number): string {
@@ -638,8 +1001,9 @@ const THINKING_SHORT_LABELS: Record<string, string> = {
 
 function updateAiFooterChrome(): void {
   const ready = isAiReady();
+  const canOpenSwitcher = hasAnySwitcherCandidate();
   dom.composerAiDot.className = ready ? "status-dot" : "status-dot amber";
-  dom.composerAiCaret.classList.toggle("hidden", !ready);
+  dom.composerAiCaret.classList.toggle("hidden", !canOpenSwitcher);
   if (state.aiSettings.activeEngine === "codex-cli") {
     const modelId = state.aiSettings.codex.modelId || "Codex 默认模型";
     const codexFound = state.codexStatus?.models.find((m) => m.id === modelId);
@@ -649,6 +1013,16 @@ function updateAiFooterChrome(): void {
     dom.composerModeLabel.textContent = state.aiSettings.codex.enabled
       ? `本机 Codex · ${modelLabel}${effSuffix}`
       : "本机 Codex（未开启）";
+  } else if (state.aiSettings.activeEngine === "claude-code") {
+    const cc = state.aiSettings.claudeCode;
+    const modelId = cc?.modelId || "Claude 默认模型";
+    const found = state.claudeStatus?.models.find((m) => m.id === modelId);
+    const modelLabel = found?.displayName ?? modelId;
+    const eff = cc?.effort;
+    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
+    dom.composerModeLabel.textContent = cc?.enabled
+      ? `Claude Code · ${modelLabel}${effSuffix}`
+      : "Claude Code（未开启）";
   } else {
     const preset = state.byokPresets.find((p) => p.id === state.aiSettings.byok.presetId);
     const label = preset?.displayName ?? state.aiSettings.byok.providerId;
@@ -665,10 +1039,15 @@ function updateAiFooterChrome(): void {
 
   const cost = state.snapshot?.costSummary;
   if (!cost || (cost.totalInputTokens === 0 && cost.totalOutputTokens === 0 && cost.imageGenerations === 0)) {
-    dom.composerCostLabel.textContent =
-      state.aiSettings.activeEngine === "codex-cli" && state.aiSettings.codex.enabled
-        ? "本机 Codex 订阅 · 支持自动生图"
-        : "";
+    if (state.aiSettings.activeEngine === "codex-cli" && state.aiSettings.codex.enabled) {
+      dom.composerCostLabel.textContent = "本机 Codex 订阅 · 支持自动生图";
+    } else if (state.aiSettings.activeEngine === "claude-code" && state.aiSettings.claudeCode?.enabled) {
+      dom.composerCostLabel.textContent = "本机 Claude Code CLI";
+    } else if (state.mediaCaps?.geminiImageReady && state.mediaCaps?.geminiTtsReady) {
+      dom.composerCostLabel.textContent = "Gemini 生图/配音已就绪";
+    } else {
+      dom.composerCostLabel.textContent = "";
+    }
   } else {
     const totalTok = cost.totalInputTokens + cost.totalOutputTokens;
     const parts: string[] = [];
@@ -777,6 +1156,7 @@ function renderQuickSliders(disabled: boolean): void {
 function updateStatusChrome(): void {
   updateCodeEditorChrome();
   renderDiagnosticsDrawer();
+  renderStageConsoleDrawer();
   const snap = state.snapshot;
   const currentPreview = stage.getCurrentPreview();
   const ab = stage.getAbState();
@@ -805,10 +1185,17 @@ function updateStatusChrome(): void {
   dom.btnGodotSetup.classList.toggle("hidden", !isGodot);
 
   const isBlankPreV1 = isBlankUninitializedProject(snap);
+  const chatOpsDisabled = !hasProject || isAnyWriteRunning() || state.projectSwitching;
+  dom.btnChatCompact.disabled = chatOpsDisabled;
+  dom.btnChatNew.disabled = chatOpsDisabled;
   dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
   dom.verBtnLabel.textContent = mountedRev !== null ? `v${mountedRev}` : isBlankPreV1 ? "空白" : "草稿";
   dom.btnTopRestart.disabled = !currentPreview;
   dom.btnStageRestart.disabled = !currentPreview;
+  dom.btnStageFullscreen.disabled = !currentPreview;
+  dom.btnStageFullscreen.classList.toggle("active", state.stageFullscreen);
+  dom.btnLanPreview.disabled = !hasProject || (!currentPreview && snap?.pointers.previewRev === null);
+  dom.btnLanPreview.classList.toggle("active", Boolean(state.lanPreview?.active));
   dom.btnPickMode.disabled = !currentPreview || bridgeMode !== "connected";
   dom.btnExportZip.disabled = !canCommit;
   dom.btnAbToggle.disabled =
@@ -1901,7 +2288,209 @@ function populateImageSwatch(
     });
 }
 
+function populateTtsVoiceSelects(): void {
+  const selects = [dom.ttsVoiceSelect, dom.selMediaGeminiTtsVoice];
+  for (const sel of selects) {
+    if (!sel || sel.options.length > 0) continue;
+    for (const v of GEMINI_TTS_VOICES) {
+      const opt = document.createElement("option");
+      opt.value = v.id;
+      opt.textContent = `${v.label} · ${v.tone}`;
+      sel.appendChild(opt);
+    }
+  }
+  const preferredVoice =
+    state.mediaCaps?.geminiTtsVoice ||
+    state.aiSettings.media?.geminiTtsVoice ||
+    DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
+  if (dom.ttsVoiceSelect && !dom.ttsVoiceSelect.dataset.userPicked) {
+    dom.ttsVoiceSelect.value = preferredVoice;
+  }
+  if (dom.selMediaGeminiTtsVoice) {
+    dom.selMediaGeminiTtsVoice.value =
+      state.aiSettings.media?.geminiTtsVoice ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
+  }
+}
+
+function renderMediaCapabilitiesUi(): void {
+  populateTtsVoiceSelects();
+  const caps = state.mediaCaps;
+  const activeProvider =
+    caps?.activeImageProvider ??
+    (state.configuredProviders.includes("google")
+      ? "gemini"
+      : state.aiSettings.codex.enabled && state.aiSettings.codex.imageGenerationEnabled
+        ? "codex"
+        : "none");
+
+  if (activeProvider === "gemini") {
+    const model = caps?.geminiImageModel ?? state.aiSettings.media?.geminiImageModel ?? "gemini-2.5-flash-image";
+    dom.assetsImgCapBadge.textContent = `Gemini 原生生图 · ${model}`;
+    dom.assetsImgCapBadge.classList.add("saved");
+    dom.assetsImgCapBadge.classList.remove("warn");
+  } else if (activeProvider === "codex") {
+    dom.assetsImgCapBadge.textContent = "本机 Codex 生图";
+    dom.assetsImgCapBadge.classList.add("saved");
+    dom.assetsImgCapBadge.classList.remove("warn");
+  } else {
+    dom.assetsImgCapBadge.textContent = "未配置 — 去设置添加 Gemini Key";
+    dom.assetsImgCapBadge.classList.remove("saved");
+    dom.assetsImgCapBadge.classList.add("warn");
+  }
+
+  const ttsReady = caps ? caps.geminiTtsReady : state.configuredProviders.includes("google");
+  const ttsModel = caps?.geminiTtsModel ?? state.aiSettings.media?.geminiTtsModel ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel;
+  dom.ttsCapBadge.textContent = ttsReady ? `已就绪 · ${ttsModel}` : "未配置 Gemini Key";
+  dom.ttsCapBadge.classList.toggle("saved", ttsReady);
+  dom.ttsUnconfiguredBanner.classList.toggle("hidden", ttsReady);
+
+  const snap = state.snapshot;
+  const syncPending = isSyncPendingSnapshot(snap);
+  const inAb = Boolean(stage.getAbState()?.active);
+  const canAdopt = Boolean(
+    ttsReady &&
+      snap &&
+      !state.ttsBusy &&
+      !isAnyWriteRunning() &&
+      !inAb &&
+      !syncPending &&
+      !snap.needsRepair &&
+      (snap.pointers.previewRev !== null || snap.project.skeletonId === "blank"),
+  );
+  dom.btnTtsPreview.disabled = !ttsReady || !snap || state.ttsBusy;
+  dom.btnTtsAdopt.disabled = !canAdopt;
+  dom.ttsStatusHint.textContent = state.ttsBusy
+    ? "正在调用 Gemini TTS 合成无损 WAV 音频…"
+    : ttsReady
+      ? `模型：${ttsModel} · 24kHz WAV 直出，无需 ffmpeg`
+      : "配置 Google Gemini Key 后即可生成游戏旁白与角色配音";
+
+  const mediaParts: string[] = [];
+  if (activeProvider === "gemini") mediaParts.push("生图: Gemini");
+  else if (activeProvider === "codex") mediaParts.push("生图: Codex");
+  else mediaParts.push("生图: 未配置");
+  mediaParts.push(ttsReady ? "配音: Gemini TTS" : "配音: 未配置");
+  dom.settingsMediaStatusBadge.textContent = mediaParts.join(" · ");
+  dom.settingsMediaStatusBadge.classList.toggle("saved", activeProvider !== "none" || ttsReady);
+}
+
+async function refreshMediaCapabilities(): Promise<void> {
+  if (typeof desktop.getMediaCapabilities !== "function") {
+    state.mediaCaps = null;
+    renderMediaCapabilitiesUi();
+    updateAiFooterChrome();
+    return;
+  }
+  try {
+    state.mediaCaps = await desktop.getMediaCapabilities();
+  } catch {
+    state.mediaCaps = null;
+  }
+  renderMediaCapabilitiesUi();
+  updateAiFooterChrome();
+}
+
+async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) {
+    showToast("请先打开或创建一个项目");
+    return;
+  }
+  if (typeof desktop.generateTtsAsset !== "function") {
+    showToast("当前宿主暂不支持 Gemini TTS 配音");
+    return;
+  }
+  const ttsReady = state.mediaCaps ? state.mediaCaps.geminiTtsReady : state.configuredProviders.includes("google");
+  if (!ttsReady) {
+    showToast("请先配置 Google Gemini API Key");
+    void openAiSettingsModal("pi-byok", "google");
+    return;
+  }
+  const text = dom.ttsScriptInput.value.trim();
+  if (!text) {
+    showToast("请先输入配音台词或旁白文本");
+    dom.ttsScriptInput.focus();
+    return;
+  }
+  const voice = dom.ttsVoiceSelect.value || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
+  const stylePrompt = dom.ttsStyleInput.value.trim() || undefined;
+  const rawPath = dom.ttsOutputPathInput.value.trim() || "assets/audio/voice_01.wav";
+  const outputPath = rawPath.toLowerCase().endsWith(".wav") ? rawPath : `${rawPath}.wav`;
+  if (adoptIntoProject && isAnyWriteRunning()) {
+    showToast("当前有其他写入任务正在运行，请稍候");
+    return;
+  }
+
+  const turnToken = adoptIntoProject ? makeTurnToken("tts") : undefined;
+  state.ttsBusy = true;
+  if (adoptIntoProject && turnToken) {
+    state.isMutatingTurn = true;
+    state.activeTurnToken = turnToken;
+    state.activeTurnPhase = "Gemini TTS 配音并导入项目";
+    updateStatusChrome();
+  }
+  renderMediaCapabilitiesUi();
+
+  try {
+    const res = await desktop.generateTtsAsset({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      text,
+      voice,
+      ...(stylePrompt ? { stylePrompt } : {}),
+      ...(adoptIntoProject ? { outputPath } : {}),
+      adoptIntoProject,
+      ...(adoptIntoProject
+        ? {
+            expectedRevision: snap.pointers.previewRev ?? 0,
+            expectedCasVersion: snap.pointers.casVersion,
+            ...(turnToken ? { turnToken } : {}),
+          }
+        : {}),
+    });
+
+    state.ttsLastResult = { tts: res.tts, ...(res.outputPath ? { outputPath: res.outputPath } : {}) };
+    dom.ttsPreviewAudio.src = `data:${res.tts.mediaType};base64,${res.tts.bytesBase64}`;
+    dom.ttsPreviewMeta.textContent = `${res.tts.voice} · ${formatAudioDuration(res.tts.durationSec)} · ${res.tts.sampleRate}Hz · ${res.tts.model}${res.outputPath ? ` · ${res.outputPath}` : ""}`;
+    dom.ttsPreviewBox.classList.remove("hidden");
+
+    if (adoptIntoProject) {
+      await refreshSnapshot();
+      renderAssetsPanel();
+      renderVersionPopover();
+      resetWorkspaceMedia();
+      void refreshWorkspaceMediaSection();
+      const tr = res.turnResult;
+      if (tr?.committed && tr.revision) {
+        addNote("agent", `已生成 Gemini 配音并写入 ${res.outputPath ?? outputPath}（保存为 v${tr.revision.revision}）。`, {
+          subtext: `${res.tts.voice} · ${formatAudioDuration(res.tts.durationSec)} · ${res.tts.model}`,
+        });
+        await mountPreviewRevision({ revision: tr.revision.revision, captureFreeze: true });
+        showToast(`配音已导入项目（v${tr.revision.revision}）`);
+      } else if (tr && !tr.committed) {
+        showToast(`配音已试听，但导入版本未通过校验：${tr.errorMessage ?? "已保留旧版"}`, 4200);
+      } else {
+        showToast(`配音已写入 ${res.outputPath ?? outputPath}`);
+      }
+    } else {
+      showToast(`已生成试听音频（${formatAudioDuration(res.tts.durationSec)}）`);
+    }
+  } catch (err) {
+    showToast(`Gemini 配音生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+  } finally {
+    state.ttsBusy = false;
+    if (adoptIntoProject && turnToken && state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+    }
+    updateStatusChrome();
+    renderMediaCapabilitiesUi();
+  }
+}
+
 function renderAssetsPanel(): void {
+  renderMediaCapabilitiesUi();
   dom.assetSlotGrid.innerHTML = "";
   const snap = state.snapshot;
   const allSlots = snap?.assetsManifest?.slots ?? [];
@@ -2086,6 +2675,216 @@ function renderAssetsPanel(): void {
   }
 }
 
+function renderStageConsoleDrawer(): void {
+  const entries = stage.getConsoleEntries();
+  const errCount = entries.filter((e) => e.level === "error").length;
+  const warnCount = entries.filter((e) => e.level === "warn").length;
+
+  dom.btnConsoleToggle.classList.toggle("active", state.consoleOpen);
+  dom.consoleErrBadge.textContent = String(errCount);
+  dom.consoleErrBadge.classList.toggle("hidden", errCount === 0);
+  dom.consoleWarnBadge.textContent = String(warnCount);
+  dom.consoleWarnBadge.classList.toggle("hidden", warnCount === 0);
+  dom.stageConsoleDrawer.classList.toggle("hidden", !state.consoleOpen);
+
+  for (const pill of dom.consoleFilterPills.querySelectorAll<HTMLButtonElement>("[data-console-filter]")) {
+    pill.classList.toggle("active", pill.dataset.consoleFilter === state.consoleFilter);
+  }
+
+  const canFix = Boolean(
+    (errCount > 0 || warnCount > 0) &&
+      state.snapshot &&
+      !isAnyWriteRunning() &&
+      !stage.getAbState()?.active,
+  );
+  dom.btnConsoleSendAi.disabled = !canFix;
+
+  if (!state.consoleOpen) return;
+
+  const filtered = entries.filter((e) => {
+    if (state.consoleFilter === "all") return true;
+    if (state.consoleFilter === "log") return e.level === "log" || e.level === "info";
+    return e.level === state.consoleFilter;
+  });
+
+  dom.stageConsoleList.innerHTML = "";
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "console-empty";
+    empty.textContent =
+      entries.length === 0 ? "当前预览无运行期日志或报错。" : "当前筛选条件下暂无日志。";
+    dom.stageConsoleList.appendChild(empty);
+    return;
+  }
+
+  for (const item of filtered) {
+    const row = document.createElement("div");
+    row.className = `console-entry level-${item.level}`;
+
+    const top = document.createElement("div");
+    top.className = "console-entry-top";
+
+    const timeEl = document.createElement("span");
+    timeEl.className = "console-time";
+    const parsed = new Date(item.timestamp);
+    timeEl.textContent = Number.isNaN(parsed.getTime())
+      ? ""
+      : parsed.toTimeString().slice(0, 8);
+
+    const lvlEl = document.createElement("span");
+    lvlEl.className = "console-level-tag";
+    lvlEl.textContent =
+      item.level === "error"
+        ? "ERR"
+        : item.level === "warn"
+          ? "WARN"
+          : item.level === "info"
+            ? "INFO"
+            : "LOG";
+
+    const msgEl = document.createElement("span");
+    msgEl.className = "console-entry-msg";
+    msgEl.textContent = item.message;
+
+    top.append(timeEl, lvlEl, msgEl);
+
+    if (item.filename) {
+      const locEl = document.createElement("span");
+      locEl.className = "console-entry-loc";
+      const shortFile = item.filename.split("/").pop() ?? item.filename;
+      locEl.textContent = `${shortFile}${item.lineno !== undefined ? `:${item.lineno}` : ""}${item.colno !== undefined ? `:${item.colno}` : ""}`;
+      top.appendChild(locEl);
+    }
+
+    row.appendChild(top);
+
+    if (item.stack) {
+      const pre = document.createElement("pre");
+      pre.className = "console-entry-stack";
+      pre.textContent = item.stack;
+      row.appendChild(pre);
+    }
+
+    dom.stageConsoleList.appendChild(row);
+  }
+  dom.stageConsoleList.scrollTop = dom.stageConsoleList.scrollHeight;
+}
+
+async function handleSendConsoleErrorsToAi(): Promise<void> {
+  const prompt = buildRuntimeConsoleRepairPrompt(stage.getConsoleEntries());
+  if (!prompt) {
+    showToast("当前没有可发送给 AI 的报错或警告");
+    return;
+  }
+  if (!isAiReady()) {
+    showToast("请先连接 AI 引擎再发送运行期报错修复");
+    void openAiSettingsModal();
+    return;
+  }
+  const errCount = stage.getConsoleEntries().filter((e) => e.level === "error").length;
+  setComposerMode("execute");
+  addNote("user", `修复运行期控制台报错（${errCount > 0 ? `${errCount} 条错误` : "运行期警告"}）`);
+  await runAiAgentTurn(prompt);
+}
+
+function setStageFullscreen(enabled: boolean): void {
+  if (enabled && !stage.getCurrentPreview()) return;
+  if (state.stageFullscreen === enabled) return;
+  state.stageFullscreen = enabled;
+  dom.appWindow.classList.toggle("stage-fullscreen", enabled);
+  dom.btnExitFullscreen.classList.toggle("hidden", !enabled);
+  dom.btnStageFullscreen.classList.toggle("active", enabled);
+  if (enabled) {
+    const reqFs = dom.appWindow.requestFullscreen?.bind(dom.appWindow);
+    if (reqFs) {
+      void Promise.resolve(reqFs()).catch(() => {});
+    }
+  } else if (typeof document !== "undefined" && document.fullscreenElement) {
+    void document.exitFullscreen?.().catch(() => {});
+  }
+}
+
+function renderLanPreviewModal(): void {
+  const info = state.lanPreview;
+  if (!info || !info.active) {
+    dom.lanQrCard.classList.add("hidden");
+    dom.lanUrlControls.classList.add("hidden");
+    dom.lanQrImg.removeAttribute("src");
+    return;
+  }
+  const revTxt = info.revision !== null ? `v${info.revision}` : "草稿";
+  dom.lanMetaLabel.textContent = `当前共享：${revTxt} · seed=${info.seed} · 场景 ${info.sceneId}`;
+  dom.lanStatusText.textContent = "用同一局域网下的手机或平板相机扫码，即可在浏览器直接试玩";
+  dom.lanQrImg.src = formatQrSvgDataUrl(info.qrSvg);
+  dom.lanQrCard.classList.remove("hidden");
+  dom.lanUrlControls.classList.remove("hidden");
+
+  const urls = info.allUrls.length > 0 ? info.allUrls : [info.url];
+  dom.lanUrlSelect.innerHTML = "";
+  for (const u of urls) {
+    const opt = document.createElement("option");
+    opt.value = u;
+    opt.textContent = u === info.url ? `${u}（主推荐）` : u;
+    dom.lanUrlSelect.appendChild(opt);
+  }
+  dom.lanUrlSelect.value = info.url;
+  dom.lanUrlSelectWrap.classList.toggle("hidden", urls.length <= 1);
+  dom.lanUrlInput.value = info.url;
+  dom.lanAltIpHint.classList.add("hidden");
+  dom.lanAltIpHint.textContent = "";
+}
+
+async function openLanPreviewModal(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) return;
+  if (typeof desktop.startLanPreview !== "function") {
+    showToast("当前宿主暂不支持局域网扫码试玩");
+    return;
+  }
+  dom.lanPreviewModal.classList.add("open");
+  dom.lanPreviewModal.setAttribute("aria-hidden", "false");
+  dom.lanStatusText.textContent = "正在启动局域网预览服务并生成二维码…";
+  dom.lanQrCard.classList.add("hidden");
+  dom.lanUrlControls.classList.add("hidden");
+
+  try {
+    const cur = stage.getCurrentPreview();
+    const rev = cur?.revision ?? snap.pointers.previewRev ?? undefined;
+    const info = await desktop.startLanPreview({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      ...(rev !== undefined ? { revision: rev } : {}),
+      ...(cur ? { seed: cur.seed, sceneId: cur.sceneId } : {}),
+    });
+    state.lanPreview = info;
+    renderLanPreviewModal();
+    updateStatusChrome();
+  } catch (err) {
+    state.lanPreview = null;
+    dom.lanStatusText.textContent = `启动局域网预览失败：${err instanceof Error ? err.message : String(err)}`;
+    updateStatusChrome();
+  }
+}
+
+function closeLanPreviewModal(): void {
+  dom.lanPreviewModal.classList.remove("open");
+  dom.lanPreviewModal.setAttribute("aria-hidden", "true");
+}
+
+async function stopLanPreviewSession(): Promise<void> {
+  try {
+    if (typeof desktop.stopLanPreview === "function") {
+      await desktop.stopLanPreview();
+    }
+    state.lanPreview = null;
+    closeLanPreviewModal();
+    updateStatusChrome();
+    showToast("已停止局域网扫码共享");
+  } catch (err) {
+    showToast(`停止局域网共享失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 function renderDiagnosticsDrawer(): void {
   dom.stageDiagDrawer.classList.toggle("hidden", !state.diagnosticsOpen);
   dom.btnDiagnosticsToggle.classList.toggle("active", state.diagnosticsOpen);
@@ -2147,12 +2946,19 @@ function updateCodeEditorChrome(): void {
     ? `版本冲突：草稿基于 ${draft?.revision === null ? "草稿" : `v${draft?.revision}`}，请复制修改后还原文件`
     : diskConflict ? "文件已在磁盘上变更，请复制修改后还原文件" : "未保存";
   dom.codeDirtyBadge.classList.toggle("hidden", !dirty);
+  dom.btnCodeFind.disabled = !draft || state.codeLoading;
   dom.btnExportSourceZip.disabled = !snap || state.projectSwitching || isAnyWriteRunning();
   dom.btnCodeRevert.disabled = !dirty || state.projectSwitching || state.codeLoading || isAnyWriteRunning();
   dom.btnCodeSave.disabled = !dirty || !canEdit || versionConflict || diskConflict;
-  dom.codeEditorArea.disabled = !draft || !canEdit;
+
   const content = draft?.content.replace(/\r\n?/g, "\n") ?? "";
-  if (dom.codeEditorArea.value !== content) dom.codeEditorArea.value = content;
+  if (codeEditor) {
+    codeEditor.setReadOnly(!draft || !canEdit);
+    codeEditor.setDocument(content, state.codeSelectedPath);
+    dom.codeLangBadge.textContent = state.codeSelectedPath
+      ? `${codeEditor.getLanguageLabel()}${!draft || !canEdit ? " · 只读" : ""}`
+      : "未选择文件";
+  }
 }
 
 async function openCodeFile(relPath: string): Promise<void> {
@@ -2316,6 +3122,7 @@ async function handleSaveManualCodeEdit(): Promise<void> {
     } else {
       addNote("agent", `手工编辑未通过检查，已安全保留当前可玩版本：${res.errorMessage ?? "验证失败"}`, {
         subtext: "代码草稿已保留。",
+        ...(res.failedDiagnosis ? { failedDiagnosis: res.failedDiagnosis } : {}),
       });
       showToast(`校验未通过：${res.errorMessage ?? "请检查代码"}`, 4200);
     }
@@ -2752,6 +3559,239 @@ async function toggleProofDrawer(revNum: number): Promise<void> {
   }
 }
 
+function formatElapsedShort(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 60) return `${String(s).padStart(2, "0")}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m${String(rem).padStart(2, "0")}s`;
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function createTimelineCardElement(opts: {
+  steps: readonly TurnTimelineStep[];
+  isLive: boolean;
+  expanded: boolean;
+  headline: string;
+  elapsedSec: number;
+  overallStatus: "running" | "done" | "error" | "cancelled";
+  onToggle: () => void;
+}): HTMLDivElement {
+  const card = document.createElement("div");
+  card.className = `timeline-card${opts.isLive ? " is-live" : ""}`;
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "timeline-head";
+  head.setAttribute("aria-expanded", String(opts.expanded));
+
+  const left = document.createElement("span");
+  left.className = "timeline-head-left";
+  const dot = document.createElement("span");
+  dot.className =
+    opts.overallStatus === "running"
+      ? "status-dot pulse"
+      : opts.overallStatus === "error"
+        ? "status-dot rose"
+        : opts.overallStatus === "cancelled"
+          ? "status-dot amber"
+          : "status-dot";
+  const titleEl = document.createElement("span");
+  titleEl.className = "timeline-headline";
+  titleEl.textContent = opts.headline;
+  left.append(dot, titleEl);
+
+  const right = document.createElement("span");
+  right.className = "timeline-head-right";
+  const timerEl = document.createElement("span");
+  timerEl.textContent = formatElapsedShort(opts.elapsedSec);
+  const countEl = document.createElement("span");
+  countEl.className = "timeline-count-pill";
+  countEl.textContent = `${opts.steps.length} 步`;
+  const chev = document.createElement("span");
+  chev.textContent = opts.expanded ? "▾" : "▸";
+  right.append(timerEl, countEl, chev);
+
+  head.append(left, right);
+  head.addEventListener("click", opts.onToggle);
+  card.appendChild(head);
+
+  if (opts.expanded && opts.steps.length > 0) {
+    const body = document.createElement("div");
+    body.className = "timeline-body";
+    for (const step of opts.steps) {
+      const row = document.createElement("div");
+      row.className = `timeline-step ${step.status}`;
+
+      const top = document.createElement("div");
+      top.className = "timeline-step-row";
+
+      const icon = document.createElement("span");
+      icon.className = "timeline-icon";
+      icon.textContent = step.status === "running" ? "▸" : step.status === "error" ? "✕" : "✓";
+
+      const lbl = document.createElement("span");
+      lbl.className = "timeline-step-label";
+      lbl.textContent = step.label;
+      top.append(icon, lbl);
+
+      if (step.target) {
+        const tgt = document.createElement("span");
+        tgt.className = "timeline-step-target";
+        tgt.textContent = step.target;
+        tgt.title = step.target;
+        top.appendChild(tgt);
+      }
+
+      const meta = document.createElement("span");
+      meta.className = "timeline-step-meta";
+      if (step.durationMs !== undefined && step.status !== "running") {
+        const dur = document.createElement("span");
+        dur.textContent = formatDurationMs(step.durationMs);
+        meta.appendChild(dur);
+      }
+      if (step.kind === "tool" && step.status !== "running") {
+        const badge = document.createElement("span");
+        badge.className = `timeline-ok-badge ${step.status === "done" ? "ok" : "fail"}`;
+        badge.textContent = step.status === "done" ? "OK" : "FAIL";
+        meta.appendChild(badge);
+      }
+      if (meta.childElementCount > 0) {
+        top.appendChild(meta);
+      }
+
+      row.appendChild(top);
+
+      const detailText = step.summary || step.snippet;
+      if (detailText) {
+        const det = document.createElement("div");
+        det.className = "timeline-step-detail";
+        det.textContent = detailText;
+        row.appendChild(det);
+      }
+      body.appendChild(row);
+    }
+    card.appendChild(body);
+  }
+
+  return card;
+}
+
+function createFailureDiagnosisCardElement(
+  diagnosis: FailedPlaytestDiagnosis,
+  opts?: { selectedObject?: StableObjectRef },
+): HTMLDivElement {
+  const card = document.createElement("div");
+  card.className = "failure-diagnosis-card";
+
+  const head = document.createElement("div");
+  head.className = "failure-diag-head";
+  const stageBadge = document.createElement("span");
+  stageBadge.className = "failure-stage-badge";
+  stageBadge.textContent =
+    diagnosis.stage === "validation"
+      ? "静态校验未通过"
+      : diagnosis.stage === "build"
+        ? "构建编译失败"
+        : "试玩验收未通过";
+  const headline = document.createElement("strong");
+  headline.className = "failure-diag-headline";
+  headline.textContent = diagnosis.headlineZh;
+  head.append(stageBadge, headline);
+  card.appendChild(head);
+
+  const summary = document.createElement("div");
+  summary.className = "failure-diag-summary";
+  summary.textContent = diagnosis.summaryZh;
+  card.appendChild(summary);
+
+  if (diagnosis.itemsZh.length > 0) {
+    const ul = document.createElement("ul");
+    ul.className = "failure-diag-list";
+    for (const item of diagnosis.itemsZh) {
+      const li = document.createElement("li");
+      li.textContent = item;
+      ul.appendChild(li);
+    }
+    card.appendChild(ul);
+  }
+
+  if (diagnosis.frames.length > 0) {
+    const grid = document.createElement("div");
+    grid.className = "failure-frames-grid";
+    for (const frame of diagnosis.frames) {
+      const vpLabel =
+        frame.viewportId === "mobile" || /mobile/i.test(frame.name) ? "移动端" : "桌面端";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "failure-frame-btn";
+      btn.title = `点击放大查看${vpLabel}失败截图（${frame.name}）`;
+      const img = document.createElement("img");
+      img.src = frame.dataUrl;
+      img.alt = `${vpLabel}失败截图`;
+      const badge = document.createElement("span");
+      badge.className = "failure-frame-badge";
+      badge.textContent = vpLabel;
+      btn.append(img, badge);
+      btn.addEventListener("click", () => {
+        openAssetLightbox(frame.dataUrl, `${vpLabel}失败截图`, `${diagnosis.headlineZh} · ${frame.name}`);
+      });
+      grid.appendChild(btn);
+    }
+    card.appendChild(grid);
+  }
+
+  const rawLines = [
+    ...diagnosis.rawReasons.map((r) => `[Gate] ${r}`),
+    ...diagnosis.pageErrors.map((e) => `[PageError] ${e}`),
+    ...diagnosis.consoleErrors.map((e) => `[ConsoleError] ${e}`),
+  ];
+  if (rawLines.length > 0) {
+    const details = document.createElement("details");
+    details.className = "failure-raw-details";
+    const sum = document.createElement("summary");
+    sum.textContent = `展开原始门禁原因与运行期报错（${rawLines.length} 条）`;
+    const pre = document.createElement("pre");
+    pre.className = "failure-raw-pre";
+    pre.textContent = rawLines.join("\n");
+    details.append(sum, pre);
+    card.appendChild(details);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "failure-diag-actions";
+  const repairBtn = document.createElement("button");
+  repairBtn.type = "button";
+  repairBtn.className = "primary-btn failure-repair-btn";
+  repairBtn.textContent = "带上报错让 AI 定向续修";
+  repairBtn.disabled = isAnyWriteRunning() || Boolean(stage.getAbState()?.active);
+  repairBtn.addEventListener("click", () => {
+    if (!isAiReady()) {
+      showToast("请先连接 AI 引擎再发起定向续修");
+      void openAiSettingsModal();
+      return;
+    }
+    const payload = buildFailureDiagnosisRepairPayload(diagnosis);
+    setComposerMode("execute");
+    addNote("user", `带上报错定向续修：${diagnosis.headlineZh}`);
+    void runAiAgentTurn(payload.prompt, {
+      ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+      ...(payload.resumeFromCandidateSourceRev
+        ? { resumeFromCandidateSourceRev: payload.resumeFromCandidateSourceRev }
+        : {}),
+      resumeFailureContext: payload.resumeFailureContext,
+    });
+  });
+  actions.appendChild(repairBtn);
+  card.appendChild(actions);
+
+  return card;
+}
+
 function renderStream(): void {
   dom.chatScroll.innerHTML = "";
   const snap = state.snapshot;
@@ -2870,14 +3910,79 @@ function renderStream(): void {
   }
 
   for (const note of state.streamNotes) {
-    if (note.role === "user") {
+    if (note.role === "divider") {
+      const div = document.createElement("div");
+      div.className = "stream-divider-chip";
+      const title = document.createElement("div");
+      title.className = "stream-divider-title";
+      title.textContent = note.text;
+      div.appendChild(title);
+      if (note.subtext) {
+        const sum = document.createElement("div");
+        sum.className = "stream-divider-summary";
+        sum.textContent = note.subtext;
+        div.appendChild(sum);
+      }
+      dom.chatScroll.appendChild(div);
+    } else if (note.role === "user") {
       const bubble = document.createElement("div");
       bubble.className = "msg-user";
-      bubble.textContent = note.text;
+      const body = document.createElement("div");
+      body.className = "msg-user-body";
+      body.textContent = note.text;
+      bubble.appendChild(body);
+      if (note.userAttachments?.length) {
+        const row = document.createElement("div");
+        row.className = "msg-user-attachments";
+        for (const att of note.userAttachments) {
+          const thumbBtn = document.createElement("button");
+          thumbBtn.type = "button";
+          thumbBtn.className = "msg-user-thumb-btn";
+          thumbBtn.title = att.name ?? "参考图（点击放大）";
+          const img = document.createElement("img");
+          img.src = att.dataUrl;
+          img.alt = att.name ?? "参考图";
+          thumbBtn.appendChild(img);
+          thumbBtn.addEventListener("click", () => {
+            openAssetLightbox(att.dataUrl, att.name ?? "参考图", att.mediaType);
+          });
+          row.appendChild(thumbBtn);
+        }
+        bubble.appendChild(row);
+      }
       dom.chatScroll.appendChild(bubble);
     } else {
       const wrap = document.createElement("div");
       wrap.className = "msg-agent";
+      if (note.timeline?.length) {
+        const expanded = state.expandedTimelineNoteIds.has(note.id);
+        const lastStep = note.timeline[note.timeline.length - 1];
+        const status = note.timelineStatus ?? "done";
+        const headline =
+          status === "error"
+            ? `执行过程（未通过：${lastStep?.label ?? "已终止"}）`
+            : status === "cancelled"
+              ? "执行过程（已取消）"
+              : `思考与工具轨迹（共 ${note.timeline.length} 步）`;
+        wrap.appendChild(
+          createTimelineCardElement({
+            steps: note.timeline,
+            isLive: false,
+            expanded,
+            headline,
+            elapsedSec: note.timelineDurationSec ?? 0,
+            overallStatus: status,
+            onToggle: () => {
+              if (state.expandedTimelineNoteIds.has(note.id)) {
+                state.expandedTimelineNoteIds.delete(note.id);
+              } else {
+                state.expandedTimelineNoteIds.add(note.id);
+              }
+              renderStream();
+            },
+          }),
+        );
+      }
       const prose = document.createElement("div");
       prose.className = "agent-prose";
       prose.textContent = note.text;
@@ -2887,6 +3992,13 @@ function renderStream(): void {
         sub.className = "agent-muted";
         sub.textContent = note.subtext;
         wrap.appendChild(sub);
+      }
+      if (note.failedDiagnosis) {
+        wrap.appendChild(
+          createFailureDiagnosisCardElement(note.failedDiagnosis, {
+            ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
+          }),
+        );
       }
       if (note.images?.length) {
         const imgGrid = document.createElement("div");
@@ -2990,6 +4102,7 @@ function renderStream(): void {
           renderStream();
           void runAiPlanTurn(note.planPrompt ?? note.text, {
             ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
+            ...(note.planUserAttachments?.length ? { userAttachments: note.planUserAttachments } : {}),
             questionnaireAnswers: { ...answers! },
             questionnaireQuestions: Object.fromEntries(q.questions.map((item) => [item.id, item.question])),
           }).then((submitted) => {
@@ -3048,6 +4161,7 @@ function renderStream(): void {
           renderStream();
           void runAiAgentTurn(plan.prompt, {
             ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
+            ...(note.planUserAttachments?.length ? { userAttachments: note.planUserAttachments } : {}),
             approvedPlanId: plan.planId,
           });
         });
@@ -3076,44 +4190,54 @@ function renderStream(): void {
     }
   }
 
-  if (state.isMutatingTurn && (state.liveStreamText || state.liveStreamSteps.length > 0)) {
+  if (state.isMutatingTurn && (state.liveStreamText || state.liveTimeline.length > 0 || state.liveStreamSteps.length > 0)) {
     const live = document.createElement("div");
     live.className = "live-stream-card";
-    const head = document.createElement("div");
-    head.className = "live-stream-head";
-    const dot = document.createElement("span");
-    dot.className = "status-dot pulse";
-    const label = document.createElement("span");
     const elapsedSec = state.activeTurnStartedAtMs
       ? Math.max(0, Math.floor((Date.now() - state.activeTurnStartedAtMs) / 1000))
       : 0;
-    const mins = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
-    const secs = String(elapsedSec % 60).padStart(2, "0");
-    const phaseLabel = state.activeTurnPhase ? `正在${state.activeTurnPhase}…` : "AI 正在处理…";
-    label.textContent = state.activeTurnStartedAtMs ? `${phaseLabel} · 已运行 ${mins}:${secs}` : phaseLabel;
-    head.append(dot, label);
-    live.appendChild(head);
-    if (state.liveThinkingChars > 0 && !state.liveStreamText) {
-      const thinkLine = document.createElement("div");
-      thinkLine.className = "agent-muted";
-      thinkLine.textContent = `深度思考活跃中（已推演 ${formatCompactTokens(state.liveThinkingChars)} 字）…`;
-      live.appendChild(thinkLine);
-    }
+    const activeStep =
+      [...state.liveTimeline].reverse().find((s) => s.status === "running") ??
+      state.liveTimeline[state.liveTimeline.length - 1];
+    const headline = activeStep
+      ? activeStep.target
+        ? `${activeStep.label} · ${activeStep.target}`
+        : activeStep.label
+      : state.activeTurnPhase
+        ? `正在${state.activeTurnPhase}…`
+        : "AI 正在处理…";
+
+    const timelineSteps: TurnTimelineStep[] =
+      state.liveTimeline.length > 0
+        ? state.liveTimeline
+        : state.liveStreamSteps.map((s, idx, arr) => ({
+            id: `legacy-step-${idx}`,
+            kind: "phase",
+            label: s,
+            status: idx === arr.length - 1 ? "running" : "done",
+            startedAtMs: state.activeTurnStartedAtMs ?? Date.now(),
+          }));
+
+    live.appendChild(
+      createTimelineCardElement({
+        steps: timelineSteps,
+        isLive: true,
+        expanded: state.liveTimelineExpanded,
+        headline,
+        elapsedSec,
+        overallStatus: "running",
+        onToggle: () => {
+          state.liveTimelineExpanded = !state.liveTimelineExpanded;
+          renderStream();
+        },
+      }),
+    );
+
     if (state.liveStreamText) {
       const text = document.createElement("div");
       text.className = "agent-prose";
       text.textContent = state.liveStreamText;
       live.appendChild(text);
-    }
-    if (state.liveStreamSteps.length > 0) {
-      const steps = document.createElement("div");
-      steps.className = "agent-muted";
-      steps.style.whiteSpace = "pre-line";
-      steps.textContent = state.liveStreamSteps
-        .slice(-5)
-        .map((s, idx, arr) => `${idx === arr.length - 1 ? "▸" : "✓"} ${s}`)
-        .join("\n");
-      live.appendChild(steps);
     }
     dom.chatScroll.appendChild(live);
   }
@@ -3247,6 +4371,11 @@ function resetWorkspacePanels(): void {
   invalidateCodeReads();
   state.codeSelectedPath = null;
   state.codeDrafts.clear();
+  state.lanPreview = null;
+  closeLanPreviewModal();
+  state.ttsLastResult = null;
+  dom.ttsPreviewBox.classList.add("hidden");
+  dom.ttsPreviewAudio.removeAttribute("src");
   resetWorkspaceMedia();
   renderCodeFileTree();
   updateCodeEditorChrome();
@@ -3298,8 +4427,11 @@ async function refreshSnapshot(expectedSessionId?: string): Promise<StudioProjec
 }
 
 async function resetToNoProjectState(): Promise<void> {
+  if (state.stageFullscreen) setStageFullscreen(false);
   setProjectSnapshot(null);
   resetWorkspacePanels();
+  state.composerAttachments = [];
+  renderComposerAttachments();
   state.storageUsage = null;
   state.workspaceSyncPending = false;
   state.pendingMount = null;
@@ -4187,10 +5319,244 @@ async function showStalePlan(
   });
 }
 
+function renderComposerAttachments(): void {
+  dom.composerAttachmentsRow.innerHTML = "";
+  const items = state.composerAttachments;
+  dom.composerAttachmentsRow.classList.toggle("hidden", items.length === 0);
+  for (const att of items) {
+    const chip = document.createElement("div");
+    chip.className = "composer-att-chip";
+
+    const img = document.createElement("img");
+    img.className = "composer-att-thumb";
+    img.src = att.dataUrl;
+    img.alt = att.name ?? "参考图";
+    img.title = `${att.name ?? "参考图"}（点击放大）`;
+    img.addEventListener("click", () => {
+      openAssetLightbox(att.dataUrl, att.name ?? "参考图", att.mediaType);
+    });
+
+    const name = document.createElement("span");
+    name.className = "composer-att-name";
+    name.textContent = att.name ?? "参考图";
+    name.title = att.name ?? "参考图";
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "composer-att-remove";
+    rm.title = "移除此参考图";
+    rm.textContent = "×";
+    rm.addEventListener("click", () => {
+      state.composerAttachments = state.composerAttachments.filter((item) => item.id !== att.id);
+      renderComposerAttachments();
+    });
+
+    chip.append(img, name, rm);
+    dom.composerAttachmentsRow.appendChild(chip);
+  }
+}
+
+async function downscaleImageFileToAttachment(file: File): Promise<UserPromptImageAttachment> {
+  const rawType = file.type.toLowerCase();
+  const mediaType: UserPromptImageAttachment["mediaType"] =
+    rawType === "image/png" || rawType === "image/jpeg" || rawType === "image/webp"
+      ? rawType
+      : "image/png";
+
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("读取图片文件失败"));
+    reader.readAsDataURL(file);
+  });
+
+  const maxLongEdge = 1400;
+  const finalDataUrl = await new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const longEdge = Math.max(w, h);
+      if (w <= 0 || h <= 0 || (longEdge <= maxLongEdge && rawDataUrl.length <= 2 * 1024 * 1024)) {
+        resolve(rawDataUrl);
+        return;
+      }
+      const scale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
+      const targetW = Math.max(1, Math.round(w * scale));
+      const targetH = Math.max(1, Math.round(h * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        resolve(rawDataUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      try {
+        const encoded =
+          mediaType === "image/jpeg"
+            ? canvas.toDataURL("image/jpeg", 0.88)
+            : mediaType === "image/webp"
+              ? canvas.toDataURL("image/webp", 0.88)
+              : canvas.toDataURL("image/png");
+        resolve(encoded.startsWith(`data:${mediaType};base64,`) ? encoded : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+
+  const outMimeMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(finalDataUrl);
+  const finalMediaType = (outMimeMatch?.[1]?.toLowerCase() ?? mediaType) as UserPromptImageAttachment["mediaType"];
+  return {
+    id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: (file.name || `reference.${finalMediaType.split("/")[1]}`).slice(0, 160),
+    mediaType: finalMediaType,
+    dataUrl: finalDataUrl,
+  };
+}
+
+async function addComposerImageFiles(files: readonly File[]): Promise<void> {
+  let added = 0;
+  for (const file of files) {
+    if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(file.type.toLowerCase() as UserPromptImageAttachment["mediaType"])) {
+      showToast(`跳过不支持的格式：${file.name || file.type}（仅支持 PNG / JPEG / WebP）`);
+      continue;
+    }
+    if (state.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+      showToast(`最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张参考图`);
+      break;
+    }
+    try {
+      const att = await downscaleImageFileToAttachment(file);
+      const res = appendComposerAttachment(state.composerAttachments, att);
+      if (!res.ok) {
+        showToast(res.reason);
+        continue;
+      }
+      state.composerAttachments = res.next;
+      added++;
+    } catch (err) {
+      showToast(`添加图片失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (added > 0) {
+    renderComposerAttachments();
+    showToast(`已添加 ${added} 张参考图`);
+  }
+}
+
+async function handleCompactChatSession(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || isAnyWriteRunning()) return;
+  if (typeof desktop.compactChatSession !== "function") {
+    showToast("当前宿主暂不支持一键压缩上下文");
+    return;
+  }
+  dom.btnChatCompact.disabled = true;
+  try {
+    const res = await desktop.compactChatSession({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+    });
+    const tokenInfo =
+      res.estimatedTokensBefore !== undefined && res.estimatedTokensAfter !== undefined
+        ? ` · 约 ${formatCompactTokens(res.estimatedTokensBefore)} → ${formatCompactTokens(res.estimatedTokensAfter)} tokens`
+        : "";
+    addNote("divider", `上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条${tokenInfo}）`, {
+      ...(res.summary ? { subtext: res.summary } : {}),
+    });
+    showToast(`对话上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条）`);
+  } catch (err) {
+    showToast(`压缩上下文失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+  } finally {
+    updateStatusChrome();
+  }
+}
+
+async function handleResetChatSession(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || isAnyWriteRunning()) return;
+  if (typeof desktop.resetChatSession !== "function") {
+    showToast("当前宿主暂不支持开启新对话");
+    return;
+  }
+  dom.btnChatNew.disabled = true;
+  try {
+    await desktop.resetChatSession({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+    });
+    state.streamNotes = [];
+    state.expandedTimelineNoteIds.clear();
+    addNote("divider", "已开启新对话，当前游戏版本已保留");
+    showToast("已开启新对话");
+  } catch (err) {
+    showToast(`新开对话失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+  } finally {
+    updateStatusChrome();
+  }
+}
+
+function finalizeRunningTimelineSteps(finalStatus: "done" | "error"): void {
+  const now = Date.now();
+  for (const step of state.liveTimeline) {
+    if (step.status === "running") {
+      step.status = finalStatus;
+      if (step.durationMs === undefined) {
+        step.durationMs = Math.max(0, now - step.startedAtMs);
+      }
+    }
+  }
+}
+
+function captureTimelineSnapshot(status: "done" | "error" | "cancelled"): {
+  timeline?: TurnTimelineStep[];
+  timelineDurationSec?: number;
+  timelineStatus?: "done" | "error" | "cancelled";
+} {
+  if (state.liveTimeline.length === 0) return {};
+  finalizeRunningTimelineSteps(status === "error" ? "error" : "done");
+  const elapsedSec = state.activeTurnStartedAtMs
+    ? Math.max(0, Math.floor((Date.now() - state.activeTurnStartedAtMs) / 1000))
+    : 0;
+  return {
+    timeline: state.liveTimeline.map((s) => ({ ...s })),
+    timelineDurationSec: elapsedSec,
+    timelineStatus: status,
+  };
+}
+
+function beginTurnTimeline(initialLabel: string): void {
+  const now = Date.now();
+  state.activeTurnStartedAtMs = now;
+  state.liveStreamText = "";
+  state.liveThinkingChars = 0;
+  state.liveStreamSteps = [initialLabel];
+  state.liveTimelineExpanded = true;
+  state.liveTimeline = [
+    {
+      id: `step-${now}-0`,
+      kind: "phase",
+      label: initialLabel,
+      status: "running",
+      startedAtMs: now,
+    },
+  ];
+  if (state.liveProgressTimerId !== null) window.clearInterval(state.liveProgressTimerId);
+  state.liveProgressTimerId = window.setInterval(() => {
+    if (state.isMutatingTurn) renderStream();
+  }, 1000);
+}
+
 async function runAiPlanTurn(
   prompt: string,
   opts?: {
     selectedObject?: StableObjectRef;
+    userAttachments?: UserPromptImageAttachment[];
     questionnaireAnswers?: Record<string, string | string[]>;
     questionnaireQuestions?: Record<string, string>;
   },
@@ -4215,8 +5581,7 @@ async function runAiPlanTurn(
   state.activeTurnToken = turnToken;
   state.activeTurnCancelledLocally = false;
   state.activeTurnPhase = "只读规划中";
-  state.liveStreamText = "";
-  state.liveStreamSteps = ["正在阅读项目结构并制定方案（只读模式）"];
+  beginTurnTimeline("阅读项目结构并制定方案（只读模式）");
   updateStatusChrome();
   renderStream();
 
@@ -4230,7 +5595,7 @@ async function runAiPlanTurn(
       state.activeTurnToken !== turnToken ||
       state.snapshot?.projectSessionId !== origSessionId
     ) {
-      addNote("agent", "已取消本轮规划。");
+      addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
       return false;
     }
     const res = await desktop.submitPlanTurn({
@@ -4241,6 +5606,7 @@ async function runAiPlanTurn(
       expectedCasVersion: snap.pointers.casVersion,
       ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
+      ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
       ...(opts?.questionnaireAnswers ? { questionnaireAnswers: opts.questionnaireAnswers } : {}),
       ...(opts?.questionnaireQuestions ? { questionnaireQuestions: opts.questionnaireQuestions } : {}),
       turnToken,
@@ -4248,37 +5614,46 @@ async function runAiPlanTurn(
     if (state.snapshot?.projectSessionId !== origSessionId) return false;
 
     if (res.cancelled) {
-      addNote("agent", "已取消本轮规划。");
+      addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
       return false;
     }
     if (!res.ok) {
-      addNote("agent", `规划未能完成：${res.errorMessage ?? "未知错误"}`);
+      addNote("agent", `规划未能完成：${res.errorMessage ?? "未知错误"}`, captureTimelineSnapshot("error"));
       return false;
     }
+    const settledTimeline = captureTimelineSnapshot("done");
     const usageNote = res.usage
       ? `规划消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${res.usage.cachedInputTokens ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）` : ""}`
       : undefined;
     if (res.questionnaire) {
       addNote("agent", res.finalText || "开始动手前，先确认下面几个细节：", {
+        ...settledTimeline,
         ...(usageNote ? { subtext: usageNote } : {}),
         questionnaire: res.questionnaire,
         planPrompt: prompt,
         ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+        ...(opts?.userAttachments?.length ? { planUserAttachments: opts.userAttachments } : {}),
       });
     } else if (res.plan) {
       addNote("agent", res.finalText || `已生成执行方案「${res.plan.title}」，确认无误后点击下方按钮开始修改：`, {
+        ...settledTimeline,
         ...(usageNote ? { subtext: usageNote } : {}),
         plan: res.plan,
         planPrompt: prompt,
         ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+        ...(opts?.userAttachments?.length ? { planUserAttachments: opts.userAttachments } : {}),
       });
     } else {
       addNote("agent", res.finalText || "规划完成（未提出修改步骤）。", {
+        ...settledTimeline,
         ...(usageNote ? { subtext: usageNote } : {}),
         actionLabel: "切回执行模式并直接改游",
         onAction: () => {
           setComposerMode("execute");
-          void runAiAgentTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+          void runAiAgentTurn(prompt, {
+            ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+            ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
+          });
         },
       });
     }
@@ -4287,11 +5662,11 @@ async function runAiPlanTurn(
     if (state.snapshot?.projectSessionId !== origSessionId) return false;
     const msg = err instanceof Error ? err.message : String(err);
     if (state.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
-      addNote("agent", "已取消本轮规划。");
+      addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
     } else if (msg.includes("PLAN_STALE")) {
       await showStalePlan(prompt, origSessionId, opts);
     } else {
-      addNote("agent", `规划请求失败：${msg}`);
+      addNote("agent", `规划请求失败：${msg}`, captureTimelineSnapshot("error"));
     }
     return false;
   } finally {
@@ -4308,6 +5683,7 @@ async function runAiPlanTurn(
       state.liveStreamText = "";
       state.liveThinkingChars = 0;
       state.liveStreamSteps = [];
+      state.liveTimeline = [];
     }
     updateStatusChrome();
     renderStream();
@@ -4318,6 +5694,14 @@ async function runAiAgentTurn(
   prompt: string,
   opts?: {
     selectedObject?: StableObjectRef;
+    userAttachments?: UserPromptImageAttachment[];
+    resumeFromCandidateSourceRev?: string;
+    resumeFailureContext?: {
+      stage?: "validation" | "build" | "playtest";
+      summary: string;
+      details: string[];
+      screenshotDataUrls?: string[];
+    };
     authorizedRuleChangeIds?: string[];
     approvedPlanId?: string;
   },
@@ -4336,16 +5720,11 @@ async function runAiAgentTurn(
   const origSessionId = snap.projectSessionId;
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
-  state.activeTurnStartedAtMs = Date.now();
   state.activeTurnCancelledLocally = false;
-  state.activeTurnPhase = "思考与修改代码";
-  state.liveStreamText = "";
-  state.liveThinkingChars = 0;
-  state.liveStreamSteps = ["准备隔离候选环境"];
-  if (state.liveProgressTimerId !== null) window.clearInterval(state.liveProgressTimerId);
-  state.liveProgressTimerId = window.setInterval(() => {
-    if (state.isMutatingTurn) renderStream();
-  }, 1000);
+  state.activeTurnPhase = opts?.resumeFromCandidateSourceRev ? "定向续修候选版本" : "思考与修改代码";
+  beginTurnTimeline(
+    opts?.resumeFromCandidateSourceRev ? "载入失败候选快照并准备定向修复" : "准备隔离候选环境",
+  );
   updateStatusChrome();
   renderTuningPanel();
   renderAssetsPanel();
@@ -4363,7 +5742,7 @@ async function runAiAgentTurn(
       state.activeTurnToken !== turnToken ||
       state.snapshot?.projectSessionId !== origSessionId
     ) {
-      addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。");
+      addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
       return;
     }
     const res = await desktop.submitAgentTurn({
@@ -4374,6 +5753,11 @@ async function runAiAgentTurn(
       expectedCasVersion: snap.pointers.casVersion,
       ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
       ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
+      ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
+      ...(opts?.resumeFromCandidateSourceRev
+        ? { resumeFromCandidateSourceRev: opts.resumeFromCandidateSourceRev }
+        : {}),
+      ...(opts?.resumeFailureContext ? { resumeFailureContext: opts.resumeFailureContext } : {}),
       ...(opts?.authorizedRuleChangeIds ? { authorizedRuleChangeIds: opts.authorizedRuleChangeIds } : {}),
       ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
       maxAiRepairRounds: 2,
@@ -4397,6 +5781,7 @@ async function runAiAgentTurn(
     renderVersionPopover();
 
     if (res.committed && res.revision) {
+      const settledTimeline = captureTimelineSnapshot("done");
       const repairNote =
         res.repairAttempts && res.repairAttempts > 0
           ? `（自动修复 ${res.repairAttempts} 次后通过试玩检查）`
@@ -4411,6 +5796,7 @@ async function runAiAgentTurn(
         "agent",
         `${res.assistantMessage || res.revision.summary}${repairNote}`,
         {
+          ...settledTimeline,
           ...(usageNote ? { subtext: usageNote } : {}),
           ...(res.generatedImages?.length ? { images: res.generatedImages } : {}),
         },
@@ -4418,32 +5804,71 @@ async function runAiAgentTurn(
       await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
       showToast(`已更新至 v${res.revision.revision}`);
     } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length) {
+      const settledTimeline = captureTimelineSnapshot("error");
       const ruleNames = res.violatedRuleIds
         .map((id) => state.snapshot?.constraints?.lockedRules.find((r) => r.id === id)?.statement ?? id)
         .join("；");
       addNote("agent", `本次改动触及了你钉选的创作护栏：${ruleNames}`, {
+        ...settledTimeline,
         subtext: "你可以确认解锁该护栏并重试，或保持护栏不变。",
         actionLabel: "解锁护栏并重试",
         onAction: () => {
           void runAiAgentTurn(prompt, {
             ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+            ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
             authorizedRuleChangeIds: res.violatedRuleIds!,
             ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
           });
         },
       });
     } else if (res.errorCode === "CANCELLED" || res.errorCode === "TURN_CANCELLED") {
-      addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。");
+      addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
     } else {
+      const settledTimeline = captureTimelineSnapshot("error");
       const errText = res.errorMessage ?? "未知错误";
-      const isPlaytestFailure =
-        res.errorCode === "PLAYTEST_FAILED" || /playtest|assertion/i.test(errText);
-      const heading = isPlaytestFailure
-        ? `本轮修改未通过试玩检查，已安全保留当前可玩版本：${errText}`
-        : `本轮 AI 修改未能完成，已安全保留当前可玩版本：${errText}`;
-      addNote("agent", heading, {
-        subtext: "你可以补充细节再试一次，或点击左下角调整模型与推理力度。",
-      });
+      const inferredStage: "validation" | "build" | "playtest" | null = res.failedDiagnosis
+        ? res.failedDiagnosis.stage
+        : res.errorCode === "PLAYTEST_FAILED" || /playtest|assertion/i.test(errText)
+          ? "playtest"
+          : res.errorCode === "BUILD_FAILED" || /build|compile|tsc|esbuild/i.test(errText)
+            ? "build"
+            : res.errorCode === "VALIDATION_FAILED" || /validation|manifest|schema/i.test(errText)
+              ? "validation"
+              : null;
+
+      const diagnosis: FailedPlaytestDiagnosis | undefined =
+        res.failedDiagnosis ??
+        (inferredStage
+          ? {
+              stage: inferredStage,
+              headlineZh:
+                inferredStage === "build"
+                  ? "候选代码构建编译失败"
+                  : inferredStage === "validation"
+                    ? "候选代码静态校验未通过"
+                    : "自动试玩验收未通过",
+              summaryZh: `${errText}。当前可玩版本已安全保留。`,
+              itemsZh: [errText],
+              rawReasons: [errText],
+              failedAssertions: [],
+              consoleErrors: [],
+              pageErrors: [],
+              frames: [],
+            }
+          : undefined);
+
+      if (diagnosis) {
+        addNote("agent", "本轮候选未通过验收，当前可玩版本已安全保留：", {
+          ...settledTimeline,
+          failedDiagnosis: diagnosis,
+          ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+        });
+      } else {
+        addNote("agent", `本轮 AI 修改未能完成，已安全保留当前可玩版本：${errText}`, {
+          ...settledTimeline,
+          subtext: "你可以补充细节再试一次，或点击左下角调整模型与推理力度。",
+        });
+      }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -4451,6 +5876,7 @@ async function runAiAgentTurn(
       await showStalePlan(prompt, origSessionId, opts);
     } else {
       addNote("agent", `AI 执行失败：${msg}`, {
+        ...captureTimelineSnapshot("error"),
         actionLabel: "打开 AI 设置",
         onAction: () => void openAiSettingsModal(),
       });
@@ -4469,6 +5895,7 @@ async function runAiAgentTurn(
       state.liveStreamText = "";
       state.liveThinkingChars = 0;
       state.liveStreamSteps = [];
+      state.liveTimeline = [];
     }
     updateStatusChrome();
     renderTuningPanel();
@@ -4484,17 +5911,18 @@ async function handleGenerateAssetForSlot(
 ): Promise<void> {
   const snap = state.snapshot;
   if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning()) return;
-  if (!state.aiSettings.codex.enabled || !state.aiSettings.codex.imageGenerationEnabled) {
-    showToast("请先在 AI 设置中启用「本机 Codex + 自动生图」");
-    void openAiSettingsModal("codex-cli");
+  if (!isImageGenerationAvailable()) {
+    showToast("请先在设置中配置 Google Gemini API Key 或启用本机 Codex 生图");
+    void openAiSettingsModal("pi-byok", "google");
     return;
   }
 
   const turnToken = makeTurnToken("gen-img");
+  const providerLabel = state.mediaCaps?.activeImageProvider === "gemini" ? "Gemini 原生生图" : "AI 生图";
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
-  state.activeTurnPhase = "Codex 生成游戏贴图";
-  state.liveStreamSteps = [`正在为 ${slotId} 生成新贴图`];
+  state.activeTurnPhase = `${providerLabel}（${slotId}）`;
+  beginTurnTimeline(`正在使用 ${providerLabel} 为 ${slotId} 生成新贴图`);
   state.openAssetGenSlotId = null;
   updateStatusChrome();
   renderAssetsPanel();
@@ -4528,8 +5956,14 @@ async function handleGenerateAssetForSlot(
   } finally {
     state.isMutatingTurn = false;
     state.activeTurnToken = null;
+    state.activeTurnStartedAtMs = null;
+    if (state.liveProgressTimerId !== null) {
+      window.clearInterval(state.liveProgressTimerId);
+      state.liveProgressTimerId = null;
+    }
     state.activeTurnPhase = null;
     state.liveStreamSteps = [];
+    state.liveTimeline = [];
     updateStatusChrome();
     renderAssetsPanel();
     renderStream();
@@ -4626,6 +6060,7 @@ async function refreshAiConfiguration(): Promise<void> {
   state.aiSettings = settings;
   state.byokPresets = presets;
   state.configuredProviders = configured;
+  await refreshMediaCapabilities();
   updateAiFooterChrome();
   if (
     settings.activeEngine === "pi-byok" &&
@@ -4645,13 +6080,18 @@ function updateSettingsFooterButton(): void {
   }
   if (tab === "codex-cli") {
     dom.btnAiSaveApply.textContent = "保存并使用本机 Codex";
-    dom.aiModalFootHint.textContent = "保存后立即将底部创作对话切换为本机 Codex";
+    dom.aiModalFootHint.textContent = "保存后立即将底部创作对话切换为本机 Codex CLI";
+    return;
+  }
+  if (tab === "claude-code") {
+    dom.btnAiSaveApply.textContent = "保存并使用 Claude Code";
+    dom.aiModalFootHint.textContent = "保存后立即将底部创作对话切换为本机 Claude Code CLI";
     return;
   }
   const preset = state.byokPresets.find((p) => p.id === dom.selByokPreset.value);
   const label = preset?.displayName ?? "此 API Key";
   dom.btnAiSaveApply.textContent = `保存并使用 ${label}`;
-  dom.aiModalFootHint.textContent = `保存后立即将底部创作对话切换为 ${label}`;
+  dom.aiModalFootHint.textContent = `保存后立即将底部创作对话切换为 ${label}（其他服务商 Key 与配置保持独立）`;
 }
 
 function setNavBadge(el: HTMLSpanElement, text: string, tone: "default" | "active" | "ready"): void {
@@ -4670,6 +6110,17 @@ function updateSettingsNavBadges(): void {
     setNavBadge(dom.navBadgeCodex, "待配置", "default");
   } else {
     setNavBadge(dom.navBadgeCodex, "待检测", "default");
+  }
+
+  const claudeInUse = state.aiSettings.activeEngine === "claude-code" && Boolean(state.aiSettings.claudeCode?.enabled);
+  if (claudeInUse) {
+    setNavBadge(dom.navBadgeClaude, "使用中", "active");
+  } else if (state.claudeStatus?.found && state.claudeStatus.compatible && state.claudeStatus.signedIn) {
+    setNavBadge(dom.navBadgeClaude, "已就绪", "ready");
+  } else if (state.claudeStatus) {
+    setNavBadge(dom.navBadgeClaude, "待配置", "default");
+  } else {
+    setNavBadge(dom.navBadgeClaude, "待检测", "default");
   }
 
   const keyCount = state.configuredProviders.length;
@@ -4703,7 +6154,9 @@ function setAiModalTab(tab: SettingsModalTab): void {
   }
   dom.aiPanelCodex.classList.toggle("active", tab === "codex-cli");
   dom.aiPanelByok.classList.toggle("active", tab === "pi-byok");
+  dom.aiPanelClaude.classList.toggle("active", tab === "claude-code");
   dom.aiPanelGodot.classList.toggle("active", tab === "godot-4");
+  dom.settingsMediaCard.classList.toggle("hidden", tab === "godot-4");
   updateSettingsFooterButton();
   updateSettingsNavBadges();
   if (tab === "godot-4") {
@@ -4711,6 +6164,8 @@ function setAiModalTab(tab: SettingsModalTab): void {
   } else if (tab === "pi-byok") {
     const curPreset = (dom.selByokPreset.value || state.aiSettings.byok.presetId) as ByokPresetId;
     void loadByokModelsForPreset(curPreset, { forceRefresh: false });
+  } else if (tab === "claude-code") {
+    void probeClaudeCodeSettings();
   }
 }
 
@@ -4973,6 +6428,22 @@ async function loadByokModelsForPreset(
   }
 }
 
+function snapshotCurrentByokProfileDraft(): void {
+  const curId = dom.selByokPreset.value as ByokPresetId;
+  if (!curId) return;
+  const isCustom = curId === "custom-openai";
+  const modelId = dom.inpByokModel.value.trim();
+  const baseUrl = isCustom ? dom.inpByokBaseUrl.value.trim() : "";
+  const apiProtocol = isCustom ? (dom.selByokProtocol.value as ByokApiProtocol | "") : "";
+  const thinkingLevel = dom.selByokThinking.value as ByokThinkingLevel | "";
+  state.byokProfileDrafts[curId] = {
+    ...(modelId ? { modelId } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(apiProtocol ? { apiProtocol } : {}),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+  };
+}
+
 function renderByokProviderCards(selectedId: ByokPresetId): void {
   dom.byokProviderGrid.innerHTML = "";
   for (const preset of state.byokPresets) {
@@ -4987,11 +6458,13 @@ function renderByokProviderCards(selectedId: ByokPresetId): void {
     nameEl.textContent = preset.displayName;
     const statusEl = document.createElement("span");
     statusEl.className = hasKey ? "byok-provider-status saved" : "byok-provider-status";
-    statusEl.textContent = hasKey ? "已保存 Key" : "未配置";
+    statusEl.textContent = hasKey ? "已存 Key" : "未配置";
     card.append(nameEl, statusEl);
     card.addEventListener("click", () => {
       if (dom.selByokPreset.value === preset.id) return;
+      snapshotCurrentByokProfileDraft();
       dom.selByokPreset.value = preset.id;
+      dom.inpByokSecret.value = "";
       dom.byokTestStatus.textContent = "";
       state.byokModelSearch = "";
       dom.inpByokModelSearch.value = "";
@@ -5006,18 +6479,16 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
   const preset = state.byokPresets.find((p) => p.id === presetId) ?? state.byokPresets[0];
   if (!preset) return;
   if (!keepExistingValues) {
-    dom.inpByokModel.value =
-      state.aiSettings.byok.presetId === preset.id && state.aiSettings.byok.modelId
-        ? state.aiSettings.byok.modelId
-        : preset.defaultModelId;
-    dom.inpByokBaseUrl.value =
-      preset.id === "custom-openai" && state.aiSettings.byok.presetId === "custom-openai"
-        ? state.aiSettings.byok.baseUrl ?? ""
-        : "";
-    dom.selByokProtocol.value =
-      preset.id === "custom-openai" && state.aiSettings.byok.presetId === "custom-openai"
-        ? state.aiSettings.byok.apiProtocol ?? ""
-        : "";
+    const profile = resolveByokProfileForPreset(
+      state.aiSettings,
+      state.byokPresets,
+      preset.id,
+      state.byokProfileDrafts,
+    );
+    dom.inpByokModel.value = profile.modelId;
+    dom.inpByokBaseUrl.value = preset.id === "custom-openai" ? profile.baseUrl : "";
+    dom.selByokProtocol.value = preset.id === "custom-openai" ? profile.apiProtocol : "";
+    dom.selByokThinking.value = profile.thinkingLevel;
   }
   const isCustom = preset.id === "custom-openai";
   dom.byokCustomEndpointBox.classList.toggle("hidden", !isCustom);
@@ -5028,12 +6499,12 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
 
   const hasKey = state.configuredProviders.includes(preset.providerId);
   dom.byokSecretSectionTitle.textContent = `2. ${preset.displayName} API Key`;
-  dom.byokKeyBadge.textContent = hasKey ? "已加密保存" : "未保存";
+  dom.byokKeyBadge.textContent = hasKey ? "已存 Key（加密）" : "未保存";
   dom.byokKeyBadge.classList.toggle("saved", hasKey);
   dom.btnByokDeleteKey.classList.toggle("hidden", !hasKey);
   dom.btnByokSaveFetch.classList.toggle("hidden", dom.inpByokSecret.value.trim().length === 0);
   dom.inpByokSecret.placeholder = hasKey
-    ? "已保存（如需更换，粘贴新 Key 后点右侧「保存并拉取模型」覆盖）"
+    ? "已独立加密保存（如需更换，粘贴新 Key 后点右侧保存覆盖）"
     : `粘贴 ${preset.displayName} API Key，点右侧保存并自动拉取全部模型…`;
   dom.byokKeyGuide.textContent = BYOK_KEY_GUIDES[preset.id] ?? "";
   updateSettingsFooterButton();
@@ -5048,6 +6519,7 @@ async function persistPendingByokSecretIfPresent(providerId: string): Promise<bo
   dom.inpByokSecret.value = "";
   dom.btnByokSaveFetch.classList.add("hidden");
   renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
+  await refreshMediaCapabilities();
   updateAiFooterChrome();
   return true;
 }
@@ -5067,10 +6539,17 @@ function openModelSwitcher(): void {
   dom.btnComposerAi.classList.add("open");
   renderModelSwitcherList();
   dom.inpSwitcherSearch.focus();
-  // Background-refresh configured provider catalogs & Codex if needed
+  // Background-refresh configured provider catalogs, Codex, and Claude Code if needed
   if (!state.codexStatus && state.aiSettings.codex.enabled) {
     void desktop.probeCodexStatus().then((st) => {
       state.codexStatus = st;
+      if (state.modelSwitcherOpen) renderModelSwitcherList();
+      updateAiFooterChrome();
+    }).catch(() => {});
+  }
+  if (!state.claudeStatus && typeof desktop.probeClaudeCodeStatus === "function") {
+    void desktop.probeClaudeCodeStatus().then((st) => {
+      state.claudeStatus = st;
       if (state.modelSwitcherOpen) renderModelSwitcherList();
       updateAiFooterChrome();
     }).catch(() => {});
@@ -5095,8 +6574,31 @@ async function quickSwitchCodexModel(modelId: string, label: string): Promise<vo
   closeModelSwitcher();
   try {
     state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    await refreshMediaCapabilities();
     updateAiFooterChrome();
     showToast(`已切换至 本机 Codex · ${label}`);
+  } catch (err) {
+    showToast(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function quickSwitchClaudeCodeModel(modelId: string, label: string): Promise<void> {
+  const prevClaude = state.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
+  const nextSettings: AiSettings = {
+    ...state.aiSettings,
+    activeEngine: "claude-code",
+    claudeCode: {
+      ...prevClaude,
+      enabled: true,
+      modelId,
+    },
+  };
+  closeModelSwitcher();
+  try {
+    state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    await refreshMediaCapabilities();
+    updateAiFooterChrome();
+    showToast(`已切换至 Claude Code · ${label}`);
   } catch (err) {
     showToast(`切换模型失败：${err instanceof Error ? err.message : String(err)}`);
   }
@@ -5106,8 +6608,36 @@ async function quickSwitchByokModel(
   preset: ByokPresetDefinition,
   model: ByokModelCatalogItem,
 ): Promise<void> {
-  const keepCustom =
-    preset.id === "custom-openai" && state.aiSettings.byok.presetId === "custom-openai";
+  const prevProfiles: Record<string, ByokProviderProfile> = {
+    ...(state.aiSettings.byok.providerProfiles ?? {}),
+  };
+  // Preserve current active preset's profile before switching
+  prevProfiles[state.aiSettings.byok.presetId] = {
+    ...prevProfiles[state.aiSettings.byok.presetId],
+    modelId: state.aiSettings.byok.modelId,
+    ...(state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
+    ...(state.aiSettings.byok.apiProtocol ? { apiProtocol: state.aiSettings.byok.apiProtocol } : {}),
+    ...(state.aiSettings.byok.thinkingLevel ? { thinkingLevel: state.aiSettings.byok.thinkingLevel } : {}),
+  };
+
+  const targetProfile = resolveByokProfileForPreset(state.aiSettings, state.byokPresets, preset.id);
+  const resolvedBaseUrl = preset.id === "custom-openai" ? targetProfile.baseUrl : "";
+  const resolvedProtocol =
+    (preset.id === "custom-openai" && targetProfile.apiProtocol ? targetProfile.apiProtocol : undefined) ??
+    preset.defaultApiProtocol;
+  const resolvedThinking =
+    preset.id === state.aiSettings.byok.presetId
+      ? state.aiSettings.byok.thinkingLevel ?? (targetProfile.thinkingLevel || undefined)
+      : targetProfile.thinkingLevel || undefined;
+
+  prevProfiles[preset.id] = {
+    ...prevProfiles[preset.id],
+    modelId: model.id,
+    ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
+    ...(resolvedProtocol ? { apiProtocol: resolvedProtocol } : {}),
+    ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
+  };
+
   const nextSettings: AiSettings = {
     ...state.aiSettings,
     activeEngine: "pi-byok",
@@ -5115,15 +6645,16 @@ async function quickSwitchByokModel(
       presetId: preset.id,
       providerId: preset.providerId,
       modelId: model.id,
-      ...(keepCustom && state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
-      apiProtocol:
-        (keepCustom ? state.aiSettings.byok.apiProtocol : undefined) ?? preset.defaultApiProtocol,
-      ...(state.aiSettings.byok.thinkingLevel ? { thinkingLevel: state.aiSettings.byok.thinkingLevel } : {}),
+      ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
+      apiProtocol: resolvedProtocol,
+      ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
+      providerProfiles: prevProfiles,
     },
   };
   closeModelSwitcher();
   try {
     state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    await refreshMediaCapabilities();
     updateAiFooterChrome();
     showToast(`已切换至 ${preset.displayName} · ${model.name}`);
   } catch (err) {
@@ -5132,10 +6663,14 @@ async function quickSwitchByokModel(
 }
 
 function renderModelSwitcherThinkingPills(): void {
-  const isCodex = state.aiSettings.activeEngine === "codex-cli";
+  const engine = state.aiSettings.activeEngine;
+  const isCodex = engine === "codex-cli";
+  const isClaude = engine === "claude-code";
   const current = isCodex
     ? state.aiSettings.codex.reasoningEffort ?? ""
-    : state.aiSettings.byok.thinkingLevel ?? "";
+    : isClaude
+      ? state.aiSettings.claudeCode?.effort ?? ""
+      : state.aiSettings.byok.thinkingLevel ?? "";
   const options: Array<{ value: string; label: string }> = isCodex
     ? [
         { value: "", label: "默认" },
@@ -5145,14 +6680,22 @@ function renderModelSwitcherThinkingPills(): void {
         { value: "xhigh", label: "极高" },
         { value: "max", label: "最大" },
       ]
-    : [
-        { value: "", label: "自动" },
-        { value: "off", label: "关" },
-        { value: "low", label: "低" },
-        { value: "medium", label: "中" },
-        { value: "high", label: "高" },
-        { value: "xhigh", label: "极高" },
-      ];
+    : isClaude
+      ? [
+          { value: "", label: "默认" },
+          { value: "low", label: "低" },
+          { value: "medium", label: "中" },
+          { value: "high", label: "高" },
+          { value: "max", label: "最大" },
+        ]
+      : [
+          { value: "", label: "自动" },
+          { value: "off", label: "关" },
+          { value: "low", label: "低" },
+          { value: "medium", label: "中" },
+          { value: "high", label: "高" },
+          { value: "xhigh", label: "极高" },
+        ];
   dom.modelSwitcherThinkingPills.innerHTML = "";
   for (const opt of options) {
     const btn = document.createElement("button");
@@ -5166,23 +6709,47 @@ function renderModelSwitcherThinkingPills(): void {
     btn.textContent = opt.label;
     btn.addEventListener("click", async () => {
       if (current === opt.value) return;
-      const nextSettings: AiSettings = isCodex
-        ? {
-            ...state.aiSettings,
-            codex: {
-              ...state.aiSettings.codex,
-              ...(opt.value ? { reasoningEffort: opt.value } : { reasoningEffort: undefined }),
-            },
-          }
-        : {
-            ...state.aiSettings,
-            byok: {
-              ...state.aiSettings.byok,
-              ...(opt.value
-                ? { thinkingLevel: opt.value as ByokThinkingLevel }
-                : { thinkingLevel: undefined }),
-            },
-          };
+      let nextSettings: AiSettings;
+      if (isCodex) {
+        nextSettings = {
+          ...state.aiSettings,
+          codex: {
+            ...state.aiSettings.codex,
+            ...(opt.value ? { reasoningEffort: opt.value } : { reasoningEffort: undefined }),
+          },
+        };
+      } else if (isClaude) {
+        const prevClaude = state.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
+        nextSettings = {
+          ...state.aiSettings,
+          claudeCode: {
+            ...prevClaude,
+            ...(opt.value ? { effort: opt.value as ClaudeCodeEffort } : { effort: undefined }),
+          },
+        };
+      } else {
+        const presetId = state.aiSettings.byok.presetId;
+        const prevProfiles: Record<string, ByokProviderProfile> = {
+          ...(state.aiSettings.byok.providerProfiles ?? {}),
+        };
+        prevProfiles[presetId] = {
+          ...prevProfiles[presetId],
+          modelId: state.aiSettings.byok.modelId,
+          ...(opt.value
+            ? { thinkingLevel: opt.value as ByokThinkingLevel }
+            : { thinkingLevel: undefined }),
+        };
+        nextSettings = {
+          ...state.aiSettings,
+          byok: {
+            ...state.aiSettings.byok,
+            ...(opt.value
+              ? { thinkingLevel: opt.value as ByokThinkingLevel }
+              : { thinkingLevel: undefined }),
+            providerProfiles: prevProfiles,
+          },
+        };
+      }
       try {
         state.aiSettings = await desktop.saveAiSettings(nextSettings);
         updateAiFooterChrome();
@@ -5196,13 +6763,19 @@ function renderModelSwitcherThinkingPills(): void {
   }
 }
 
+const FALLBACK_CLAUDE_CODE_MODELS = [
+  { id: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" },
+  { id: "claude-opus-4-6", displayName: "Claude Opus 4.6" },
+  { id: "claude-haiku-4-5", displayName: "Claude Haiku 4.5" },
+] as const;
+
 function renderModelSwitcherList(): void {
   renderModelSwitcherThinkingPills();
   const q = state.modelSwitcherSearch.trim().toLowerCase();
   dom.modelSwitcherList.innerHTML = "";
   let totalShown = 0;
 
-  // 1. Local Codex group (when enabled or already detected & signed in)
+  // 1. Local Codex CLI group (when enabled or already detected & signed in)
   const showCodex =
     state.aiSettings.codex.enabled ||
     Boolean(state.codexStatus?.found && state.codexStatus.compatible && state.codexStatus.signedIn);
@@ -5226,7 +6799,12 @@ function renderModelSwitcherList(): void {
     if (matchingCodex.length > 0) {
       const head = document.createElement("div");
       head.className = "model-switcher-group-title";
-      head.textContent = "本机 Codex（免 Key）";
+      const left = document.createElement("span");
+      left.textContent = "本机 Codex CLI（免 Key）";
+      const right = document.createElement("span");
+      right.className = "switcher-key-badge";
+      right.textContent = "本机";
+      head.append(left, right);
       dom.modelSwitcherList.appendChild(head);
       for (const m of matchingCodex.slice(0, 12)) {
         const active =
@@ -5265,7 +6843,76 @@ function renderModelSwitcherList(): void {
     }
   }
 
-  // 2. Every configured BYOK provider (active provider pinned first)
+  // 2. Local Claude Code CLI group (when enabled or detected & signed in)
+  const showClaude =
+    Boolean(state.aiSettings.claudeCode?.enabled) ||
+    Boolean(state.claudeStatus?.found && state.claudeStatus.compatible && state.claudeStatus.signedIn);
+  if (showClaude) {
+    const claudeModels: Array<{ id: string; displayName: string }> = [
+      ...(state.claudeStatus?.models?.length ? state.claudeStatus.models : FALLBACK_CLAUDE_CODE_MODELS),
+    ];
+    const currentClaudeId = state.aiSettings.claudeCode?.modelId ?? "";
+    if (currentClaudeId && !claudeModels.some((m) => m.id === currentClaudeId)) {
+      claudeModels.unshift({ id: currentClaudeId, displayName: currentClaudeId });
+    }
+    const matchingClaude = q
+      ? claudeModels.filter(
+          (m) =>
+            m.id.toLowerCase().includes(q) ||
+            m.displayName.toLowerCase().includes(q) ||
+            "claude".includes(q) ||
+            "claude code".includes(q),
+        )
+      : claudeModels;
+    if (matchingClaude.length > 0) {
+      const head = document.createElement("div");
+      head.className = "model-switcher-group-title";
+      const left = document.createElement("span");
+      left.textContent = "本机 Claude Code CLI（免 Key）";
+      const right = document.createElement("span");
+      right.className = "switcher-key-badge";
+      right.textContent = "本机";
+      head.append(left, right);
+      dom.modelSwitcherList.appendChild(head);
+      for (const m of matchingClaude.slice(0, 12)) {
+        const active =
+          state.aiSettings.activeEngine === "claude-code" &&
+          Boolean(state.aiSettings.claudeCode?.enabled) &&
+          (state.aiSettings.claudeCode?.modelId === m.id ||
+            (!state.aiSettings.claudeCode?.modelId && m === matchingClaude[0]));
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.role = "menuitemradio";
+        btn.className = "model-switcher-item";
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-checked", String(active));
+        const main = document.createElement("div");
+        main.className = "model-switcher-item-main";
+        const nameEl = document.createElement("span");
+        nameEl.className = "model-switcher-item-name";
+        nameEl.textContent = m.displayName;
+        main.appendChild(nameEl);
+        if (m.displayName !== m.id) {
+          const idEl = document.createElement("span");
+          idEl.className = "model-switcher-item-id";
+          idEl.textContent = m.id;
+          main.appendChild(idEl);
+        }
+        btn.appendChild(main);
+        if (active) {
+          const chk = document.createElement("span");
+          chk.className = "model-switcher-check";
+          chk.textContent = "✓";
+          btn.appendChild(chk);
+        }
+        btn.addEventListener("click", () => void quickSwitchClaudeCodeModel(m.id, m.displayName));
+        dom.modelSwitcherList.appendChild(btn);
+        totalShown++;
+      }
+    }
+  }
+
+  // 3. Every configured BYOK provider (active provider pinned first)
   const configuredPresets = state.byokPresets
     .filter((p) => state.configuredProviders.includes(p.providerId))
     .sort((a, b) =>
@@ -5275,14 +6922,15 @@ function renderModelSwitcherList(): void {
   for (const preset of configuredPresets) {
     const catalog = state.byokModelsByPreset.get(preset.id) ?? getFallbackCatalogForPreset(preset.id);
     const items = [...catalog.models];
-    if (
-      state.aiSettings.byok.presetId === preset.id &&
-      state.aiSettings.byok.modelId &&
-      !items.some((m) => m.id === state.aiSettings.byok.modelId)
-    ) {
+    const savedProfile = state.aiSettings.byok.providerProfiles?.[preset.id];
+    const preferredId =
+      state.aiSettings.byok.presetId === preset.id
+        ? state.aiSettings.byok.modelId
+        : savedProfile?.modelId;
+    if (preferredId && !items.some((m) => m.id === preferredId)) {
       items.unshift({
-        id: state.aiSettings.byok.modelId,
-        name: state.aiSettings.byok.modelId,
+        id: preferredId,
+        name: preferredId,
         providerId: preset.providerId,
         source: "preset",
       });
@@ -5300,7 +6948,19 @@ function renderModelSwitcherList(): void {
     const head = document.createElement("div");
     head.className = "model-switcher-group-title";
     const srcLabel = catalog.source === "live" ? "在线" : catalog.source === "builtin" ? "目录" : "推荐";
-    head.innerHTML = `<span>${preset.displayName}</span><span>${srcLabel} · ${matching.length}</span>`;
+    const left = document.createElement("span");
+    left.textContent = preset.displayName;
+    const right = document.createElement("span");
+    right.style.display = "inline-flex";
+    right.style.alignItems = "center";
+    right.style.gap = "5px";
+    const keyBadge = document.createElement("span");
+    keyBadge.className = "switcher-key-badge";
+    keyBadge.textContent = "已存 Key";
+    const countMeta = document.createElement("span");
+    countMeta.textContent = `${srcLabel} · ${matching.length}`;
+    right.append(keyBadge, countMeta);
+    head.append(left, right);
     dom.modelSwitcherList.appendChild(head);
 
     for (const m of matching.slice(0, 30)) {
@@ -5339,7 +6999,35 @@ function renderModelSwitcherList(): void {
     }
   }
 
-  if (totalShown === 0) {
+  // 4. Unconfigured BYOK providers quick-jump when not searching or matching provider name
+  const unconfiguredPresets = state.byokPresets.filter(
+    (p) =>
+      !state.configuredProviders.includes(p.providerId) &&
+      (!q || p.displayName.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)),
+  );
+  if (unconfiguredPresets.length > 0 && (!q || totalShown === 0)) {
+    const head = document.createElement("div");
+    head.className = "model-switcher-group-title";
+    head.textContent = "添加其他服务商 Key";
+    dom.modelSwitcherList.appendChild(head);
+    for (const preset of unconfiguredPresets) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "model-switcher-setup-row";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = preset.displayName;
+      const hintSpan = document.createElement("span");
+      hintSpan.textContent = "去配置 Key →";
+      row.append(nameSpan, hintSpan);
+      row.addEventListener("click", () => {
+        closeModelSwitcher();
+        void openAiSettingsModal("pi-byok", preset.id);
+      });
+      dom.modelSwitcherList.appendChild(row);
+    }
+  }
+
+  if (totalShown === 0 && unconfiguredPresets.length === 0) {
     const empty = document.createElement("div");
     empty.className = "model-switcher-empty";
     empty.textContent = q ? "未找到匹配的模型" : "尚未配置可用模型，点击右上角「设置」添加";
@@ -5439,7 +7127,116 @@ async function probeCodexSettings(forceRefresh = false): Promise<void> {
   }
 }
 
-async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<void> {
+function renderClaudeEffortPills(): void {
+  for (const btn of dom.claudeEffortPills.querySelectorAll<HTMLButtonElement>("[data-claude-effort]")) {
+    const val = btn.dataset.claudeEffort ?? "";
+    const active = state.claudeEffortDraft === val;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", String(active));
+  }
+}
+
+function renderClaudeCodeStatusBox(initialModelId?: string): void {
+  const modelId =
+    initialModelId ??
+    (state.claudeModelEdited ? dom.selClaudeModel.value : state.aiSettings.claudeCode?.modelId ?? "");
+  const st = state.claudeStatus;
+  if (!st) {
+    dom.claudeStatusTitle.textContent = "正在检测本机 Claude Code CLI…";
+    dom.claudeStatusDetail.textContent = "自动检测本机 `claude` CLI 版本与登录状态，绝不读取或复制凭据。";
+  } else if (!st.found) {
+    dom.claudeStatusTitle.textContent = "未检测到本机 Claude Code CLI";
+    dom.claudeStatusDetail.textContent =
+      st.diagnostic ?? "请先安装 Claude Code CLI（npm i -g @anthropic-ai/claude-code），或下方填写自定义路径。";
+  } else if (!st.compatible) {
+    dom.claudeStatusTitle.textContent = `检测到 Claude Code ${st.version ?? ""}（协议不兼容）`;
+    dom.claudeStatusDetail.textContent = st.diagnostic ?? "请升级 Claude Code CLI 后点击重新检测。";
+  } else if (!st.signedIn) {
+    dom.claudeStatusTitle.textContent = `已检测到 Claude Code ${st.version ?? ""}（待登录）`;
+    dom.claudeStatusDetail.textContent = st.diagnostic ?? "请在终端执行 `claude login` 登录后点击重新检测。";
+  } else {
+    const acct = [st.accountEmail, st.subscriptionType].filter(Boolean).join(" · ");
+    dom.claudeStatusTitle.textContent = `已就绪 · Claude Code ${st.version ?? ""}${acct ? ` (${acct})` : ""}`;
+    dom.claudeStatusDetail.textContent = `可执行路径：${st.binaryPath ?? ""} · 共发现 ${st.models.length || FALLBACK_CLAUDE_CODE_MODELS.length} 个可用模型`;
+  }
+
+  dom.selClaudeModel.innerHTML = "";
+  const models: Array<{ id: string; displayName: string }> = [
+    ...(st?.models?.length ? st.models : FALLBACK_CLAUDE_CODE_MODELS),
+  ];
+  if (modelId && !models.some((m) => m.id === modelId)) {
+    models.unshift({ id: modelId, displayName: modelId });
+  }
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.displayName !== m.id ? `${m.displayName} (${m.id})` : m.id;
+    dom.selClaudeModel.appendChild(opt);
+  }
+  if (modelId) dom.selClaudeModel.value = modelId;
+  renderClaudeEffortPills();
+  updateSettingsNavBadges();
+}
+
+async function probeClaudeCodeSettings(forceRefresh = false): Promise<void> {
+  if (typeof desktop.probeClaudeCodeStatus !== "function") {
+    dom.claudeStatusTitle.textContent = "当前宿主暂未启用 Claude Code CLI 检测";
+    return;
+  }
+  const sequence = ++state.claudeProbeSequence;
+  const binaryPath = dom.inpClaudeBinary.value.trim();
+  dom.claudeStatusTitle.textContent = "正在检测本机 Claude Code CLI…";
+  const isCurrent = () =>
+    sequence === state.claudeProbeSequence &&
+    dom.aiSettingsModal.classList.contains("open") &&
+    dom.inpClaudeBinary.value.trim() === binaryPath;
+  try {
+    const status = await desktop.probeClaudeCodeStatus({
+      ...(binaryPath ? { binaryPath } : {}),
+      ...(forceRefresh ? { forceRefresh: true } : {}),
+    });
+    if (!isCurrent()) return;
+    state.claudeStatus = status;
+    renderClaudeCodeStatusBox();
+  } catch (err) {
+    if (!isCurrent()) return;
+    dom.claudeStatusTitle.textContent = "检测失败";
+    dom.claudeStatusDetail.textContent = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function syncMediaSettingsCardFromState(): void {
+  populateTtsVoiceSelects();
+  const media = state.aiSettings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
+  dom.selMediaImageProvider.value = media.imageProvider ?? "auto";
+  dom.inpMediaGeminiImageModel.value =
+    media.geminiImageModel ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiImageModel;
+  dom.inpMediaGeminiTtsModel.value =
+    media.geminiTtsModel ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel;
+  dom.selMediaGeminiTtsVoice.value =
+    media.geminiTtsVoice ?? DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice;
+  renderMediaCapabilitiesUi();
+}
+
+function readMediaSettingsFromUi(): MediaGenerationSettings {
+  const rawProvider = dom.selMediaImageProvider.value;
+  const imageProvider: MediaGenerationSettings["imageProvider"] =
+    rawProvider === "gemini" || rawProvider === "codex" ? rawProvider : "auto";
+  return {
+    imageProvider,
+    geminiImageModel:
+      dom.inpMediaGeminiImageModel.value.trim() || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiImageModel,
+    geminiTtsModel:
+      dom.inpMediaGeminiTtsModel.value.trim() || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel,
+    geminiTtsVoice:
+      dom.selMediaGeminiTtsVoice.value.trim() || DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice,
+  };
+}
+
+async function openAiSettingsModal(
+  preferredTab?: SettingsModalTab,
+  preferredByokPreset?: ByokPresetId,
+): Promise<void> {
   await refreshAiConfiguration();
   dom.selByokPreset.innerHTML = "";
   for (const p of state.byokPresets) {
@@ -5448,16 +7245,32 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
     opt.textContent = p.displayName;
     dom.selByokPreset.appendChild(opt);
   }
-  dom.selByokPreset.value = state.aiSettings.byok.presetId;
-  dom.inpByokModel.value = state.aiSettings.byok.modelId;
-  dom.inpByokBaseUrl.value = state.aiSettings.byok.baseUrl ?? "";
-  dom.selByokProtocol.value = state.aiSettings.byok.apiProtocol ?? "";
-  dom.selByokThinking.value = state.aiSettings.byok.thinkingLevel ?? "";
+
+  // Seed working profile drafts from all saved per-provider profiles without losing any provider!
+  state.byokProfileDrafts = {};
+  if (state.aiSettings.byok.providerProfiles) {
+    for (const [k, v] of Object.entries(state.aiSettings.byok.providerProfiles)) {
+      state.byokProfileDrafts[k] = { ...v };
+    }
+  }
+  state.byokProfileDrafts[state.aiSettings.byok.presetId] = {
+    ...state.byokProfileDrafts[state.aiSettings.byok.presetId],
+    modelId: state.aiSettings.byok.modelId,
+    ...(state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
+    ...(state.aiSettings.byok.apiProtocol ? { apiProtocol: state.aiSettings.byok.apiProtocol } : {}),
+    ...(state.aiSettings.byok.thinkingLevel ? { thinkingLevel: state.aiSettings.byok.thinkingLevel } : {}),
+  };
+
+  const targetPreset: ByokPresetId =
+    preferredByokPreset && state.byokPresets.some((p) => p.id === preferredByokPreset)
+      ? preferredByokPreset
+      : state.aiSettings.byok.presetId;
+  dom.selByokPreset.value = targetPreset;
   dom.inpByokSecret.value = "";
   dom.byokTestStatus.textContent = "";
   state.byokModelSearch = "";
   dom.inpByokModelSearch.value = "";
-  renderByokPresetFields(state.aiSettings.byok.presetId, true);
+  renderByokPresetFields(targetPreset, false);
 
   dom.chkCodexEnabled.checked = state.aiSettings.codex.enabled;
   dom.chkCodexImage.checked = state.aiSettings.codex.imageGenerationEnabled;
@@ -5473,13 +7286,26 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   dom.selCodexNetwork.value = projectPermissions?.shellNetworkMode ?? "disabled";
   dom.selCodexNetwork.disabled = projectId === null;
 
+  const cc: NonNullable<AiSettings["claudeCode"]> =
+    state.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
+  dom.chkClaudeEnabled.checked = Boolean(cc.enabled);
+  dom.selClaudePermission.value = cc.permissionMode ?? "acceptEdits";
+  dom.inpClaudeBinary.value = cc.binaryPath ?? "";
+  state.claudeEffortDraft = cc.effort ?? "";
+  state.claudeModelEdited = false;
+  renderClaudeCodeStatusBox(cc.modelId ?? "");
+
+  syncMediaSettingsCardFromState();
+
   const defaultTab: SettingsModalTab =
     state.aiSettings.activeEngine === "pi-byok" &&
     state.configuredProviders.includes(state.aiSettings.byok.providerId)
       ? "pi-byok"
-      : state.aiSettings.codex.enabled
-        ? "codex-cli"
-        : state.aiSettings.activeEngine;
+      : state.aiSettings.activeEngine === "claude-code" && state.aiSettings.claudeCode?.enabled
+        ? "claude-code"
+        : state.aiSettings.codex.enabled
+          ? "codex-cli"
+          : state.aiSettings.activeEngine;
   dom.aiSettingsModal.classList.add("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "false");
   setAiModalTab(preferredTab ?? defaultTab);
@@ -5489,10 +7315,12 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   });
   updateSettingsNavBadges();
   void probeCodexSettings();
+  void probeClaudeCodeSettings();
 }
 
 function closeAiSettingsModal(): void {
   state.codexProbeSequence++;
+  state.claudeProbeSequence++;
   state.aiModalProjectId = null;
   dom.aiSettingsModal.classList.remove("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "true");
@@ -5500,12 +7328,19 @@ function closeAiSettingsModal(): void {
 }
 
 async function handleComposerSubmit(): Promise<void> {
-  const raw = dom.composerInput.value.trim();
-  if (!raw) return;
+  const rawInput = dom.composerInput.value.trim();
+  const attachments = [...state.composerAttachments];
+  if (!rawInput && attachments.length === 0) return;
+  const raw = rawInput || "请参考我附上的参考图片来调整当前游戏。";
   dom.composerInput.value = "";
+  state.composerAttachments = [];
+  renderComposerAttachments();
+
   const selectedObj = state.selectedObject;
   const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
-  addNote("user", `${ctxPrefix}${raw}`);
+  addNote("user", `${ctxPrefix}${raw}`, {
+    ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
+  });
 
   if (!state.snapshot) {
     addNote("agent", "请先点击「立即开玩（免 Key）」或打开一个本地项目。");
@@ -5517,7 +7352,7 @@ async function handleComposerSubmit(): Promise<void> {
     return;
   }
 
-  // If a real AI engine (Codex CLI or BYOK API Key) is configured, run a full verified AI turn!
+  // If a real AI engine (BYOK API Key, Codex CLI, or Claude Code CLI) is configured, run a full verified AI turn!
   if (isAiReady()) {
     const selectedRef: StableObjectRef | undefined = selectedObj
       ? {
@@ -5537,10 +7372,14 @@ async function handleComposerSubmit(): Promise<void> {
               : "prop",
         }
       : undefined;
+    const turnOpts = {
+      ...(selectedRef ? { selectedObject: selectedRef } : {}),
+      ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
+    };
     if (state.composerMode === "plan") {
-      await runAiPlanTurn(raw, selectedRef ? { selectedObject: selectedRef } : undefined);
+      await runAiPlanTurn(raw, turnOpts);
     } else {
-      await runAiAgentTurn(raw, selectedRef ? { selectedObject: selectedRef } : undefined);
+      await runAiAgentTurn(raw, turnOpts);
     }
     return;
   }
@@ -5566,11 +7405,11 @@ async function handleComposerSubmit(): Promise<void> {
   addNote(
     "agent",
     isBlankUninitializedProject(state.snapshot)
-      ? "当前空白项目尚未连接 AI 引擎：请先 1 键连接本机 Codex（免 Key）或填入自有 API Key，再让我从零生成游戏；也可以切到「代码」标签直接编写。"
-      : "尚未连接 AI 引擎：你可以直接拖动下方滑条微调手感，或 1 键连接本机 Codex（免 Key，支持改代码和自动生图）/ 填入自有 API Key。",
+      ? "当前空白项目尚未连接 AI 引擎：请先连接 API Key、本机 Codex 或 Claude Code CLI，再让我从零生成游戏；也可以切到「代码」标签直接编写。"
+      : "尚未连接 AI 引擎：你可以直接拖动下方滑条微调手感，或一键连接本机 Codex / Claude Code CLI / 自有 API Key。",
     {
-      actionLabel: "连接本机 Codex / API Key",
-      onAction: () => void openAiSettingsModal("codex-cli"),
+      actionLabel: "连接 AI 引擎",
+      onAction: () => void openAiSettingsModal(),
     },
   );
 }
@@ -5592,7 +7431,7 @@ function wireEvents(): void {
   dom.btnRailAiSettings.addEventListener("click", () => void openAiSettingsModal());
   dom.btnComposerAi.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    if (!isAiReady()) {
+    if (!hasAnySwitcherCandidate()) {
       void openAiSettingsModal();
       return;
     }
@@ -5601,7 +7440,7 @@ function wireEvents(): void {
   });
   dom.btnSwitcherOpenSettings.addEventListener("click", () => {
     closeModelSwitcher();
-    void openAiSettingsModal(state.aiSettings.activeEngine === "pi-byok" ? "pi-byok" : "codex-cli");
+    void openAiSettingsModal(state.aiSettings.activeEngine);
   });
   dom.btnSwitcherRefresh.addEventListener("click", () => {
     for (const preset of state.byokPresets) {
@@ -5616,7 +7455,66 @@ function wireEvents(): void {
         updateAiFooterChrome();
       }).catch(() => {});
     }
-    showToast("正在刷新在线模型列表…");
+    if (typeof desktop.probeClaudeCodeStatus === "function") {
+      void desktop.probeClaudeCodeStatus({ forceRefresh: true }).then((st) => {
+        state.claudeStatus = st;
+        if (state.modelSwitcherOpen) renderModelSwitcherList();
+        updateAiFooterChrome();
+      }).catch(() => {});
+    }
+    showToast("正在刷新在线与本机模型列表…");
+  });
+
+  // One-Click Context Compact & New Chat Session
+  dom.btnChatCompact.addEventListener("click", () => void handleCompactChatSession());
+  dom.btnChatNew.addEventListener("click", () => void handleResetChatSession());
+
+  // Composer Reference Image Paste / Drag-and-Drop / Attach
+  dom.btnComposerAttach.addEventListener("click", () => {
+    dom.inpComposerFile.value = "";
+    dom.inpComposerFile.click();
+  });
+  dom.inpComposerFile.addEventListener("change", () => {
+    const files = dom.inpComposerFile.files ? Array.from(dom.inpComposerFile.files) : [];
+    if (files.length > 0) {
+      void addComposerImageFiles(files);
+    }
+    dom.inpComposerFile.value = "";
+  });
+  dom.composerBox.addEventListener("paste", (ev) => {
+    const items = ev.clipboardData?.items;
+    if (!items) return;
+    const imageFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      ev.preventDefault();
+      void addComposerImageFiles(imageFiles);
+    }
+  });
+  dom.composerBox.addEventListener("dragover", (ev) => {
+    if (ev.dataTransfer?.types && Array.from(ev.dataTransfer.types).includes("Files")) {
+      ev.preventDefault();
+      dom.composerBox.classList.add("drag-over");
+    }
+  });
+  dom.composerBox.addEventListener("dragleave", (ev) => {
+    if (!dom.composerBox.contains(ev.relatedTarget as Node | null)) {
+      dom.composerBox.classList.remove("drag-over");
+    }
+  });
+  dom.composerBox.addEventListener("drop", (ev) => {
+    dom.composerBox.classList.remove("drag-over");
+    const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+    const images = files.filter((f) => f.type.startsWith("image/"));
+    if (images.length > 0) {
+      ev.preventDefault();
+      void addComposerImageFiles(images);
+    }
   });
   dom.inpSwitcherSearch.addEventListener("input", () => {
     state.modelSwitcherSearch = dom.inpSwitcherSearch.value;
@@ -5801,8 +7699,21 @@ function wireEvents(): void {
 
   // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
   window.addEventListener("beforeunload", () => stopGodotInstallPolling());
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && state.stageFullscreen) {
+      setStageFullscreen(false);
+    }
+  });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (state.stageFullscreen) {
+        setStageFullscreen(false);
+        return;
+      }
+      if (dom.lanPreviewModal.classList.contains("open")) {
+        closeLanPreviewModal();
+        return;
+      }
       if (dom.newProjectModal.classList.contains("open")) {
         closeNewProjectModal();
         return;
@@ -5822,7 +7733,11 @@ function wireEvents(): void {
     }
     const target = ev.target as HTMLElement | null;
     const isEditable =
-      target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable ||
+        Boolean(target.closest(".cm-editor")));
     if (isEditable) return;
     if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key.toLowerCase() === "z") {
       const snap = state.snapshot;
@@ -5936,6 +7851,7 @@ function wireEvents(): void {
       state.byokModelsByPreset.delete(dom.selByokPreset.value as ByokPresetId);
       renderByokPresetFields(dom.selByokPreset.value as ByokPresetId, true);
       void loadByokModelsForPreset(dom.selByokPreset.value as ByokPresetId, { forceRefresh: true });
+      await refreshMediaCapabilities();
       updateAiFooterChrome();
       showToast(`已清除 ${providerId} API Key`);
     } catch (err) {
@@ -5976,6 +7892,15 @@ function wireEvents(): void {
   });
   dom.selCodexModel.addEventListener("change", () => { state.codexModelEdited = true; });
   dom.btnCodexRecheck.addEventListener("click", () => void probeCodexSettings(true));
+  dom.selClaudeModel.addEventListener("change", () => { state.claudeModelEdited = true; });
+  dom.btnClaudeRecheck.addEventListener("click", () => void probeClaudeCodeSettings(true));
+  for (const pill of dom.claudeEffortPills.querySelectorAll<HTMLButtonElement>("[data-claude-effort]")) {
+    pill.addEventListener("click", () => {
+      const val = (pill.dataset.claudeEffort ?? "") as "" | ClaudeCodeEffort;
+      state.claudeEffortDraft = val;
+      renderClaudeEffortPills();
+    });
+  }
   dom.btnAiSaveApply.addEventListener("click", async () => {
     if (state.aiModalTab === "godot-4") {
       try {
@@ -5988,6 +7913,7 @@ function wireEvents(): void {
       }
       return;
     }
+    snapshotCurrentByokProfileDraft();
     const presetId = dom.selByokPreset.value as ByokPresetId;
     const preset = state.byokPresets.find((p) => p.id === presetId);
     const providerId = preset?.providerId ?? presetId;
@@ -6005,46 +7931,83 @@ function wireEvents(): void {
       showToast(`保存 Key 失败：${err instanceof Error ? err.message : String(err)}`);
       return;
     }
+
+    const mergedProfiles: Record<string, ByokProviderProfile> = {
+      ...(state.aiSettings.byok.providerProfiles ?? {}),
+      ...state.byokProfileDrafts,
+    };
+    const chosenModelId = dom.inpByokModel.value.trim() || preset?.defaultModelId || "gpt-4.1";
+    const chosenBaseUrl = isCustom && dom.inpByokBaseUrl.value.trim() ? dom.inpByokBaseUrl.value.trim() : undefined;
+    const chosenProtocol =
+      isCustom && dom.selByokProtocol.value
+        ? (dom.selByokProtocol.value as ByokApiProtocol)
+        : preset?.defaultApiProtocol;
+    const chosenThinking = dom.selByokThinking.value
+      ? (dom.selByokThinking.value as ByokThinkingLevel)
+      : undefined;
+
+    mergedProfiles[presetId] = {
+      modelId: chosenModelId,
+      ...(chosenBaseUrl ? { baseUrl: chosenBaseUrl } : {}),
+      ...(chosenProtocol ? { apiProtocol: chosenProtocol } : {}),
+      ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}),
+    };
+
+    const existingProjectPerms = { ...(state.aiSettings.codex.projectPermissions ?? {}) };
+    if (state.aiModalProjectId) {
+      existingProjectPerms[state.aiModalProjectId] = {
+        shellNetworkMode: dom.selCodexNetwork.value === "project-allowed" ? "project-allowed" : "disabled",
+        allowedMcpServers: [...dom.codexMcpList.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')]
+          .map((el) => el.value),
+      };
+    }
+
+    const claudePermRaw = dom.selClaudePermission.value;
+    const claudePermissionMode: ClaudeCodePermissionMode =
+      claudePermRaw === "default" || claudePermRaw === "bypassPermissions"
+        ? claudePermRaw
+        : "acceptEdits";
+
     const nextSettings: AiSettings = {
       activeEngine: state.aiModalTab,
       byok: {
         presetId,
         providerId,
-        modelId: dom.inpByokModel.value.trim() || preset?.defaultModelId || "gpt-4.1",
-        ...(isCustom && dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
-        ...(isCustom && dom.selByokProtocol.value
-          ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol }
-          : preset?.defaultApiProtocol
-            ? { apiProtocol: preset.defaultApiProtocol }
-            : {}),
-        ...(dom.selByokThinking.value
-          ? { thinkingLevel: dom.selByokThinking.value as ByokThinkingLevel }
-          : {}),
+        modelId: chosenModelId,
+        ...(chosenBaseUrl ? { baseUrl: chosenBaseUrl } : {}),
+        ...(chosenProtocol ? { apiProtocol: chosenProtocol } : {}),
+        ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}),
+        providerProfiles: mergedProfiles,
       },
       codex: {
         enabled: state.aiModalTab === "codex-cli" ? true : dom.chkCodexEnabled.checked,
         imageGenerationEnabled: dom.chkCodexImage.checked,
         webSearchMode: (dom.selCodexWebSearch.value as "cached" | "live" | "disabled") || "cached",
-        projectPermissions: state.aiModalProjectId ? {
-          [state.aiModalProjectId]: {
-            shellNetworkMode: dom.selCodexNetwork.value === "project-allowed" ? "project-allowed" : "disabled",
-            allowedMcpServers: [...dom.codexMcpList.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')]
-              .map((el) => el.value),
-          },
-        } : {},
+        projectPermissions: existingProjectPerms,
         ...(dom.inpCodexBinary.value.trim() ? { binaryPath: dom.inpCodexBinary.value.trim() } : {}),
         ...(dom.selCodexModel.value ? { modelId: dom.selCodexModel.value } : {}),
         ...(dom.selCodexEffort.value ? { reasoningEffort: dom.selCodexEffort.value } : {}),
       },
+      claudeCode: {
+        enabled: state.aiModalTab === "claude-code" ? true : dom.chkClaudeEnabled.checked,
+        permissionMode: claudePermissionMode,
+        ...(dom.inpClaudeBinary.value.trim() ? { binaryPath: dom.inpClaudeBinary.value.trim() } : {}),
+        ...(dom.selClaudeModel.value ? { modelId: dom.selClaudeModel.value } : {}),
+        ...(state.claudeEffortDraft ? { effort: state.claudeEffortDraft } : {}),
+      },
+      media: readMediaSettingsFromUi(),
     };
     try {
       state.aiSettings = await desktop.saveAiSettings(nextSettings);
+      await refreshMediaCapabilities();
       updateAiFooterChrome();
       closeAiSettingsModal();
       showToast(
         state.aiSettings.activeEngine === "codex-cli"
           ? `已切换至本机 Codex（${state.aiSettings.codex.modelId ?? "默认模型"}）`
-          : `已切换至 ${preset?.displayName ?? providerId}（${state.aiSettings.byok.modelId}）`,
+          : state.aiSettings.activeEngine === "claude-code"
+            ? `已切换至本机 Claude Code（${state.aiSettings.claudeCode?.modelId ?? "默认模型"}）`
+            : `已切换至 ${preset?.displayName ?? providerId}（${state.aiSettings.byok.modelId}）`,
       );
     } catch (err) {
       showToast(`保存 AI 设置失败：${err instanceof Error ? err.message : String(err)}`);
@@ -6114,11 +8077,101 @@ function wireEvents(): void {
     state.diagnosticsOpen = !state.diagnosticsOpen;
     renderDiagnosticsDrawer();
   });
+
+  // Fullscreen Playtest
+  dom.btnStageFullscreen.addEventListener("click", () => {
+    setStageFullscreen(!state.stageFullscreen);
+  });
+  dom.btnExitFullscreen.addEventListener("click", () => {
+    setStageFullscreen(false);
+  });
+
+  // LAN QR Code Mobile Playtest Modal
+  dom.btnLanPreview.addEventListener("click", () => void openLanPreviewModal());
+  dom.btnCloseLanModal.addEventListener("click", () => closeLanPreviewModal());
+  dom.btnLanCloseKeep.addEventListener("click", () => closeLanPreviewModal());
+  dom.lanPreviewModal.addEventListener("click", (e) => {
+    if (e.target === dom.lanPreviewModal) closeLanPreviewModal();
+  });
+  dom.btnLanStop.addEventListener("click", () => void stopLanPreviewSession());
+  dom.lanUrlSelect.addEventListener("change", () => {
+    const pickedUrl = dom.lanUrlSelect.value;
+    dom.lanUrlInput.value = pickedUrl;
+    const isPrimary = !state.lanPreview || pickedUrl === state.lanPreview.url;
+    dom.lanAltIpHint.classList.toggle("hidden", isPrimary);
+    if (!isPrimary) {
+      dom.lanAltIpHint.textContent = "已切换备选局域网地址：上方二维码对应主推荐 IP，可点右侧「复制链接」发送到手机打开。";
+    }
+  });
+  dom.btnLanCopyUrl.addEventListener("click", async () => {
+    const text = dom.lanUrlInput.value.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("已复制局域网试玩链接");
+    } catch {
+      dom.lanUrlInput.select();
+      showToast("请按 Cmd/Ctrl+C 复制链接");
+    }
+  });
+
+  // Live Runtime Console / JS Error Drawer
+  dom.btnConsoleToggle.addEventListener("click", () => {
+    state.consoleOpen = !state.consoleOpen;
+    renderStageConsoleDrawer();
+  });
+  for (const pill of dom.consoleFilterPills.querySelectorAll<HTMLButtonElement>("[data-console-filter]")) {
+    pill.addEventListener("click", () => {
+      const f = pill.dataset.consoleFilter as "all" | "error" | "warn" | "log" | undefined;
+      if (!f) return;
+      state.consoleFilter = f;
+      renderStageConsoleDrawer();
+    });
+  }
+  dom.btnConsoleClear.addEventListener("click", () => {
+    stage.clearConsoleEntries();
+    renderStageConsoleDrawer();
+  });
+  dom.btnConsoleCopy.addEventListener("click", async () => {
+    const entries = stage.getConsoleEntries();
+    if (entries.length === 0) {
+      showToast("控制台当前没有可复制的日志");
+      return;
+    }
+    const text = entries
+      .map((e) => `[${e.timestamp}] [${e.level.toUpperCase()}] ${e.message}${e.stack ? `\n${e.stack}` : ""}`)
+      .join("\n\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`已复制 ${entries.length} 条控制台日志`);
+    } catch {
+      showToast("复制失败，请检查系统剪贴板权限");
+    }
+  });
+  dom.btnConsoleSendAi.addEventListener("click", () => void handleSendConsoleErrorsToAi());
+
+  // Assets Media Capabilities & Gemini TTS Studio
+  dom.assetsImgCapBadge.addEventListener("click", () => {
+    const goGemini = state.mediaCaps?.activeImageProvider !== "codex";
+    void openAiSettingsModal(goGemini ? "pi-byok" : "codex-cli", goGemini ? "google" : undefined);
+  });
+  dom.btnTtsOpenGeminiSettings.addEventListener("click", () => {
+    void openAiSettingsModal("pi-byok", "google");
+  });
+  dom.ttsVoiceSelect.addEventListener("change", () => {
+    dom.ttsVoiceSelect.dataset.userPicked = "1";
+  });
+  dom.btnTtsPreview.addEventListener("click", () => void handleGenerateTts(false));
+  dom.btnTtsAdopt.addEventListener("click", () => void handleGenerateTts(true));
+
   dom.btnRefreshMediaAssets.addEventListener("click", () => {
     resetWorkspaceMedia();
     void refreshWorkspaceMediaSection();
   });
   dom.btnCodeRefresh.addEventListener("click", () => void refreshCodeExplorer());
+  dom.btnCodeFind.addEventListener("click", () => {
+    codeEditor?.openSearch();
+  });
   dom.btnCodeRevert.addEventListener("click", () => {
     const selected = state.codeSelectedPath;
     if (!selected || dom.btnCodeRevert.disabled) return;
@@ -6127,28 +8180,6 @@ function wireEvents(): void {
     updateCodeEditorChrome();
   });
   dom.btnCodeSave.addEventListener("click", () => void handleSaveManualCodeEdit());
-  dom.codeEditorArea.addEventListener("input", () => {
-    const draft = selectedCodeDraft();
-    if (!draft || dom.codeEditorArea.disabled) return;
-    draft.content = dom.codeEditorArea.value;
-    updateCodeEditorChrome();
-  });
-  dom.codeEditorArea.addEventListener("keydown", (ev) => {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
-      ev.preventDefault();
-      void handleSaveManualCodeEdit();
-      return;
-    }
-    if (ev.key === "Tab") {
-      ev.preventDefault();
-      const elArea = dom.codeEditorArea;
-      const start = elArea.selectionStart;
-      const end = elArea.selectionEnd;
-      elArea.value = `${elArea.value.slice(0, start)}  ${elArea.value.slice(end)}`;
-      elArea.selectionStart = elArea.selectionEnd = start + 2;
-      elArea.dispatchEvent(new Event("input"));
-    }
-  });
 
   dom.btnCancelTurn.addEventListener("click", () => {
     state.activeTurnCancelledLocally = true;
@@ -6212,75 +8243,308 @@ function wireEvents(): void {
     updateStatusChrome();
     renderTuningPanel();
   });
+  stage.onConsoleEntry(() => {
+    renderStageConsoleDrawer();
+  });
+  stage.onConsoleReset(() => {
+    renderStageConsoleDrawer();
+  });
+
+  const localizeToolLabel = (toolName: string): string => {
+    switch (toolName) {
+      case "pressmake_generate_image":
+      case "generate_image":
+        return "AI 生成图片";
+      case "pressmake_generate_tts":
+        return "AI 生成配音";
+      case "pressmake_playtest_candidate":
+        return "候选试玩自检";
+      case "pressmake_image_process":
+        return "处理精灵贴图";
+      case "pressmake_generate_audio":
+        return "合成程序化音效";
+      case "pressmake_submit_plan":
+        return "整理执行方案";
+      case "pressmake_ask_questionnaire":
+        return "生成澄清问卷";
+      case "write_file":
+        return "写入文件";
+      case "edit_file":
+        return "修改代码";
+      case "read_file":
+        return "读取文件";
+      case "list_files":
+        return "扫描目录";
+      default:
+        return toolName.includes("tuning") ? "微调手感参数" : `执行 ${toolName}`;
+    }
+  };
 
   desktop.onStudioEvent((seqEv) => {
     const ev = seqEv.event;
     const type = String(ev.type ?? "");
-    const phaseMap: Record<string, string> = {
-      turn_started: "准备更新",
-      build_started: "打包游戏",
-      playtest_started: "自动试玩检查",
-      turn_committed: "保存版本",
-      turn_sync_pending: "同步工作区",
-    };
-    if (type in phaseMap) {
-      state.activeTurnPhase = phaseMap[type]!;
-      if (state.isMutatingTurn) state.liveStreamSteps.push(phaseMap[type]!);
+    const now = Date.now();
+
+    if (type === "turn_started") {
+      state.activeTurnPhase = "准备更新";
+      if (state.isMutatingTurn) {
+        state.liveStreamSteps.push("准备更新");
+      }
       updateStatusChrome();
       if (state.isMutatingTurn) renderStream();
       return;
     }
+
+    if (type === "build_started") {
+      state.activeTurnPhase = "打包游戏";
+      if (state.isMutatingTurn) {
+        finalizeRunningTimelineSteps("done");
+        state.liveStreamSteps.push("打包游戏");
+        state.liveTimeline.push({
+          id: `build-${now}-${state.liveTimeline.length}`,
+          kind: "build",
+          label: "构建与打包游戏",
+          status: "running",
+          startedAtMs: now,
+        });
+      }
+      updateStatusChrome();
+      if (state.isMutatingTurn) renderStream();
+      return;
+    }
+
+    if (type === "build_finished" && state.isMutatingTurn) {
+      const ok = Boolean(ev.ok);
+      const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+      const digest = typeof ev.artifactDigestLabel === "string" ? ev.artifactDigestLabel : undefined;
+      const runningBuild = [...state.liveTimeline]
+        .reverse()
+        .find((s) => s.kind === "build" && s.status === "running");
+      if (runningBuild) {
+        runningBuild.status = ok ? "done" : "error";
+        if (durationMs !== undefined) runningBuild.durationMs = durationMs;
+        runningBuild.summary = ok ? (digest ? `构建通过 · ${digest}` : "构建通过") : "构建编译失败";
+      } else {
+        state.liveTimeline.push({
+          id: `build-fin-${now}`,
+          kind: "build",
+          label: "构建与打包游戏",
+          status: ok ? "done" : "error",
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          summary: ok ? "构建通过" : "构建编译失败",
+          startedAtMs: now,
+        });
+      }
+      renderStream();
+      return;
+    }
+
+    if (type === "playtest_started") {
+      state.activeTurnPhase = "自动试玩检查";
+      if (state.isMutatingTurn) {
+        finalizeRunningTimelineSteps("done");
+        state.liveStreamSteps.push("自动试玩检查");
+        state.liveTimeline.push({
+          id: `playtest-${now}-${state.liveTimeline.length}`,
+          kind: "playtest",
+          label: "双视口自动试玩验收",
+          status: "running",
+          startedAtMs: now,
+        });
+      }
+      updateStatusChrome();
+      if (state.isMutatingTurn) renderStream();
+      return;
+    }
+
+    if (type === "playtest_finished" && state.isMutatingTurn) {
+      const promotable = Boolean(ev.promotable);
+      const passedCount = Number(ev.passedCount ?? 0);
+      const totalCount = Number(ev.totalCount ?? 0);
+      const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+      const runningPt = [...state.liveTimeline]
+        .reverse()
+        .find((s) => s.kind === "playtest" && s.status === "running");
+      const summary = `断言 ${passedCount}/${totalCount}${promotable ? " 全部通过" : " 未通过"}`;
+      if (runningPt) {
+        runningPt.status = promotable ? "done" : "error";
+        if (durationMs !== undefined) runningPt.durationMs = durationMs;
+        runningPt.summary = summary;
+      } else {
+        state.liveTimeline.push({
+          id: `playtest-fin-${now}`,
+          kind: "playtest",
+          label: "双视口自动试玩验收",
+          status: promotable ? "done" : "error",
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          summary,
+          startedAtMs: now,
+        });
+      }
+      renderStream();
+      return;
+    }
+
+    if (type === "turn_committed" || type === "turn_sync_pending") {
+      const label = type === "turn_committed" ? "保存版本" : "同步工作区";
+      state.activeTurnPhase = label;
+      if (state.isMutatingTurn) {
+        finalizeRunningTimelineSteps("done");
+        state.liveStreamSteps.push(label);
+        state.liveTimeline.push({
+          id: `phase-${now}-${state.liveTimeline.length}`,
+          kind: "phase",
+          label,
+          status: "done",
+          startedAtMs: now,
+        });
+      }
+      updateStatusChrome();
+      if (state.isMutatingTurn) renderStream();
+      return;
+    }
+
     if (type === "assistant_delta" && typeof ev.text === "string" && state.isMutatingTurn) {
       state.liveStreamText += ev.text;
       renderStream();
       return;
     }
+
     if (type === "thinking_pulse" && typeof ev.thinkingChars === "number" && state.isMutatingTurn) {
       state.liveThinkingChars = ev.thinkingChars;
-      renderStream();
-      return;
-    }
-    if (type === "tool_started" && typeof ev.toolName === "string" && state.isMutatingTurn) {
-      const target = typeof ev.target === "string" && ev.target.trim() ? ` ${ev.target.trim()}` : "";
-      const friendly =
-        ev.toolName === "generate_image"
-          ? "正在生成贴图"
-          : ev.toolName === "pressmake_playtest_candidate"
-            ? "正在候选试玩截图自检"
-            : ev.toolName === "pressmake_image_process"
-              ? `正在处理精灵贴图${target}`
-              : ev.toolName === "pressmake_generate_audio"
-                ? `正在合成游戏音效${target}`
-                : ev.toolName === "pressmake_submit_plan"
-                  ? "正在整理执行方案"
-                  : ev.toolName === "pressmake_ask_questionnaire"
-                    ? "正在生成澄清短问卷"
-                    : ev.toolName === "write_file"
-                      ? `正在写入${target || "文件"}`
-                      : ev.toolName === "edit_file"
-                        ? `正在修改${target || "文件"}`
-                        : ev.toolName === "read_file"
-                          ? `正在读取${target || "文件"}`
-                          : ev.toolName === "list_files"
-                            ? "正在扫描项目文件"
-                            : ev.toolName.includes("tuning")
-                              ? "正在微调参数"
-                              : `正在执行 ${ev.toolName}${target}`;
-      if (state.liveStreamSteps[state.liveStreamSteps.length - 1] !== friendly) {
-        state.liveStreamSteps.push(friendly);
+      const snippet = typeof ev.thinkingSnippet === "string" ? ev.thinkingSnippet.trim() : "";
+      const activeThinking = [...state.liveTimeline]
+        .reverse()
+        .find((s) => s.kind === "thinking" && s.status === "running");
+      const thinkLabel = `深度思考（已推演 ${formatCompactTokens(ev.thinkingChars)} 字）`;
+      if (activeThinking) {
+        activeThinking.label = thinkLabel;
+        if (snippet) activeThinking.snippet = snippet;
+      } else {
+        state.liveTimeline.push({
+          id: `think-${now}-${state.liveTimeline.length}`,
+          kind: "thinking",
+          label: thinkLabel,
+          ...(snippet ? { snippet } : {}),
+          status: "running",
+          startedAtMs: now,
+        });
       }
       renderStream();
       return;
     }
-    if ((type === "plan_proposed" || type === "questionnaire_requested") && state.isMutatingTurn) {
-      state.liveStreamSteps.push(type === "plan_proposed" ? "已生成执行方案" : "已生成澄清问题");
+
+    if (type === "tool_started" && typeof ev.toolName === "string" && state.isMutatingTurn) {
+      // Complete any running thinking/initial-phase step when a tool begins
+      for (const s of state.liveTimeline) {
+        if ((s.kind === "thinking" || s.kind === "phase") && s.status === "running") {
+          s.status = "done";
+          s.durationMs = Math.max(0, now - s.startedAtMs);
+        }
+      }
+      const target = typeof ev.target === "string" && ev.target.trim() ? ev.target.trim() : undefined;
+      const callId = typeof ev.callId === "string" && ev.callId.trim() ? ev.callId.trim() : undefined;
+      const label = localizeToolLabel(ev.toolName);
+      const stepText = target ? `${label} ${target}` : label;
+      if (state.liveStreamSteps[state.liveStreamSteps.length - 1] !== stepText) {
+        state.liveStreamSteps.push(stepText);
+      }
+      state.liveTimeline.push({
+        id: callId ? `tool-${callId}` : `tool-${now}-${state.liveTimeline.length}`,
+        kind: "tool",
+        label,
+        ...(target ? { target } : {}),
+        ...(callId ? { callId } : {}),
+        status: "running",
+        startedAtMs: now,
+      });
       renderStream();
       return;
     }
+
+    if (type === "tool_finished" && typeof ev.toolName === "string" && state.isMutatingTurn) {
+      const ok = Boolean(ev.ok);
+      const callId = typeof ev.callId === "string" && ev.callId.trim() ? ev.callId.trim() : undefined;
+      const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+      const summary =
+        typeof ev.summary === "string" && ev.summary.trim()
+          ? ev.summary.trim()
+          : typeof ev.errorMessage === "string" && ev.errorMessage.trim()
+            ? ev.errorMessage.trim()
+            : undefined;
+      const matched =
+        (callId ? [...state.liveTimeline].reverse().find((s) => s.callId === callId) : undefined) ??
+        [...state.liveTimeline]
+          .reverse()
+          .find((s) => s.kind === "tool" && s.status === "running");
+      if (matched) {
+        matched.status = ok ? "done" : "error";
+        if (durationMs !== undefined) matched.durationMs = durationMs;
+        else matched.durationMs = Math.max(0, now - matched.startedAtMs);
+        if (summary) matched.summary = summary;
+      } else {
+        state.liveTimeline.push({
+          id: callId ? `tool-${callId}` : `tool-fin-${now}-${state.liveTimeline.length}`,
+          kind: "tool",
+          label: localizeToolLabel(ev.toolName),
+          ...(callId ? { callId } : {}),
+          status: ok ? "done" : "error",
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(summary ? { summary } : {}),
+          startedAtMs: now,
+        });
+      }
+      renderStream();
+      return;
+    }
+
+    if (type === "asset_generated" && state.isMutatingTurn) {
+      const mediaType = typeof ev.mediaType === "string" ? ev.mediaType : "";
+      const filename = typeof ev.filename === "string" ? ev.filename : undefined;
+      const source = typeof ev.source === "string" ? ev.source : undefined;
+      const isAudio = mediaType.startsWith("audio/");
+      state.liveTimeline.push({
+        id: `asset-${now}-${state.liveTimeline.length}`,
+        kind: "asset",
+        label: isAudio ? "已生成音频素材" : "已生成图像素材",
+        ...(filename ? { target: filename } : {}),
+        ...(source ? { summary: `来源：${source}` } : {}),
+        status: "done",
+        startedAtMs: now,
+      });
+      renderStream();
+      return;
+    }
+
+    if ((type === "plan_proposed" || type === "questionnaire_requested") && state.isMutatingTurn) {
+      const label = type === "plan_proposed" ? "已生成执行方案" : "已生成澄清问题";
+      finalizeRunningTimelineSteps("done");
+      state.liveStreamSteps.push(label);
+      state.liveTimeline.push({
+        id: `plan-${now}-${state.liveTimeline.length}`,
+        kind: "phase",
+        label,
+        status: "done",
+        startedAtMs: now,
+      });
+      renderStream();
+      return;
+    }
+
     if (type === "ai_repair_started" && state.isMutatingTurn) {
       const round = Number(ev.repairAttempt ?? 1);
+      const reason = typeof ev.reason === "string" ? ev.reason : undefined;
       state.activeTurnPhase = `自动修复（第 ${round} 次）`;
+      finalizeRunningTimelineSteps("done");
       state.liveStreamSteps.push(`检测到问题，自动修复第 ${round} 次`);
+      state.liveTimeline.push({
+        id: `repair-${now}-${round}`,
+        kind: "repair",
+        label: `自动定向修复（第 ${round} 轮）`,
+        ...(reason ? { summary: reason } : {}),
+        status: "running",
+        startedAtMs: now,
+      });
       updateStatusChrome();
       renderStream();
     }
@@ -6296,6 +8560,7 @@ function exposeTestHook(): void {
         platform: dom.appWindow.getAttribute("data-platform"),
         activeTab: state.activeTab,
         mobileAspect: state.mobileAspect,
+        stageFullscreen: state.stageFullscreen,
         iframeCount: document.querySelectorAll("iframe").length,
         bridgeMode: stage.getBridgeMode(),
         currentPreview: stage.getCurrentPreview(),
@@ -6308,11 +8573,19 @@ function exposeTestHook(): void {
         stateText: dom.stageStateText.textContent,
         streamCount: state.streamNotes.length,
         aiSettings: state.aiSettings,
+        mediaCaps: state.mediaCaps,
+        consoleCount: stage.getConsoleEntries().length,
       };
     },
     setTheme: (theme: WorkbenchTheme) => applyTheme(theme),
     setActiveTab: (tab: WorkbenchTab) => setActiveTab(tab),
-    openAiSettings: (tab?: SettingsModalTab) => openAiSettingsModal(tab),
+    setStageFullscreen: (enabled: boolean) => setStageFullscreen(enabled),
+    getConsoleEntries: () => [...stage.getConsoleEntries()],
+    getCodeEditorValue: () => codeEditor?.getValue() ?? "",
+    setCodeEditorValue: (value: string) => {
+      codeEditor?.replaceContent(value);
+    },
+    openAiSettings: (tab?: SettingsModalTab, preset?: ByokPresetId) => openAiSettingsModal(tab, preset),
     closeAiSettings: () => closeAiSettingsModal(),
     openProjectsHub: () => openProjectsHub(),
     closeProjectsHub: () => closeProjectsHub(),
@@ -6379,6 +8652,26 @@ const initReadyPromise = new Promise<void>((resolve) => {
 
 async function init(): Promise<void> {
   try {
+    codeEditor = new CodeEditorController({
+      parent: dom.codeEditorHost,
+      theme: state.theme,
+      readOnly: true,
+      placeholder:
+        "在左侧点击任意源码文件即可查看或手工编辑（Cmd/Ctrl+S 触发自动构建与双视口试玩门禁，Cmd/Ctrl+F 查找，绝不破坏当前可玩版本）…",
+      onChange: (value) => {
+        const draft = selectedCodeDraft();
+        if (!draft || codeEditor?.isReadOnly()) return;
+        draft.content = value;
+        updateCodeEditorChrome();
+      },
+      onSave: () => {
+        void handleSaveManualCodeEdit();
+      },
+      onCursorChange: (pos) => {
+        dom.codeCursorPos.textContent = `Ln ${pos.line}, Col ${pos.col}`;
+      },
+    });
+    populateTtsVoiceSelects();
     wireEvents();
     exposeTestHook();
 
@@ -6438,4 +8731,6 @@ async function init(): Promise<void> {
   }
 }
 
-void init();
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  void init();
+}

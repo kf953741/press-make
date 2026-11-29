@@ -1,6 +1,65 @@
 import type { TuningParamSpec } from "@pressmake/protocol";
 import { PreviewBridgeClient, type BridgeConnectResult, type BridgeMode } from "./bridge-client.js";
-import type { PreviewSessionInfo, StageProjectionSnapshot } from "./types.js";
+import type { PreviewSessionInfo, StageConsoleEntry, StageProjectionSnapshot } from "./types.js";
+
+const MAX_STAGE_CONSOLE_ENTRIES = 200;
+const VALID_CONSOLE_LEVELS = new Set<StageConsoleEntry["level"]>(["log", "info", "warn", "error"]);
+const VALID_CONSOLE_SOURCES = new Set<StageConsoleEntry["source"]>([
+  "console",
+  "window_error",
+  "unhandled_rejection",
+]);
+
+function normalizeConsoleMessagePayload(
+  data: unknown,
+  seq: number,
+): StageConsoleEntry | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const msg = data as Record<string, unknown>;
+  if (msg.type !== "pm:preview:console") return null;
+
+  const rawLevel = typeof msg.level === "string" ? msg.level.toLowerCase() : "log";
+  const level: StageConsoleEntry["level"] = VALID_CONSOLE_LEVELS.has(
+    rawLevel as StageConsoleEntry["level"],
+  )
+    ? (rawLevel as StageConsoleEntry["level"])
+    : "log";
+
+  const rawSource = typeof msg.source === "string" ? msg.source : "console";
+  const source: StageConsoleEntry["source"] = VALID_CONSOLE_SOURCES.has(
+    rawSource as StageConsoleEntry["source"],
+  )
+    ? (rawSource as StageConsoleEntry["source"])
+    : "console";
+
+  const rawText = typeof msg.message === "string" ? msg.message : "";
+  const message = rawText.slice(0, 2000);
+  if (!message && typeof msg.stack !== "string") return null;
+
+  const entry: StageConsoleEntry = {
+    id: `console-${seq}`,
+    level,
+    source,
+    message: message || "(empty message)",
+    timestamp:
+      typeof msg.timestamp === "string" && msg.timestamp.trim()
+        ? msg.timestamp
+        : new Date().toISOString(),
+  };
+  if (typeof msg.stack === "string" && msg.stack.trim()) {
+    entry.stack = msg.stack.slice(0, 4000);
+  }
+  if (typeof msg.filename === "string" && msg.filename.trim()) {
+    entry.filename = msg.filename.slice(0, 300);
+  }
+  if (typeof msg.lineno === "number" && Number.isFinite(msg.lineno) && msg.lineno >= 0) {
+    entry.lineno = Math.trunc(msg.lineno);
+  }
+  if (typeof msg.colno === "number" && Number.isFinite(msg.colno) && msg.colno >= 0) {
+    entry.colno = Math.trunc(msg.colno);
+  }
+  return entry;
+}
 
 export interface StageMountOptions {
   preview: PreviewSessionInfo;
@@ -32,9 +91,94 @@ export interface AbCompareState {
 export class SingleStageController {
   readonly bridge = new PreviewBridgeClient();
   private currentPreview: PreviewSessionInfo | null = null;
+  private loadingPreview: PreviewSessionInfo | null = null;
+  private activeIframe: HTMLIFrameElement | null = null;
   private mountSeq = 0;
   private abState: AbCompareState | null = null;
   private pendingUnload: Promise<boolean> | null = null;
+  private consoleEntries: StageConsoleEntry[] = [];
+  private consoleSeq = 0;
+  private readonly consoleListeners = new Set<(entry: StageConsoleEntry) => void>();
+  private readonly consoleResetListeners = new Set<() => void>();
+  private messageListenerAttached = false;
+  private readonly handleWindowMessage = (ev: MessageEvent): void => {
+    this.handleConsoleMessageEvent(ev);
+  };
+
+  private ensureConsoleMessageListener(): void {
+    if (this.messageListenerAttached || typeof window === "undefined") return;
+    window.addEventListener("message", this.handleWindowMessage);
+    this.messageListenerAttached = true;
+  }
+
+  private resetConsoleBuffer(): void {
+    if (this.consoleEntries.length === 0) {
+      for (const cb of this.consoleResetListeners) cb();
+      return;
+    }
+    this.consoleEntries = [];
+    for (const cb of this.consoleResetListeners) cb();
+  }
+
+  getConsoleEntries(): readonly StageConsoleEntry[] {
+    return this.consoleEntries;
+  }
+
+  clearConsoleEntries(): void {
+    this.resetConsoleBuffer();
+  }
+
+  onConsoleEntry(cb: (entry: StageConsoleEntry) => void): () => void {
+    this.ensureConsoleMessageListener();
+    this.consoleListeners.add(cb);
+    return () => {
+      this.consoleListeners.delete(cb);
+    };
+  }
+
+  onConsoleReset(cb: () => void): () => void {
+    this.consoleResetListeners.add(cb);
+    return () => {
+      this.consoleResetListeners.delete(cb);
+    };
+  }
+
+  /**
+   * Verifies strict origin, iframe `contentWindow` identity, and `pm:preview:console`
+   * message envelope before appending to the bounded runtime console buffer.
+   */
+  handleConsoleMessageEvent(ev: {
+    origin: string;
+    source: unknown;
+    data: unknown;
+  }): StageConsoleEntry | null {
+    const activePreview = this.currentPreview ?? this.loadingPreview;
+    if (!activePreview || !this.activeIframe) return null;
+    const iframeWindow = this.activeIframe.contentWindow;
+    if (!iframeWindow || ev.source !== iframeWindow) return null;
+    if (ev.origin !== activePreview.origin) return null;
+
+    const entry = normalizeConsoleMessagePayload(ev.data, ++this.consoleSeq);
+    if (!entry) return null;
+
+    this.consoleEntries.push(entry);
+    if (this.consoleEntries.length > MAX_STAGE_CONSOLE_ENTRIES) {
+      this.consoleEntries.splice(0, this.consoleEntries.length - MAX_STAGE_CONSOLE_ENTRIES);
+    }
+    for (const cb of this.consoleListeners) {
+      cb(entry);
+    }
+    return entry;
+  }
+
+  dispose(): void {
+    if (this.messageListenerAttached && typeof window !== "undefined") {
+      window.removeEventListener("message", this.handleWindowMessage);
+      this.messageListenerAttached = false;
+    }
+    this.consoleListeners.clear();
+    this.consoleResetListeners.clear();
+  }
 
   getCurrentPreview(): PreviewSessionInfo | null {
     return this.currentPreview;
@@ -110,6 +254,8 @@ export class SingleStageController {
       cancelLoad?.();
       this.bridge.disconnectImmediate();
       this.currentPreview = null;
+      this.loadingPreview = null;
+      this.activeIframe = null;
       void this.unloadIframeToBlank(iframe);
     };
 
@@ -122,6 +268,8 @@ export class SingleStageController {
       }
 
       this.currentPreview = null;
+      this.loadingPreview = null;
+      this.activeIframe = null;
       await this.bridge.teardown();
       if (!canContinue()) return superseded;
       const unloaded = await this.unloadIframeToBlank(iframe);
@@ -129,6 +277,12 @@ export class SingleStageController {
       if (!unloaded) {
         throw new Error("Previous preview iframe did not finish unloading cleanly");
       }
+
+      // Reset runtime console buffer for the incoming preview and arm strict origin/source listener
+      this.ensureConsoleMessageListener();
+      this.resetConsoleBuffer();
+      this.activeIframe = iframe;
+      this.loadingPreview = opts.preview;
 
       // Leaving Game during load cancels the navigation before the stage is hidden.
       opts.signal?.addEventListener("abort", cancelNavigation, { once: true });
@@ -180,8 +334,16 @@ export class SingleStageController {
       }
 
       this.currentPreview = opts.preview;
+      this.loadingPreview = null;
+      this.activeIframe = iframe;
       if (opts.abState) this.setAbState(opts.abState);
       return { preview: opts.preview, bridge: bridgeResult, mounted: true };
+    } catch (err) {
+      if (seq === this.mountSeq) {
+        this.loadingPreview = null;
+        this.activeIframe = null;
+      }
+      throw err;
     } finally {
       opts.signal?.removeEventListener("abort", cancelNavigation);
       if (seq === this.mountSeq) opts.onFreezeFrame?.(null);
@@ -191,7 +353,10 @@ export class SingleStageController {
   async unmount(iframe: HTMLIFrameElement): Promise<void> {
     this.mountSeq++;
     this.currentPreview = null;
+    this.loadingPreview = null;
+    this.activeIframe = null;
     this.abState = null;
+    this.resetConsoleBuffer();
     await this.bridge.teardown();
     await this.unloadIframeToBlank(iframe);
   }

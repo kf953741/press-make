@@ -1,13 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AiSettings, FailedPlaytestDiagnosis } from "@pressmake/protocol";
 import {
   PreviewBridgeClient,
   clientPointToNormalizedStageCoords,
   shouldSubmitComposerKeydown,
 } from "./bridge-client.js";
+import {
+  CodeEditorController,
+  detectCodeLanguage,
+  getCodeLanguageLabel,
+} from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
+import {
+  MAX_COMPOSER_ATTACHMENTS,
+  appendComposerAttachment,
+  buildFailureDiagnosisRepairPayload,
+  buildRuntimeConsoleRepairPrompt,
+  formatQrSvgDataUrl,
+  resolveByokProfileForPreset,
+  validateComposerAttachment,
+} from "./main.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
-import type { PreviewSessionInfo, StageProjectionSnapshot } from "./types.js";
+import type {
+  ByokPresetDefinition,
+  PreviewSessionInfo,
+  StageConsoleEntry,
+  StageProjectionSnapshot,
+} from "./types.js";
 
 const preview: PreviewSessionInfo = {
   projectSessionId: "session",
@@ -422,5 +442,329 @@ describe("@pressmake/workbench preview mount and rollback", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("@pressmake/workbench M5 — CodeMirror 6, console bridge, attachments, failure diagnosis & multi-provider BYOK", () => {
+  it("CodeEditorController detects languages, syncs dark/light themes, enforces read-only, and updates docs cleanly", () => {
+    expect(detectCodeLanguage("src/sim.ts")).toBe("typescript");
+    expect(detectCodeLanguage("src/App.tsx")).toBe("tsx");
+    expect(detectCodeLanguage("scripts/build.mjs")).toBe("javascript");
+    expect(detectCodeLanguage("src/config.json")).toBe("json");
+    expect(detectCodeLanguage("index.html")).toBe("html");
+    expect(detectCodeLanguage("styles.css")).toBe("css");
+    expect(detectCodeLanguage("README.md")).toBe("markdown");
+    expect(detectCodeLanguage("scripts/main.gd")).toBe("plain");
+    expect(getCodeLanguageLabel("plain", "scripts/main.gd")).toBe("GDScript");
+    expect(getCodeLanguageLabel("plain", "scenes/main.tscn")).toBe("Godot Scene");
+
+    const changes: string[] = [];
+    const cursors: Array<{ line: number; col: number }> = [];
+    const editor = new CodeEditorController({
+      doc: "const speed = 1;\r\nconst boost = 2;",
+      filePath: "src/main.ts",
+      theme: "dark",
+      readOnly: true,
+      onChange: (v) => changes.push(v),
+      onCursorChange: (pos) => cursors.push(pos),
+    });
+
+    expect(editor.getLanguage()).toBe("typescript");
+    expect(editor.getTheme()).toBe("dark");
+    expect(editor.isReadOnly()).toBe(true);
+    expect(editor.getValue()).toBe("const speed = 1;\nconst boost = 2;");
+    expect(cursors[0]).toEqual({ line: 1, col: 1 });
+
+    // Read-only mode blocks edits
+    editor.replaceContent("const blocked = true;");
+    expect(editor.getValue()).toBe("const speed = 1;\nconst boost = 2;");
+    expect(changes).toHaveLength(0);
+
+    // Switching readOnly -> false enables edits and fires onChange
+    editor.setReadOnly(false);
+    expect(editor.isReadOnly()).toBe(false);
+    editor.replaceContent("const speed = 3;\nconst boost = 4;");
+    expect(editor.getValue()).toBe("const speed = 3;\nconst boost = 4;");
+    expect(changes).toEqual(["const speed = 3;\nconst boost = 4;"]);
+
+    // Switching files updates language and does NOT fire spurious onChange
+    editor.setDocument('{"turnRate": 3.1}', "src/config.json");
+    expect(editor.getLanguage()).toBe("json");
+    expect(editor.getValue()).toBe('{"turnRate": 3.1}');
+    expect(changes).toHaveLength(1);
+
+    // Switching theme dark <-> light succeeds
+    editor.setTheme("light");
+    expect(editor.getTheme()).toBe("light");
+    editor.setTheme("dark");
+    expect(editor.getTheme()).toBe("dark");
+
+    // Plain-text fallback for GDScript
+    editor.setDocument("extends Node2D\nfunc _ready():\n\tpass", "main.gd");
+    expect(editor.getLanguage()).toBe("plain");
+    expect(editor.getLanguageLabel()).toBe("GDScript");
+
+    editor.destroy();
+    expect(editor.getValue()).toBe("");
+  });
+
+  it("SingleStageController verifies strict origin + iframe source for pm:preview:console and resets buffer on remount", async () => {
+    const stage = new SingleStageController();
+    const fakeIframeWindow = { tag: "iframe-window-1" } as unknown as Window;
+    const otherWindow = { tag: "spoofed-window" } as unknown as Window;
+    let src = "about:blank";
+    const iframe = Object.defineProperties(new EventTarget(), {
+      src: {
+        get: () => src,
+        set: (url: string) => {
+          src = url;
+          queueMicrotask(() => iframe.dispatchEvent(new Event("load")));
+        },
+      },
+      contentWindow: {
+        get: () => fakeIframeWindow,
+      },
+    }) as unknown as HTMLIFrameElement;
+
+    const received: StageConsoleEntry[] = [];
+    const resets = vi.fn();
+    stage.onConsoleEntry((entry) => received.push(entry));
+    stage.onConsoleReset(resets);
+
+    // Before mount: messages are strictly rejected
+    expect(
+      stage.handleConsoleMessageEvent({
+        origin: preview.origin,
+        source: fakeIframeWindow,
+        data: { type: "pm:preview:console", level: "error", source: "window_error", message: "Early spoof" },
+      }),
+    ).toBeNull();
+
+    const mounted = await stage.mount(iframe, { preview, enableBridge: false });
+    expect(mounted.mounted).toBe(true);
+
+    // Wrong origin rejected
+    expect(
+      stage.handleConsoleMessageEvent({
+        origin: "https://evil.example",
+        source: fakeIframeWindow,
+        data: { type: "pm:preview:console", level: "error", source: "console", message: "Cross origin" },
+      }),
+    ).toBeNull();
+
+    // Wrong source window rejected
+    expect(
+      stage.handleConsoleMessageEvent({
+        origin: preview.origin,
+        source: otherWindow,
+        data: { type: "pm:preview:console", level: "error", source: "console", message: "Wrong iframe" },
+      }),
+    ).toBeNull();
+
+    // Wrong message type rejected
+    expect(
+      stage.handleConsoleMessageEvent({
+        origin: preview.origin,
+        source: fakeIframeWindow,
+        data: { type: "pm:bridge:other", level: "error", message: "Not console" },
+      }),
+    ).toBeNull();
+
+    // Valid origin + exact contentWindow + pm:preview:console accepted
+    const accepted = stage.handleConsoleMessageEvent({
+      origin: preview.origin,
+      source: fakeIframeWindow,
+      data: {
+        type: "pm:preview:console",
+        protocolVersion: 1,
+        level: "error",
+        source: "window_error",
+        message: "TypeError: Cannot read properties of undefined (reading 'x')",
+        stack: "TypeError: Cannot read properties of undefined\n    at update (game.js:42:11)",
+        filename: "game.js",
+        lineno: 42,
+        colno: 11,
+        timestamp: "2026-11-30T00:00:00.000Z",
+      },
+    });
+    expect(accepted).not.toBeNull();
+    expect(accepted?.level).toBe("error");
+    expect(accepted?.lineno).toBe(42);
+    expect(received).toHaveLength(1);
+    expect(stage.getConsoleEntries()).toHaveLength(1);
+
+    // Remounting resets console buffer cleanly
+    const preview2: PreviewSessionInfo = { ...preview, revision: 2, origin: "http://127.0.0.1:45679", baseUrl: "http://127.0.0.1:45679" };
+    await stage.mount(iframe, { preview: preview2, enableBridge: false });
+    expect(stage.getConsoleEntries()).toHaveLength(0);
+    expect(resets).toHaveBeenCalled();
+
+    // Old origin is now rejected after remount to new origin
+    expect(
+      stage.handleConsoleMessageEvent({
+        origin: preview.origin,
+        source: fakeIframeWindow,
+        data: { type: "pm:preview:console", level: "warn", source: "console", message: "Stale origin" },
+      }),
+    ).toBeNull();
+
+    await stage.unmount(iframe);
+    stage.dispose();
+  });
+
+  it("validates composer reference image attachments (MIME, data URL, max 4 cap)", () => {
+    const validPng = {
+      id: "att-1",
+      name: "ref.png",
+      mediaType: "image/png" as const,
+      dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    };
+    expect(validateComposerAttachment(validPng).ok).toBe(true);
+
+    // Rejects SVG / XSS payloads
+    expect(
+      validateComposerAttachment({
+        id: "att-svg",
+        mediaType: "image/svg+xml",
+        dataUrl: "data:image/svg+xml;base64,PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+",
+      }).ok,
+    ).toBe(false);
+
+    // Rejects mismatched mediaType vs dataUrl prefix
+    expect(
+      validateComposerAttachment({
+        id: "att-mismatch",
+        mediaType: "image/jpeg",
+        dataUrl: validPng.dataUrl,
+      }).ok,
+    ).toBe(false);
+
+    // Enforces MAX_COMPOSER_ATTACHMENTS = 4
+    let list: Array<typeof validPng> = [];
+    for (let i = 0; i < MAX_COMPOSER_ATTACHMENTS; i++) {
+      const res = appendComposerAttachment(list, { ...validPng, id: `att-${i}` });
+      expect(res.ok).toBe(true);
+      if (res.ok) list = res.next as Array<typeof validPng>;
+    }
+    expect(list).toHaveLength(4);
+    const overflow = appendComposerAttachment(list, { ...validPng, id: "att-5" });
+    expect(overflow.ok).toBe(false);
+  });
+
+  it("builds targeted resume-from-candidate repair payload from FailedPlaytestDiagnosis without force-saving", () => {
+    const candidateRev = "a".repeat(64);
+    const desktopShot = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    const mobileShot = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC";
+    const diagnosis: FailedPlaytestDiagnosis = {
+      stage: "playtest",
+      headlineZh: "移动端操控或界面未通过试玩验收",
+      summaryZh: "移动端操控未响应：虚拟摇杆未触发移动。当前可玩版本已安全保留。",
+      itemsZh: [
+        "移动端操控未响应：触屏输入后主角未移动",
+        "未捕获脚本异常：ReferenceError: touchControls is not defined",
+      ],
+      rawReasons: [
+        "Failed mandatory assertion \"real_input_moves_player\" on viewport \"mobile\"",
+        "Uncaught pageErrors: ReferenceError: touchControls is not defined",
+      ],
+      failedAssertions: [
+        {
+          viewportId: "mobile",
+          id: "real_input_moves_player",
+          name: "Real input moves player",
+          message: "delta=0",
+        },
+      ],
+      consoleErrors: ["ReferenceError: touchControls is not defined"],
+      pageErrors: ["ReferenceError: touchControls is not defined"],
+      frames: [
+        { name: "desktop-gameplay.png", viewportId: "desktop", dataUrl: desktopShot },
+        { name: "mobile-gameplay.png", viewportId: "mobile", dataUrl: mobileShot },
+      ],
+      candidateSourceRev: candidateRev,
+    };
+
+    const payload = buildFailureDiagnosisRepairPayload(diagnosis);
+    expect(payload.resumeFromCandidateSourceRev).toBe(candidateRev);
+    expect(payload.resumeFailureContext.stage).toBe("playtest");
+    expect(payload.resumeFailureContext.summary).toBe(diagnosis.summaryZh);
+    expect(payload.resumeFailureContext.screenshotDataUrls).toEqual([desktopShot, mobileShot]);
+    expect(payload.resumeFailureContext.details).toContain("移动端操控未响应：触屏输入后主角未移动");
+    expect(payload.resumeFailureContext.details).toContain("ReferenceError: touchControls is not defined");
+    // Deduplicates repeated pageError / consoleError lines
+    expect(
+      payload.resumeFailureContext.details.filter((d) => d === "ReferenceError: touchControls is not defined"),
+    ).toHaveLength(1);
+    expect(payload.prompt).toContain("定向续修");
+    expect(payload.prompt).toContain(diagnosis.headlineZh);
+  });
+
+  it("deduplicates runtime console errors for AI repair, encodes QR SVG safely, and preserves per-provider BYOK profiles", () => {
+    const dupErr: StageConsoleEntry = {
+      id: "c1",
+      level: "error",
+      source: "window_error",
+      message: "TypeError: ship is null",
+      stack: "TypeError: ship is null\n    at tick (sim.ts:12:4)",
+      filename: "sim.ts",
+      lineno: 12,
+      colno: 4,
+      timestamp: "2026-11-30T00:00:00.000Z",
+    };
+    const prompt = buildRuntimeConsoleRepairPrompt([dupErr, { ...dupErr, id: "c2" }]);
+    expect(prompt).not.toBeNull();
+    expect(prompt!.match(/TypeError: ship is null/g)?.length).toBe(2); // message + stack line once (deduped!)
+
+    const qrUrl = formatQrSvgDataUrl('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>');
+    expect(qrUrl.startsWith("data:image/svg+xml;charset=utf-8,")).toBe(true);
+    expect(qrUrl).not.toContain("<svg");
+
+    const presets: ByokPresetDefinition[] = [
+      {
+        id: "google",
+        displayName: "Google Gemini",
+        providerId: "google",
+        defaultModelId: "gemini-2.5-pro",
+        suggestedModels: ["gemini-2.5-pro"],
+        defaultBaseUrl: "",
+        defaultApiProtocol: "google-generative-ai",
+        requiresBaseUrl: false,
+      },
+      {
+        id: "anthropic",
+        displayName: "Anthropic",
+        providerId: "anthropic",
+        defaultModelId: "claude-sonnet-4-6",
+        suggestedModels: ["claude-sonnet-4-6"],
+        defaultBaseUrl: "",
+        defaultApiProtocol: "anthropic-messages",
+        requiresBaseUrl: false,
+      },
+    ];
+    const settings: AiSettings = {
+      activeEngine: "pi-byok",
+      byok: {
+        presetId: "google",
+        providerId: "google",
+        modelId: "gemini-3.8-flash",
+        thinkingLevel: "high",
+        providerProfiles: {
+          google: { modelId: "gemini-3.8-flash", thinkingLevel: "high" },
+          anthropic: { modelId: "claude-opus-4-6", thinkingLevel: "medium" },
+        },
+      },
+      codex: {
+        enabled: false,
+        imageGenerationEnabled: true,
+        webSearchMode: "cached",
+        projectPermissions: {},
+      },
+    };
+    const anthropicProfile = resolveByokProfileForPreset(settings, presets, "anthropic");
+    expect(anthropicProfile.modelId).toBe("claude-opus-4-6");
+    expect(anthropicProfile.thinkingLevel).toBe("medium");
+    const googleProfile = resolveByokProfileForPreset(settings, presets, "google");
+    expect(googleProfile.modelId).toBe("gemini-3.8-flash");
+    expect(googleProfile.thinkingLevel).toBe("high");
   });
 });
