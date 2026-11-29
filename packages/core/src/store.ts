@@ -51,6 +51,7 @@ import {
   ensureParentDirsNoSymlink,
   isOutsideRoot,
   openVerifiedRegularFile,
+  readRegularFileBounded,
   renameWithWindowsRetry,
   resolveWorkspacePath,
 } from "./sandbox.js";
@@ -66,6 +67,13 @@ interface SourceSnapshotManifest {
   schemaVersion: 1;
   files: Array<{ path: string; sha256Hex: string; bytes: number }>;
 }
+
+export interface VerifiedSourceSnapshot {
+  files: readonly Readonly<SourceSnapshotManifest["files"][number]>[];
+  readFile(relPath: string, maxBytes: number): Promise<Buffer | null>;
+}
+
+const MAX_SOURCE_TEXT_BYTES = 16 * 1024 * 1024;
 
 export interface CasStorageUsage {
   totalBytes: number;
@@ -564,9 +572,30 @@ export class LocalCasStore {
     return target;
   }
 
-  private async readVerifiedBlob(digestHex: string, expectedBytes: number, label: string): Promise<Buffer> {
-    const target = await this.verifyBlobFileStreaming(digestHex, expectedBytes, label);
-    return readFile(target);
+  private async readVerifiedBlob(
+    digestHex: string,
+    expectedBytes: number,
+    label: string,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    const target = await this.checkStorePath(this.blobPathFor(digestHex), "file");
+    return this.readVerifiedSourceBytes(target, digestHex, expectedBytes, label, maxBytes);
+  }
+
+  private async readVerifiedSourceBytes(
+    file: string,
+    digestHex: string,
+    expectedBytes: number,
+    label: string,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    if (expectedBytes > maxBytes) throw new Error(`Source file exceeds read limit (${maxBytes} bytes): ${label}`);
+    // Read through one verified handle. Bound growth before hashing the exact bytes returned.
+    const bytes = await readRegularFileBounded(file, expectedBytes);
+    if (bytes.byteLength !== expectedBytes || sha256Hex(bytes) !== digestHex) {
+      throw new Error(`Source file integrity mismatch for ${label} (${digestHex})`);
+    }
+    return bytes;
   }
 
   private async linkBlobIntoArtifact(blobPath: string, destPath: string): Promise<void> {
@@ -727,11 +756,10 @@ export class LocalCasStore {
     return { sourceRev, fileCount: relFiles.length };
   }
 
-  /**
-   * Verifies every file byte, manifest hash, and exact file set of a sealed source snapshot.
-   * Supports BOTH v2 blob-backed snapshots (`storageMode === "blobs"`) AND legacy v1 `tree/` snapshots!
-   */
-  async verifySealedSource(sourceRev: string): Promise<SourceSnapshotManifest> {
+  private async readSourceManifest(sourceRev: string): Promise<{
+    manifest: SourceSnapshotManifest;
+    isBlobBacked: boolean;
+  }> {
     if (!isValidSha256Hex(sourceRev)) throw new Error(`Invalid source revision digest: ${sourceRev}`);
     const srcDir = path.join(this.sourcesDir, sourceRev);
     const sealedPath = await this.checkStorePath(path.join(srcDir, "sealed.json"), "file");
@@ -753,6 +781,12 @@ export class LocalCasStore {
       throw new Error(`Source manifest digest mismatch for sourceRev ${sourceRev}`);
     }
 
+    if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.files) || manifest.files.some((entry) =>
+      !entry || typeof entry.path !== "string" || typeof entry.sha256Hex !== "string" ||
+      !isValidSha256Hex(entry.sha256Hex) || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0,
+    )) {
+      throw new Error(`Invalid source manifest for sourceRev ${sourceRev}`);
+    }
     const paths = new Set(manifest.files.map((entry) => assertTrackedSourcePath(entry.path)));
     if (paths.size !== manifest.files.length) throw new Error("Duplicate paths in source manifest");
     for (const rel of paths) {
@@ -762,6 +796,35 @@ export class LocalCasStore {
         }
       }
     }
+    return { manifest, isBlobBacked };
+  }
+
+  /** Opens a verified manifest for bounded reads of selected files without hashing unrelated blobs. */
+  async openSourceSnapshot(sourceRev: string): Promise<VerifiedSourceSnapshot> {
+    const { manifest, isBlobBacked } = await this.readSourceManifest(sourceRev);
+    return this.sourceSnapshotReader(sourceRev, manifest, isBlobBacked);
+  }
+
+  private sourceSnapshotReader(
+    sourceRev: string,
+    manifest: SourceSnapshotManifest,
+    isBlobBacked: boolean,
+  ): VerifiedSourceSnapshot {
+    const files = manifest.files.map((entry) => Object.freeze(entry));
+    const byPath = new Map(files.map((entry) => [entry.path, entry]));
+    return {
+      files: Object.freeze(files),
+      readFile: async (relPath, maxBytes) => {
+        if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid file read limit");
+        const entry = byPath.get(assertSafeRelativePosixPath(relPath));
+        return entry ? this.readSourceEntryBytes(sourceRev, isBlobBacked, entry, maxBytes) : null;
+      },
+    };
+  }
+
+  /** Verifies every file byte, manifest hash, and exact file set of a sealed source snapshot. */
+  async verifySealedSource(sourceRev: string): Promise<SourceSnapshotManifest> {
+    const { manifest, isBlobBacked } = await this.readSourceManifest(sourceRev);
     if (isBlobBacked) {
       for (const entry of manifest.files) {
         await this.verifyBlobFileStreaming(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
@@ -769,7 +832,7 @@ export class LocalCasStore {
       return manifest;
     }
 
-    const treeDir = path.join(srcDir, "tree");
+    const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
     const safeTree = await this.checkStorePath(treeDir, "directory");
     const diskFiles = await collectTrackedFilesStrict(safeTree, false);
     if (diskFiles.length !== manifest.files.length) {
@@ -814,19 +877,17 @@ export class LocalCasStore {
     sourceRev: string,
     isBlobBacked: boolean,
     entry: { path: string; sha256Hex: string; bytes: number },
+    maxBytes: number,
   ): Promise<Buffer> {
+    const label = `${sourceRev}:${entry.path}`;
     if (isBlobBacked) {
-      return this.readVerifiedBlob(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
+      return this.readVerifiedBlob(entry.sha256Hex, entry.bytes, label, maxBytes);
     }
     const file = await this.checkStorePath(
       path.join(this.sourcesDir, sourceRev, "tree", entry.path),
       "file",
     );
-    const buf = await readFile(file);
-    if (buf.byteLength !== entry.bytes || sha256Hex(buf) !== entry.sha256Hex) {
-      throw new Error(`Snapshot verification failed before read: ${entry.path}`);
-    }
-    return buf;
+    return this.readVerifiedSourceBytes(file, entry.sha256Hex, entry.bytes, label, maxBytes);
   }
 
   /**
@@ -840,7 +901,7 @@ export class LocalCasStore {
       return null;
     }
     const blobBacked = await this.isBlobBackedSource(sourceRev);
-    const buf = await this.readSourceEntryBytes(sourceRev, blobBacked, entry);
+    const buf = await this.readSourceEntryBytes(sourceRev, blobBacked, entry, MAX_SOURCE_TEXT_BYTES);
     return buf.toString("utf8");
   }
 

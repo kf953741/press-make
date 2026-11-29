@@ -1,11 +1,4 @@
-import type { SessionSnapshot } from "@pressmake/protocol";
-
-const GENERIC_SECRET_PATTERNS: readonly RegExp[] = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g,
-  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
-  /(x-api-key|api[_-]?key|authorization)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{12,}["']?/gi,
-];
+import { scrubCredentialPatterns, type SessionSnapshot } from "@pressmake/protocol";
 
 function collectSecretVariants(secrets: readonly (string | null | undefined)[]): string[] {
   const variants = new Set<string>();
@@ -26,18 +19,9 @@ function collectSecretVariants(secrets: readonly (string | null | undefined)[]):
 }
 
 function redactWithVariants(text: string, variants: readonly string[]): string {
-  let out = text;
+  let out = scrubCredentialPatterns(text);
   for (const secret of variants) {
     out = out.replaceAll(secret, "[REDACTED_SECRET]");
-  }
-  for (const pat of GENERIC_SECRET_PATTERNS) {
-    out = out.replace(pat, (match) => {
-      const idx = match.search(/[:=\s]/);
-      if (idx > 0 && /^(?:bearer|x-api-key|api[_-]?key|authorization)/i.test(match)) {
-        return `${match.slice(0, idx + 1)}[REDACTED_SECRET]`;
-      }
-      return "[REDACTED_SECRET]";
-    });
   }
   return out;
 }
@@ -94,14 +78,14 @@ export function redactSessionSnapshot(
   };
 }
 
-/**
- * Sliding-window streaming secret redactor: holds back a tail window across chunks so even
- * secrets split across arbitrary 1-char `assistant_delta` boundaries can NEVER leak!
- */
+const CREDENTIAL_LINE_START = /\b(?:(?:https?|socks[45][ah]?):\/\/|(?:proxy-authorization|authorization|x-api-key|api[_-]?key|access[_-]?token|client[_-]?secret)["']?[ \t]*[:=]|key[ \t]*=|bearer\b|sk-|AIza)/i;
+
+/** Holds back known credential variants and unfinished lines containing a possible credential. */
 export class StreamingSecretRedactor {
   private readonly variants: string[];
   private readonly holdbackLen: number;
   private pending = "";
+  private suppressUntilNewline = false;
 
   constructor(secrets: readonly (string | null | undefined)[] = []) {
     this.variants = collectSecretVariants(secrets);
@@ -110,21 +94,33 @@ export class StreamingSecretRedactor {
 
   push(chunk: string): string {
     if (!chunk) return "";
-    const redacted = redactWithVariants(this.pending + chunk, this.variants);
-    if (redacted.length <= this.holdbackLen) {
-      this.pending = redacted;
-      return "";
+    if (this.suppressUntilNewline) {
+      const newline = chunk.indexOf("\n");
+      if (newline === -1) return "";
+      chunk = chunk.slice(newline);
+      this.suppressUntilNewline = false;
     }
-    const splitAt = redacted.length - this.holdbackLen;
-    const emit = redacted.slice(0, splitAt);
-    this.pending = redacted.slice(splitAt);
-    return emit;
+
+    const buffered = this.pending + chunk;
+    const lineStart = buffered.lastIndexOf("\n") + 1;
+    const marker = buffered.slice(lineStart).search(CREDENTIAL_LINE_START);
+    const holdFrom = marker < 0 ? buffered.length : lineStart + marker;
+    const redacted = redactWithVariants(buffered.slice(0, holdFrom), this.variants);
+    const unfinished = buffered.slice(holdFrom);
+    if (unfinished.length > Math.max(16_384, this.holdbackLen * 2)) {
+      this.suppressUntilNewline = true;
+      this.pending = "";
+      return `${redacted}[REDACTED_SECRET]`;
+    }
+    const splitAt = Math.max(0, redacted.length - this.holdbackLen);
+    this.pending = redacted.slice(splitAt) + unfinished;
+    return redacted.slice(0, splitAt);
   }
 
   flush(): string {
-    if (!this.pending) return "";
     const out = redactWithVariants(this.pending, this.variants);
     this.pending = "";
+    this.suppressUntilNewline = false;
     return out;
   }
 }

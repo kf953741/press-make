@@ -29,6 +29,7 @@ import {
 } from "@pressmake/protocol";
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
+import { createVisibleChatTurn } from "./chat-history.js";
 import { LedgerConflictError, LocalLedger } from "./ledger.js";
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
 import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
@@ -352,6 +353,8 @@ export interface TurnOrchestratorDeps {
 export interface ExecuteTurnOptions {
   /** Explicit app-layer authorization allowing specific locked rule IDs to be modified/removed. */
   authorizedRuleChangeIds?: readonly string[];
+  /** Set only for a creator's project-instructions save. */
+  allowCustomInstructionsChange?: boolean;
   /** Optional live stage screenshot data URL passed to multimodal / Codex coding agents. */
   stageScreenshotDataUrl?: string;
   /** Optional creator-pasted/dropped reference images & annotated screenshots. */
@@ -368,6 +371,7 @@ export interface ExecuteTurnOptions {
   /** Maximum automatic in-turn AI self-repair rounds on validation/build/playtest failure (default 0). */
   maxAiRepairRounds?: number;
   approvedPlanContext?: string;
+  recordVisibleChat?: boolean;
   signal?: AbortSignal;
   /** Guard a manual edit against external writes, both before build and under the promotion lock. */
   verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
@@ -860,6 +864,7 @@ export class TurnOrchestrator {
               ...(options?.authorizedRuleChangeIds
                 ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
                 : {}),
+              allowCustomInstructionsChange: options?.allowCustomInstructionsChange ?? false,
             });
 
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
@@ -1157,6 +1162,9 @@ export class TurnOrchestrator {
             artifactDigestLabel: sealedArtifact.artifactDigestLabel,
             evidence,
             sessionSnapshot: nextSessionSnapshot,
+            ...(options?.recordVisibleChat && (command.kind === "create" || command.kind === "edit")
+              ? { visibleChat: createVisibleChatTurn(command.prompt, assistantMessage ?? summary, nextSessionSnapshot.adapterKind) }
+              : {}),
             summary,
             expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
           });
@@ -1345,19 +1353,21 @@ async function applyTuningPatch(
   });
 }
 
-async function readDesignConstraintsFromSourceRev(
+export async function readDesignConstraintsFromSourceRev(
   store: LocalCasStore,
   sourceRev: string,
 ): Promise<DesignConstraints | null> {
-  const raw = await store.readSourceFile(sourceRev, "design-constraints.json");
+  const source = await store.openSourceSnapshot(sourceRev);
+  const raw = await source.readFile("design-constraints.json", 1024 * 1024);
   if (raw === null) return null;
-  return DesignConstraintsSchema.parse(JSON.parse(raw));
+  return DesignConstraintsSchema.parse(JSON.parse(raw.toString("utf8")));
 }
 
 async function verifyDesignConstraintsPreserved(params: {
   workspaceDir: string;
   baseline: DesignConstraints | null;
   authorizedRuleChangeIds?: readonly string[];
+  allowCustomInstructionsChange: boolean;
 }): Promise<void> {
   const ops = createRestrictedWorkspaceOps(params.workspaceDir);
   let candidateRaw: string | null = null;
@@ -1373,7 +1383,7 @@ async function verifyDesignConstraintsPreserved(params: {
 
   if (params.baseline && candidateRaw === null) {
     throw new LockedRuleViolationError(
-      "Agent deleted design-constraints.json containing locked creative rules",
+      "Agent deleted design-constraints.json containing creator constraints",
       params.baseline.lockedRules.map((r) => r.id),
     );
   }
@@ -1389,6 +1399,10 @@ async function verifyDesignConstraintsPreserved(params: {
       `Invalid or corrupted design-constraints.json blocks commit: ${err instanceof Error ? err.message : String(err)}`,
       params.baseline?.lockedRules.map((r) => r.id) ?? [],
     );
+  }
+
+  if (!params.allowCustomInstructionsChange && candidate.customInstructions !== params.baseline?.customInstructions) {
+    throw new LockedRuleViolationError("Project customInstructions can only be changed by the creator in project settings");
   }
 
   if (!params.baseline) {
@@ -1436,7 +1450,7 @@ async function verifyDesignConstraintsPreserved(params: {
   }
 }
 
-function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
+export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
   const locks = parsed.lockedRules
     .map((r) => `- [${r.category}] ${r.statement} (locked at v${r.lockedAtRevision})`)
     .join("\n");
@@ -1448,6 +1462,9 @@ function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
     `Visual Hierarchy: ${parsed.visualDirection.readabilityHierarchy.join(" > ")}`,
     `UI Safe Zones: ${parsed.visualDirection.uiSafeZones}`,
     locks ? `Locked Rules (MUST PRESERVE unless explicitly revoked by user):\n${locks}` : "",
+    parsed.customInstructions?.trim()
+      ? `Project Custom Instructions (MUST FOLLOW):\n${parsed.customInstructions.trim()}`
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1458,7 +1475,7 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
     project.skeletonId === "blank"
       ? [
           "This project starts from a clean blank skeleton with no pre-built gameplay yet. Build a complete, responsive, playable game matching the creator's request:",
-          "- Update design-constraints.json (keep lockedRules unchanged unless explicitly authorized) and expose 2-5 meaningful sliders in src/config.json (schemaVersion: 1; EVERY spec MUST set `category` to one of `\"feel\" | \"difficulty\" | \"presentation\" | \"accessibility\"`, and `values` MUST define each spec's initial value).",
+          "- Update the game design in design-constraints.json and expose 2-5 meaningful sliders in src/config.json (schemaVersion: 1; EVERY spec MUST set `category` to one of `\"feel\" | \"difficulty\" | \"presentation\" | \"accessibility\"`, and `values` MUST define each spec's initial value).",
           "- Keep modules clean and ALWAYS finish writing `src/main.ts` so the entry point imports your modules, renders the real game, and registers `window.__PRESSMAKE__`.",
           "- Place ALL static images, audio, and 3D models under root `assets/` (NEVER `src/assets/`), served at `./assets/<name>`.",
           "- When an image generation tool (such as `image_gen__imagegen`) is available, proactively generate cohesive key art for the title/start screen (`assets/title-backdrop.png`) plus key hero/decal textures when appropriate, register visual slots with `expectedWidth`/`expectedHeight` in `src/assets.manifest.json`, and render them in the title screen/game.",
@@ -1470,7 +1487,7 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
     blankGuidance,
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
-    "Never modify or weaken tests outside the workspace, never alter locked rules in design-constraints.json, and never break restart/state-reset behavior.",
+    "Preserve customInstructions and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
     constraintsBlock,
   ]
     .filter(Boolean)

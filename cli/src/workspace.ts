@@ -528,7 +528,7 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
                 commandId: `cli-commit-${randomUUID()}`,
                 projectId: ctx.project.projectId,
                 expectedRevision: 0,
-                expectedCasVersion: 0,
+                expectedCasVersion: proj.pointers.casVersion,
                 workerEpoch: proj.pointers.workerEpoch,
                 kind: "create",
                 prompt: summary,

@@ -63,6 +63,7 @@ export const IPC_CHANNELS = {
   submitPlanTurn: "pressmake:submitPlanTurn",
   resetChatSession: "pressmake:resetChatSession",
   compactChatSession: "pressmake:compactChatSession",
+  getChatHistory: "pressmake:getChatHistory",
   generateAndAdoptAsset: "pressmake:generateAndAdoptAsset",
   generateTtsAsset: "pressmake:generateTtsAsset",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
@@ -255,6 +256,7 @@ export interface MainToWorkerRpcRequest {
     | "submitPlanTurn"
     | "resetChatSession"
     | "compactChatSession"
+    | "getChatHistory"
     | "playtestCandidateWorkspace"
     | "generateAndAdoptAsset"
     | "generateTtsAsset"

@@ -39,6 +39,8 @@ export const DesignConstraintsSchema = z
         reducedFlashDefault: z.boolean().default(false),
       })
       .default({ reducedMotionDefault: false, reducedFlashDefault: false }),
+    /** Optional project-level creator instructions persistently injected into AI turns. */
+    customInstructions: z.string().max(4000).optional(),
   })
   .superRefine((doc, ctx) => {
     const seenIds = new Set<string>();

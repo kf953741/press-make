@@ -49,7 +49,7 @@ const CreateCommandSchema = z
     ...BaseCommandFields,
     kind: z.literal("create"),
     expectedRevision: z.literal(0),
-    expectedCasVersion: z.literal(0),
+    expectedCasVersion: SafeNonNegativeIntSchema,
     prompt: z.string().trim().min(1),
     abScenario: AbScenarioSchema.optional(),
   })

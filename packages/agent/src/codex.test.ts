@@ -273,6 +273,34 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(malformed.entriesJson).toBe("[[REDACTED_SECRET]");
   });
 
+  it("redacts unknown proxy credentials and stored secrets from agent messages and snapshot JSON", () => {
+    const storedSecret = "private-credential-without-vendor-prefix";
+    const message = `http://user:s3cr3t@proxy.local:8080?key=short-key | SOCKS5://user:proxy-pass@localhost:1080 | ${storedSecret}`;
+    const redacted = redactSecrets(message, [storedSecret]);
+    expect(redacted).toBe("http://[REDACTED_SECRET]@proxy.local:8080?key=[REDACTED_SECRET] | SOCKS5://[REDACTED_SECRET]@localhost:1080 | [REDACTED_SECRET]");
+    const snapshot = redactSessionSnapshot({
+      adapterKind: "codex-cli", formatVersion: 1, provider: "codex-cli", modelId: "fixture",
+      restoreCapability: "transcript-only", cliSessionId: null, activeLeafId: null, savedAt: new Date().toISOString(),
+      payloadJson: JSON.stringify({ transcript: [{ role: "assistant", text: message }], "proxy-authorization": "Basic dXNlcjpwYXNz" }),
+    }, [storedSecret]);
+    if (snapshot.adapterKind !== "codex-cli") throw new Error("Expected a Codex snapshot");
+    expect(JSON.parse(snapshot.payloadJson)).toEqual({
+      transcript: [{ role: "assistant", text: redacted }], "proxy-authorization": "[REDACTED_SECRET]",
+    });
+  });
+
+  it("withholds split URL userinfo and proxy authorization until their streamed values are complete", () => {
+    const password = "long-password-".repeat(20);
+    const auth = "YWJjZGVm".repeat(20);
+    const message = `Ordinary progress.\nhttp://user:${password}@proxy.local:8080\nProxy-Authorization: Basic ${auth}\nDone.`;
+    const redactor = new StreamingSecretRedactor();
+    let output = "";
+    for (const character of message) output += redactor.push(character);
+    output += redactor.flush();
+    expect(output).toBe(redactSecrets(message));
+    expect(output).not.toMatch(/long-password|YWJjZGVm|user:/);
+  });
+
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
   });

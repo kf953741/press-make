@@ -17,6 +17,7 @@ import {
   formatQuestionnaireAnswers,
   type AssetsManifest,
   type BuiltArtifact,
+  type ChatHistoryItem,
   type CodingSession,
   type DesignConstraints,
   type ExecutionPlanProposal,
@@ -26,6 +27,7 @@ import {
   type ProjectCostSummary,
   type ProjectMeta,
   type ProjectPointers,
+  type RevisionCodeDiff,
   type RevisionRecord,
   type RuntimeEvent,
   type SessionSnapshot,
@@ -43,23 +45,29 @@ import {
   assertNoSymlinkPath,
   copyTrackedWorkspace,
   createRestrictedWorkspaceOps,
+  createVisibleChatTurn,
   ensureSealedArtifactForRevision,
+  extractChatHistoryFromSnapshot,
   extractEvidenceRetentionTopDir,
+  formatDesignConstraintsPromptBlock,
   generateCandidateAsset,
   importLocalCandidateAsset,
   inspectGlbInWorkspace,
   isProcessAlive,
   probeImageBytes,
   pruneOrphanedExternalStaging,
+  readDesignConstraintsFromSourceRev,
   readPlaytestScreenshotDataUrls,
   renameWithWindowsRetry,
   resolveWorkspacePath,
+  withExclusiveWorkspaceLock,
   type CasPruneResult,
   type CasStorageUsage,
   type GlbInspectionReport,
   type PlaytestExecutor,
   type ProjectSyncState,
   type TurnExecutionResult,
+  type VerifiedSourceSnapshot,
 } from "@pressmake/core";
 import { decodeUtf8, listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
@@ -93,6 +101,7 @@ import {
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GenerateTtsAssetRequestSchema,
+  GetChatHistoryRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
@@ -126,6 +135,7 @@ import {
   type ExportSourceZipRequest,
   type GenerateAndAdoptAssetRequest,
   type GenerateTtsAssetRequest,
+  type GetChatHistoryRequest,
   type GetProjectStorageStatsRequest,
   type GetRevisionEvidenceRequest,
   type GetRevisionSummaryRequest,
@@ -149,6 +159,7 @@ import {
   type SubmitTuningSaveRequest,
   type UpdateLockedRulesRequest,
 } from "./rpc.js";
+import { diffSourceSnapshots } from "./revision-diff.js";
 import {
   buildDeterministicZip,
   exportSealedArtifactToZip,
@@ -337,6 +348,7 @@ export interface RevisionDiffSummary {
   previousConfigValues: Record<string, number | boolean> | null;
   assetSlots: Array<{ slotId: string; label: string; adoptedPath: string; source: string; adoptedHash: string }>;
   previousAssetSlots: Array<{ slotId: string; label: string; adoptedPath: string; source: string; adoptedHash: string }> | null;
+  fileDiff?: RevisionCodeDiff;
 }
 
 export type WorkspaceFileKind = "code" | "json" | "image" | "audio" | "model3d" | "other";
@@ -1015,7 +1027,7 @@ export class StudioHost {
         commandId: `studio-bootstrap-v1-${randomUUID().slice(0, 8)}`,
         projectId: ctx.project.projectId,
         expectedRevision: 0,
-        expectedCasVersion: 0,
+        expectedCasVersion: proj.pointers.casVersion,
         workerEpoch: proj.pointers.workerEpoch,
         kind: "create",
         prompt: `Initialize verified v1 for ${ctx.project.name}`,
@@ -1440,19 +1452,24 @@ export class StudioHost {
       );
     }
 
-    for (const [planId, pending] of this.pendingPlans) {
-      if (pending.projectId === ctx.project.projectId) {
-        this.pendingPlans.delete(planId);
-      }
-    }
-
-    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
-    const targetRev = sync?.previewRev ?? 0;
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId)!;
+    const empty = makeInitialEmptySessionSnapshot();
     ctx.ledger.updateSessionSnapshot(
       ctx.project.projectId,
-      targetRev,
-      makeInitialEmptySessionSnapshot(),
+      sync.previewRev ?? 0,
+      empty,
+      {
+        expectedCasVersion: sync.casVersion,
+        reset: true,
+        items: [{
+          id: randomUUID(), role: "reset", text: "已开启新对话，当前游戏版本已保留",
+          adapterKind: empty.adapterKind, timestamp: empty.savedAt,
+        }],
+      },
     );
+    for (const [planId, pending] of this.pendingPlans) {
+      if (pending.projectId === ctx.project.projectId) this.pendingPlans.delete(planId);
+    }
     return { ok: true };
   }
 
@@ -1470,12 +1487,12 @@ export class StudioHost {
       );
     }
 
-    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
-    const targetRev = sync?.previewRev ?? 0;
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId)!;
+    const targetRev = sync.previewRev ?? 0;
     const currentSnap =
       targetRev > 0
         ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, targetRev)
-        : (sync?.baselineSessionSnapshot ?? null);
+        : sync.baselineSessionSnapshot;
 
     if (!currentSnap) {
       return {
@@ -1489,25 +1506,52 @@ export class StudioHost {
       };
     }
 
-    if (currentSnap.adapterKind === "pi-sdk") {
-      const compacted = compactPiSessionSnapshot(currentSnap, req.customInstructions);
-      if (compacted.nextSnapshot) {
-        ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, compacted.nextSnapshot);
-      }
-      return compacted.result;
+    const { nextSnapshot, result } = currentSnap.adapterKind === "pi-sdk"
+      ? compactPiSessionSnapshot(currentSnap, req.customInstructions)
+      : currentSnap.adapterKind === "mock"
+        ? compactMockSessionSnapshot(currentSnap, req.customInstructions)
+        : compactExternalCliSnapshot(currentSnap, targetRev, req.customInstructions);
+    if (!nextSnapshot) return result;
+    if (result.afterEntries >= result.beforeEntries) {
+      return {
+        ...result,
+        afterEntries: result.beforeEntries,
+        ...(result.estimatedTokensBefore !== undefined ? { estimatedTokensAfter: result.estimatedTokensBefore } : {}),
+        summary: "当前对话上下文已经很精简，无需压缩。",
+      };
     }
+    ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, nextSnapshot, {
+      expectedCasVersion: sync.casVersion,
+      items: [{
+        id: randomUUID(), role: "compaction", text: result.summary,
+        timestamp: nextSnapshot.savedAt, adapterKind: nextSnapshot.adapterKind,
+      }],
+    });
+    return result;
+  }
 
-    if (currentSnap.adapterKind === "mock") {
-      const compacted = compactMockSessionSnapshot(currentSnap, req.customInstructions);
-      if (compacted.nextSnapshot) {
-        ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, compacted.nextSnapshot);
-      }
-      return compacted.result;
-    }
+  async getChatHistory(
+    rawReq: GetChatHistoryRequest,
+  ): Promise<{ items: ChatHistoryItem[]; adapterKind: string; revision: number }> {
+    const req = GetChatHistoryRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
 
-    const compacted = compactExternalCliSnapshot(currentSnap, targetRev, req.customInstructions);
-    ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, compacted.nextSnapshot);
-    return compacted.result;
+    const projectId = ctx.project.projectId;
+    const targetRev = req.revision ?? (ctx.ledger.getProject(projectId)?.pointers.previewRev ?? 0);
+    const visible = ctx.ledger.getVisibleChat(projectId, req.revision);
+    if (visible) return { items: visible, adapterKind: visible.at(-1)?.adapterKind ?? "none", revision: targetRev };
+    const snap =
+      targetRev > 0
+        ? ctx.ledger.getSessionSnapshot(projectId, targetRev)
+        : ctx.ledger.getProjectSyncState(projectId)?.baselineSessionSnapshot;
+    const items = extractChatHistoryFromSnapshot(snap);
+    return {
+      items,
+      adapterKind: snap?.adapterKind ?? "none",
+      revision: targetRev,
+    };
   }
 
   async submitTuningSave(
@@ -1789,29 +1833,40 @@ export class StudioHost {
     if (!rev) {
       throw new Error(`Revision v${req.revision} not found`);
     }
-    const prevRev =
-      rev.parentRevision !== null
-        ? ctx.ledger.getRevision(ctx.project.projectId, rev.parentRevision)
-        : req.revision > 1
-          ? ctx.ledger.getRevision(ctx.project.projectId, req.revision - 1)
-          : null;
+    let prevRev: RevisionRecord | null;
+    if (req.compareToRevision !== undefined) {
+      prevRev = ctx.ledger.getRevision(ctx.project.projectId, req.compareToRevision);
+      if (!prevRev) {
+        throw new Error(`Comparison revision v${req.compareToRevision} not found`);
+      }
+    } else {
+      prevRev =
+        rev.parentRevision !== null
+          ? ctx.ledger.getRevision(ctx.project.projectId, rev.parentRevision)
+          : req.revision > 1
+            ? ctx.ledger.getRevision(ctx.project.projectId, req.revision - 1)
+            : null;
+    }
 
-    const readConfigAndAssets = async (sourceRev: string, revLabel: string) => {
-      const rawCfg = await ctx.store.readSourceFile(sourceRev, "src/config.json");
+    const readConfigAndAssets = async (source: VerifiedSourceSnapshot, revLabel: string) => {
+      const maxMetadataBytes = 4 * 1024 * 1024;
+      const [rawCfg, rawAssets] = await Promise.all([
+        source.readFile("src/config.json", maxMetadataBytes),
+        source.readFile("src/assets.manifest.json", maxMetadataBytes),
+      ]);
       if (rawCfg === null) {
         throw new Error(`CAS source snapshot for ${revLabel} is missing src/config.json`);
       }
-      const parsedCfg = JSON.parse(rawCfg) as { values?: Record<string, number | boolean> };
+      const parsedCfg = JSON.parse(rawCfg.toString("utf8")) as { values?: Record<string, number | boolean> };
       if (!parsedCfg?.values || typeof parsedCfg.values !== "object" || Array.isArray(parsedCfg.values)) {
         throw new Error(`Invalid src/config.json in CAS snapshot for ${revLabel}`);
       }
       const configValues: Record<string, number | boolean> = parsedCfg.values;
 
-      const rawAssets = await ctx.store.readSourceFile(sourceRev, "src/assets.manifest.json");
       if (rawAssets === null) {
         throw new Error(`CAS source snapshot for ${revLabel} is missing src/assets.manifest.json`);
       }
-      const parsedAssets = JSON.parse(rawAssets) as {
+      const parsedAssets = JSON.parse(rawAssets.toString("utf8")) as {
         slots?: Array<{
           slotId: string;
           label: string;
@@ -1833,8 +1888,15 @@ export class StudioHost {
       return { configValues, assetSlots };
     };
 
-    const current = await readConfigAndAssets(rev.sourceRev, `v${rev.revision}`);
-    const previous = prevRev ? await readConfigAndAssets(prevRev.sourceRev, `v${prevRev.revision}`) : null;
+    const currentSource = ctx.store.openSourceSnapshot(rev.sourceRev);
+    const previousSource = prevRev?.sourceRev === rev.sourceRev ? currentSource :
+      prevRev ? ctx.store.openSourceSnapshot(prevRev.sourceRev) : null;
+    const [target, base] = await Promise.all([currentSource, previousSource]);
+    const [current, previous, fileDiff] = await Promise.all([
+      readConfigAndAssets(target, `v${rev.revision}`),
+      base && prevRev ? readConfigAndAssets(base, `v${prevRev.revision}`) : null,
+      req.includeFileDiff !== false ? diffSourceSnapshots(base, target) : null,
+    ]);
     this.assertNotClosing(ctx);
     return {
       revision: rev,
@@ -1843,6 +1905,7 @@ export class StudioHost {
       previousConfigValues: previous ? previous.configValues : null,
       assetSlots: current.assetSlots,
       previousAssetSlots: previous ? previous.assetSlots : null,
+      ...(fileDiff ? { fileDiff } : {}),
     };
   }
 
@@ -2194,11 +2257,6 @@ export class StudioHost {
       };
 
       const isInitialCreate = req.expectedRevision === 0;
-      if (isInitialCreate && req.expectedCasVersion !== 0) {
-        throw new LedgerConflictError(
-          `Initial v1 manual edit requires expectedCasVersion=0 (got ${req.expectedCasVersion})`,
-        );
-      }
       return this.runOrchestratedTurn({
         ctx,
         kind: isInitialCreate ? "create" : "edit",
@@ -2212,7 +2270,7 @@ export class StudioHost {
               commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
               projectId: ctx.project.projectId,
               expectedRevision: 0,
-              expectedCasVersion: 0,
+              expectedCasVersion: req.expectedCasVersion,
               workerEpoch: latestProj.pointers.workerEpoch,
               kind: "create",
               prompt: fileSummary,
@@ -2448,6 +2506,7 @@ export class StudioHost {
         ctx, req.expectedRevision, req.expectedCasVersion,
       );
       const attemptId = `plan-${randomUUID().slice(0, 8)}`;
+      const constraints = await readDesignConstraintsFromSourceRev(ctx.store, baseSourceRev);
 
       const staging = await ctx.store.createIsolatedStagingFromSourceRev(
         baseSourceRev,
@@ -2479,9 +2538,11 @@ export class StudioHost {
             ...(req.questionnaireQuestions ? { questionnaireQuestions: req.questionnaireQuestions } : {}),
             workspaceDir: staging.stagingWorkspace,
             privateTmpDir: staging.privateTmpDir,
-            systemPrompt:
-              `You are planning edits for Press Make project "${ctx.project.name}" (${ctx.project.engineId}). ` +
+            systemPrompt: [
+              `You are planning edits for Press Make project "${ctx.project.name}" (${ctx.project.engineId}).`,
               "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
+              ...(constraints ? [formatDesignConstraintsPromptBlock(constraints)] : []),
+            ].join("\n\n"),
             userPrompt: req.prompt,
             ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
             ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
@@ -2520,6 +2581,17 @@ export class StudioHost {
             ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
           })
         : undefined;
+      if (ok) {
+        const reply = [
+          res.finalText.trim(),
+          ...(boundPlan ? [boundPlan.title, boundPlan.summary, ...boundPlan.steps.map((step) => `${step.title} — ${step.detail}`)] : []),
+          ...(res.questionnaire?.questions.map((question) => question.question) ?? []),
+        ].filter(Boolean).join("\n");
+        ctx.ledger.appendVisibleChat(
+          ctx.project.projectId, baseRevision, req.expectedCasVersion,
+          createVisibleChatTurn(req.prompt, reply || "规划完成（未提出修改步骤）。", res.snapshot.adapterKind),
+        );
+      }
       if (boundPlan) {
         this.pendingPlans.set(boundPlan.planId, {
           projectId: ctx.project.projectId,
@@ -2621,11 +2693,6 @@ export class StudioHost {
           ].filter(Boolean).join("\n")
         : undefined;
       const isInitialCreate = req.expectedRevision === 0;
-      if (isInitialCreate && req.expectedCasVersion !== 0) {
-        throw new LedgerConflictError(
-          `Initial v1 AI turn requires expectedCasVersion=0 (got ${req.expectedCasVersion})`,
-        );
-      }
       const turnPrompt = approved?.plan.prompt ?? req.prompt;
       const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
       const res = await this.runOrchestratedTurn({
@@ -2634,6 +2701,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: session,
+        recordVisibleChat: true,
         ...(approvedPlanContext ? { approvedPlanContext } : {}),
         ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
@@ -2649,7 +2717,7 @@ export class StudioHost {
               commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
               projectId: ctx.project.projectId,
               expectedRevision: 0,
-              expectedCasVersion: 0,
+              expectedCasVersion: req.expectedCasVersion,
               workerEpoch,
               kind: "create",
               prompt: turnPrompt,
@@ -2672,11 +2740,6 @@ export class StudioHost {
         if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();
         throw err;
       });
-      if (approved && res.errorCode === "LOCKED_RULE_VIOLATION" &&
-          this.activeProject === ctx && !this.closingProjects.has(ctx) &&
-          ctx.ledger.getProjectSyncState(ctx.project.projectId)?.casVersion === approved.baseCasVersion) {
-        this.pendingPlans.set(approved.plan.planId, approved);
-      }
       if (res.generatedImages?.length) {
         for (const img of res.generatedImages) {
           const clean = img.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
@@ -2899,7 +2962,7 @@ export class StudioHost {
               commandId: `studio-tts-${randomUUID().slice(0, 8)}`,
               projectId: ctx.project.projectId,
               expectedRevision: 0,
-              expectedCasVersion: 0,
+              expectedCasVersion,
               workerEpoch: latestProj.pointers.workerEpoch,
               kind: "create",
               prompt: summary,
@@ -3278,11 +3341,27 @@ export class StudioHost {
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
-    const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-    const baselineIds = meta.constraints?.lockedRules.map((r) => r.id) ?? [];
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    const updateConstraints = (workspaceDir: string) => {
+      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      return ops.updateJsonFile("design-constraints.json", (parsed) => {
+        const current = DesignConstraintsSchema.parse(parsed);
+        const next: DesignConstraints = { ...current, lockedRules: req.lockedRules };
+        if (req.customInstructions !== undefined) {
+          const instructions = req.customInstructions.trim();
+          if (instructions) next.customInstructions = instructions;
+          else delete next.customInstructions;
+        }
+        return DesignConstraintsSchema.parse(next);
+      });
+    };
 
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      if (req.expectedRevision === 0) {
+        return this.updateBlankProjectConstraints(ctx, req.expectedCasVersion, updateConstraints, abortController.signal);
+      }
+      const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+      const baselineIds = meta.constraints?.lockedRules.map((r) => r.id) ?? [];
       const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
       const existingSnap =
         sync && sync.previewRev !== null
@@ -3292,20 +3371,16 @@ export class StudioHost {
       const ruleUpdaterSession: CodingSession = {
         adapterKind: baseSession.adapterKind,
         async run(runReq) {
-          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
-          await ops.updateJsonFile("design-constraints.json", (parsed) => {
-            const current = DesignConstraintsSchema.parse(parsed);
-            return DesignConstraintsSchema.parse({
-              ...current,
-              lockedRules: req.lockedRules,
-            });
-          });
+          await updateConstraints(runReq.workspaceDir);
           return {
             attemptId: runReq.attemptId,
             disposition: "settled",
             settled: true,
             cancelled: false,
-            finalText: `Updated locked design rules (${req.lockedRules.length} pinned)`,
+            finalText:
+              req.customInstructions !== undefined
+                ? `Updated design constraints (${req.lockedRules.length} pinned rules & project instructions)`
+                : `Updated locked design rules (${req.lockedRules.length} pinned)`,
             inputTokens: 0,
             outputTokens: 0,
             costUsd: 0,
@@ -3327,6 +3402,7 @@ export class StudioHost {
         abortController,
         sessionOverride: ruleUpdaterSession,
         authorizedRuleChangeIds: [...new Set([...baselineIds, ...req.lockedRules.map((r) => r.id)])],
+        allowCustomInstructionsChange: req.customInstructions !== undefined,
         maxAiRepairRounds: 0,
         command: {
           commandId: `studio-rules-${randomUUID().slice(0, 8)}`,
@@ -3343,6 +3419,59 @@ export class StudioHost {
     });
   }
 
+  private async updateBlankProjectConstraints(
+    ctx: OpenProjectSession,
+    expectedCasVersion: number,
+    updateConstraints: (workspaceDir: string) => Promise<unknown>,
+    signal: AbortSignal,
+  ): Promise<TurnExecutionResult> {
+    const projectId = ctx.project.projectId;
+    const { leaseId, workerEpoch } = ctx.ledger.acquireMaintenanceLease(projectId);
+    let committedVersion: number | undefined;
+    try {
+      const sync = ctx.ledger.getProjectSyncState(projectId)!;
+      if (sync.previewRev !== null || sync.casVersion !== expectedCasVersion ||
+          sync.syncedCasVersion !== sync.casVersion || !sync.baselineSourceRev) {
+        throw new LedgerConflictError("Project baseline changed before saving instructions");
+      }
+      const previousSourceRev = sync.baselineSourceRev;
+      const staged = await ctx.store.createIsolatedStagingFromSourceRev(previousSourceRev);
+      try {
+        await updateConstraints(staged.stagingWorkspace);
+        signal.throwIfAborted();
+        const { sourceRev } = await ctx.store.snapshotSource(staged.stagingWorkspace);
+        if (sourceRev === previousSourceRev) return { attemptId: leaseId, committed: true, keptRevision: null };
+
+        await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
+          await ctx.store.restoreSource(sourceRev, ctx.canonicalWorkspaceDir, {
+            beforeApply: async () => {
+              const liveSourceRev = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
+              if (liveSourceRev !== previousSourceRev) {
+                throw new LedgerConflictError("Workspace files changed before saving project instructions");
+              }
+              signal.throwIfAborted();
+              this.assertNotClosing(ctx);
+              committedVersion = ctx.ledger.commitUpdatedBaseline({
+                projectId, leaseId, workerEpoch, expectedCasVersion, previousSourceRev, sourceRev,
+              });
+            },
+          });
+          ctx.ledger.completeWorkspaceSync({
+            projectId, attemptId: leaseId, expectedWorkerEpoch: workerEpoch, expectedCasVersion: committedVersion!,
+          });
+        });
+      } finally {
+        await staged.cleanup().catch(() => {});
+      }
+      return { attemptId: leaseId, committed: true, keptRevision: null };
+    } catch (err) {
+      if (committedVersion === undefined) throw err;
+      return { attemptId: leaseId, committed: true, keptRevision: null, workspaceSyncPending: true };
+    } finally {
+      this.safeReleaseMaintenanceLease(ctx, leaseId);
+    }
+  }
+
   private async runOrchestratedTurn(params: {
     ctx: OpenProjectSession;
     kind: TurnCommandKind;
@@ -3352,6 +3481,8 @@ export class StudioHost {
     sessionOverride?: CodingSession;
     verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
     authorizedRuleChangeIds?: readonly string[];
+    allowCustomInstructionsChange?: boolean;
+    recordVisibleChat?: boolean;
     stageScreenshotDataUrl?: string;
     userAttachments?: readonly UserPromptImageAttachment[];
     resumeFromCandidateSourceRev?: string;
@@ -3407,6 +3538,7 @@ export class StudioHost {
       },
       onPhaseHook: (phase) => {
         if (phase === "after_sql_commit") {
+          if (params.consumePlanId) this.pendingPlans.delete(params.consumePlanId);
           turnState.sqlCommitted = true;
           turnState.cancellable = false;
           turnState.phase = "syncing";
@@ -3420,9 +3552,6 @@ export class StudioHost {
         params.command,
         (ev) => {
           if (ev.type === "turn_started") {
-            if (params.consumePlanId && !abortController.signal.aborted) {
-              this.pendingPlans.delete(params.consumePlanId);
-            }
             turnState.attemptId = ev.attemptId;
             turnState.phase = "running";
           } else if (ev.type === "ai_repair_started") {
@@ -3443,6 +3572,8 @@ export class StudioHost {
           ...(params.authorizedRuleChangeIds
             ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }
             : {}),
+          ...(params.allowCustomInstructionsChange ? { allowCustomInstructionsChange: true } : {}),
+          ...(params.recordVisibleChat ? { recordVisibleChat: true } : {}),
           ...(params.stageScreenshotDataUrl
             ? { stageScreenshotDataUrl: params.stageScreenshotDataUrl }
             : {}),

@@ -492,6 +492,7 @@ export const AiSettingsSchema = z.object({
   providers: z.record(z.string().min(1).max(64), BuiltinProviderOverrideSchema).optional(),
   customProviders: z.array(CustomProviderConfigSchema).max(32).optional(),
   mediaDefaults: MediaDefaultsSchema.optional(),
+  customInstructions: z.string().max(4000).optional(),
   media: MediaGenerationSettingsSchema.optional(),
 });
 export type AiSettings = z.infer<typeof AiSettingsSchema>;
@@ -558,6 +559,208 @@ export const ProjectCostSummarySchema = z.object({
   imageGenerations: SafeNonNegativeIntSchema,
 });
 export type ProjectCostSummary = z.infer<typeof ProjectCostSummarySchema>;
+
+export const ChatHistoryItemSchema = z
+  .object({
+    id: z.string().min(1),
+    role: z.enum(["user", "assistant", "compaction", "reset"]),
+    text: z.string(),
+    timestamp: z.string().optional(),
+    toolSummary: z.string().optional(),
+    adapterKind: z.string().min(1),
+  })
+  .strict();
+export type ChatHistoryItem = z.infer<typeof ChatHistoryItemSchema>;
+
+export const RevisionDiffLineSchema = z
+  .object({
+    kind: z.enum(["context", "add", "del", "hunk"]),
+    text: z.string(),
+    oldLine: z.number().int().positive().optional(),
+    newLine: z.number().int().positive().optional(),
+    noNewlineAtEnd: z.boolean().optional(),
+  })
+  .strict();
+export type RevisionDiffLine = z.infer<typeof RevisionDiffLineSchema>;
+
+export const RevisionFileDiffEntrySchema = z
+  .object({
+    path: z.string().min(1),
+    status: z.enum(["added", "modified", "deleted"]),
+    addedLines: SafeNonNegativeIntSchema,
+    removedLines: SafeNonNegativeIntSchema,
+    isBinary: z.boolean(),
+    truncated: z.boolean(),
+    approximate: z.boolean().optional(),
+    oldBytes: SafeNonNegativeIntSchema,
+    newBytes: SafeNonNegativeIntSchema,
+    lines: z.array(RevisionDiffLineSchema),
+  })
+  .strict();
+export type RevisionFileDiffEntry = z.infer<typeof RevisionFileDiffEntrySchema>;
+
+export const RevisionCodeDiffSchema = z
+  .object({
+    filesChanged: SafeNonNegativeIntSchema,
+    totalAdded: SafeNonNegativeIntSchema,
+    totalRemoved: SafeNonNegativeIntSchema,
+    truncatedFiles: z.boolean().default(false),
+    files: z.array(RevisionFileDiffEntrySchema),
+  })
+  .strict();
+export type RevisionCodeDiff = z.infer<typeof RevisionCodeDiffSchema>;
+
+export const AiRequestErrorCategorySchema = z.enum([
+  "auth",
+  "quota",
+  "rate_limit",
+  "context_length",
+  "network",
+  "cli_unavailable",
+  "provider_disabled",
+  "server",
+  "unknown",
+]);
+export type AiRequestErrorCategory = z.infer<typeof AiRequestErrorCategorySchema>;
+
+export const AiRequestErrorDiagnosisSchema = z
+  .object({
+    category: AiRequestErrorCategorySchema,
+    titleZh: z.string().min(1),
+    guidanceZh: z.string().min(1),
+    suggestedSettingsTab: z.enum(["agent", "providers", "godot"]).optional(),
+    httpStatus: z.number().int().positive().optional(),
+    providerId: z.string().optional(),
+    modelId: z.string().optional(),
+    rawMessage: z.string().min(1),
+    diagnosticText: z.string().min(1),
+  })
+  .strict();
+export type AiRequestErrorDiagnosis = z.infer<typeof AiRequestErrorDiagnosisSchema>;
+
+const REDACTED_SECRET = "[REDACTED_SECRET]";
+
+/** Removes common credentials from messages in both the main process and renderer. */
+export function scrubCredentialPatterns(text: string): string {
+  return text
+    .replace(/(\b(?:https?|socks[45][ah]?):\/\/)[^\s/?#<>"]+@(?=[^\s/?#<>"'])/gi, `$1${REDACTED_SECRET}@`)
+    .replace(/(\b(?:(?:proxy-authorization|authorization|x-api-key|api[_-]?key|access[_-]?token|client[_-]?secret)["']?\s*[:=]|key\s*=)\s*)("[^"\r\n]*"|'[^'\r\n]*'|(?:basic|bearer)\s+(?:\[REDACTED_SECRET\]|[^\s,;\]}"']+)|\[REDACTED_SECRET\]|[^\s&#,;\[\]{}<>"']+)/gi,
+      (_match, prefix: string, value: string) => {
+        const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
+        return `${prefix}${quote}${REDACTED_SECRET}${quote}`;
+      })
+    .replace(/(\bBearer\s+)(?:\[REDACTED_SECRET\]|[A-Za-z0-9._~+/=-]+)/gi, `$1${REDACTED_SECRET}`)
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, REDACTED_SECRET);
+}
+
+/**
+ * Classifies an AI request or CLI error into a structured,
+ * creator-friendly Chinese diagnostic card with actionable settings routing and copyable text.
+ */
+export function classifyAiRequestError(
+  rawError: string,
+  context?: { providerId?: string; modelId?: string; engine?: string },
+): AiRequestErrorDiagnosis {
+  const rawMessage = scrubCredentialPatterns(rawError.trim() || "未知错误");
+  const lower = rawMessage.toLowerCase();
+  const statusMatch = /\b(?:http\s*|status(?:\s*code)?[=:\s]+)(4\d\d|5\d\d)\b/i.exec(rawMessage);
+  const httpStatus = statusMatch ? Number(statusMatch[1]) : undefined;
+  const isCli = context?.engine === "codex-cli" || context?.engine === "claude-code" ||
+    /\b(?:codex|claude[- ]code|claude cli)\b/i.test(rawMessage);
+  const authError = httpStatus === 401 || httpStatus === 403 ||
+    /尚未配置.*api key|尚未保存.*api key|missing.*api.?key|invalid.?api.?key|incorrect api key|authentication|not authenticated|auth failed|unauthorized|permission.?denied|forbidden|api key not valid/i.test(rawMessage);
+
+  let category: AiRequestErrorCategory = "unknown";
+  let titleZh = "AI 请求未能完成";
+  let guidanceZh = "请检查当前模型与网络连接后重试，或点击左下角切换其他可用模型。";
+  let suggestedSettingsTab: "agent" | "providers" | "godot" | undefined = "providers";
+
+  if (isCli && (authError || /未启用|未安装|未找到|not found|enoent|not signed in|signed out|未登录|log[ -]?in|incompatible|版本过低/i.test(lower))) {
+    category = "cli_unavailable";
+    titleZh = "本机 CLI 引擎未就绪或未登录";
+    guidanceZh = "请打开「设置 → Agent」检查本机 Codex / Claude Code CLI 的安装路径、启用开关与登录状态。";
+    suggestedSettingsTab = "agent";
+  } else if (/已停用|provider.*disabled|服务商已停用/.test(rawMessage)) {
+    category = "provider_disabled";
+    titleZh = "当前 AI 服务商已停用";
+    guidanceZh = "请打开「设置 → 服务商」重新开启该服务商开关，或在左下角切换到其他已启用模型。";
+    suggestedSettingsTab = "providers";
+  } else if (authError) {
+    category = "auth";
+    titleZh = "API Key 无效或未授权";
+    guidanceZh = "请前往「设置 → 服务商」核对或重新填入该服务商的 API Key，并用「测试连接」确认权限有效。";
+    suggestedSettingsTab = "providers";
+  } else if (
+    /insufficient_quota|quota|billing|credit|balance is too low|free_tier|payment required|exceeded your current quota/i.test(
+      lower,
+    ) ||
+    httpStatus === 402
+  ) {
+    category = "quota";
+    titleZh = "服务商额度或余额不足";
+    guidanceZh = "当前 API Key 所在账户额度已耗尽或处于免费限额，请充值/绑定结算账户，或在左下角切换其他服务商或本地 CLI。";
+    suggestedSettingsTab = "providers";
+  } else if (
+    /rate.?limit|too many requests|resource_exhausted|rpm|tpm/i.test(lower) ||
+    httpStatus === 429
+  ) {
+    category = "rate_limit";
+    titleZh = "触发服务商频率限制（429）";
+    guidanceZh = "请求过于频繁或达到并发上限，建议稍等 10–30 秒后重试，或临时切换到其他备用模型。";
+    suggestedSettingsTab = "agent";
+  } else if (
+    /context.?length|maximum context|token.?limit|too many tokens|prompt is too long|input is too long|max_tokens/i.test(
+      lower,
+    )
+  ) {
+    category = "context_length";
+    titleZh = "对话上下文超出模型长度限制";
+    guidanceZh = "请点击创作流右上角「压缩上下文」或「新开对话」释放上下文窗口（不会影响当前游戏版本），再重试。";
+    suggestedSettingsTab = undefined;
+  } else if (
+    /enotfound|econnrefused|econnreset|etimedout|timeout|timed out|abort|fetch failed|network|socket hang up|certificate|tls|ssl|proxy|eai_again|unreachable/i.test(
+      lower,
+    )
+  ) {
+    category = "network";
+    titleZh = "网络连接超时或无法访问接口";
+    guidanceZh = "请检查网络/代理环境以及该服务商的 Base URL 是否可达（本地网关请确认端口已启动）。";
+    suggestedSettingsTab = "providers";
+  } else if (
+    (httpStatus !== undefined && httpStatus >= 500) ||
+    /overloaded|internal server error|bad gateway|service unavailable|gateway timeout/i.test(lower)
+  ) {
+    category = "server";
+    titleZh = `服务商服务端异常${httpStatus ? `（HTTP ${httpStatus}）` : ""}`;
+    guidanceZh = "上游模型服务暂时过载或不可用，通常等待片刻即可恢复，或可先切换至其他模型。";
+    suggestedSettingsTab = "agent";
+  }
+
+  const engine = context?.engine ? scrubCredentialPatterns(context.engine) : undefined;
+  const providerId = context?.providerId ? scrubCredentialPatterns(context.providerId) : undefined;
+  const modelId = context?.modelId ? scrubCredentialPatterns(context.modelId) : undefined;
+  const diagLines = [
+    `[Press Make AI 诊断]`,
+    `分类: ${category}`,
+    ...(engine ? [`引擎: ${engine}`] : []),
+    ...(providerId ? [`服务商: ${providerId}`] : []),
+    ...(modelId ? [`模型: ${modelId}`] : []),
+    ...(httpStatus ? [`HTTP 状态: ${httpStatus}`] : []),
+    `详情: ${rawMessage.slice(0, 1200)}`,
+  ];
+
+  return {
+    category,
+    titleZh,
+    guidanceZh,
+    ...(suggestedSettingsTab ? { suggestedSettingsTab } : {}),
+    ...(httpStatus ? { httpStatus } : {}),
+    ...(providerId ? { providerId } : {}),
+    ...(modelId ? { modelId } : {}),
+    rawMessage: rawMessage.slice(0, 2000),
+    diagnosticText: diagLines.join("\n"),
+  };
+}
 
 /**
  * Validated Pi SDK 1.3.0 in-memory session snapshot.

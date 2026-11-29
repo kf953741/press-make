@@ -435,6 +435,23 @@
                   <input id="guardrail-new-input" class="text-field" type="text" placeholder="钉一条护栏，例如：保持方向键操作方式不变…" />
                   <button class="outline-btn" id="btn-add-guardrail" type="button">钉选护栏</button>
                 </div>
+                <div class="project-instructions-box" id="project-instructions-box">
+                  <div class="guardrails-head">
+                    <h4>项目级 AI 指令</h4>
+                    <span>仅对当前项目生效，随版本快照持久化保存</span>
+                  </div>
+                  <textarea
+                    id="inp-project-custom-instructions"
+                    class="text-field custom-instructions-textarea"
+                    rows="3"
+                    maxlength="4000"
+                    placeholder="例如：保持俯视角像素风格与清脆打击反馈；UI 尽量简洁，不要添加多余弹窗…"
+                  ></textarea>
+                  <div class="custom-instructions-foot">
+                    <span class="agent-muted" id="project-instructions-count">0 / 4000</span>
+                    <button class="outline-btn" id="btn-save-project-instructions" type="button">保存项目指令</button>
+                  </div>
+                </div>
               </div>
               <div class="panel-foot">
                 <span id="tuning-foot-hint" style="font-size:11px;color:var(--pm-text-3);">
@@ -590,14 +607,26 @@
             </div>
           </div>
 
-          <!-- TAB 5: READ-ONLY DIFF -->
+          <!-- TAB 5: CODE-LEVEL REVISION DIFF -->
           <div class="stage-view" id="view-diff">
             <div class="clean-panel">
               <div class="panel-head">
                 <h3 id="diff-heading">改动明细</h3>
-                <span id="diff-meta">对比当前版本与上一版的参数和素材变化</span>
+                <span id="diff-meta">对比任意两个已验证版本的代码、参数和素材变化</span>
               </div>
-              <div id="diff-body" class="diff-card">创建或打开项目后即可查看每个版本的改动明细。</div>
+              <div class="diff-controls-bar hidden" id="diff-controls-bar">
+                <label class="diff-select-label">
+                  <span>基准版本</span>
+                  <select id="diff-from-select" class="text-field diff-rev-select"></select>
+                </label>
+                <span class="diff-arrow" aria-hidden="true">→</span>
+                <label class="diff-select-label">
+                  <span>目标版本</span>
+                  <select id="diff-to-select" class="text-field diff-rev-select"></select>
+                </label>
+                <span class="diff-stats-pill" id="diff-stats-pill"></span>
+              </div>
+              <div id="diff-body" class="diff-card">创建或打开项目后即可查看每个版本的代码与参数改动明细。</div>
             </div>
           </div>
         </main>
@@ -1037,6 +1066,25 @@
                     </div>
                   </section>
                 </div>
+
+                <!-- Global Custom Instructions (applies to ALL engines & projects) -->
+                <section class="settings-section-card" id="agent-global-instructions-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">全局创作指令（Custom Instructions）</span>
+                    <span class="settings-section-hint">对所有项目与所有对话引擎（BYOK / Codex / Claude Code）生效</span>
+                  </div>
+                  <textarea
+                    id="inp-global-custom-instructions"
+                    class="text-field custom-instructions-textarea"
+                    rows="3"
+                    maxlength="4000"
+                    placeholder="例如：始终用简体中文交流；偏好干净高对比的街机美学与清脆音效反馈；修改代码前优先考虑触屏与键盘双端手感…"
+                  ></textarea>
+                  <div class="custom-instructions-foot">
+                    <span class="agent-muted" id="global-instructions-count">0 / 4000</span>
+                    <button class="outline-btn" id="btn-save-global-instructions" type="button">保存全局指令</button>
+                  </div>
+                </section>
               </div>
 
               <!-- Panel 2: Capability-Driven Providers Registry (OhMyGame-style) -->

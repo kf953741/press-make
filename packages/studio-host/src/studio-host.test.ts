@@ -9,6 +9,7 @@ import {
   PlaytestEvidenceSchema,
   type BuiltArtifact,
   type CodingRunRequest,
+  type CodingRunResult,
   type PlaytestEvidence,
   type PlaytestProfile,
   type SessionSnapshot,
@@ -23,6 +24,8 @@ import {
   StudioHost,
   buildDeterministicZip,
   buildMinimalChildEnv,
+  computeUnifiedTextDiff,
+  extractChatHistoryFromSnapshot,
   extractZipEntries,
   verifyItchHtml5Zip,
   type SecretCipherBackend,
@@ -3297,6 +3300,384 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       } finally {
         db.close();
       }
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("M6: computes code-level CAS revision diffs, restores chat history across adapters, and persists project customInstructions", async () => {
+    // 1. Pure unified diff unit checks
+    const diffRes = computeUnifiedTextDiff(
+      "line 1\nconst speed = 10;\nline 3\n",
+      "line 1\nconst speed = 18;\nconst boost = 2;\nline 3\n",
+    );
+    expect(diffRes.addedLines).toBe(2);
+    expect(diffRes.removedLines).toBe(1);
+    expect(diffRes.lines.some((l) => l.kind === "del" && l.text.includes("speed = 10"))).toBe(true);
+    expect(diffRes.lines.some((l) => l.kind === "add" && l.text.includes("boost = 2"))).toBe(true);
+
+    // 2. Chat history extraction across pi-sdk and external-cli snapshots
+    const nowIso = new Date().toISOString();
+    const piSnap = PiSessionSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "pi-sdk",
+      provider: "openai",
+      modelId: "gpt-4.1",
+      headerJson: JSON.stringify({ type: "session", version: 3, id: "s-1", timestamp: nowIso, cwd: "/tmp/p" }),
+      entriesJson: JSON.stringify([
+        { id: "e1", parentId: null, timestamp: nowIso, type: "message", message: { role: "user", content: "Make jump snappier\n[Selected Object]\nplayer" } },
+        {
+          id: "e2",
+          parentId: "e1",
+          timestamp: nowIso,
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "tc1", name: "write_file", arguments: { path: "src/main.ts" } },
+              { type: "text", text: "Tightened gravity and jump impulse." },
+            ],
+          },
+        },
+        { id: "e3", parentId: "e2", timestamp: nowIso, type: "compaction", summary: "Compacted turn 1", firstKeptEntryId: "e2", tokensBefore: 2000 },
+      ]),
+      activeLeafId: "e3",
+      savedAt: nowIso,
+    });
+    const piHistory = extractChatHistoryFromSnapshot(piSnap);
+    expect(piHistory.map((h) => h.role)).toEqual(["user", "assistant", "compaction"]);
+    expect(piHistory[0]?.text).toBe("Make jump snappier");
+    expect(piHistory[1]?.toolSummary).toContain("write_file");
+
+    const cliHistory = extractChatHistoryFromSnapshot({
+      formatVersion: 1,
+      adapterKind: "codex-cli",
+      provider: "codex-cli",
+      modelId: "gpt-6.2-sol",
+      restoreCapability: "full",
+      cliSessionId: "thr-1",
+      payloadJson: JSON.stringify({
+        transcript: [
+          { role: "user", text: "Add fog shader" },
+          { role: "assistant", text: "Added subtle depth fog." },
+        ],
+      }),
+      activeLeafId: "thr-1",
+      savedAt: nowIso,
+    });
+    expect(cliHistory).toHaveLength(2);
+    expect(cliHistory[1]?.text).toBe("Added subtle depth fog.");
+
+    // 3. End-to-end StudioHost: fileDiff in getRevisionSummary(compareToRevision), getChatHistory, and project customInstructions!
+    const targetDir = path.join(tmpRoot, "m6-host-e2e");
+    let capturedSystemPrompt = "";
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: ({ initialSnapshot }) => {
+        const base = createDeterministicStudioSession(initialSnapshot);
+        return {
+          adapterKind: base.adapterKind,
+          async run(req) {
+            capturedSystemPrompt = req.systemPrompt;
+            if (req.userPrompt.startsWith("unauthorized ")) {
+              const file = path.join(req.workspaceDir, "design-constraints.json");
+              const constraints = JSON.parse(await readFile(file, "utf8"));
+              if (req.userPrompt === "unauthorized deletion") delete constraints.customInstructions;
+              else constraints.customInstructions = "instructions supplied by the AI";
+              await writeFile(file, JSON.stringify(constraints));
+            }
+            await writeFile(path.join(req.workspaceDir, "src", "m6-feature.ts"), "export const M6_FLAG = true;\n", "utf8");
+            const ts = new Date().toISOString();
+            const nextSnap = PiSessionSnapshotSchema.parse({
+              formatVersion: 1,
+              adapterKind: "pi-sdk",
+              provider: "openai",
+              modelId: "gpt-4.1",
+              headerJson: JSON.stringify({ type: "session", version: 3, id: "s-m6", timestamp: ts, cwd: req.workspaceDir }),
+              entriesJson: JSON.stringify([
+                { id: "u1", parentId: null, timestamp: ts, type: "message", message: { role: "user", content: req.userPrompt } },
+                { id: "a1", parentId: "u1", timestamp: ts, type: "message", message: { role: "assistant", content: [{ type: "text", text: "Added src/m6-feature.ts with crisp pixel style." }] } },
+              ]),
+              activeLeafId: "a1",
+              savedAt: ts,
+            });
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled",
+              settled: true,
+              cancelled: false,
+              finalText: "Added src/m6-feature.ts with crisp pixel style.",
+              inputTokens: 10,
+              outputTokens: 10,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock",
+              snapshot: nextSnap,
+            };
+          },
+          cancel: (id) => base.cancel(id),
+          awaitSettled: (id) => base.awaitSettled(id),
+          exportSnapshot: () => base.exportSnapshot(),
+          restore: (s) => base.restore(s),
+        };
+      },
+    });
+    try {
+      const created = await host.createProject({
+        targetDir,
+        name: "M6 Diff & History",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const boot = await host.ensureV1Bootstrapped(ids);
+      expect(boot?.committed, boot?.errorMessage).toBe(true);
+      const snapV1 = await host.getProjectState();
+      await expect(host.submitAgentTurn({
+        ...ids, prompt: "unauthorized addition", expectedRevision: 1, expectedCasVersion: snapV1.pointers.casVersion,
+      })).resolves.toMatchObject({ committed: false, errorCode: "LOCKED_RULE_VIOLATION" });
+
+      // Update project-level customInstructions via updateLockedRules -> commits v2
+      const rulesRes = await host.updateLockedRules({
+        ...ids,
+        lockedRules: snapV1.constraints?.lockedRules ?? [],
+        customInstructions: "保持纯像素风格，禁止引入多余弹窗 UI",
+        expectedRevision: 1,
+        expectedCasVersion: snapV1.pointers.casVersion,
+      });
+      expect(rulesRes.committed, rulesRes.errorMessage).toBe(true);
+      const snapV2 = await host.getProjectState();
+      expect(snapV2.constraints?.customInstructions).toBe("保持纯像素风格，禁止引入多余弹窗 UI");
+      for (const prompt of ["unauthorized rewrite", "unauthorized deletion"]) {
+        await expect(host.submitAgentTurn({
+          ...ids, prompt, expectedRevision: 2, expectedCasVersion: snapV2.pointers.casVersion,
+          authorizedRuleChangeIds: ["customInstructions"],
+        })).resolves.toMatchObject({ committed: false, keptRevision: 2, errorCode: "LOCKED_RULE_VIOLATION" });
+      }
+      expect((await host.getProjectState()).constraints?.customInstructions).toBe(snapV2.constraints?.customInstructions);
+
+      // Submit AI turn -> verifies project customInstructions injected into systemPrompt -> commits v3
+      const aiRes = await host.submitAgentTurn({
+        ...ids,
+        prompt: "Add m6 feature flag",
+        expectedRevision: 2,
+        expectedCasVersion: snapV2.pointers.casVersion,
+      });
+      expect(aiRes.committed, aiRes.errorMessage).toBe(true);
+      expect(capturedSystemPrompt).toContain("保持纯像素风格，禁止引入多余弹窗 UI");
+
+      // getRevisionSummary(v3, compareToRevision: v1) exposes real fileDiff across revisions!
+      const summaryV3vsV1 = await host.getRevisionSummary({
+        ...ids,
+        revision: 3,
+        compareToRevision: 1,
+      });
+      expect(summaryV3vsV1.previousRevision?.revision).toBe(1);
+      expect(summaryV3vsV1.fileDiff?.filesChanged).toBeGreaterThanOrEqual(2);
+      const addedFeature = summaryV3vsV1.fileDiff?.files.find((f) => f.path === "src/m6-feature.ts");
+      expect(addedFeature?.status).toBe("added");
+      expect(addedFeature?.addedLines).toBe(1);
+      expect(addedFeature?.lines.some((l) => l.kind === "add" && l.text.includes("M6_FLAG"))).toBe(true);
+
+      const realOpen = LocalCasStore.prototype.openSourceSnapshot;
+      const metadataReads: string[] = [];
+      const open = vi.spyOn(LocalCasStore.prototype, "openSourceSnapshot").mockImplementation(async function (
+        this: LocalCasStore, sourceRev,
+      ) {
+        const source = await realOpen.call(this, sourceRev);
+        return { ...source, readFile: (file, maxBytes) => {
+          metadataReads.push(file);
+          return source.readFile(file, maxBytes);
+        } };
+      });
+      try {
+        const light = await host.getRevisionSummary({ ...ids, revision: 3, compareToRevision: 1, includeFileDiff: false });
+        expect(light).not.toHaveProperty("fileDiff");
+        expect(light.configValues).toEqual(summaryV3vsV1.configValues);
+        expect(light.previousAssetSlots).toEqual(summaryV3vsV1.previousAssetSlots);
+        expect(open).toHaveBeenCalledTimes(2);
+        expect(metadataReads.sort()).toEqual([
+          "src/assets.manifest.json", "src/assets.manifest.json", "src/config.json", "src/config.json",
+        ]);
+      } finally {
+        open.mockRestore();
+      }
+
+      // getChatHistory returns structured persisted chat history for the active revision!
+      const historyRes = await host.getChatHistory(ids);
+      expect(historyRes.revision).toBe(3);
+      expect(historyRes.items.length).toBeGreaterThanOrEqual(1);
+      const snapV3 = await host.getProjectState();
+      await expect(host.updateLockedRules({
+        ...ids, expectedRevision: 3, expectedCasVersion: snapV3.pointers.casVersion,
+        lockedRules: snapV3.constraints?.lockedRules ?? [], customInstructions: "",
+      })).resolves.toMatchObject({ committed: true });
+      expect((await host.getProjectState()).constraints?.customInstructions).toBeUndefined();
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it("saves instructions at revision zero, fences the old baseline, and retries the approved plan after upstream failure", async () => {
+    const targetDir = path.join(tmpRoot, "m6-blank-directions");
+    const planRequests: CodingRunRequest[] = [];
+    const attempts: CodingRunRequest[] = [];
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: ({ initialSnapshot }) => {
+        const base = createDeterministicStudioSession(initialSnapshot);
+        return {
+          ...base,
+          async run(req): Promise<CodingRunResult> {
+            const result = await base.run(req);
+            if (req.mode === "plan") {
+              planRequests.push(req);
+              return {
+                ...result, finalText: "Ready to plan",
+                plan: {
+                  planId: "fixture-plan", title: "Creator plan", summary: "Add pixel art",
+                  steps: [{ id: "draw", title: "Draw", detail: "Use a fixed palette" }],
+                  baseRevision: req.baseRevision!, baseSourceRev: req.baseSourceRev!,
+                  prompt: req.userPrompt, createdAt: new Date().toISOString(),
+                },
+              };
+            }
+            attempts.push(req);
+            return attempts.length === 1 ? { ...result, errorMessage: "HTTP 503 unavailable" } : result;
+          },
+        };
+      },
+    });
+    try {
+      const created = await host.createProject({
+        targetDir, name: "Blank instructions", engineId: "phaser-2d", skeletonId: "blank", autoBootstrapV1: false,
+      });
+      let ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const base = { expectedRevision: 0, expectedCasVersion: created.pointers.casVersion };
+      const previous = await host.submitPlanTurn({ ...ids, ...base, prompt: "Original plan" });
+      const instructions = "Use a 16-color pixel art palette";
+      await expect(host.updateLockedRules({
+        ...ids, ...base, lockedRules: [], customInstructions: ` ${instructions} `,
+      })).resolves.toMatchObject({ committed: true, keptRevision: null });
+      const updated = await host.getProjectState();
+      expect(updated.pointers.previewRev).toBeNull();
+      expect(updated.pointers.casVersion).toBe(base.expectedCasVersion + 1);
+      expect(updated.revisions).toEqual([]);
+      expect(updated.constraints?.customInstructions).toBe(instructions);
+      await expect(host.updateLockedRules({ ...ids, ...base, lockedRules: [], customInstructions: "stale writer" }))
+        .rejects.toMatchObject({ code: "CAS_CONFLICT" });
+      await expect(host.submitAgentTurn({
+        ...ids, ...base, prompt: "Original plan", approvedPlanId: previous.plan!.planId,
+      })).rejects.toMatchObject({ code: "PLAN_STALE" });
+
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir: targetDir, autoBootstrapV1: false });
+      ids = { ...ids, projectSessionId: reopened.projectSessionId };
+      expect(reopened.constraints?.customInstructions).toBe(instructions);
+      expect((await host.getChatHistory(ids)).items.map((item) => item.text)).toContain("Original plan");
+      const baseline = { expectedRevision: 0, expectedCasVersion: reopened.pointers.casVersion };
+      const current = await host.submitPlanTurn({ ...ids, ...baseline, prompt: "Plan again" });
+      expect(current.ok).toBe(true);
+      expect(current.baseSourceRev).not.toBe(previous.baseSourceRev);
+      expect(planRequests.at(-1)?.systemPrompt).toContain("STRICT READ-ONLY PLAN MODE");
+      expect(planRequests.at(-1)?.systemPrompt).toContain(instructions);
+
+      const approval = { ...ids, ...baseline, prompt: "Do not trust this caller text", approvedPlanId: current.plan!.planId };
+      await expect(host.submitAgentTurn(approval)).resolves.toMatchObject({ committed: false, errorMessage: "HTTP 503 unavailable" });
+      expect((await host.getProjectState()).pointers.previewRev).toBeNull();
+      const retry = await host.submitAgentTurn(approval);
+      expect(retry.committed, retry.errorMessage).toBe(true);
+      expect(retry.revision?.revision).toBe(1);
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]?.userPrompt).toContain("Plan again\n\nImplement this creator-approved plan.");
+      expect(attempts[1]?.userPrompt).toBe(attempts[0]?.userPrompt);
+      expect(attempts[1]?.systemPrompt).toContain(instructions);
+      await expect(host.submitAgentTurn(approval)).rejects.toMatchObject({ code: "PLAN_STALE" });
+    } finally {
+      await host.closeProject();
+    }
+  }, 60_000);
+
+  it.each(["codex-cli", "claude-code"] as const)("preserves visible %s history across context trimming, reopen, compaction, reset and rollback", async (engine) => {
+    const targetDir = path.join(tmpRoot, `m6-visible-${engine}`);
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: ({ initialSnapshot }) => {
+        const base = createDeterministicStudioSession(initialSnapshot);
+        return {
+          ...base,
+          adapterKind: engine,
+          async run(req): Promise<CodingRunResult> {
+            const savedAt = new Date().toISOString();
+            const transcript = initialSnapshot?.adapterKind === engine ? JSON.parse(initialSnapshot.payloadJson).transcript : [];
+            const finalText = `Reply to ${req.userPrompt}`;
+            return {
+              ...await base.run(req), finalText,
+              snapshot: {
+                formatVersion: 1, adapterKind: engine, provider: engine, modelId: "fixture",
+                cliSessionId: "fixture-thread", activeLeafId: null, restoreCapability: "full", savedAt,
+                payloadJson: JSON.stringify({ transcript: [...transcript, { role: "user", text: req.userPrompt },
+                  { role: "assistant", text: finalText }].slice(-16) }),
+              },
+            };
+          },
+        };
+      },
+    });
+    try {
+      const opened = await host.createProject({ targetDir, name: "Visible chat", engineId: "phaser-2d", autoBootstrapV1: false });
+      let ids = { projectId: opened.project.projectId, projectSessionId: opened.projectSessionId };
+      await host.ensureV1Bootstrapped(ids);
+      const plan = async (prompt: string) => {
+        const { pointers } = await host.getProjectState();
+        return host.submitPlanTurn({ ...ids, prompt, expectedRevision: pointers.previewRev!, expectedCasVersion: pointers.casVersion });
+      };
+      const edit = async (prompt: string) => {
+        const { pointers } = await host.getProjectState();
+        return host.submitAgentTurn({ ...ids, prompt, expectedRevision: pointers.previewRev!, expectedCasVersion: pointers.casVersion });
+      };
+      await expect(plan("First planning-only conversation")).resolves.toMatchObject({ ok: true });
+      for (let i = 1; i <= 9; i++) {
+        const result = await edit(`Execute turn ${i}`);
+        expect(result.committed, result.errorMessage).toBe(true);
+      }
+      await expect(plan("Latest planning-only conversation")).resolves.toMatchObject({ ok: true });
+      const visible = (await host.getChatHistory(ids)).items;
+      expect(visible.filter((item) => item.role === "user").map((item) => item.text)).toEqual([
+        "First planning-only conversation", ...Array.from({ length: 9 }, (_, i) => `Execute turn ${i + 1}`), "Latest planning-only conversation",
+      ]);
+      const v10 = (await host.getProjectState()).pointers.previewRev!;
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir: targetDir, autoBootstrapV1: false });
+      ids = { ...ids, projectSessionId: reopened.projectSessionId };
+      expect((await host.getChatHistory(ids)).items).toEqual(visible);
+
+      const compacted = await host.compactChatSession(ids);
+      expect(compacted.beforeEntries).toBe(16);
+      expect(compacted.afterEntries).toBe(1);
+      const after = (await host.getChatHistory(ids)).items;
+      expect(after.slice(0, -1)).toEqual(visible);
+      expect(after.filter((item) => item.role === "compaction").map((item) => item.text)).toEqual([compacted.summary]);
+      await expect(host.compactChatSession(ids)).resolves.toMatchObject({ beforeEntries: 1, afterEntries: 1 });
+      expect((await host.getChatHistory(ids)).items).toEqual(after);
+
+      await host.resetChatSession(ids);
+      expect((await host.getChatHistory(ids)).items).toEqual([expect.objectContaining({ role: "reset" })]);
+      const savedV10 = (await host.getChatHistory({ ...ids, revision: v10 })).items;
+      expect(savedV10.map((item) => item.text)).toContain("Execute turn 9");
+      const beforeRollback = (await host.getProjectState()).pointers;
+      const atV4 = (await host.getChatHistory({ ...ids, revision: 4 })).items;
+      expect(atV4.filter((item) => item.role === "user").map((item) => item.text)).toEqual([
+        "First planning-only conversation", "Execute turn 1", "Execute turn 2", "Execute turn 3",
+      ]);
+      await expect(host.submitRollback({
+        ...ids, targetRevision: 4, expectedRevision: v10, expectedCasVersion: beforeRollback.casVersion,
+      })).resolves.toMatchObject({ committed: true });
+      expect((await host.getChatHistory(ids)).items).toEqual(atV4);
+      expect((await host.getChatHistory({ ...ids, revision: v10 })).items).toEqual(savedV10);
+      const branched = await edit("Live after rollback");
+      expect(branched.revision?.parentRevision).toBe(4);
+      expect((await host.getChatHistory(ids)).items.slice(0, -2)).toEqual(atV4);
     } finally {
       await host.closeProject();
     }

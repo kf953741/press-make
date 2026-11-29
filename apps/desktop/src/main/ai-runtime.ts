@@ -124,7 +124,7 @@ interface ResolvedDesktopLlmEndpoint {
   suggestedModels?: readonly string[];
 }
 
-function redactStructuredStrings<T>(value: T, secrets: readonly string[]): T {
+export function redactStructuredStrings<T>(value: T, secrets: readonly string[]): T {
   return JSON.parse(JSON.stringify(value), (_key, field: unknown) =>
     typeof field === "string" ? redactSecrets(field, secrets) : field,
   ) as T;
@@ -513,8 +513,12 @@ export class DesktopAiRuntime {
 
     const normalizedProviders = normalizeProviderOverrides(parsed.providers);
 
+    const { customInstructions: rawCustomInstructions, ...parsedRest } = parsed;
+    const trimmedCustomInstructions = rawCustomInstructions?.trim();
+
     return {
-      ...parsed,
+      ...parsedRest,
+      ...(trimmedCustomInstructions ? { customInstructions: trimmedCustomInstructions } : {}),
       byok: {
         presetId: resolved.presetId,
         providerId: resolved.providerId,
@@ -581,8 +585,10 @@ export class DesktopAiRuntime {
     const hasMedia =
       Object.hasOwn(rawObj, "media") && rawObj.media && typeof rawObj.media === "object";
     const hasProviders = Object.hasOwn(rawObj, "providers");
+    const hasActiveEngine = Object.hasOwn(rawObj, "activeEngine");
     const hasCustomProviders = Object.hasOwn(rawObj, "customProviders");
     const hasMediaDefaults = Object.hasOwn(rawObj, "mediaDefaults");
+    const hasCustomInstructions = Object.hasOwn(rawObj, "customInstructions");
 
     const parsedInput = AiSettingsSchema.parse(raw ?? {});
     if (hasCustomProviders) {
@@ -684,9 +690,15 @@ export class DesktopAiRuntime {
 
       const nextProviders = hasProviders ? parsedInput.providers : saved.providers;
       const nextMediaDefaults = hasMediaDefaults ? parsedInput.mediaDefaults : saved.mediaDefaults;
+      const nextCustomInstructions = hasCustomInstructions
+        ? parsedInput.customInstructions?.trim()
+        : saved.customInstructions;
+      const { customInstructions: _ignoredCustomInstructions, ...parsedInputRest } = parsedInput;
 
       const mergedRaw: AiSettings = {
-        ...parsedInput,
+        ...parsedInputRest,
+        activeEngine: hasActiveEngine ? parsedInput.activeEngine : saved.activeEngine,
+        ...(nextCustomInstructions ? { customInstructions: nextCustomInstructions } : {}),
         byok: effectiveByok,
         codex: hasCodex ? { ...parsedInput.codex, projectPermissions } : { ...saved.codex, projectPermissions },
         claudeCode: hasClaudeCode
@@ -915,6 +927,16 @@ export class DesktopAiRuntime {
           : {}),
       };
 
+      const globalInstructions = settings.customInstructions?.trim();
+      const effectiveSystemPrompt = globalInstructions
+        ? `${params.request.systemPrompt}\n\n[Global Creator Custom Instructions]\n${globalInstructions}`
+        : params.request.systemPrompt;
+      const effectiveRequest = {
+        ...params.request,
+        systemPrompt: effectiveSystemPrompt,
+        signal,
+      };
+
       let result: CodingRunResult;
       if (settings.activeEngine === "codex-cli") {
         if (!settings.codex.enabled) {
@@ -956,7 +978,7 @@ export class DesktopAiRuntime {
             if (oldest) this.codexAttempts.delete(oldest);
           }
         }
-        result = await activeSession.run({ ...params.request, signal }, safeOnEvent, hostToolCallbacks);
+        result = await activeSession.run(effectiveRequest, safeOnEvent, hostToolCallbacks);
       } else if (settings.activeEngine === "claude-code") {
         const claudeCfg: NonNullable<AiSettings["claudeCode"]> = {
           ...DEFAULT_CLAUDE_CODE_SETTINGS,
@@ -973,7 +995,7 @@ export class DesktopAiRuntime {
           skillPaths: params.skillPaths,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
-        result = await session.run({ ...params.request, signal }, safeOnEvent);
+        result = await session.run(effectiveRequest, safeOnEvent);
       } else {
         const cachedMeta = this.findCachedByokModelMetadata(
           byokEffective!.presetId,
@@ -999,7 +1021,7 @@ export class DesktopAiRuntime {
           hostToolCallbacks,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
-        result = await session.run({ ...params.request, signal }, safeOnEvent);
+        result = await session.run(effectiveRequest, safeOnEvent);
       }
 
       flushStreamRedactor();

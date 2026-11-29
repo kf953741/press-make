@@ -2,7 +2,10 @@ import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
   GEMINI_TTS_VOICES,
   OPENAI_SPEECH_VOICES,
+  classifyAiRequestError,
+  scrubCredentialPatterns,
   type AiEngineMode,
+  type AiRequestErrorDiagnosis,
   type AiSettings,
   type BuiltinProviderOverride,
   type ByokApiProtocol,
@@ -11,6 +14,7 @@ import {
   type ByokThinkingLevel,
   type CapabilityModelOption,
   type CapabilityVoiceOption,
+  type ChatHistoryItem,
   type ClaudeCodeDiscoveryStatus,
   type ClaudeCodeEffort,
   type ClaudeCodePermissionMode,
@@ -26,6 +30,7 @@ import {
   type MediaModelRef,
   type ProviderCapability,
   type ProviderCatalogEntry,
+  type RevisionCodeDiff,
   type SpeechAdapterProtocol,
   type StableObjectRef,
   type TtsGenerationResult,
@@ -1084,6 +1089,8 @@ interface StreamNote {
   planSelectedObject?: StableObjectRef;
   planUserAttachments?: UserPromptImageAttachment[];
   failedDiagnosis?: FailedPlaytestDiagnosis;
+  aiErrorDiagnosis?: AiRequestErrorDiagnosis;
+  retryAction?: () => void;
   timeline?: TurnTimelineStep[];
   timelineDurationSec?: number;
   timelineStatus?: "done" | "error" | "cancelled";
@@ -1171,6 +1178,12 @@ const state = {
   selectedObject: null as ProjectedStageObject | null,
   evidenceCache: new Map<number, RevisionEvidenceResponse>(),
   openProofRevs: new Set<number>(),
+  revisionDiffCache: new Map<string, RevisionDiffSummary>(),
+  openDiffRevs: new Set<number>(),
+  diffCompareFromRev: null as number | null,
+  diffCompareToRev: null as number | null,
+  restoredChatHistory: [] as ChatHistoryItem[],
+  restoredChatHistorySeq: 0,
   streamNotes: [] as StreamNote[],
   lastRollbackBadge: "",
   activeTurnPhase: null as string | null,
@@ -1404,6 +1417,9 @@ function bindWorkbenchDom() {
     guardrailsList: el<HTMLDivElement>("guardrails-list"),
     guardrailNewInput: el<HTMLInputElement>("guardrail-new-input"),
     btnAddGuardrail: el<HTMLButtonElement>("btn-add-guardrail"),
+    inpProjectCustomInstructions: el<HTMLTextAreaElement>("inp-project-custom-instructions"),
+    projectInstructionsCount: el<HTMLSpanElement>("project-instructions-count"),
+    btnSaveProjectInstructions: el<HTMLButtonElement>("btn-save-project-instructions"),
     tuningFootHint: el<HTMLSpanElement>("tuning-foot-hint"),
     btnFullReset: el<HTMLButtonElement>("btn-full-reset"),
     btnFullSave: el<HTMLButtonElement>("btn-full-save"),
@@ -1447,6 +1463,10 @@ function bindWorkbenchDom() {
     codeCursorPos: el<HTMLSpanElement>("code-cursor-pos"),
     diffHeading: el<HTMLHeadingElement>("diff-heading"),
     diffMeta: el<HTMLSpanElement>("diff-meta"),
+    diffControlsBar: el<HTMLDivElement>("diff-controls-bar"),
+    diffFromSelect: el<HTMLSelectElement>("diff-from-select"),
+    diffToSelect: el<HTMLSelectElement>("diff-to-select"),
+    diffStatsPill: el<HTMLSpanElement>("diff-stats-pill"),
     diffBody: el<HTMLDivElement>("diff-body"),
     verPopover: el<HTMLDivElement>("verPopover"),
     verList: el<HTMLDivElement>("ver-list"),
@@ -1461,6 +1481,9 @@ function bindWorkbenchDom() {
     aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
     aiPanelClaude: el<HTMLDivElement>("ai-panel-claude"),
     aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
+    inpGlobalCustomInstructions: el<HTMLTextAreaElement>("inp-global-custom-instructions"),
+    globalInstructionsCount: el<HTMLSpanElement>("global-instructions-count"),
+    btnSaveGlobalInstructions: el<HTMLButtonElement>("btn-save-global-instructions"),
     navBadgeAgent: el<HTMLSpanElement>("nav-badge-agent"),
     navBadgeProviders: el<HTMLSpanElement>("nav-badge-providers"),
     navBadgeCodex: el<HTMLSpanElement>("nav-badge-codex"),
@@ -1629,6 +1652,8 @@ function addNote(
       | "planSelectedObject"
       | "planUserAttachments"
       | "failedDiagnosis"
+      | "aiErrorDiagnosis"
+      | "retryAction"
       | "timeline"
       | "timelineDurationSec"
       | "timelineStatus"
@@ -1652,6 +1677,8 @@ function addNote(
     ...(opts?.planSelectedObject ? { planSelectedObject: opts.planSelectedObject } : {}),
     ...(opts?.planUserAttachments?.length ? { planUserAttachments: opts.planUserAttachments } : {}),
     ...(opts?.failedDiagnosis ? { failedDiagnosis: opts.failedDiagnosis } : {}),
+    ...(opts?.aiErrorDiagnosis ? { aiErrorDiagnosis: opts.aiErrorDiagnosis } : {}),
+    ...(opts?.retryAction ? { retryAction: opts.retryAction } : {}),
     ...(opts?.timeline?.length ? { timeline: opts.timeline } : {}),
     ...(opts?.timelineDurationSec !== undefined ? { timelineDurationSec: opts.timelineDurationSec } : {}),
     ...(opts?.timelineStatus ? { timelineStatus: opts.timelineStatus } : {}),
@@ -1706,7 +1733,7 @@ function hasUsableStageBox(): boolean {
   return rect.width >= 16 && rect.height >= 16 && getComputedStyle(dom.stageFrameBox).visibility === "visible";
 }
 
-function setActiveTab(tab: WorkbenchTab): void {
+function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
   state.activeTab = tab;
   if (tab !== "game" && mountingStage) {
     const { request, controller } = mountingStage;
@@ -1741,7 +1768,7 @@ function setActiveTab(tab: WorkbenchTab): void {
   if (tab === "assets") {
     void refreshWorkspaceMediaSection();
   }
-  if (tab === "code") {
+  if (tab === "code" && refreshCode) {
     void refreshCodeExplorer();
   }
   if (tab === "diff") {
@@ -2971,16 +2998,23 @@ async function handleOpenProjectInGodot(): Promise<void> {
 
 function renderGuardrailsSection(): void {
   dom.guardrailsList.innerHTML = "";
-  const rules = state.snapshot?.constraints?.lockedRules ?? [];
-  const canMutate = Boolean(
-    state.snapshot &&
-      state.snapshot.pointers.previewRev !== null &&
+  const snap = state.snapshot;
+  const rules = snap?.constraints?.lockedRules ?? [];
+  const canSaveInstructions = Boolean(
+    snap?.constraints && !snap.needsRepair && !snap.busyByOtherProcess && !state.projectSwitching &&
       !isAnyWriteRunning() &&
       !stage.getAbState()?.active &&
-      !isSyncPendingSnapshot(state.snapshot),
+      !isSyncPendingSnapshot(snap),
   );
+  const canMutate = canSaveInstructions && snap?.pointers.previewRev !== null;
   dom.btnAddGuardrail.disabled = !canMutate;
   dom.guardrailNewInput.disabled = !canMutate;
+  dom.inpProjectCustomInstructions.disabled = !canSaveInstructions;
+  dom.btnSaveProjectInstructions.disabled = !canSaveInstructions;
+  if (document.activeElement !== dom.inpProjectCustomInstructions) {
+    dom.inpProjectCustomInstructions.value = state.snapshot?.constraints?.customInstructions ?? "";
+  }
+  dom.projectInstructionsCount.textContent = `${dom.inpProjectCustomInstructions.value.length} / 4000`;
 
   if (rules.length === 0) {
     const empty = document.createElement("div");
@@ -4038,7 +4072,7 @@ function renderCodeFileTree(): void {
   }
 }
 
-async function refreshCodeExplorer(): Promise<void> {
+async function refreshCodeExplorer(requestedPath?: string): Promise<void> {
   const snap = state.snapshot;
   if (!snap || state.projectSwitching || isSyncPendingSnapshot(snap)) return;
   const reqSeq = ++state.codeLoadSeq;
@@ -4054,6 +4088,23 @@ async function refreshCodeExplorer(): Promise<void> {
     if (!isCurrent()) return;
     state.workspaceFiles = files;
     const editableFiles = files.filter((f) => f.editable);
+    if (requestedPath !== undefined) {
+      if (!editableFiles.some((f) => f.path === requestedPath)) {
+        if (state.codeSelectedPath === requestedPath) {
+          const draft = selectedCodeDraft();
+          if (draft && isDirtyCodeDraft(draft)) draft.diskChanged = true;
+          else {
+            state.codeDrafts.delete(requestedPath);
+            state.codeSelectedPath = null;
+          }
+        }
+        renderCodeFileTree();
+        showToast(`当前工作区没有可打开的文件：${requestedPath}`);
+        return;
+      }
+      await openCodeFile(requestedPath);
+      return;
+    }
     const selected = state.codeSelectedPath;
     const draft = selectedCodeDraft();
     const preferred = selected && ((draft && isDirtyCodeDraft(draft)) || editableFiles.some((f) => f.path === selected))
@@ -4323,46 +4374,353 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
   }
 }
 
+async function jumpToCodeFile(relPath: string, projectSessionId: string): Promise<void> {
+  if (state.projectSwitching || state.snapshot?.projectSessionId !== projectSessionId) return;
+  setActiveTab("code", false);
+  await refreshCodeExplorer(relPath);
+}
+
+function renderCodeDiffFilesElement(
+  fileDiff: RevisionCodeDiff,
+  snap: StudioProjectSnapshot,
+  targetRev: number,
+  opts?: { compact?: boolean },
+): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = `code-diff-wrap${opts?.compact ? " is-compact" : ""}`;
+
+  const summaryRow = document.createElement("div");
+  summaryRow.className = "code-diff-summary-row";
+  const countSpan = document.createElement("span");
+  countSpan.textContent =
+    fileDiff.filesChanged === 0
+      ? "无文件级内容变更"
+      : `${fileDiff.filesChanged} 个文件变更${fileDiff.truncatedFiles ? `（展示前 ${fileDiff.files.length} 个）` : ""}`;
+  const statSpan = document.createElement("span");
+  statSpan.className = "code-diff-file-stats";
+  const addBadge = document.createElement("span");
+  addBadge.className = "rev-diff-stat-add";
+  addBadge.textContent = `+${fileDiff.totalAdded}`;
+  const delBadge = document.createElement("span");
+  delBadge.className = "rev-diff-stat-del";
+  delBadge.textContent = `-${fileDiff.totalRemoved}`;
+  statSpan.append(addBadge, delBadge);
+  summaryRow.append(countSpan, statSpan);
+  wrap.appendChild(summaryRow);
+
+  if (fileDiff.files.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "code-diff-note";
+    empty.textContent = "两个版本之间的源码文件内容完全一致（可能是仅元信息重建或相同快照）。";
+    wrap.appendChild(empty);
+    return wrap;
+  }
+
+  fileDiff.files.forEach((file, idx) => {
+    const details = document.createElement("details");
+    details.className = "code-diff-file";
+    details.open = opts?.compact ? fileDiff.files.length <= 2 : idx < 6;
+
+    const head = document.createElement("summary");
+    head.className = "code-diff-file-head";
+
+    const badge = document.createElement("span");
+    badge.className = `code-diff-badge is-${file.status}`;
+    badge.textContent =
+      file.status === "added" ? "新增" : file.status === "deleted" ? "删除" : "修改";
+
+    const pathEl = document.createElement("code");
+    pathEl.className = "code-diff-path";
+    pathEl.textContent = file.path;
+    pathEl.title = file.path;
+
+    const stats = document.createElement("span");
+    stats.className = "code-diff-file-stats";
+    if (file.isBinary) {
+      stats.textContent = `二进制 · ${formatBytes(file.oldBytes)} → ${formatBytes(file.newBytes)}`;
+    } else {
+      const a = document.createElement("span");
+      a.className = "rev-diff-stat-add";
+      a.textContent = `+${file.addedLines}`;
+      const d = document.createElement("span");
+      d.className = "rev-diff-stat-del";
+      d.textContent = `-${file.removedLines}`;
+      stats.append(a, d);
+      if (file.truncated) {
+        const trunc = document.createElement("span");
+        trunc.className = "agent-muted";
+        trunc.textContent = file.approximate ? "近似差异 · 已截断" : "已截断";
+        stats.appendChild(trunc);
+      }
+    }
+
+    head.append(badge, pathEl, stats);
+
+    if (file.status !== "deleted" && !file.isBinary) {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "outline-btn code-diff-open-btn";
+      openBtn.textContent = targetRev === snap.pointers.previewRev ? "在代码页打开" : "打开当前工作区副本";
+      openBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void jumpToCodeFile(file.path, snap.projectSessionId);
+      });
+      head.appendChild(openBtn);
+    }
+    details.appendChild(head);
+
+    if (file.isBinary) {
+      const note = document.createElement("div");
+      note.className = "code-diff-note";
+      note.textContent = `二进制资产文件变更（${formatBytes(file.oldBytes)} → ${formatBytes(file.newBytes)}），请前往「素材」页预览。`;
+      details.appendChild(note);
+    } else if (file.lines.length === 0) {
+      const note = document.createElement("div");
+      note.className = "code-diff-note";
+      note.textContent = file.truncated
+        ? "超过差异展示上限，可在代码页查看当前工作区文件。"
+        : "（无可显示的文本差异行）";
+      details.appendChild(note);
+    } else {
+      const table = document.createElement("div");
+      table.className = "code-diff-table";
+      for (const line of file.lines) {
+        const row = document.createElement("div");
+        row.className = `code-diff-line is-${line.kind}`;
+        if (line.kind === "hunk") {
+          row.textContent = line.text;
+        } else {
+          const oldLn = document.createElement("span");
+          oldLn.className = "code-diff-ln";
+          oldLn.textContent = line.oldLine !== undefined ? String(line.oldLine) : "";
+          const newLn = document.createElement("span");
+          newLn.className = "code-diff-ln";
+          newLn.textContent = line.newLine !== undefined ? String(line.newLine) : "";
+          const sign = document.createElement("span");
+          sign.className = "code-diff-sign";
+          sign.textContent = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+          const text = document.createElement("span");
+          text.className = "code-diff-text";
+          text.textContent = line.text;
+          if (line.noNewlineAtEnd) {
+            const marker = document.createElement("span");
+            marker.className = "agent-muted";
+            marker.textContent = "\n\\ 文件末尾无换行";
+            text.appendChild(marker);
+          }
+          row.append(oldLn, newLn, sign, text);
+        }
+        table.appendChild(row);
+      }
+      details.appendChild(table);
+    }
+
+    wrap.appendChild(details);
+  });
+
+  return wrap;
+}
+
+const MAX_REVISION_DIFF_CACHE_ENTRIES = 12;
+
+function rememberRevisionSummary(cacheKey: string, summary: RevisionDiffSummary): void {
+  const cache = state.revisionDiffCache;
+  cache.set(cacheKey, summary);
+  if (cache.size > MAX_REVISION_DIFF_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value!;
+    if (oldest.endsWith(":auto")) state.openDiffRevs.delete(cache.get(oldest)!.revision.revision);
+    cache.delete(oldest);
+  }
+}
+
+async function fetchRevisionSummaryCached(
+  revNum: number,
+  compareToRevision?: number,
+): Promise<RevisionDiffSummary | null> {
+  const snap = state.snapshot;
+  if (!snap) return null;
+  const cacheKey = `${snap.projectSessionId}:${revNum}:${compareToRevision ?? "auto"}`;
+  const existing = state.revisionDiffCache.get(cacheKey);
+  if (existing) return existing;
+  const summary = await desktop.getRevisionSummary({
+    projectId: snap.project.projectId,
+    projectSessionId: snap.projectSessionId,
+    revision: revNum,
+    ...(compareToRevision !== undefined ? { compareToRevision } : {}),
+  });
+  if (state.snapshot?.projectSessionId === snap.projectSessionId && summary.revision.revision === revNum) {
+    rememberRevisionSummary(cacheKey, summary);
+  }
+  return summary;
+}
+
+async function toggleRevisionDiffDrawer(revNum: number): Promise<void> {
+  const origSessionId = state.snapshot?.projectSessionId;
+  if (state.openDiffRevs.has(revNum)) {
+    state.openDiffRevs.delete(revNum);
+    renderStream();
+    return;
+  }
+  state.openDiffRevs.add(revNum);
+  renderStream();
+  try {
+    await fetchRevisionSummaryCached(revNum);
+  } catch (err) {
+    if (state.snapshot?.projectSessionId !== origSessionId) return;
+    state.openDiffRevs.delete(revNum);
+    showToast(`加载 v${revNum} 文件变更失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+  } finally {
+    if (state.snapshot?.projectSessionId === origSessionId) renderStream();
+  }
+}
+
+async function refreshChatHistory(snap: StudioProjectSnapshot): Promise<void> {
+  const isCurrent = () => state.snapshot?.projectSessionId === snap.projectSessionId &&
+    state.snapshot.pointers.casVersion === snap.pointers.casVersion;
+  if (!isCurrent() || typeof desktop.getChatHistory !== "function") return;
+  const reqSeq = ++state.restoredChatHistorySeq;
+  try {
+    const res = await desktop.getChatHistory({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+    });
+    if (
+      reqSeq !== state.restoredChatHistorySeq ||
+      !isCurrent() || res.revision !== (snap.pointers.previewRev ?? 0)
+    ) {
+      return;
+    }
+    state.restoredChatHistory = Array.isArray(res.items) ? res.items : [];
+    renderStream();
+  } catch {
+    // Keep any conversation already visible when a history read fails.
+  }
+}
+
+function syncDiffRevisionSelectors(): void {
+  const snap = state.snapshot;
+  const revisions = snap?.revisions ?? [];
+  if (!snap || revisions.length === 0) {
+    dom.diffControlsBar.classList.add("hidden");
+    return;
+  }
+  dom.diffControlsBar.classList.remove("hidden");
+
+  const currentPreview = stage.getCurrentPreview();
+  const defaultTarget = currentPreview ? currentPreview.revision : snap.pointers.previewRev;
+  const validRevSet = new Set(revisions.map((r) => r.revision));
+  const targetRev =
+    state.diffCompareToRev !== null && validRevSet.has(state.diffCompareToRev)
+      ? state.diffCompareToRev
+      : defaultTarget !== null && validRevSet.has(defaultTarget)
+        ? defaultTarget
+        : revisions[revisions.length - 1]!.revision;
+
+  const fromRev =
+    state.diffCompareFromRev !== null && validRevSet.has(state.diffCompareFromRev)
+      ? state.diffCompareFromRev
+      : null;
+
+  dom.diffFromSelect.innerHTML = "";
+  const autoOpt = document.createElement("option");
+  autoOpt.value = "";
+  autoOpt.textContent = "自动（上一版）";
+  dom.diffFromSelect.appendChild(autoOpt);
+  for (const rev of [...revisions].reverse()) {
+    const opt = document.createElement("option");
+    opt.value = String(rev.revision);
+    opt.textContent = `v${rev.revision}`;
+    dom.diffFromSelect.appendChild(opt);
+  }
+  dom.diffFromSelect.value = fromRev !== null ? String(fromRev) : "";
+
+  dom.diffToSelect.innerHTML = "";
+  for (const rev of [...revisions].reverse()) {
+    const opt = document.createElement("option");
+    opt.value = String(rev.revision);
+    opt.textContent = `v${rev.revision}${rev.revision === snap.pointers.previewRev ? "（当前）" : ""}`;
+    dom.diffToSelect.appendChild(opt);
+  }
+  dom.diffToSelect.value = String(targetRev);
+}
+
 async function refreshDiffPanel(): Promise<void> {
   const snap = state.snapshot;
   const currentPreview = stage.getCurrentPreview();
-  const revNum = currentPreview ? currentPreview.revision : (snap?.pointers.previewRev ?? null);
+  const defaultRev = currentPreview ? currentPreview.revision : (snap?.pointers.previewRev ?? null);
   const reqSeq = ++state.diffRequestSeq;
 
-  if (!snap || revNum === null) {
-    dom.diffHeading.textContent = "版本变更摘要";
-    dom.diffMeta.textContent = "只读差异视图 · 完整代码编辑将在 Stage 2 开放";
+  syncDiffRevisionSelectors();
+
+  if (!snap || defaultRev === null) {
+    dom.diffHeading.textContent = "改动明细";
+    dom.diffMeta.textContent = "对比任意两个已验证版本的代码、参数和素材变化";
+    dom.diffStatsPill.textContent = "";
     dom.diffBody.textContent = "尚未挂载已验证版本，等待 v1 验收完成并挂载后即可查看差异。";
     return;
   }
 
+  const validRevs = new Set(snap.revisions.map((r) => r.revision));
+  const revNum =
+    state.diffCompareToRev !== null && validRevs.has(state.diffCompareToRev)
+      ? state.diffCompareToRev
+      : defaultRev;
+  const compareToRev =
+    state.diffCompareFromRev !== null && validRevs.has(state.diffCompareFromRev)
+      ? state.diffCompareFromRev
+      : undefined;
+
   const expectedSessionId = snap.projectSessionId;
-  dom.diffHeading.textContent = `v${revNum} 变更摘要`;
-  dom.diffBody.textContent = "正在读取版本配置与资产差异…";
+  dom.diffHeading.textContent = compareToRev
+    ? `v${compareToRev} → v${revNum} 代码与参数变更`
+    : `v${revNum} 变更明细`;
+  dom.diffBody.textContent = "正在计算 CAS 快照文件级差异…";
   try {
-    const summary: RevisionDiffSummary = await desktop.getRevisionSummary({
-      projectId: snap.project.projectId,
-      projectSessionId: expectedSessionId,
-      revision: revNum,
-    });
+    const summary = await fetchRevisionSummaryCached(revNum, compareToRev);
     // Guard against stale async responses after project switch or newer revision mount!
     if (
       reqSeq !== state.diffRequestSeq ||
       state.snapshot?.projectSessionId !== expectedSessionId ||
-      summary.revision.revision !== revNum
+      summary?.revision.revision !== revNum
     ) {
       return;
     }
 
     dom.diffMeta.textContent = summary.previousRevision
-      ? `对比 v${summary.previousRevision.revision} → v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel}`
-      : `初始版本 v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel}`;
+      ? `对比 v${summary.previousRevision.revision} → v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel} · ${summary.revision.summary}`
+      : `初始版本 v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel} · ${summary.revision.summary}`;
+
+    dom.diffStatsPill.innerHTML = "";
+    if (summary.fileDiff) {
+      const fTxt = document.createElement("span");
+      fTxt.textContent = `${summary.fileDiff.filesChanged} 文件`;
+      const aTxt = document.createElement("span");
+      aTxt.className = "rev-diff-stat-add";
+      aTxt.textContent = `+${summary.fileDiff.totalAdded}`;
+      const dTxt = document.createElement("span");
+      dTxt.className = "rev-diff-stat-del";
+      dTxt.textContent = `-${summary.fileDiff.totalRemoved}`;
+      dom.diffStatsPill.append(fTxt, aTxt, dTxt);
+    }
 
     dom.diffBody.innerHTML = "";
+    if (summary.fileDiff) {
+      dom.diffBody.appendChild(renderCodeDiffFilesElement(summary.fileDiff, snap, revNum));
+    }
+
+    // Secondary collapsible summary of structured tuning parameters & asset slots
+    const metaDetails = document.createElement("details");
+    metaDetails.className = "diff-meta-details";
+    metaDetails.open = !summary.fileDiff || summary.fileDiff.filesChanged === 0;
+    const metaSum = document.createElement("summary");
+    metaSum.textContent = "展开手感参数（src/config.json）与素材槽摘要";
+    metaDetails.appendChild(metaSum);
+
     const header = document.createElement("div");
     header.style.color = "var(--pm-text-3)";
     header.textContent = `src/config.json · ${summary.revision.summary}`;
-    dom.diffBody.appendChild(header);
+    metaDetails.appendChild(header);
 
     const keys = new Set([
       ...Object.keys(summary.configValues),
@@ -4380,11 +4738,11 @@ async function refreshDiffPanel(): Promise<void> {
         const addLine = document.createElement("div");
         addLine.className = "diff-add";
         addLine.textContent = `+ ${key}: ${String(nextVal)}`;
-        dom.diffBody.append(delLine, addLine);
+        metaDetails.append(delLine, addLine);
       } else {
         const eqLine = document.createElement("div");
         eqLine.textContent = `  ${key}: ${String(nextVal)}`;
-        dom.diffBody.appendChild(eqLine);
+        metaDetails.appendChild(eqLine);
       }
     }
 
@@ -4392,7 +4750,7 @@ async function refreshDiffPanel(): Promise<void> {
     assetHeader.style.color = "var(--pm-text-3)";
     assetHeader.style.marginTop = "8px";
     assetHeader.textContent = "src/assets.manifest.json";
-    dom.diffBody.appendChild(assetHeader);
+    metaDetails.appendChild(assetHeader);
 
     const prevSlotMap = new Map(
       (summary.previousAssetSlots ?? []).map((s) => [s.slotId, s]),
@@ -4407,16 +4765,17 @@ async function refreshDiffPanel(): Promise<void> {
       } else {
         line.textContent = `  ${slot.slotId}: #${slot.adoptedHash.slice(0, 8)} (${slot.source})`;
       }
-      dom.diffBody.appendChild(line);
+      metaDetails.appendChild(line);
     }
 
-    if (summary.previousRevision && changedCount === 0) {
+    if (summary.previousRevision && changedCount === 0 && !summary.fileDiff?.filesChanged) {
       const note = document.createElement("div");
       note.style.marginTop = "6px";
       note.style.color = "var(--pm-text-3)";
-      note.textContent = "（本版本为版本回退或无配置字段变更的重建提交）";
-      dom.diffBody.appendChild(note);
+      note.textContent = "（两个版本之间无配置字段或源码文件差异）";
+      metaDetails.appendChild(note);
     }
+    dom.diffBody.appendChild(metaDetails);
   } catch (err) {
     if (reqSeq !== state.diffRequestSeq) return;
     dom.diffBody.innerHTML = "";
@@ -4737,7 +5096,7 @@ function createFailureDiagnosisCardElement(
       badge.textContent = vpLabel;
       btn.append(img, badge);
       btn.addEventListener("click", () => {
-        openAssetLightbox(frame.dataUrl, `${vpLabel}失败截图`, `${diagnosis.headlineZh} · ${frame.name}`);
+        openAssetLightbox(`${vpLabel}失败截图`, `${diagnosis.headlineZh} · ${frame.name}`, frame.dataUrl);
       });
       grid.appendChild(btn);
     }
@@ -4791,6 +5150,161 @@ function createFailureDiagnosisCardElement(
   return card;
 }
 
+function getCurrentAiErrorContext(): {
+  engine: string;
+  providerId?: string;
+  modelId?: string;
+} {
+  const s = state.aiSettings;
+  if (s.activeEngine === "codex-cli") {
+    return {
+      engine: "codex-cli",
+      providerId: "codex-cli",
+      ...(s.codex.modelId ? { modelId: s.codex.modelId } : {}),
+    };
+  }
+  if (s.activeEngine === "claude-code") {
+    return {
+      engine: "claude-code",
+      providerId: "claude-code",
+      ...(s.claudeCode?.modelId ? { modelId: s.claudeCode.modelId } : {}),
+    };
+  }
+  return {
+    engine: "pi-byok",
+    providerId: s.byok.providerId,
+    modelId: s.byok.modelId,
+  };
+}
+
+function getAiErrorCategoryLabelZh(category: AiRequestErrorDiagnosis["category"]): string {
+  switch (category) {
+    case "auth":
+      return "鉴权失败";
+    case "quota":
+      return "额度不足";
+    case "rate_limit":
+      return "频率限制";
+    case "context_length":
+      return "上下文超限";
+    case "network":
+      return "网络异常";
+    case "cli_unavailable":
+      return "本机 CLI";
+    case "provider_disabled":
+      return "服务商已停用";
+    case "server":
+      return "服务端异常";
+    default:
+      return "AI 异常";
+  }
+}
+
+function createAiErrorDiagnosisCardElement(
+  diag: AiRequestErrorDiagnosis,
+  onRetry?: () => void,
+): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "ai-error-card";
+
+  const head = document.createElement("div");
+  head.className = "ai-error-head";
+  const badge = document.createElement("span");
+  badge.className = "ai-error-badge";
+  badge.textContent = getAiErrorCategoryLabelZh(diag.category);
+  const title = document.createElement("strong");
+  title.className = "ai-error-title";
+  title.textContent = diag.titleZh;
+  head.append(badge, title);
+  if (diag.httpStatus) {
+    const statusBadge = document.createElement("span");
+    statusBadge.className = "ai-error-status";
+    statusBadge.textContent = `HTTP ${diag.httpStatus}`;
+    head.appendChild(statusBadge);
+  }
+  card.appendChild(head);
+
+  const guidance = document.createElement("div");
+  guidance.className = "ai-error-guidance";
+  guidance.textContent = diag.guidanceZh;
+  card.appendChild(guidance);
+
+  const snippetText = diag.rawMessage.replace(/\s+/g, " ").trim();
+  const needsFullDetails = diag.rawMessage.length > 220 || diag.rawMessage.includes("\n");
+  if (snippetText) {
+    const snippet = document.createElement("div");
+    snippet.className = "ai-error-raw-snippet";
+    snippet.textContent = needsFullDetails ? `${snippetText.slice(0, 220)}…` : snippetText;
+    card.appendChild(snippet);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "ai-error-actions";
+  if (diag.suggestedSettingsTab) {
+    const settingsBtn = document.createElement("button");
+    settingsBtn.type = "button";
+    settingsBtn.className = "primary-btn";
+    settingsBtn.textContent =
+      diag.suggestedSettingsTab === "providers"
+        ? "打开「服务商」设置"
+        : diag.suggestedSettingsTab === "godot"
+          ? "打开 Godot 设置"
+          : "打开「Agent」设置";
+    settingsBtn.addEventListener("click", () => {
+      const target: SettingsModalTab =
+        diag.suggestedSettingsTab === "godot" ? "godot-4" : diag.suggestedSettingsTab!;
+      void openAiSettingsModal(target);
+    });
+    actions.appendChild(settingsBtn);
+  }
+  if (diag.category === "context_length") {
+    const compactBtn = document.createElement("button");
+    compactBtn.type = "button";
+    compactBtn.className = "primary-btn";
+    compactBtn.textContent = "一键压缩上下文";
+    compactBtn.disabled = isAnyWriteRunning();
+    compactBtn.addEventListener("click", () => {
+      void handleCompactChatSession();
+    });
+    actions.appendChild(compactBtn);
+  }
+  if (onRetry) {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "outline-btn";
+    retryBtn.textContent = "重试本轮";
+    retryBtn.disabled = isAnyWriteRunning();
+    retryBtn.addEventListener("click", onRetry);
+    actions.appendChild(retryBtn);
+  }
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "outline-btn";
+  copyBtn.textContent = "复制脱敏诊断";
+  copyBtn.addEventListener("click", () => {
+    void navigator.clipboard
+      .writeText(scrubCredentialPatterns(diag.diagnosticText))
+      .then(() => showToast("已复制脱敏诊断信息"))
+      .catch(() => showToast("复制失败，请展开下方原始报错手动复制", 3200));
+  });
+  actions.appendChild(copyBtn);
+  card.appendChild(actions);
+
+  if (needsFullDetails) {
+    const details = document.createElement("details");
+    details.className = "failure-raw-details";
+    const sum = document.createElement("summary");
+    sum.textContent = "展开完整原始错误详情";
+    const pre = document.createElement("pre");
+    pre.className = "failure-raw-pre";
+    pre.textContent = diag.rawMessage;
+    details.append(sum, pre);
+    card.appendChild(details);
+  }
+
+  return card;
+}
+
 function renderStream(): void {
   dom.chatScroll.innerHTML = "";
   const snap = state.snapshot;
@@ -4807,6 +5321,9 @@ function renderStream(): void {
     const card = document.createElement("div");
     card.className = "msg-agent";
 
+    const proofRow = document.createElement("div");
+    proofRow.className = "proof-line-row";
+
     const proofBtn = document.createElement("button");
     proofBtn.className = "proof-line";
     const isOpen = state.openProofRevs.has(rev.revision);
@@ -4821,7 +5338,52 @@ function renderStream(): void {
     proofBtn.addEventListener("click", () => {
       void toggleProofDrawer(rev.revision);
     });
-    card.appendChild(proofBtn);
+    proofRow.appendChild(proofBtn);
+
+    const diffCacheKey = `${snap.projectSessionId}:${rev.revision}:auto`;
+    const cachedDiff = state.revisionDiffCache.get(diffCacheKey);
+    const isDiffOpen = state.openDiffRevs.has(rev.revision);
+    const diffBtn = document.createElement("button");
+    diffBtn.type = "button";
+    diffBtn.className = "proof-line rev-diff-btn";
+    const diffLabel = document.createElement("span");
+    diffLabel.textContent = cachedDiff?.fileDiff
+      ? `文件变更 (${cachedDiff.fileDiff.filesChanged}) ${isDiffOpen ? "▾" : "›"}`
+      : `文件变更 ${isDiffOpen ? "▾" : "›"}`;
+    diffBtn.appendChild(diffLabel);
+    if (cachedDiff?.fileDiff && (cachedDiff.fileDiff.totalAdded > 0 || cachedDiff.fileDiff.totalRemoved > 0)) {
+      const addSpan = document.createElement("span");
+      addSpan.className = "rev-diff-stat-add";
+      addSpan.textContent = `+${cachedDiff.fileDiff.totalAdded}`;
+      const delSpan = document.createElement("span");
+      delSpan.className = "rev-diff-stat-del";
+      delSpan.textContent = `-${cachedDiff.fileDiff.totalRemoved}`;
+      diffBtn.append(addSpan, delSpan);
+    }
+    diffBtn.addEventListener("click", () => {
+      void toggleRevisionDiffDrawer(rev.revision);
+    });
+    proofRow.appendChild(diffBtn);
+    card.appendChild(proofRow);
+
+    if (isDiffOpen) {
+      const diffDrawer = document.createElement("div");
+      diffDrawer.className = "proof-drawer open";
+      if (!cachedDiff) {
+        const loading = document.createElement("div");
+        loading.className = "agent-muted";
+        loading.textContent = "正在计算该版本文件变更…";
+        diffDrawer.appendChild(loading);
+      } else if (cachedDiff.fileDiff) {
+        diffDrawer.appendChild(renderCodeDiffFilesElement(cachedDiff.fileDiff, snap, rev.revision, { compact: true }));
+      } else {
+        const empty = document.createElement("div");
+        empty.className = "agent-muted";
+        empty.textContent = "暂无文件级变更记录。";
+        diffDrawer.appendChild(empty);
+      }
+      card.appendChild(diffDrawer);
+    }
 
     const drawer = document.createElement("div");
     drawer.className = `proof-drawer${isOpen ? " open" : ""}`;
@@ -4908,6 +5470,56 @@ function renderStream(): void {
     dom.chatScroll.appendChild(card);
   }
 
+  if (state.restoredChatHistory.length > 0) {
+    const histDiv = document.createElement("div");
+    histDiv.className = "stream-divider-chip";
+    const histTitle = document.createElement("div");
+    histTitle.className = "stream-divider-title";
+    histTitle.textContent = `已恢复上次对话记录（${state.restoredChatHistory.length} 条）`;
+    histDiv.appendChild(histTitle);
+    dom.chatScroll.appendChild(histDiv);
+
+    for (const item of state.restoredChatHistory) {
+      if (item.role === "compaction" || item.role === "reset") {
+        const compDiv = document.createElement("div");
+        compDiv.className = "stream-divider-chip";
+        const t = document.createElement("div");
+        t.className = "stream-divider-title";
+        t.textContent = item.role === "reset" ? item.text : "历史上下文压缩摘要";
+        compDiv.appendChild(t);
+        if (item.role === "compaction") {
+          const s = document.createElement("div");
+          s.className = "stream-divider-summary";
+          s.textContent = item.text;
+          compDiv.appendChild(s);
+        }
+        dom.chatScroll.appendChild(compDiv);
+      } else if (item.role === "user") {
+        const bubble = document.createElement("div");
+        bubble.className = "msg-user is-restored";
+        const body = document.createElement("div");
+        body.className = "msg-user-body";
+        body.textContent = item.text;
+        bubble.appendChild(body);
+        dom.chatScroll.appendChild(bubble);
+      } else {
+        const wrap = document.createElement("div");
+        wrap.className = "msg-agent is-restored";
+        const prose = document.createElement("div");
+        prose.className = "agent-prose";
+        prose.textContent = item.text;
+        wrap.appendChild(prose);
+        if (item.toolSummary) {
+          const pill = document.createElement("span");
+          pill.className = "history-tool-pill";
+          pill.textContent = item.toolSummary;
+          wrap.appendChild(pill);
+        }
+        dom.chatScroll.appendChild(wrap);
+      }
+    }
+  }
+
   for (const note of state.streamNotes) {
     if (note.role === "divider") {
       const div = document.createElement("div");
@@ -4943,7 +5555,7 @@ function renderStream(): void {
           img.alt = att.name ?? "参考图";
           thumbBtn.appendChild(img);
           thumbBtn.addEventListener("click", () => {
-            openAssetLightbox(att.dataUrl, att.name ?? "参考图", att.mediaType);
+            openAssetLightbox(att.name ?? "参考图", att.mediaType, att.dataUrl);
           });
           row.appendChild(thumbBtn);
         }
@@ -4982,15 +5594,20 @@ function renderStream(): void {
           }),
         );
       }
-      const prose = document.createElement("div");
-      prose.className = "agent-prose";
-      prose.textContent = note.text;
-      wrap.appendChild(prose);
-      if (note.subtext) {
-        const sub = document.createElement("div");
-        sub.className = "agent-muted";
-        sub.textContent = note.subtext;
-        wrap.appendChild(sub);
+      if (!note.aiErrorDiagnosis) {
+        const prose = document.createElement("div");
+        prose.className = "agent-prose";
+        prose.textContent = note.text;
+        wrap.appendChild(prose);
+        if (note.subtext) {
+          const sub = document.createElement("div");
+          sub.className = "agent-muted";
+          sub.textContent = note.subtext;
+          wrap.appendChild(sub);
+        }
+      }
+      if (note.aiErrorDiagnosis) {
+        wrap.appendChild(createAiErrorDiagnosisCardElement(note.aiErrorDiagnosis, note.retryAction));
       }
       if (note.failedDiagnosis) {
         wrap.appendChild(
@@ -5439,6 +6056,12 @@ async function resetToNoProjectState(): Promise<void> {
   state.savedPreAbDraft = null;
   state.evidenceCache.clear();
   state.openProofRevs.clear();
+  state.revisionDiffCache.clear();
+  state.openDiffRevs.clear();
+  state.diffCompareFromRev = null;
+  state.diffCompareToRev = null;
+  state.restoredChatHistory = [];
+  state.restoredChatHistorySeq++;
   await stage.unmount(dom.stageFrame);
   clearSelectionUi();
   dom.godotStageBanner.classList.add("hidden");
@@ -5540,6 +6163,12 @@ async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<
   setProjectSnapshot(snap);
   state.evidenceCache.clear();
   state.openProofRevs.clear();
+  state.revisionDiffCache.clear();
+  state.openDiffRevs.clear();
+  state.diffCompareFromRev = null;
+  state.diffCompareToRev = null;
+  state.restoredChatHistory = [];
+  state.restoredChatHistorySeq++;
   state.streamNotes = [];
   state.savedPreAbDraft = null;
   stage.setAbState(null);
@@ -5686,6 +6315,11 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     setProjectSnapshot(snap);
     state.evidenceCache.clear();
     state.openProofRevs.clear();
+    state.revisionDiffCache.clear();
+    state.openDiffRevs.clear();
+    state.diffCompareFromRev = null;
+    state.diffCompareToRev = null;
+    state.restoredChatHistory = [];
     state.streamNotes = [];
     state.savedPreAbDraft = null;
     stage.setAbState(null);
@@ -5694,6 +6328,7 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     setActiveTab("game");
     await refreshManagedProjects();
     void refreshStorageUsage();
+    await refreshChatHistory(snap);
     renderTuningPanel();
     renderAssetsPanel();
     renderVersionPopover();
@@ -5743,6 +6378,7 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     state.projectSwitching = false;
     if (state.activeTab === "code") void refreshCodeExplorer();
     if (state.activeTab === "assets") void refreshWorkspaceMediaSection();
+    renderGuardrailsSection();
     updateStatusChrome();
   }
 }
@@ -5882,11 +6518,14 @@ async function handleSaveTuning(): Promise<void> {
 
 async function handleRollback(targetRevision: number): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) {
+  if (!snap || state.projectSwitching || snap.pointers.previewRev === null || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) {
     return;
   }
 
   const token = makeTurnToken("rb");
+  const origSessionId = snap.projectSessionId;
+  const isCurrent = () => state.activeTurnToken === token &&
+    !state.projectSwitching && state.snapshot?.projectSessionId === origSessionId;
   try {
     state.isMutatingTurn = true;
     state.activeTurnToken = token;
@@ -5902,12 +6541,23 @@ async function handleRollback(targetRevision: number): Promise<void> {
       turnToken: token,
     });
 
-    const latestSnap = await refreshSnapshot();
-    state.isMutatingTurn = false;
-    state.activeTurnToken = null;
-    state.activeTurnPhase = null;
+    if (!isCurrent()) return;
+    const latestSnap = await refreshSnapshot(origSessionId);
+    if (!isCurrent()) return;
 
     if (res.committed && res.revision) {
+      const revision = res.revision.revision;
+      if (!latestSnap || revision !== targetRevision || latestSnap.pointers.previewRev !== revision ||
+          latestSnap.pointers.casVersion !== snap.pointers.casVersion + 1) return;
+      state.streamNotes = [];
+      state.restoredChatHistory = [];
+      state.expandedTimelineNoteIds.clear();
+      state.openDiffRevs.clear();
+      state.diffCompareFromRev = null;
+      state.diffCompareToRev = null;
+      await refreshChatHistory(latestSnap);
+      if (!isCurrent() || !isCurrentWorkspaceRevision(latestSnap)) return;
+
       // P0-4: NEVER report rollback success or sync stale workspace sliders if workspaceSyncPending is true!
       const syncPending = Boolean(res.workspaceSyncPending || isSyncPendingSnapshot(latestSnap));
       if (syncPending) {
@@ -5919,7 +6569,7 @@ async function handleRollback(targetRevision: number): Promise<void> {
             subtext: "请点击下方按钮重新打开项目以自动完成工作区恢复，恢复前已暂停进一步写入。",
             actionLabel: "重新打开恢复工作区",
             onAction: () => {
-              if (latestSnap) void openProjectByPath(latestSnap.workspaceDir);
+              void openProjectByPath(latestSnap.workspaceDir);
             },
           },
         );
@@ -5929,14 +6579,14 @@ async function handleRollback(targetRevision: number): Promise<void> {
         stage.setAbState(null);
         state.savedPreAbDraft = null;
         setActiveTab("game");
-        const revision = res.revision.revision;
         const firstInteractiveMs = await measureFirstInteractiveMs(
-          () => mountPreviewRevision({ revision, captureFreeze: true }),
+          () => mountPreviewRevision({ projectSessionId: origSessionId, revision, captureFreeze: true }),
           (preview) => hasUsableStageBox() && stage.getCurrentPreview() === preview &&
               stage.getBridgeMode() === "connected"
             ? stage.getLastProjection()
             : undefined,
         );
+        if (!isCurrent() || !isCurrentWorkspaceRevision(latestSnap)) return;
         const timing = res.rollbackTimingMs && formatRollbackTiming(res.rollbackTimingMs, firstInteractiveMs);
         state.lastRollbackBadge = timing ?? "";
         showToast(`已回退至 v${targetRevision}${timing ? `（${timing}）` : ""}`);
@@ -5947,18 +6597,22 @@ async function handleRollback(targetRevision: number): Promise<void> {
       showToast(`回退失败：${res.errorMessage ?? "未知错误"}`, 4000);
     }
 
-    renderTuningPanel();
-    renderAssetsPanel();
-    renderVersionPopover();
-    renderStream();
-    updateStatusChrome();
-    if (state.activeTab === "diff") void refreshDiffPanel();
   } catch (err) {
-    state.isMutatingTurn = false;
-    state.activeTurnToken = null;
-    state.activeTurnPhase = null;
-    updateStatusChrome();
-    showToast(`回退异常：${err instanceof Error ? err.message : String(err)}`, 4000);
+    if (isCurrent()) showToast(`回退异常：${err instanceof Error ? err.message : String(err)}`, 4000);
+  } finally {
+    if (state.activeTurnToken === token) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+      updateStatusChrome();
+    }
+    if (state.snapshot?.projectSessionId === origSessionId) {
+      renderTuningPanel();
+      renderAssetsPanel();
+      renderVersionPopover();
+      renderStream();
+      if (state.activeTab === "diff") void refreshDiffPanel();
+    }
   }
 }
 
@@ -5979,6 +6633,7 @@ async function mountAbSide(
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       revision: targetRev,
+      includeFileDiff: false,
     });
     if (reqSeq !== state.abRequestSeq || state.snapshot?.projectSessionId !== snap.projectSessionId) {
       return false;
@@ -6332,7 +6987,7 @@ function renderComposerAttachments(): void {
     img.alt = att.name ?? "参考图";
     img.title = `${att.name ?? "参考图"}（点击放大）`;
     img.addEventListener("click", () => {
-      openAssetLightbox(att.dataUrl, att.name ?? "参考图", att.mediaType);
+      openAssetLightbox(att.name ?? "参考图", att.mediaType, att.dataUrl);
     });
 
     const name = document.createElement("span");
@@ -6449,18 +7104,20 @@ async function addComposerImageFiles(files: readonly File[]): Promise<void> {
 }
 
 async function handleCompactChatSession(): Promise<void> {
-  const snap = state.snapshot;
-  if (!snap || isAnyWriteRunning()) return;
   if (typeof desktop.compactChatSession !== "function") {
     showToast("当前宿主暂不支持一键压缩上下文");
     return;
   }
-  dom.btnChatCompact.disabled = true;
-  try {
+  await mutateChatSession("压缩上下文", async (snap, isCurrent) => {
     const res = await desktop.compactChatSession({
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
     });
+    if (!isCurrent()) return;
+    if (!res.ok || res.afterEntries >= res.beforeEntries) {
+      showToast(res.summary);
+      return;
+    }
     const tokenInfo =
       res.estimatedTokensBefore !== undefined && res.estimatedTokensAfter !== undefined
         ? ` · 约 ${formatCompactTokens(res.estimatedTokensBefore)} → ${formatCompactTokens(res.estimatedTokensAfter)} tokens`
@@ -6469,34 +7126,54 @@ async function handleCompactChatSession(): Promise<void> {
       ...(res.summary ? { subtext: res.summary } : {}),
     });
     showToast(`对话上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条）`);
-  } catch (err) {
-    showToast(`压缩上下文失败：${err instanceof Error ? err.message : String(err)}`, 4000);
-  } finally {
-    updateStatusChrome();
-  }
+  });
 }
 
 async function handleResetChatSession(): Promise<void> {
-  const snap = state.snapshot;
-  if (!snap || isAnyWriteRunning()) return;
   if (typeof desktop.resetChatSession !== "function") {
     showToast("当前宿主暂不支持开启新对话");
     return;
   }
-  dom.btnChatNew.disabled = true;
-  try {
-    await desktop.resetChatSession({
+  await mutateChatSession("新开对话", async (snap, isCurrent) => {
+    const res = await desktop.resetChatSession({
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
     });
+    if (!isCurrent()) return;
+    if (!res.ok) throw new Error("宿主未能开启新对话");
+    state.restoredChatHistory = [];
+    state.restoredChatHistorySeq++;
     state.streamNotes = [];
     state.expandedTimelineNoteIds.clear();
     addNote("divider", "已开启新对话，当前游戏版本已保留");
     showToast("已开启新对话");
+  });
+}
+
+async function mutateChatSession(
+  label: string,
+  run: (snap: StudioProjectSnapshot, isCurrent: () => boolean) => Promise<void>,
+): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || state.projectSwitching || isAnyWriteRunning()) return;
+  const token = makeTurnToken("chat");
+  const isCurrent = () => state.activeTurnToken === token && isCurrentWorkspaceRevision(snap);
+  state.isMutatingTurn = true;
+  state.activeTurnToken = token;
+  state.activeTurnPhase = label;
+  updateStatusChrome();
+  try {
+    await run(snap, isCurrent);
   } catch (err) {
-    showToast(`新开对话失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    if (isCurrent()) showToast(`${label}失败：${err instanceof Error ? err.message : String(err)}`, 4000);
   } finally {
-    updateStatusChrome();
+    if (state.activeTurnToken === token) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+      updateStatusChrome();
+      renderStream();
+    }
   }
 }
 
@@ -6617,7 +7294,12 @@ async function runAiPlanTurn(
       return false;
     }
     if (!res.ok) {
-      addNote("agent", `规划未能完成：${res.errorMessage ?? "未知错误"}`, captureTimelineSnapshot("error"));
+      const diag = classifyAiRequestError(res.errorMessage ?? "未知错误", getCurrentAiErrorContext());
+      addNote("agent", diag.titleZh, {
+        ...captureTimelineSnapshot("error"),
+        aiErrorDiagnosis: diag,
+        retryAction: () => void runAiPlanTurn(prompt, opts),
+      });
       return false;
     }
     const settledTimeline = captureTimelineSnapshot("done");
@@ -6665,7 +7347,12 @@ async function runAiPlanTurn(
     } else if (msg.includes("PLAN_STALE")) {
       await showStalePlan(prompt, origSessionId, opts);
     } else {
-      addNote("agent", `规划请求失败：${msg}`, captureTimelineSnapshot("error"));
+      const diag = classifyAiRequestError(msg, getCurrentAiErrorContext());
+      addNote("agent", diag.titleZh, {
+        ...captureTimelineSnapshot("error"),
+        aiErrorDiagnosis: diag,
+        retryAction: () => void runAiPlanTurn(prompt, opts),
+      });
     }
     return false;
   } finally {
@@ -6773,6 +7460,8 @@ async function runAiAgentTurn(
     await refreshSnapshot();
     // ONLY reset unsaved tuning slider drafts when a new revision actually committed!
     if (res.committed && res.revision) {
+      state.diffCompareFromRev = null;
+      state.diffCompareToRev = null;
       syncDraftFromSnapshot();
     }
     renderTuningPanel();
@@ -6863,9 +7552,11 @@ async function runAiAgentTurn(
           ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
         });
       } else {
-        addNote("agent", `本轮 AI 修改未能完成，已安全保留当前可玩版本：${errText}`, {
+        const aiDiag = classifyAiRequestError(errText, getCurrentAiErrorContext());
+        addNote("agent", aiDiag.titleZh, {
           ...settledTimeline,
-          subtext: "你可以补充细节再试一次，或点击左下角调整模型与推理力度。",
+          aiErrorDiagnosis: aiDiag,
+          retryAction: () => void runAiAgentTurn(prompt, opts),
         });
       }
     }
@@ -6874,10 +7565,11 @@ async function runAiAgentTurn(
     if (msg.includes("PLAN_STALE")) {
       await showStalePlan(prompt, origSessionId, opts);
     } else {
-      addNote("agent", `AI 执行失败：${msg}`, {
+      const aiDiag = classifyAiRequestError(msg, getCurrentAiErrorContext());
+      addNote("agent", aiDiag.titleZh, {
         ...captureTimelineSnapshot("error"),
-        actionLabel: "打开 AI 设置",
-        onAction: () => void openAiSettingsModal(),
+        aiErrorDiagnosis: aiDiag,
+        retryAction: () => void runAiAgentTurn(prompt, opts),
       });
     }
   } finally {
@@ -7020,13 +7712,18 @@ async function handleAdoptInlineGeneratedImage(
   }
 }
 
-async function handleUpdateLockedRules(lockedRules: LockedRule[]): Promise<void> {
+async function handleUpdateLockedRules(
+  lockedRules: LockedRule[],
+  customInstructions?: string,
+): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning()) return;
+  if (!snap?.constraints || state.projectSwitching || isAnyWriteRunning() || isSyncPendingSnapshot(snap) ||
+      (snap.pointers.previewRev === null && customInstructions === undefined)) return;
   const turnToken = makeTurnToken("rules");
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
-  state.activeTurnPhase = "更新创作护栏";
+  state.activeTurnPhase =
+    customInstructions !== undefined ? "保存项目级 AI 指令" : "更新创作护栏";
   updateStatusChrome();
   renderTuningPanel();
   try {
@@ -7034,15 +7731,22 @@ async function handleUpdateLockedRules(lockedRules: LockedRule[]): Promise<void>
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       lockedRules,
-      expectedRevision: snap.pointers.previewRev,
+      ...(customInstructions !== undefined ? { customInstructions } : {}),
+      expectedRevision: snap.pointers.previewRev ?? 0,
       expectedCasVersion: snap.pointers.casVersion,
       turnToken,
     });
-    await refreshSnapshot();
+    await refreshSnapshot(snap.projectSessionId);
     renderTuningPanel();
     renderVersionPopover();
-    if (res.committed) {
-      showToast(`已更新创作护栏（当前共 ${lockedRules.length} 条）`);
+    if (res.workspaceSyncPending) {
+      showToast("已保存项目设置，重新打开项目可恢复本地工作区同步。", 4200);
+    } else if (res.committed) {
+      showToast(
+        customInstructions !== undefined
+          ? "已保存项目级 AI 指令"
+          : `已更新创作护栏（当前共 ${lockedRules.length} 条）`,
+      );
     } else {
       showToast(`更新护栏失败：${res.errorMessage ?? "未知错误"}`);
     }
@@ -9820,6 +10524,8 @@ async function openAiSettingsModal(
   state.claudeEffortDraft = cc.effort ?? "";
   state.claudeModelEdited = false;
   renderClaudeCodeStatusBox(cc.modelId ?? "");
+  dom.inpGlobalCustomInstructions.value = state.aiSettings.customInstructions ?? "";
+  dom.globalInstructionsCount.textContent = `${dom.inpGlobalCustomInstructions.value.length} / 4000`;
 
   if (opts?.providerFilter) {
     state.providerFilter = opts.providerFilter;
@@ -10331,6 +11037,44 @@ function wireEvents(): void {
     void handleUpdateLockedRules(next);
   });
 
+  dom.inpProjectCustomInstructions.addEventListener("input", () => {
+    dom.projectInstructionsCount.textContent = `${dom.inpProjectCustomInstructions.value.length} / 4000`;
+  });
+  dom.btnSaveProjectInstructions.addEventListener("click", () => {
+    if (!state.snapshot) return;
+    const rules = state.snapshot.constraints?.lockedRules ?? [];
+    void handleUpdateLockedRules(rules, dom.inpProjectCustomInstructions.value.trim());
+  });
+
+  dom.inpGlobalCustomInstructions.addEventListener("input", () => {
+    dom.globalInstructionsCount.textContent = `${dom.inpGlobalCustomInstructions.value.length} / 4000`;
+  });
+  dom.btnSaveGlobalInstructions.addEventListener("click", async () => {
+    dom.btnSaveGlobalInstructions.disabled = true;
+    try {
+      const trimmed = dom.inpGlobalCustomInstructions.value.trim();
+      state.aiSettings = await desktop.saveAiSettings({ customInstructions: trimmed });
+      dom.inpGlobalCustomInstructions.value = state.aiSettings.customInstructions ?? "";
+      dom.globalInstructionsCount.textContent = `${dom.inpGlobalCustomInstructions.value.length} / 4000`;
+      showToast(trimmed ? "已保存全局创作指令（立即对新对话生效）" : "已清空全局创作指令");
+    } catch (err) {
+      showToast(`保存全局指令失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    } finally {
+      dom.btnSaveGlobalInstructions.disabled = false;
+    }
+  });
+
+  dom.diffFromSelect.addEventListener("change", () => {
+    const val = dom.diffFromSelect.value;
+    state.diffCompareFromRev = val ? Number(val) : null;
+    void refreshDiffPanel();
+  });
+  dom.diffToSelect.addEventListener("change", () => {
+    const val = dom.diffToSelect.value;
+    state.diffCompareToRev = val ? Number(val) : null;
+    void refreshDiffPanel();
+  });
+
   // Dual-engine AI settings modal events
   dom.btnCloseAiModal.addEventListener("click", () => closeAiSettingsModal());
   dom.btnCloseLightbox.addEventListener("click", () => closeAssetLightbox());
@@ -10585,6 +11329,7 @@ function wireEvents(): void {
     const nextSettings: AiSettings = {
       ...state.aiSettings,
       activeEngine: targetEngine,
+      customInstructions: dom.inpGlobalCustomInstructions.value.trim(),
       byok: {
         presetId,
         providerId,
@@ -11332,11 +12077,13 @@ async function init(): Promise<void> {
     await refreshManagedProjects();
     const existing = await refreshSnapshot();
     if (existing) {
+      await refreshChatHistory(existing);
       syncDraftFromSnapshot();
       renderTuningPanel();
       renderAssetsPanel();
       renderVersionPopover();
       renderStream();
+      updateStatusChrome();
       void refreshStorageUsage();
       if (isBlankUninitializedProject(existing)) {
         dom.welcomeOverlay.classList.add("hidden");

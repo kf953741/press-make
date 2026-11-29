@@ -58,6 +58,22 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     vi.restoreAllMocks();
   });
 
+  it.each(["codex-cli", "claude-code"] as const)("preserves %s when updating or clearing instructions with a partial save", async (activeEngine) => {
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
+    try {
+      await runtime.saveSettings({ activeEngine, customInstructions: "original" });
+      await expect(runtime.saveSettings({ customInstructions: "  Use crisp pixel art  " })).resolves.toMatchObject({
+        activeEngine, customInstructions: "Use crisp pixel art",
+      });
+      const cleared = await runtime.saveSettings({ customInstructions: "" });
+      expect(cleared.activeEngine).toBe(activeEngine);
+      expect(cleared.customInstructions).toBeUndefined();
+      await expect(runtime.saveSettings({ activeEngine: "pi-byok" })).resolves.toMatchObject({ activeEngine: "pi-byok" });
+    } finally {
+      await runtime.disposeAll();
+    }
+  });
+
   it("preserves independent BYOK providerProfiles across preset switches, reloads, and other-tab saves without wiping keys", async () => {
     await secretStore.setSecret("openai", "sk-openai-key-111111111111");
     await secretStore.setSecret("google", "AIzaSyGoogleKey2222222222222222");
@@ -771,6 +787,44 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     await expect(
       runtime.runAgentTurn(makeTurnParams("att-disabled-custom"), () => {}, new AbortController().signal),
     ).rejects.toThrow(/服务商已停用/);
+
+    // M6: Global customInstructions persists across partial saves, clears on empty string, and injects into systemPrompt!
+    await runtime.saveSettings({
+      activeEngine: "pi-byok",
+      providers: { openai: { enabled: true } },
+      byok: { presetId: "openai", modelId: "gpt-6.2-sol" },
+      customInstructions: "  始终使用简体中文与街机清晰反馈  ",
+    });
+    // Partial save on another section MUST preserve customInstructions
+    const afterPartial = await runtime.saveSettings({
+      activeEngine: "pi-byok",
+      codex: { enabled: false, imageGenerationEnabled: true, webSearchMode: "cached", projectPermissions: {} },
+    });
+    expect(afterPartial.customInstructions).toBe("始终使用简体中文与街机清晰反馈");
+
+    let capturedPiSystemPrompt = "";
+    piRunSpy.mockImplementationOnce(async function (this: PiCodingSession, req) {
+      capturedPiSystemPrompt = req.systemPrompt;
+      return {
+        attemptId: req.attemptId,
+        disposition: "settled",
+        settled: true,
+        cancelled: false,
+        finalText: "ok",
+        inputTokens: 1,
+        outputTokens: 1,
+        costUsd: 0,
+        provider: "openai",
+        modelId: "gpt-6.2-sol",
+        snapshot: await this.exportSnapshot(),
+      };
+    });
+    await runtime.runAgentTurn(makeTurnParams("att-m6-instructions"), () => {}, new AbortController().signal);
+    expect(capturedPiSystemPrompt).toContain("[Global Creator Custom Instructions]");
+    expect(capturedPiSystemPrompt).toContain("始终使用简体中文与街机清晰反馈");
+
+    const cleared = await runtime.saveSettings({ customInstructions: "   " });
+    expect(cleared.customInstructions).toBeUndefined();
 
     await runtime.disposeAll();
   });

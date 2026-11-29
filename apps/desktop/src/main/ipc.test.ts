@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { CodexCodingSession, type CodexCodingSessionOptions } from "@pressmake/agent";
+import { extractChatHistoryFromSnapshot } from "@pressmake/core";
 import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
@@ -744,6 +745,18 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
   const invokeUntrusted = (channel: string, ...args: unknown[]) =>
     handlers.get(channel)!({ sender, senderFrame: { url: "https://evil.example/" } }, ...args);
 
+  const legacyProviderSecret = "legacy-provider-plain-credential";
+  const legacyProxy = "http://user:s3cr3t@proxy.local:8080";
+  const legacyItems = extractChatHistoryFromSnapshot({
+    formatVersion: 1, adapterKind: "codex-cli", provider: "codex-cli", modelId: "fixture",
+    cliSessionId: null, activeLeafId: null, restoreCapability: "transcript-only", savedAt: new Date().toISOString(),
+    payloadJson: JSON.stringify({ transcript: [
+      { role: "assistant", text: `Legacy proxy ${legacyProxy} and token ${legacyProviderSecret}` },
+    ] }),
+  });
+  const secretStore = new InMemorySecretStore();
+  await secretStore.setSecret("fixture", legacyProviderSecret);
+  let shouldReduce = true;
   const call = vi.fn(async (method: string, req?: unknown) => {
     if (method === "openProject") {
       return {
@@ -756,7 +769,15 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
     if (method === "getLanPreviewStatus") return { active: true };
     if (method === "stopLanPreview") return { ok: true };
     if (method === "resetChatSession") return { ok: true };
-    if (method === "compactChatSession") return { ok: true, adapterKind: "pi-sdk", beforeEntries: 10, afterEntries: 5, summary: "compacted" };
+    if (method === "compactChatSession") return {
+      ok: true, adapterKind: "pi-sdk", beforeEntries: 10, afterEntries: shouldReduce ? 5 : 10,
+      summary: `compacted ${legacyProxy} ${legacyProviderSecret}`,
+    };
+    if (method === "getChatHistory") return {
+      items: legacyItems.map((item) => ({ ...item, toolSummary: `Legacy request to ${legacyProxy}` })),
+      adapterKind: "codex-cli", revision: 1,
+    };
+    if (method === "getRevisionSummary") return { request: req };
     if (method === "generateTtsAsset") return { tts: { bytesBase64: "AAAA", mediaType: "audio/wav", sampleRate: 24000, durationSec: 1, provider: "gemini-tts", model: "gemini-3.1-flash-tts-preview", voice: "Sadaltager", costUsd: 0 }, outputPath: "assets/audio/tts-test.wav", req };
     return {};
   });
@@ -779,7 +800,7 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
   const controller = registerDesktopIpc({
     mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
     worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
-    secretStore: new InMemorySecretStore(),
+    secretStore,
     aiRuntime,
     managedProjectsRoot: root,
     isPackaged: false,
@@ -877,8 +898,30 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
         projectSessionId,
         customInstructions: "Keep combat balance",
       }),
-    ).resolves.toMatchObject({ ok: true, adapterKind: "pi-sdk" });
+    ).resolves.toMatchObject({
+      ok: true, adapterKind: "pi-sdk", summary: "compacted http://[REDACTED_SECRET]@proxy.local:8080 [REDACTED_SECRET]",
+    });
     expect(aiRuntime.invalidateCodexProject).toHaveBeenCalledTimes(2);
+    shouldReduce = false;
+    await invoke(IPC_CHANNELS.compactChatSession, { projectId: "proj-m5", projectSessionId });
+    expect(aiRuntime.invalidateCodexProject).toHaveBeenCalledTimes(2);
+
+    // 6. M6: scrub legacy chat at read time and preserve the metadata-only request through IPC.
+    await expect(
+      invoke(IPC_CHANNELS.getChatHistory, { projectId: "proj-m5", projectSessionId, revision: 1 }),
+    ).resolves.toMatchObject({ adapterKind: "codex-cli", revision: 1, items: [{
+      role: "assistant", text: "Legacy proxy http://[REDACTED_SECRET]@proxy.local:8080 and token [REDACTED_SECRET]",
+      toolSummary: "Legacy request to http://[REDACTED_SECRET]@proxy.local:8080",
+    }] });
+    expect(legacyItems[0]?.text).toContain(legacyProviderSecret);
+    expect(call).toHaveBeenCalledWith("getChatHistory", {
+      projectId: "proj-m5",
+      projectSessionId,
+      revision: 1,
+    });
+    await expect(invoke(IPC_CHANNELS.getRevisionSummary, {
+      projectId: "proj-m5", projectSessionId, revision: 1, includeFileDiff: false,
+    })).resolves.toMatchObject({ request: { includeFileDiff: false } });
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });

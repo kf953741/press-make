@@ -6,3 +6,4 @@ export * from "./ledger.js";
 export * from "./assets.js";
 export * from "./glb.js";
 export * from "./orchestrator.js";
+export * from "./chat-history.js";

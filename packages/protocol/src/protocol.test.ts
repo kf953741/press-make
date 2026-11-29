@@ -3,14 +3,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  AiSettingsSchema,
   ArtifactManifestSchema,
   AssetCandidateSchema,
   AttemptRecordSchema,
   BuiltArtifactSchema,
+  ChatHistoryItemSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
   MediaReferenceImageSchema,
   PlaytestEvidenceSchema,
+  RevisionCodeDiffSchema,
   RevisionRecordSchema,
   SessionSnapshotSchema,
   TurnCommandSchema,
@@ -18,10 +21,12 @@ import {
   base32DigestToHex,
   buildPlayOriginUrl,
   canonicalJson,
+  classifyAiRequestError,
   decodeBase32Sha256,
   evaluatePromotionGate,
   hexToBase32Digest,
   isValidBase32Digest,
+  scrubCredentialPatterns,
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "./index.js";
@@ -811,5 +816,111 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
         role: "style-reference",
       }),
     ).toThrow(/Invalid Base64/);
+  });
+
+  it("M6: classifies AI request errors into Chinese diagnostic cards & validates chat/diff/instructions schemas", () => {
+    const authDiag = classifyAiRequestError("HTTP 401 Unauthorized: Incorrect API key provided", {
+      engine: "pi-byok",
+      providerId: "openai",
+      modelId: "gpt-4.1",
+    });
+    expect(authDiag.category).toBe("auth");
+    expect(authDiag.httpStatus).toBe(401);
+    expect(authDiag.suggestedSettingsTab).toBe("providers");
+    expect(authDiag.diagnosticText).toContain("服务商: openai");
+
+    const quotaDiag = classifyAiRequestError("You exceeded your current quota, please check billing");
+    expect(quotaDiag.category).toBe("quota");
+
+    const rateDiag = classifyAiRequestError("status 429: Too Many Requests / rate limit");
+    expect(rateDiag.category).toBe("rate_limit");
+    expect(rateDiag.httpStatus).toBe(429);
+
+    const ctxDiag = classifyAiRequestError("This model's maximum context length is 128000 tokens");
+    expect(ctxDiag.category).toBe("context_length");
+    expect(ctxDiag.suggestedSettingsTab).toBeUndefined();
+
+    const cliDiag = classifyAiRequestError("本机 Codex CLI 尚未启用，请在设置中开启");
+    expect(cliDiag.category).toBe("cli_unavailable");
+    expect(cliDiag.suggestedSettingsTab).toBe("agent");
+
+    const netDiag = classifyAiRequestError("fetch failed: ECONNREFUSED 127.0.0.1:11434");
+    expect(netDiag.category).toBe("network");
+
+    const disDiag = classifyAiRequestError("服务商已停用，请在「设置 → 服务商」中启用后再使用。");
+    expect(disDiag.category).toBe("provider_disabled");
+
+    expect(
+      AiSettingsSchema.parse({ customInstructions: "始终使用中文与像素风" }).customInstructions,
+    ).toBe("始终使用中文与像素风");
+
+    expect(
+      ChatHistoryItemSchema.parse({
+        id: "h-1",
+        role: "assistant",
+        text: "Updated jump physics",
+        toolSummary: "write_file ×1",
+        adapterKind: "pi-sdk",
+      }).role,
+    ).toBe("assistant");
+
+    expect(
+      RevisionCodeDiffSchema.parse({
+        filesChanged: 1,
+        totalAdded: 2,
+        totalRemoved: 1,
+        files: [
+          {
+            path: "src/main.ts",
+            status: "modified",
+            addedLines: 2,
+            removedLines: 1,
+            isBinary: false,
+            truncated: false,
+            oldBytes: 120,
+            newBytes: 140,
+            lines: [
+              { kind: "hunk", text: "@@ -1,2 +1,3 @@" },
+              { kind: "del", text: "const x = 1;", oldLine: 1 },
+              { kind: "add", text: "const x = 2;", newLine: 1 },
+              { kind: "add", text: "const y = 3;", newLine: 2 },
+            ],
+          },
+        ],
+      }).files[0]?.path,
+    ).toBe("src/main.ts");
+  });
+
+  it.each([
+    ["Codex authentication failed (HTTP 401)", undefined],
+    ["claude-code: HTTP 403 forbidden", undefined],
+    ["Claude CLI login required", undefined],
+    ["HTTP 401 authentication failed", "codex-cli"],
+    ["not signed in", "claude-code"],
+  ])("routes local CLI sign-in failures to Agent settings (%s / %s)", (message, engine) => {
+    expect(classifyAiRequestError(message, engine ? { engine } : undefined)).toMatchObject({
+      category: "cli_unavailable", suggestedSettingsTab: "agent",
+    });
+  });
+
+  it("sanitizes displayed and copyable diagnostics before clipping either output", () => {
+    const message = [
+      "fetch failed for http://user:s3cr3t@proxy.local:8080/path?key=query-value&seed=42",
+      "socks5://user:percent%40password@proxy.local:1080",
+      'Proxy-Authorization: Basic dXNlcjpwYXNz',
+      'Authorization: "Bearer short-token"',
+      "Bearer another-token api_key=inline-key sk-proj-fakekey1234567 AIza0123456789abcdefghij",
+      "x".repeat(1_700) + " http://user:placed-at-cutoff@proxy.local/",
+    ].join("\n");
+    const diagnosis = classifyAiRequestError(message, { modelId: "mirror?api_key=model-key" });
+    for (const credential of [
+      "s3cr3t", "percent%40password", "dXNlcjpwYXNz", "short-token", "another-token", "query-value",
+      "inline-key", "sk-proj-fakekey1234567", "AIza0123456789abcdefghij", "placed-at-cutoff", "model-key",
+    ]) {
+      expect(JSON.stringify(diagnosis)).not.toContain(credential);
+    }
+    expect(diagnosis.diagnosticText).toContain("http://[REDACTED_SECRET]@proxy.local:8080/path?key=[REDACTED_SECRET]&seed=42");
+    expect(diagnosis.diagnosticText).toContain("模型: mirror?api_key=[REDACTED_SECRET]");
+    expect(scrubCredentialPatterns(diagnosis.diagnosticText)).toBe(diagnosis.diagnosticText);
   });
 });

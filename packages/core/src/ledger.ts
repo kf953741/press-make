@@ -12,6 +12,7 @@ import {
   evaluatePromotionGate,
   type AssetCandidate,
   type AttemptRecord,
+  type ChatHistoryItem,
   type CostLedgerEntry,
   type EngineId,
   type PlaytestEvidence,
@@ -25,8 +26,11 @@ import {
   type TurnStatus,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
+import { extractChatHistoryFromSnapshot } from "./chat-history.js";
 import { isProcessAlive } from "./lock.js";
 import { assertLocalNonNetworkRoot, assertNoSymlinkPathSync } from "./sandbox.js";
+
+const LIVE_CHAT_REVISION = -1;
 
 function alignSnapshotRevision(snapshot: SessionSnapshot, revision: number): SessionSnapshot {
   if (snapshot.adapterKind !== "codex-cli") return snapshot;
@@ -335,6 +339,19 @@ export class LocalLedger {
         saved_at TEXT NOT NULL,
         PRIMARY KEY (project_id, revision),
         FOREIGN KEY (project_id, revision) REFERENCES revisions(project_id, revision)
+      );
+
+      CREATE TABLE IF NOT EXISTS visible_chat_entries (
+        entry_id INTEGER PRIMARY KEY,
+        previous_entry_id INTEGER REFERENCES visible_chat_entries(entry_id),
+        items_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS visible_chat_heads (
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        revision INTEGER NOT NULL,
+        entry_id INTEGER REFERENCES visible_chat_entries(entry_id),
+        PRIMARY KEY (project_id, revision)
       );
 
       CREATE TABLE IF NOT EXISTS asset_candidates (
@@ -867,6 +884,28 @@ export class LocalLedger {
     });
   }
 
+  /** Advances an uninitialized project's source baseline under a maintenance lease. */
+  commitUpdatedBaseline(params: {
+    projectId: string;
+    leaseId: string;
+    workerEpoch: number;
+    expectedCasVersion: number;
+    previousSourceRev: string;
+    sourceRev: string;
+  }): number {
+    const nextVersion = params.expectedCasVersion + 1;
+    const updated = this.db.prepare(`
+      UPDATE projects SET baseline_source_rev = ?, pending_sync_source_rev = ?, cas_version = ?, updated_at = ?
+      WHERE project_id = ? AND preview_rev IS NULL AND active_attempt_id = ? AND worker_epoch = ?
+        AND cas_version = ? AND synced_cas_version = cas_version AND baseline_source_rev = ?
+    `).run(
+      params.sourceRev, params.sourceRev, nextVersion, new Date().toISOString(), params.projectId,
+      params.leaseId, params.workerEpoch, params.expectedCasVersion, params.previousSourceRev,
+    );
+    if (updated.changes !== 1) throw new LedgerConflictError("Project baseline changed before saving instructions");
+    return nextVersion;
+  }
+
   getProjectSyncState(projectId: string): ProjectSyncState | null {
     const row = this.db
       .prepare(`SELECT * FROM projects WHERE project_id = ?`)
@@ -1340,6 +1379,7 @@ export class LocalLedger {
     artifactDigestLabel: string;
     evidence: PlaytestEvidence;
     sessionSnapshot: SessionSnapshot;
+    visibleChat?: readonly ChatHistoryItem[];
     summary: string;
     /** Optional cross-check only; authoritative policy is ALWAYS loaded from DB! */
     expectedTestSuiteVersion?: string;
@@ -1501,6 +1541,14 @@ export class LocalLedger {
           snapshot.savedAt,
         );
 
+      const live = this.getVisibleChatHead(params.projectId, LIVE_CHAT_REVISION);
+      if (live || params.visibleChat) {
+        const previous = live ? live.entry_id : this.ensureVisibleChatCheckpoint(params.projectId, currentPreview);
+        const next = this.insertVisibleChatEntries(previous, params.visibleChat ?? []);
+        this.setVisibleChatHead(params.projectId, nextRev, next);
+        this.setVisibleChatHead(params.projectId, LIVE_CHAT_REVISION, next);
+      }
+
       const attUpd = this.db
         .prepare(
           `UPDATE attempts
@@ -1646,6 +1694,11 @@ export class LocalLedger {
         throw new LedgerConflictError(`Failed to flip preview_rev on rollback`);
       }
 
+      if (this.getVisibleChatHead(params.projectId, LIVE_CHAT_REVISION)) {
+        const target = this.ensureVisibleChatCheckpoint(params.projectId, params.targetRevision);
+        this.setVisibleChatHead(params.projectId, LIVE_CHAT_REVISION, target);
+      }
+
       return {
         pointers: {
           ...proj.pointers,
@@ -1736,12 +1789,91 @@ export class LocalLedger {
     return alignSnapshotRevision(SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json)), revision);
   }
 
-  updateSessionSnapshot(projectId: string, revision: number, snapshot: SessionSnapshot): void {
+  getVisibleChat(projectId: string, revision = LIVE_CHAT_REVISION): ChatHistoryItem[] | null {
+    const head = this.getVisibleChatHead(projectId, revision);
+    if (!head) return null;
+    const items: ChatHistoryItem[] = [];
+    const read = this.db.prepare("SELECT previous_entry_id, items_json FROM visible_chat_entries WHERE entry_id = ?");
+    let entryId = head.entry_id;
+    while (entryId !== null && items.length < 80) {
+      const row = read.get(entryId) as { previous_entry_id: number | null; items_json: string } | undefined;
+      if (!row) break;
+      items.unshift(...JSON.parse(row.items_json) as ChatHistoryItem[]);
+      entryId = row.previous_entry_id;
+    }
+    return items.slice(-80);
+  }
+
+  appendVisibleChat(
+    projectId: string,
+    revision: number,
+    expectedCasVersion: number,
+    items: readonly ChatHistoryItem[],
+  ): void {
+    this.runTransaction(() => {
+      this.assertVisibleChatBaseline(projectId, revision, expectedCasVersion);
+      this.writeVisibleChat(projectId, revision, items);
+    });
+  }
+
+  private assertVisibleChatBaseline(projectId: string, revision: number, expectedCasVersion: number): void {
+    const sync = this.getProjectSyncState(projectId);
+    if (!sync || (sync.previewRev ?? 0) !== revision || sync.casVersion !== expectedCasVersion || sync.activeAttemptId) {
+      throw new LedgerConflictError("Project changed while updating the conversation");
+    }
+  }
+
+  private writeVisibleChat(projectId: string, revision: number, items: readonly ChatHistoryItem[], reset = false): void {
+    const live = this.getVisibleChatHead(projectId, LIVE_CHAT_REVISION);
+    const previous = live ? live.entry_id : this.ensureVisibleChatCheckpoint(projectId, revision);
+    const next = this.insertVisibleChatEntries(reset ? null : previous, items);
+    this.setVisibleChatHead(projectId, LIVE_CHAT_REVISION, next);
+  }
+
+  private ensureVisibleChatCheckpoint(projectId: string, revision: number): number | null {
+    const saved = this.getVisibleChatHead(projectId, revision);
+    if (saved) return saved.entry_id;
+    const snapshot = revision === 0 ? this.getProjectSyncState(projectId)?.baselineSessionSnapshot :
+      this.getSessionSnapshot(projectId, revision);
+    const entryId = this.insertVisibleChatEntries(null, extractChatHistoryFromSnapshot(snapshot));
+    this.setVisibleChatHead(projectId, revision, entryId);
+    return entryId;
+  }
+
+  private getVisibleChatHead(projectId: string, revision: number): { entry_id: number | null } | undefined {
+    return this.db.prepare("SELECT entry_id FROM visible_chat_heads WHERE project_id = ? AND revision = ?")
+      .get(projectId, revision) as { entry_id: number | null } | undefined;
+  }
+
+  private setVisibleChatHead(projectId: string, revision: number, entryId: number | null): void {
+    this.db.prepare(`
+      INSERT INTO visible_chat_heads(project_id, revision, entry_id) VALUES (?, ?, ?)
+      ON CONFLICT(project_id, revision) DO UPDATE SET entry_id = excluded.entry_id
+    `).run(projectId, revision, entryId);
+  }
+
+  private insertVisibleChatEntries(previous: number | null, items: readonly ChatHistoryItem[]): number | null {
+    if (!items.length) return previous;
+    const row = this.db.prepare("INSERT INTO visible_chat_entries(previous_entry_id, items_json) VALUES (?, ?)")
+      .run(previous, JSON.stringify(items));
+    return Number(row.lastInsertRowid);
+  }
+
+  updateSessionSnapshot(
+    projectId: string,
+    revision: number,
+    snapshot: SessionSnapshot,
+    visibleChat?: { expectedCasVersion: number; items: readonly ChatHistoryItem[]; reset?: boolean },
+  ): void {
     if (!Number.isInteger(revision) || revision < 0) {
       throw new Error(`Invalid revision for updateSessionSnapshot: ${revision}`);
     }
     const parsed = SessionSnapshotSchema.parse(snapshot);
     this.runTransaction(() => {
+      if (visibleChat) {
+        this.assertVisibleChatBaseline(projectId, revision, visibleChat.expectedCasVersion);
+        this.writeVisibleChat(projectId, revision, visibleChat.items, visibleChat.reset);
+      }
       if (revision === 0) {
         const proj = this.db
           .prepare(`SELECT project_id FROM projects WHERE project_id = ?`)

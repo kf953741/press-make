@@ -12,6 +12,7 @@ interface WorkbenchQa {
   agentRequests: Array<Record<string, unknown>>;
   syncHold?: (revision: number) => void;
   probeHold?: () => void;
+  copiedDiagnostic?: string;
 }
 
 type WorkbenchWindow = Window & {
@@ -71,6 +72,9 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
         ],
       };
       let holdNextSync = false;
+      Object.defineProperty(navigator, "clipboard", { value: {
+        writeText: async (text: string) => { qa.copiedDiagnostic = text; },
+      } });
       const projectState = () => ({
         projectSessionId: "fixture-session",
         project: { projectId: "project-a", name: "Fixture", engineId: "phaser-2d" },
@@ -141,6 +145,9 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
           },
           submitAgentTurn: async (req: Record<string, unknown>) => {
             qa.agentRequests.push(req);
+            if (qa.agentRequests.length === 1) {
+              throw new Error("HTTP 401 authentication failed via http://user:s3cr3t@proxy.local:8080/?api_key=short-key");
+            }
             holdNextSync = true;
             throw new Error("PLAN_STALE: project moved forward");
           },
@@ -185,6 +192,14 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
     await page.getByText(/temporary transport failure/).waitFor();
     await questionnaireButton.click();
     await page.getByRole("button", { name: "批准并开始执行" }).click();
+    const errorCard = page.locator(".ai-error-card").filter({ hasText: "HTTP 401" });
+    await errorCard.getByRole("button", { name: "打开「Agent」设置" }).waitFor();
+    await errorCard.getByRole("button", { name: "复制脱敏诊断" }).click();
+    const copied = await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.copiedDiagnostic);
+    expect(copied).toContain("http://[REDACTED_SECRET]@proxy.local:8080/?api_key=[REDACTED_SECRET]");
+    expect(copied).not.toMatch(/s3cr3t|short-key/);
+    expect(await errorCard.innerText()).not.toMatch(/s3cr3t|short-key/);
+    await errorCard.getByRole("button", { name: "重试本轮" }).click();
     await page.waitForFunction(() => Boolean((window as unknown as WorkbenchWindow).qa.syncHold));
     const replan = page.getByRole("button", { name: "基于最新版重新规划" });
     expect(await replan.count()).toBe(0);
@@ -205,6 +220,7 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
       });
     }
     expect(qa.agentRequests[0]).toMatchObject({ approvedPlanId: "plan-3" });
+    expect(qa.agentRequests[1]).toMatchObject({ approvedPlanId: "plan-3", expectedRevision: 2 });
     expect(qa.planRequests[3]).toMatchObject({ expectedRevision: 4, expectedCasVersion: 4 });
   } finally {
     await browser.close();
@@ -313,4 +329,288 @@ it("auto-discovers selectable BYOK models in Settings and supports 1-click quick
   } finally {
     await browser.close();
   }
+}, 40_000);
+
+interface M6Fixture {
+  opens: string[];
+  historyReads: Array<{ projectSessionId: string; revision: number }>;
+  diffReads: Array<{ revision: number; includeFileDiff?: boolean }>;
+  codeReads: Array<{ projectSessionId: string; relPath: string }>;
+  rulesWrites: Array<Record<string, unknown>>;
+  compactHold?: (reduce: boolean) => void;
+  resetHold?: () => void;
+  rollbackMountHold?: () => void;
+  holdFileList: boolean;
+  fileListHold?: () => void;
+  filePresent: boolean;
+}
+
+type M6Window = Window & {
+  m6: M6Fixture;
+  __PM_WORKBENCH_TEST__: {
+    waitForInit(): Promise<void>;
+    startAbCompare(a: number, b: number): Promise<void>;
+  };
+};
+
+async function withM6Workbench(revisionCount: number, test: (page: Page) => Promise<void>): Promise<void> {
+  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
+  const assets = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1380, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const origin = "http://workbench.fixture";
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === "/") return route.fulfill({ body: assets[0]!, contentType: "text/html" });
+      if (url.pathname === "/app.js") return route.fulfill({ body: assets[1]!, contentType: "application/javascript" });
+      if (url.pathname === "/styles.css") return route.fulfill({ body: assets[2]!, contentType: "text/css" });
+      return route.abort();
+    });
+    await page.addInitScript((revisionCount) => {
+      const m6: M6Fixture = {
+        opens: [], historyReads: [], diffReads: [], codeReads: [], rulesWrites: [], holdFileList: false, filePresent: true,
+      };
+      let id = "a";
+      let revision: number | null = revisionCount;
+      let casVersion = revisionCount;
+      let didReset = false;
+      let didCompact = false;
+      let holdRollbackMount = false;
+      let instructions = "";
+      const nameFor = (id: string) => `Project ${id.toUpperCase()}`;
+      const revisionRecord = (revision: number) => ({
+        revision, parentRevision: revision > 1 ? revision - 1 : null,
+        artifactDigestLabel: `fixture-${revision}`, summary: `Verified revision ${revision}`, createdAt: new Date().toISOString(),
+      });
+      const snapshot = () => ({
+        projectSessionId: `session-${id}`,
+        project: { projectId: id, name: nameFor(id), engineId: "phaser-2d", skeletonId: id === "b" ? "blank" : "sunlit-cove" },
+        workspaceDir: `/fixture/${id}`,
+        pointers: { previewRev: revision, casVersion, updatedAt: new Date().toISOString() },
+        syncState: { syncedCasVersion: casVersion }, bootstrapState: revision === null ? "uninitialized" : "ready",
+        config: null, assetsManifest: null, constraints: { lockedRules: [], customInstructions: instructions },
+        preview: null, revisions: id === "a" ? Array.from({ length: revisionCount }, (_, i) => revisionRecord(revisionCount - i)) : [],
+        busyByOtherProcess: false, needsRepair: false, activeTurn: null,
+        costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalCostUsd: 0 },
+      });
+      Object.assign(window, {
+        m6,
+        pressmakeDesktop: {
+          setWindowTheme: async () => ({}),
+          onStudioEvent() {},
+          getDesktopInfo: async () => null,
+          getAiSettings: async () => ({
+            activeEngine: "pi-byok",
+            byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+            codex: { enabled: false, imageGenerationEnabled: true, webSearchMode: "cached" },
+          }),
+          getByokPresets: async () => [], listConfiguredProviders: async () => [], listEngineCatalog: async () => [],
+          listManagedProjects: async () => ["a", "b"].map((id) => ({
+            projectId: id, name: nameFor(id), workspaceDir: `/fixture/${id}`, engineId: "phaser-2d", diskBytes: 0,
+          })),
+          getProjectStorageStats: async () => null,
+          openProject: async ({ projectDir }: { projectDir: string }) => {
+            m6.opens.push(projectDir);
+            id = projectDir.endsWith("/b") ? "b" : "a";
+            revision = id === "b" ? null : revisionCount;
+            casVersion = revision ?? 0;
+            return snapshot();
+          },
+          captureStageFrame: async () => null,
+          getProjectState: async () => snapshot(),
+          startPreview: async () => {
+            if (holdRollbackMount) {
+              holdRollbackMount = false;
+              await new Promise<void>((resolve) => { m6.rollbackMountHold = resolve; });
+            }
+            return { projectSessionId: "no-camera-fixture" };
+          },
+          getChatHistory: async ({ projectSessionId }: { projectSessionId: string }) => {
+            m6.historyReads.push({ projectSessionId, revision: revision ?? 0 });
+            const items = id === "b" ? [{ role: "assistant", text: "B saved planning turn" }] :
+              revision === 1 ? [{ role: "assistant", text: "A restored checkpoint v1" }] :
+              didReset ? [{ role: "reset", text: "已开启新对话，当前游戏版本已保留" }] : [
+                { role: "assistant", text: "A saved turn" },
+                ...(didCompact ? [{ role: "compaction", text: "Fixture compaction summary" }] : []),
+              ];
+            return { items, revision: revision ?? 0 };
+          },
+          compactChatSession: async () => {
+            const reduce = await new Promise<boolean>((resolve) => { m6.compactHold = resolve; });
+            delete m6.compactHold;
+            didCompact ||= reduce;
+            return { ok: true, beforeEntries: 8, afterEntries: reduce ? 1 : 8, summary: reduce ? "Fixture compaction summary" : "Already concise" };
+          },
+          resetChatSession: async () => {
+            await new Promise<void>((resolve) => { m6.resetHold = resolve; });
+            didReset = true;
+            return { ok: true };
+          },
+          submitRollback: async ({ targetRevision }: { targetRevision: number }) => {
+            revision = targetRevision;
+            casVersion++;
+            holdRollbackMount = true;
+            return { committed: true, revision: revisionRecord(revision) };
+          },
+          updateLockedRules: async (req: Record<string, unknown>) => {
+            m6.rulesWrites.push(req);
+            instructions = String(req.customInstructions);
+            casVersion++;
+            return { committed: true, keptRevision: null };
+          },
+          getRevisionSummary: async (req: { revision: number; includeFileDiff?: boolean }) => {
+            m6.diffReads.push(req);
+            return {
+              revision: revisionRecord(req.revision), previousRevision: null,
+              configValues: {}, previousConfigValues: null, assetSlots: [], previousAssetSlots: null,
+              ...(req.includeFileDiff === false ? {} : { fileDiff: {
+                filesChanged: 1, totalAdded: 1, totalRemoved: 1, truncatedFiles: false,
+                files: [{ path: "src/main.ts", status: "modified", addedLines: 1, removedLines: 1,
+                  isBinary: false, truncated: true, approximate: true, oldBytes: 9, newBytes: 9,
+                  lines: [{ kind: "add", text: "const x=1", newLine: 1, noNewlineAtEnd: true }] }],
+              } }),
+            };
+          },
+          listWorkspaceFiles: async () => {
+            if (m6.holdFileList) {
+              m6.holdFileList = false;
+              await new Promise<void>((resolve) => { m6.fileListHold = resolve; });
+            }
+            return m6.filePresent ? [{ path: "src/main.ts", editable: true, kind: "code", bytes: 9 }] : [];
+          },
+          readWorkspaceFile: async (req: { projectSessionId: string; relPath: string }) => {
+            m6.codeReads.push(req);
+            return { content: "const x=1", sha256Hex: "fixture" };
+          },
+        },
+      });
+    }, revisionCount);
+    await page.goto(origin);
+    await page.evaluate(() => (window as unknown as M6Window).__PM_WORKBENCH_TEST__.waitForInit());
+    await test(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+it("settles chat actions against the original project, preserves live compaction notes, and saves blank-project instructions", async () => {
+  await withM6Workbench(2, async (page) => {
+    const switchProject = page.locator('#rail-projects button[title^="Project B"]');
+    const compaction = page.locator("#btn-chat-compact");
+    const reset = page.locator("#btn-chat-new");
+    await page.getByText("A saved turn", { exact: true }).waitFor();
+    await sendPrompt(page, "A live note");
+    for (const reduce of [false, true]) {
+      await compaction.click();
+      await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.compactHold));
+      await switchProject.click();
+      expect(await page.evaluate(() => (window as unknown as M6Window).m6.opens)).toEqual([]);
+      await page.evaluate((reduce) => (window as unknown as M6Window).m6.compactHold!(reduce), reduce);
+      await expect.poll(() => compaction.isEnabled()).toBe(true);
+      expect(await page.getByText("A live note", { exact: true }).count()).toBe(1);
+      expect(await page.getByText("Fixture compaction summary", { exact: true }).count()).toBe(reduce ? 1 : 0);
+    }
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.historyReads)).toEqual([{ projectSessionId: "session-a", revision: 2 }]);
+
+    await reset.click();
+    await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.resetHold));
+    await switchProject.click();
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.opens)).toEqual([]);
+    await page.evaluate(() => (window as unknown as M6Window).m6.resetHold!());
+    await page.getByText("已开启新对话，当前游戏版本已保留", { exact: true }).waitFor();
+    expect(await page.getByText("A live note", { exact: true }).count()).toBe(0);
+    expect(await page.getByText("A saved turn", { exact: true }).count()).toBe(0);
+
+    await page.getByRole("button", { name: "撤销回 v1", exact: true }).click();
+    await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.rollbackMountHold));
+    await switchProject.click();
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.opens)).toEqual([]);
+    await page.evaluate(() => (window as unknown as M6Window).m6.rollbackMountHold!());
+    await page.getByText("A restored checkpoint v1", { exact: true }).waitFor();
+    await expect.poll(() => reset.isEnabled()).toBe(true);
+    await switchProject.click();
+    await page.getByText("B saved planning turn", { exact: true }).waitFor();
+    expect(await page.getByText("A restored checkpoint v1", { exact: true }).count()).toBe(0);
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.historyReads)).toEqual([
+      { projectSessionId: "session-a", revision: 2 }, { projectSessionId: "session-a", revision: 1 },
+      { projectSessionId: "session-b", revision: 0 },
+    ]);
+    await page.locator('[data-tab="tuning"]').click();
+    await page.locator("#inp-project-custom-instructions").fill("Keep a fixed color palette");
+    await page.locator("#btn-save-project-instructions").click();
+    await page.getByText("已保存项目级 AI 指令", { exact: true }).waitFor();
+    const writes = await page.evaluate(() => (window as unknown as M6Window).m6.rulesWrites);
+    expect(writes).toEqual([expect.objectContaining({
+      projectSessionId: "session-b", expectedRevision: 0, expectedCasVersion: 0, customInstructions: "Keep a fixed color palette",
+    })]);
+  });
+}, 40_000);
+
+it("caps cached diffs, requests lightweight A/B metadata, and binds opening a historical file to the active project", async () => {
+  await withM6Workbench(15, async (page) => {
+    await page.locator('[data-tab="game"]').click();
+    await page.evaluate(() => (window as unknown as M6Window).__PM_WORKBENCH_TEST__.startAbCompare(1, 2));
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.diffReads[0])).toMatchObject({ revision: 1, includeFileDiff: false });
+    const diffTab = page.locator('[data-tab="diff"]');
+    const target = page.locator("#diff-to-select");
+    const diffMeta = page.locator("#diff-meta");
+    await diffTab.click();
+    await diffMeta.filter({ hasText: "初始版本 v15" }).waitFor();
+    for (let revision = 1; revision <= 12; revision++) {
+      await target.selectOption(String(revision));
+      await diffMeta.filter({ hasText: `初始版本 v${revision} ·` }).waitFor();
+    }
+    await target.selectOption("15");
+    await diffMeta.filter({ hasText: "初始版本 v15" }).waitFor();
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.diffReads.filter((r) => r.revision === 15))).toHaveLength(2);
+    await page.getByRole("button", { name: "在代码页打开" }).click();
+    await page.waitForFunction(() => (window as unknown as M6Window).m6.codeReads.length === 1);
+
+    await diffTab.click();
+    await target.selectOption("1");
+    const openFile = page.getByRole("button", { name: "打开当前工作区副本" });
+    await openFile.waitFor();
+    expect(await page.getByText("近似差异 · 已截断", { exact: true }).count()).toBe(1);
+    expect(await page.getByText("文件末尾无换行", { exact: false }).count()).toBe(1);
+    await page.evaluate(() => { (window as unknown as M6Window).m6.filePresent = false; });
+    await openFile.click();
+    await page.getByText("当前工作区没有可打开的文件：src/main.ts", { exact: true }).waitFor();
+
+    await diffTab.click();
+    await page.evaluate(() => {
+      const m6 = (window as unknown as M6Window).m6;
+      m6.filePresent = true;
+      m6.holdFileList = true;
+    });
+    await openFile.click();
+    await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.fileListHold));
+    await page.locator('#rail-projects button[title^="Project B"]').click();
+    await page.getByText("B saved planning turn", { exact: true }).waitFor();
+    await page.evaluate(async () => {
+      (window as unknown as M6Window).m6.fileListHold!();
+      await new Promise(requestAnimationFrame);
+    });
+    expect(await page.evaluate(() => (window as unknown as M6Window).m6.codeReads)).toEqual([
+      expect.objectContaining({ projectSessionId: "session-a", relPath: "src/main.ts" }),
+    ]);
+
+    await page.locator("#inp-composer-file").setInputFiles({ name: "reference.png", mimeType: "image/png", buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1kAAAAASUVORK5CYII=", "base64",
+    ) });
+    const checkLightbox = async () => {
+      await page.locator("#lightbox-title").filter({ hasText: "reference.png" }).waitFor();
+      expect(await page.locator("#lightbox-meta").textContent()).toMatch(/^image\//);
+      expect(await page.locator("#lightbox-img").getAttribute("src")).toMatch(/^data:image\//);
+      await page.locator("#btn-close-lightbox").click();
+    };
+    await page.locator(".composer-att-thumb").click();
+    await checkLightbox();
+    await sendPrompt(page, "Use the attached image");
+    await page.locator('.msg-user button[title="reference.png"]').click();
+    await checkLightbox();
+  });
 }, 40_000);

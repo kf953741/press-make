@@ -133,9 +133,19 @@ export const GetRevisionSummaryRequestSchema = z
   .object({
     ...ProjectSessionFields,
     revision: z.number().int().positive(),
+    compareToRevision: z.number().int().positive().optional(),
+    includeFileDiff: z.boolean().optional(),
   })
   .strict();
 export type GetRevisionSummaryRequest = z.infer<typeof GetRevisionSummaryRequestSchema>;
+
+export const GetChatHistoryRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+export type GetChatHistoryRequest = z.infer<typeof GetChatHistoryRequestSchema>;
 
 export const ExportRevisionZipRequestSchema = z
   .object({
@@ -243,7 +253,8 @@ export const UpdateLockedRulesRequestSchema = z
   .object({
     ...ProjectSessionFields,
     lockedRules: z.array(LockedRuleSchema).max(32),
-    expectedRevision: z.number().int().positive(),
+    customInstructions: z.string().max(4000).optional(),
+    expectedRevision: z.number().int().nonnegative(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     turnToken: z.string().min(1).max(128).optional(),
   })

@@ -1,10 +1,12 @@
 import type {
+  AiRequestErrorDiagnosis,
   AiSettings,
   AssetsManifest,
   BuiltinProviderOverride,
   ByokApiProtocol,
   ByokPresetId,
   CapabilityModelOption,
+  ChatHistoryItem,
   ClaudeCodeDiscoveryStatus,
   CodexDiscoveryStatus,
   CustomProviderConfig,
@@ -24,6 +26,9 @@ import type {
   ProjectPointers,
   ProviderCapability,
   ProviderCatalogEntry,
+  RevisionCodeDiff,
+  RevisionDiffLine,
+  RevisionFileDiffEntry,
   RevisionRecord,
   SpeechAdapterProtocol,
   StableObjectRef,
@@ -34,14 +39,19 @@ import type {
 } from "@pressmake/protocol";
 
 export type {
+  AiRequestErrorDiagnosis,
   BuiltinProviderOverride,
   CapabilityModelOption,
+  ChatHistoryItem,
   CustomProviderConfig,
   ImageAdapterProtocol,
   MediaDefaults,
   MediaModelRef,
   ProviderCapability,
   ProviderCatalogEntry,
+  RevisionCodeDiff,
+  RevisionDiffLine,
+  RevisionFileDiffEntry,
   SpeechAdapterProtocol,
 };
 
@@ -392,6 +402,7 @@ export interface RevisionDiffSummary {
     adoptedHash: string;
     source: string;
   }> | null;
+  fileDiff?: RevisionCodeDiff;
 }
 
 export interface SequencedStudioEvent {
@@ -539,6 +550,11 @@ export interface PressMakeDesktopBridge {
     projectSessionId: string;
     customInstructions?: string;
   }): Promise<CompactChatSessionResult>;
+  getChatHistory(req: {
+    projectId: string;
+    projectSessionId: string;
+    revision?: number;
+  }): Promise<{ items: ChatHistoryItem[]; adapterKind: string; revision: number }>;
   generateAndAdoptAsset(req: {
     projectId: string;
     projectSessionId: string;
@@ -587,6 +603,7 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     lockedRules: LockedRule[];
+    customInstructions?: string;
     expectedRevision: number;
     expectedCasVersion: number;
     turnToken?: string;
@@ -605,6 +622,8 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     revision: number;
+    compareToRevision?: number;
+    includeFileDiff?: boolean;
   }): Promise<RevisionDiffSummary>;
   exportRevisionZip(req: {
     projectId: string;
@@ -707,7 +726,7 @@ export interface PressMakeDesktopBridge {
     providerId: string;
   }): Promise<{ configuredProviders: string[] }>;
   getAiSettings(): Promise<AiSettings>;
-  saveAiSettings(req: AiSettings): Promise<AiSettings>;
+  saveAiSettings(req: Partial<AiSettings>): Promise<AiSettings>;
   getByokPresets(): Promise<ByokPresetDefinition[]>;
   listByokModels(req?: {
     presetId?: ByokPresetId;

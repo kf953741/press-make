@@ -20,6 +20,7 @@ import {
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GenerateTtsAssetRequestSchema,
+  GetChatHistoryRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
@@ -43,14 +44,16 @@ import {
   defaultSkeletonForEngine,
   inferEngineIdForSkeleton,
   type PreviewSessionInfo,
+  type CompactChatSessionResult,
   type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
-import { resolveMediaCapabilitiesStatus } from "@pressmake/agent";
+import { redactSecrets, resolveMediaCapabilitiesStatus } from "@pressmake/agent";
 import {
   AiSettingsSchema,
   ByokApiProtocolSchema,
   ByokPresetIdSchema,
+  type ChatHistoryItem,
 } from "@pressmake/protocol";
 import {
   CaptureStageFrameRequestSchema,
@@ -69,7 +72,7 @@ import {
   type DesktopInfo,
   type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
-import type { DesktopAiRuntime } from "./ai-runtime.js";
+import { redactStructuredStrings, type DesktopAiRuntime } from "./ai-runtime.js";
 import type { DesktopGodotService } from "./godot-service.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
@@ -585,14 +588,40 @@ export function registerDesktopIpc(params: {
     return res;
   });
 
+  const readChatSecrets = async (): Promise<string[]> => {
+    const providers = await params.secretStore.listConfiguredProviders();
+    const secrets = await Promise.all(providers.map((provider) => params.secretStore.getSecret(provider)));
+    return secrets.map((secret) => {
+      if (secret === null) throw new Error("Could not load stored credentials for chat redaction");
+      return secret;
+    });
+  };
+
   handle(IPC_CHANNELS.compactChatSession, async (_ev, rawReq) => {
     const req = CompactChatSessionRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     const projectId = activeProject!.project.projectId;
     const workspaceDir = activeProject!.workspaceDir;
-    const res = await params.worker.call("compactChatSession", { ...req, projectSessionId });
-    await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch(() => {});
-    return res;
+    const secrets = await readChatSecrets();
+    const res = await params.worker.call<CompactChatSessionResult>("compactChatSession", { ...req, projectSessionId });
+    if (res.afterEntries < res.beforeEntries) {
+      await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch(() => {});
+    }
+    return redactStructuredStrings(res, secrets);
+  });
+
+  handle(IPC_CHANNELS.getChatHistory, async (_ev, rawReq) => {
+    const req = GetChatHistoryRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const secrets = await readChatSecrets();
+    try {
+      const history = await params.worker.call<{ items: ChatHistoryItem[]; adapterKind: string; revision: number }>(
+        "getChatHistory", { ...req, projectSessionId },
+      );
+      return redactStructuredStrings(history, secrets);
+    } catch (err) {
+      throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets));
+    }
   });
 
   handle(IPC_CHANNELS.generateAndAdoptAsset, (_ev, rawReq) => {

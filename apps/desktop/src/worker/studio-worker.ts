@@ -456,6 +456,8 @@ export function attachStudioHost(
         return host.resetChatSession(req.params as Parameters<StudioHost["resetChatSession"]>[0]);
       case "compactChatSession":
         return host.compactChatSession(req.params as Parameters<StudioHost["compactChatSession"]>[0]);
+      case "getChatHistory":
+        return host.getChatHistory(req.params as Parameters<StudioHost["getChatHistory"]>[0]);
       case "playtestCandidateWorkspace": {
         const controller = new AbortController();
         candidatePlaytests.set(req.id, controller);
