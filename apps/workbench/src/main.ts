@@ -333,6 +333,9 @@ const dom = {
   aiPanelCodex: el<HTMLDivElement>("ai-panel-codex"),
   aiPanelByok: el<HTMLDivElement>("ai-panel-byok"),
   aiPanelGodot: el<HTMLDivElement>("ai-panel-godot"),
+  navBadgeCodex: el<HTMLSpanElement>("nav-badge-codex"),
+  navBadgeByok: el<HTMLSpanElement>("nav-badge-byok"),
+  navBadgeGodot: el<HTMLSpanElement>("nav-badge-godot"),
   aiModalFootHint: el<HTMLSpanElement>("ai-modal-foot-hint"),
   codexStatusTitle: el<HTMLElement>("codex-status-title"),
   codexStatusDetail: el<HTMLParagraphElement>("codex-status-detail"),
@@ -347,6 +350,8 @@ const dom = {
   codexMcpList: el<HTMLDivElement>("codex-mcp-list"),
   codexCapabilitiesBadge: el<HTMLSpanElement>("codex-capabilities-badge"),
   selByokPreset: el<HTMLSelectElement>("sel-byok-preset"),
+  byokProviderGrid: el<HTMLDivElement>("byok-provider-grid"),
+  byokSecretSectionTitle: el<HTMLSpanElement>("byok-secret-section-title"),
   inpByokModel: el<HTMLInputElement>("inp-byok-model"),
   byokModelChips: el<HTMLDivElement>("byok-model-chips"),
   byokCustomEndpointBox: el<HTMLDivElement>("byok-custom-endpoint-box"),
@@ -1486,6 +1491,7 @@ function renderGodotUi(): void {
   const canInstall = Boolean(st?.found && st.problem === null && !st.webTemplatesInstalled && !isRunning);
   dom.btnGodotInstallTpl.disabled = !canInstall;
   dom.btnGodotCancelTpl.classList.toggle("hidden", !isRunning);
+  updateSettingsNavBadges();
 
   // Stage setup overlay (only shown for Godot 4 project when no preview is mounted yet;
   // for a blank Godot 4 project, show it only when Godot runtime or Web templates still need setup!)
@@ -4534,6 +4540,66 @@ async function refreshAiConfiguration(): Promise<void> {
   updateAiFooterChrome();
 }
 
+function updateSettingsFooterButton(): void {
+  const tab = state.aiModalTab;
+  if (tab === "godot-4") {
+    dom.btnAiSaveApply.textContent = "保存 Godot 路径";
+    dom.aiModalFootHint.textContent = "仅保存本机 Godot 4 路径，不影响当前 AI 模型设置";
+    return;
+  }
+  if (tab === "codex-cli") {
+    dom.btnAiSaveApply.textContent = "保存并使用本机 Codex";
+    dom.aiModalFootHint.textContent = "保存后立即将底部创作对话切换为本机 Codex";
+    return;
+  }
+  const preset = state.byokPresets.find((p) => p.id === dom.selByokPreset.value);
+  const label = preset?.displayName ?? "此 API Key";
+  dom.btnAiSaveApply.textContent = `保存并使用 ${label}`;
+  dom.aiModalFootHint.textContent = `保存后立即将底部创作对话切换为 ${label}`;
+}
+
+function setNavBadge(el: HTMLSpanElement, text: string, tone: "default" | "active" | "ready"): void {
+  el.textContent = text;
+  el.classList.toggle("is-active", tone === "active");
+  el.classList.toggle("is-ready", tone === "ready");
+}
+
+function updateSettingsNavBadges(): void {
+  const codexInUse = state.aiSettings.activeEngine === "codex-cli" && state.aiSettings.codex.enabled;
+  if (codexInUse) {
+    setNavBadge(dom.navBadgeCodex, "使用中", "active");
+  } else if (state.codexStatus?.found && state.codexStatus.compatible && state.codexStatus.signedIn) {
+    setNavBadge(dom.navBadgeCodex, "已就绪", "ready");
+  } else if (state.codexStatus) {
+    setNavBadge(dom.navBadgeCodex, "待配置", "default");
+  } else {
+    setNavBadge(dom.navBadgeCodex, "待检测", "default");
+  }
+
+  const keyCount = state.configuredProviders.length;
+  const byokInUse =
+    state.aiSettings.activeEngine === "pi-byok" &&
+    state.configuredProviders.includes(state.aiSettings.byok.providerId);
+  if (byokInUse) {
+    setNavBadge(dom.navBadgeByok, "使用中", "active");
+  } else if (keyCount > 0) {
+    setNavBadge(dom.navBadgeByok, `${keyCount} 个已存`, "ready");
+  } else {
+    setNavBadge(dom.navBadgeByok, "未配置", "default");
+  }
+
+  const gst = state.godotStatus;
+  if (!gst) {
+    setNavBadge(dom.navBadgeGodot, "按需检测", "default");
+  } else if (gst.available) {
+    setNavBadge(dom.navBadgeGodot, "已就绪", "ready");
+  } else if (gst.found && gst.problem === null) {
+    setNavBadge(dom.navBadgeGodot, "缺模板", "default");
+  } else {
+    setNavBadge(dom.navBadgeGodot, "未安装", "default");
+  }
+}
+
 function setAiModalTab(tab: SettingsModalTab): void {
   state.aiModalTab = tab;
   for (const btn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
@@ -4542,13 +4608,10 @@ function setAiModalTab(tab: SettingsModalTab): void {
   dom.aiPanelCodex.classList.toggle("active", tab === "codex-cli");
   dom.aiPanelByok.classList.toggle("active", tab === "pi-byok");
   dom.aiPanelGodot.classList.toggle("active", tab === "godot-4");
+  updateSettingsFooterButton();
+  updateSettingsNavBadges();
   if (tab === "godot-4") {
-    dom.btnAiSaveApply.textContent = "保存 Godot 路径";
-    dom.aiModalFootHint.textContent = "自动扫描本机 Godot 4.3+ 并按需下载约 17 MB Web 模板";
     void refreshGodotStatus();
-  } else {
-    dom.btnAiSaveApply.textContent = "保存并使用此引擎";
-    dom.aiModalFootHint.textContent = "保存后将立即用于底部创作对话";
   }
 }
 
@@ -4560,6 +4623,32 @@ const BYOK_KEY_GUIDES: Record<string, string> = {
   openrouter: "获取 OpenRouter API Key：openrouter.ai/keys（一个 Key 调用多家模型）",
   "custom-openai": "兼容中转 / 本地 Ollama / 自建网关：请填写下方 Base URL 与协议后粘贴 Key。",
 };
+
+function renderByokProviderCards(selectedId: ByokPresetId): void {
+  dom.byokProviderGrid.innerHTML = "";
+  for (const preset of state.byokPresets) {
+    const hasKey = state.configuredProviders.includes(preset.providerId);
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "byok-provider-card";
+    card.dataset.presetId = preset.id;
+    card.classList.toggle("selected", preset.id === selectedId);
+    const nameEl = document.createElement("span");
+    nameEl.className = "byok-provider-name";
+    nameEl.textContent = preset.displayName;
+    const statusEl = document.createElement("span");
+    statusEl.className = hasKey ? "byok-provider-status saved" : "byok-provider-status";
+    statusEl.textContent = hasKey ? "已保存 Key" : "未配置";
+    card.append(nameEl, statusEl);
+    card.addEventListener("click", () => {
+      if (dom.selByokPreset.value === preset.id) return;
+      dom.selByokPreset.value = preset.id;
+      dom.byokTestStatus.textContent = "";
+      renderByokPresetFields(preset.id, false);
+    });
+    dom.byokProviderGrid.appendChild(card);
+  }
+}
 
 function syncByokModelChipHighlight(): void {
   const cur = dom.inpByokModel.value.trim();
@@ -4580,6 +4669,8 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
   dom.byokCustomEndpointBox.classList.toggle("hidden", !isCustom);
   dom.inpByokBaseUrl.placeholder = preset.defaultBaseUrl || "https://your-endpoint.example/v1";
 
+  renderByokProviderCards(preset.id);
+
   dom.byokModelChips.innerHTML = "";
   for (const model of preset.suggestedModels) {
     const chip = document.createElement("button");
@@ -4595,12 +4686,16 @@ function renderByokPresetFields(presetId: ByokPresetId, keepExistingValues = fal
   syncByokModelChipHighlight();
 
   const hasKey = state.configuredProviders.includes(preset.providerId);
+  dom.byokSecretSectionTitle.textContent = `2. ${preset.displayName} API Key`;
   dom.byokKeyBadge.textContent = hasKey ? "已加密保存" : "未保存";
+  dom.byokKeyBadge.classList.toggle("saved", hasKey);
   dom.btnByokDeleteKey.classList.toggle("hidden", !hasKey);
   dom.inpByokSecret.placeholder = hasKey
     ? "已保存（如需更换，直接粘贴新 Key 后点保存即可覆盖）"
-    : "粘贴 API Key，点下方「保存并使用」即可自动加密存入…";
+    : `粘贴 ${preset.displayName} API Key，点下方保存即可自动加密存入…`;
   dom.byokKeyGuide.textContent = BYOK_KEY_GUIDES[preset.id] ?? "";
+  updateSettingsFooterButton();
+  updateSettingsNavBadges();
 }
 
 async function persistPendingByokSecretIfPresent(providerId: string): Promise<boolean> {
@@ -4682,6 +4777,7 @@ function renderCodexStatusBox(initial?: { modelId: string; allowedMcpServers: re
       dom.codexMcpList.appendChild(lbl);
     }
   }
+  updateSettingsNavBadges();
 }
 
 async function probeCodexSettings(forceRefresh = false): Promise<void> {
@@ -4743,6 +4839,7 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
     modelId: state.aiSettings.codex.modelId ?? "",
     allowedMcpServers: projectPermissions?.allowedMcpServers ?? [],
   });
+  updateSettingsNavBadges();
   void probeCodexSettings();
 }
 

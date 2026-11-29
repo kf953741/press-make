@@ -577,191 +577,254 @@
         </div>
       </div>
 
-      <!-- Dual-Engine AI & Godot Settings Modal -->
+      <!-- Two-Column Settings Modal: AI Models/Keys vs Local Game Engines -->
       <div class="modal-backdrop" id="ai-settings-modal" aria-hidden="true">
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+        <div class="modal-card modal-card-settings" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
           <div class="modal-head">
             <div>
-              <h3 id="ai-modal-title">AI 与游戏引擎设置</h3>
-              <p class="modal-sub">配置本机 Codex / 自带 API Key，以及本机 Godot 4 路径与 Web 导出模板</p>
+              <h3 id="ai-modal-title">设置</h3>
+              <p class="modal-sub">AI 创作模型与本地游戏引擎独立管理，互不干扰</p>
             </div>
             <button class="icon-btn" id="btn-close-ai-modal" type="button" title="关闭">×</button>
           </div>
 
-          <div class="modal-tabs" id="ai-modal-tabs">
-            <button class="modal-tab active" data-engine-tab="codex-cli" type="button">本机 Codex（免 Key）</button>
-            <button class="modal-tab" data-engine-tab="pi-byok" type="button">自带 API Key</button>
-            <button class="modal-tab" data-engine-tab="godot-4" type="button">Godot 4 引擎</button>
-          </div>
-
-          <div class="modal-body">
-            <!-- Panel 1: Local Codex CLI -->
-            <div class="modal-panel active" id="ai-panel-codex">
-              <div class="codex-status-box" id="codex-status-box">
-                <div class="codex-status-row">
-                  <strong id="codex-status-title">正在检测本机 Codex CLI…</strong>
-                  <button class="outline-btn" id="btn-codex-recheck" type="button">重新检测</button>
-                </div>
-                <p id="codex-status-detail" class="agent-muted">自动复用你本机已登录的 Codex / ChatGPT 订阅，不读取也不会复制凭据。</p>
-              </div>
-
-              <label class="toggle-row">
-                <input type="checkbox" id="chk-codex-enabled" />
-                <span>启用本机 Codex 作为对话改游引擎</span>
-              </label>
-
-              <label class="toggle-row">
-                <input type="checkbox" id="chk-codex-image" checked />
-                <span>启用 Codex 自动生图（对话内顺手生图 + 素材页一键生成贴图）</span>
-              </label>
-
-              <div class="field-grid">
-                <label class="field-label">
-                  <span>Codex 模型</span>
-                  <select id="sel-codex-model" class="text-field"></select>
-                </label>
-                <label class="field-label">
-                  <span>思考深度</span>
-                  <select id="sel-codex-effort" class="text-field">
-                    <option value="">默认</option>
-                    <option value="low">low（最快）</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="xhigh">xhigh</option>
-                    <option value="max">max</option>
-                  </select>
-                </label>
-              </div>
-
-              <label class="field-label">
-                <span>自定义 Codex 可执行路径（可选，留空自动发现）</span>
-                <input id="inp-codex-binary" class="text-field" type="text" placeholder="/opt/homebrew/bin/codex" />
-              </label>
-
-              <div class="field-grid">
-                <label class="field-label">
-                  <span>网页检索（web_search）</span>
-                  <select id="sel-codex-websearch" class="text-field">
-                    <option value="cached">cached（缓存检索，推荐）</option>
-                    <option value="live">live（实时联网搜索）</option>
-                    <option value="disabled">disabled（完全关闭）</option>
-                  </select>
-                </label>
-                <label class="field-label">
-                  <span>沙箱 Shell 网络权限</span>
-                  <select id="sel-codex-network" class="text-field">
-                    <option value="disabled">disabled（默认离线沙箱）</option>
-                    <option value="project-allowed">project-allowed（允许项目内网络）</option>
-                  </select>
-                </label>
-              </div>
-
-              <div class="secret-box" id="codex-mcp-box">
-                <div class="secret-head">
-                  <span>外部 MCP 白名单（默认全关，递归挂载 Press Make 已被禁止）</span>
-                  <span class="secret-badge" id="codex-capabilities-badge">标准能力</span>
-                </div>
-                <div class="codex-mcp-list" id="codex-mcp-list">
-                  <span class="agent-muted">检测本机 Codex 配置后显示可选外部 MCP 服务器…</span>
-                </div>
-              </div>
-            </div>
-
-            <!-- Panel 2: Universal BYOK (Simplified 2-Step Flow) -->
-            <div class="modal-panel" id="ai-panel-byok">
-              <div class="field-grid">
-                <label class="field-label">
-                  <span>1. 选择模型服务商</span>
-                  <select id="sel-byok-preset" class="text-field"></select>
-                </label>
-                <label class="field-label">
-                  <span>选择模型</span>
-                  <input id="inp-byok-model" class="text-field" type="text" placeholder="gemini-2.5-pro" />
-                </label>
-              </div>
-              <div class="model-chips" id="byok-model-chips"></div>
-
-              <div class="field-grid hidden" id="byok-custom-endpoint-box">
-                <label class="field-label">
-                  <span>自定义 Base URL（兼容接口必填）</span>
-                  <input id="inp-byok-baseurl" class="text-field" type="text" placeholder="https://api.openai.com/v1" />
-                </label>
-                <label class="field-label">
-                  <span>接口协议</span>
-                  <select id="sel-byok-protocol" class="text-field">
-                    <option value="">跟随预设默认</option>
-                    <option value="openai-completions">OpenAI Chat Completions</option>
-                    <option value="openai-responses">OpenAI Responses</option>
-                    <option value="anthropic-messages">Anthropic Messages</option>
-                    <option value="google-generative-ai">Google Gemini</option>
-                  </select>
-                </label>
-              </div>
-
-              <div class="secret-box">
-                <div class="secret-head">
-                  <span>2. 粘贴 API Key（加密保存在系统钥匙串，永不明文回显）</span>
-                  <span class="secret-badge" id="byok-key-badge">未保存</span>
-                </div>
-                <div class="secret-row">
-                  <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key，点下方「保存并使用」即可自动存入…" />
-                  <button class="outline-btn hidden" id="btn-byok-delete-key" type="button">清除 Key</button>
-                </div>
-                <div class="byok-key-guide" id="byok-key-guide"></div>
-              </div>
-
-              <div class="test-conn-row">
-                <button class="outline-btn" id="btn-byok-test" type="button">一键测试连通性</button>
-                <span id="byok-test-status" class="agent-muted"></span>
-              </div>
-            </div>
-
-            <!-- Panel 3: Local Godot 4 Engine & 17 MB Web Templates -->
-            <div class="modal-panel" id="ai-panel-godot">
-              <div class="codex-status-box">
-                <div class="codex-status-row">
-                  <strong id="godot-status-title">正在检测本机 Godot 4…</strong>
-                  <button class="outline-btn" id="btn-godot-recheck" type="button">重新检测</button>
-                </div>
-                <p id="godot-status-detail" class="agent-muted">
-                  自动扫描本机 Godot 4.3+ 标准版（应用目录 / Homebrew / WinGet / Scoop / Steam），零内置二进制体积。
-                </p>
-              </div>
-
-              <div class="field-label">
-                <span>自定义 Godot 可执行路径（可选，留空自动发现）</span>
-                <div class="secret-row">
-                  <input id="inp-godot-path" class="text-field" type="text" placeholder="/Applications/Godot.app/Contents/MacOS/Godot" />
-                  <button class="outline-btn" id="btn-godot-pick" type="button">浏览…</button>
-                  <button class="outline-btn" id="btn-godot-save-path" type="button">应用路径</button>
-                </div>
-              </div>
-
-              <div class="secret-box">
-                <div class="secret-head">
-                  <span>Godot Web 导出模板（HTTP Range 精简提取，仅约 17 MB）</span>
-                  <span class="secret-badge" id="godot-tpl-badge">检测中</span>
-                </div>
-                <p class="agent-muted" id="godot-tpl-detail">仅提取单线程 Web 发布模板，比完整 1 GB 模板包节省 98% 流量与磁盘。</p>
-                <div class="progress-wrap hidden" id="godot-tpl-progress-wrap">
-                  <div class="progress-track">
-                    <div class="progress-fill" id="godot-tpl-progress-fill" style="width:0%"></div>
+          <div class="settings-layout">
+            <aside class="settings-sidebar" id="ai-modal-tabs" aria-label="设置分类">
+              <div class="settings-nav-group">
+                <div class="settings-nav-label">AI 创作模型</div>
+                <button class="modal-tab settings-nav-item active" data-engine-tab="codex-cli" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title">本机 Codex</span>
+                    <span class="settings-nav-badge" id="nav-badge-codex">待检测</span>
                   </div>
-                  <span class="agent-muted" id="godot-tpl-progress-text">正在下载…</span>
+                  <span class="settings-nav-sub">免 Key · 原生自动生图</span>
+                </button>
+                <button class="modal-tab settings-nav-item" data-engine-tab="pi-byok" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title">API Key 密钥</span>
+                    <span class="settings-nav-badge" id="nav-badge-byok">未配置</span>
+                  </div>
+                  <span class="settings-nav-sub">Gemini / OpenAI / Claude</span>
+                </button>
+              </div>
+
+              <div class="settings-nav-divider"></div>
+
+              <div class="settings-nav-group">
+                <div class="settings-nav-label">本地游戏引擎</div>
+                <button class="modal-tab settings-nav-item" data-engine-tab="godot-4" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title">Godot 4 引擎</span>
+                    <span class="settings-nav-badge" id="nav-badge-godot">按需检测</span>
+                  </div>
+                  <span class="settings-nav-sub">本地路径与 Web 模板</span>
+                </button>
+                <p class="settings-sidebar-note">Phaser 2D 与 Three.js 3D 已内置于应用，无需额外安装或配置。</p>
+              </div>
+            </aside>
+
+            <div class="settings-content">
+              <!-- Panel 1: Local Codex CLI -->
+              <div class="modal-panel active" id="ai-panel-codex">
+                <div class="settings-pane-head">
+                  <h4>本机 Codex</h4>
+                  <p>复用本机已登录的 Codex CLI / ChatGPT 订阅，无需填写 API Key，并支持原生自动生图。</p>
                 </div>
-                <div class="test-conn-row">
-                  <button class="outline-btn" id="btn-godot-install-tpl" type="button">一键下载 Web 模板（约 17 MB）</button>
-                  <button class="outline-btn hidden" id="btn-godot-cancel-tpl" type="button">取消下载</button>
+
+                <section class="settings-section-card">
+                  <div class="codex-status-row" id="codex-status-box">
+                    <strong id="codex-status-title">正在检测本机 Codex CLI…</strong>
+                    <button class="outline-btn" id="btn-codex-recheck" type="button">重新检测</button>
+                  </div>
+                  <p id="codex-status-detail" class="agent-muted">自动复用你本机已登录的 Codex / ChatGPT 订阅，不读取也不会复制凭据。</p>
+                  <div class="settings-divider"></div>
+                  <div class="settings-toggle-stack">
+                    <label class="toggle-row">
+                      <input type="checkbox" id="chk-codex-enabled" />
+                      <span>启用本机 Codex 作为对话改游引擎</span>
+                    </label>
+                    <label class="toggle-row">
+                      <input type="checkbox" id="chk-codex-image" checked />
+                      <span>启用 Codex 自动生图（对话内顺手生图 + 素材页一键生成贴图）</span>
+                    </label>
+                  </div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">默认模型与思考深度</span>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field-label">
+                      <span>Codex 模型</span>
+                      <select id="sel-codex-model" class="text-field"></select>
+                    </label>
+                    <label class="field-label">
+                      <span>思考深度</span>
+                      <select id="sel-codex-effort" class="text-field">
+                        <option value="">默认</option>
+                        <option value="low">low（最快）</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                        <option value="max">max</option>
+                      </select>
+                    </label>
+                  </div>
+                </section>
+
+                <section class="settings-section-card" id="codex-mcp-box">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">沙箱权限、MCP 白名单与路径</span>
+                    <span class="secret-badge" id="codex-capabilities-badge">标准能力</span>
+                  </div>
+
+                  <div class="field-grid">
+                    <label class="field-label">
+                      <span>网页检索（web_search）</span>
+                      <select id="sel-codex-websearch" class="text-field">
+                        <option value="cached">cached（缓存检索，推荐）</option>
+                        <option value="live">live（实时联网搜索）</option>
+                        <option value="disabled">disabled（完全关闭）</option>
+                      </select>
+                    </label>
+                    <label class="field-label">
+                      <span>沙箱 Shell 网络权限</span>
+                      <select id="sel-codex-network" class="text-field">
+                        <option value="disabled">disabled（默认离线沙箱）</option>
+                        <option value="project-allowed">project-allowed（允许项目内网络）</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div class="field-label">
+                    <span>外部 MCP 白名单（默认全关，递归挂载 Press Make 已被禁止）</span>
+                    <div class="codex-mcp-list" id="codex-mcp-list">
+                      <span class="agent-muted">检测本机 Codex 配置后显示可选外部 MCP 服务器…</span>
+                    </div>
+                  </div>
+
+                  <label class="field-label">
+                    <span>自定义 Codex 可执行路径（可选，留空自动发现）</span>
+                    <input id="inp-codex-binary" class="text-field" type="text" placeholder="/opt/homebrew/bin/codex" />
+                  </label>
+                </section>
+              </div>
+
+              <!-- Panel 2: Dedicated API Key Management -->
+              <div class="modal-panel" id="ai-panel-byok">
+                <div class="settings-pane-head">
+                  <h4>API Key 密钥</h4>
+                  <p>为各模型服务商独立管理密钥（加密存储在系统钥匙串，永不明文回显），并选择当前创作模型。</p>
                 </div>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">1. 选择模型服务商</span>
+                    <span class="settings-section-hint">各服务商 Key 独立保存</span>
+                  </div>
+                  <div class="byok-provider-grid" id="byok-provider-grid"></div>
+                  <select id="sel-byok-preset" class="hidden" aria-hidden="true"></select>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title" id="byok-secret-section-title">2. API Key</span>
+                    <span class="secret-badge" id="byok-key-badge">未保存</span>
+                  </div>
+                  <div class="secret-row">
+                    <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key，点下方保存即可自动加密存入…" />
+                    <button class="outline-btn hidden" id="btn-byok-delete-key" type="button">清除 Key</button>
+                  </div>
+                  <div class="byok-key-guide" id="byok-key-guide"></div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title">3. 选择模型与连通性检查</span>
+                  </div>
+                  <label class="field-label">
+                    <span>模型 ID</span>
+                    <input id="inp-byok-model" class="text-field" type="text" placeholder="gemini-2.5-pro" />
+                  </label>
+                  <div class="model-chips" id="byok-model-chips"></div>
+
+                  <div class="field-grid hidden" id="byok-custom-endpoint-box">
+                    <label class="field-label">
+                      <span>自定义 Base URL（兼容接口必填）</span>
+                      <input id="inp-byok-baseurl" class="text-field" type="text" placeholder="https://api.openai.com/v1" />
+                    </label>
+                    <label class="field-label">
+                      <span>接口协议</span>
+                      <select id="sel-byok-protocol" class="text-field">
+                        <option value="">跟随预设默认</option>
+                        <option value="openai-completions">OpenAI Chat Completions</option>
+                        <option value="openai-responses">OpenAI Responses</option>
+                        <option value="anthropic-messages">Anthropic Messages</option>
+                        <option value="google-generative-ai">Google Gemini</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div class="test-conn-row">
+                    <button class="outline-btn" id="btn-byok-test" type="button">测试连接</button>
+                    <span id="byok-test-status" class="agent-muted"></span>
+                  </div>
+                </section>
+              </div>
+
+              <!-- Panel 3: Local Godot 4 Engine & 17 MB Web Templates -->
+              <div class="modal-panel" id="ai-panel-godot">
+                <div class="settings-pane-head">
+                  <h4>Godot 4 游戏引擎</h4>
+                  <p>仅用于本地构建和导出 Godot 4 项目，不会改动当前的 AI 创作模型或 API Key 设置。</p>
+                </div>
+
+                <section class="settings-section-card">
+                  <div class="codex-status-row">
+                    <strong id="godot-status-title">正在检测本机 Godot 4…</strong>
+                    <button class="outline-btn" id="btn-godot-recheck" type="button">重新检测</button>
+                  </div>
+                  <p id="godot-status-detail" class="agent-muted">
+                    自动扫描本机 Godot 4.3+ 标准版（应用目录 / Homebrew / WinGet / Scoop / Steam），零内置二进制体积。
+                  </p>
+                  <div class="settings-divider"></div>
+                  <div class="field-label">
+                    <span>自定义 Godot 可执行路径（可选，留空自动发现）</span>
+                    <div class="secret-row">
+                      <input id="inp-godot-path" class="text-field" type="text" placeholder="/Applications/Godot.app/Contents/MacOS/Godot" />
+                      <button class="outline-btn" id="btn-godot-pick" type="button">浏览…</button>
+                      <button class="outline-btn" id="btn-godot-save-path" type="button">应用路径</button>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="secret-head">
+                    <span class="settings-section-title">Godot Web 导出模板（HTTP Range 精简提取，仅约 17 MB）</span>
+                    <span class="secret-badge" id="godot-tpl-badge">检测中</span>
+                  </div>
+                  <p class="agent-muted" id="godot-tpl-detail">仅提取单线程 Web 发布模板，比完整 1 GB 模板包节省 98% 流量与磁盘。</p>
+                  <div class="progress-wrap hidden" id="godot-tpl-progress-wrap">
+                    <div class="progress-track">
+                      <div class="progress-fill" id="godot-tpl-progress-fill" style="width:0%"></div>
+                    </div>
+                    <span class="agent-muted" id="godot-tpl-progress-text">正在下载…</span>
+                  </div>
+                  <div class="test-conn-row">
+                    <button class="outline-btn" id="btn-godot-install-tpl" type="button">一键下载 Web 模板（约 17 MB）</button>
+                    <button class="outline-btn hidden" id="btn-godot-cancel-tpl" type="button">取消下载</button>
+                  </div>
+                </section>
               </div>
             </div>
           </div>
 
           <div class="modal-foot">
-            <span class="agent-muted" id="ai-modal-foot-hint">保存后将立即用于底部创作对话</span>
+            <span class="agent-muted" id="ai-modal-foot-hint">保存后立即将底部创作对话切换为本机 Codex</span>
             <div style="display:flex;gap:8px;">
               <button class="outline-btn" id="btn-ai-cancel" type="button">取消</button>
-              <button class="primary-btn" id="btn-ai-save-apply" type="button">保存并使用此引擎</button>
+              <button class="primary-btn" id="btn-ai-save-apply" type="button">保存并使用本机 Codex</button>
             </div>
           </div>
         </div>
