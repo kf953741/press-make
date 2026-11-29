@@ -130,3 +130,56 @@ export interface MediaProvider {
     signal?: AbortSignal,
   ): Promise<MediaFetchedArtifact>;
 }
+
+export interface GeminiTtsVoiceInfo {
+  readonly id: string;
+  readonly label: string;
+  readonly gender: "male" | "female" | "neutral";
+  readonly tone: string;
+}
+
+export const GEMINI_TTS_VOICES: readonly GeminiTtsVoiceInfo[] = [
+  { id: "Sadaltager", label: "Sadaltager（男声·默认）", gender: "male", tone: "博学沉稳、口播旁白质感" },
+  { id: "Leda", label: "Leda（女声·推荐）", gender: "female", tone: "年轻轻盈、清晰自然" },
+  { id: "Puck", label: "Puck（男声·活泼）", gender: "male", tone: "轻松幽默、节奏明快" },
+  { id: "Kore", label: "Kore（女声·坚定）", gender: "female", tone: "干练果断、引导提示" },
+  { id: "Fenrir", label: "Fenrir（男声·热血）", gender: "male", tone: "力量感强、战斗播报" },
+  { id: "Zephyr", label: "Zephyr（女声·清亮）", gender: "female", tone: "明亮舒展、休闲氛围" },
+  { id: "Charon", label: "Charon（男声·低沉）", gender: "male", tone: "厚重神秘、剧情旁白" },
+  { id: "Aoede", label: "Aoede（女声·柔和）", gender: "female", tone: "温和叙事、治愈系" },
+  { id: "Orus", label: "Orus（男声·沉稳）", gender: "male", tone: "利落清晰、系统提示" },
+] as const;
+
+export const TtsSpeakerSpecSchema = z
+  .object({
+    label: z.string().trim().min(1).max(40),
+    voice: z.string().trim().min(1).max(64),
+  })
+  .strict();
+export type TtsSpeakerSpec = z.infer<typeof TtsSpeakerSpecSchema>;
+
+export const TtsGenerationRequestSchema = z
+  .object({
+    text: z.string().trim().min(1).max(4000),
+    voice: z.string().trim().min(1).max(64).default("Sadaltager"),
+    stylePrompt: z.string().trim().max(600).optional(),
+    model: z.string().trim().min(1).max(120).optional(),
+    speakers: z.array(TtsSpeakerSpecSchema).max(4).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type TtsGenerationRequest = z.infer<typeof TtsGenerationRequestSchema>;
+
+export const TtsGenerationResultSchema = z
+  .object({
+    bytesBase64: z.string().min(1),
+    mediaType: z.literal("audio/wav"),
+    sampleRate: z.number().int().positive(),
+    durationSec: z.number().finite().nonnegative(),
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    voice: z.string().min(1),
+    costUsd: z.number().finite().nonnegative().default(0),
+  })
+  .strict();
+export type TtsGenerationResult = z.infer<typeof TtsGenerationResultSchema>;

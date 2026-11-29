@@ -13,6 +13,7 @@ import {
   type CodingSession,
   type DesignConstraints,
   type EngineAdapter,
+  type FailedPlaytestDiagnosis,
   type GeneratedTurnImage,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -21,6 +22,7 @@ import {
   type RuntimeEvent,
   type SessionSnapshot,
   type TurnCommand,
+  type UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
@@ -207,6 +209,8 @@ export interface TurnExecutionResult {
     outputTokens: number;
     costUsd: number;
   };
+  /** Structured Chinese failure diagnosis + desktop/mobile screenshots + failed candidate CAS snapshot ref. */
+  failedDiagnosis?: FailedPlaytestDiagnosis;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -234,6 +238,17 @@ export interface ExecuteTurnOptions {
   authorizedRuleChangeIds?: readonly string[];
   /** Optional live stage screenshot data URL passed to multimodal / Codex coding agents. */
   stageScreenshotDataUrl?: string;
+  /** Optional creator-pasted/dropped reference images & annotated screenshots. */
+  userAttachments?: readonly UserPromptImageAttachment[];
+  /** Optional sealed CAS sourceRev from a previous failed candidate for targeted resume-repair (never commits unverified drafts). */
+  resumeFromCandidateSourceRev?: string;
+  /** Structured failure diagnosis carried into round-0 prompt when resuming from a failed candidate. */
+  resumeFailureContext?: {
+    stage?: "validation" | "build" | "playtest";
+    summary: string;
+    details: string[];
+    screenshotDataUrls?: string[];
+  };
   /** Maximum automatic in-turn AI self-repair rounds on validation/build/playtest failure (default 0). */
   maxAiRepairRounds?: number;
   approvedPlanContext?: string;

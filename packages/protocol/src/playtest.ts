@@ -322,3 +322,194 @@ export const GameSnapshotSchema = z.object({
   objects: z.array(StableObjectRefSchema),
 });
 export type GameSnapshot = z.infer<typeof GameSnapshotSchema>;
+
+export const FailedPlaytestFrameSchema = z
+  .object({
+    name: z.string().min(1).max(160),
+    viewportId: ViewportIdSchema.optional(),
+    dataUrl: z.string().min(20).max(4 * 1024 * 1024),
+  })
+  .strict();
+export type FailedPlaytestFrame = z.infer<typeof FailedPlaytestFrameSchema>;
+
+export const FailedPlaytestDiagnosisSchema = z
+  .object({
+    stage: z.enum(["validation", "build", "playtest"]),
+    headlineZh: z.string().min(1),
+    summaryZh: z.string().min(1),
+    itemsZh: z.array(z.string().min(1)),
+    rawReasons: z.array(z.string()),
+    failedAssertions: z
+      .array(
+        z.object({
+          viewportId: ViewportIdSchema,
+          id: z.string().min(1),
+          name: z.string().min(1),
+          message: z.string().optional(),
+        }),
+      )
+      .default([]),
+    consoleErrors: z.array(z.string()).default([]),
+    pageErrors: z.array(z.string()).default([]),
+    frames: z.array(FailedPlaytestFrameSchema).max(4).default([]),
+    candidateSourceRev: z.string().refine(isValidSha256Hex).optional(),
+    candidateDigestHex: z.string().refine(isValidSha256Hex).optional(),
+  })
+  .strict();
+export type FailedPlaytestDiagnosis = z.infer<typeof FailedPlaytestDiagnosisSchema>;
+
+function viewportLabelZh(vp: ViewportId): string {
+  return vp === "mobile" ? "移动端" : "桌面端";
+}
+
+function explainAssertionFailureZh(a: {
+  viewportId: ViewportId;
+  id: string;
+  name: string;
+  message?: string | undefined;
+}): string {
+  const vp = viewportLabelZh(a.viewportId);
+  const detail = a.message?.trim() ? `（${a.message.trim()}）` : "";
+  switch (a.id) {
+    case "real_input_moves_player":
+      return `${vp}操控未响应：真实${a.viewportId === "mobile" ? "触屏/虚拟按键" : "键盘/鼠标"}输入后主角未产生有效移动或状态推进${detail}`;
+    case "restart_resets_state_cleanly":
+      return `${vp}重开流程异常：游玩推进或点击重开后状态未能干净重置${detail}`;
+    case "canvas_renders_non_blank":
+    case "non_blank_canvas":
+      return `${vp}画面渲染异常：游戏画布出现黑屏、白屏或未绘制有效画面${detail}`;
+    case "boot_and_start":
+    case "start_enters_gameplay":
+      return `${vp}无法顺利进入开局：标题页未能正确切换到游玩状态${detail}`;
+    case "no_console_errors":
+      return `${vp}运行期出现控制台报错${detail}`;
+    case "hud_within_safe_zone":
+      return `${vp}界面排版越界：HUD 或按钮超出屏幕安全区域${detail}`;
+    default:
+      return `${vp}断言「${a.name || a.id}」未通过${detail}`;
+  }
+}
+
+function explainReasonZh(reason: string): string {
+  if (/Uncaught pageErrors/i.test(reason)) return "游戏运行期间抛出了未捕获的 JS 异常（pageError）。";
+  if (/Unwaived consoleErrors/i.test(reason)) return "游戏运行期间输出了控制台错误（console.error）。";
+  if (/WebGL2 unavailable/i.test(reason)) return "3D WebGL2 渲染上下文初始化失败。";
+  if (/window\.__PRESSMAKE__/i.test(reason)) return "未检测到 Press Make 试玩诊断钩子（window.__PRESSMAKE__）。";
+  if (/Missing contact sheet frame/i.test(reason)) return "缺少桌面端或移动端的有效试玩截图帧。";
+  if (/Verification level is failed/i.test(reason)) return "自动试玩验证级别为失败（failed）。";
+  return reason;
+}
+
+/**
+ * Formats a validation/build/playtest candidate failure into a structured, human-readable
+ * Chinese diagnosis suitable for Creator UI cards and targeted resume-repair prompts.
+ */
+export function formatPlaytestFailureDiagnosisZh(params: {
+  stage: "validation" | "build" | "playtest";
+  reasons: readonly string[];
+  evidence?: PlaytestEvidence;
+  frames?: readonly FailedPlaytestFrame[];
+  candidateSourceRev?: string;
+  candidateDigestHex?: string;
+}): FailedPlaytestDiagnosis {
+  const rawReasons = params.reasons.map((r) => r.trim()).filter(Boolean);
+  const itemsZh: string[] = [];
+  const failedAssertions: FailedPlaytestDiagnosis["failedAssertions"] = [];
+  const consoleErrors = params.evidence?.consoleErrors ?? [];
+  const pageErrors = params.evidence?.pageErrors ?? [];
+
+  if (params.stage === "validation") {
+    const headlineZh = "候选代码静态校验未通过";
+    for (const r of rawReasons.slice(0, 6)) itemsZh.push(r);
+    if (itemsZh.length === 0) itemsZh.push("项目结构、配置或资源清单校验失败。");
+    return {
+      stage: "validation",
+      headlineZh,
+      summaryZh: `${headlineZh}（共 ${itemsZh.length} 项问题），当前可玩版本已安全保留。`,
+      itemsZh,
+      rawReasons,
+      failedAssertions: [],
+      consoleErrors: [],
+      pageErrors: [],
+      frames: [...(params.frames ?? [])].slice(0, 4),
+      ...(params.candidateSourceRev ? { candidateSourceRev: params.candidateSourceRev } : {}),
+      ...(params.candidateDigestHex ? { candidateDigestHex: params.candidateDigestHex } : {}),
+    };
+  }
+
+  if (params.stage === "build") {
+    const headlineZh = "候选代码构建编译失败";
+    for (const r of rawReasons.slice(0, 6)) itemsZh.push(r);
+    if (itemsZh.length === 0) itemsZh.push("构建阶段发生编译或打包错误。");
+    return {
+      stage: "build",
+      headlineZh,
+      summaryZh: `${headlineZh}，当前可玩版本已安全保留，可直接带上编译错误让 AI 定向修复。`,
+      itemsZh,
+      rawReasons,
+      failedAssertions: [],
+      consoleErrors: [],
+      pageErrors: [],
+      frames: [...(params.frames ?? [])].slice(0, 4),
+      ...(params.candidateSourceRev ? { candidateSourceRev: params.candidateSourceRev } : {}),
+      ...(params.candidateDigestHex ? { candidateDigestHex: params.candidateDigestHex } : {}),
+    };
+  }
+
+  if (params.evidence) {
+    for (const a of params.evidence.assertions) {
+      if (!a.passed) {
+        failedAssertions.push({
+          viewportId: a.viewportId,
+          id: a.id,
+          name: a.name,
+          ...(a.message ? { message: a.message } : {}),
+        });
+        itemsZh.push(explainAssertionFailureZh(a));
+      }
+    }
+  }
+  for (const err of pageErrors.slice(0, 3)) {
+    itemsZh.push(`未捕获脚本异常：${err}`);
+  }
+  for (const err of consoleErrors.slice(0, 3)) {
+    itemsZh.push(`控制台报错：${err}`);
+  }
+  if (itemsZh.length === 0) {
+    for (const r of rawReasons.slice(0, 6)) {
+      const explained = explainReasonZh(r);
+      if (!itemsZh.includes(explained)) itemsZh.push(explained);
+    }
+  }
+  if (itemsZh.length === 0) {
+    itemsZh.push("自动试玩检查未通过，请查看失败截图并让 AI 定向修复。");
+  }
+
+  const affectedViewports = new Set(failedAssertions.map((a) => a.viewportId));
+  let headlineZh = "自动试玩验收未通过";
+  if (pageErrors.length > 0 || consoleErrors.length > 0) {
+    headlineZh = "游戏运行出现 JS 异常，未通过试玩验收";
+  } else if (affectedViewports.size === 1 && affectedViewports.has("mobile")) {
+    headlineZh = "移动端操控或界面未通过试玩验收";
+  } else if (affectedViewports.size === 1 && affectedViewports.has("desktop")) {
+    headlineZh = "桌面端试玩检查未通过";
+  } else if (affectedViewports.size === 2) {
+    headlineZh = "桌面端与移动端试玩检查未通过";
+  }
+
+  const summaryZh = `${headlineZh}：${itemsZh[0]}${itemsZh.length > 1 ? `（另有 ${itemsZh.length - 1} 项问题）` : ""}。当前可玩版本已安全保留。`;
+
+  return {
+    stage: "playtest",
+    headlineZh,
+    summaryZh,
+    itemsZh: itemsZh.slice(0, 8),
+    rawReasons,
+    failedAssertions,
+    consoleErrors: consoleErrors.slice(0, 8),
+    pageErrors: pageErrors.slice(0, 8),
+    frames: [...(params.frames ?? [])].slice(0, 4),
+    ...(params.candidateSourceRev ? { candidateSourceRev: params.candidateSourceRev } : {}),
+    ...(params.candidateDigestHex ? { candidateDigestHex: params.candidateDigestHex } : {}),
+  };
+}

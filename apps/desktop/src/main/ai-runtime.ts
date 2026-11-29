@@ -26,15 +26,19 @@ import {
 import {
   AiSettingsSchema,
   CodexProjectPermissionsSchema,
+  DEFAULT_MEDIA_GENERATION_SETTINGS,
   type AiSettings,
   type ByokApiProtocol,
   type ByokPresetId,
+  type ClaudeCodeDiscoveryStatus,
   type CodingRunRequest,
   type CodingRunResult,
   type CodexDiscoveryStatus,
+  type MediaCapabilitiesStatus,
   type ProjectMeta,
   type RuntimeEvent,
   type SessionSnapshot,
+  type TtsSpeakerSpec,
 } from "@pressmake/protocol";
 import type { SecretStore } from "@pressmake/studio-host/main";
 
@@ -52,6 +56,26 @@ export interface MainImageGenResult {
   mediaType: "image/png" | "image/jpeg" | "image/webp";
   provider: string;
   model: string;
+  costUsd: number;
+}
+
+export interface MainTtsGenRequest {
+  text: string;
+  voice?: string;
+  stylePrompt?: string;
+  model?: string;
+  speakers?: TtsSpeakerSpec[];
+  idempotencyKey?: string;
+}
+
+export interface MainTtsGenResult {
+  bytesBase64: string;
+  mediaType: "audio/wav";
+  sampleRate: number;
+  durationSec: number;
+  provider: string;
+  model: string;
+  voice: string;
   costUsd: number;
 }
 
@@ -567,14 +591,73 @@ export class DesktopAiRuntime {
     }
   }
 
+  async probeClaudeCode(opts?: {
+    binaryPath?: string;
+    forceRefresh?: boolean;
+  }): Promise<ClaudeCodeDiscoveryStatus> {
+    void opts;
+    return {
+      found: false,
+      binaryPath: null,
+      realPath: null,
+      source: "none",
+      version: null,
+      compatible: false,
+      signedIn: false,
+      accountEmail: null,
+      subscriptionType: null,
+      models: [],
+      diagnostic: "Claude Code CLI 探测初始化中。",
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  async getMediaCapabilities(): Promise<MediaCapabilitiesStatus> {
+    const settings = await this.getSettings();
+    const media = settings.media ?? DEFAULT_MEDIA_GENERATION_SETTINGS;
+    const googleKey = await this.secretStore.getSecret("google");
+    const geminiImageReady = Boolean(googleKey?.trim());
+    const codexImageReady = Boolean(settings.codex.enabled && settings.codex.imageGenerationEnabled);
+    const activeImageProvider: MediaCapabilitiesStatus["activeImageProvider"] =
+      media.imageProvider === "gemini"
+        ? geminiImageReady
+          ? "gemini"
+          : "none"
+        : media.imageProvider === "codex"
+          ? codexImageReady
+            ? "codex"
+            : "none"
+          : geminiImageReady
+            ? "gemini"
+            : codexImageReady
+              ? "codex"
+              : "none";
+    return {
+      imageAvailable: activeImageProvider !== "none",
+      activeImageProvider,
+      geminiImageReady,
+      codexImageReady,
+      geminiTtsReady: geminiImageReady,
+      geminiImageModel: media.geminiImageModel,
+      geminiTtsModel: media.geminiTtsModel,
+      geminiTtsVoice: media.geminiTtsVoice,
+    };
+  }
+
   async generateImage(
-    params: { prompt: string; referenceImages?: Array<{ dataBase64: string }>; idempotencyKey?: string },
+    params: {
+      prompt: string;
+      aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+      transparentBackground?: boolean;
+      referenceImages?: Array<{ dataBase64: string; mediaType?: "image/png" | "image/jpeg" | "image/webp" }>;
+      idempotencyKey?: string;
+    },
     signal: AbortSignal,
   ): Promise<MainImageGenResult> {
     const settings = await this.getSettings();
     if (!settings.codex.enabled || !settings.codex.imageGenerationEnabled) {
       throw new Error(
-        "请先在「AI 设置 → 本机 Codex」中启用本机 Codex 与自动生图，即可无需额外 API Key 一键生成游戏贴图。",
+        "请先在「AI 设置 → 本机 Codex」中启用本机 Codex 与自动生图，或保存 Google Gemini API Key。",
       );
     }
     const decoded = await generateImageWithCodex({
@@ -590,5 +673,14 @@ export class DesktopAiRuntime {
       model: "codex-image",
       costUsd: 0,
     };
+  }
+
+  async generateTts(
+    params: MainTtsGenRequest,
+    signal: AbortSignal,
+  ): Promise<MainTtsGenResult> {
+    void params;
+    void signal;
+    throw new Error("Gemini TTS 运行时初始化中：请保存 Google Gemini API Key。");
   }
 }

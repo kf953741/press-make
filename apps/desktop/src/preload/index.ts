@@ -21,14 +21,20 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.ensureV1Bootstrapped, req),
   startPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startPreview, req),
   stopPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopPreview),
+  startLanPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startLanPreview, req),
+  stopLanPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopLanPreview),
+  getLanPreviewStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getLanPreviewStatus),
   submitTuningSave: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitTuningSave, req),
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
   submitAgentTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitAgentTurn, req),
   submitPlanTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitPlanTurn, req),
+  resetChatSession: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.resetChatSession, req),
+  compactChatSession: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.compactChatSession, req),
   generateAndAdoptAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.generateAndAdoptAsset, req),
+  generateTtsAsset: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.generateTtsAsset, req),
   adoptInlineGeneratedImage: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.adoptInlineGeneratedImage, req),
   updateLockedRules: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateLockedRules, req),
@@ -73,6 +79,9 @@ const api = {
   listByokModels: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.listByokModels, req),
   testByokConnection: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.testByokConnection, req),
   probeCodexStatus: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.probeCodexStatus, req),
+  probeClaudeCodeStatus: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.probeClaudeCodeStatus, req),
+  getMediaCapabilities: () => ipcRenderer.invoke(IPC_CHANNELS.getMediaCapabilities),
   pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),
   pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
   pickExportZipPath: (defaultFileName?: string) =>

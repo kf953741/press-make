@@ -8,8 +8,15 @@ import type {
   ProjectMeta,
   RuntimeEvent,
   SessionSnapshot,
+  TtsSpeakerSpec,
 } from "@pressmake/protocol";
-import type { SequencedStudioEvent } from "@pressmake/studio-host";
+import type {
+  CompactChatSessionResult,
+  LanPreviewSessionInfo,
+  SequencedStudioEvent,
+} from "@pressmake/studio-host";
+
+export type { CompactChatSessionResult, LanPreviewSessionInfo };
 
 export const WORKBENCH_SCHEME = "pressmake" as const;
 export const WORKBENCH_HOST = "workbench" as const;
@@ -46,12 +53,18 @@ export const IPC_CHANNELS = {
   ensureV1Bootstrapped: "pressmake:ensureV1Bootstrapped",
   startPreview: "pressmake:startPreview",
   stopPreview: "pressmake:stopPreview",
+  startLanPreview: "pressmake:startLanPreview",
+  stopLanPreview: "pressmake:stopLanPreview",
+  getLanPreviewStatus: "pressmake:getLanPreviewStatus",
   submitTuningSave: "pressmake:submitTuningSave",
   submitRollback: "pressmake:submitRollback",
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
   submitAgentTurn: "pressmake:submitAgentTurn",
   submitPlanTurn: "pressmake:submitPlanTurn",
+  resetChatSession: "pressmake:resetChatSession",
+  compactChatSession: "pressmake:compactChatSession",
   generateAndAdoptAsset: "pressmake:generateAndAdoptAsset",
+  generateTtsAsset: "pressmake:generateTtsAsset",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
   updateLockedRules: "pressmake:updateLockedRules",
   cancelActiveTurn: "pressmake:cancelActiveTurn",
@@ -89,6 +102,8 @@ export const IPC_CHANNELS = {
   listByokModels: "pressmake:listByokModels",
   testByokConnection: "pressmake:testByokConnection",
   probeCodexStatus: "pressmake:probeCodexStatus",
+  probeClaudeCodeStatus: "pressmake:probeClaudeCodeStatus",
+  getMediaCapabilities: "pressmake:getMediaCapabilities",
   pickProjectDirectory: "pressmake:dialog:pickProjectDirectory",
   pickLocalImage: "pressmake:dialog:pickLocalImage",
   pickExportZipPath: "pressmake:dialog:pickExportZipPath",
@@ -230,13 +245,19 @@ export interface MainToWorkerRpcRequest {
     | "getProjectState"
     | "startPreview"
     | "stopPreview"
+    | "startLanPreview"
+    | "stopLanPreview"
+    | "getLanPreviewStatus"
     | "submitTuningSave"
     | "submitRollback"
     | "importAndAdoptLocalAsset"
     | "submitAgentTurn"
     | "submitPlanTurn"
+    | "resetChatSession"
+    | "compactChatSession"
     | "playtestCandidateWorkspace"
     | "generateAndAdoptAsset"
+    | "generateTtsAsset"
     | "adoptInlineGeneratedImage"
     | "updateLockedRules"
     | "cancelActiveTurn"
@@ -312,6 +333,28 @@ export interface MainToWorkerImageGenError {
   message: string;
 }
 
+export interface MainToWorkerTtsGenResult {
+  type: "tts_gen_result";
+  runId: string;
+  ok: true;
+  bytesBase64: string;
+  mediaType: "audio/wav";
+  sampleRate: number;
+  durationSec: number;
+  provider: string;
+  model: string;
+  voice: string;
+  costUsd: number;
+}
+
+export interface MainToWorkerTtsGenError {
+  type: "tts_gen_error";
+  runId: string;
+  ok: false;
+  name: string;
+  message: string;
+}
+
 export interface MainToWorkerCandidatePlaytestCancel {
   type: "cancel_candidate_playtest";
   playtestRunId: string;
@@ -326,7 +369,9 @@ export type MainToWorkerMessage =
   | MainToWorkerAgentResult
   | MainToWorkerAgentError
   | MainToWorkerImageGenResult
-  | MainToWorkerImageGenError;
+  | MainToWorkerImageGenError
+  | MainToWorkerTtsGenResult
+  | MainToWorkerTtsGenError;
 
 export interface WorkerToMainRpcResponse {
   type: "rpc_response";
@@ -384,13 +429,34 @@ export interface WorkerToMainImageGenRun {
   turnToken?: string;
   params: {
     prompt: string;
-    referenceImages?: Array<{ dataBase64: string }>;
+    aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+    transparentBackground?: boolean;
+    referenceImages?: Array<{ dataBase64: string; mediaType?: "image/png" | "image/jpeg" | "image/webp" }>;
     idempotencyKey?: string;
   };
 }
 
 export interface WorkerToMainImageGenCancel {
   type: "cancel_image_gen";
+  runId: string;
+}
+
+export interface WorkerToMainTtsGenRun {
+  type: "run_tts_gen";
+  runId: string;
+  turnToken?: string;
+  params: {
+    text: string;
+    voice?: string;
+    stylePrompt?: string;
+    model?: string;
+    speakers?: TtsSpeakerSpec[];
+    idempotencyKey?: string;
+  };
+}
+
+export interface WorkerToMainTtsGenCancel {
+  type: "cancel_tts_gen";
   runId: string;
 }
 
@@ -408,4 +474,6 @@ export type WorkerToMainMessage =
   | WorkerToMainAgentRun
   | WorkerToMainAgentCancel
   | WorkerToMainImageGenRun
-  | WorkerToMainImageGenCancel;
+  | WorkerToMainImageGenCancel
+  | WorkerToMainTtsGenRun
+  | WorkerToMainTtsGenCancel;

@@ -3,19 +3,25 @@ import type {
   AssetsManifest,
   ByokApiProtocol,
   ByokPresetId,
+  ClaudeCodeDiscoveryStatus,
   CodexDiscoveryStatus,
   DesignConstraints,
   ExecutionPlanProposal,
+  FailedPlaytestDiagnosis,
   GameConfig,
   GeneratedTurnImage,
   LockedRule,
+  MediaCapabilitiesStatus,
   PlaytestEvidence,
   ProjectCostSummary,
   ProjectMeta,
   ProjectPointers,
   RevisionRecord,
   StableObjectRef,
+  TtsGenerationResult,
+  TtsSpeakerSpec,
   TurnQuestionnaire,
+  UserPromptImageAttachment,
 } from "@pressmake/protocol";
 
 export type WorkbenchTheme = "dark" | "light";
@@ -213,6 +219,41 @@ export interface PreviewSessionInfo {
   sceneId: string;
 }
 
+export interface LanPreviewSessionInfo {
+  active: boolean;
+  url: string;
+  allUrls: string[];
+  hostIp: string;
+  port: number;
+  revision: number | null;
+  artifactDigestLabel: string;
+  seed: number;
+  sceneId: string;
+  qrSvg: string;
+}
+
+export interface CompactChatSessionResult {
+  ok: boolean;
+  adapterKind: string;
+  beforeEntries: number;
+  afterEntries: number;
+  summary: string;
+  estimatedTokensBefore?: number;
+  estimatedTokensAfter?: number;
+}
+
+export interface StageConsoleEntry {
+  id: string;
+  level: "log" | "info" | "warn" | "error";
+  source: "console" | "window_error" | "unhandled_rejection";
+  message: string;
+  stack?: string;
+  filename?: string;
+  lineno?: number;
+  colno?: number;
+  timestamp: string;
+}
+
 export interface ActiveTurnState {
   attemptId: string;
   commandId: string;
@@ -270,6 +311,7 @@ export interface TurnExecutionResult {
     cachedInputTokens?: number;
     costUsd: number;
   };
+  failedDiagnosis?: FailedPlaytestDiagnosis;
   errorCode?: string;
   errorMessage?: string;
   rollbackTimingMs?: {
@@ -399,6 +441,15 @@ export interface PressMakeDesktopBridge {
     sceneId?: string;
   }): Promise<PreviewSessionInfo>;
   stopPreview(): Promise<{ ok: boolean }>;
+  startLanPreview(req: {
+    projectId: string;
+    projectSessionId: string;
+    revision?: number;
+    seed?: number;
+    sceneId?: string;
+  }): Promise<LanPreviewSessionInfo>;
+  stopLanPreview(): Promise<{ ok: boolean }>;
+  getLanPreviewStatus(): Promise<LanPreviewSessionInfo | null>;
   submitTuningSave(req: {
     projectId: string;
     projectSessionId: string;
@@ -432,6 +483,14 @@ export interface PressMakeDesktopBridge {
     expectedCasVersion: number;
     selectedObject?: StableObjectRef;
     stageScreenshotDataUrl?: string;
+    userAttachments?: UserPromptImageAttachment[];
+    resumeFromCandidateSourceRev?: string;
+    resumeFailureContext?: {
+      stage?: "validation" | "build" | "playtest";
+      summary: string;
+      details: string[];
+      screenshotDataUrls?: string[];
+    };
     authorizedRuleChangeIds?: string[];
     maxAiRepairRounds?: number;
     approvedPlanId?: string;
@@ -446,9 +505,19 @@ export interface PressMakeDesktopBridge {
     expectedCasVersion: number;
     selectedObject?: StableObjectRef;
     stageScreenshotDataUrl?: string;
+    userAttachments?: UserPromptImageAttachment[];
     questionnaireAnswers?: Record<string, string | string[]>;
     turnToken?: string;
   }): Promise<StudioPlanTurnResult>;
+  resetChatSession(req: {
+    projectId: string;
+    projectSessionId: string;
+  }): Promise<{ ok: boolean }>;
+  compactChatSession(req: {
+    projectId: string;
+    projectSessionId: string;
+    customInstructions?: string;
+  }): Promise<CompactChatSessionResult>;
   generateAndAdoptAsset(req: {
     projectId: string;
     projectSessionId: string;
@@ -461,6 +530,25 @@ export interface PressMakeDesktopBridge {
     expectedCasVersion: number;
     turnToken?: string;
   }): Promise<TurnExecutionResult & { candidateId?: string; idempotencyKey?: string }>;
+  generateTtsAsset(req: {
+    projectId: string;
+    projectSessionId: string;
+    text: string;
+    voice?: string;
+    stylePrompt?: string;
+    model?: string;
+    speakers?: TtsSpeakerSpec[];
+    slotId?: string;
+    outputPath?: string;
+    adoptIntoProject?: boolean;
+    expectedRevision?: number;
+    expectedCasVersion?: number;
+    turnToken?: string;
+  }): Promise<{
+    tts: TtsGenerationResult;
+    outputPath?: string;
+    turnResult?: TurnExecutionResult;
+  }>;
   adoptInlineGeneratedImage(req: {
     projectId: string;
     projectSessionId: string;
@@ -615,6 +703,11 @@ export interface PressMakeDesktopBridge {
     binaryPath?: string;
     forceRefresh?: boolean;
   }): Promise<CodexDiscoveryStatus>;
+  probeClaudeCodeStatus(req?: {
+    binaryPath?: string;
+    forceRefresh?: boolean;
+  }): Promise<ClaudeCodeDiscoveryStatus>;
+  getMediaCapabilities(): Promise<MediaCapabilitiesStatus>;
   pickProjectDirectory(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickLocalImage(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickExportZipPath(

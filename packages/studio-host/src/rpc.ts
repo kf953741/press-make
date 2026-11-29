@@ -3,6 +3,8 @@ import {
   LockedRuleSchema,
   SafeNonNegativeIntSchema,
   StableObjectRefSchema,
+  TtsSpeakerSpecSchema,
+  UserPromptImageAttachmentSchema,
 } from "@pressmake/protocol";
 
 const TuningValueSchema = z.union([z.number().finite(), z.boolean()]);
@@ -159,6 +161,16 @@ export const DeleteProviderSecretRequestSchema = z
   .strict();
 export type DeleteProviderSecretRequest = z.infer<typeof DeleteProviderSecretRequestSchema>;
 
+export const ResumeFailureContextSchema = z
+  .object({
+    stage: z.enum(["validation", "build", "playtest"]).optional(),
+    summary: z.string().trim().min(1).max(2000),
+    details: z.array(z.string().max(1000)).max(24).default([]),
+    screenshotDataUrls: z.array(z.string().max(4 * 1024 * 1024)).max(4).optional(),
+  })
+  .strict();
+export type ResumeFailureContext = z.infer<typeof ResumeFailureContextSchema>;
+
 export const SubmitAgentTurnRequestSchema = z
   .object({
     ...ProjectSessionFields,
@@ -167,6 +179,9 @@ export const SubmitAgentTurnRequestSchema = z
     expectedCasVersion: SafeNonNegativeIntSchema,
     selectedObject: StableObjectRefSchema.optional(),
     stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
+    userAttachments: z.array(UserPromptImageAttachmentSchema).max(4).optional(),
+    resumeFromCandidateSourceRev: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+    resumeFailureContext: ResumeFailureContextSchema.optional(),
     authorizedRuleChangeIds: z.array(z.string().min(1).max(128)).max(32).optional(),
     maxAiRepairRounds: z.number().int().min(0).max(2).optional(),
     approvedPlanId: z.string().min(1).max(128).optional(),
@@ -184,6 +199,7 @@ export const SubmitPlanTurnRequestSchema = z
     expectedCasVersion: SafeNonNegativeIntSchema,
     selectedObject: StableObjectRefSchema.optional(),
     stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
+    userAttachments: z.array(UserPromptImageAttachmentSchema).max(4).optional(),
     questionnaireAnswers: z
       .record(z.string().min(1).max(64), z.union([z.string().max(500), z.array(z.string().max(500)).max(8)]))
       .optional(),
@@ -303,3 +319,70 @@ export const DuplicateProjectRequestSchema = z
   })
   .strict();
 export type DuplicateProjectRequest = z.infer<typeof DuplicateProjectRequestSchema>;
+
+// M5: Gemini TTS voiceover asset synthesis, LAN QR preview, and chat session compact/reset
+export const GenerateTtsAssetRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    text: z.string().trim().min(1).max(4000),
+    voice: z.string().trim().min(1).max(64).default("Sadaltager"),
+    stylePrompt: z.string().trim().max(600).optional(),
+    model: z.string().trim().min(1).max(120).optional(),
+    speakers: z.array(TtsSpeakerSpecSchema).max(4).optional(),
+    slotId: z.string().trim().min(1).max(128).optional(),
+    outputPath: z.string().trim().min(1).max(256).optional(),
+    adoptIntoProject: z.boolean().default(true),
+    expectedRevision: z.number().int().positive().optional(),
+    expectedCasVersion: SafeNonNegativeIntSchema.optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type GenerateTtsAssetRequest = z.infer<typeof GenerateTtsAssetRequestSchema>;
+
+export const StartLanPreviewRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive().optional(),
+    seed: z.number().int().optional(),
+    sceneId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type StartLanPreviewRequest = z.infer<typeof StartLanPreviewRequestSchema>;
+
+export const ResetChatSessionRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+  })
+  .strict();
+export type ResetChatSessionRequest = z.infer<typeof ResetChatSessionRequestSchema>;
+
+export const CompactChatSessionRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    customInstructions: z.string().trim().max(1000).optional(),
+  })
+  .strict();
+export type CompactChatSessionRequest = z.infer<typeof CompactChatSessionRequestSchema>;
+
+export interface LanPreviewSessionInfo {
+  active: boolean;
+  url: string;
+  allUrls: string[];
+  hostIp: string;
+  port: number;
+  revision: number | null;
+  artifactDigestLabel: string;
+  seed: number;
+  sceneId: string;
+  qrSvg: string;
+}
+
+export interface CompactChatSessionResult {
+  ok: boolean;
+  adapterKind: string;
+  beforeEntries: number;
+  afterEntries: number;
+  summary: string;
+  estimatedTokensBefore?: number;
+  estimatedTokensAfter?: number;
+}

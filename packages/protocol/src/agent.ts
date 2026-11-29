@@ -24,6 +24,7 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     type: z.literal("thinking_pulse"),
     attemptId: z.string().min(1),
     thinkingChars: SafeNonNegativeIntSchema,
+    thinkingSnippet: z.string().max(400).optional(),
     timestamp: z.string().datetime(),
   }),
   z.object({
@@ -41,6 +42,7 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     toolName: z.string().min(1),
     ok: z.boolean(),
     durationMs: SafeNonNegativeIntSchema,
+    summary: z.string().max(240).optional(),
     errorMessage: z.string().optional(),
     timestamp: z.string().datetime(),
   }),
@@ -99,8 +101,15 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     attemptId: z.string().min(1),
     assetId: z.string().min(1),
     filename: z.string().min(1),
-    mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
-    source: z.enum(["codex-inline", "codex-image", "byok-image"]),
+    mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "audio/wav", "audio/mpeg", "audio/ogg"]),
+    source: z.enum([
+      "codex-inline",
+      "codex-image",
+      "byok-image",
+      "gemini-image",
+      "gemini-tts",
+      "procedural-audio",
+    ]),
     prompt: z.string().optional(),
     timestamp: z.string().datetime(),
   }),
@@ -127,13 +136,30 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
 ]);
 export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
 
+export const UserPromptImageAttachmentSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    name: z.string().min(1).max(160).optional(),
+    mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+    dataUrl: z
+      .string()
+      .min(20)
+      .max(12 * 1024 * 1024)
+      .refine(
+        (v) => /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(v.trim()),
+        "Attachment must be a valid base64 PNG/JPEG/WebP data URL",
+      ),
+  })
+  .strict();
+export type UserPromptImageAttachment = z.infer<typeof UserPromptImageAttachmentSchema>;
+
 export const GeneratedTurnImageSchema = z.object({
   id: z.string().min(1),
   filename: z.string().min(1),
   mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
   dataBase64: z.string().min(1),
   prompt: z.string().optional(),
-  source: z.enum(["codex-inline", "codex-image", "byok-image"]),
+  source: z.enum(["codex-inline", "codex-image", "byok-image", "gemini-image"]),
 });
 export type GeneratedTurnImage = z.infer<typeof GeneratedTurnImageSchema>;
 
@@ -184,7 +210,7 @@ export const ExecutionPlanProposalSchema = z.object({
 });
 export type ExecutionPlanProposal = z.infer<typeof ExecutionPlanProposalSchema>;
 
-export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli"]);
+export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli", "claude-code"]);
 export type AiEngineMode = z.infer<typeof AiEngineModeSchema>;
 
 export const ByokPresetIdSchema = z.enum([
@@ -216,11 +242,61 @@ export const ByokThinkingLevelSchema = z.enum([
 ]);
 export type ByokThinkingLevel = z.infer<typeof ByokThinkingLevelSchema>;
 
+export const ByokProviderProfileSchema = z.object({
+  modelId: z.string().min(1).optional(),
+  baseUrl: z.string().trim().optional(),
+  apiProtocol: ByokApiProtocolSchema.optional(),
+  thinkingLevel: ByokThinkingLevelSchema.optional(),
+});
+export type ByokProviderProfile = z.infer<typeof ByokProviderProfileSchema>;
+
+export const ClaudeCodeEffortSchema = z.enum(["low", "medium", "high", "max"]);
+export type ClaudeCodeEffort = z.infer<typeof ClaudeCodeEffortSchema>;
+
+export const ClaudeCodePermissionModeSchema = z.enum([
+  "default",
+  "acceptEdits",
+  "bypassPermissions",
+]);
+export type ClaudeCodePermissionMode = z.infer<typeof ClaudeCodePermissionModeSchema>;
+
+export const MediaGenerationSettingsSchema = z.object({
+  imageProvider: z.enum(["auto", "gemini", "codex"]).default("auto"),
+  geminiImageModel: z.string().trim().min(1).default("gemini-2.5-flash-image"),
+  geminiTtsModel: z.string().trim().min(1).default("gemini-3.1-flash-tts-preview"),
+  geminiTtsVoice: z.string().trim().min(1).default("Sadaltager"),
+});
+export type MediaGenerationSettings = z.infer<typeof MediaGenerationSettingsSchema>;
+
+export const MediaCapabilitiesStatusSchema = z.object({
+  imageAvailable: z.boolean(),
+  activeImageProvider: z.enum(["gemini", "codex", "none"]),
+  geminiImageReady: z.boolean(),
+  codexImageReady: z.boolean(),
+  geminiTtsReady: z.boolean(),
+  geminiImageModel: z.string().min(1),
+  geminiTtsModel: z.string().min(1),
+  geminiTtsVoice: z.string().min(1),
+});
+export type MediaCapabilitiesStatus = z.infer<typeof MediaCapabilitiesStatusSchema>;
+
 export const CodexProjectPermissionsSchema = z.object({
   shellNetworkMode: z.enum(["disabled", "project-allowed"]).default("disabled"),
   allowedMcpServers: z.array(z.string().min(1).max(128)).default([]),
 });
 export type CodexProjectPermissions = z.infer<typeof CodexProjectPermissionsSchema>;
+
+export const DEFAULT_CLAUDE_CODE_SETTINGS = {
+  enabled: false,
+  permissionMode: "acceptEdits" as const,
+};
+
+export const DEFAULT_MEDIA_GENERATION_SETTINGS: MediaGenerationSettings = {
+  imageProvider: "auto",
+  geminiImageModel: "gemini-2.5-flash-image",
+  geminiTtsModel: "gemini-3.1-flash-tts-preview",
+  geminiTtsVoice: "Sadaltager",
+};
 
 export const AiSettingsSchema = z.object({
   activeEngine: AiEngineModeSchema.default("pi-byok"),
@@ -232,6 +308,9 @@ export const AiSettingsSchema = z.object({
       baseUrl: z.string().trim().optional(),
       apiProtocol: ByokApiProtocolSchema.optional(),
       thinkingLevel: ByokThinkingLevelSchema.optional(),
+      providerProfiles: z
+        .record(z.string().min(1).max(64), ByokProviderProfileSchema)
+        .optional(),
     })
     .default({}),
   codex: z
@@ -245,8 +324,41 @@ export const AiSettingsSchema = z.object({
       projectPermissions: z.record(z.string().min(1).max(128), CodexProjectPermissionsSchema).default({}),
     })
     .default({}),
+  claudeCode: z
+    .object({
+      enabled: z.boolean().default(false),
+      binaryPath: z.string().trim().optional(),
+      modelId: z.string().trim().optional(),
+      effort: ClaudeCodeEffortSchema.optional(),
+      permissionMode: ClaudeCodePermissionModeSchema.default("acceptEdits"),
+    })
+    .optional(),
+  media: MediaGenerationSettingsSchema.optional(),
 });
 export type AiSettings = z.infer<typeof AiSettingsSchema>;
+
+export const ClaudeCodeModelInfoSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  alias: z.string().optional(),
+});
+export type ClaudeCodeModelInfo = z.infer<typeof ClaudeCodeModelInfoSchema>;
+
+export const ClaudeCodeDiscoveryStatusSchema = z.object({
+  found: z.boolean(),
+  binaryPath: z.string().nullable(),
+  realPath: z.string().nullable(),
+  source: z.enum(["manual", "path", "login-shell", "common", "none"]),
+  version: z.string().nullable(),
+  compatible: z.boolean(),
+  signedIn: z.boolean(),
+  accountEmail: z.string().nullable(),
+  subscriptionType: z.string().nullable().optional(),
+  models: z.array(ClaudeCodeModelInfoSchema).default([]),
+  diagnostic: z.string().nullable(),
+  checkedAt: z.string().datetime(),
+});
+export type ClaudeCodeDiscoveryStatus = z.infer<typeof ClaudeCodeDiscoveryStatusSchema>;
 
 export const CodexModelInfoSchema = z.object({
   id: z.string().min(1),
@@ -791,6 +903,10 @@ export interface CodingRunRequest {
   systemPrompt: string;
   userPrompt: string;
   stageScreenshotDataUrl?: string;
+  /** Optional creator-pasted/dropped reference images & annotated screenshots (max 4). */
+  userAttachments?: UserPromptImageAttachment[];
+  /** Optional failed candidate CAS sourceRev when resuming a targeted repair turn. */
+  resumeFromCandidateSourceRev?: string;
   repairFeedback?: AiRepairFeedback;
   signal?: AbortSignal;
 }
