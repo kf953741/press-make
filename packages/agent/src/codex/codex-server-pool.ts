@@ -91,7 +91,13 @@ export class CodexServerPool {
       await mkdir(privateTmpDir, { mode: 0o700 });
       const server = new CodexAppServer(
         params.executable, root,
-        { ...params.env, TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir },
+        {
+          ...params.env,
+          TMPDIR: privateTmpDir,
+          TEMP: privateTmpDir,
+          TMP: privateTmpDir,
+          TMPPREFIX: path.join(privateTmpDir, "zsh"),
+        },
         params.handlers, params.spawnSpec,
       );
       entry = { key: params.key, projectKey: params.projectKey, server, root, privateTmpDir, inUse: true };

@@ -2324,7 +2324,7 @@ export class StudioHost {
               kind: "create",
               prompt: turnPrompt,
               createdAt: new Date().toISOString(),
-              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+              expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
             }
           : {
               commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
@@ -2336,7 +2336,7 @@ export class StudioHost {
               prompt: turnPrompt,
               ...(selectedObject ? { selectedObject } : {}),
               createdAt: new Date().toISOString(),
-              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+              expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
             },
       }).catch((err) => {
         if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();

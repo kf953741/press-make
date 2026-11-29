@@ -530,13 +530,13 @@ export function registerDesktopIpc(params: {
       if (req.approvedPlanId) throw new Error("PLAN_STALE: 当前项目会话已切换，请重新规划。");
       throw err;
     }
-    return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 1_860_000);
+    return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 2_400_000);
   });
 
   handle(IPC_CHANNELS.submitPlanTurn, (_ev, rawReq) => {
     const req = SubmitPlanTurnRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    return params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 300_000);
+    return params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 900_000);
   });
 
   handle(IPC_CHANNELS.generateAndAdoptAsset, (_ev, rawReq) => {

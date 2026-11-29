@@ -43,8 +43,8 @@ import { MAX_CODEX_IMAGE_BYTES, readCodexImage } from "./images.js";
 
 /** Idle/inactivity timeout: resets on every Codex stream/tool/progress notification so long edits + image gen never die mid-flight! */
 const IDLE_TIMEOUT_MS = 180_000;
-/** Hard safety ceiling for a single Codex turn (10 minutes). User can cancel anytime via AbortSignal. */
-const MAX_TURN_TIMEOUT_MS = 600_000;
+/** Hard safety ceiling for a single Codex turn (30 minutes; idle watchdog & user cancel remain active). */
+const MAX_TURN_TIMEOUT_MS = 1_800_000;
 const MAX_INLINE_IMAGES_PER_TURN = 4;
 const SKIP_SYNC_NAMES = new Set([".pressmake", ".git", "node_modules"]);
 
@@ -858,12 +858,22 @@ export class CodexCodingSession implements CodingSession {
       } else {
         this.lastWarmServerReused = false;
         if (!realPrivateTmpDir) throw new Error("Codex private temporary directory was not initialized");
-        Object.assign(env, { TMPDIR: realPrivateTmpDir, TEMP: realPrivateTmpDir, TMP: realPrivateTmpDir });
+        Object.assign(env, {
+          TMPDIR: realPrivateTmpDir,
+          TEMP: realPrivateTmpDir,
+          TMP: realPrivateTmpDir,
+          TMPPREFIX: path.join(realPrivateTmpDir, "zsh"),
+        });
         server = new CodexAppServer(executable, realIsolatedWs, env, handlers, this.options.spawnSpec);
         attempt.server = server;
         await server.initialize(20_000);
       }
-      Object.assign(env, { TMPDIR: realPrivateTmpDir, TEMP: realPrivateTmpDir, TMP: realPrivateTmpDir });
+      Object.assign(env, {
+        TMPDIR: realPrivateTmpDir,
+        TEMP: realPrivateTmpDir,
+        TMP: realPrivateTmpDir,
+        TMPPREFIX: path.join(realPrivateTmpDir, "zsh"),
+      });
       attempt.server = server;
       attemptAbort.signal.throwIfAborted();
 
