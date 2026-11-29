@@ -2758,7 +2758,7 @@ export class StudioHost {
       if (!latestProj) throw new Error("Project missing from ledger");
       const currentRev = latestProj.pointers.previewRev;
       const currentCas = latestProj.pointers.casVersion;
-      if (req.expectedRevision !== undefined && currentRev !== req.expectedRevision) {
+      if (req.expectedRevision !== undefined && (currentRev ?? 0) !== req.expectedRevision) {
         throw new LedgerConflictError(
           `Stale revision before TTS adoption (expected rev=${req.expectedRevision}, current rev=${String(currentRev)})`,
         );

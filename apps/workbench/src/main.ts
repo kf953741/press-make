@@ -280,7 +280,9 @@ export function resolveByokProfileForPreset(
     settings.byok.providerProfiles && Object.hasOwn(settings.byok.providerProfiles, presetId)
       ? settings.byok.providerProfiles[presetId]
       : undefined;
-  const isCurrentActive = settings.byok.presetId === presetId;
+  const isCurrentActive =
+    settings.byok.presetId === presetId &&
+    (!settings.byok.providerId || settings.byok.providerId === (preset?.providerId ?? presetId));
 
   const modelId =
     draft?.modelId ||
@@ -307,12 +309,42 @@ export function resolveByokProfileForPreset(
   return { modelId, baseUrl, apiProtocol, thinkingLevel };
 }
 
+export function resolveByokProfileStorageKey(byok: AiSettings["byok"]): string {
+  return byok.providerId || byok.presetId;
+}
+
+export function isAiReadyForSettings(
+  settings: AiSettings,
+  configuredProviders: readonly string[],
+): boolean {
+  if (settings.activeEngine === "codex-cli") {
+    return Boolean(settings.codex.enabled);
+  }
+  if (settings.activeEngine === "claude-code") {
+    return Boolean(settings.claudeCode?.enabled);
+  }
+  const activeProviderId = settings.byok.providerId;
+  const custom = (settings.customProviders ?? []).find((c) => c.id === activeProviderId);
+  if (custom) {
+    return (
+      custom.enabled !== false &&
+      custom.capabilities.includes("llm") &&
+      (configuredProviders.includes(custom.id) || isLoopbackBaseUrl(custom.baseUrl))
+    );
+  }
+  if (settings.providers?.[activeProviderId]?.enabled === false) {
+    return false;
+  }
+  return configuredProviders.includes(activeProviderId);
+}
+
 export const BUILTIN_PROVIDER_IDS: readonly string[] = [
   "openai",
   "google",
   "anthropic",
   "deepseek",
   "openrouter",
+  "custom-openai",
   "codex-cli",
   "claude-code",
   "pressmake-procedural",
@@ -611,6 +643,60 @@ export function resolveSpeechVoiceOptions(model: CapabilityModelOption | null): 
   return { voices, supportsFreeform, defaultVoice };
 }
 
+export const CUSTOM_SPEECH_VOICE_SENTINEL = "__custom__";
+
+export function resolveTtsVoiceUiSelection(opts: {
+  prevVoice: string;
+  configuredDefaultVoice: string;
+  voiceSpec: {
+    voices: readonly CapabilityVoiceOption[];
+    supportsFreeform: boolean;
+    defaultVoice: string;
+  };
+}): {
+  selectValue: string;
+  useCustomInput: boolean;
+  customInputValue?: string;
+} {
+  const { prevVoice, configuredDefaultVoice, voiceSpec } = opts;
+  const trimmedConfigured = configuredDefaultVoice.trim();
+  if (voiceSpec.voices.length === 0) {
+    return {
+      selectValue: "",
+      useCustomInput: true,
+      ...(trimmedConfigured ? { customInputValue: trimmedConfigured } : {}),
+    };
+  }
+  if (prevVoice === CUSTOM_SPEECH_VOICE_SENTINEL && voiceSpec.supportsFreeform) {
+    return { selectValue: CUSTOM_SPEECH_VOICE_SENTINEL, useCustomInput: true };
+  }
+  if (prevVoice && voiceSpec.voices.some((v) => v.id === prevVoice)) {
+    return { selectValue: prevVoice, useCustomInput: false };
+  }
+  if (trimmedConfigured && voiceSpec.voices.some((v) => v.id === trimmedConfigured)) {
+    return { selectValue: trimmedConfigured, useCustomInput: false };
+  }
+  if (trimmedConfigured && voiceSpec.supportsFreeform) {
+    return {
+      selectValue: CUSTOM_SPEECH_VOICE_SENTINEL,
+      useCustomInput: true,
+      customInputValue: trimmedConfigured,
+    };
+  }
+  return { selectValue: voiceSpec.voices[0]!.id, useCustomInput: false };
+}
+
+function getDefaultCustomImageModels(proto: ImageAdapterProtocol): string[] {
+  if (proto === "gemini-image") return ["gemini-2.5-flash-image"];
+  if (proto === "openai-images") return ["gpt-image-1"];
+  return ["default-image"];
+}
+
+function getDefaultCustomSpeechModels(proto: SpeechAdapterProtocol): string[] {
+  if (proto === "gemini-tts") return ["gemini-3.1-flash-tts-preview"];
+  return ["tts-1"];
+}
+
 interface BuiltinFallbackProviderSpec {
   id: string;
   displayName: string;
@@ -893,7 +979,10 @@ export function buildFallbackMediaCapabilities(
 
     if (connected && enabled && custom.capabilities.includes("image")) {
       const proto = custom.imageProtocol ?? "openai-images";
-      const imgs = custom.imageModels.length > 0 ? custom.imageModels : ["default-image"];
+      const imgs =
+        custom.imageModels.length > 0
+          ? custom.imageModels
+          : getDefaultCustomImageModels(proto);
       for (const modelId of imgs) {
         availableImage.push({
           providerId: custom.id,
@@ -907,7 +996,10 @@ export function buildFallbackMediaCapabilities(
     }
     if (connected && enabled && custom.capabilities.includes("speech")) {
       const proto = custom.speechProtocol ?? "openai-speech";
-      const speeches = custom.speechModels.length > 0 ? custom.speechModels : ["tts-1"];
+      const speeches =
+        custom.speechModels.length > 0
+          ? custom.speechModels
+          : getDefaultCustomSpeechModels(proto);
       const voices = proto === "gemini-tts" ? [...GEMINI_TTS_VOICES] : [...OPENAI_SPEECH_VOICES];
       for (const modelId of speeches) {
         availableSpeech.push({
@@ -1121,6 +1213,7 @@ const state = {
   ttsLastResult: null as { tts: TtsGenerationResult; outputPath?: string } | null,
   assetImageModelOverride: "",
   ttsModelOverride: "",
+  lastTtsVoiceModelKey: "",
   aiModalTab: "agent" as SettingsModalTab,
   agentEngineTab: "codex-cli" as AiEngineMode,
   providerFilter: "all" as ProviderCapabilityFilter,
@@ -1721,23 +1814,20 @@ function getConnectedCustomLlmProviders(): CustomProviderConfig[] {
 }
 
 function isAiReady(): boolean {
-  if (state.aiSettings.activeEngine === "codex-cli") {
-    return Boolean(state.aiSettings.codex.enabled);
-  }
-  if (state.aiSettings.activeEngine === "claude-code") {
-    return Boolean(state.aiSettings.claudeCode?.enabled);
-  }
-  const activeProviderId = state.aiSettings.byok.providerId;
-  if (state.configuredProviders.includes(activeProviderId)) return true;
-  const custom = (state.aiSettings.customProviders ?? []).find(
-    (c) => c.id === activeProviderId && c.enabled !== false && c.capabilities.includes("llm"),
-  );
-  return Boolean(custom && isLoopbackBaseUrl(custom.baseUrl));
+  return isAiReadyForSettings(state.aiSettings, state.configuredProviders);
 }
 
 function hasAnySwitcherCandidate(): boolean {
   if (isAiReady()) return true;
-  if (state.configuredProviders.length > 0) return true;
+  if (
+    state.configuredProviders.some(
+      (id) =>
+        state.aiSettings.providers?.[id]?.enabled !== false &&
+        !(state.aiSettings.customProviders ?? []).some((c) => c.id === id && c.enabled === false),
+    )
+  ) {
+    return true;
+  }
   if (getConnectedCustomLlmProviders().length > 0) return true;
   if (state.aiSettings.codex.enabled || (state.codexStatus?.found && state.codexStatus.compatible && state.codexStatus.signedIn)) {
     return true;
@@ -3076,8 +3166,6 @@ function populateImageSwatch(
     });
 }
 
-const CUSTOM_SPEECH_VOICE_SENTINEL = "__custom__";
-
 function populateTtsModelAndVoiceSelects(): void {
   const caps = getEffectiveMediaCapabilities();
   const speechModels = caps.availableModels.speech;
@@ -3113,15 +3201,34 @@ function populateTtsModelAndVoiceSelects(): void {
 
   // Populate dynamic voice selector for currently effective speech model
   const activeModel = resolveEffectiveSpeechModel(caps, state.ttsModelOverride);
+  const activeModelKey = activeModel
+    ? encodeMediaModelRef({ providerId: activeModel.providerId, modelId: activeModel.modelId })
+    : "";
+  const modelChanged = activeModelKey !== state.lastTtsVoiceModelKey;
+  state.lastTtsVoiceModelKey = activeModelKey;
+
   const voiceSpec = resolveSpeechVoiceOptions(activeModel);
-  const prevVoice = dom.ttsVoiceSelect.value;
+  const prevVoice = modelChanged ? "" : dom.ttsVoiceSelect.value;
   const prevCustom = dom.ttsVoiceCustomInput.value.trim();
+
+  const configuredDefaultVoice =
+    state.aiSettings.mediaDefaults?.defaultSpeechVoice ||
+    caps.providers.find((p) => p.id === activeModel?.providerId)?.defaultSpeechVoice ||
+    voiceSpec.defaultVoice;
+
+  const selection = resolveTtsVoiceUiSelection({
+    prevVoice,
+    configuredDefaultVoice,
+    voiceSpec,
+  });
 
   dom.ttsVoiceSelect.innerHTML = "";
   if (voiceSpec.voices.length === 0) {
     dom.ttsVoiceSelect.classList.add("hidden");
     dom.ttsVoiceCustomInput.classList.remove("hidden");
-    if (!prevCustom && voiceSpec.defaultVoice) {
+    if (selection.customInputValue && (modelChanged || !prevCustom)) {
+      dom.ttsVoiceCustomInput.value = selection.customInputValue;
+    } else if (!prevCustom && voiceSpec.defaultVoice) {
       dom.ttsVoiceCustomInput.placeholder = `输入音色 ID（如 ${voiceSpec.defaultVoice}、af_heart）`;
     }
     return;
@@ -3141,23 +3248,10 @@ function populateTtsModelAndVoiceSelects(): void {
     dom.ttsVoiceSelect.appendChild(customOpt);
   }
 
-  const configuredDefaultVoice =
-    state.aiSettings.mediaDefaults?.defaultSpeechVoice ||
-    caps.providers.find((p) => p.id === activeModel?.providerId)?.defaultSpeechVoice ||
-    voiceSpec.defaultVoice;
-
-  if (prevVoice === CUSTOM_SPEECH_VOICE_SENTINEL && voiceSpec.supportsFreeform) {
-    dom.ttsVoiceSelect.value = CUSTOM_SPEECH_VOICE_SENTINEL;
-    dom.ttsVoiceCustomInput.classList.remove("hidden");
-  } else if (prevVoice && voiceSpec.voices.some((v) => v.id === prevVoice)) {
-    dom.ttsVoiceSelect.value = prevVoice;
-    dom.ttsVoiceCustomInput.classList.add("hidden");
-  } else if (configuredDefaultVoice && voiceSpec.voices.some((v) => v.id === configuredDefaultVoice)) {
-    dom.ttsVoiceSelect.value = configuredDefaultVoice;
-    dom.ttsVoiceCustomInput.classList.add("hidden");
-  } else {
-    dom.ttsVoiceSelect.value = voiceSpec.voices[0]!.id;
-    dom.ttsVoiceCustomInput.classList.add("hidden");
+  dom.ttsVoiceSelect.value = selection.selectValue;
+  dom.ttsVoiceCustomInput.classList.toggle("hidden", !selection.useCustomInput);
+  if (selection.useCustomInput && selection.customInputValue && (modelChanged || !prevCustom)) {
+    dom.ttsVoiceCustomInput.value = selection.customInputValue;
   }
 }
 
@@ -8371,15 +8465,17 @@ async function handleSubmitCustomProviderAdd(): Promise<void> {
 
   try {
     const rawKey = dom.inpCustomProvKey.value.trim();
-    if (rawKey) {
-      const secretRes = await desktop.setProviderSecret({ providerId: cfg.id, secret: rawKey });
-      state.configuredProviders = secretRes.configuredProviders;
-    }
     const nextSettings: AiSettings = {
       ...state.aiSettings,
       customProviders: [...(state.aiSettings.customProviders ?? []), cfg],
     };
+    // Save & validate custom provider settings BEFORE persisting any keychain secret
+    // so a rejected or conflicting provider ID can never overwrite an existing secret.
     state.aiSettings = await desktop.saveAiSettings(nextSettings);
+    if (rawKey) {
+      const secretRes = await desktop.setProviderSecret({ providerId: cfg.id, secret: rawKey });
+      state.configuredProviders = secretRes.configuredProviders;
+    }
     state.providerAddOpen = false;
     resetCustomProviderAddForm();
     await refreshMediaCapabilities();
@@ -8858,10 +8954,7 @@ async function quickSwitchCustomLlmModel(
   const prevProfiles: Record<string, ByokProviderProfile> = {
     ...(state.aiSettings.byok.providerProfiles ?? {}),
   };
-  const currentKey =
-    (state.aiSettings.customProviders ?? []).some((c) => c.id === state.aiSettings.byok.providerId)
-      ? state.aiSettings.byok.providerId
-      : state.aiSettings.byok.presetId;
+  const currentKey = resolveByokProfileStorageKey(state.aiSettings.byok);
   prevProfiles[currentKey] = {
     ...prevProfiles[currentKey],
     modelId: state.aiSettings.byok.modelId,
@@ -8958,9 +9051,11 @@ async function quickSwitchByokModel(
   const prevProfiles: Record<string, ByokProviderProfile> = {
     ...(state.aiSettings.byok.providerProfiles ?? {}),
   };
-  // Preserve current active preset's profile before switching
-  prevProfiles[state.aiSettings.byok.presetId] = {
-    ...prevProfiles[state.aiSettings.byok.presetId],
+  // Preserve current active provider's profile under providerId || presetId so switching away
+  // from a custom LLM provider never corrupts providerProfiles["custom-openai"].
+  const currentProfileKey = resolveByokProfileStorageKey(state.aiSettings.byok);
+  prevProfiles[currentProfileKey] = {
+    ...prevProfiles[currentProfileKey],
     modelId: state.aiSettings.byok.modelId,
     ...(state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
     ...(state.aiSettings.byok.apiProtocol ? { apiProtocol: state.aiSettings.byok.apiProtocol } : {}),
@@ -8972,10 +9067,12 @@ async function quickSwitchByokModel(
   const resolvedProtocol =
     (preset.id === "custom-openai" && targetProfile.apiProtocol ? targetProfile.apiProtocol : undefined) ??
     preset.defaultApiProtocol;
-  const resolvedThinking =
-    preset.id === state.aiSettings.byok.presetId
-      ? state.aiSettings.byok.thinkingLevel ?? (targetProfile.thinkingLevel || undefined)
-      : targetProfile.thinkingLevel || undefined;
+  const isSameActivePreset =
+    preset.id === state.aiSettings.byok.presetId &&
+    preset.providerId === state.aiSettings.byok.providerId;
+  const resolvedThinking = isSameActivePreset
+    ? state.aiSettings.byok.thinkingLevel ?? (targetProfile.thinkingLevel || undefined)
+    : targetProfile.thinkingLevel || undefined;
 
   prevProfiles[preset.id] = {
     ...prevProfiles[preset.id],
@@ -9075,12 +9172,7 @@ function renderModelSwitcherThinkingPills(): void {
           },
         };
       } else {
-        const isCustomActive = (state.aiSettings.customProviders ?? []).some(
-          (c) => c.id === state.aiSettings.byok.providerId,
-        );
-        const profileKey = isCustomActive
-          ? state.aiSettings.byok.providerId
-          : state.aiSettings.byok.presetId;
+        const profileKey = resolveByokProfileStorageKey(state.aiSettings.byok);
         const prevProfiles: Record<string, ByokProviderProfile> = {
           ...(state.aiSettings.byok.providerProfiles ?? {}),
         };
@@ -9264,11 +9356,19 @@ function renderModelSwitcherList(): void {
     }
   }
 
-  // 3. Every configured BYOK provider (active provider pinned first)
+  // 3. Every configured & enabled BYOK provider (active provider pinned first)
   const configuredPresets = state.byokPresets
-    .filter((p) => state.configuredProviders.includes(p.providerId))
+    .filter(
+      (p) =>
+        state.configuredProviders.includes(p.providerId) &&
+        state.aiSettings.providers?.[p.providerId]?.enabled !== false,
+    )
     .sort((a, b) =>
-      a.id === state.aiSettings.byok.presetId ? -1 : b.id === state.aiSettings.byok.presetId ? 1 : 0,
+      a.id === state.aiSettings.byok.presetId && a.providerId === state.aiSettings.byok.providerId
+        ? -1
+        : b.id === state.aiSettings.byok.presetId && b.providerId === state.aiSettings.byok.providerId
+          ? 1
+          : 0,
     );
 
   for (const preset of configuredPresets) {
@@ -9276,7 +9376,8 @@ function renderModelSwitcherList(): void {
     const items = [...catalog.models];
     const savedProfile = state.aiSettings.byok.providerProfiles?.[preset.id];
     const preferredId =
-      state.aiSettings.byok.presetId === preset.id
+      state.aiSettings.byok.presetId === preset.id &&
+      state.aiSettings.byok.providerId === preset.providerId
         ? state.aiSettings.byok.modelId
         : savedProfile?.modelId;
     if (preferredId && !items.some((m) => m.id === preferredId)) {
@@ -9677,8 +9778,9 @@ async function openAiSettingsModal(
       state.byokProfileDrafts[k] = { ...v };
     }
   }
-  state.byokProfileDrafts[state.aiSettings.byok.presetId] = {
-    ...state.byokProfileDrafts[state.aiSettings.byok.presetId],
+  const activeProfileKey = resolveByokProfileStorageKey(state.aiSettings.byok);
+  state.byokProfileDrafts[activeProfileKey] = {
+    ...state.byokProfileDrafts[activeProfileKey],
     modelId: state.aiSettings.byok.modelId,
     ...(state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
     ...(state.aiSettings.byok.apiProtocol ? { apiProtocol: state.aiSettings.byok.apiProtocol } : {}),

@@ -335,7 +335,7 @@ export const GenerateTtsAssetRequestSchema = z
     slotId: z.string().trim().min(1).max(128).optional(),
     outputPath: z.string().trim().min(1).max(256).optional(),
     adoptIntoProject: z.boolean().default(true),
-    expectedRevision: z.number().int().positive().optional(),
+    expectedRevision: z.number().int().nonnegative().optional(),
     expectedCasVersion: SafeNonNegativeIntSchema.optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })

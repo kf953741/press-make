@@ -270,6 +270,87 @@ describe("Provider Registry (provider-registry.ts)", () => {
     });
     expect(legacyGemini.activeImageProvider).toBe("gemini");
   });
+
+  it("respects pressmake-procedural enabled toggle and fills protocol default models for empty custom image/speech lists", () => {
+    // Finding #5: disabling pressmake-procedural hides its sfx/music models
+    const disabledProc = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        providers: {
+          "pressmake-procedural": { enabled: false },
+        },
+      }),
+      configuredProviders: [],
+    });
+    const procEntry = disabledProc.providers.find((p) => p.id === "pressmake-procedural");
+    expect(procEntry?.enabled).toBe(false);
+    expect(procEntry?.connected).toBe(true);
+    expect(disabledProc.sfxAvailable).toBe(false);
+    expect(disabledProc.musicAvailable).toBe(false);
+    expect(disabledProc.availableModels.sfx).toEqual([]);
+    expect(disabledProc.availableModels.music).toEqual([]);
+    expect(disabledProc.resolvedDefaults.sfx).toBeNull();
+    expect(disabledProc.resolvedDefaults.music).toBeNull();
+
+    // Finding #6: empty imageModels/speechModels on custom providers receive protocol defaults
+    const emptyModelCustoms = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        customProviders: [
+          {
+            id: "local-openai-img",
+            displayName: "Local OpenAI Img/Speech",
+            enabled: true,
+            baseUrl: "http://127.0.0.1:8101/v1",
+            capabilities: ["image", "speech"],
+            llmProtocol: "openai-completions",
+            imageProtocol: "openai-images",
+            speechProtocol: "openai-speech",
+            llmModels: [],
+            imageModels: [],
+            speechModels: [],
+          },
+          {
+            id: "local-gemini-mirror",
+            displayName: "Local Gemini Mirror",
+            enabled: true,
+            baseUrl: "http://127.0.0.1:8102/v1beta",
+            capabilities: ["image", "speech"],
+            llmProtocol: "google-generative-ai",
+            imageProtocol: "gemini-image",
+            speechProtocol: "gemini-tts",
+            llmModels: [],
+            imageModels: [],
+            speechModels: [],
+          },
+          {
+            id: "local-or-img",
+            displayName: "Local OpenRouter Img",
+            enabled: true,
+            baseUrl: "http://127.0.0.1:8103/v1",
+            capabilities: ["image"],
+            llmProtocol: "openai-completions",
+            imageProtocol: "openrouter-chat-image",
+            llmModels: [],
+            imageModels: [],
+            speechModels: [],
+          },
+        ],
+      }),
+      configuredProviders: [],
+    });
+    expect(
+      emptyModelCustoms.availableModels.image.map((m) => `${m.providerId}:${m.modelId}`),
+    ).toEqual([
+      "local-openai-img:gpt-image-1",
+      "local-gemini-mirror:gemini-2.5-flash-image",
+      "local-or-img:default-image",
+    ]);
+    expect(
+      emptyModelCustoms.availableModels.speech.map((m) => `${m.providerId}:${m.modelId}`),
+    ).toEqual([
+      "local-openai-img:tts-1",
+      "local-gemini-mirror:gemini-3.1-flash-tts-preview",
+    ]);
+  });
 });
 
 describe("Protocol Media Adapters (media-adapters.ts)", () => {

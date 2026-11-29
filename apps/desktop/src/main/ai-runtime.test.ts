@@ -740,6 +740,38 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     expect(typeof seenPiOpts?.hostToolCallbacks?.generateImage).toBe("function");
     expect(typeof seenPiOpts?.hostToolCallbacks?.generateTts).toBe("function");
 
+    // Finding #1: runAgentTurn rejects disabled built-in AND disabled custom LLM providers
+    await runtime.saveSettings({
+      activeEngine: "pi-byok",
+      byok: { presetId: "openai", modelId: "gpt-6.2-sol" },
+      providers: { openai: { enabled: false } },
+    });
+    await expect(
+      runtime.runAgentTurn(makeTurnParams("att-disabled-builtin"), () => {}, new AbortController().signal),
+    ).rejects.toThrow(/服务商已停用/);
+
+    await runtime.saveSettings({
+      activeEngine: "pi-byok",
+      providers: { openai: { enabled: true } },
+      customProviders: [
+        {
+          id: "local-disabled-llm",
+          displayName: "Disabled Local LLM",
+          enabled: false,
+          baseUrl: "http://127.0.0.1:11434/v1",
+          capabilities: ["llm"],
+          llmProtocol: "openai-completions",
+          llmModels: ["qwen2.5-coder"],
+          imageModels: [],
+          speechModels: [],
+        },
+      ],
+      byok: { presetId: "custom-openai", providerId: "local-disabled-llm", modelId: "qwen2.5-coder" },
+    });
+    await expect(
+      runtime.runAgentTurn(makeTurnParams("att-disabled-custom"), () => {}, new AbortController().signal),
+    ).rejects.toThrow(/服务商已停用/);
+
     await runtime.disposeAll();
   });
 });

@@ -813,6 +813,12 @@ export class DesktopAiRuntime {
     let byokApiKey = "";
     if (settings.activeEngine === "pi-byok") {
       byokEffective = this.resolveLlmEndpoint(settings);
+      const customProvider = this.findCustomProvider(settings, byokEffective.providerId);
+      const isDisabledCustom = Boolean(customProvider && customProvider.enabled === false);
+      const isDisabledBuiltin = settings.providers?.[byokEffective.providerId]?.enabled === false;
+      if (isDisabledCustom || isDisabledBuiltin) {
+        throw new Error("服务商已停用，请在「设置 → 服务商」中启用后再使用。");
+      }
       byokApiKey = (await this.secretStore.getSecret(byokEffective.providerId))?.trim() || "";
       const keylessAllowed = Boolean(byokEffective.baseUrl && isLoopbackBaseUrl(byokEffective.baseUrl));
       if (!byokApiKey && !keylessAllowed) {

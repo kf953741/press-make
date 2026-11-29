@@ -18,6 +18,8 @@ import {
 } from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import {
+  BUILTIN_PROVIDER_IDS,
+  CUSTOM_SPEECH_VOICE_SENTINEL,
   MAX_COMPOSER_ATTACHMENTS,
   appendComposerAttachment,
   applyMediaDefaultChange,
@@ -28,14 +30,17 @@ import {
   encodeMediaModelRef,
   filterProvidersCatalog,
   formatQrSvgDataUrl,
+  isAiReadyForSettings,
   isLoopbackBaseUrl,
   matchesProviderCapabilityFilter,
   parseModelIdList,
   removeCustomProviderFromSettings,
   resolveByokProfileForPreset,
+  resolveByokProfileStorageKey,
   resolveEffectiveImageModel,
   resolveEffectiveSpeechModel,
   resolveSpeechVoiceOptions,
+  resolveTtsVoiceUiSelection,
   slugifyProviderId,
   validateComposerAttachment,
   validateCustomProviderDraft,
@@ -1109,5 +1114,144 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const kokoroVoices = resolveSpeechVoiceOptions(kokoroModel);
     expect(kokoroVoices.voices).toHaveLength(0);
     expect(kokoroVoices.supportsFreeform).toBe(true);
+  });
+
+  it("enforces disabled provider state, reserves custom-openai ID, preserves custom BYOK profile keys, pre-fills freeform defaultSpeechVoice, and aligns empty custom model defaults", () => {
+    // Finding #1: disabled built-in or disabled custom provider is NOT AI-ready even when key is saved
+    const disabledBuiltinSettings: AiSettings = {
+      ...baseSettings,
+      providers: { openai: { enabled: false } },
+    };
+    expect(isAiReadyForSettings(baseSettings, ["openai"])).toBe(true);
+    expect(isAiReadyForSettings(disabledBuiltinSettings, ["openai"])).toBe(false);
+
+    const disabledCustomSettings: AiSettings = {
+      ...baseSettings,
+      byok: { presetId: "custom-openai", providerId: "local-ollama", modelId: "qwen2.5-coder:32b" },
+      customProviders: [
+        { ...baseSettings.customProviders![1]!, enabled: false },
+      ],
+    };
+    expect(isAiReadyForSettings(disabledCustomSettings, ["local-ollama"])).toBe(false);
+
+    // Finding #2: "custom-openai" is reserved in BUILTIN_PROVIDER_IDS and rejected by validateCustomProviderDraft
+    expect(BUILTIN_PROVIDER_IDS).toContain("custom-openai");
+    expect(
+      validateCustomProviderDraft(
+        {
+          id: "custom-openai",
+          displayName: "Conflict",
+          baseUrl: "https://example.com/v1",
+          capabilities: ["llm"],
+        },
+        [],
+      ).ok,
+    ).toBe(false);
+
+    // Finding #3: profile storage key uses providerId || presetId so custom LLM providers never overwrite providerProfiles["custom-openai"]
+    expect(
+      resolveByokProfileStorageKey({
+        presetId: "custom-openai",
+        providerId: "local-ollama",
+        modelId: "qwen2.5-coder:32b",
+      }),
+    ).toBe("local-ollama");
+    expect(
+      resolveByokProfileStorageKey({
+        presetId: "google",
+        providerId: "google",
+        modelId: "gemini-2.5-pro",
+      }),
+    ).toBe("google");
+
+    // Finding #4: custom defaultSpeechVoice (e.g. Kokoro "af_heart") not in preset list selects CUSTOM_SPEECH_VOICE_SENTINEL and pre-fills custom input
+    const kokoroSelection = resolveTtsVoiceUiSelection({
+      prevVoice: "",
+      configuredDefaultVoice: "af_heart",
+      voiceSpec: {
+        voices: OPENAI_SPEECH_VOICES,
+        supportsFreeform: true,
+        defaultVoice: "coral",
+      },
+    });
+    expect(kokoroSelection).toEqual({
+      selectValue: CUSTOM_SPEECH_VOICE_SENTINEL,
+      useCustomInput: true,
+      customInputValue: "af_heart",
+    });
+
+    // When configuredDefaultVoice matches a preset voice, select preset directly without custom input
+    const presetSelection = resolveTtsVoiceUiSelection({
+      prevVoice: "",
+      configuredDefaultVoice: "nova",
+      voiceSpec: {
+        voices: OPENAI_SPEECH_VOICES,
+        supportsFreeform: true,
+        defaultVoice: "coral",
+      },
+    });
+    expect(presetSelection).toEqual({
+      selectValue: "nova",
+      useCustomInput: false,
+    });
+
+    // Finding #6: empty imageModels/speechModels on custom providers use backend-aligned protocol defaults
+    const emptyModelCustomSettings: AiSettings = {
+      ...baseSettings,
+      customProviders: [
+        {
+          id: "local-gemini-mirror",
+          displayName: "Gemini Mirror",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:9001/v1beta",
+          capabilities: ["image", "speech"],
+          llmProtocol: "google-generative-ai",
+          imageProtocol: "gemini-image",
+          speechProtocol: "gemini-tts",
+          llmModels: [],
+          imageModels: [],
+          speechModels: [],
+        },
+        {
+          id: "local-openai-mirror",
+          displayName: "OpenAI Mirror",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:9002/v1",
+          capabilities: ["image", "speech"],
+          llmProtocol: "openai-completions",
+          imageProtocol: "openai-images",
+          speechProtocol: "openai-speech",
+          llmModels: [],
+          imageModels: [],
+          speechModels: [],
+        },
+        {
+          id: "local-or-mirror",
+          displayName: "OpenRouter Mirror",
+          enabled: true,
+          baseUrl: "http://127.0.0.1:9003/v1",
+          capabilities: ["image"],
+          llmProtocol: "openai-completions",
+          imageProtocol: "openrouter-chat-image",
+          llmModels: [],
+          imageModels: [],
+          speechModels: [],
+        },
+      ],
+    };
+    const fallbackCaps = buildFallbackMediaCapabilities(emptyModelCustomSettings, []);
+    expect(
+      fallbackCaps.availableModels.image.map((m) => `${m.providerId}:${m.modelId}`),
+    ).toEqual([
+      "local-gemini-mirror:gemini-2.5-flash-image",
+      "local-openai-mirror:gpt-image-1",
+      "local-or-mirror:default-image",
+    ]);
+    expect(
+      fallbackCaps.availableModels.speech.map((m) => `${m.providerId}:${m.modelId}`),
+    ).toEqual([
+      "local-gemini-mirror:gemini-3.1-flash-tts-preview",
+      "local-openai-mirror:tts-1",
+    ]);
   });
 });

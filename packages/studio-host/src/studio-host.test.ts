@@ -3156,6 +3156,40 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     } finally {
       await host.closeProject();
     }
+
+    // Finding #7: blank project (rev = 0 / previewRev = null) can adopt TTS cleanly with expectedRevision: 0
+    const blankDir = path.join(tmpRoot, "m5r-blank-tts-rev0");
+    try {
+      const createdBlank = await host.createProject({
+        targetDir: blankDir,
+        name: "M5R Blank Rev0 TTS",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const blankIds = {
+        projectId: createdBlank.project.projectId,
+        projectSessionId: createdBlank.projectSessionId,
+      };
+      expect(createdBlank.pointers.previewRev).toBeNull();
+      const blankTts = await host.generateTtsAsset({
+        ...blankIds,
+        text: "Welcome to blank canvas!",
+        providerId: "local-kokoro",
+        model: "kokoro-v1",
+        voice: "af_bella",
+        outputPath: "assets/audio/blank-intro.mp3",
+        adoptIntoProject: true,
+        expectedRevision: 0,
+        expectedCasVersion: createdBlank.pointers.casVersion,
+      });
+      expect(blankTts.outputPath).toBe("assets/audio/blank-intro.mp3");
+      expect(blankTts.turnResult?.committed, blankTts.turnResult?.errorMessage).toBe(true);
+      expect(blankTts.turnResult?.revision?.revision).toBe(1);
+      const writtenBlankMp3 = await readFile(path.join(blankDir, "assets", "audio", "blank-intro.mp3"));
+      expect(writtenBlankMp3.subarray(0, 3).toString("ascii")).toBe("ID3");
+    } finally {
+      await host.closeProject();
+    }
   }, 60_000);
 
   it("M5: persists actual Gemini provider/model provenance across ledger ops, cost ledger, and adopted assets.manifest.json", async () => {

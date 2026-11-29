@@ -331,9 +331,9 @@ export function resolveMediaCapabilitiesStatus(params: {
     let statusHint: string | undefined;
 
     if (def.id === "pressmake-procedural") {
-      enabled = true;
+      enabled = override?.enabled !== false;
       connected = true;
-      statusHint = "离线内置，随时可用";
+      statusHint = enabled ? "离线内置，随时可用" : "已停用";
     } else if (def.id === "codex-cli") {
       enabled = override?.enabled ?? Boolean(settings.codex.enabled);
       connected = Boolean(settings.codex.enabled);
@@ -461,8 +461,22 @@ export function resolveMediaCapabilitiesStatus(params: {
       : custom.speechProtocol;
 
     const llmModels = uniqueModels(custom.llmModels);
-    const imageModels = uniqueModels(custom.imageModels);
-    const speechModels = uniqueModels(custom.speechModels);
+    const rawImageModels = uniqueModels(custom.imageModels);
+    const imageModels =
+      custom.capabilities.includes("image") && rawImageModels.length === 0
+        ? imageProtocol === "gemini-image"
+          ? ["gemini-2.5-flash-image"]
+          : imageProtocol === "openai-images"
+            ? ["gpt-image-1"]
+            : ["default-image"]
+        : rawImageModels;
+    const rawSpeechModels = uniqueModels(custom.speechModels);
+    const speechModels =
+      custom.capabilities.includes("speech") && rawSpeechModels.length === 0
+        ? speechProtocol === "gemini-tts"
+          ? ["gemini-3.1-flash-tts-preview"]
+          : ["tts-1"]
+        : rawSpeechModels;
     const defaultSpeechVoice =
       custom.defaultSpeechVoice?.trim() ||
       (speechProtocol === "gemini-tts"
