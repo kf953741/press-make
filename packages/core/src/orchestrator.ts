@@ -1257,7 +1257,8 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
     project.skeletonId === "blank"
       ? [
           "This project starts from a clean blank skeleton with no pre-built gameplay yet. Build a complete, responsive, playable game matching the creator's request:",
-          "- Update design-constraints.json (keep lockedRules unchanged unless explicitly authorized) and expose 2-5 meaningful sliders in src/config.json.",
+          "- Update design-constraints.json (keep lockedRules unchanged unless explicitly authorized) and expose 2-5 meaningful sliders in src/config.json (schemaVersion: 1; EVERY spec MUST set `category` to one of `\"feel\" | \"difficulty\" | \"presentation\" | \"accessibility\"`, and `values` MUST define each spec's initial value).",
+          "- Keep modules clean and ALWAYS finish writing `src/main.ts` so the entry point imports your modules, renders the real game, and registers `window.__PRESSMAKE__`.",
           "- Place ALL static images, audio, and 3D models under root `assets/` (NEVER `src/assets/`), served at `./assets/<name>`.",
           "- When an image generation tool (such as `image_gen__imagegen`) is available, proactively generate cohesive key art for the title/start screen (`assets/title-backdrop.png`) plus key hero/decal textures when appropriate, register visual slots with `expectedWidth`/`expectedHeight` in `src/assets.manifest.json`, and render them in the title screen/game.",
           "- Wire `window.__PRESSMAKE__` cleanly: `phase` MUST strictly be one of `\"menu\" | \"playing\" | \"paused\" | \"victory\" | \"gameover\"` (never custom values like `\"ready\"`), expose deterministic `seed`, `sceneId`, `start()`, `restart()`, `getSnapshot()` (with finite `metrics.playerX` and `metrics.playerY` reflecting real player movement), `setConfig()`, and `pickAt()`.",

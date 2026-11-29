@@ -88,6 +88,13 @@ export function getByokPreset(id: ByokPresetId): ByokPresetDefinition {
   return BYOK_PRESETS.find((p) => p.id === id) ?? BYOK_PRESETS[0]!;
 }
 
+export interface ByokModelCapabilitiesMetadata {
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  supportsImages?: boolean;
+}
+
 export interface CreateConfiguredRuntimeParams {
   presetId?: ByokPresetId;
   providerId: string;
@@ -95,6 +102,90 @@ export interface CreateConfiguredRuntimeParams {
   apiKey?: string;
   baseUrl?: string;
   apiProtocol?: ByokApiProtocol;
+  modelMetadata?: ByokModelCapabilitiesMetadata;
+}
+
+type ThinkingLevelMapSpec = Partial<
+  Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", string | null>
+>;
+
+export function inferFallbackModelCapabilities(
+  modelId: string,
+  protocol: ByokApiProtocol,
+  metadata?: ByokModelCapabilitiesMetadata,
+): {
+  contextWindow: number;
+  maxTokens: number;
+  reasoning: boolean;
+  input: ("text" | "image")[];
+  thinkingLevelMap?: ThinkingLevelMapSpec;
+} {
+  const id = modelId.toLowerCase();
+  const supportsImages = metadata?.supportsImages ?? true;
+  const input: ("text" | "image")[] = supportsImages ? ["text", "image"] : ["text"];
+
+  if (protocol === "google-generative-ai" || /gemini|gemma-?4/i.test(id)) {
+    const isGemini4Or3Pro =
+      /gemini-(?:[4-9]|[1-9]\d)/.test(id) || /gemini-3(?:\.\d+)?-pro/.test(id);
+    const isGemini3Flash =
+      /gemini-3(?:\.\d+)?-flash/.test(id) ||
+      id === "gemini-flash-latest" ||
+      id === "gemini-flash-lite-latest";
+    const isGemma4 = /gemma-?4/.test(id);
+    const isGemini25 = /gemini-2\.5/.test(id);
+    const reasoning =
+      metadata?.reasoning ??
+      (isGemini4Or3Pro || isGemini3Flash || isGemma4 || isGemini25 || /thinking|deep-research/.test(id));
+    const thinkingLevelMap: ThinkingLevelMapSpec | undefined = isGemini4Or3Pro
+      ? { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null }
+      : isGemini3Flash
+        ? { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: null, max: null }
+        : isGemma4
+          ? { off: null, minimal: "MINIMAL", low: null, medium: null, high: "HIGH" }
+          : undefined;
+    return {
+      contextWindow: metadata?.contextWindow ?? (isGemma4 ? 262_144 : 1_048_576),
+      maxTokens: Math.max(32_768, metadata?.maxTokens ?? 65_536),
+      reasoning,
+      input,
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    };
+  }
+
+  if (protocol === "anthropic-messages" || /claude/i.test(id)) {
+    const isModernClaude = /claude-(?:3-7|4|5|opus|sonnet|fable|haiku-4-5|haiku-5)/.test(id);
+    const isClaude5Or46Plus = /claude-(?:[5-9]|(?:opus|sonnet|haiku|fable)-(?:5|4-[6-9]))/.test(id);
+    const reasoning = metadata?.reasoning ?? isModernClaude;
+    return {
+      contextWindow: metadata?.contextWindow ?? (isClaude5Or46Plus ? 1_000_000 : 200_000),
+      maxTokens: Math.max(32_768, metadata?.maxTokens ?? 64_000),
+      reasoning,
+      input,
+      ...(isClaude5Or46Plus
+        ? {
+            thinkingLevelMap: {
+              off: null,
+              minimal: null,
+              low: "low",
+              medium: "medium",
+              high: "high",
+              xhigh: "xhigh",
+              max: "max",
+            },
+          }
+        : {}),
+    };
+  }
+
+  const isReasoningOpenAiOrDeepSeek =
+    /(?:^|\/)(?:gpt-[5-9]|o[134](?:$|[-.])|deepseek-(?:reasoner|flash|v4|r1))|reasoning|thinking/.test(id);
+  const reasoning = metadata?.reasoning ?? isReasoningOpenAiOrDeepSeek;
+  return {
+    contextWindow: metadata?.contextWindow ?? (isReasoningOpenAiOrDeepSeek ? 200_000 : 128_000),
+    maxTokens: Math.max(32_768, metadata?.maxTokens ?? 65_536),
+    reasoning,
+    input,
+  };
 }
 
 export interface ResolvedByokEndpoint {
@@ -188,6 +279,11 @@ export async function createConfiguredModelRuntime(
     throw new Error(`Invalid Base URL "${effectiveBaseUrl}": must start with http:// or https://`);
   }
 
+  const inferred = inferFallbackModelCapabilities(
+    resolvedCfg.modelId,
+    resolvedCfg.apiProtocol,
+    params.modelMetadata,
+  );
   const customProviderId = `pressmake-byok-${resolvedCfg.providerId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
   const providerConfig: ProviderConfigInput = {
     name: preset?.displayName ?? resolvedCfg.providerId,
@@ -200,10 +296,11 @@ export async function createConfiguredModelRuntime(
         name: resolvedCfg.modelId,
         api: effectiveProtocol,
         baseUrl: effectiveBaseUrl,
-        input: ["text", "image"],
-        reasoning: false,
-        contextWindow: 128_000,
-        maxTokens: 16_384,
+        input: inferred.input,
+        reasoning: inferred.reasoning,
+        ...(inferred.thinkingLevelMap ? { thinkingLevelMap: inferred.thinkingLevelMap } : {}),
+        contextWindow: inferred.contextWindow,
+        maxTokens: inferred.maxTokens,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       },
     ],
@@ -545,6 +642,7 @@ function parseLiveModelEntry(
         entry.outputTokenLimit ??
         topProvider?.max_completion_tokens,
     ) ?? known?.maxTokens;
+  const inferredCaps = inferFallbackModelCapabilities(id, protocol);
   const reasoning =
     typeof entry.thinking === "boolean"
       ? entry.thinking
@@ -552,7 +650,7 @@ function parseLiveModelEntry(
         ? entry.reasoning
         : Array.isArray(entry.supported_parameters)
           ? entry.supported_parameters.some((p) => p === "reasoning" || p === "reasoning_effort")
-          : known?.reasoning;
+          : known?.reasoning ?? inferredCaps.reasoning;
   const supportsImages = Array.isArray(arch?.input_modalities)
     ? arch.input_modalities.includes("image")
     : Array.isArray(entry.input)

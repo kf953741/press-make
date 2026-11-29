@@ -134,6 +134,10 @@
                 <button class="outline-btn model-switcher-settings-btn" id="btn-switcher-open-settings" type="button" title="管理 API Key 与本地引擎">设置</button>
               </div>
               <div class="model-switcher-list" id="model-switcher-list" role="menu"></div>
+              <div class="model-switcher-foot" id="model-switcher-foot">
+                <span class="model-switcher-foot-label">思考强度</span>
+                <div class="model-switcher-thinking-pills" id="model-switcher-thinking-pills" role="radiogroup" aria-label="思考强度"></div>
+              </div>
             </div>
 
             <div class="composer">
@@ -791,6 +795,20 @@
                     </div>
                     <button class="outline-btn" id="btn-byok-test" type="button">测试连接</button>
                   </div>
+
+                  <label class="byok-thinking-row">
+                    <span>思考强度（按所选模型自动适配）</span>
+                    <select id="sel-byok-thinking" class="text-field byok-thinking-select">
+                      <option value="">默认（自动）</option>
+                      <option value="off">关闭（off · 最快）</option>
+                      <option value="minimal">极低（minimal）</option>
+                      <option value="low">低（low · 较快）</option>
+                      <option value="medium">中（medium · 推荐）</option>
+                      <option value="high">高（high · 深度）</option>
+                      <option value="xhigh">极高（xhigh）</option>
+                      <option value="max">最大（max）</option>
+                    </select>
+                  </label>
 
                   <div class="byok-feedback-line hidden" id="byok-feedback-line">
                     <span id="byok-test-status" class="agent-muted"></span>

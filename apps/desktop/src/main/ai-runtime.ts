@@ -240,8 +240,29 @@ export class DesktopAiRuntime {
         modelId: resolved.modelId,
         ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
         apiProtocol: resolved.apiProtocol,
+        ...(parsed.byok.thinkingLevel ? { thinkingLevel: parsed.byok.thinkingLevel } : {}),
       },
     };
+  }
+
+  private findCachedByokModelMetadata(
+    presetId: ByokPresetId,
+    providerId: string,
+    modelId: string,
+  ): { contextWindow?: number; maxTokens?: number; reasoning?: boolean; supportsImages?: boolean } | undefined {
+    for (const entry of this.byokModelsCache.values()) {
+      if (entry.result.presetId !== presetId && entry.result.providerId !== providerId) continue;
+      const found = entry.result.models.find((m) => m.id === modelId);
+      if (found) {
+        return {
+          ...(found.contextWindow !== undefined ? { contextWindow: found.contextWindow } : {}),
+          ...(found.maxTokens !== undefined ? { maxTokens: found.maxTokens } : {}),
+          ...(found.reasoning !== undefined ? { reasoning: found.reasoning } : {}),
+          ...(found.supportsImages !== undefined ? { supportsImages: found.supportsImages } : {}),
+        };
+      }
+    }
+    return undefined;
   }
 
   async getSettings(): Promise<AiSettings> {
@@ -500,6 +521,11 @@ export class DesktopAiRuntime {
         }
         result = await activeSession.run({ ...params.request, signal }, safeOnEvent, hostToolCallbacks);
       } else {
+        const cachedMeta = this.findCachedByokModelMetadata(
+          byokEffective!.presetId,
+          byokEffective!.providerId,
+          byokEffective!.modelId,
+        );
         const session = new PiCodingSession({
           cwd: params.request.workspaceDir,
           presetId: byokEffective!.presetId,
@@ -507,6 +533,8 @@ export class DesktopAiRuntime {
           modelId: byokEffective!.modelId,
           ...(byokEffective!.baseUrl ? { baseUrl: byokEffective!.baseUrl } : {}),
           apiProtocol: byokEffective!.apiProtocol,
+          ...(settings.byok.thinkingLevel ? { thinkingLevel: settings.byok.thinkingLevel } : {}),
+          ...(cachedMeta ? { modelMetadata: cachedMeta } : {}),
           apiKey: byokApiKey!,
           engineId: params.project.engineId,
           skillPaths: params.skillPaths,

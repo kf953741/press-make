@@ -3,6 +3,7 @@ import type {
   AiSettings,
   ByokApiProtocol,
   ByokPresetId,
+  ByokThinkingLevel,
   CodexDiscoveryStatus,
   ExecutionPlanProposal,
   GeneratedTurnImage,
@@ -246,6 +247,7 @@ const dom = {
   btnSwitcherRefresh: el<HTMLButtonElement>("btn-switcher-refresh"),
   btnSwitcherOpenSettings: el<HTMLButtonElement>("btn-switcher-open-settings"),
   modelSwitcherList: el<HTMLDivElement>("model-switcher-list"),
+  modelSwitcherThinkingPills: el<HTMLDivElement>("model-switcher-thinking-pills"),
   btnModeExecute: el<HTMLButtonElement>("btn-mode-execute"),
   btnModePlan: el<HTMLButtonElement>("btn-mode-plan"),
   btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
@@ -373,6 +375,7 @@ const dom = {
   btnByokRefreshModels: el<HTMLButtonElement>("btn-byok-refresh-models"),
   byokSelectedModelName: el<HTMLElement>("byok-selected-model-name"),
   byokSelectedModelId: el<HTMLElement>("byok-selected-model-id"),
+  selByokThinking: el<HTMLSelectElement>("sel-byok-thinking"),
   byokFeedbackLine: el<HTMLDivElement>("byok-feedback-line"),
   byokModelsWarning: el<HTMLSpanElement>("byok-models-warning"),
   byokCustomEndpointBox: el<HTMLDivElement>("byok-custom-endpoint-box"),
@@ -620,6 +623,16 @@ function resolveByokModelDisplayName(presetId: ByokPresetId, modelId: string): s
   return found?.name ?? modelId;
 }
 
+const THINKING_SHORT_LABELS: Record<string, string> = {
+  off: "关",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+};
+
 function updateAiFooterChrome(): void {
   const ready = isAiReady();
   dom.composerAiDot.className = ready ? "status-dot" : "status-dot amber";
@@ -628,8 +641,10 @@ function updateAiFooterChrome(): void {
     const modelId = state.aiSettings.codex.modelId || "Codex 默认模型";
     const codexFound = state.codexStatus?.models.find((m) => m.id === modelId);
     const modelLabel = codexFound?.displayName ?? modelId;
+    const eff = state.aiSettings.codex.reasoningEffort;
+    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
     dom.composerModeLabel.textContent = state.aiSettings.codex.enabled
-      ? `本机 Codex · ${modelLabel}`
+      ? `本机 Codex · ${modelLabel}${effSuffix}`
       : "本机 Codex（未开启）";
   } else {
     const preset = state.byokPresets.find((p) => p.id === state.aiSettings.byok.presetId);
@@ -638,8 +653,10 @@ function updateAiFooterChrome(): void {
       state.aiSettings.byok.presetId,
       state.aiSettings.byok.modelId,
     );
+    const tl = state.aiSettings.byok.thinkingLevel;
+    const tlSuffix = tl ? ` · ${THINKING_SHORT_LABELS[tl] ?? tl}` : "";
     dom.composerModeLabel.textContent = ready
-      ? `${label} · ${modelLabel}`
+      ? `${label} · ${modelLabel}${tlSuffix}`
       : "未连接 AI · 点击设置";
   }
 
@@ -5064,6 +5081,7 @@ async function quickSwitchByokModel(
       ...(keepCustom && state.aiSettings.byok.baseUrl ? { baseUrl: state.aiSettings.byok.baseUrl } : {}),
       apiProtocol:
         (keepCustom ? state.aiSettings.byok.apiProtocol : undefined) ?? preset.defaultApiProtocol,
+      ...(state.aiSettings.byok.thinkingLevel ? { thinkingLevel: state.aiSettings.byok.thinkingLevel } : {}),
     },
   };
   closeModelSwitcher();
@@ -5076,7 +5094,73 @@ async function quickSwitchByokModel(
   }
 }
 
+function renderModelSwitcherThinkingPills(): void {
+  const isCodex = state.aiSettings.activeEngine === "codex-cli";
+  const current = isCodex
+    ? state.aiSettings.codex.reasoningEffort ?? ""
+    : state.aiSettings.byok.thinkingLevel ?? "";
+  const options: Array<{ value: string; label: string }> = isCodex
+    ? [
+        { value: "", label: "默认" },
+        { value: "low", label: "低" },
+        { value: "medium", label: "中" },
+        { value: "high", label: "高" },
+        { value: "xhigh", label: "极高" },
+        { value: "max", label: "最大" },
+      ]
+    : [
+        { value: "", label: "自动" },
+        { value: "off", label: "关" },
+        { value: "low", label: "低" },
+        { value: "medium", label: "中" },
+        { value: "high", label: "高" },
+        { value: "xhigh", label: "极高" },
+      ];
+  dom.modelSwitcherThinkingPills.innerHTML = "";
+  for (const opt of options) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "radio";
+    btn.className = "switcher-thinking-pill";
+    const active = current === opt.value;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", String(active));
+    btn.dataset.thinkingValue = opt.value;
+    btn.textContent = opt.label;
+    btn.addEventListener("click", async () => {
+      if (current === opt.value) return;
+      const nextSettings: AiSettings = isCodex
+        ? {
+            ...state.aiSettings,
+            codex: {
+              ...state.aiSettings.codex,
+              ...(opt.value ? { reasoningEffort: opt.value } : { reasoningEffort: undefined }),
+            },
+          }
+        : {
+            ...state.aiSettings,
+            byok: {
+              ...state.aiSettings.byok,
+              ...(opt.value
+                ? { thinkingLevel: opt.value as ByokThinkingLevel }
+                : { thinkingLevel: undefined }),
+            },
+          };
+      try {
+        state.aiSettings = await desktop.saveAiSettings(nextSettings);
+        updateAiFooterChrome();
+        renderModelSwitcherThinkingPills();
+        showToast(`思考强度已设为：${opt.label}`);
+      } catch (err) {
+        showToast(`更新思考强度失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    dom.modelSwitcherThinkingPills.appendChild(btn);
+  }
+}
+
 function renderModelSwitcherList(): void {
+  renderModelSwitcherThinkingPills();
   const q = state.modelSwitcherSearch.trim().toLowerCase();
   dom.modelSwitcherList.innerHTML = "";
   let totalShown = 0;
@@ -5331,6 +5415,7 @@ async function openAiSettingsModal(preferredTab?: SettingsModalTab): Promise<voi
   dom.inpByokModel.value = state.aiSettings.byok.modelId;
   dom.inpByokBaseUrl.value = state.aiSettings.byok.baseUrl ?? "";
   dom.selByokProtocol.value = state.aiSettings.byok.apiProtocol ?? "";
+  dom.selByokThinking.value = state.aiSettings.byok.thinkingLevel ?? "";
   dom.inpByokSecret.value = "";
   dom.byokTestStatus.textContent = "";
   state.byokModelSearch = "";
@@ -5499,6 +5584,9 @@ function wireEvents(): void {
   dom.inpSwitcherSearch.addEventListener("input", () => {
     state.modelSwitcherSearch = dom.inpSwitcherSearch.value;
     renderModelSwitcherList();
+  });
+  dom.modelSwitcherPopover.addEventListener("click", (ev) => {
+    ev.stopPropagation();
   });
   document.addEventListener("click", (ev) => {
     if (!state.modelSwitcherOpen) return;
@@ -5892,6 +5980,9 @@ function wireEvents(): void {
           : preset?.defaultApiProtocol
             ? { apiProtocol: preset.defaultApiProtocol }
             : {}),
+        ...(dom.selByokThinking.value
+          ? { thinkingLevel: dom.selByokThinking.value as ByokThinkingLevel }
+          : {}),
       },
       codex: {
         enabled: state.aiModalTab === "codex-cli" ? true : dom.chkCodexEnabled.checked,

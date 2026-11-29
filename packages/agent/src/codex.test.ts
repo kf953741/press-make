@@ -492,6 +492,18 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(failedCustom.warning).not.toContain(secretCanary);
     expect(failedCustom.errorMessage).not.toContain(secretCanary);
     expect(failedCustom.errorMessage).toContain("[REDACTED_SECRET]");
+
+    // 4. Live-discovered Gemini 4 model (not yet in static pi-ai list) gets full reasoning + 65K maxTokens + thinkingLevelMap
+    const liveGemini4 = await createConfiguredModelRuntime({
+      presetId: "google",
+      providerId: "google",
+      modelId: "gemini-4-hydrogen",
+      apiKey: "AIza-fake-key",
+    });
+    expect(liveGemini4.model.reasoning).toBe(true);
+    expect(liveGemini4.model.maxTokens).toBeGreaterThanOrEqual(65_536);
+    expect(liveGemini4.model.contextWindow).toBe(1_048_576);
+    expect(liveGemini4.model.thinkingLevelMap).toMatchObject({ low: "low", medium: "medium", high: "high" });
   });
 
   it("enforces strict thread-scoped realpath and magic-byte validation in readCodexImage", async () => {

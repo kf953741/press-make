@@ -296,16 +296,20 @@ it("auto-discovers selectable BYOK models in Settings and supports 1-click quick
     const flashRow = page.locator('#byok-model-list button[data-model-id="gemini-3.8-flash"]');
     await flashRow.click();
     expect(await page.locator("#byok-selected-model-name").textContent()).toBe("Gemini 3.8 Flash");
+    await page.locator("#sel-byok-thinking").selectOption("medium");
     await page.locator("#btn-ai-save-apply").click();
-    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash" }).waitFor();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash · 中" }).waitFor();
 
-    // 2. Click bottom composer model pill -> opens quick switcher -> 1-click switch to Gemini 4 Argon!
+    // 2. Click bottom composer model pill -> opens quick switcher -> 1-click switch thinking level & model!
     await page.locator("#btn-composer-ai").click();
     await page.locator("#model-switcher-popover:not(.hidden)").waitFor();
+    await page.locator('#model-switcher-thinking-pills button[data-thinking-value="high"]').click();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash · 高" }).waitFor();
     await page.locator("#inp-switcher-search").fill("argon");
     await page.locator("#model-switcher-list button", { hasText: "Gemini 4 Argon" }).click();
-    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 4 Argon" }).waitFor();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 4 Argon · 高" }).waitFor();
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.settings.byok.modelId)).toBe("gemini-4-argon");
+    expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.settings.byok.thinkingLevel)).toBe("high");
   } finally {
     await browser.close();
   }

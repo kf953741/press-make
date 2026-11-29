@@ -23,6 +23,7 @@ import {
   formatQuestionnaireAnswers,
   type ByokApiProtocol,
   type ByokPresetId,
+  type ByokThinkingLevel,
   type CodingRunRequest,
   type CodingRunResult,
   type CodingSession,
@@ -31,7 +32,7 @@ import {
   type SessionSnapshot,
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
-import { createConfiguredModelRuntime } from "./byok-presets.js";
+import { createConfiguredModelRuntime, type ByokModelCapabilitiesMetadata } from "./byok-presets.js";
 import { createUnifiedPiHostTools, READ_ONLY_TOOLS, type UnifiedHostToolCallbacks } from "./host-tools.js";
 import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
 import { createStage1WorkspaceTools } from "./tools.js";
@@ -55,6 +56,8 @@ export interface PiCodingSessionOptions {
   presetId?: ByokPresetId;
   baseUrl?: string;
   apiProtocol?: ByokApiProtocol;
+  thinkingLevel?: ByokThinkingLevel;
+  modelMetadata?: ByokModelCapabilitiesMetadata;
   apiKey?: string;
   model?: Model<Api>;
   modelRuntime?: ModelRuntime;
@@ -198,6 +201,7 @@ export class PiCodingSession implements CodingSession {
           ...(this.options.presetId ? { presetId: this.options.presetId } : {}),
           ...(this.options.baseUrl ? { baseUrl: this.options.baseUrl } : {}),
           ...(this.options.apiProtocol ? { apiProtocol: this.options.apiProtocol } : {}),
+          ...(this.options.modelMetadata ? { modelMetadata: this.options.modelMetadata } : {}),
           ...(this.options.apiKey ? { apiKey: this.options.apiKey } : {}),
         });
         this.modelRuntime = configured.runtime;
@@ -367,6 +371,7 @@ export class PiCodingSession implements CodingSession {
         cwd: request.workspaceDir,
         modelRuntime: runtime,
         model,
+        ...(this.options.thinkingLevel ? { thinkingLevel: this.options.thinkingLevel } : {}),
         noTools: "builtin",
         customTools,
         resourceLoader,
@@ -495,23 +500,45 @@ export class PiCodingSession implements CodingSession {
       const answersBlock = formatQuestionnaireAnswers(request.questionnaireAnswers, request.questionnaireQuestions);
       const effectivePrompt = [`${this.pendingCrossEngineHandoff ?? ""}${request.userPrompt}`, answersBlock]
         .filter(Boolean).join("\n\n");
-      try {
-        await session.prompt(effectivePrompt, {
+      const promptAndWait = async (promptText: string, images?: ImageContent[]) => {
+        agentSettledFired = false;
+        agentSettledAborted = false;
+        preflightDisposition = undefined;
+        let resolveNextSettled!: () => void;
+        const nextSettledGate = new Promise<void>((resolve) => {
+          resolveNextSettled = resolve;
+        });
+        resolveAgentSettled = resolveNextSettled;
+        await session!.prompt(promptText, {
           expandPromptTemplates: false,
-          ...(promptImages.length ? { images: promptImages } : {}),
+          ...(images?.length ? { images } : {}),
           preflightResult: (disposition) => {
             preflightDisposition = disposition;
           },
         });
-        this.pendingCrossEngineHandoff = null;
-
         if (preflightDisposition === "started") {
           if (!agentSettledFired) {
-            await Promise.race([agentSettledGate, session.waitForIdle()]);
+            await Promise.race([nextSettledGate, session!.waitForIdle()]);
           }
-          await session.waitForIdle();
+          await session!.waitForIdle();
         } else {
-          await session.waitForIdle();
+          await session!.waitForIdle();
+        }
+      };
+
+      try {
+        await promptAndWait(effectivePrompt, promptImages);
+        this.pendingCrossEngineHandoff = null;
+
+        // If the model hit maxTokens mid-write (`stopReason === "length"`), auto-continue up to 2 times
+        // inside the same live session so unfinished files (e.g. `src/main.ts`) are never silently skipped!
+        for (let cont = 0; cont < 2; cont += 1) {
+          if (attemptState.aborted || agentSettledAborted) break;
+          const curLast = findLastAssistantMessage(session.messages);
+          if (curLast?.stopReason !== "length") break;
+          await promptAndWait(
+            "Your previous response was truncated at the output token limit before finishing. Do NOT rewrite already-completed files; inspect which files remain incomplete (especially src/main.ts and window.__PRESSMAKE__) and finish the remaining edits concisely in smaller modular writes.",
+          );
         }
       } catch (err) {
         runError = redactSecrets(err instanceof Error ? err.message : String(err), secretValues);
@@ -526,6 +553,9 @@ export class PiCodingSession implements CodingSession {
           lastAssistant.errorMessage ?? "Assistant returned stopReason='error'",
           secretValues,
         );
+      } else if (!runError && lastAssistant?.stopReason === "length") {
+        runError =
+          "模型单次输出达到最大 Token 上限被截断，未能完成全部文件写入；可适当调低「思考强度」或分步生成。";
       }
 
       const cancelled =

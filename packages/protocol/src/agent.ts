@@ -198,6 +198,17 @@ export const ByokApiProtocolSchema = z.enum([
 ]);
 export type ByokApiProtocol = z.infer<typeof ByokApiProtocolSchema>;
 
+export const ByokThinkingLevelSchema = z.enum([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+export type ByokThinkingLevel = z.infer<typeof ByokThinkingLevelSchema>;
+
 export const CodexProjectPermissionsSchema = z.object({
   shellNetworkMode: z.enum(["disabled", "project-allowed"]).default("disabled"),
   allowedMcpServers: z.array(z.string().min(1).max(128)).default([]),
@@ -213,6 +224,7 @@ export const AiSettingsSchema = z.object({
       modelId: z.string().min(1).default("gpt-4.1"),
       baseUrl: z.string().trim().optional(),
       apiProtocol: ByokApiProtocolSchema.optional(),
+      thinkingLevel: ByokThinkingLevelSchema.optional(),
     })
     .default({}),
   codex: z
