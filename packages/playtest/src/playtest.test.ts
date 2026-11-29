@@ -1221,4 +1221,143 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       await rm(tmpDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it("M5: isolates lan-preview mode (strict CSP, no guard/nonce, no proxy/POST) and captures live console in desktop-preview mode", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-m5-server-"));
+    let lanServer: Awaited<ReturnType<typeof startSealedArtifactServer>> | null = null;
+    let desktopServer: Awaited<ReturnType<typeof startSealedArtifactServer>> | null = null;
+    let parentServer: ReturnType<typeof createServer> | null = null;
+    try {
+      const distDir = path.join(tmpDir, "dist");
+      await mkdir(distDir, { recursive: true });
+      const htmlBuf = Buffer.from(
+        `<!doctype html><html><head><meta charset="utf-8"/></head><body>
+          <script>
+            console.log("hello", { nested: 42 });
+            const circ = { a: 1 }; circ.self = circ;
+            console.warn("circular", circ);
+            console.error("long-err", "x".repeat(2000));
+            window.__webrtcBlocked = false;
+            try { new RTCPeerConnection(); } catch (e) { window.__webrtcBlocked = /WebRTC/.test(String(e)); }
+            Promise.reject(new Error("boom-reject"));
+            setTimeout(() => { throw new Error("boom-window"); }, 10);
+            setTimeout(() => {
+              for (let i = 0; i < 80; i++) console.info("flood-" + i);
+            }, 40);
+          </script>
+        </body></html>`,
+        "utf8",
+      );
+      await writeFile(path.join(distDir, "index.html"), htmlBuf);
+      const hashed = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          {
+            path: "index.html",
+            bytes: htmlBuf.byteLength,
+            sha256Hex: sha256Hex(htmlBuf),
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        totalBytes: htmlBuf.byteLength,
+      });
+      const artifact: BuiltArtifact = {
+        manifest: hashed.canonicalManifest,
+        artifactDigestHex: hashed.artifactDigestHex,
+        artifactDigestLabel: hashed.artifactDigestLabel,
+        outDir: distDir,
+        durationMs: 2,
+        warnings: [],
+      };
+
+      // 1. Verify lan-preview mode isolation
+      lanServer = await startSealedArtifactServer(artifact, {
+        mode: "lan-preview",
+        bindHost: "0.0.0.0",
+      });
+      expect(lanServer.mode).toBe("lan-preview");
+      const lanIndex = await fetch(`${lanServer.baseUrl}/`);
+      expect(lanIndex.status).toBe(200);
+      expect(lanIndex.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      const lanBody = await lanIndex.text();
+      expect(lanBody).not.toContain("/__pm_preview_guard.js");
+      expect((await fetch(`${lanServer.baseUrl}/__pm_preview_guard.js`)).status).toBe(404);
+      expect((await fetch(`${lanServer.baseUrl}/__pm_bridge_nonce`)).status).toBe(404);
+      expect((await fetch(`${lanServer.baseUrl}/`, { method: "POST" })).status).toBe(405);
+
+      // 2. Verify desktop-preview console guard in real Chromium parent -> iframe
+      let parentPort = 0;
+      parentServer = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body>
+          <script>
+            window.__captured = [];
+            window.addEventListener("message", (ev) => {
+              if (ev.data && ev.data.type === "pm:preview:console") {
+                window.__captured.push(ev.data);
+              }
+            });
+          </script>
+          <iframe id="stage" src="${desktopServer!.baseUrl}/"></iframe>
+        </body></html>`);
+      });
+      await new Promise<void>((resolve) => {
+        parentServer!.listen(0, "127.0.0.1", () => {
+          const addr = parentServer!.address();
+          parentPort = typeof addr === "object" && addr ? addr.port : 0;
+          resolve();
+        });
+      });
+      const parentOrigin = `http://127.0.0.1:${parentPort}`;
+
+      desktopServer = await startSealedArtifactServer(artifact, {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: parentOrigin,
+        bridgeNonce: "n".repeat(32),
+      });
+      const guardRes = await fetch(`${desktopServer.baseUrl}/__pm_preview_guard.js`);
+      expect(guardRes.status).toBe(200);
+      const guardText = await guardRes.text();
+      expect(guardText).toContain(JSON.stringify(parentOrigin));
+      expect(guardText).toContain("pm:preview:console");
+
+      const { executablePath } = await resolveChromiumBinary();
+      const browser = await chromium.launch({
+        headless: true,
+        ...(executablePath ? { executablePath } : {}),
+      });
+      try {
+        const page = await browser.newPage();
+        await page.goto(`${parentOrigin}/`, { waitUntil: "load" });
+        await page.waitForTimeout(350);
+        const captured = await page.evaluate(() => (window as unknown as { __captured: Array<Record<string, unknown>> }).__captured);
+
+        // Rate limit enforced: 80+ logs in <1s must be capped at <= 60 msgs
+        expect(captured.length).toBeGreaterThanOrEqual(4);
+        expect(captured.length).toBeLessThanOrEqual(60);
+        expect(captured.some((m) => m.level === "log" && m.source === "console" && String(m.message).includes("hello"))).toBe(true);
+        expect(captured.some((m) => m.level === "warn" && String(m.message).includes("[Circular]"))).toBe(true);
+        expect(captured.some((m) => m.level === "error" && m.source === "unhandled_rejection" && String(m.message).includes("boom-reject"))).toBe(true);
+        expect(captured.some((m) => m.level === "error" && m.source === "window_error" && String(m.message).includes("boom-window"))).toBe(true);
+        const longErr = captured.find((m) => m.level === "error" && String(m.message).includes("long-err"));
+        expect(longErr).toBeDefined();
+        expect(String(longErr!.message).length).toBeLessThanOrEqual(1200);
+        expect(captured.every((m) => m.protocolVersion === 1 && typeof m.timestamp === "string")).toBe(true);
+        // Verify WebRTC sandbox remains active alongside console capture
+        const iframe = page.frames().find((f) => f.url().startsWith(desktopServer!.baseUrl));
+        expect(iframe).toBeDefined();
+        expect(await iframe!.evaluate(() => (window as unknown as { __webrtcBlocked: boolean }).__webrtcBlocked)).toBe(true);
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      if (lanServer) await lanServer.close().catch(() => {});
+      if (desktopServer) await desktopServer.close().catch(() => {});
+      if (parentServer) await new Promise<void>((r) => parentServer!.close(() => r()));
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

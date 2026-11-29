@@ -11,7 +11,7 @@ import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 export interface SealedArtifactServer {
   readonly baseUrl: string;
   readonly port: number;
-  readonly mode: "playtest" | "desktop-preview";
+  readonly mode: "playtest" | "desktop-preview" | "lan-preview";
   /** Returns any outbound proxy/CONNECT/upgrade requests rejected by this server. */
   getBlockedEgress(): string[];
   close(): Promise<void>;
@@ -23,8 +23,12 @@ export interface SealedArtifactServerOptions {
    * - `"desktop-preview"`: allows ONLY the entry HTML document to be embedded by the exact
    *   `frameAncestorsOrigin` of the trusted Workbench window while keeping ALL outbound egress
    *   restrictions (`connect-src 'self' data: blob:`, proxy/CONNECT/upgrade 403) 100% locked!
+   * - `"lan-preview"`: binds to LAN (`0.0.0.0` by default) for read-only mobile playtest over local Wi-Fi
+   *   with strict `frame-ancestors 'none'`, zero bridge nonce, zero guard script, and zero proxy/upgrade.
    */
-  mode?: "playtest" | "desktop-preview";
+  mode?: "playtest" | "desktop-preview" | "lan-preview";
+  /** Optional explicit bind host (`127.0.0.1` default for playtest/desktop-preview; `0.0.0.0` default for lan-preview). */
+  bindHost?: "127.0.0.1" | "0.0.0.0";
   /** Exact Workbench origin allowed to frame the entry HTML in `"desktop-preview"` mode (e.g. `pressmake://workbench`). */
   frameAncestorsOrigin?: string;
   /** Per-mount random nonce served strictly on same-origin `/__pm_bridge_nonce` in `desktop-preview` mode only. */
@@ -83,11 +87,13 @@ export async function startSealedArtifactServer(
   const STRICT_OFFLINE_CSP = `${baseCsp}; frame-ancestors 'none'`;
   let entryDocumentCsp = STRICT_OFFLINE_CSP;
   let bridgeMetaBody: Buffer | null = null;
+  let safeDesktopParentOrigin: string | null = null;
   if (mode === "desktop-preview") {
     if (!options?.frameAncestorsOrigin) {
       throw new Error('desktop-preview mode requires an explicit "frameAncestorsOrigin"');
     }
     const safeOrigin = validateExactFrameAncestorsOrigin(options.frameAncestorsOrigin);
+    safeDesktopParentOrigin = safeOrigin;
     entryDocumentCsp = `${baseCsp}; frame-ancestors ${safeOrigin}`;
     if (options.bridgeNonce && options.bridgeNonce.length >= 16) {
       bridgeMetaBody = Buffer.from(
@@ -99,6 +105,10 @@ export async function startSealedArtifactServer(
         "utf8",
       );
     }
+  }
+  const bindHost = options?.bindHost ?? (mode === "lan-preview" ? "0.0.0.0" : "127.0.0.1");
+  if (bindHost !== "127.0.0.1" && bindHost !== "0.0.0.0") {
+    throw new Error(`Unsupported bindHost: ${String(bindHost)}`);
   }
 
   const verified = await verifyBuiltArtifactOnDisk(artifact, signal);
@@ -119,8 +129,9 @@ export async function startSealedArtifactServer(
     });
   }
 
-const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
-  `(() => {
+  const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
+    `(() => {
+  const SAFE_PARENT_ORIGIN = ${JSON.stringify(safeDesktopParentOrigin ?? "")};
   function blocked() { throw new Error("WebRTC is blocked by Press Make offline sandbox"); }
   for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"]) {
     try {
@@ -142,10 +153,118 @@ const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
       });
     }
   } catch {}
+
+  if (!SAFE_PARENT_ORIGIN) return;
+  const MAX_LEN = 1200;
+  const MAX_PER_SEC = 60;
+  let windowStart = 0;
+  let windowCount = 0;
+
+  function truncate(str) {
+    if (typeof str !== "string") return "";
+    return str.length > MAX_LEN ? str.slice(0, MAX_LEN - 1) + "…" : str;
+  }
+
+  function safeSerialize(val) {
+    if (val === null) return "null";
+    if (val === undefined) return "undefined";
+    const t = typeof val;
+    if (t === "string") return val;
+    if (t === "number" || t === "boolean" || t === "bigint") return String(val);
+    if (val instanceof Error) {
+      return val.message ? (val.name ? val.name + ": " + val.message : val.message) : String(val);
+    }
+    try {
+      const seen = new WeakSet();
+      const json = JSON.stringify(val, (_k, v) => {
+        if (typeof v === "bigint") return String(v);
+        if (v && typeof v === "object") {
+          if (seen.has(v)) return "[Circular]";
+          seen.add(v);
+        }
+        return v;
+      });
+      return typeof json === "string" ? json : String(val);
+    } catch {
+      try { return String(val); } catch { return "[Unserializable]"; }
+    }
+  }
+
+  function emitConsole(level, source, message, extra) {
+    try {
+      if (!window.parent || window.parent === window) return;
+      const now = Date.now();
+      if (now - windowStart >= 1000) {
+        windowStart = now;
+        windowCount = 0;
+      }
+      if (windowCount >= MAX_PER_SEC) return;
+      windowCount += 1;
+      const payload = {
+        type: "pm:preview:console",
+        protocolVersion: 1,
+        level,
+        source,
+        message: truncate(String(message || "")),
+        timestamp: new Date(now).toISOString(),
+      };
+      if (extra && typeof extra.stack === "string" && extra.stack) payload.stack = truncate(extra.stack);
+      if (extra && typeof extra.filename === "string" && extra.filename) payload.filename = truncate(extra.filename);
+      if (extra && typeof extra.lineno === "number" && Number.isFinite(extra.lineno)) payload.lineno = extra.lineno;
+      if (extra && typeof extra.colno === "number" && Number.isFinite(extra.colno)) payload.colno = extra.colno;
+      window.parent.postMessage(payload, SAFE_PARENT_ORIGIN);
+    } catch {}
+  }
+
+  for (const level of ["log", "info", "warn", "error"]) {
+    try {
+      const orig = console && typeof console[level] === "function" ? console[level].bind(console) : null;
+      if (!orig) continue;
+      console[level] = function (...args) {
+        try {
+          let stack;
+          const parts = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (!stack && a instanceof Error && typeof a.stack === "string") stack = a.stack;
+            parts.push(safeSerialize(a));
+          }
+          emitConsole(level, "console", parts.join(" "), stack ? { stack } : undefined);
+        } catch {}
+        return orig(...args);
+      };
+    } catch {}
+  }
+
+  try {
+    window.addEventListener("error", (ev) => {
+      try {
+        const err = ev && ev.error;
+        const msg = (ev && ev.message) || (err ? safeSerialize(err) : "Uncaught error");
+        emitConsole("error", "window_error", msg, {
+          stack: err && typeof err.stack === "string" ? err.stack : undefined,
+          filename: ev && typeof ev.filename === "string" ? ev.filename : undefined,
+          lineno: ev && typeof ev.lineno === "number" ? ev.lineno : undefined,
+          colno: ev && typeof ev.colno === "number" ? ev.colno : undefined,
+        });
+      } catch {}
+    });
+  } catch {}
+
+  try {
+    window.addEventListener("unhandledrejection", (ev) => {
+      try {
+        const reason = ev ? ev.reason : undefined;
+        const msg = reason !== undefined ? safeSerialize(reason) : "Unhandled promise rejection";
+        const stack = reason instanceof Error && typeof reason.stack === "string" ? reason.stack : undefined;
+        emitConsole("error", "unhandled_rejection", msg, stack ? { stack } : undefined);
+      } catch {}
+    });
+  } catch {}
 })();
 `,
-  "utf8",
-);
+    "utf8",
+  );
 
 const PREVIEW_PERMISSIONS_POLICY =
   "camera=(), microphone=(), geolocation=(), display-capture=()";
@@ -342,7 +461,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   signal?.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(0, bindHost, () => {
       server.off("error", reject);
       resolve();
     });
@@ -356,7 +475,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   const addr = server.address();
   if (!addr || typeof addr === "string") {
     await close().catch(() => {});
-    throw new Error("Failed to bind ephemeral 127.0.0.1 port");
+    throw new Error(`Failed to bind ephemeral ${bindHost} port`);
   }
 
   return {

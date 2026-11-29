@@ -12,12 +12,14 @@ import {
 import {
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
+  CompactChatSessionRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  GenerateTtsAssetRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
@@ -28,8 +30,10 @@ import {
   ReadWorkspaceFileRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
+  ResetChatSessionRequestSchema,
   STUDIO_ENGINE_CATALOG,
   SetProviderSecretRequestSchema,
+  StartLanPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
   SubmitManualFileEditRequestSchema,
   SubmitPlanTurnRequestSchema,
@@ -42,7 +46,12 @@ import {
   type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
-import { AiSettingsSchema, ByokApiProtocolSchema, ByokPresetIdSchema } from "@pressmake/protocol";
+import {
+  AiSettingsSchema,
+  ByokApiProtocolSchema,
+  ByokPresetIdSchema,
+  DEFAULT_MEDIA_GENERATION_SETTINGS,
+} from "@pressmake/protocol";
 import {
   CaptureStageFrameRequestSchema,
   CreateManagedProjectRequestSchema,
@@ -87,6 +96,13 @@ const ListByokModelsRequestSchema = z
   .strict()
   .optional();
 const ProbeCodexRequestSchema = z
+  .object({
+    binaryPath: z.string().trim().max(1024).optional(),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
+const ProbeClaudeCodeRequestSchema = z
   .object({
     binaryPath: z.string().trim().max(1024).optional(),
     forceRefresh: z.boolean().optional(),
@@ -508,6 +524,16 @@ export function registerDesktopIpc(params: {
     return params.worker.call("stopPreview");
   });
 
+  handle(IPC_CHANNELS.startLanPreview, (_ev, rawReq) => {
+    const req = StartLanPreviewRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("startLanPreview", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.stopLanPreview, () => params.worker.call("stopLanPreview"));
+
+  handle(IPC_CHANNELS.getLanPreviewStatus, () => params.worker.call("getLanPreviewStatus"));
+
   handle(IPC_CHANNELS.submitTuningSave, (_ev, rawReq) => {
     const req = SubmitTuningSaveRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
@@ -549,10 +575,36 @@ export function registerDesktopIpc(params: {
     return params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 900_000);
   });
 
+  handle(IPC_CHANNELS.resetChatSession, async (_ev, rawReq) => {
+    const req = ResetChatSessionRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const projectId = activeProject!.project.projectId;
+    const workspaceDir = activeProject!.workspaceDir;
+    const res = await params.worker.call("resetChatSession", { ...req, projectSessionId });
+    await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch(() => {});
+    return res;
+  });
+
+  handle(IPC_CHANNELS.compactChatSession, async (_ev, rawReq) => {
+    const req = CompactChatSessionRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const projectId = activeProject!.project.projectId;
+    const workspaceDir = activeProject!.workspaceDir;
+    const res = await params.worker.call("compactChatSession", { ...req, projectSessionId });
+    await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch(() => {});
+    return res;
+  });
+
   handle(IPC_CHANNELS.generateAndAdoptAsset, (_ev, rawReq) => {
     const req = GenerateAndAdoptAssetRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("generateAndAdoptAsset", { ...req, projectSessionId }, 300_000);
+  });
+
+  handle(IPC_CHANNELS.generateTtsAsset, (_ev, rawReq) => {
+    const req = GenerateTtsAssetRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("generateTtsAsset", { ...req, projectSessionId }, 300_000);
   });
 
   handle(IPC_CHANNELS.adoptInlineGeneratedImage, (_ev, rawReq) => {
@@ -1082,6 +1134,34 @@ export function registerDesktopIpc(params: {
         }
       : undefined;
     return params.aiRuntime.probeCodex(opts);
+  });
+
+  handle(IPC_CHANNELS.probeClaudeCodeStatus, (_ev, rawReq) => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    const parsed = ProbeClaudeCodeRequestSchema.parse(rawReq);
+    const opts = parsed
+      ? {
+          ...(parsed.binaryPath !== undefined ? { binaryPath: parsed.binaryPath } : {}),
+          ...(parsed.forceRefresh !== undefined ? { forceRefresh: parsed.forceRefresh } : {}),
+        }
+      : undefined;
+    return params.aiRuntime.probeClaudeCode(opts);
+  });
+
+  handle(IPC_CHANNELS.getMediaCapabilities, () => {
+    if (!params.aiRuntime) {
+      return {
+        imageAvailable: false,
+        activeImageProvider: "none" as const,
+        geminiImageReady: false,
+        codexImageReady: false,
+        geminiTtsReady: false,
+        geminiImageModel: DEFAULT_MEDIA_GENERATION_SETTINGS.geminiImageModel,
+        geminiTtsModel: DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsModel,
+        geminiTtsVoice: DEFAULT_MEDIA_GENERATION_SETTINGS.geminiTtsVoice,
+      };
+    }
+    return params.aiRuntime.getMediaCapabilities();
   });
 
   handle(IPC_CHANNELS.pickProjectDirectory, async () => {

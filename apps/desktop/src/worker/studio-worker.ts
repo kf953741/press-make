@@ -11,6 +11,7 @@ import type {
   PlaytestEvidence,
   RuntimeEvent,
   SessionSnapshot,
+  TtsGenerationResult,
 } from "@pressmake/protocol";
 import {
   StudioHost,
@@ -155,6 +156,13 @@ export function attachStudioHost(
         model: string;
         costUsd: number;
       }) => void;
+      reject: (err: Error) => void;
+    }
+  >();
+  const pendingTts = new Map<
+    string,
+    {
+      resolve: (res: TtsGenerationResult) => void;
       reject: (err: Error) => void;
     }
   >();
@@ -322,14 +330,58 @@ export function attachStudioHost(
               ...(turnToken ? { turnToken } : {}),
               params: {
                 prompt: req.prompt,
+                aspectRatio: req.aspectRatio,
+                transparentBackground: req.transparentBackground,
                 idempotencyKey: req.idempotencyKey,
                 ...(req.references.length
-                  ? { referenceImages: req.references.map((r) => ({ dataBase64: r.bytesBase64 })) }
+                  ? {
+                      referenceImages: req.references.map((r) => ({
+                        dataBase64: r.bytesBase64,
+                        mediaType: r.mediaType,
+                      })),
+                    }
                   : {}),
               },
             });
           });
         },
+      },
+    }),
+    ttsProviderFactory: ({ turnToken }) => ({
+      generateTts(req, signal) {
+        if (signal?.aborted) {
+          const err = new Error("TTS generation cancelled");
+          err.name = "AbortError";
+          return Promise.reject(err);
+        }
+        const runId = randomUUID();
+        return new Promise<TtsGenerationResult>((resolve, reject) => {
+          const onAbort = () => post({ type: "cancel_tts_gen", runId });
+          signal?.addEventListener("abort", onAbort, { once: true });
+          pendingTts.set(runId, {
+            resolve: (res) => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve(res);
+            },
+            reject: (err) => {
+              signal?.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          });
+          post({
+            type: "run_tts_gen",
+            runId,
+            ...(turnToken ? { turnToken } : {}),
+            params: {
+              text: req.text,
+              ...(req.voice ? { voice: req.voice } : {}),
+              ...(req.stylePrompt ? { stylePrompt: req.stylePrompt } : {}),
+              ...(req.model ? { model: req.model } : {}),
+              ...(req.speakers?.length ? { speakers: req.speakers } : {}),
+              ...(req.idempotencyKey ? { idempotencyKey: req.idempotencyKey } : {}),
+            },
+          });
+        });
       },
     }),
     ...(engineOptions ? { engineOptions } : {}),
@@ -365,6 +417,13 @@ export function attachStudioHost(
       case "stopPreview":
         await host.stopPreview();
         return { ok: true };
+      case "startLanPreview":
+        return host.startLanPreview(req.params as Parameters<StudioHost["startLanPreview"]>[0]);
+      case "stopLanPreview":
+        await host.stopLanPreview();
+        return { ok: true };
+      case "getLanPreviewStatus":
+        return host.getLanPreviewStatus();
       case "submitTuningSave":
         return host.submitTuningSave(
           req.params as Parameters<StudioHost["submitTuningSave"]>[0],
@@ -390,6 +449,10 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["submitPlanTurn"]>[0],
           { turnToken: req.id },
         );
+      case "resetChatSession":
+        return host.resetChatSession(req.params as Parameters<StudioHost["resetChatSession"]>[0]);
+      case "compactChatSession":
+        return host.compactChatSession(req.params as Parameters<StudioHost["compactChatSession"]>[0]);
       case "playtestCandidateWorkspace": {
         const controller = new AbortController();
         candidatePlaytests.set(req.id, controller);
@@ -405,6 +468,11 @@ export function attachStudioHost(
       case "generateAndAdoptAsset":
         return host.generateAndAdoptAsset(
           req.params as Parameters<StudioHost["generateAndAdoptAsset"]>[0],
+          { turnToken: req.id },
+        );
+      case "generateTtsAsset":
+        return host.generateTtsAsset(
+          req.params as Parameters<StudioHost["generateTtsAsset"]>[0],
           { turnToken: req.id },
         );
       case "adoptInlineGeneratedImage":
@@ -542,6 +610,35 @@ export function attachStudioHost(
       const p = pendingImages.get(msg.runId);
       if (p) {
         pendingImages.delete(msg.runId);
+        const err = new Error(msg.message);
+        err.name = msg.name || "Error";
+        p.reject(err);
+      }
+      return;
+    }
+
+    if (msg.type === "tts_gen_result") {
+      const p = pendingTts.get(msg.runId);
+      if (p) {
+        pendingTts.delete(msg.runId);
+        p.resolve({
+          bytesBase64: msg.bytesBase64,
+          mediaType: msg.mediaType,
+          sampleRate: msg.sampleRate,
+          durationSec: msg.durationSec,
+          provider: msg.provider,
+          model: msg.model,
+          voice: msg.voice,
+          costUsd: msg.costUsd,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "tts_gen_error") {
+      const p = pendingTts.get(msg.runId);
+      if (p) {
+        pendingTts.delete(msg.runId);
         const err = new Error(msg.message);
         err.name = msg.name || "Error";
         p.reject(err);

@@ -37,6 +37,7 @@ import {
   generateCandidateAsset,
   probeImageBytes,
   pruneOrphanedExternalStaging,
+  readPlaytestFailedFrames,
   readPlaytestScreenshotDataUrls,
   resolveWorkspacePath,
   type PlaytestExecutor,
@@ -3022,6 +3023,455 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       expect(receivedFeedbacks[1]?.screenshotDataUrls?.[0]?.startsWith("data:image/png;base64,")).toBe(true);
       expect(receivedFeedbacks[1]?.seed).toBe(profile.defaultSeed);
       expect(receivedFeedbacks[1]?.startSceneId).toBe(profile.defaultSceneId);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("M5: readPlaytestFailedFrames prioritizes desktop and mobile frames (up to 4) and enforces sandbox bounds", async () => {
+    const root = await makeTempDir();
+    try {
+      const current = path.join(root, "evidence", "attempt-m5");
+      const sibling = path.join(root, "evidence", "other");
+      await mkdir(path.join(current, "frames"), { recursive: true });
+      await mkdir(sibling, { recursive: true });
+
+      const desktop1 = makeRealValidPng(16, 16);
+      const desktop2 = makeRealValidPng(14, 14);
+      const desktop3 = makeRealValidPng(12, 12);
+      const mobile1 = makeRealValidPng(8, 16);
+      const extra = makeRealValidPng(10, 10);
+
+      await writeFile(path.join(sibling, "escape.png"), desktop1);
+      await symlink(sibling, path.join(current, "sym"), process.platform === "win32" ? "junction" : "dir");
+      await writeFile(path.join(current, "frames", "desktop-1.png"), desktop1);
+      await writeFile(path.join(current, "frames", "desktop-2.png"), desktop2);
+      await writeFile(path.join(current, "frames", "desktop-3.png"), desktop3);
+      await writeFile(path.join(current, "frames", "mobile-1.png"), mobile1);
+      await writeFile(path.join(current, "frames", "extra.png"), extra);
+
+      const evidence = makeEvidence("b".repeat(64), false);
+      evidence.assertions = [
+        {
+          id: "a1", viewportId: "desktop", name: "Desktop Fail 1", mandatory: true, passed: false,
+          screenshotPath: "frames/desktop-1.png", message: "player did not move",
+        },
+        {
+          id: "a2", viewportId: "desktop", name: "Desktop Fail 2", mandatory: true, passed: false,
+          screenshotPath: "frames/desktop-2.png",
+        },
+        {
+          id: "a3", viewportId: "desktop", name: "Desktop Fail 3", mandatory: true, passed: false,
+          screenshotPath: "frames/desktop-3.png",
+        },
+        {
+          id: "m1", viewportId: "mobile", name: "Mobile Pass", mandatory: true, passed: true,
+          screenshotPath: "evidence/attempt-m5/frames/mobile-1.png",
+        },
+      ];
+      evidence.contactSheetPaths = [
+        "sym/escape.png",
+        "frames/desktop-1.png",
+        "frames/desktop-2.png",
+        "frames/desktop-3.png",
+        "evidence/attempt-m5/frames/mobile-1.png",
+        "frames/extra.png",
+      ];
+
+      const frames = await readPlaytestFailedFrames(evidence, current, root);
+      expect(frames).toHaveLength(4);
+      expect(frames.some((f) => f.viewportId === "desktop")).toBe(true);
+      expect(frames.some((f) => f.viewportId === "mobile")).toBe(true);
+      expect(frames[0]).toMatchObject({ name: "desktop-1.png", viewportId: "desktop" });
+      expect(frames[1]).toMatchObject({ name: "mobile-1.png", viewportId: "mobile" });
+      expect(frames.every((f) => f.dataUrl.startsWith("data:image/png;base64,"))).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("M5: produces failedDiagnosis on validation/build/playtest failure and resumes directly from CAS candidate snapshot without committing drafts", async () => {
+    const root = await makeTempDir();
+    try {
+      const projDir = path.join(root, "proj-m5-resume");
+      await mkdir(path.join(projDir, "src"), { recursive: true });
+      await writeFile(path.join(projDir, "src", "main.ts"), "export const v = 'baseline';\n", "utf8");
+      await writeFile(
+        path.join(projDir, "design-constraints.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          gameTitle: "Resume Test",
+          engineId: "phaser-2d",
+          coreFantasy: "Test",
+          coreLoop: "Loop",
+          keyChoices: ["Move"],
+          lockedRules: [
+            { id: "rule-lock", statement: "Keep core jump", lockedAtRevision: 1, category: "rule" },
+          ],
+          visualDirection: { palette: ["#111", "#eee"], camera: "fixed", readabilityHierarchy: ["player"], uiSafeZones: "16px" },
+          audioDirection: { mood: "calm", eventCues: [] },
+        }, null, 2),
+        "utf8",
+      );
+
+      const ledger = new LocalLedger(path.join(projDir, ".pressmake", "ledger.sqlite"));
+      const store = new LocalCasStore(path.join(projDir, ".pressmake", "cas"));
+      await store.init();
+
+      const meta: ProjectMeta = {
+        projectId: "proj-m5-resume",
+        name: "Resume Test",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: new Date().toISOString(),
+      };
+      ledger.createProject(meta);
+
+      const profile: PlaytestProfile = {
+        engineId: "phaser-2d",
+        viewports: [
+          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+        ],
+        bootTimeoutMs: 5000,
+        requiresWebGL: false,
+        requiresPressMakeHook: true,
+        allowSmokePromotion: false,
+        mandatoryAssertions: ["boot_no_errors", "real_input_moves_player"],
+        defaultSeed: 7,
+        defaultSceneId: "main",
+      };
+
+      let validateMode: "ok" | "fail" = "ok";
+      let buildMode: "ok" | "fail" = "ok";
+      const engine: EngineAdapter = {
+        id: "phaser-2d",
+        displayName: "Phaser 2D",
+        async scaffold() {},
+        async validate() {
+          if (validateMode === "fail") {
+            return {
+              ok: false,
+              issues: [{ severity: "error", code: "SYNTAX_ERR", message: "Broken config syntax" }],
+              durationMs: 1,
+            };
+          }
+          return { ok: true, issues: [], durationMs: 1 };
+        },
+        async build(workDir, outDir) {
+          if (buildMode === "fail") {
+            throw new Error("esbuild failed: unexpected token");
+          }
+          await mkdir(outDir, { recursive: true });
+          const srcText = await readFile(path.join(workDir, "src", "main.ts"), "utf8");
+          const html = Buffer.from(`<!doctype html><html><body>${srcText}</body></html>`, "utf8");
+          await writeFile(path.join(outDir, "index.html"), html);
+          const hashed = normalizeAndHashManifest({
+            schemaVersion: 1,
+            engineId: "phaser-2d",
+            entry: "index.html",
+            servingProfile: "standard-static",
+            files: [{ path: "index.html", bytes: html.byteLength, sha256Hex: sha256Hex(html), contentType: "text/html; charset=utf-8" }],
+            totalBytes: html.byteLength,
+          });
+          return {
+            manifest: hashed.canonicalManifest,
+            artifactDigestHex: hashed.artifactDigestHex,
+            artifactDigestLabel: hashed.artifactDigestLabel,
+            outDir,
+            durationMs: 4,
+            warnings: [],
+          };
+        },
+        playtestProfile: () => profile,
+        skillsDir: () => root,
+      };
+
+      let playtestShouldPass = true;
+      const playtest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          await mkdir(path.join(params.evidenceOutputDir, "frames"), { recursive: true });
+          await writeFile(path.join(params.evidenceOutputDir, "frames", "desktop.png"), makeRealValidPng(16, 16));
+          await writeFile(path.join(params.evidenceOutputDir, "frames", "mobile.png"), makeRealValidPng(8, 16));
+          const ev = makeEvidence(params.artifact.artifactDigestHex, playtestShouldPass);
+          ev.seed = params.seed;
+          ev.startSceneId = params.startSceneId;
+          ev.environments = [
+            {
+              browserName: "chromium",
+              browserVersion: "136",
+              gpuBackend: "angle-metal",
+              renderMode: "hardware",
+              webgl2Available: true,
+              viewportId: "desktop",
+              viewportWidth: 1280,
+              viewportHeight: 720,
+            },
+            {
+              browserName: "chromium",
+              browserVersion: "136",
+              gpuBackend: "angle-metal",
+              renderMode: "hardware",
+              webgl2Available: true,
+              viewportId: "mobile",
+              viewportWidth: 390,
+              viewportHeight: 844,
+            },
+          ];
+          ev.contactSheetPaths = ["frames/desktop.png", "frames/mobile.png"];
+          ev.assertions = [
+            {
+              id: "boot_no_errors", viewportId: "desktop", name: "Boot", mandatory: true, passed: true,
+              screenshotPath: "frames/desktop.png",
+            },
+            {
+              id: "real_input_moves_player", viewportId: "desktop", name: "Move", mandatory: true, passed: playtestShouldPass,
+              screenshotPath: "frames/desktop.png",
+              ...(playtestShouldPass ? {} : { message: "playerX unchanged" }),
+            },
+            {
+              id: "boot_no_errors", viewportId: "mobile", name: "Boot Mobile", mandatory: true, passed: true,
+              screenshotPath: "frames/mobile.png",
+            },
+            {
+              id: "real_input_moves_player", viewportId: "mobile", name: "Move Mobile", mandatory: true, passed: playtestShouldPass,
+              screenshotPath: "frames/mobile.png",
+              ...(playtestShouldPass ? {} : { message: "touch controls unbound" }),
+            },
+          ];
+          return ev;
+        },
+      };
+
+      const seenRequests: CodingRunRequest[] = [];
+      let seenWorkspaceContent = "";
+      let onRunWorkspace: ((dir: string) => Promise<void>) | null = null;
+      const session: CodingSession = {
+        adapterKind: "mock",
+        async run(req) {
+          seenRequests.push(req);
+          seenWorkspaceContent = await readFile(path.join(req.workspaceDir, "src", "main.ts"), "utf8");
+          if (onRunWorkspace) await onRunWorkspace(req.workspaceDir);
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "Updated game",
+            inputTokens: 10,
+            outputTokens: 10,
+            costUsd: 0.001,
+            provider: "mock",
+            modelId: "mock-v1",
+            snapshot: {
+              formatVersion: 1,
+              adapterKind: "mock",
+              provider: "mock",
+              modelId: "mock-v1",
+              headerJson: "{}",
+              entriesJson: "[]",
+              activeLeafId: null,
+              savedAt: new Date().toISOString(),
+            },
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return {
+            formatVersion: 1,
+            adapterKind: "mock",
+            provider: "mock",
+            modelId: "mock-v1",
+            headerJson: "{}",
+            entriesJson: "[]",
+            activeLeafId: null,
+            savedAt: new Date().toISOString(),
+          };
+        },
+        async restore() {},
+      };
+
+      const orch = new TurnOrchestrator({
+        project: meta,
+        workspaceDir: projDir,
+        ledger,
+        store,
+        engine,
+        playtest,
+        session,
+      });
+
+      try {
+        // Bootstrap v1 cleanly
+        const v1 = await orch.execute({
+          commandId: "m5-v1",
+          projectId: meta.projectId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: 1,
+          kind: "create",
+          prompt: "Bootstrap v1",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        });
+        expect(v1.committed).toBe(true);
+
+        // 1. Validation failure attaches failedDiagnosis with candidateSourceRev and never commits
+        validateMode = "fail";
+        const valFail = await orch.execute({
+          commandId: "m5-val-fail",
+          projectId: meta.projectId,
+          expectedRevision: 1,
+          expectedCasVersion: ledger.getProject(meta.projectId)!.pointers.casVersion,
+          workerEpoch: 1,
+          kind: "edit",
+          prompt: "Trigger validation fail",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        });
+        expect(valFail.committed).toBe(false);
+        expect(valFail.failedDiagnosis?.stage).toBe("validation");
+        expect(valFail.failedDiagnosis?.candidateSourceRev).toMatch(/^[0-9a-f]{64}$/);
+        expect(ledger.getProject(meta.projectId)!.pointers.previewRev).toBe(1);
+        validateMode = "ok";
+
+        // 2. Build failure attaches failedDiagnosis with candidateSourceRev and never commits
+        buildMode = "fail";
+        const buildFail = await orch.execute({
+          commandId: "m5-build-fail",
+          projectId: meta.projectId,
+          expectedRevision: 1,
+          expectedCasVersion: ledger.getProject(meta.projectId)!.pointers.casVersion,
+          workerEpoch: 1,
+          kind: "edit",
+          prompt: "Trigger build fail",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        });
+        expect(buildFail.committed).toBe(false);
+        expect(buildFail.failedDiagnosis?.stage).toBe("build");
+        expect(buildFail.failedDiagnosis?.candidateSourceRev).toMatch(/^[0-9a-f]{64}$/);
+        expect(ledger.getProject(meta.projectId)!.pointers.previewRev).toBe(1);
+        buildMode = "ok";
+
+        // 3. Playtest failure writes candidate code (NEVER committed to workspace/ledger) and returns desktop+mobile frames + candidateSourceRev
+        playtestShouldPass = false;
+        onRunWorkspace = async (dir) => {
+          await writeFile(path.join(dir, "src", "main.ts"), "export const v = 'candidate-with-bug';\n", "utf8");
+        };
+        const ptFail = await orch.execute({
+          commandId: "m5-pt-fail",
+          projectId: meta.projectId,
+          expectedRevision: 1,
+          expectedCasVersion: ledger.getProject(meta.projectId)!.pointers.casVersion,
+          workerEpoch: 1,
+          kind: "edit",
+          prompt: "Add boss fight",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        });
+        expect(ptFail.committed).toBe(false);
+        expect(ptFail.errorCode).toBe("PLAYTEST_REJECTED");
+        expect(ptFail.failedDiagnosis?.stage).toBe("playtest");
+        expect(ptFail.failedDiagnosis?.candidateSourceRev).toMatch(/^[0-9a-f]{64}$/);
+        expect(ptFail.failedDiagnosis?.candidateDigestHex).toMatch(/^[0-9a-f]{64}$/);
+        expect(ptFail.failedDiagnosis?.frames.some((f) => f.viewportId === "desktop")).toBe(true);
+        expect(ptFail.failedDiagnosis?.frames.some((f) => f.viewportId === "mobile")).toBe(true);
+        // Live workspace MUST still contain v1 baseline!
+        expect(await readFile(path.join(projDir, "src", "main.ts"), "utf8")).toBe("export const v = 'baseline';\n");
+        expect(ledger.getProject(meta.projectId)!.pointers.previewRev).toBe(1);
+
+        // 4. Missing/pruned resumeFromCandidateSourceRev throws a clear error
+        const missingResume = await orch.execute(
+          {
+            commandId: "m5-missing-resume",
+            projectId: meta.projectId,
+            expectedRevision: 1,
+            expectedCasVersion: ledger.getProject(meta.projectId)!.pointers.casVersion,
+            workerEpoch: 1,
+            kind: "edit",
+            prompt: "Resume missing",
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+          undefined,
+          { resumeFromCandidateSourceRev: "f".repeat(64) },
+        );
+        expect(missingResume.committed).toBe(false);
+        expect(missingResume.errorMessage).toMatch(/missing or pruned/i);
+
+        // 5. Targeted resume from failed candidate CAS snapshot materializes candidate files & forwards attachments + repairFeedback
+        const candidateRev = ptFail.failedDiagnosis!.candidateSourceRev!;
+        playtestShouldPass = true;
+        onRunWorkspace = async (dir) => {
+          const prev = await readFile(path.join(dir, "src", "main.ts"), "utf8");
+          await writeFile(path.join(dir, "src", "main.ts"), prev.replace("candidate-with-bug", "candidate-repaired"), "utf8");
+        };
+        const pngDataUrl = `data:image/png;base64,${makeRealValidPng(4, 4).toString("base64")}`;
+        const resumed = await orch.execute(
+          {
+            commandId: "m5-resumed-fix",
+            projectId: meta.projectId,
+            expectedRevision: 1,
+            expectedCasVersion: ledger.getProject(meta.projectId)!.pointers.casVersion,
+            workerEpoch: 1,
+            kind: "edit",
+            prompt: "Repair mobile controls on top of failed candidate",
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+          undefined,
+          {
+            resumeFromCandidateSourceRev: candidateRev,
+            resumeFailureContext: {
+              stage: "playtest",
+              summary: ptFail.failedDiagnosis!.summaryZh,
+              details: ptFail.failedDiagnosis!.itemsZh,
+              screenshotDataUrls: ptFail.failedDiagnosis!.frames.map((f) => f.dataUrl),
+            },
+            userAttachments: [
+              { id: "att-1", name: "ref.png", mediaType: "image/png", dataUrl: pngDataUrl },
+            ],
+          },
+        );
+        expect(resumed.committed, resumed.errorMessage).toBe(true);
+        expect(resumed.revision?.revision).toBe(2);
+        // Workspace materialized from failed candidate (NOT v1 baseline!)
+        expect(seenWorkspaceContent).toBe("export const v = 'candidate-with-bug';\n");
+        expect(await readFile(path.join(projDir, "src", "main.ts"), "utf8")).toBe("export const v = 'candidate-repaired';\n");
+        const lastReq = seenRequests.at(-1)!;
+        expect(lastReq.resumeFromCandidateSourceRev).toBe(candidateRev);
+        expect(lastReq.userAttachments).toHaveLength(1);
+        expect(lastReq.repairFeedback?.stage).toBe("playtest");
+        expect(lastReq.repairFeedback?.screenshotDataUrls?.length).toBeGreaterThanOrEqual(2);
+
+        // 6. LocalLedger.updateSessionSnapshot works for both revision=0 and revision>0 without touching casVersion
+        const casBefore = ledger.getProject(meta.projectId)!.pointers.casVersion;
+        const customSnap: SessionSnapshot = {
+          formatVersion: 1,
+          adapterKind: "codex-cli",
+          provider: "codex-cli",
+          modelId: "gpt-5.4",
+          restoreCapability: "transcript-only",
+          cliSessionId: null,
+          payloadJson: JSON.stringify({ summary: "compacted" }),
+          activeLeafId: null,
+          savedAt: new Date().toISOString(),
+        };
+        ledger.updateSessionSnapshot(meta.projectId, 0, customSnap);
+        expect(ledger.getProjectSyncState(meta.projectId)?.baselineSessionSnapshot?.adapterKind).toBe("codex-cli");
+        ledger.updateSessionSnapshot(meta.projectId, 2, customSnap);
+        const updatedRev2Snap = ledger.getSessionSnapshot(meta.projectId, 2);
+        expect(updatedRev2Snap?.adapterKind).toBe("codex-cli");
+        expect(ledger.getProject(meta.projectId)!.pointers.casVersion).toBe(casBefore);
+        // Nonexistent project with revision=0 is a safe no-op
+        expect(() => ledger.updateSessionSnapshot("missing-project", 0, customSnap)).not.toThrow();
+      } finally {
+        ledger.close();
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -49,6 +49,10 @@ export class StudioWorkerBridge {
     string,
     { ac: AbortController; turnToken?: string }
   >();
+  private readonly activeTtsRuns = new Map<
+    string,
+    { ac: AbortController; turnToken?: string }
+  >();
   private readonly eventListeners = new Set<(ev: SequencedStudioEvent) => void>();
 
   constructor(
@@ -127,6 +131,8 @@ export class StudioWorkerBridge {
         this.activeAgentRuns.clear();
         for (const [, entry] of this.activeImageRuns) entry.ac.abort();
         this.activeImageRuns.clear();
+        for (const [, entry] of this.activeTtsRuns) entry.ac.abort();
+        this.activeTtsRuns.clear();
         this.child = null;
         this.port = null;
         reject(exitErr);
@@ -276,7 +282,22 @@ export class StudioWorkerBridge {
             ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
           });
           void this.opts.aiRuntime
-            .generateImage(msg.params, ac.signal)
+            .generateImage(
+              {
+                prompt: msg.params.prompt,
+                ...(msg.params.aspectRatio !== undefined ? { aspectRatio: msg.params.aspectRatio } : {}),
+                ...(msg.params.transparentBackground !== undefined
+                  ? { transparentBackground: msg.params.transparentBackground }
+                  : {}),
+                ...(msg.params.referenceImages !== undefined
+                  ? { referenceImages: msg.params.referenceImages }
+                  : {}),
+                ...(msg.params.idempotencyKey !== undefined
+                  ? { idempotencyKey: msg.params.idempotencyKey }
+                  : {}),
+              },
+              ac.signal,
+            )
             .then((res) => {
               this.activeImageRuns.delete(msg.runId);
               this.safePost({
@@ -302,6 +323,52 @@ export class StudioWorkerBridge {
 
         if (msg.type === "cancel_image_gen") {
           this.activeImageRuns.get(msg.runId)?.ac.abort();
+          return;
+        }
+
+        if (msg.type === "run_tts_gen") {
+          if (!this.opts.aiRuntime) {
+            this.safePost({
+              type: "tts_gen_error",
+              runId: msg.runId,
+              ok: false,
+              name: "Error",
+              message: "Main TTS generator is not configured",
+            });
+            return;
+          }
+          const ac = new AbortController();
+          this.activeTtsRuns.set(msg.runId, {
+            ac,
+            ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
+          });
+          void this.opts.aiRuntime
+            .generateTts(msg.params, ac.signal)
+            .then((res) => {
+              this.activeTtsRuns.delete(msg.runId);
+              this.safePost({
+                type: "tts_gen_result",
+                runId: msg.runId,
+                ok: true,
+                ...res,
+              });
+            })
+            .catch((err) => {
+              this.activeTtsRuns.delete(msg.runId);
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({
+                type: "tts_gen_error",
+                runId: msg.runId,
+                ok: false,
+                name: e.name,
+                message: e.message,
+              });
+            });
+          return;
+        }
+
+        if (msg.type === "cancel_tts_gen") {
+          this.activeTtsRuns.get(msg.runId)?.ac.abort();
         }
       });
 
@@ -354,6 +421,7 @@ export class StudioWorkerBridge {
       "submitManualFileEdit",
       "submitPlanTurn",
       "generateAndAdoptAsset",
+      "generateTtsAsset",
       "adoptInlineGeneratedImage",
       "updateLockedRules",
     ]);
@@ -382,7 +450,7 @@ export class StudioWorkerBridge {
         // On turn RPC timeout, abort playtests/agents/images scoped to the EXACT unified `effectiveTurnToken`!
         if (isTurnMethod && effectiveTurnToken) {
           this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
-          for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns]) {
+          for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns, this.activeTtsRuns]) {
             for (const [, entry] of map) {
               if (entry.turnToken === effectiveTurnToken) {
                 entry.ac.abort();
@@ -435,6 +503,8 @@ export class StudioWorkerBridge {
     this.activeAgentRuns.clear();
     for (const [, entry] of this.activeImageRuns) entry.ac.abort();
     this.activeImageRuns.clear();
+    for (const [, entry] of this.activeTtsRuns) entry.ac.abort();
+    this.activeTtsRuns.clear();
     await this.opts.aiRuntime?.disposeAll().catch(() => {});
     if (this.port && this.child) {
       await this.call("closeProject", undefined, 5000).catch(() => {});
