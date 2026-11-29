@@ -17,6 +17,8 @@ import {
   getCodeLanguageLabel,
 } from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
+import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
+import { SFX_STUDIO_PRESETS } from "./workshop-helpers.js";
 import {
   BUILTIN_PROVIDER_IDS,
   CUSTOM_SPEECH_VOICE_SENTINEL,
@@ -1253,5 +1255,50 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "local-gemini-mirror:gemini-3.1-flash-tts-preview",
       "local-openai-mirror:tts-1",
     ]);
+  });
+
+  it("M7: computes crisp sprite frame rects, guesses sheet grids, and exposes all 10 procedural audio presets", () => {
+    const f0 = computeSpriteFrameRect({ imageWidth: 128, imageHeight: 64, cols: 4, rows: 2, frameIndex: 0 });
+    expect(f0).toEqual({ index: 0, totalFrames: 8, col: 0, row: 0, sx: 0, sy: 0, sw: 32, sh: 32 });
+    const f5 = computeSpriteFrameRect({ imageWidth: 128, imageHeight: 64, cols: 4, rows: 2, frameIndex: 5 });
+    expect(f5).toEqual({ index: 5, totalFrames: 8, col: 1, row: 1, sx: 32, sy: 32, sw: 32, sh: 32 });
+    // Negative and out-of-range indices wrap cleanly
+    const fWrap = computeSpriteFrameRect({ imageWidth: 128, imageHeight: 64, cols: 4, rows: 2, frameIndex: -1 });
+    expect(fWrap?.index).toBe(7);
+
+    expect(guessSpriteSheetGrid(256, 64)).toEqual({ cols: 4, rows: 1 });
+    expect(guessSpriteSheetGrid(256, 256)).toEqual({ cols: 4, rows: 4 });
+    expect(guessSpriteSheetGrid(64, 64)).toEqual({ cols: 1, rows: 1 });
+
+    expect(SFX_STUDIO_PRESETS).toHaveLength(10);
+    expect(new Set(SFX_STUDIO_PRESETS.map((p) => p.id)).size).toBe(10);
+    expect(SFX_STUDIO_PRESETS.some((p) => p.id === "bgm_chiptune" && p.isBgm)).toBe(true);
+  });
+
+  it("M7: refuses uneven sprite grids and draws the exact cells when corrected", () => {
+    expect(computeSpriteFrameRect({ imageWidth: 10, imageHeight: 6, cols: 3, rows: 2, frameIndex: 0 })).toBeNull();
+    expect(computeSpriteFrameRect({ imageWidth: 10, imageHeight: 7, cols: 2, rows: 2, frameIndex: 0 })).toBeNull();
+    expect(guessSpriteSheetGrid(52, 10)).toEqual({ cols: 1, rows: 1 });
+
+    const ctx = { imageSmoothingEnabled: true, clearRect: vi.fn(), drawImage: vi.fn() };
+    const canvas = { width: 0, height: 0, getContext: () => ctx } as unknown as HTMLCanvasElement;
+    const image = { naturalWidth: 10, naturalHeight: 6 } as HTMLImageElement;
+    const invalid = vi.fn();
+    const drawn = vi.fn();
+    const player = new SpriteSheetPlayer(canvas, { onInvalidGrid: invalid, onFrameRendered: drawn });
+    player.setImage(image, false);
+    ctx.drawImage.mockClear();
+    player.setGrid(3, 2);
+    player.play();
+    expect(player.isPlaying()).toBe(false);
+    expect(invalid).toHaveBeenCalledWith({ imageWidth: 10, imageHeight: 6, cols: 3, rows: 2 });
+    expect(ctx.drawImage).not.toHaveBeenCalled();
+    player.setGrid(2, 3);
+    player.step(-1);
+    expect(drawn).toHaveBeenLastCalledWith({
+      index: 5, totalFrames: 6, col: 1, row: 2, sx: 5, sy: 4, sw: 5, sh: 2,
+    });
+    expect(ctx.imageSmoothingEnabled).toBe(false);
+    player.dispose();
   });
 });

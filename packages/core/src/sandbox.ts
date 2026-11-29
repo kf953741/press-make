@@ -422,7 +422,7 @@ export async function ensureParentDirsNoSymlink(
 export interface RestrictedWorkspaceOps {
   readBytes(relPath: string, options?: { maxFileBytes: number; signal?: AbortSignal }): Promise<Buffer>;
   writeBytes(relPath: string, bytes: Uint8Array, options?: { maxFileBytes: number }): Promise<{ bytes: number }>;
-  statFile(relPath: string): Promise<{ bytes: number }>;
+  statFile(relPath: string): Promise<{ bytes: number; identity: string }>;
   readText(relPath: string): Promise<string>;
   writeText(relPath: string, content: string): Promise<{ bytes: number }>;
   editText(
@@ -431,7 +431,8 @@ export interface RestrictedWorkspaceOps {
     replacement: string,
     opts?: { replaceAll?: boolean },
   ): Promise<{ occurrences: number }>;
-  updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T): Promise<T>;
+  /** Return undefined to leave the file untouched. The transform runs under the file lock. */
+  updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T | Promise<T>): Promise<T>;
   deleteFile(relPath: string): Promise<void>;
   listFiles(subDir?: string): Promise<string[]>;
 }
@@ -529,9 +530,9 @@ export function createRestrictedWorkspaceOps(
     },
 
     async statFile(relPath) {
-      const st = await lstat(await resolveWorkspacePath(workspaceRoot, relPath));
+      const st = await lstat(await resolveWorkspacePath(workspaceRoot, relPath), { bigint: true });
       if (!st.isFile()) throw new SandboxViolationError(`Expected regular file: ${relPath}`);
-      return { bytes: st.size };
+      return { bytes: Number(st.size), identity: `${st.dev}:${st.ino}` };
     },
 
     async readText(relPath: string): Promise<string> {
@@ -573,12 +574,13 @@ export function createRestrictedWorkspaceOps(
       });
     },
 
-    async updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T): Promise<T> {
+    async updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T | Promise<T>): Promise<T> {
       const key = await lockKeyFor(relPath);
       return withFileLock(key, async () => {
         const raw = (await readBytesUnlocked(relPath)).toString("utf8");
         const parsed: unknown = JSON.parse(raw);
-        const updated = transform(parsed);
+        const updated = await transform(parsed);
+        if (updated === undefined) return updated;
         const serialized = `${JSON.stringify(updated, null, 2)}\n`;
         await writeBytesUnlocked(relPath, Buffer.from(serialized, "utf8"));
         return updated;

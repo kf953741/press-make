@@ -5,6 +5,7 @@ import { inspectGlbInWorkspace, type RestrictedWorkspaceOps } from "@pressmake/c
 import {
   ExecutionPlanProposalSchema,
   GameConfigSchema,
+  MAX_PIXEL_ART_TARGET_DIMENSION,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
@@ -17,6 +18,7 @@ import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import {
   AUDIO_PRESETS,
+  checkPixelArtInWorkspace,
   downscalePngDataUrlForAi,
   generateProceduralWavAudio,
   processImageInWorkspace,
@@ -120,6 +122,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "get_stage_context",
   "pressmake_get_stage_context",
   "pressmake_library_search",
+  "pressmake_check_pixel_art",
   "pressmake_inspect_glb",
   "pressmake_blender_status",
   "godot_status",
@@ -167,6 +170,24 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           query: { type: "string", description: "Optional substring filter" },
           kind: { type: "string", enum: ["all", "image", "audio", "model3d"] },
         },
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_check_pixel_art",
+      description:
+        "Read-only quality inspection on a workspace PNG pixel-art sprite: detects logical grid resolution, integer upscale factor, semi-transparent fringe pixels, palette count, isolated noise pixels, outline coverage, and feet baseline row.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Workspace-relative path to the PNG sprite" },
+          expectedWidth: { type: "number", description: "Optional expected logical width in pixels" },
+          expectedHeight: { type: "number", description: "Optional expected logical height in pixels" },
+          maxColors: { type: "number", description: "Optional maximum allowed color count" },
+          outlineHex: { type: "string", description: "Optional expected 6-digit hex outline color (e.g. #14141c)" },
+          baselineRow: { type: "number", description: "Optional expected feet baseline row index" },
+        },
+        required: ["path"],
       },
     },
     {
@@ -313,11 +334,11 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
       type: "function",
       name: "pressmake_image_process",
       description:
-        "Process candidate PNG sprites/textures: bg_remove (alpha matting), trim, crop, resize, or grid_split (slice sprite sheet into frames).",
+        "Process candidate PNG sprites/textures: bg_remove (alpha matting), trim, crop, resize, grid_split (slice sprite sheet into frames), or fix_pixel_art (auto-detect/snap uneven AI pixel grids, binarize alpha, merge near-color diffusion noise).",
       inputSchema: {
         type: "object",
         properties: {
-          op: { type: "string", enum: ["bg_remove", "trim", "crop", "resize", "grid_split"] },
+          op: { type: "string", enum: ["bg_remove", "trim", "crop", "resize", "grid_split", "fix_pixel_art"] },
           inputPath: { type: "string" },
           outputPath: { type: "string" },
           outputDir: { type: "string" },
@@ -334,6 +355,10 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           cols: { type: "number" },
           rows: { type: "number" },
           skipEmpty: { type: "boolean" },
+          targetWidth: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
+          targetHeight: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
+          mergeDistance: { type: "number" },
+          preserveScale: { type: "boolean" },
         },
         required: ["op", "inputPath"],
       },
@@ -583,8 +608,27 @@ export async function executeUnifiedHostTool(
       };
     }
 
+    if (toolName === "pressmake_check_pixel_art") {
+      const relPath = String(rawArgs.path ?? "").trim();
+      if (!relPath) throw new Error("path is required");
+      const report = await checkPixelArtInWorkspace(ctx.ops, relPath, {
+        ...(typeof rawArgs.expectedWidth === "number" ? { width: rawArgs.expectedWidth } : {}),
+        ...(typeof rawArgs.expectedHeight === "number" ? { height: rawArgs.expectedHeight } : {}),
+        ...(typeof rawArgs.maxColors === "number" ? { maxColors: rawArgs.maxColors } : {}),
+        ...(typeof rawArgs.outlineHex === "string" && rawArgs.outlineHex.trim()
+          ? { outlineHex: rawArgs.outlineHex.trim() }
+          : {}),
+        ...(typeof rawArgs.baselineRow === "number" ? { baselineRow: rawArgs.baselineRow } : {}),
+      });
+      return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
+    }
+
     if (toolName === "pressmake_image_process") {
-      const res = await processImageInWorkspace(ctx.ops, rawArgs as unknown as Parameters<typeof processImageInWorkspace>[1]);
+      const res = await processImageInWorkspace(
+        ctx.ops,
+        rawArgs as unknown as Parameters<typeof processImageInWorkspace>[1],
+        ctx.signal,
+      );
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
@@ -697,7 +741,7 @@ export async function executeUnifiedHostTool(
           op: "bg_remove",
           inputPath: safeOutputPath,
           outputPath: safeOutputPath,
-        });
+        }, ctx.signal);
         finalBuf = await ctx.ops.readBytes(safeOutputPath, { maxFileBytes: 16 * 1024 * 1024 });
       }
 

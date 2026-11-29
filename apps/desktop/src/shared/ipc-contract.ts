@@ -66,6 +66,9 @@ export const IPC_CHANNELS = {
   getChatHistory: "pressmake:getChatHistory",
   generateAndAdoptAsset: "pressmake:generateAndAdoptAsset",
   generateTtsAsset: "pressmake:generateTtsAsset",
+  processWorkspaceImage: "pressmake:processWorkspaceImage",
+  checkWorkspacePixelArt: "pressmake:checkWorkspacePixelArt",
+  synthesizeProceduralAudio: "pressmake:synthesizeProceduralAudio",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
   updateLockedRules: "pressmake:updateLockedRules",
   cancelActiveTurn: "pressmake:cancelActiveTurn",
@@ -260,6 +263,9 @@ export interface MainToWorkerRpcRequest {
     | "playtestCandidateWorkspace"
     | "generateAndAdoptAsset"
     | "generateTtsAsset"
+    | "processWorkspaceImage"
+    | "checkWorkspacePixelArt"
+    | "synthesizeProceduralAudio"
     | "adoptInlineGeneratedImage"
     | "updateLockedRules"
     | "cancelActiveTurn"

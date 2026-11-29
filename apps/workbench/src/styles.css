@@ -5031,3 +5031,221 @@ body {
   justify-content: space-between;
   gap: 8px;
 }
+
+/* ============================================================================
+ * M7: Asset Workshop, Pixel-Art Inspector, Sprite Animator & Procedural SFX Studio
+ * ========================================================================== */
+.sprite-workshop-box {
+  margin-top: 8px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-pane);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.sprite-workshop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sprite-workshop-actions .outline-btn,
+.sprite-workshop-actions .primary-btn {
+  height: 25px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.sprite-workshop-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--pm-text-2);
+}
+
+.sprite-workshop-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sprite-workshop-num {
+  width: 60px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-family: var(--pm-font-mono);
+}
+
+.pixel-check-report {
+  border-top: 1px solid var(--pm-line);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pixel-check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.pixel-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 5px;
+}
+
+.pixel-check-pill {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+}
+
+.pixel-check-pill.is-pass {
+  border-color: rgba(114, 179, 132, 0.35);
+  background: rgba(114, 179, 132, 0.08);
+}
+
+.pixel-check-pill.is-fail {
+  border-color: rgba(217, 119, 112, 0.45);
+  background: rgba(217, 119, 112, 0.1);
+}
+
+.pixel-check-pill strong {
+  font-family: var(--pm-font-mono);
+  font-size: 11px;
+  color: var(--pm-text);
+}
+
+.pixel-check-pill span {
+  color: var(--pm-text-3);
+}
+
+/* Lightbox Sprite Sheet Animation Player */
+.lightbox-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 16px 8px;
+  border-bottom: 1px solid var(--pm-line);
+}
+
+.lightbox-mode-seg {
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--pm-surface);
+  border: 1px solid var(--pm-line);
+}
+
+.lightbox-mode-seg button {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--pm-text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lightbox-mode-seg button.active {
+  background: var(--pm-hover);
+  color: var(--pm-text);
+  font-weight: 600;
+}
+
+.lightbox-anim-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.lightbox-sprite-canvas {
+  max-width: 100%;
+  max-height: 320px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line-strong);
+  image-rendering: pixelated;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.06) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.06) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.06) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.06) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.lightbox-anim-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  font-size: 11px;
+  color: var(--pm-text-2);
+}
+
+.lightbox-anim-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Procedural SFX / BGM Synthesizer Studio */
+.sfx-studio-section {
+  border-top: 1px solid var(--pm-line);
+  padding-top: 10px;
+  margin-top: 14px;
+}
+
+.sfx-preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sfx-preset-chip {
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-pane);
+  color: var(--pm-text-2);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sfx-preset-chip:hover {
+  background: var(--pm-hover);
+  color: var(--pm-text);
+}
+
+.sfx-preset-chip.active {
+  background: rgba(255, 208, 38, 0.16);
+  border-color: rgba(255, 208, 38, 0.55);
+  color: var(--pm-text);
+  font-weight: 600;
+}

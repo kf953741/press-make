@@ -200,3 +200,62 @@ export const TtsGenerationResultSchema = z
   })
   .strict();
 export type TtsGenerationResult = z.infer<typeof TtsGenerationResultSchema>;
+
+export const AUDIO_PRESETS = [
+  "jump",
+  "coin",
+  "laser",
+  "hit",
+  "explosion",
+  "click",
+  "powerup",
+  "win",
+  "bgm_chiptune",
+  "bgm_ambient",
+] as const;
+export const AudioPresetIdSchema = z.enum(AUDIO_PRESETS);
+export type AudioPresetId = (typeof AUDIO_PRESETS)[number];
+
+export const MAX_PIXEL_ART_TARGET_DIMENSION = 512;
+
+export interface PixelArtCheckExpectations {
+  width?: number;
+  height?: number;
+  maxColors?: number;
+  outlineHex?: string;
+  baselineRow?: number;
+}
+
+export const PixelArtCheckItemSchema = z
+  .object({
+    id: z.enum(["size", "content", "alpha", "colors", "isolated", "outline", "baseline", "center"]),
+    labelZh: z.string().min(1),
+    status: z.enum(["pass", "fail", "info"]),
+    value: z.string(),
+    expected: z.string().optional(),
+  })
+  .strict();
+export type PixelArtCheckItem = z.infer<typeof PixelArtCheckItemSchema>;
+
+export const PixelArtCheckReportSchema = z
+  .object({
+    path: z.string().min(1).optional(),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+    logicalWidth: z.number().int().positive(),
+    logicalHeight: z.number().int().positive(),
+    scale: z.number().int().positive(),
+    semiTransparentPixels: z.number().int().nonnegative(),
+    paletteSize: z.number().int().nonnegative(),
+    opaquePixels: z.number().int().nonnegative(),
+    isolatedPixels: z.number().int().nonnegative(),
+    isolatedRatio: z.number().finite().min(0).max(1),
+    outlineCoverage: z.number().finite().min(0).max(1),
+    feetBaselineRow: z.number().int().nonnegative().nullable(),
+    horizontalCenter: z.number().finite().nullable(),
+    canvasCenter: z.number().finite(),
+    passed: z.boolean(),
+    items: z.array(PixelArtCheckItemSchema),
+  })
+  .strict();
+export type PixelArtCheckReport = z.infer<typeof PixelArtCheckReportSchema>;

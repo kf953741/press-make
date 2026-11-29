@@ -424,11 +424,15 @@ export class StudioWorkerBridge {
       "submitPlanTurn",
       "generateAndAdoptAsset",
       "generateTtsAsset",
+      "processWorkspaceImage",
       "adoptInlineGeneratedImage",
       "updateLockedRules",
     ]);
     const id = randomUUID();
-    const isTurnMethod = TURN_METHODS.has(method);
+    const isTurnMethod = TURN_METHODS.has(method) || (
+      method === "synthesizeProceduralAudio" &&
+      (params as { adoptIntoProject?: unknown } | undefined)?.adoptIntoProject === true
+    );
     const suppliedTurnToken =
       params && typeof params === "object" && "turnToken" in params && typeof (params as { turnToken?: unknown }).turnToken === "string"
         ? (params as { turnToken: string }).turnToken

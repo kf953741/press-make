@@ -12,6 +12,7 @@ import {
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import { RuntimeEventSchema, type RuntimeEvent, type TurnCommand } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CodexCodingSession,
   PiCodingSession,
@@ -391,5 +392,91 @@ rl.on("line", (line) => {
     expect(toolStart?.type === "tool_started" && toolStart.target).toBe("ls src");
     const toolEnd = events.find((e) => e.type === "tool_finished");
     expect(toolEnd?.type === "tool_finished" && toolEnd.summary).toContain("main.ts config.json");
+  });
+
+  it("M7: exposes pressmake_check_pixel_art in Plan + Execute modes and supports fix_pixel_art in Execute mode only", async () => {
+    expect(READ_ONLY_TOOLS.has("pressmake_check_pixel_art")).toBe(true);
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    await mkdir(path.join(workspaceDir, "assets"), { recursive: true });
+    await writeFile(path.join(workspaceDir, "assets/hero.png"), makeSpriteWithSolidBackground(16, 16));
+
+    const planSpecs = buildCodexDynamicToolSpecs({ workspaceDir, ops, mode: "plan" });
+    expect(planSpecs.map((s) => s.name)).toContain("pressmake_check_pixel_art");
+    const execSpecs = buildCodexDynamicToolSpecs({ workspaceDir, ops, mode: "execute" });
+    expect(execSpecs.map((s) => s.name)).toContain("pressmake_check_pixel_art");
+
+    // Read-only pixel-art check works in Plan mode!
+    const planCheck = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "plan" },
+      "pressmake_check_pixel_art",
+      { path: "assets/hero.png", expectedWidth: 13, expectedHeight: 12, baselineRow: 0, outlineHex: "#000000", maxColors: 1 },
+    );
+    expect(planCheck.ok).toBe(true);
+    expect(planCheck.details).toMatchObject({ width: 16, height: 16, passed: false });
+    expect(planCheck.details?.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "size", status: "fail", expected: "13×12" }),
+      expect.objectContaining({ id: "baseline", status: "fail", expected: "0" }),
+      expect.objectContaining({ id: "outline", status: "fail" }),
+      expect.objectContaining({ id: "colors", status: "fail" }),
+    ]));
+
+    // fix_pixel_art is blocked in Plan mode and succeeds in Execute mode!
+    const blockedFix = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "plan" },
+      "pressmake_image_process",
+      { op: "fix_pixel_art", inputPath: "assets/hero.png", targetWidth: 8, targetHeight: 8 },
+    );
+    expect(blockedFix.ok).toBe(false);
+    expect(blockedFix.text).toContain("blocked in Plan Mode");
+
+    const fixed = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "execute" },
+      "pressmake_image_process",
+      {
+        op: "fix_pixel_art",
+        inputPath: "assets/hero.png",
+        outputPath: "assets/hero-fixed.png",
+        targetWidth: 8,
+        targetHeight: 8,
+        preserveScale: false,
+      },
+    );
+    expect(fixed.ok).toBe(true);
+    expect(fixed.details).toMatchObject({ outputPath: "assets/hero-fixed.png", width: 8, height: 8 });
+  });
+
+  it("reconciles image-process slot hashes and dimensions using the file that was actually replaced", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const ctx = { workspaceDir, ops, mode: "execute" as const };
+    const adoptedPath = "assets/hero.png";
+    const alias = adoptedPath.toUpperCase();
+    const png = makeSpriteWithSolidBackground();
+    const slot = {
+      slotId: "hero", kind: "sprite", label: "Hero", adoptedPath, adoptedHash: sha256Hex(png),
+      expectedWidth: 16, expectedHeight: 16, provenance: { source: "procedural", license: "MIT" },
+    };
+    await ops.writeBytes(adoptedPath, png);
+    await ops.writeText("src/assets.manifest.json", JSON.stringify({ schemaVersion: 1, slots: [slot] }));
+    const caseInsensitive = await ops.statFile(alias).then(
+      () => true,
+      (err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return false; throw err; },
+    );
+    const resize = async (outputPath: string) => executeUnifiedHostTool(ctx, "pressmake_image_process", {
+      op: "resize", inputPath: adoptedPath, outputPath, width: 8, height: 10, interpolation: "nearest",
+    });
+    await expect(resize(alias)).resolves.toMatchObject({ ok: true });
+    if (!caseInsensitive) {
+      expect(JSON.parse(await ops.readText("src/assets.manifest.json")).slots).toEqual([slot]);
+      expect(await ops.readBytes(adoptedPath)).toEqual(png);
+      await expect(resize(adoptedPath)).resolves.toMatchObject({ ok: true });
+    }
+    const resized = await ops.readBytes(adoptedPath);
+    expect(decodePngRgba(resized)).toMatchObject({ width: 8, height: 10 });
+    expect(JSON.parse(await ops.readText("src/assets.manifest.json")).slots).toEqual([
+      expect.objectContaining({
+        ...slot, adoptedHash: sha256Hex(resized), expectedWidth: 8, expectedHeight: 10,
+      }),
+    ]);
+    await expect(resize("dist/hero.png")).resolves.toMatchObject({ ok: false, text: expect.stringMatching(/tracked source/) });
   });
 });

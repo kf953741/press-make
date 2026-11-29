@@ -547,6 +547,56 @@
                 </div>
               </div>
 
+              <!-- M7: 0-Cost Procedural SFX & BGM Synthesizer Studio -->
+              <div class="sfx-studio-section" id="assets-sfx-section">
+                <div class="panel-head">
+                  <div class="panel-head-title-row">
+                    <h4>零成本程序化音效 / BGM 合成台</h4>
+                    <span class="secret-badge saved">免 API Key · 离线可用</span>
+                  </div>
+                  <span>纯本地波形实时合成 10 类游戏音效与复古/氛围 BGM，支持零写入即时试听或一键保存接入</span>
+                </div>
+                <div class="tts-controls-card" id="sfx-controls-box">
+                  <div class="sfx-preset-chips" id="sfx-preset-chips" role="group" aria-label="程序化音效预设"></div>
+                  <div class="tts-grid">
+                    <label class="field-label">
+                      <span>基频 (Hz)</span>
+                      <input id="sfx-freq-input" class="text-field" type="number" min="60" max="4000" step="10" value="440" />
+                    </label>
+                    <label class="field-label">
+                      <span>时长 (秒)</span>
+                      <input id="sfx-duration-input" class="text-field" type="number" min="0.05" max="8" step="0.05" value="0.22" />
+                    </label>
+                    <label class="field-label">
+                      <span>音量 (0.05 - 1.0)</span>
+                      <input id="sfx-volume-input" class="text-field" type="number" min="0.05" max="1" step="0.05" value="0.65" />
+                    </label>
+                    <label class="field-label">
+                      <span>随机种子 (Seed)</span>
+                      <div class="secret-row">
+                        <input id="sfx-seed-input" class="text-field" type="number" min="0" max="1000000" step="1" value="42" />
+                        <button class="outline-btn" id="btn-sfx-random-seed" type="button" title="随机种子变化">随机</button>
+                      </div>
+                    </label>
+                  </div>
+                  <label class="field-label">
+                    <span>项目内保存路径（.wav）</span>
+                    <input id="sfx-output-path-input" class="text-field" type="text" value="assets/audio/sfx_jump.wav" placeholder="assets/audio/sfx_jump.wav" />
+                  </label>
+                  <div class="tts-actions-row">
+                    <span class="agent-muted" id="sfx-status-hint">点击「即时试听」不会写入磁盘；满意后点击「保存并接入项目」自动验证入库</span>
+                    <div class="tts-btn-group">
+                      <button class="outline-btn" id="btn-sfx-preview" type="button">即时试听</button>
+                      <button class="primary-btn" id="btn-sfx-adopt" type="button">保存并接入项目</button>
+                    </div>
+                  </div>
+                  <div class="tts-preview-box hidden" id="sfx-preview-box">
+                    <div class="tts-preview-meta" id="sfx-preview-meta"></div>
+                    <audio id="sfx-preview-audio" controls></audio>
+                  </div>
+                </div>
+              </div>
+
               <div class="workspace-media-section" id="workspace-media-section">
                 <div class="panel-head" style="margin-top:14px;">
                   <h4>音效、音乐与 3D 模型（WAV / OGG / MP3 / GLB）</h4>
@@ -569,8 +619,35 @@
                 </div>
                 <button class="icon-btn" id="btn-close-lightbox" type="button" title="关闭">×</button>
               </div>
+              <div class="lightbox-mode-row">
+                <div class="lightbox-mode-seg" role="tablist" aria-label="图片预览模式">
+                  <button id="btn-lightbox-mode-static" class="active" type="button" role="tab" aria-selected="true">静态原图</button>
+                  <button id="btn-lightbox-mode-anim" type="button" role="tab" aria-selected="false">雪碧图动画预览</button>
+                </div>
+                <span class="agent-muted" id="lightbox-frame-status"></span>
+              </div>
               <div class="lightbox-body">
                 <img id="lightbox-img" alt="素材预览" />
+                <div class="lightbox-anim-wrap hidden" id="lightbox-anim-wrap">
+                  <canvas id="lightbox-sprite-canvas" class="lightbox-sprite-canvas" width="256" height="256"></canvas>
+                  <div class="lightbox-anim-controls">
+                    <label>
+                      <span>列</span>
+                      <input id="lightbox-cols-input" class="text-field sprite-workshop-num" type="number" min="1" max="32" value="1" />
+                    </label>
+                    <label>
+                      <span>行</span>
+                      <input id="lightbox-rows-input" class="text-field sprite-workshop-num" type="number" min="1" max="32" value="1" />
+                    </label>
+                    <label>
+                      <span>FPS</span>
+                      <input id="lightbox-fps-input" class="text-field sprite-workshop-num" type="number" min="1" max="30" value="8" />
+                    </label>
+                    <button class="outline-btn" id="btn-lightbox-prev-frame" type="button" title="上一帧">上一帧</button>
+                    <button class="primary-btn" id="btn-lightbox-play-toggle" type="button">播放</button>
+                    <button class="outline-btn" id="btn-lightbox-next-frame" type="button" title="下一帧">下一帧</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

@@ -2,6 +2,7 @@ import type {
   AiRequestErrorDiagnosis,
   AiSettings,
   AssetsManifest,
+  AudioPresetId,
   BuiltinProviderOverride,
   ByokApiProtocol,
   ByokPresetId,
@@ -20,6 +21,8 @@ import type {
   MediaCapabilitiesStatus,
   MediaDefaults,
   MediaModelRef,
+  PixelArtCheckItem,
+  PixelArtCheckReport,
   PlaytestEvidence,
   ProjectCostSummary,
   ProjectMeta,
@@ -40,6 +43,7 @@ import type {
 
 export type {
   AiRequestErrorDiagnosis,
+  AudioPresetId,
   BuiltinProviderOverride,
   CapabilityModelOption,
   ChatHistoryItem,
@@ -47,6 +51,8 @@ export type {
   ImageAdapterProtocol,
   MediaDefaults,
   MediaModelRef,
+  PixelArtCheckItem,
+  PixelArtCheckReport,
   ProviderCapability,
   ProviderCatalogEntry,
   RevisionCodeDiff,
@@ -588,6 +594,71 @@ export interface PressMakeDesktopBridge {
     tts: TtsGenerationResult;
     outputPath?: string;
     turnResult?: TurnExecutionResult;
+  }>;
+  processWorkspaceImage(req: {
+    projectId: string;
+    projectSessionId: string;
+    op: "bg_remove" | "trim" | "crop" | "resize" | "grid_split" | "fix_pixel_art";
+    inputPath: string;
+    outputPath?: string;
+    outputDir?: string;
+    prefix?: string;
+    tolerance?: number;
+    keyColorHex?: string;
+    feather?: number;
+    padding?: number;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    interpolation?: "nearest" | "bilinear";
+    cols?: number;
+    rows?: number;
+    skipEmpty?: boolean;
+    targetWidth?: number;
+    targetHeight?: number;
+    mergeDistance?: number;
+    preserveScale?: boolean;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult & { processResult?: Record<string, unknown> }>;
+  checkWorkspacePixelArt(req: {
+    projectId: string;
+    projectSessionId: string;
+    relPath: string;
+    expectedWidth?: number;
+    expectedHeight?: number;
+    maxColors?: number;
+    outlineHex?: string;
+    baselineRow?: number;
+  }): Promise<PixelArtCheckReport & { path: string }>;
+  synthesizeProceduralAudio(req: {
+    projectId: string;
+    projectSessionId: string;
+    preset: AudioPresetId;
+    durationSec?: number;
+    frequencyHz?: number;
+    volume?: number;
+    seed?: number;
+    slotId?: string;
+    outputPath?: string;
+    adoptIntoProject?: boolean;
+    expectedRevision?: number;
+    expectedCasVersion?: number;
+    turnToken?: string;
+  }): Promise<{
+    wavDataUrl: string;
+    preset: AudioPresetId;
+    durationSec: number;
+    sampleRate: number;
+    bytes: number;
+    outputPath?: string;
+    committed?: boolean;
+    revision?: RevisionRecord;
+    workspaceSyncPending?: boolean;
+    turnResult?: TurnExecutionResult;
+    errorMessage?: string;
   }>;
   adoptInlineGeneratedImage(req: {
     projectId: string;

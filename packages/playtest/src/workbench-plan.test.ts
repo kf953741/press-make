@@ -23,6 +23,25 @@ type WorkbenchWindow = Window & {
   };
 };
 
+interface WorkshopQa {
+  session: string;
+  revision: number;
+  casVersion: number;
+  pendingImageSync: boolean;
+  auditions: { session: string; resolve: (base64: string) => void }[];
+  inspections: { session: string; resolve: (width: number) => void }[];
+}
+
+type WorkshopWindow = Window & {
+  workshopQa: WorkshopQa;
+  __PM_WORKBENCH_TEST__: {
+    waitForInit(): Promise<void>;
+    syncFromHost(): Promise<unknown>;
+    setActiveTab(tab: "assets"): void;
+    getState(): { workspaceSyncPending: boolean };
+  };
+};
+
 async function sendPrompt(page: Page, value: string) {
   await page.locator("#composer-input").fill(value);
   await page.locator("#btn-composer-send").click();
@@ -613,4 +632,216 @@ it("caps cached diffs, requests lightweight A/B metadata, and binds opening a hi
     await page.locator('.msg-user button[title="reference.png"]').click();
     await checkLightbox();
   });
+}, 40_000);
+
+it("keeps Workshop results scoped to the current project and revision and cleans up Lightbox loads", async () => {
+  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
+  const pages = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1380, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const origin = "http://workbench.fixture";
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === "/") return route.fulfill({ body: pages[0]!, contentType: "text/html" });
+      if (url.pathname === "/app.js") return route.fulfill({ body: pages[1]!, contentType: "application/javascript" });
+      if (url.pathname === "/styles.css") return route.fulfill({ body: pages[2]!, contentType: "text/css" });
+      return route.abort();
+    });
+    await page.addInitScript(() => {
+      const qa: WorkshopQa = {
+        session: "project-a", revision: 1, casVersion: 1, pendingImageSync: false, auditions: [], inspections: [],
+      };
+      const projectState = () => ({
+        projectSessionId: qa.session,
+        project: { projectId: qa.session, name: qa.session, engineId: "phaser-2d", skeletonId: "sunlit-cove" },
+        workspaceDir: "/fixture/" + qa.session,
+        pointers: { previewRev: qa.revision, casVersion: qa.casVersion, updatedAt: new Date().toISOString() },
+        syncState: { syncedCasVersion: qa.casVersion },
+        bootstrapState: "ready", config: null, constraints: null,
+        assetsManifest: { slots: [
+          { slotId: "hero", kind: "sprite", label: "Hero sprite", adoptedPath: "assets/hero.png", expectedWidth: 10, expectedHeight: 6 },
+          { slotId: "second", kind: "sprite", label: "Second sprite", adoptedPath: "assets/second.png", expectedWidth: 12, expectedHeight: 6 },
+        ] },
+        preview: null, revisions: [], busyByOtherProcess: false, needsRepair: false, activeTurn: null,
+        costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalCostUsd: 0 },
+      });
+      const commit = (workspaceSyncPending: boolean) => {
+        qa.casVersion++;
+        return { committed: true, workspaceSyncPending, revision: { revision: ++qa.revision } };
+      };
+      const audioResult = (base64: string) => ({
+        wavDataUrl: "data:audio/wav;base64," + base64, preset: "jump", durationSec: 0.22, sampleRate: 44100, bytes: 48,
+      });
+      Object.assign(window, {
+        workshopQa: qa,
+        pressmakeDesktop: {
+          setWindowTheme: async () => ({}),
+          onStudioEvent() {},
+          getDesktopInfo: async () => null,
+          getAiSettings: async () => ({
+            activeEngine: "pi-byok",
+            byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+            codex: { enabled: false, imageGenerationEnabled: true, webSearchMode: "cached" },
+          }),
+          getByokPresets: async () => [],
+          listConfiguredProviders: async () => [],
+          listEngineCatalog: async () => [],
+          listManagedProjects: async () => [],
+          getProjectStorageStats: async () => null,
+          getChatHistory: async () => ({ items: [] }),
+          captureStageFrame: async () => ({ dataUrl: null }),
+          getProjectState: async () => projectState(),
+          startPreview: async () => ({ projectSessionId: "no-preview-for-fixture" }),
+          listWorkspaceFiles: async () => [],
+          readWorkspaceMediaAsset: async ({ relPath }: { relPath: string }) => {
+            const img = document.createElement("canvas");
+            img.width = relPath.endsWith("hero.png") ? 10 : 12;
+            img.height = 6;
+            img.getContext("2d")!.fillRect(0, 0, img.width, img.height);
+            return { kind: "image", dataUrl: img.toDataURL(), bytes: 100, width: img.width, height: img.height };
+          },
+          checkWorkspacePixelArt: ({ projectSessionId }: { projectSessionId: string }) => new Promise((resolve) => {
+            qa.inspections.push({
+              session: projectSessionId,
+              resolve: (width) => resolve({ passed: true, logicalWidth: width, logicalHeight: 6, scale: 1, paletteSize: 1, items: [] }),
+            });
+          }),
+          processWorkspaceImage: async () => commit(qa.pendingImageSync),
+          synthesizeProceduralAudio: (req: { projectSessionId: string; adoptIntoProject: boolean; outputPath?: string }) =>
+            req.adoptIntoProject
+              ? Promise.resolve({ ...audioResult("Qw=="), ...commit(true), outputPath: req.outputPath })
+              : new Promise((resolve) => {
+                qa.auditions.push({ session: req.projectSessionId, resolve: (base64) => resolve(audioResult(base64)) });
+              }),
+        },
+      });
+      HTMLMediaElement.prototype.play = async () => {};
+    });
+    await page.goto(origin);
+    await page.evaluate(async () => {
+      const hook = (window as unknown as WorkshopWindow).__PM_WORKBENCH_TEST__;
+      await hook.waitForInit();
+      hook.setActiveTab("assets");
+    });
+    const hero = page.locator(".slot-row").filter({ hasText: "Hero sprite" });
+    const second = page.locator(".slot-row").filter({ hasText: "Second sprite" });
+    const switchProject = (session: string) => page.evaluate(async (session) => {
+      const app = window as unknown as WorkshopWindow;
+      Object.assign(app.workshopQa, { session, revision: 1, casVersion: 1 });
+      await app.__PM_WORKBENCH_TEST__.syncFromHost();
+    }, session);
+    const audition = page.locator("#btn-sfx-preview");
+    const auditionAudio = page.locator("#sfx-preview-audio");
+    await hero.getByRole("button", { name: "工坊处理" }).click();
+    await hero.getByRole("button", { name: "像素画体检" }).click();
+    await audition.click();
+    expect(await audition.isDisabled()).toBe(true);
+    await switchProject("project-b");
+    expect(await audition.isEnabled()).toBe(true);
+    await audition.click();
+    const sessions = await page.evaluate(async () => {
+      const { auditions, inspections } = (window as unknown as WorkshopWindow).workshopQa;
+      auditions[0]!.resolve("QQ==");
+      inspections[0]!.resolve(97);
+      await new Promise(requestAnimationFrame);
+      return auditions.map((item) => item.session);
+    });
+    expect(sessions).toEqual(["project-a", "project-b"]);
+    expect(await audition.isDisabled()).toBe(true);
+    expect(await auditionAudio.getAttribute("src")).toBeNull();
+    expect(await page.locator("#toast").textContent()).not.toContain("97×6");
+    await page.evaluate(() => (window as unknown as WorkshopWindow).workshopQa.auditions[1]!.resolve("Qg=="));
+    await page.locator('#sfx-preview-audio[src$="Qg=="]').waitFor();
+    expect(await audition.isEnabled()).toBe(true);
+
+    await hero.getByRole("button", { name: "工坊处理" }).click();
+    await hero.getByRole("button", { name: "像素画体检" }).click();
+    await hero.getByRole("button", { name: "应用缩放" }).click();
+    await page.locator("#toast").filter({ hasText: "提交新版本（v2）" }).waitFor();
+    await hero.getByRole("button", { name: "像素画体检" }).click();
+    await page.evaluate(async () => {
+      (window as unknown as WorkshopWindow).workshopQa.inspections[1]!.resolve(99);
+      await new Promise(requestAnimationFrame);
+    });
+    expect(await hero.getByRole("button", { name: "体检中…" }).isDisabled()).toBe(true);
+    expect(await hero.locator(".pixel-check-report").count()).toBe(0);
+    await page.evaluate(async () => {
+      const app = window as unknown as WorkshopWindow;
+      app.workshopQa.casVersion++;
+      await app.__PM_WORKBENCH_TEST__.syncFromHost();
+    });
+    await hero.getByRole("button", { name: "像素画体检" }).click();
+    await page.evaluate(async () => {
+      const { inspections } = (window as unknown as WorkshopWindow).workshopQa;
+      inspections[3]!.resolve(20);
+      await new Promise(requestAnimationFrame);
+      inspections[2]!.resolve(98);
+      await new Promise(requestAnimationFrame);
+    });
+    expect(await hero.locator(".pixel-check-report").innerText()).toContain("20×6");
+    expect(await hero.locator(".pixel-check-report").innerText()).not.toContain("98×6");
+
+    await hero.locator(".slot-swatch").click();
+    await page.waitForFunction(() => (document.getElementById("lightbox-img") as HTMLImageElement).naturalWidth === 10);
+    const anim = page.locator("#btn-lightbox-mode-anim");
+    const still = page.locator("#btn-lightbox-mode-static");
+    const status = page.locator("#lightbox-frame-status");
+    const play = page.locator("#btn-lightbox-play-toggle");
+    await anim.click();
+    const setGrid = (id: string, value: string) => page.locator(id).evaluate((el, value) => {
+      (el as HTMLInputElement).value = value;
+      el.dispatchEvent(new Event("change"));
+    }, value);
+    await setGrid("#lightbox-cols-input", "3");
+    await status.filter({ hasText: "图片 10×6 无法按 3×1 等分" }).waitFor();
+    expect(await play.isDisabled()).toBe(true);
+    await setGrid("#lightbox-cols-input", "2");
+    await setGrid("#lightbox-rows-input", "3");
+    await status.filter({ hasText: "帧 1 / 6 (5×2)" }).waitFor();
+    expect(await play.isEnabled()).toBe(true);
+
+    // Hold image completion and ask Chromium for the listeners actually attached to the element.
+    await page.locator("#lightbox-img").evaluate((img) => { Object.defineProperty(img, "complete", { value: false }); });
+    const cdp = await page.context().newCDPSession(page);
+    const img = await cdp.send("Runtime.evaluate", { expression: 'document.getElementById("lightbox-img")' });
+    const listeners = async () => (await cdp.send("DOMDebugger.getEventListeners", { objectId: img.result.objectId! }))
+      .listeners.map((listener) => listener.type).filter((type) => type === "load" || type === "error").sort();
+    await still.click();
+    await anim.click();
+    expect(await listeners()).toEqual(["error", "load"]);
+    await still.click();
+    expect(await listeners()).toEqual([]);
+    await anim.click();
+    await second.locator(".slot-swatch").evaluate((button) => (button as HTMLButtonElement).click());
+    expect(await listeners()).toEqual([]);
+    await page.waitForFunction(() => (document.getElementById("lightbox-img") as HTMLImageElement).naturalWidth === 12);
+    await anim.click();
+    await page.locator("#lightbox-img").dispatchEvent("error");
+    await status.filter({ hasText: "无法加载雪碧图" }).waitFor();
+    expect(await listeners()).toEqual([]);
+    await anim.click();
+    expect(await listeners()).toEqual(["error", "load"]);
+    await page.locator("#btn-close-lightbox").click();
+    expect(await listeners()).toEqual([]);
+
+    await page.locator("#btn-sfx-adopt").click();
+    await page.locator("#toast").filter({ hasText: "音效版本已保存，工作区待恢复同步" }).waitFor();
+    expect(await page.locator("#sfx-preview-meta").innerText()).toContain("仅内存试听");
+    expect(await page.locator("#sfx-preview-meta").innerText()).not.toContain("assets/audio");
+    expect(await audition.isEnabled()).toBe(true);
+    expect(await page.locator("#btn-sfx-adopt").isDisabled()).toBe(true);
+    await switchProject("project-c");
+    await page.evaluate(() => { (window as unknown as WorkshopWindow).workshopQa.pendingImageSync = true; });
+    await hero.getByRole("button", { name: "工坊处理" }).click();
+    await hero.getByRole("button", { name: "自动裁边" }).click();
+    await page.locator("#toast").filter({ hasText: "图片版本已保存，工作区待恢复同步" }).waitFor();
+    expect(await page.evaluate(() => (window as unknown as WorkshopWindow).__PM_WORKBENCH_TEST__.getState().workspaceSyncPending)).toBe(true);
+    expect(await hero.getByRole("button", { name: "自动裁边" }).isDisabled()).toBe(true);
+  } finally {
+    await browser.close();
+  }
 }, 40_000);

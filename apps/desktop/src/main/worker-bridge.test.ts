@@ -153,15 +153,19 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
   }
 });
 
-it("cancels a timed-out manual edit using the same turn token sent to the Worker", async () => {
-  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-manual-timeout-"));
+it.each([
+  { method: "submitManualFileEdit", payload: {} },
+  { method: "processWorkspaceImage", payload: {} },
+  { method: "synthesizeProceduralAudio", payload: { adoptIntoProject: true } },
+] as const)("cancels a timed-out $method using its own turn token", async ({ method, payload }) => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-write-timeout-"));
   const received: MainToWorkerRpcRequest[] = [];
   fixture.attach = (port) => {
     port.on("message", ({ data }) => {
       const req = data as MainToWorkerRpcRequest;
       if (req.type !== "rpc_request") return;
       received.push(req);
-      if (req.method !== "submitManualFileEdit") {
+      if (req.method !== method) {
         port.postMessage({ type: "rpc_response", id: req.id, ok: true, result: {} });
       }
     });
@@ -174,20 +178,80 @@ it("cancels a timed-out manual edit using the same turn token sent to the Worker
   });
   try {
     await bridge.start();
-    await expect(bridge.call("submitManualFileEdit", { turnToken: "manual-editor" }, 25)).rejects.toThrow(/timed out/);
-    await expect(bridge.call("submitManualFileEdit", {}, 25)).rejects.toThrow(/timed out/);
-    expect(received.map(({ method }) => method)).toEqual([
-      "submitManualFileEdit", "cancelActiveTurn", "submitManualFileEdit", "cancelActiveTurn",
+    await expect(bridge.call(method, { ...payload, turnToken: "explicit-token" }, 25)).rejects.toThrow(/timed out/);
+    await expect(bridge.call(method, payload, 25)).rejects.toThrow(/timed out/);
+    expect(received.map((req) => req.method)).toEqual([
+      method, "cancelActiveTurn", method, "cancelActiveTurn",
     ]);
-    expect(received[0]?.params).toEqual({ turnToken: "manual-editor" });
-    expect(received[1]?.params).toEqual(received[0]?.params);
-    expect(received[2]?.params).toEqual({ turnToken: received[2]?.id });
-    expect(received[3]?.params).toEqual(received[2]?.params);
+    expect(received[0]?.params).toEqual({ ...payload, turnToken: "explicit-token" });
+    expect(received[1]?.params).toEqual({ turnToken: "explicit-token" });
+    expect(received[2]?.params).toEqual({ ...payload, turnToken: received[2]?.id });
+    expect(received[3]?.params).toEqual({ turnToken: received[2]?.id });
+    if (method === "synthesizeProceduralAudio") {
+      await expect(bridge.call(method, { adoptIntoProject: false, turnToken: "unrelated-write-token" }, 25))
+        .rejects.toThrow(/timed out/);
+      expect(received.slice(4).map((req) => req.method)).toEqual([method]);
+    }
   } finally {
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+it.each(["processWorkspaceImage", "synthesizeProceduralAudio"] as const)(
+  "stops the real Worker build on a $method timeout before any promotion",
+  async (method) => {
+    fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-workshop-timeout-"));
+    fixture.attach = attachStudioHost;
+    const playtest = vi.fn<PlaytestExecutor["run"]>(async () => { throw new Error("Unexpected Playtest"); });
+    const bridge = new StudioWorkerBridge({
+      workerEntryPath: "fixture", engineOptions: {}, playtest: { suiteVersion: "1.0.0", run: playtest },
+    });
+    const build = vi.spyOn(Phaser2DEngineAdapter.prototype, "build");
+    try {
+      await bridge.start();
+      const workspaceDir = path.join(fixture.root, "project");
+      const project = await bridge.call<StudioProjectSnapshot>("createProject", {
+        targetDir: workspaceDir, name: "Workshop timeout", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+      });
+      let reportBuild!: (signal: AbortSignal) => void;
+      const building = new Promise<AbortSignal>((resolve) => { reportBuild = resolve; });
+      build.mockImplementationOnce(async (_work, _out, limits) => {
+        reportBuild(limits.signal!);
+        return untilAborted(limits.signal!);
+      });
+      const op = method === "processWorkspaceImage"
+        ? { op: "trim", inputPath: "assets/hero-boat.png", outputPath: "assets/new.png" }
+        : { adoptIntoProject: true, preset: "coin", outputPath: "assets/new.wav" };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const call = bridge.call(method, {
+        ...op, projectId: project.project.projectId, projectSessionId: project.projectSessionId,
+        expectedRevision: 0, expectedCasVersion: project.pointers.casVersion,
+      }, 300_000);
+      const signal = await Promise.race([
+        building,
+        call.then(() => { throw new Error("Workshop RPC settled before the build started"); }),
+      ]);
+      const rejected = expect(call).rejects.toThrow(/timed out/);
+      await vi.advanceTimersByTimeAsync(300_000);
+      await rejected;
+      vi.useRealTimers();
+      expect(signal.aborted).toBe(true);
+      await vi.waitFor(async () => {
+        const latest = await bridge.call<StudioProjectSnapshot>("getProjectState");
+        expect(latest.activeTurn).toBeNull();
+        expect(latest.pointers).toMatchObject({ previewRev: null, casVersion: project.pointers.casVersion });
+      });
+      expect(playtest).not.toHaveBeenCalled();
+      await expect(lstat(path.join(workspaceDir, op.outputPath))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      vi.useRealTimers();
+      build.mockRestore();
+      await bridge.stop();
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  },
+);
 
 it("M5: bridges run_tts_gen, LAN preview RPCs, and chat session reset/compact between Worker and Main", async () => {
   fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-m5-"));

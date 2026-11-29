@@ -12,6 +12,7 @@ import {
 import {
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
+  CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
@@ -27,6 +28,7 @@ import {
   ImportLocalAssetRequestSchema,
   ListWorkspaceFilesRequestSchema,
   OpenProjectRequestSchema,
+  ProcessWorkspaceImageRequestSchema,
   PruneProjectCacheRequestSchema,
   ReadWorkspaceFileRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
@@ -40,6 +42,7 @@ import {
   SubmitPlanTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
+  SynthesizeProceduralAudioRequestSchema,
   UpdateLockedRulesRequestSchema,
   defaultSkeletonForEngine,
   inferEngineIdForSkeleton,
@@ -634,6 +637,29 @@ export function registerDesktopIpc(params: {
     const req = GenerateTtsAssetRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("generateTtsAsset", { ...req, projectSessionId }, 300_000);
+  });
+
+  handle(IPC_CHANNELS.processWorkspaceImage, (_ev, rawReq) => {
+    const req = ProcessWorkspaceImageRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const turnToken = req.turnToken ?? randomUUID();
+    return params.worker.call("processWorkspaceImage", { ...req, projectSessionId, turnToken }, 300_000);
+  });
+
+  handle(IPC_CHANNELS.checkWorkspacePixelArt, (_ev, rawReq) => {
+    const req = CheckWorkspacePixelArtRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("checkWorkspacePixelArt", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.synthesizeProceduralAudio, (_ev, rawReq) => {
+    const req = SynthesizeProceduralAudioRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    if (!req.adoptIntoProject) {
+      return params.worker.call("synthesizeProceduralAudio", { ...req, projectSessionId }, 30_000);
+    }
+    const turnToken = req.turnToken ?? randomUUID();
+    return params.worker.call("synthesizeProceduralAudio", { ...req, projectSessionId, turnToken }, 300_000);
   });
 
   handle(IPC_CHANNELS.adoptInlineGeneratedImage, (_ev, rawReq) => {

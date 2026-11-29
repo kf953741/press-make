@@ -13,9 +13,11 @@ import {
   PiSessionSnapshotSchema,
   TtsGenerationResultSchema,
   assertSafeRelativePosixPath,
+  assertTrackedSourcePath,
   evaluatePromotionGate,
   formatQuestionnaireAnswers,
   type AssetsManifest,
+  type AudioPresetId,
   type BuiltArtifact,
   type ChatHistoryItem,
   type CodingSession,
@@ -23,6 +25,7 @@ import {
   type ExecutionPlanProposal,
   type GameConfig,
   type MediaProvider,
+  type PixelArtCheckReport,
   type PlaytestEvidence,
   type ProjectCostSummary,
   type ProjectMeta,
@@ -43,6 +46,7 @@ import {
   TurnOrchestrator,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  checkPixelArtInWorkspace,
   copyTrackedWorkspace,
   createRestrictedWorkspaceOps,
   createVisibleChatTurn,
@@ -55,11 +59,13 @@ import {
   inspectGlbInWorkspace,
   isProcessAlive,
   probeImageBytes,
+  processImageInWorkspace,
   pruneOrphanedExternalStaging,
   readDesignConstraintsFromSourceRev,
   readPlaytestScreenshotDataUrls,
   renameWithWindowsRetry,
   resolveWorkspacePath,
+  synthesizeProceduralWavBuffer,
   withExclusiveWorkspaceLock,
   type CasPruneResult,
   type CasStorageUsage,
@@ -92,6 +98,7 @@ import {
 import {
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
+  CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   CreateProjectRequestSchema,
   DeleteProviderSecretRequestSchema,
@@ -109,6 +116,7 @@ import {
   ListWorkspaceFilesRequestSchema,
   MAX_MANUAL_EDIT_BYTES,
   OpenProjectRequestSchema,
+  ProcessWorkspaceImageRequestSchema,
   PruneProjectCacheRequestSchema,
   ReadWorkspaceFileRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
@@ -122,9 +130,11 @@ import {
   SubmitPlanTurnRequestSchema,
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
+  SynthesizeProceduralAudioRequestSchema,
   UpdateLockedRulesRequestSchema,
   type AdoptInlineGeneratedImageRequest,
   type CancelActiveTurnRequest,
+  type CheckWorkspacePixelArtRequest,
   type CompactChatSessionRequest,
   type CompactChatSessionResult,
   type CreateProjectRequest,
@@ -143,6 +153,7 @@ import {
   type LanPreviewSessionInfo,
   type ListWorkspaceFilesRequest,
   type OpenProjectRequest,
+  type ProcessWorkspaceImageRequest,
   type PruneProjectCacheRequest,
   type ReadWorkspaceFileRequest,
   type ReadWorkspaceMediaAssetRequest,
@@ -157,6 +168,7 @@ import {
   type SubmitPlanTurnRequest,
   type SubmitRollbackRequest,
   type SubmitTuningSaveRequest,
+  type SynthesizeProceduralAudioRequest,
   type UpdateLockedRulesRequest,
 } from "./rpc.js";
 import { diffSourceSnapshots } from "./revision-diff.js";
@@ -296,6 +308,24 @@ export interface StudioTtsAssetResult {
   tts: TtsGenerationResult;
   outputPath?: string;
   turnResult?: TurnExecutionResult;
+}
+
+export interface StudioImageProcessResult extends TurnExecutionResult {
+  processResult?: Record<string, unknown>;
+}
+
+export interface StudioProceduralAudioResult {
+  wavDataUrl: string;
+  preset: AudioPresetId;
+  durationSec: number;
+  sampleRate: number;
+  bytes: number;
+  outputPath?: string;
+  committed?: boolean;
+  revision?: RevisionRecord;
+  workspaceSyncPending?: boolean;
+  turnResult?: TurnExecutionResult;
+  errorMessage?: string;
 }
 
 export interface StudioHostOptions {
@@ -2157,6 +2187,44 @@ export class StudioHost {
     throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);
   }
 
+  private async verifyActiveWorkspace(
+    ctx: OpenProjectSession,
+    baselineSourceRev: string,
+    signal: AbortSignal,
+    edits: SubmitManualFileEditRequest["edits"] = [],
+  ): Promise<void> {
+    signal.throwIfAborted();
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (!sync || sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
+      throw manualEditConflict("Active workspace synchronization is pending. Reopen the project before editing.");
+    }
+    const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+    for (const edit of edits) {
+      if (!edit.expectedSha256Hex) continue;
+      let bytes: Buffer;
+      try {
+        bytes = await ops.readBytes(edit.path, { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
+      } catch (err) {
+        signal.throwIfAborted();
+        throw manualEditConflict(`Cannot verify "${edit.path}" on disk. Reload the file before editing.`, err);
+      }
+      if (sha256Hex(bytes) !== edit.expectedSha256Hex.toLowerCase()) {
+        throw manualEditConflict(`"${edit.path}" changed on disk. Reload the file before editing.`);
+      }
+    }
+
+    let activeSourceRev: string;
+    try {
+      activeSourceRev = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
+    } catch (err) {
+      signal.throwIfAborted();
+      throw manualEditConflict("Cannot verify the active source tree. Review external workspace changes.", err);
+    }
+    if (activeSourceRev !== baselineSourceRev) {
+      throw manualEditConflict("The active workspace differs from the committed source. External edits were preserved.");
+    }
+  }
+
   /**
    * M4.1: Executes creator manual code edits through the full TurnOrchestrator verification gate
    * (isolated candidate -> optimistic SHA-256 check -> validate -> build -> dual-viewport Playtest -> commit vN+1),
@@ -2189,40 +2257,6 @@ export class StudioHost {
         (sync && sync.previewRev !== null
           ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
           : null) ?? (await (await createDeterministicStudioSession()).exportSnapshot());
-
-      const verifyActiveWorkspace = async (baselineSourceRev: string) => {
-        const { signal } = abortController;
-        signal.throwIfAborted();
-        const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
-        if (!sync || sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
-          throw manualEditConflict("Active workspace synchronization is pending. Reopen the project before editing.");
-        }
-        const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
-        for (const edit of req.edits) {
-          if (!edit.expectedSha256Hex) continue;
-          let bytes: Buffer;
-          try {
-            bytes = await ops.readBytes(edit.path, { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
-          } catch (err) {
-            signal.throwIfAborted();
-            throw manualEditConflict(`Cannot verify "${edit.path}" on disk. Reload the file before editing.`, err);
-          }
-          if (sha256Hex(bytes) !== edit.expectedSha256Hex.toLowerCase()) {
-            throw manualEditConflict(`"${edit.path}" changed on disk. Reload the file before editing.`);
-          }
-        }
-
-        let activeSourceRev: string;
-        try {
-          activeSourceRev = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
-        } catch (err) {
-          signal.throwIfAborted();
-          throw manualEditConflict("Cannot verify the active source tree. Review external workspace changes.", err);
-        }
-        if (activeSourceRev !== baselineSourceRev) {
-          throw manualEditConflict("The active workspace differs from the committed source. External edits were preserved.");
-        }
-      };
 
       const manualSession: CodingSession = {
         adapterKind: preservedSnap.adapterKind === "codex-cli" ? "codex-cli" : preservedSnap.adapterKind === "pi-sdk" ? "pi-sdk" : "mock",
@@ -2263,7 +2297,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: manualSession,
-        verifyActiveWorkspace,
+        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal, req.edits),
         maxAiRepairRounds: 0,
         command: isInitialCreate
           ? {
@@ -2985,6 +3019,368 @@ export class StudioHost {
     });
   }
 
+  async checkWorkspacePixelArt(
+    rawReq: CheckWorkspacePixelArtRequest,
+  ): Promise<PixelArtCheckReport & { path: string }> {
+    const req = CheckWorkspacePixelArtRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const safePath = assertSafeRelativePosixPath(req.relPath);
+    if (!safePath.toLowerCase().endsWith(".png")) {
+      throw new Error(`Pixel-art inspection supports PNG files only (got "${safePath}")`);
+    }
+    if (safePath.startsWith(".pressmake/") || safePath === ".pressmake" || safePath.startsWith("node_modules/")) {
+      throw new Error(`Pixel-art inspection targets a protected directory: "${safePath}"`);
+    }
+    return this.trackMaintenanceOp(ctx, async (abortController) => {
+      abortController.signal.throwIfAborted();
+      const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+      return checkPixelArtInWorkspace(ops, safePath, {
+        ...(req.expectedWidth !== undefined ? { width: req.expectedWidth } : {}),
+        ...(req.expectedHeight !== undefined ? { height: req.expectedHeight } : {}),
+        ...(req.maxColors !== undefined ? { maxColors: req.maxColors } : {}),
+        ...(req.outlineHex !== undefined ? { outlineHex: req.outlineHex } : {}),
+        ...(req.baselineRow !== undefined ? { baselineRow: req.baselineRow } : {}),
+      });
+    });
+  }
+
+  async processWorkspaceImage(
+    rawReq: ProcessWorkspaceImageRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioImageProcessResult> {
+    const req = ProcessWorkspaceImageRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before processing image: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const safeInput = assertSafeRelativePosixPath(req.inputPath);
+    if (!safeInput.toLowerCase().endsWith(".png")) {
+      throw new Error(`Image workshop inputPath must end with .png (got "${safeInput}")`);
+    }
+    if (safeInput.startsWith(".pressmake/") || safeInput === ".pressmake" || safeInput.startsWith("node_modules/")) {
+      throw new Error(`Image workshop inputPath targets a protected directory: "${safeInput}"`);
+    }
+    const safeOutput = req.outputPath !== undefined ? assertTrackedSourcePath(req.outputPath) : undefined;
+    if (safeOutput !== undefined && !safeOutput.toLowerCase().endsWith(".png")) {
+      throw new Error(`Image workshop outputPath must end with .png (got "${safeOutput}")`);
+    }
+    const safeOutputDir = req.outputDir !== undefined ? assertTrackedSourcePath(req.outputDir) : undefined;
+    if (req.op === "grid_split") {
+      const dir = safeOutputDir ?? path.posix.dirname(safeInput);
+      if (dir !== ".") assertTrackedSourcePath(dir);
+    } else if (safeOutput === undefined) {
+      assertTrackedSourcePath(safeInput);
+    }
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    const opLabels: Record<ProcessWorkspaceImageRequest["op"], string> = {
+      bg_remove: "抠图去背景",
+      trim: "自动裁边",
+      crop: "裁切图片",
+      resize: "调整尺寸",
+      grid_split: "雪碧图切帧",
+      fix_pixel_art: "像素画修复",
+    };
+    const summary = `工坊${opLabels[req.op]} ${safeOutput ?? safeInput}`;
+
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      const currentRev = latestProj.pointers.previewRev;
+      const currentCas = latestProj.pointers.casVersion;
+      if ((currentRev ?? 0) !== req.expectedRevision) {
+        throw new LedgerConflictError(
+          `Stale revision before image workshop op (expected rev=${req.expectedRevision}, current rev=${String(currentRev)})`,
+        );
+      }
+      if (currentCas !== req.expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Stale CAS version before image workshop op (expected cas=${req.expectedCasVersion}, current cas=${currentCas})`,
+        );
+      }
+
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const preservedSnap =
+        (sync && sync.previewRev !== null
+          ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+          : null) ?? makeInitialEmptySessionSnapshot();
+
+      let processResult: Record<string, unknown> | undefined;
+      const workshopSession: CodingSession = {
+        adapterKind: preservedSnap.adapterKind,
+        async run(runReq) {
+          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+          abortController.signal.throwIfAborted();
+          const res = await processImageInWorkspace(ops, {
+            op: req.op,
+            inputPath: safeInput,
+            ...(safeOutput !== undefined ? { outputPath: safeOutput } : {}),
+            ...(safeOutputDir !== undefined ? { outputDir: safeOutputDir } : {}),
+            ...(req.prefix !== undefined ? { prefix: req.prefix } : {}),
+            ...(req.tolerance !== undefined ? { tolerance: req.tolerance } : {}),
+            ...(req.keyColorHex !== undefined ? { keyColorHex: req.keyColorHex } : {}),
+            ...(req.feather !== undefined ? { feather: req.feather } : {}),
+            ...(req.padding !== undefined ? { padding: req.padding } : {}),
+            ...(req.x !== undefined ? { x: req.x } : {}),
+            ...(req.y !== undefined ? { y: req.y } : {}),
+            ...(req.width !== undefined ? { width: req.width } : {}),
+            ...(req.height !== undefined ? { height: req.height } : {}),
+            ...(req.interpolation !== undefined ? { interpolation: req.interpolation } : {}),
+            ...(req.cols !== undefined ? { cols: req.cols } : {}),
+            ...(req.rows !== undefined ? { rows: req.rows } : {}),
+            ...(req.skipEmpty !== undefined ? { skipEmpty: req.skipEmpty } : {}),
+            ...(req.targetWidth !== undefined ? { targetWidth: req.targetWidth } : {}),
+            ...(req.targetHeight !== undefined ? { targetHeight: req.targetHeight } : {}),
+            ...(req.mergeDistance !== undefined ? { mergeDistance: req.mergeDistance } : {}),
+            ...(req.preserveScale !== undefined ? { preserveScale: req.preserveScale } : {}),
+          }, abortController.signal);
+          processResult = res;
+
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: summary,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: preservedSnap.provider,
+            modelId: preservedSnap.modelId,
+            snapshot: preservedSnap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return preservedSnap;
+        },
+        async restore() {},
+      };
+
+      const isInitialCreate = req.expectedRevision === 0;
+      const turnResult = await this.runOrchestratedTurn({
+        ctx,
+        kind: isInitialCreate ? "create" : "edit",
+        turnToken,
+        abortController,
+        sessionOverride: workshopSession,
+        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
+        maxAiRepairRounds: 0,
+        command: isInitialCreate
+          ? {
+              commandId: `studio-img-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "create",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-img-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: req.expectedRevision,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "edit",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
+      });
+      return {
+        ...turnResult,
+        ...(processResult ? { processResult } : {}),
+      };
+    });
+  }
+
+  async synthesizeProceduralAudio(
+    rawReq: SynthesizeProceduralAudioRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioProceduralAudioResult> {
+    const req = SynthesizeProceduralAudioRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const synthParams = {
+      preset: req.preset,
+      ...(req.durationSec !== undefined ? { durationSec: req.durationSec } : {}),
+      ...(req.frequencyHz !== undefined ? { frequencyHz: req.frequencyHz } : {}),
+      ...(req.volume !== undefined ? { volume: req.volume } : {}),
+      ...(req.seed !== undefined ? { seed: req.seed } : {}),
+    };
+
+    if (!req.adoptIntoProject) {
+      return this.trackMaintenanceOp(ctx, async (abortController) => {
+        abortController.signal.throwIfAborted();
+        const synth = synthesizeProceduralWavBuffer(synthParams);
+        return {
+          wavDataUrl: `data:audio/wav;base64,${synth.wavBuffer.toString("base64")}`,
+          preset: synth.preset,
+          durationSec: synth.durationSec,
+          sampleRate: synth.sampleRate,
+          bytes: synth.bytes,
+        };
+      });
+    }
+
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before adopting procedural audio: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const { expectedRevision, expectedCasVersion } = req;
+    if (expectedRevision === undefined || expectedCasVersion === undefined) {
+      throw new Error("Procedural audio adoption requires expectedRevision and expectedCasVersion");
+    }
+    const outputPath = resolveSafeProceduralAudioOutputPath(req.outputPath, req.preset);
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      const currentRev = latestProj.pointers.previewRev;
+      const currentCas = latestProj.pointers.casVersion;
+      if ((currentRev ?? 0) !== expectedRevision) {
+        throw new LedgerConflictError(
+          `Stale revision before procedural audio adoption (expected rev=${req.expectedRevision}, current rev=${String(currentRev)})`,
+        );
+      }
+      if (currentCas !== expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Stale CAS version before procedural audio adoption (expected cas=${req.expectedCasVersion}, current cas=${currentCas})`,
+        );
+      }
+
+      abortController.signal.throwIfAborted();
+      const synth = synthesizeProceduralWavBuffer(synthParams);
+      const audioHash = sha256Hex(synth.wavBuffer);
+      const wavDataUrl = `data:audio/wav;base64,${synth.wavBuffer.toString("base64")}`;
+
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const preservedSnap =
+        (sync && sync.previewRev !== null
+          ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+          : null) ?? makeInitialEmptySessionSnapshot();
+      const summary = `合成程序化音效 ${outputPath} (${synth.preset}, ${synth.durationSec.toFixed(2)}s)`;
+
+      const synthSession: CodingSession = {
+        adapterKind: preservedSnap.adapterKind,
+        async run(runReq) {
+          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+          abortController.signal.throwIfAborted();
+          const manifestPath = "src/assets.manifest.json";
+          let manifest: AssetsManifest | undefined;
+          try {
+            manifest = AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath)));
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+          if (req.slotId !== undefined && !manifest?.slots.some((slot) => slot.slotId === req.slotId && slot.kind === "audio")) {
+            throw new Error(`Slot "${req.slotId}" must identify an existing audio slot in ${manifestPath}`);
+          }
+
+          abortController.signal.throwIfAborted();
+          await ops.writeBytes(outputPath, synth.wavBuffer, { maxFileBytes: 16 * 1024 * 1024 });
+          if (manifest) {
+            let changed = false;
+            const slots = manifest.slots.map((slot) => {
+              if (slot.kind !== "audio" || (slot.slotId !== req.slotId && slot.adoptedPath !== outputPath)) return slot;
+              changed = true;
+              return {
+                ...slot,
+                adoptedPath: outputPath,
+                adoptedHash: audioHash,
+                provenance: {
+                  source: "procedural" as const,
+                  license: "cc0-procedural",
+                  provider: "pressmake-synth",
+                  prompt: `preset:${synth.preset}`,
+                },
+              };
+            });
+            if (changed) {
+              await ops.writeText(manifestPath, `${JSON.stringify({ ...manifest, slots }, null, 2)}\n`);
+            }
+          }
+
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: summary,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: preservedSnap.provider,
+            modelId: preservedSnap.modelId,
+            snapshot: preservedSnap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return preservedSnap;
+        },
+        async restore() {},
+      };
+
+      const isInitialCreate = expectedRevision === 0;
+      const turnResult = await this.runOrchestratedTurn({
+        ctx,
+        kind: isInitialCreate ? "create" : "edit",
+        turnToken,
+        abortController,
+        sessionOverride: synthSession,
+        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
+        maxAiRepairRounds: 0,
+        command: isInitialCreate
+          ? {
+              commandId: `studio-sfx-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "create",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-sfx-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision,
+              expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "edit",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
+      });
+      return {
+        wavDataUrl,
+        preset: synth.preset,
+        durationSec: synth.durationSec,
+        sampleRate: synth.sampleRate,
+        bytes: synth.bytes,
+        outputPath,
+        committed: turnResult.committed,
+        ...(turnResult.revision ? { revision: turnResult.revision } : {}),
+        ...(turnResult.workspaceSyncPending ? { workspaceSyncPending: true } : {}),
+        turnResult,
+        ...(turnResult.errorMessage ? { errorMessage: turnResult.errorMessage } : {}),
+      };
+    });
+  }
+
   async generateAndAdoptAsset(
     rawReq: GenerateAndAdoptAssetRequest,
     turnOpts?: { turnToken?: string },
@@ -3701,6 +4097,18 @@ function resolveSafeTtsOutputPath(
   const candidate = `assets/audio/tts-${slug}${expectedExt}`;
   assertSafeRelativePosixPath(candidate);
   return candidate;
+}
+
+function resolveSafeProceduralAudioOutputPath(
+  requestedPath: string | undefined,
+  preset: AudioPresetId,
+): string {
+  if (requestedPath && requestedPath.trim()) {
+    const cleaned = requestedPath.trim();
+    const withExt = cleaned.toLowerCase().endsWith(".wav") ? cleaned : `${cleaned}.wav`;
+    return assertTrackedSourcePath(withExt);
+  }
+  return assertTrackedSourcePath(`assets/audio/sfx-${preset}.wav`);
 }
 
 function estimateTokensFromText(text: string): number {

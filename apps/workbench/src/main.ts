@@ -7,6 +7,7 @@ import {
   type AiEngineMode,
   type AiRequestErrorDiagnosis,
   type AiSettings,
+  type AudioPresetId,
   type BuiltinProviderOverride,
   type ByokApiProtocol,
   type ByokPresetId,
@@ -28,6 +29,7 @@ import {
   type MediaCapabilitiesStatus,
   type MediaDefaults,
   type MediaModelRef,
+  type PixelArtCheckReport,
   type ProviderCapability,
   type ProviderCatalogEntry,
   type RevisionCodeDiff,
@@ -45,7 +47,9 @@ import {
 import { CodeEditorController } from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
+import { SpriteSheetPlayer } from "./sprite-animator.js";
 import { SingleStageController } from "./stage-controller.js";
+import { SFX_STUDIO_PRESETS } from "./workshop-helpers.js";
 import type {
   ByokModelCatalogItem,
   ByokModelDiscoveryResult,
@@ -1240,6 +1244,14 @@ const state = {
   codexProbeSequence: 0,
   codexModelEdited: false,
   openAssetGenSlotId: null as string | null,
+  openWorkshopPath: null as string | null,
+  pixelArtCheckSeq: 0,
+  pixelArtCheckingPath: null as string | null,
+  pixelArtCheckByPath: new Map<string, PixelArtCheckReport & { path: string }>(),
+  lightboxMode: "static" as "static" | "anim",
+  sfxPreset: "jump" as AudioPresetId,
+  sfxRequestSeq: 0,
+  sfxRequest: null as { projectSessionId: string; seq: number } | null,
   engineCatalog: [] as StudioEngineCatalogItem[],
   storageUsage: null as CasStorageUsage | null,
   godotStatus: null as GodotEnvironmentStatus | null,
@@ -1272,6 +1284,8 @@ const state = {
 };
 
 let godotInstallPollTimer: ReturnType<typeof setInterval> | null = null;
+let spritePlayer: SpriteSheetPlayer | null = null;
+let lightboxImageLoad: AbortController | null = null;
 
 let mountingStage: { request: DeferredMountRequest; controller: AbortController } | null = null;
 
@@ -1443,13 +1457,37 @@ function bindWorkbenchDom() {
     ttsPreviewBox: el<HTMLDivElement>("tts-preview-box"),
     ttsPreviewMeta: el<HTMLDivElement>("tts-preview-meta"),
     ttsPreviewAudio: el<HTMLAudioElement>("tts-preview-audio"),
+    sfxPresetChips: el<HTMLDivElement>("sfx-preset-chips"),
+    sfxFreqInput: el<HTMLInputElement>("sfx-freq-input"),
+    sfxDurationInput: el<HTMLInputElement>("sfx-duration-input"),
+    sfxVolumeInput: el<HTMLInputElement>("sfx-volume-input"),
+    sfxSeedInput: el<HTMLInputElement>("sfx-seed-input"),
+    btnSfxRandomSeed: el<HTMLButtonElement>("btn-sfx-random-seed"),
+    sfxOutputPathInput: el<HTMLInputElement>("sfx-output-path-input"),
+    sfxStatusHint: el<HTMLSpanElement>("sfx-status-hint"),
+    btnSfxPreview: el<HTMLButtonElement>("btn-sfx-preview"),
+    btnSfxAdopt: el<HTMLButtonElement>("btn-sfx-adopt"),
+    sfxPreviewBox: el<HTMLDivElement>("sfx-preview-box"),
+    sfxPreviewMeta: el<HTMLDivElement>("sfx-preview-meta"),
+    sfxPreviewAudio: el<HTMLAudioElement>("sfx-preview-audio"),
     workspaceMediaList: el<HTMLDivElement>("workspace-media-list"),
     btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
     assetLightboxModal: el<HTMLDivElement>("asset-lightbox-modal"),
     btnCloseLightbox: el<HTMLButtonElement>("btn-close-lightbox"),
     lightboxTitle: el<HTMLElement>("lightbox-title"),
     lightboxMeta: el<HTMLParagraphElement>("lightbox-meta"),
+    btnLightboxModeStatic: el<HTMLButtonElement>("btn-lightbox-mode-static"),
+    btnLightboxModeAnim: el<HTMLButtonElement>("btn-lightbox-mode-anim"),
+    lightboxFrameStatus: el<HTMLSpanElement>("lightbox-frame-status"),
     lightboxImg: el<HTMLImageElement>("lightbox-img"),
+    lightboxAnimWrap: el<HTMLDivElement>("lightbox-anim-wrap"),
+    lightboxSpriteCanvas: el<HTMLCanvasElement>("lightbox-sprite-canvas"),
+    lightboxColsInput: el<HTMLInputElement>("lightbox-cols-input"),
+    lightboxRowsInput: el<HTMLInputElement>("lightbox-rows-input"),
+    lightboxFpsInput: el<HTMLInputElement>("lightbox-fps-input"),
+    btnLightboxPrevFrame: el<HTMLButtonElement>("btn-lightbox-prev-frame"),
+    btnLightboxPlayToggle: el<HTMLButtonElement>("btn-lightbox-play-toggle"),
+    btnLightboxNextFrame: el<HTMLButtonElement>("btn-lightbox-next-frame"),
     btnCodeRefresh: el<HTMLButtonElement>("btn-code-refresh"),
     codeFileTree: el<HTMLDivElement>("code-file-tree"),
     codeActivePath: el<HTMLElement>("code-active-path"),
@@ -3115,15 +3153,75 @@ function formatAudioDuration(sec?: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function setLightboxFrameStatus(status: string, hasFrame = false): void {
+  dom.lightboxFrameStatus.textContent = status;
+  dom.btnLightboxPlayToggle.disabled = !hasFrame;
+  dom.btnLightboxPrevFrame.disabled = !hasFrame;
+  dom.btnLightboxNextFrame.disabled = !hasFrame;
+}
+
+function setLightboxMode(mode: "static" | "anim"): void {
+  lightboxImageLoad?.abort();
+  lightboxImageLoad = null;
+  state.lightboxMode = mode;
+  const isAnim = mode === "anim";
+  dom.btnLightboxModeStatic.classList.toggle("active", !isAnim);
+  dom.btnLightboxModeStatic.setAttribute("aria-selected", String(!isAnim));
+  dom.btnLightboxModeAnim.classList.toggle("active", isAnim);
+  dom.btnLightboxModeAnim.setAttribute("aria-selected", String(isAnim));
+  dom.lightboxImg.classList.toggle("hidden", isAnim);
+  dom.lightboxAnimWrap.classList.toggle("hidden", !isAnim);
+
+  if (isAnim && spritePlayer) {
+    const img = dom.lightboxImg;
+    const applyFromLoadedImage = () => {
+      if (!spritePlayer) return;
+      const guessed = spritePlayer.setImage(img, true);
+      dom.lightboxColsInput.value = String(guessed.cols);
+      dom.lightboxRowsInput.value = String(guessed.rows);
+      const fps = Number(dom.lightboxFpsInput.value) || 8;
+      spritePlayer.setFps(fps);
+      if (guessed.cols * guessed.rows > 1) {
+        spritePlayer.play();
+      }
+    };
+    const showLoadError = () => {
+      spritePlayer?.dispose();
+      setLightboxFrameStatus("无法加载雪碧图");
+    };
+    if (img.complete) {
+      if (img.naturalWidth > 0) applyFromLoadedImage();
+      else showLoadError();
+    } else {
+      setLightboxFrameStatus("正在加载雪碧图…");
+      const loading = new AbortController();
+      lightboxImageLoad = loading;
+      const complete = (apply: () => void) => () => {
+        loading.abort();
+        lightboxImageLoad = null;
+        apply();
+      };
+      img.addEventListener("load", complete(applyFromLoadedImage), { signal: loading.signal });
+      img.addEventListener("error", complete(showLoadError), { signal: loading.signal });
+    }
+  } else {
+    spritePlayer?.dispose();
+    setLightboxFrameStatus("");
+    dom.btnLightboxPlayToggle.textContent = "播放";
+  }
+}
+
 function openAssetLightbox(title: string, meta: string, dataUrl: string): void {
   dom.lightboxTitle.textContent = title;
   dom.lightboxMeta.textContent = meta;
+  setLightboxMode("static");
   dom.lightboxImg.src = dataUrl;
   dom.assetLightboxModal.classList.add("open");
   dom.assetLightboxModal.setAttribute("aria-hidden", "false");
 }
 
 function closeAssetLightbox(): void {
+  setLightboxMode("static");
   dom.assetLightboxModal.classList.remove("open");
   dom.assetLightboxModal.setAttribute("aria-hidden", "true");
   dom.lightboxImg.removeAttribute("src");
@@ -3475,8 +3573,481 @@ async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
   }
 }
 
+function renderProceduralSfxStudio(): void {
+  dom.sfxPresetChips.replaceChildren();
+  for (const preset of SFX_STUDIO_PRESETS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `sfx-preset-chip${state.sfxPreset === preset.id ? " active" : ""}`;
+    chip.dataset.sfxPreset = preset.id;
+    chip.textContent = preset.labelZh;
+    chip.addEventListener("click", () => {
+      state.sfxPreset = preset.id;
+      dom.sfxFreqInput.value = String(preset.defaultFrequencyHz);
+      dom.sfxDurationInput.value = String(preset.defaultDurationSec);
+      dom.sfxOutputPathInput.value = `assets/audio/${preset.defaultFileName}`;
+      renderProceduralSfxStudio();
+    });
+    dom.sfxPresetChips.appendChild(chip);
+  }
+  const snap = state.snapshot;
+  const syncPending = isSyncPendingSnapshot(snap);
+  const inAb = Boolean(stage.getAbState()?.active);
+  const busy = Boolean(snap && state.sfxRequest?.projectSessionId === snap.projectSessionId);
+  const canPreview = Boolean(snap && !busy);
+  const canAdopt = Boolean(
+    canPreview &&
+      snap &&
+      !isAnyWriteRunning() &&
+      !inAb &&
+      !syncPending &&
+      !snap.needsRepair &&
+      (snap.pointers.previewRev !== null || snap.project.skeletonId === "blank"),
+  );
+  dom.btnSfxPreview.disabled = !canPreview;
+  dom.btnSfxAdopt.disabled = !canAdopt;
+  const activeDesc = SFX_STUDIO_PRESETS.find((p) => p.id === state.sfxPreset);
+  dom.sfxStatusHint.textContent = busy
+    ? `正在合成「${activeDesc?.labelZh ?? state.sfxPreset}」…`
+    : "点击「即时试听」不会写入磁盘；满意后点击「保存并接入项目」自动验证入库";
+}
+
+async function handleSynthesizeProceduralAudio(adoptIntoProject: boolean): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) {
+    showToast("请先打开或创建一个项目");
+    return;
+  }
+  if (state.projectSwitching || state.sfxRequest?.projectSessionId === snap.projectSessionId) return;
+  if (typeof desktop.synthesizeProceduralAudio !== "function") {
+    showToast("当前宿主暂不支持程序化音效合成");
+    return;
+  }
+  if (adoptIntoProject && isAnyWriteRunning()) {
+    showToast("当前有其他写入任务正在运行，请稍候");
+    return;
+  }
+  const origSessionId = snap.projectSessionId;
+  const seq = ++state.sfxRequestSeq;
+  const isCurrent = () => !state.projectSwitching && state.snapshot?.projectSessionId === origSessionId &&
+    state.sfxRequest?.seq === seq;
+  const durationSec = Math.max(0.05, Math.min(8, Number(dom.sfxDurationInput.value) || 0.22));
+  const frequencyHz = Math.max(60, Math.min(4000, Number(dom.sfxFreqInput.value) || 440));
+  const volume = Math.max(0.05, Math.min(1, Number(dom.sfxVolumeInput.value) || 0.65));
+  const seed = Math.max(0, Math.min(1_000_000, Math.round(Number(dom.sfxSeedInput.value) || 0)));
+  const rawOut = dom.sfxOutputPathInput.value.trim() || `assets/audio/sfx_${state.sfxPreset}.wav`;
+  const outputPath = rawOut.toLowerCase().endsWith(".wav") ? rawOut : `${rawOut}.wav`;
+
+  const turnToken = adoptIntoProject ? makeTurnToken("sfx") : undefined;
+  state.sfxRequest = { projectSessionId: origSessionId, seq };
+  if (adoptIntoProject && turnToken) {
+    state.isMutatingTurn = true;
+    state.activeTurnToken = turnToken;
+    state.activeTurnPhase = `保存程序化音效（${state.sfxPreset}）`;
+    updateStatusChrome();
+  }
+  renderProceduralSfxStudio();
+
+  try {
+    const res = await desktop.synthesizeProceduralAudio({
+      projectId: snap.project.projectId,
+      projectSessionId: origSessionId,
+      preset: state.sfxPreset,
+      durationSec,
+      frequencyHz,
+      volume,
+      seed,
+      ...(adoptIntoProject
+        ? {
+            outputPath,
+            adoptIntoProject: true,
+            expectedRevision: snap.pointers.previewRev ?? 0,
+            expectedCasVersion: snap.pointers.casVersion,
+            ...(turnToken ? { turnToken } : {}),
+          }
+        : { adoptIntoProject: false }),
+    });
+    if (!isCurrent()) return;
+    const latest = adoptIntoProject ? await refreshSnapshot(origSessionId) : null;
+    if (!isCurrent()) return;
+    const syncPending = Boolean(adoptIntoProject && res.committed &&
+      (res.workspaceSyncPending || res.turnResult?.workspaceSyncPending || isSyncPendingSnapshot(latest)));
+    if (syncPending) state.workspaceSyncPending = true;
+
+    dom.sfxPreviewAudio.src = res.wavDataUrl;
+    const savedPath = res.committed && !syncPending ? res.outputPath : undefined;
+    dom.sfxPreviewMeta.textContent = `${res.preset} · ${formatAudioDuration(res.durationSec)} · ${res.sampleRate}Hz · ${formatBytes(res.bytes)}${savedPath ? ` · ${savedPath}` : "（仅内存试听）"}`;
+    dom.sfxPreviewBox.classList.remove("hidden");
+    void dom.sfxPreviewAudio.play().catch(() => {});
+
+    if (adoptIntoProject) {
+      resetWorkspaceMedia();
+      renderAssetsPanel();
+      renderVersionPopover();
+      void refreshWorkspaceMediaSection();
+      if (res.committed && res.revision) {
+        if (syncPending) {
+          addNote("agent", `音效已随 v${res.revision.revision} 写入账本，重新打开项目可恢复工作区同步。`);
+          showToast("音效版本已保存，工作区待恢复同步", 4200);
+        } else {
+          addNote("agent", `已合成程序化音效并写入 ${res.outputPath ?? outputPath}（保存为 v${res.revision.revision}）。`, {
+            subtext: `预设 ${res.preset} · ${formatAudioDuration(res.durationSec)} · ${formatBytes(res.bytes)}`,
+          });
+          await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+          if (isCurrent()) showToast(`音效已保存并接入项目（v${res.revision.revision}）`);
+        }
+      } else {
+        showToast(`音效未通过版本校验：${res.errorMessage ?? "已保留旧版"}`, 4200);
+      }
+    } else {
+      showToast(`已生成程序化试听音频（${formatAudioDuration(res.durationSec)}）`);
+    }
+  } catch (err) {
+    if (isCurrent()) {
+      showToast(`程序化音效合成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+  } finally {
+    const shouldRender = isCurrent();
+    if (state.sfxRequest?.seq === seq) state.sfxRequest = null;
+    if (adoptIntoProject && turnToken && state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+    }
+    if (shouldRender) {
+      updateStatusChrome();
+      renderProceduralSfxStudio();
+    }
+  }
+}
+
+async function handleCheckPixelArt(relPath: string): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || state.projectSwitching || typeof desktop.checkWorkspacePixelArt !== "function") return;
+  const seq = ++state.pixelArtCheckSeq;
+  const isCurrent = () => seq === state.pixelArtCheckSeq && isCurrentWorkspaceRevision(snap);
+  state.pixelArtCheckingPath = relPath;
+  renderAssetsPanel();
+  try {
+    const report = await desktop.checkWorkspacePixelArt({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      relPath,
+    });
+    if (!isCurrent()) return;
+    state.pixelArtCheckByPath.set(relPath, report);
+    showToast(
+      report.passed
+        ? `像素画体检通过（逻辑网格 ${report.logicalWidth}×${report.logicalHeight}，${report.paletteSize} 色）`
+        : `发现像素画问题：${report.items.filter((i) => i.status === "fail").map((i) => i.labelZh).join("、")}`,
+      3600,
+    );
+  } catch (err) {
+    if (isCurrent()) {
+      showToast(`像素画体检失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  } finally {
+    if (seq === state.pixelArtCheckSeq) state.pixelArtCheckingPath = null;
+    if (isCurrent()) renderAssetsPanel();
+  }
+}
+
+async function handleWorkshopProcess(
+  inputPath: string,
+  params: Omit<
+    Parameters<PressMakeDesktopBridge["processWorkspaceImage"]>[0],
+    "projectId" | "projectSessionId" | "inputPath" | "expectedRevision" | "expectedCasVersion" | "turnToken"
+  >,
+  actionLabel: string,
+): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || snap.pointers.previewRev === null) {
+    showToast("请等待项目初始化完成后再处理图片");
+    return;
+  }
+  if (typeof desktop.processWorkspaceImage !== "function") {
+    showToast("当前宿主暂不支持图片工坊处理");
+    return;
+  }
+  if (isAnyWriteRunning()) {
+    showToast("当前有其他写入任务正在运行，请稍候");
+    return;
+  }
+  const origSessionId = snap.projectSessionId;
+  const turnToken = makeTurnToken("img-op");
+  state.isMutatingTurn = true;
+  state.activeTurnToken = turnToken;
+  state.activeTurnPhase = `图片工坊：${actionLabel}`;
+  updateStatusChrome();
+  renderAssetsPanel();
+
+  try {
+    const res = await desktop.processWorkspaceImage({
+      projectId: snap.project.projectId,
+      projectSessionId: origSessionId,
+      inputPath,
+      ...params,
+      expectedRevision: snap.pointers.previewRev,
+      expectedCasVersion: snap.pointers.casVersion,
+      turnToken,
+    });
+    if (state.snapshot?.projectSessionId !== origSessionId) return;
+    const latest = await refreshSnapshot(origSessionId);
+    if (state.snapshot?.projectSessionId !== origSessionId) return;
+    const syncPending = Boolean(res.committed && (res.workspaceSyncPending || isSyncPendingSnapshot(latest)));
+    if (syncPending) state.workspaceSyncPending = true;
+    resetWorkspaceMedia();
+    renderAssetsPanel();
+    renderVersionPopover();
+    void refreshWorkspaceMediaSection();
+    if (res.committed && res.revision) {
+      if (syncPending) {
+        addNote("agent", `图片工坊「${actionLabel}」已随 v${res.revision.revision} 写入账本，重新打开项目可恢复工作区同步。`);
+        showToast("图片版本已保存，工作区待恢复同步", 4200);
+      } else {
+        addNote("agent", `图片工坊「${actionLabel}」已完成（${inputPath}，保存为 v${res.revision.revision}）。`);
+        await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+        if (state.snapshot?.projectSessionId === origSessionId) {
+          showToast(`已${actionLabel}并提交新版本（v${res.revision.revision}）`);
+        }
+      }
+    } else {
+      showToast(`${actionLabel}未通过验证门禁：${res.errorMessage ?? "已保留旧版"}`, 4200);
+    }
+  } catch (err) {
+    if (state.snapshot?.projectSessionId === origSessionId) {
+      showToast(`${actionLabel}失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+  } finally {
+    if (state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+    }
+    updateStatusChrome();
+    if (state.snapshot?.projectSessionId === origSessionId) {
+      renderAssetsPanel();
+    }
+  }
+}
+
+function buildSpriteWorkshopDrawer(
+  relPath: string,
+  actionsDisabled: boolean,
+  defaultW?: number,
+  defaultH?: number,
+): HTMLDivElement {
+  const box = document.createElement("div");
+  box.className = "sprite-workshop-box";
+
+  const quickRow = document.createElement("div");
+  quickRow.className = "sprite-workshop-actions";
+
+  const tolLabel = document.createElement("label");
+  tolLabel.style.display = "inline-flex";
+  tolLabel.style.alignItems = "center";
+  tolLabel.style.gap = "4px";
+  tolLabel.style.fontSize = "11px";
+  tolLabel.style.color = "var(--pm-text-2)";
+  const tolSpan = document.createElement("span");
+  tolSpan.textContent = "容差";
+  const tolInput = document.createElement("input");
+  tolInput.type = "number";
+  tolInput.min = "0";
+  tolInput.max = "120";
+  tolInput.value = "28";
+  tolInput.className = "text-field sprite-workshop-num";
+  tolLabel.append(tolSpan, tolInput);
+
+  const btnBgRemove = document.createElement("button");
+  btnBgRemove.type = "button";
+  btnBgRemove.className = "outline-btn";
+  btnBgRemove.textContent = "抠图去背景";
+  btnBgRemove.disabled = actionsDisabled;
+  btnBgRemove.addEventListener("click", () => {
+    const tol = Math.max(0, Math.min(255, Number(tolInput.value) || 28));
+    void handleWorkshopProcess(relPath, { op: "bg_remove", tolerance: tol, feather: 6 }, "抠图去背景");
+  });
+
+  const btnTrim = document.createElement("button");
+  btnTrim.type = "button";
+  btnTrim.className = "outline-btn";
+  btnTrim.textContent = "自动裁边";
+  btnTrim.disabled = actionsDisabled;
+  btnTrim.addEventListener("click", () => {
+    void handleWorkshopProcess(relPath, { op: "trim", padding: 2 }, "自动裁边");
+  });
+
+  const pixelGridSelect = document.createElement("select");
+  pixelGridSelect.className = "text-field";
+  pixelGridSelect.style.height = "25px";
+  pixelGridSelect.style.fontSize = "11px";
+  pixelGridSelect.style.width = "auto";
+  for (const [val, label] of [
+    ["auto", "网格:自动"],
+    ["16", "16×16"],
+    ["32", "32×32"],
+    ["64", "64×64"],
+  ] as const) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    pixelGridSelect.appendChild(opt);
+  }
+
+  const btnFixPixel = document.createElement("button");
+  btnFixPixel.type = "button";
+  btnFixPixel.className = "primary-btn";
+  btnFixPixel.textContent = "像素画修复";
+  btnFixPixel.disabled = actionsDisabled;
+  btnFixPixel.addEventListener("click", () => {
+    const chosen = pixelGridSelect.value;
+    const dim = chosen === "auto" ? undefined : Number(chosen);
+    void handleWorkshopProcess(
+      relPath,
+      {
+        op: "fix_pixel_art",
+        ...(dim ? { targetWidth: dim, targetHeight: dim } : {}),
+        preserveScale: true,
+      },
+      "像素画修复",
+    );
+  });
+
+  const btnCheckPixel = document.createElement("button");
+  btnCheckPixel.type = "button";
+  btnCheckPixel.className = "outline-btn";
+  btnCheckPixel.textContent = state.pixelArtCheckingPath === relPath ? "体检中…" : "像素画体检";
+  btnCheckPixel.disabled = !state.snapshot || state.pixelArtCheckingPath === relPath;
+  btnCheckPixel.addEventListener("click", () => {
+    void handleCheckPixelArt(relPath);
+  });
+
+  quickRow.append(tolLabel, btnBgRemove, btnTrim, pixelGridSelect, btnFixPixel, btnCheckPixel);
+
+  // Row 2: Grid split + Resize
+  const row2 = document.createElement("div");
+  row2.className = "sprite-workshop-row";
+
+  const colsInput = document.createElement("input");
+  colsInput.type = "number";
+  colsInput.min = "1";
+  colsInput.max = "32";
+  colsInput.value = "4";
+  colsInput.className = "text-field sprite-workshop-num";
+  const rowsInput = document.createElement("input");
+  rowsInput.type = "number";
+  rowsInput.min = "1";
+  rowsInput.max = "32";
+  rowsInput.value = "1";
+  rowsInput.className = "text-field sprite-workshop-num";
+  const splitLabel = document.createElement("label");
+  splitLabel.append("切帧 ", colsInput, "×", rowsInput);
+
+  const btnSplit = document.createElement("button");
+  btnSplit.type = "button";
+  btnSplit.className = "outline-btn";
+  btnSplit.style.height = "24px";
+  btnSplit.style.fontSize = "11px";
+  btnSplit.textContent = "雪碧图切帧";
+  btnSplit.disabled = actionsDisabled;
+  btnSplit.addEventListener("click", () => {
+    const cols = Math.max(1, Math.min(32, Math.round(Number(colsInput.value) || 4)));
+    const rows = Math.max(1, Math.min(32, Math.round(Number(rowsInput.value) || 1)));
+    void handleWorkshopProcess(relPath, { op: "grid_split", cols, rows, skipEmpty: true }, `雪碧图切帧 (${cols}×${rows})`);
+  });
+
+  const wInput = document.createElement("input");
+  wInput.type = "number";
+  wInput.min = "4";
+  wInput.max = "2048";
+  wInput.value = String(defaultW && defaultW > 0 ? defaultW : 64);
+  wInput.className = "text-field sprite-workshop-num";
+  const hInput = document.createElement("input");
+  hInput.type = "number";
+  hInput.min = "4";
+  hInput.max = "2048";
+  hInput.value = String(defaultH && defaultH > 0 ? defaultH : 64);
+  hInput.className = "text-field sprite-workshop-num";
+  const interpSelect = document.createElement("select");
+  interpSelect.className = "text-field";
+  interpSelect.style.height = "24px";
+  interpSelect.style.fontSize = "11px";
+  interpSelect.style.width = "auto";
+  for (const [val, lbl] of [
+    ["nearest", "最近邻(像素)"],
+    ["bilinear", "双线性"],
+  ] as const) {
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = lbl;
+    interpSelect.appendChild(o);
+  }
+  const resizeLabel = document.createElement("label");
+  resizeLabel.append("缩放 ", wInput, "×", hInput);
+
+  const btnResize = document.createElement("button");
+  btnResize.type = "button";
+  btnResize.className = "outline-btn";
+  btnResize.style.height = "24px";
+  btnResize.style.fontSize = "11px";
+  btnResize.textContent = "应用缩放";
+  btnResize.disabled = actionsDisabled;
+  btnResize.addEventListener("click", () => {
+    const width = Math.max(4, Math.min(2048, Math.round(Number(wInput.value) || 64)));
+    const height = Math.max(4, Math.min(2048, Math.round(Number(hInput.value) || 64)));
+    const interpolation = interpSelect.value === "bilinear" ? "bilinear" : "nearest";
+    void handleWorkshopProcess(relPath, { op: "resize", width, height, interpolation }, `缩放至 ${width}×${height}`);
+  });
+
+  row2.append(splitLabel, btnSplit, resizeLabel, interpSelect, btnResize);
+  box.append(quickRow, row2);
+
+  // Pixel-art inspection report (read-only)
+  const report = state.pixelArtCheckByPath.get(relPath);
+  if (report) {
+    const reportEl = document.createElement("div");
+    reportEl.className = "pixel-check-report";
+    const head = document.createElement("div");
+    head.className = "pixel-check-head";
+    const summary = document.createElement("strong");
+    summary.textContent = `${report.passed ? "✓ 像素画体检通过" : "⚠ 检测到像素画瑕疵"} · 逻辑网格 ${report.logicalWidth}×${report.logicalHeight} · ${report.scale}x · ${report.paletteSize} 色`;
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "outline-btn";
+    clearBtn.style.height = "20px";
+    clearBtn.style.fontSize = "10px";
+    clearBtn.textContent = "收起报告";
+    clearBtn.addEventListener("click", () => {
+      state.pixelArtCheckByPath.delete(relPath);
+      renderAssetsPanel();
+    });
+    head.append(summary, clearBtn);
+
+    const grid = document.createElement("div");
+    grid.className = "pixel-check-grid";
+    for (const item of report.items) {
+      const pill = document.createElement("div");
+      const statusCls = item.status === "fail" ? "is-fail" : item.status === "pass" ? "is-pass" : "";
+      const icon = item.status === "fail" ? "✕" : item.status === "pass" ? "✓" : "•";
+      pill.className = `pixel-check-pill ${statusCls}`.trim();
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = `${icon} ${item.labelZh}`;
+      const detailEl = document.createElement("span");
+      detailEl.textContent = item.expected ? `${item.value}（期望 ${item.expected}）` : item.value;
+      pill.append(nameEl, detailEl);
+      grid.appendChild(pill);
+    }
+    reportEl.append(head, grid);
+    box.appendChild(reportEl);
+  }
+
+  return box;
+}
+
 function renderAssetsPanel(): void {
   renderMediaCapabilitiesUi();
+  renderProceduralSfxStudio();
   dom.assetSlotGrid.innerHTML = "";
   const snap = state.snapshot;
   const allSlots = snap?.assetsManifest?.slots ?? [];
@@ -3589,8 +4160,27 @@ function renderAssetsPanel(): void {
     });
 
     actions.append(aiGenBtn, importBtn);
+    if (slot.adoptedPath.toLowerCase().endsWith(".png")) {
+      const workshopBtn = document.createElement("button");
+      workshopBtn.type = "button";
+      workshopBtn.className = "outline-btn";
+      workshopBtn.textContent = state.openWorkshopPath === slot.adoptedPath ? "收起工坊" : "工坊处理";
+      workshopBtn.disabled = !snap;
+      workshopBtn.addEventListener("click", () => {
+        state.openWorkshopPath = state.openWorkshopPath === slot.adoptedPath ? null : slot.adoptedPath;
+        if (state.openWorkshopPath) state.openAssetGenSlotId = null;
+        renderAssetsPanel();
+      });
+      actions.appendChild(workshopBtn);
+    }
     topRow.append(left, actions);
     wrap.appendChild(topRow);
+
+    if (state.openWorkshopPath === slot.adoptedPath) {
+      wrap.appendChild(
+        buildSpriteWorkshopDrawer(slot.adoptedPath, actionsDisabled, slot.expectedWidth, slot.expectedHeight),
+      );
+    }
 
     if (state.openAssetGenSlotId === slot.slotId) {
       const caps = getEffectiveMediaCapabilities();
@@ -3682,7 +4272,14 @@ function renderAssetsPanel(): void {
 
   for (const imgFile of extraImages) {
     const wrap = document.createElement("div");
-    wrap.className = "slot-row";
+    wrap.className = "slot-row slot-row-wrap";
+    const topRow = document.createElement("div");
+    topRow.style.display = "flex";
+    topRow.style.justifyContent = "space-between";
+    topRow.style.alignItems = "center";
+    topRow.style.width = "100%";
+    topRow.style.gap = "10px";
+
     const left = document.createElement("div");
     left.className = "slot-left";
     const swatch = document.createElement("button");
@@ -3700,10 +4297,32 @@ function renderAssetsPanel(): void {
     if (snap) {
       populateImageSwatch(swatch, snap, imgFile.path, title.textContent, sub);
     }
+    const right = document.createElement("div");
+    right.className = "slot-actions";
     const badge = document.createElement("span");
     badge.className = "secret-badge";
     badge.textContent = "项目图片";
-    wrap.append(left, badge);
+    right.appendChild(badge);
+    if (imgFile.path.toLowerCase().endsWith(".png")) {
+      const workshopBtn = document.createElement("button");
+      workshopBtn.type = "button";
+      workshopBtn.className = "outline-btn";
+      workshopBtn.textContent = state.openWorkshopPath === imgFile.path ? "收起工坊" : "工坊处理";
+      workshopBtn.disabled = !snap;
+      workshopBtn.addEventListener("click", () => {
+        state.openWorkshopPath = state.openWorkshopPath === imgFile.path ? null : imgFile.path;
+        renderAssetsPanel();
+      });
+      right.appendChild(workshopBtn);
+    }
+    topRow.append(left, right);
+    wrap.appendChild(topRow);
+    if (state.openWorkshopPath === imgFile.path) {
+      const cachedImg = snap ? state.mediaPreviewCache.get(mediaCacheKey(snap, imgFile.path)) : undefined;
+      wrap.appendChild(
+        buildSpriteWorkshopDrawer(imgFile.path, actionsDisabled, cachedImg?.width, cachedImg?.height),
+      );
+    }
     dom.assetSlotGrid.appendChild(wrap);
   }
 }
@@ -4235,6 +4854,9 @@ function resetWorkspaceMedia(): void {
   state.mediaLoadSeq++;
   state.workspaceImages = [];
   state.mediaPreviewCache.clear();
+  state.pixelArtCheckSeq++;
+  state.pixelArtCheckingPath = null;
+  state.pixelArtCheckByPath.clear();
   destroyWorkspaceMediaElements();
 }
 
@@ -5992,6 +6614,14 @@ function resetWorkspacePanels(): void {
   state.ttsLastResult = null;
   dom.ttsPreviewBox.classList.add("hidden");
   dom.ttsPreviewAudio.removeAttribute("src");
+  state.sfxRequest = null;
+  dom.sfxPreviewBox.classList.add("hidden");
+  dom.sfxPreviewAudio.pause();
+  dom.sfxPreviewAudio.removeAttribute("src");
+  dom.sfxPreviewAudio.load();
+  dom.sfxPreviewMeta.textContent = "";
+  state.openWorkshopPath = null;
+  closeAssetLightbox();
   resetWorkspaceMedia();
   renderCodeFileTree();
   updateCodeEditorChrome();
@@ -11081,6 +11711,22 @@ function wireEvents(): void {
   dom.assetLightboxModal.addEventListener("click", (e) => {
     if (e.target === dom.assetLightboxModal) closeAssetLightbox();
   });
+  dom.btnLightboxModeStatic.addEventListener("click", () => setLightboxMode("static"));
+  dom.btnLightboxModeAnim.addEventListener("click", () => setLightboxMode("anim"));
+  const syncLightboxGrid = () => {
+    if (!spritePlayer) return;
+    const cols = Math.max(1, Math.min(32, Math.round(Number(dom.lightboxColsInput.value) || 1)));
+    const rows = Math.max(1, Math.min(32, Math.round(Number(dom.lightboxRowsInput.value) || 1)));
+    spritePlayer.setGrid(cols, rows);
+  };
+  dom.lightboxColsInput.addEventListener("change", syncLightboxGrid);
+  dom.lightboxRowsInput.addEventListener("change", syncLightboxGrid);
+  dom.lightboxFpsInput.addEventListener("change", () => {
+    spritePlayer?.setFps(Number(dom.lightboxFpsInput.value) || 8);
+  });
+  dom.btnLightboxPlayToggle.addEventListener("click", () => spritePlayer?.toggle());
+  dom.btnLightboxPrevFrame.addEventListener("click", () => spritePlayer?.step(-1));
+  dom.btnLightboxNextFrame.addEventListener("click", () => spritePlayer?.step(1));
   dom.btnAiCancel.addEventListener("click", () => closeAiSettingsModal());
   dom.aiSettingsModal.addEventListener("click", (e) => {
     if (e.target === dom.aiSettingsModal) closeAiSettingsModal();
@@ -11535,6 +12181,11 @@ function wireEvents(): void {
   });
   dom.btnTtsPreview.addEventListener("click", () => void handleGenerateTts(false));
   dom.btnTtsAdopt.addEventListener("click", () => void handleGenerateTts(true));
+  dom.btnSfxRandomSeed.addEventListener("click", () => {
+    dom.sfxSeedInput.value = String(Math.floor(Math.random() * 100_000));
+  });
+  dom.btnSfxPreview.addEventListener("click", () => void handleSynthesizeProceduralAudio(false));
+  dom.btnSfxAdopt.addEventListener("click", () => void handleSynthesizeProceduralAudio(true));
 
   dom.btnRefreshMediaAssets.addEventListener("click", () => {
     resetWorkspaceMedia();
@@ -12047,7 +12698,19 @@ async function init(): Promise<void> {
         dom.codeCursorPos.textContent = `Ln ${pos.line}, Col ${pos.col}`;
       },
     });
+    spritePlayer = new SpriteSheetPlayer(dom.lightboxSpriteCanvas, {
+      onFrameRendered: (rect) => {
+        setLightboxFrameStatus(`帧 ${rect.index + 1} / ${rect.totalFrames} (${rect.sw}×${rect.sh})`, true);
+      },
+      onInvalidGrid: ({ imageWidth, imageHeight, cols, rows }) => {
+        setLightboxFrameStatus(`图片 ${imageWidth}×${imageHeight} 无法按 ${cols}×${rows} 等分，请调整行列。`);
+      },
+      onPlayStateChange: (playing) => {
+        dom.btnLightboxPlayToggle.textContent = playing ? "暂停" : "播放";
+      },
+    });
     populateTtsModelAndVoiceSelects();
+    renderProceduralSfxStudio();
     wireEvents();
     exposeTestHook();
 

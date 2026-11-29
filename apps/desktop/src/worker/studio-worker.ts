@@ -480,6 +480,20 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["generateTtsAsset"]>[0],
           { turnToken: req.id },
         );
+      case "processWorkspaceImage":
+        return host.processWorkspaceImage(
+          req.params as Parameters<StudioHost["processWorkspaceImage"]>[0],
+          { turnToken: req.id },
+        );
+      case "checkWorkspacePixelArt":
+        return host.checkWorkspacePixelArt(
+          req.params as Parameters<StudioHost["checkWorkspacePixelArt"]>[0],
+        );
+      case "synthesizeProceduralAudio":
+        return host.synthesizeProceduralAudio(
+          req.params as Parameters<StudioHost["synthesizeProceduralAudio"]>[0],
+          { turnToken: req.id },
+        );
       case "adoptInlineGeneratedImage":
         return host.adoptInlineGeneratedImage(
           req.params as Parameters<StudioHost["adoptInlineGeneratedImage"]>[0],

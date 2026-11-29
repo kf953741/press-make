@@ -12,6 +12,8 @@ export type {
   PreviewSessionInfo,
   RevisionDiffSummary,
   SequencedStudioEvent,
+  StudioImageProcessResult,
+  StudioProceduralAudioResult,
   StudioProjectSnapshot,
   StudioRollbackResult,
 } from "./host.js";

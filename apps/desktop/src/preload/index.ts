@@ -36,6 +36,12 @@ const api = {
   generateAndAdoptAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.generateAndAdoptAsset, req),
   generateTtsAsset: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.generateTtsAsset, req),
+  processWorkspaceImage: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.processWorkspaceImage, req),
+  checkWorkspacePixelArt: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.checkWorkspacePixelArt, req),
+  synthesizeProceduralAudio: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.synthesizeProceduralAudio, req),
   adoptInlineGeneratedImage: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.adoptInlineGeneratedImage, req),
   updateLockedRules: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateLockedRules, req),

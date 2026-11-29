@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
+  AudioPresetIdSchema,
   LockedRuleSchema,
+  MAX_PIXEL_ART_TARGET_DIMENSION,
   SafeNonNegativeIntSchema,
   StableObjectRefSchema,
   TtsSpeakerSpecSchema,
@@ -400,3 +402,74 @@ export interface CompactChatSessionResult {
   estimatedTokensBefore?: number;
   estimatedTokensAfter?: number;
 }
+
+// M7: All-in-One Asset Workshop (Sprite Post-Processing, Pixel-Art QA & Procedural Audio)
+export const ProcessWorkspaceImageRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    op: z.enum(["bg_remove", "trim", "crop", "resize", "grid_split", "fix_pixel_art"]),
+    inputPath: z.string().trim().min(1).max(256),
+    outputPath: z.string().trim().min(1).max(256).optional(),
+    outputDir: z.string().trim().min(1).max(256).optional(),
+    prefix: z.string().trim().min(1).max(64).optional(),
+    tolerance: z.number().finite().min(0).max(255).optional(),
+    keyColorHex: z.string().trim().regex(/^#?[0-9a-f]{6}$/i).optional(),
+    feather: z.number().finite().min(0).max(64).optional(),
+    padding: z.number().int().min(0).max(64).optional(),
+    x: z.number().int().min(0).max(8192).optional(),
+    y: z.number().int().min(0).max(8192).optional(),
+    width: z.number().int().min(1).max(4096).optional(),
+    height: z.number().int().min(1).max(4096).optional(),
+    interpolation: z.enum(["nearest", "bilinear"]).optional(),
+    cols: z.number().int().min(1).max(32).optional(),
+    rows: z.number().int().min(1).max(32).optional(),
+    skipEmpty: z.boolean().optional(),
+    targetWidth: z.number().int().min(1).max(MAX_PIXEL_ART_TARGET_DIMENSION).optional(),
+    targetHeight: z.number().int().min(1).max(MAX_PIXEL_ART_TARGET_DIMENSION).optional(),
+    mergeDistance: z.number().finite().min(0).max(64).optional(),
+    preserveScale: z.boolean().optional(),
+    expectedRevision: z.number().int().nonnegative(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type ProcessWorkspaceImageRequest = z.infer<typeof ProcessWorkspaceImageRequestSchema>;
+
+export const CheckWorkspacePixelArtRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    relPath: z.string().trim().min(1).max(256),
+    expectedWidth: z.number().int().min(1).max(4096).optional(),
+    expectedHeight: z.number().int().min(1).max(4096).optional(),
+    maxColors: z.number().int().min(1).max(256).optional(),
+    outlineHex: z.string().trim().regex(/^#?[0-9a-f]{6}$/i).optional(),
+    baselineRow: z.number().int().min(0).max(4095).optional(),
+  })
+  .strict();
+export type CheckWorkspacePixelArtRequest = z.infer<typeof CheckWorkspacePixelArtRequestSchema>;
+
+export const SynthesizeProceduralAudioRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    preset: AudioPresetIdSchema,
+    durationSec: z.number().finite().min(0.05).max(8).optional(),
+    frequencyHz: z.number().finite().min(60).max(4000).optional(),
+    volume: z.number().finite().min(0.05).max(1).optional(),
+    seed: z.number().int().min(0).max(1_000_000).optional(),
+    slotId: z.string().trim().min(1).max(128).optional(),
+    outputPath: z.string().trim().min(1).max(256).optional(),
+    adoptIntoProject: z.boolean().default(false),
+    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedCasVersion: SafeNonNegativeIntSchema.optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .superRefine((req, ctx) => {
+    if (!req.adoptIntoProject) return;
+    for (const field of ["expectedRevision", "expectedCasVersion"] as const) {
+      if (req[field] === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: `${field} is required for audio adoption` });
+      }
+    }
+  });
+export type SynthesizeProceduralAudioRequest = z.input<typeof SynthesizeProceduralAudioRequestSchema>;

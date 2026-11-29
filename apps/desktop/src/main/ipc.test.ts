@@ -779,6 +779,9 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
     };
     if (method === "getRevisionSummary") return { request: req };
     if (method === "generateTtsAsset") return { tts: { bytesBase64: "AAAA", mediaType: "audio/wav", sampleRate: 24000, durationSec: 1, provider: "gemini-tts", model: "gemini-3.1-flash-tts-preview", voice: "Sadaltager", costUsd: 0 }, outputPath: "assets/audio/tts-test.wav", req };
+    if (method === "processWorkspaceImage") return { committed: true, processResult: { op: (req as Record<string, unknown>)?.op }, req };
+    if (method === "checkWorkspacePixelArt") return { passed: true, width: 32, height: 32, logicalWidth: 16, logicalHeight: 16, scale: 2, paletteSize: 4, semiTransparentPixels: 0, opaquePixels: 64, isolatedPixels: 0, outlineCoverage: 1, baselineRow: 15, items: [], path: (req as Record<string, unknown>)?.relPath };
+    if (method === "synthesizeProceduralAudio") return { wavDataUrl: "data:audio/wav;base64,UklGRg==", preset: (req as Record<string, unknown>)?.preset, durationSec: 0.22, sampleRate: 22050, bytes: 1000, req };
     return {};
   });
 
@@ -922,6 +925,55 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
     await expect(invoke(IPC_CHANNELS.getRevisionSummary, {
       projectId: "proj-m5", projectSessionId, revision: 1, includeFileDiff: false,
     })).resolves.toMatchObject({ request: { includeFileDiff: false } });
+
+    // 7. M7: Asset workshop IPC channels enforce trusted sender + session binding
+    await expect(
+      invoke(IPC_CHANNELS.checkWorkspacePixelArt, {
+        projectId: "proj-m5",
+        projectSessionId,
+        relPath: "assets/hero.png",
+      }),
+    ).resolves.toMatchObject({ passed: true, path: "assets/hero.png" });
+    await expect(
+      invoke(IPC_CHANNELS.processWorkspaceImage, {
+        projectId: "proj-m5",
+        projectSessionId,
+        op: "fix_pixel_art",
+        inputPath: "assets/hero.png",
+        expectedRevision: 1,
+        expectedCasVersion: 1,
+      }),
+    ).resolves.toMatchObject({ committed: true, processResult: { op: "fix_pixel_art" } });
+    await expect(
+      invoke(IPC_CHANNELS.synthesizeProceduralAudio, {
+        projectId: "proj-m5",
+        projectSessionId,
+        preset: "coin",
+        adoptIntoProject: false,
+      }),
+    ).resolves.toMatchObject({ preset: "coin" });
+    expect(call).toHaveBeenCalledWith("synthesizeProceduralAudio", {
+      projectId: "proj-m5", projectSessionId, preset: "coin", adoptIntoProject: false,
+    }, 30_000);
+    await expect(invoke(IPC_CHANNELS.synthesizeProceduralAudio, {
+      projectId: "proj-m5", projectSessionId, preset: "coin", adoptIntoProject: true,
+      expectedRevision: 1,
+    })).rejects.toThrow(/expectedCasVersion/);
+    await expect(invoke(IPC_CHANNELS.synthesizeProceduralAudio, {
+      projectId: "proj-m5", projectSessionId, preset: "coin", adoptIntoProject: true,
+      expectedRevision: 1, expectedCasVersion: 1, turnToken: "sfx-adoption",
+    })).resolves.toMatchObject({ preset: "coin" });
+    expect(call).toHaveBeenCalledWith("synthesizeProceduralAudio", {
+      projectId: "proj-m5", projectSessionId, preset: "coin", adoptIntoProject: true,
+      expectedRevision: 1, expectedCasVersion: 1, turnToken: "sfx-adoption",
+    }, 300_000);
+    await expect(
+      invokeUntrusted(IPC_CHANNELS.synthesizeProceduralAudio, {
+        projectId: "proj-m5",
+        projectSessionId,
+        preset: "coin",
+      }),
+    ).rejects.toThrow(/non-main subframe|origin|sender/i);
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });
