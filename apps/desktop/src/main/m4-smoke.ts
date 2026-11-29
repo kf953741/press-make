@@ -50,7 +50,12 @@ export async function verifyM4Workbench(
   const browserHelpers = `
     const api = window.__PM_WORKBENCH_TEST__;
     const byId = (id) => document.getElementById(id);
-    const editor = byId("code-editor-area");
+    const editorHost = byId("code-editor-host");
+    if (!editorHost) throw new Error("Missing #code-editor-host");
+    const editorContent = () => editorHost.querySelector(".cm-content");
+    const isEditorDisabled = () => editorContent()?.getAttribute("contenteditable") !== "true";
+    const getEditorValue = () => api.getCodeEditorValue();
+    const setEditorValue = (value) => api.setCodeEditorValue(value);
     const save = byId("btn-code-save");
     const waitFor = async (condition, label) => {
       const end = Date.now() + 8000;
@@ -64,7 +69,7 @@ export async function verifyM4Workbench(
     const file = (p) => document.querySelector(".code-tree-item[title='" + p + "']");
     const selectFile = async (p) => {
       (await waitFor(() => file(p), p)).click();
-      await waitFor(() => !editor.disabled && byId("code-active-path").textContent === p, p + " contents");
+      await waitFor(() => !isEditorDisabled() && byId("code-active-path").textContent === p, p + " contents");
     };
     const showAudioCard = async () => {
       api.setActiveTab("assets");
@@ -89,15 +94,14 @@ export async function verifyM4Workbench(
     ${browserHelpers}
     api.setActiveTab("code");
     await selectFile("src/main.ts");
-    editor.value += "\\n// M4 unique project A draft\\n";
-    editor.dispatchEvent(new Event("input"));
+    setEditorValue(getEditorValue() + "\\n// M4 unique project A draft\\n");
     await selectFile("src/config.json");
     await selectFile("src/main.ts");
-    const afterFileSwitch = editor.value.includes("M4 unique project A draft");
+    const afterFileSwitch = getEditorValue().includes("M4 unique project A draft");
     byId("btn-code-refresh").click();
-    const lockedWhileLoading = editor.disabled && save.disabled;
-    await waitFor(() => !editor.disabled, "code refresh");
-    const afterRefresh = editor.value.includes("M4 unique project A draft");
+    const lockedWhileLoading = isEditorDisabled() && save.disabled;
+    await waitFor(() => !isEditorDisabled(), "code refresh");
+    const afterRefresh = getEditorValue().includes("M4 unique project A draft");
     const audio = await loadAudio();
     window.__PM_M4_AUDIO__ = audio;
     const external = document.createElement("audio");
@@ -121,9 +125,9 @@ export async function verifyM4Workbench(
       external.remove();
     }
     api.setActiveTab("code");
-    await waitFor(() => !editor.disabled, "code tab return");
+    await waitFor(() => !isEditorDisabled(), "code tab return");
     return { afterFileSwitch, lockedWhileLoading, afterRefresh,
-      afterTabSwitch: editor.value.includes("M4 unique project A draft") && !save.disabled,
+      afterTabSwitch: getEditorValue().includes("M4 unique project A draft") && !save.disabled,
       duration: audio.duration, dataUri: audio.currentSrc.startsWith("data:audio/wav;base64,"), cspBlockedExternal };
   })()`) as {
     afterFileSwitch: boolean; lockedWhileLoading: boolean; afterRefresh: boolean;
@@ -143,11 +147,11 @@ export async function verifyM4Workbench(
   const updated = await contents.executeJavaScript(`(async () => {
     ${browserHelpers}
     await api.syncFromHost();
-    await waitFor(() => !editor.disabled, "updated code reader");
+    await waitFor(() => !isEditorDisabled(), "updated code reader");
     const audio = window.__PM_M4_AUDIO__;
     return {
       conflict: byId("code-dirty-badge").textContent.includes("版本冲突") && save.disabled,
-      draftKept: editor.value.includes("M4 unique project A draft"),
+      draftKept: getEditorValue().includes("M4 unique project A draft"),
       disposedAudio: !audio.isConnected && !audio.hasAttribute("src") && audio.paused,
     };
   })()`) as { conflict: boolean; draftKept: boolean; disposedAudio: boolean };
@@ -194,7 +198,7 @@ export async function verifyM4Workbench(
         .find((btn) => btn.title.startsWith("M4 Workspace B ·"));
       if (!b) throw new Error("Missing B project in the rail");
       b.click();
-      const synchronouslyCleared = editor.value === "" && editor.disabled && save.disabled &&
+      const synchronouslyCleared = getEditorValue() === "" && isEditorDisabled() && save.disabled &&
         !document.querySelector(".code-tree-item");
       await waitFor(() => byId("top-project-name").textContent === "M4 Workspace B" &&
         api.getState().currentPreview?.revision === 1, "project B preview");
@@ -202,13 +206,13 @@ export async function verifyM4Workbench(
       const correctDiagRevision = byId("diag-revision").textContent === "v1";
       api.setActiveTab("code");
       await selectFile("src/main.ts");
-      return { synchronouslyCleared, correctDiagRevision, noDraft: !editor.value.includes("M4 unique project A draft") && save.disabled };
+      return { synchronouslyCleared, correctDiagRevision, noDraft: !getEditorValue().includes("M4 unique project A draft") && save.disabled };
     })()`) as { synchronouslyCleared: boolean; correctDiagRevision: boolean; noDraft: boolean };
     release();
     const final = await contents.executeJavaScript(`(async () => {
       ${browserHelpers}
       const audio = await loadAudio();
-      return { duration: audio.duration, noDraft: !editor.value.includes("M4 unique project A draft") && save.disabled };
+      return { duration: audio.duration, noDraft: !getEditorValue().includes("M4 unique project A draft") && save.disabled };
     })()`) as { duration: number; noDraft: boolean };
     record("m4_project_switch_drops_old_drafts_and_late_reads",
       switched.synchronouslyCleared && switched.correctDiagRevision && switched.noDraft &&
