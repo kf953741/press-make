@@ -65,6 +65,7 @@ export interface WorkspaceMediaAssetPreview {
   dataUrl?: string;
   width?: number;
   height?: number;
+  durationSec?: number;
   glb?: GlbInspectionReport;
 }
 

@@ -14,6 +14,7 @@ description: 3D scene composition, GLB/glTF asset budget, lighting & materials, 
 - Only import `three` and `three/addons/*` (no external CDN fetches or `node:*` imports; runtime is strictly offline!).
 - Keep deterministic fixed-step simulation separated in `src/sim.ts`.
 - Tag interactive/editable meshes with semantic `userData.pressmakeObjectId` and `userData.pressmakeLabel` so Press Make's 3D Raycaster object picker lets creators click any object on stage to tune or modify it!
+- Place all static textures, title posters, audio, and `.glb` models in root `assets/` (served at `./assets/<filename>`). When `image_gen__imagegen` is available on a new 3D game, generate a cohesive key-art backdrop (`assets/title-backdrop.png`, registered as `kind: "poster"` in `src/assets.manifest.json`) for the entry screen and optional decals/banner textures to elevate visual polish beyond bare geometry.
 - Maintain clean renderer fallback behavior when WebGL is software-rendered or unavailable so the game boots cleanly without unhandled WebGL exceptions.
 
 ## Blender & GLB 3D Asset Verification

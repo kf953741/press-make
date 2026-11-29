@@ -177,6 +177,7 @@ const state = {
   codeLoading: false,
   codeLoadingPath: null as string | null,
   codeLoadSeq: 0,
+  workspaceImages: [] as WorkspaceFileEntry[],
   mediaPreviewCache: new Map<string, WorkspaceMediaAssetPreview>(),
   mediaLoadSeq: 0,
 };
@@ -307,6 +308,11 @@ const dom = {
   assetSlotGrid: el<HTMLDivElement>("asset-slot-grid"),
   workspaceMediaList: el<HTMLDivElement>("workspace-media-list"),
   btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
+  assetLightboxModal: el<HTMLDivElement>("asset-lightbox-modal"),
+  btnCloseLightbox: el<HTMLButtonElement>("btn-close-lightbox"),
+  lightboxTitle: el<HTMLElement>("lightbox-title"),
+  lightboxMeta: el<HTMLParagraphElement>("lightbox-meta"),
+  lightboxImg: el<HTMLImageElement>("lightbox-img"),
   btnCodeRefresh: el<HTMLButtonElement>("btn-code-refresh"),
   codeFileTree: el<HTMLDivElement>("code-file-tree"),
   codeActivePath: el<HTMLElement>("code-active-path"),
@@ -1739,27 +1745,160 @@ function renderTuningPanel(): void {
   renderGuardrailsSection();
 }
 
-function renderAssetsPanel(): void {
-  dom.assetSlotGrid.innerHTML = "";
-  const slots = state.snapshot?.assetsManifest?.slots ?? [];
-  if (slots.length === 0) {
-    const p = document.createElement("p");
-    p.className = "agent-muted";
-    p.textContent = "当前项目暂无可替换素材槽位。";
-    dom.assetSlotGrid.appendChild(p);
+function formatAudioDuration(sec?: number): string {
+  if (sec === undefined || !Number.isFinite(sec) || sec <= 0) return "--";
+  if (sec < 10) return `${sec.toFixed(2)}s`;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function openAssetLightbox(title: string, meta: string, dataUrl: string): void {
+  dom.lightboxTitle.textContent = title;
+  dom.lightboxMeta.textContent = meta;
+  dom.lightboxImg.src = dataUrl;
+  dom.assetLightboxModal.classList.add("open");
+  dom.assetLightboxModal.setAttribute("aria-hidden", "false");
+}
+
+function closeAssetLightbox(): void {
+  dom.assetLightboxModal.classList.remove("open");
+  dom.assetLightboxModal.setAttribute("aria-hidden", "true");
+  dom.lightboxImg.removeAttribute("src");
+}
+
+function mediaCacheKey(snap: StudioProjectSnapshot, relPath: string): string {
+  return JSON.stringify([snap.projectSessionId, snap.pointers.previewRev, snap.pointers.casVersion, relPath]);
+}
+
+function isVisualSlotKind(kind: string): boolean {
+  return kind === "sprite" || kind === "spritesheet" || kind === "poster";
+}
+
+function populateImageSwatch(
+  swatch: HTMLButtonElement,
+  snap: StudioProjectSnapshot,
+  relPath: string,
+  title: string,
+  subEl?: HTMLElement,
+  fallbackDimText?: string,
+): void {
+  const renderImg = (preview: WorkspaceMediaAssetPreview) => {
+    if (preview.kind !== "image" || !preview.dataUrl) return;
+    swatch.replaceChildren();
+    const img = document.createElement("img");
+    img.src = preview.dataUrl;
+    img.alt = title;
+    swatch.appendChild(img);
+    swatch.title = "点击放大预览原图";
+    const dimLabel = preview.width && preview.height ? `${preview.width}×${preview.height}` : fallbackDimText ?? "";
+    if (subEl && !fallbackDimText && dimLabel) {
+      subEl.textContent = `${dimLabel} · ${relPath}`;
+    }
+    swatch.onclick = () => {
+      openAssetLightbox(
+        title,
+        `${dimLabel ? `${dimLabel} · ` : ""}${formatBytes(preview.bytes)} · ${relPath}`,
+        preview.dataUrl!,
+      );
+    };
+  };
+
+  const key = mediaCacheKey(snap, relPath);
+  const cached = state.mediaPreviewCache.get(key);
+  if (cached) {
+    renderImg(cached);
     return;
   }
+  const placeholder = document.createElement("span");
+  placeholder.className = "slot-swatch-placeholder";
+  placeholder.textContent = "🖼";
+  swatch.replaceChildren(placeholder);
+  swatch.title = "正在加载缩略图…";
 
-  const syncPending = isSyncPendingSnapshot(state.snapshot);
+  const ext = relPath.toLowerCase();
+  if (!/\.(png|jpg|jpeg|webp)$/.test(ext) || state.activeTab !== "assets") {
+    swatch.title = relPath;
+    return;
+  }
+  void desktop
+    .readWorkspaceMediaAsset({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      relPath,
+    })
+    .then((payload) => {
+      if (!isCurrentWorkspaceRevision(snap) || !swatch.isConnected) return;
+      state.mediaPreviewCache.set(key, payload);
+      renderImg(payload);
+    })
+    .catch(() => {
+      if (!swatch.isConnected) return;
+      swatch.title = "暂无法预览该图片";
+    });
+}
+
+function renderAssetsPanel(): void {
+  dom.assetSlotGrid.innerHTML = "";
+  const snap = state.snapshot;
+  const allSlots = snap?.assetsManifest?.slots ?? [];
+  const visualSlots = allSlots.filter((s) => isVisualSlotKind(s.kind));
+  const manifestPaths = new Set(visualSlots.map((s) => s.adoptedPath.replace(/^\.?\//, "")));
+  const extraImages = state.workspaceImages.filter(
+    (f) => !manifestPaths.has(f.path.replace(/^\.?\//, "")),
+  );
+
+  const syncPending = isSyncPendingSnapshot(snap);
   const inAb = Boolean(stage.getAbState()?.active);
   const actionsDisabled =
     isAnyWriteRunning() ||
     inAb ||
     syncPending ||
-    !state.snapshot ||
-    state.snapshot.pointers.previewRev === null;
+    !snap ||
+    snap.pointers.previewRev === null;
 
-  for (const slot of slots) {
+  if (visualSlots.length === 0 && extraImages.length === 0) {
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "asset-empty-card";
+    const left = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "slot-title";
+    title.textContent = snap ? "当前项目还没有生成图片素材（如开始界面海报或贴图）" : "打开项目后显示图片与视觉素材";
+    const sub = document.createElement("div");
+    sub.className = "slot-sub";
+    sub.textContent = snap
+      ? "音效与 3D 模型已归类在下方区域。点击右侧按钮可让 AI 自动生成标题主视觉海报并接入开始界面。"
+      : "支持缩略图直出、点击放大预览、一键 AI 生成或导入本地图片。";
+    left.append(title, sub);
+    emptyCard.appendChild(left);
+
+    if (snap) {
+      const genBackdropBtn = document.createElement("button");
+      genBackdropBtn.type = "button";
+      genBackdropBtn.className = "primary-btn";
+      genBackdropBtn.textContent = "让 AI 生成开始界面海报";
+      genBackdropBtn.disabled = isAnyWriteRunning() || inAb || syncPending || snap.needsRepair;
+      genBackdropBtn.addEventListener("click", () => {
+        const prompt =
+          "请调用图像生成工具为当前游戏的开始界面生成一张高辨识度主视觉海报（保存为 assets/title-backdrop.png，画面留出标题和开始按钮安全区，不要在图里直接画文字），将其以 poster 槽位登记到 src/assets.manifest.json（含真实宽高与 sha256），并在游戏开始界面中实际渲染展示，保留现有玩法和试玩检查通过。";
+        if (!isAiReady()) {
+          void openAiSettingsModal("codex-cli");
+          showToast("请先启用本机 Codex 或填写 API Key，再生成游戏海报");
+          return;
+        }
+        setComposerMode("execute");
+        addNote("user", "为开始界面生成主视觉海报并接入标题画面");
+        void runAiAgentTurn(prompt);
+      });
+      emptyCard.appendChild(genBackdropBtn);
+    }
+
+    dom.assetSlotGrid.appendChild(emptyCard);
+    return;
+  }
+
+  for (const slot of visualSlots) {
     const wrap = document.createElement("div");
     wrap.className = "slot-row slot-row-wrap";
 
@@ -1772,17 +1911,23 @@ function renderAssetsPanel(): void {
 
     const left = document.createElement("div");
     left.className = "slot-left";
-    const swatch = document.createElement("div");
+    const swatch = document.createElement("button");
+    swatch.type = "button";
     swatch.className = "slot-swatch";
     const info = document.createElement("div");
     const title = document.createElement("div");
     title.className = "slot-title";
     title.textContent = slot.label;
+    const dimText =
+      slot.expectedWidth && slot.expectedHeight ? `${slot.expectedWidth}×${slot.expectedHeight}` : "";
     const sub = document.createElement("div");
     sub.className = "slot-sub";
-    sub.textContent = `${slot.expectedWidth}×${slot.expectedHeight} · ${slot.adoptedPath}`;
+    sub.textContent = `${dimText ? `${dimText} · ` : ""}${slot.adoptedPath}`;
     info.append(title, sub);
     left.append(swatch, info);
+    if (snap) {
+      populateImageSwatch(swatch, snap, slot.adoptedPath, slot.label, sub, dimText || undefined);
+    }
 
     const actions = document.createElement("div");
     actions.className = "slot-actions";
@@ -1848,6 +1993,33 @@ function renderAssetsPanel(): void {
       wrap.appendChild(genBox);
     }
 
+    dom.assetSlotGrid.appendChild(wrap);
+  }
+
+  for (const imgFile of extraImages) {
+    const wrap = document.createElement("div");
+    wrap.className = "slot-row";
+    const left = document.createElement("div");
+    left.className = "slot-left";
+    const swatch = document.createElement("button");
+    swatch.type = "button";
+    swatch.className = "slot-swatch";
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "slot-title";
+    title.textContent = imgFile.path.split("/").pop() ?? imgFile.path;
+    const sub = document.createElement("div");
+    sub.className = "slot-sub";
+    sub.textContent = `${formatBytes(imgFile.bytes)} · ${imgFile.path}`;
+    info.append(title, sub);
+    left.append(swatch, info);
+    if (snap) {
+      populateImageSwatch(swatch, snap, imgFile.path, title.textContent, sub);
+    }
+    const badge = document.createElement("span");
+    badge.className = "secret-badge";
+    badge.textContent = "项目图片";
+    wrap.append(left, badge);
     dom.assetSlotGrid.appendChild(wrap);
   }
 }
@@ -2142,6 +2314,7 @@ function destroyWorkspaceMediaElements(): void {
 
 function resetWorkspaceMedia(): void {
   state.mediaLoadSeq++;
+  state.workspaceImages = [];
   state.mediaPreviewCache.clear();
   destroyWorkspaceMediaElements();
 }
@@ -2151,6 +2324,7 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
   const reqSeq = ++state.mediaLoadSeq;
   destroyWorkspaceMediaElements();
   if (!snap || state.projectSwitching || isSyncPendingSnapshot(snap)) {
+    state.workspaceImages = [];
     showWorkspaceMediaMessage(dom.workspaceMediaList, "打开项目后将自动扫描音频与 3D 模型资产。");
     return;
   }
@@ -2161,6 +2335,14 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
       projectSessionId: snap.projectSessionId,
     });
     if (!isCurrent()) return;
+    state.workspaceImages = files.filter(
+      (f) => f.kind === "image" && /\.(png|jpg|jpeg|webp)$/i.test(f.path),
+    );
+    renderAssetsPanel();
+
+    const slotLabelByPath = new Map(
+      (snap.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
+    );
     const mediaFiles = files.filter((f) => f.kind === "audio" || (f.kind === "model3d" && f.path.toLowerCase().endsWith(".glb")));
     if (mediaFiles.length === 0) {
       showWorkspaceMediaMessage(dom.workspaceMediaList, "当前项目暂无 .wav/.ogg/.mp3 音效或 .glb 3D 模型。");
@@ -2172,7 +2354,8 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
       const row = document.createElement("div");
       row.className = "media-asset-row";
       const nameEl = document.createElement("strong");
-      nameEl.textContent = `${f.kind === "audio" ? "🔊" : "🧊"} ${f.path}`;
+      const friendlyLabel = slotLabelByPath.get(f.path.replace(/^\.?\//, ""));
+      nameEl.textContent = `${f.kind === "audio" ? "🔊" : "🧊"} ${friendlyLabel ? `${friendlyLabel} · ` : ""}${f.path}`;
       const sizeEl = document.createElement("span");
       sizeEl.className = "agent-muted";
       sizeEl.textContent = formatBytes(f.bytes);
@@ -2180,16 +2363,37 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
       card.appendChild(row);
 
       const previewBox = document.createElement("div");
-      const cacheKey = JSON.stringify([snap.projectSessionId, snap.pointers.previewRev, snap.pointers.casVersion, f.path]);
+      const cacheKey = mediaCacheKey(snap, f.path);
       const cached = state.mediaPreviewCache.get(cacheKey);
       const renderPreviewPayload = (payload: WorkspaceMediaAssetPreview) => {
         previewBox.replaceChildren();
         if (payload.kind === "audio" && payload.dataUrl) {
+          const playerRow = document.createElement("div");
+          playerRow.className = "media-audio-player-row";
+          const playBtn = document.createElement("button");
+          playBtn.type = "button";
+          playBtn.className = "outline-btn";
+          playBtn.style.height = "24px";
+          playBtn.style.fontSize = "10.5px";
+          playBtn.textContent = "▶ 试听";
+          const durPill = document.createElement("span");
+          durPill.className = "media-duration-pill";
+          durPill.textContent = payload.durationSec !== undefined ? formatAudioDuration(payload.durationSec) : "--";
           const audio = document.createElement("audio");
           audio.controls = true;
           audio.preload = "metadata";
           audio.src = payload.dataUrl;
-          previewBox.appendChild(audio);
+          audio.addEventListener("loadedmetadata", () => {
+            if (Number.isFinite(audio.duration) && audio.duration > 0) {
+              durPill.textContent = formatAudioDuration(audio.duration);
+            }
+          });
+          playBtn.addEventListener("click", () => {
+            audio.currentTime = 0;
+            void audio.play().catch(() => {});
+          });
+          playerRow.append(playBtn, durPill, audio);
+          previewBox.appendChild(playerRow);
         } else if (payload.kind === "model3d" && payload.glb) {
           const pills = document.createElement("div");
           pills.className = "glb-meta-pills";
@@ -2222,7 +2426,7 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
         loadBtn.className = "outline-btn";
         loadBtn.style.height = "22px";
         loadBtn.style.fontSize = "10.5px";
-        loadBtn.textContent = f.kind === "audio" ? "加载试听" : "体检 GLB 模型";
+        loadBtn.textContent = f.kind === "audio" ? "▶ 加载试听" : "体检 GLB 模型";
         loadBtn.addEventListener("click", async () => {
           loadBtn.disabled = true;
           loadBtn.textContent = "加载中…";
@@ -4779,6 +4983,10 @@ function wireEvents(): void {
         closeProjectsHub();
         return;
       }
+      if (dom.assetLightboxModal.classList.contains("open")) {
+        closeAssetLightbox();
+        return;
+      }
       if (dom.aiSettingsModal.classList.contains("open")) {
         closeAiSettingsModal();
         return;
@@ -4829,6 +5037,10 @@ function wireEvents(): void {
 
   // Dual-engine AI settings modal events
   dom.btnCloseAiModal.addEventListener("click", () => closeAiSettingsModal());
+  dom.btnCloseLightbox.addEventListener("click", () => closeAssetLightbox());
+  dom.assetLightboxModal.addEventListener("click", (e) => {
+    if (e.target === dom.assetLightboxModal) closeAssetLightbox();
+  });
   dom.btnAiCancel.addEventListener("click", () => closeAiSettingsModal());
   dom.aiSettingsModal.addEventListener("click", (e) => {
     if (e.target === dom.aiSettingsModal) closeAiSettingsModal();

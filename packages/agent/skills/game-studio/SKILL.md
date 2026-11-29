@@ -17,10 +17,11 @@ Follow this disciplined 4-stage game studio pipeline whenever creating a new gam
 - Keep `window.__PRESSMAKE__` / `window.__PRESSMAKE_GODOT__` contracts intact: deterministic `seed`, `start()`, `restart()`, live `getSnapshot()`, `setConfig()` hot tuning, and `pickAt()` object inspection.
 - Every new gameplay mechanic must expose 1-3 meaningful numeric/boolean sliders in `src/config.json` (with realistic `min`, `max`, `step`, `unit`, and `label`) so the creator can feel-tune live on stage.
 
-## 3. Asset & Audio Polish
-- Use `pressmake_library_search` before regenerating duplicates.
-- When creating or refining sprites, run `pressmake_image_process` (`bg_remove`, `trim`, `resize`, `grid_split`) so art fits collision bounds with clean alpha edges.
-- Generate crisp feedback audio (`pressmake_generate_audio`) for jump, collect, hit, win, and subtle looping BGM, wiring mute-safe playback triggered on first user gesture.
+## 3. Proactive Art, Visuals & Audio Polish
+- **Static Asset Directory Rule**: Save ALL static images, audio, and 3D models under root `assets/` (NEVER `src/assets/`). At runtime, load them via relative `./assets/<filename>` so both local preview and exported itch.io ZIPs work offline with zero 404s.
+- **Proactive Key Art Generation (0→1 Games)**: Whenever an image generation tool (such as `image_gen__imagegen`) is available during a new game build or visual overhaul, proactively generate cohesive **title/start-screen key art** (`assets/title-backdrop.png`, clean widescreen composition with dark/quiet safe area for title + Start CTA, NO baked-in text) plus key hero/emblem/surface sprites where helpful. Register every visual asset in `src/assets.manifest.json` (`kind: "poster"` or `"sprite"`, with exact `expectedWidth`/`expectedHeight` and SHA-256 `adoptedHash`) and render it visibly in the title screen / scene!
+- Use `pressmake_library_search` before regenerating duplicates, and run `pressmake_image_process` (`bg_remove`, `trim`, `resize`, `grid_split`) on sprites so collision bounds and alpha edges stay crisp.
+- Generate crisp feedback audio (`pressmake_generate_audio`) directly into `assets/*.wav` for jump, collect, hit, win, and subtle looping BGM, registering them with `kind: "audio"` in `src/assets.manifest.json` and wiring mute-safe playback triggered on first user gesture.
 
 ## 4. Visual Self-Inspection Before Finish
-- Call `pressmake_playtest_candidate` before completing major changes. Inspect the returned rendered PNG screenshots directly for black screens, HUD clipping, overlapping text, unreadable contrast, or broken controls, and fix immediately in-turn.
+- Call `pressmake_playtest_candidate` after completing your playable slice (aim for 1-3 deliberate passes, not repetitive tight loops or separate Playwright browsers). Inspect `promotable`, `gateReasons`, `pageErrors`, `consoleErrors`, `failedAssertions`, and the returned screenshots directly, and fix any issue immediately in-turn.

@@ -1255,7 +1255,13 @@ function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
 function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
   const blankGuidance =
     project.skeletonId === "blank"
-      ? "This project starts from a clean blank skeleton with no pre-built gameplay yet. Build a complete, responsive, playable game matching the creator's request: update design-constraints.json (keeping lockedRules unchanged unless explicitly authorized), add helpful numeric/boolean tuning sliders to src/config.json, and wire window.__PRESSMAKE__ (deterministic seed, start/restart lifecycle, movement input, and getState()) so Press Make's dual-viewport Playtest gate can verify v1 cleanly."
+      ? [
+          "This project starts from a clean blank skeleton with no pre-built gameplay yet. Build a complete, responsive, playable game matching the creator's request:",
+          "- Update design-constraints.json (keep lockedRules unchanged unless explicitly authorized) and expose 2-5 meaningful sliders in src/config.json.",
+          "- Place ALL static images, audio, and 3D models under root `assets/` (NEVER `src/assets/`), served at `./assets/<name>`.",
+          "- When an image generation tool (such as `image_gen__imagegen`) is available, proactively generate cohesive key art for the title/start screen (`assets/title-backdrop.png`) plus key hero/decal textures when appropriate, register visual slots with `expectedWidth`/`expectedHeight` in `src/assets.manifest.json`, and render them in the title screen/game.",
+          "- Wire `window.__PRESSMAKE__` cleanly: `phase` MUST strictly be one of `\"menu\" | \"playing\" | \"paused\" | \"victory\" | \"gameover\"` (never custom values like `\"ready\"`), expose deterministic `seed`, `sceneId`, `start()`, `restart()`, `getSnapshot()` (with finite `metrics.playerX` and `metrics.playerY` reflecting real player movement), `setConfig()`, and `pickAt()`.",
+        ].join("\n")
       : "";
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,

@@ -8,7 +8,7 @@ description: Game UI, HUD hierarchy, typography, desktop 16:9 and mobile 9:16 re
 ## Visual Hierarchy & Restraint
 - Let the game canvas dominate 85%+ of the viewport. Keep HUD elements compact, high-contrast, and anchored cleanly to screen edges with safe padding (`>= 12px`).
 - Establish a deliberate typography pairing and cohesive color palette (dark translucent backing pills with crisp light text, or sunlit parchment badges matching the world theme). Never let raw unstyled browser buttons float over gameplay.
-- Title overlay must show: game title, 1-line objective/controls hint, and a clear, large, clickable **Start / Play** button (`data-pressmake-start` or clear `Start` label) centered cleanly with zero horizontal overflow.
+- Title overlay must show: game title, 1-line objective/controls hint, and a clear, large, clickable **Start / Play** button (`data-pressmake-start` or clear `Start` label) centered cleanly with zero horizontal overflow. For new games when image generation is available, back the title screen with a generated atmospheric key-art poster (`./assets/title-backdrop.png`) behind a tasteful gradient scrim so the entry screen feels like a finished indie release rather than a bare CSS box.
 
 ## Dual-Viewport Guarantee (`1280x720` Desktop & `390x844` Mobile)
 - Never hardcode pixel positions that overflow `390px` width! Always compute responsive scale/margins relative to viewport width/height and enforce `overflow: hidden` on `html, body`.

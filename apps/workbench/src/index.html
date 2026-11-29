@@ -367,18 +367,34 @@
           <div class="stage-view" id="view-assets">
             <div class="clean-panel">
               <div class="panel-head">
-                <h3>游戏素材</h3>
-                <span>支持一键 AI 生成（本机 Codex）或导入本地图片，自动保持尺寸与碰撞盒</span>
+                <h3>视觉素材（海报 / 贴图 / 精灵）</h3>
+                <span>点击缩略图可放大预览，支持一键 AI 生成或导入本地图片</span>
               </div>
               <div class="slot-grid" id="asset-slot-grid"></div>
               <div class="workspace-media-section" id="workspace-media-section">
                 <div class="panel-head" style="margin-top:14px;">
-                  <h4>项目音频与 3D 资产（WAV / OGG / GLB）</h4>
+                  <h4>音效、音乐与 3D 模型（WAV / OGG / MP3 / GLB）</h4>
                   <button class="outline-btn" id="btn-refresh-media-assets" type="button" style="height:22px;font-size:10.5px;">刷新扫描</button>
                 </div>
                 <div class="workspace-media-list" id="workspace-media-list">
                   <span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Asset Image Lightbox Modal -->
+          <div class="modal-backdrop" id="asset-lightbox-modal" aria-hidden="true">
+            <div class="modal-card lightbox-card" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+              <div class="modal-head">
+                <div>
+                  <h3 id="lightbox-title">图片预览</h3>
+                  <p class="modal-sub" id="lightbox-meta"></p>
+                </div>
+                <button class="icon-btn" id="btn-close-lightbox" type="button" title="关闭">×</button>
+              </div>
+              <div class="lightbox-body">
+                <img id="lightbox-img" alt="素材预览" />
               </div>
             </div>
           </div>

@@ -429,6 +429,31 @@ function resizeRgba(
   return { width: w, height: h, rgba: out };
 }
 
+/**
+ * Downscales oversized PNG screenshots (e.g., 1280x720 ~1.3 MiB) to a crisp compact PNG
+ * (`<= maxLongEdge` px on the longest side) before attaching to AI tool responses, preventing
+ * multi-megabyte context bloat across repeated in-turn playtest inspections.
+ */
+export function downscalePngDataUrlForAi(dataUrl: string, maxLongEdge = 640): string {
+  const m = /^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
+  if (!m) return dataUrl;
+  try {
+    const raw = Buffer.from(m[1]!, "base64");
+    const decoded = decodePngRgba(raw);
+    const longest = Math.max(decoded.width, decoded.height);
+    if (longest <= maxLongEdge) return dataUrl;
+    const scale = maxLongEdge / longest;
+    const targetW = Math.max(1, Math.round(decoded.width * scale));
+    const targetH = Math.max(1, Math.round(decoded.height * scale));
+    const resized = resizeRgba(decoded, targetW, targetH, "bilinear");
+    const encoded = encodePngRgba(resized);
+    if (encoded.byteLength >= raw.byteLength) return dataUrl;
+    return `data:image/png;base64,${encoded.toString("base64")}`;
+  } catch {
+    return dataUrl;
+  }
+}
+
 export interface ImageProcessArgs {
   op: "bg_remove" | "trim" | "crop" | "resize" | "grid_split";
   inputPath: string;

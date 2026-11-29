@@ -12,6 +12,7 @@ import {
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import {
   AUDIO_PRESETS,
+  downscalePngDataUrlForAi,
   generateProceduralWavAudio,
   processImageInWorkspace,
   searchAssetLibrary,
@@ -27,6 +28,8 @@ export interface CandidatePlaytestToolOutput {
   totalCount: number;
   failedAssertions: string[];
   consoleErrors: string[];
+  pageErrors?: string[];
+  gateReasons?: string[];
   summary: string;
   screenshotDataUrls: string[];
 }
@@ -155,7 +158,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
       type: "function",
       name: "pressmake_playtest_candidate",
       description:
-        "Build and run live Playtest on the current candidate game, returning assertion results, console errors, and real rendered PNG screenshots so you can visually inspect and fix issues in-turn.",
+        "Build and run Press Make's authoritative Playtest gate on the current candidate game, returning exact promotion gate reasons, page/console errors, assertion results, and compact rendered screenshots. Prefer calling 1-3 times at real milestones instead of polling in tight loops or launching separate Playwright browsers.",
       inputSchema: {
         type: "object",
         properties: {
@@ -433,7 +436,8 @@ export async function executeUnifiedHostTool(
       });
       const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
       for (const rawUrl of (out.screenshotDataUrls ?? []).slice(0, 2)) {
-        const parsed = parseImageDataUrl(rawUrl);
+        const compactUrl = downscalePngDataUrlForAi(rawUrl, 640);
+        const parsed = parseImageDataUrl(compactUrl);
         if (parsed) images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
       }
       const summaryObj = {
@@ -443,6 +447,8 @@ export async function executeUnifiedHostTool(
         totalCount: out.totalCount,
         failedAssertions: out.failedAssertions,
         consoleErrors: out.consoleErrors,
+        pageErrors: out.pageErrors ?? [],
+        gateReasons: out.gateReasons ?? [],
         summary: out.summary,
         attachedScreenshots: images.length,
       };

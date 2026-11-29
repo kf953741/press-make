@@ -7,6 +7,7 @@ import { performance } from "node:perf_hooks";
 import {
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
+  evaluatePromotionGate,
   formatQuestionnaireAnswers,
   type AssetsManifest,
   type BuiltArtifact,
@@ -206,6 +207,8 @@ export interface StudioCandidatePlaytestResult {
   totalCount: number;
   failedAssertions: string[];
   consoleErrors: string[];
+  pageErrors?: string[];
+  gateReasons?: string[];
   summary: string;
   screenshotDataUrls: string[];
 }
@@ -320,6 +323,7 @@ export interface WorkspaceMediaAssetPreview {
   dataUrl?: string;
   width?: number;
   height?: number;
+  durationSec?: number;
   glb?: GlbInspectionReport;
 }
 
@@ -358,6 +362,32 @@ function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
   if (AUDIO_EXTS.has(ext)) return "audio";
   if (MODEL3D_EXTS.has(ext)) return "model3d";
   return "other";
+}
+
+function parseWavDurationSec(bytes: Buffer): number | undefined {
+  if (bytes.length < 44 || bytes.toString("latin1", 0, 4) !== "RIFF" ||
+      bytes.toString("latin1", 8, 12) !== "WAVE") return undefined;
+  const end = Math.min(bytes.length, bytes.readUInt32LE(4) + 8);
+  let byteRate = 0;
+  let dataSize = 0;
+  let offset = 12;
+  while (offset + 8 <= end) {
+    const type = bytes.toString("latin1", offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    const nextOffset = bodyStart + size + (size % 2);
+    if (nextOffset > end) return undefined;
+    if (type === "fmt " && size >= 16) {
+      byteRate = bytes.readUInt32LE(bodyStart + 8);
+    } else if (type === "data" && size > 0) {
+      dataSize = size;
+    }
+    offset = nextOffset;
+  }
+  if (byteRate > 0 && dataSize > 0) {
+    return Math.round((dataSize / byteRate) * 1000) / 1000;
+  }
+  return undefined;
 }
 
 function hasWavChunks(bytes: Buffer): boolean {
@@ -1766,11 +1796,13 @@ export class StudioHost {
       const valid = ext === ".wav" ? hasWavChunks(buf) : ext === ".ogg" ? hasOggPage(buf) : hasMp3Header(buf);
       if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
       const mimeType = ext === ".wav" ? "audio/wav" : ext === ".ogg" ? "audio/ogg" : "audio/mpeg";
+      const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : undefined;
       return {
         path: rel,
         kind: "audio",
         bytes: buf.byteLength,
         mimeType,
+        ...(durationSec !== undefined ? { durationSec } : {}),
         dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
       };
     }
@@ -2027,35 +2059,54 @@ export class StudioHost {
         ...baseProfile,
         viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
       };
+      const usedSeed = params.seed ?? profile.defaultSeed;
+      const usedSceneId = params.sceneId ?? profile.defaultSceneId;
       const evidence = await this.playtest.run({
         artifact: built,
         profile,
-        seed: params.seed ?? profile.defaultSeed,
-        startSceneId: params.sceneId ?? profile.defaultSceneId,
+        seed: usedSeed,
+        startSceneId: usedSceneId,
         evidenceOutputDir: evDir,
         evidenceBaseDir: tmpBase,
         ...(params.turnToken ? { turnToken: params.turnToken } : {}),
         ...(params.signal ? { signal: params.signal } : {}),
       });
 
+      const gate = evaluatePromotionGate(evidence, profile, {
+        artifactDigestHex: built.artifactDigestHex,
+        testSuiteVersion: this.playtest.suiteVersion,
+        seed: usedSeed,
+        startSceneId: usedSceneId,
+      });
       const failedAssertions = evidence.assertions
         .filter((a) => !a.passed)
         .map((a) => `${a.name}: ${a.message ?? "failed"}`);
       const passedCount = evidence.assertions.filter((a) => a.passed).length;
+      const pageErrors = evidence.pageErrors.slice(0, 10);
+      const consoleErrors = evidence.consoleErrors.slice(0, 10);
+      const promotable = evidence.promotable && gate.promotable;
+      const issueDetails = [
+        ...failedAssertions,
+        ...gate.reasons,
+        ...pageErrors.map((e) => `pageError: ${e}`),
+        ...consoleErrors.map((e) => `consoleError: ${e}`),
+      ];
 
       const screenshotDataUrls = await readPlaytestScreenshotDataUrls(evidence, evDir, tmpBase);
       params.signal?.throwIfAborted();
 
       return {
         ok: true,
-        promotable: evidence.promotable,
+        promotable,
         passedCount,
         totalCount: evidence.assertions.length,
         failedAssertions,
-        consoleErrors: evidence.consoleErrors.slice(0, 10),
-        summary: evidence.promotable
+        consoleErrors,
+        pageErrors,
+        gateReasons: gate.reasons,
+        summary: promotable
           ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
-          : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${failedAssertions.join("; ") || evidence.consoleErrors.join("; ")}`,
+          : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`,
         screenshotDataUrls,
       };
     } catch (err) {
@@ -2066,6 +2117,8 @@ export class StudioHost {
         totalCount: 0,
         failedAssertions: [err instanceof Error ? err.message : String(err)],
         consoleErrors: [],
+        pageErrors: [],
+        gateReasons: [err instanceof Error ? err.message : String(err)],
         summary: `Candidate playtest error: ${err instanceof Error ? err.message : String(err)}`,
         screenshotDataUrls: [],
       };

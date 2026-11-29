@@ -646,4 +646,55 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
       await host.closeProject();
     }
   }, 45_000);
+
+  it("reports WAV durationSec on media preview and exposes pageErrors/gateReasons on candidate playtest", async () => {
+    const basePlaytest = makePassingPlaytest();
+    const failingPlaytest: PlaytestExecutor = {
+      suiteVersion: basePlaytest.suiteVersion,
+      async run(params) {
+        const base = await basePlaytest.run(params);
+        return {
+          ...base,
+          pageErrors: ['Invalid phase "ready"'],
+          promotable: false,
+        };
+      },
+    };
+    const host = new StudioHost({ playtest: failingPlaytest });
+    try {
+      const ws = path.join(tmpRoot, "diag-wav");
+      const snap = await host.createProject({ targetDir: ws, name: "DiagWav", autoBootstrapV1: false });
+      const wav = Buffer.alloc(44 + 8820 * 2);
+      wav.write("RIFF", 0);
+      wav.writeUInt32LE(wav.length - 8, 4);
+      wav.write("WAVEfmt ", 8);
+      wav.writeUInt32LE(16, 16);
+      wav.writeUInt16LE(1, 20);
+      wav.writeUInt16LE(1, 22);
+      wav.writeUInt32LE(44100, 24);
+      wav.writeUInt32LE(88200, 28);
+      wav.writeUInt16LE(2, 32);
+      wav.writeUInt16LE(16, 34);
+      wav.write("data", 36);
+      wav.writeUInt32LE(8820 * 2, 40);
+      await writeFile(path.join(ws, "assets", "short-hit.wav"), wav);
+
+      const preview = await host.readWorkspaceMediaAsset({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        relPath: "assets/short-hit.wav",
+      });
+      expect(preview.kind).toBe("audio");
+      expect(preview.durationSec).toBeCloseTo(0.2, 2);
+
+      const pt = await host.playtestCandidateWorkspace({ candidateWorkspaceDir: ws });
+      expect(pt.ok).toBe(true);
+      expect(pt.promotable).toBe(false);
+      expect(pt.pageErrors).toContain('Invalid phase "ready"');
+      expect((pt.gateReasons ?? []).length).toBeGreaterThan(0);
+      expect(pt.summary).toContain('Invalid phase "ready"');
+    } finally {
+      await host.closeProject();
+    }
+  }, 30_000);
 });
