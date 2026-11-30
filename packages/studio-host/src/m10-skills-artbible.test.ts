@@ -18,7 +18,8 @@ import {
   type MediaProvider,
   type SessionSnapshot,
 } from "@pressmake/protocol";
-import { encodePngRgba, getProjectSkillsDir, type PlaytestExecutor } from "@pressmake/core";
+import { LocalCasStore, encodePngRgba, getProjectSkillsDir, type PlaytestExecutor } from "@pressmake/core";
+import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { StudioHost, type StudioHostOptions, type StudioProjectSnapshot } from "./host.js";
 import { GenerateAndAdoptAssetRequestSchema } from "./rpc.js";
 
@@ -421,26 +422,66 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
     expect((await host.getProjectState()).pointers.casVersion).toBe(snap.pointers.casVersion);
   });
 
-  it("rechecks workspace integrity at Art Style Bible promotion and preserves edits made during playtest", async () => {
+  it("shares the verified artifact and evidence for metadata saves, with normal CAS and rollback", async () => {
     const playtest = makePassingPlaytest();
-    let amendLive!: () => Promise<void>;
-    const { host, snap } = await createTestProject({ playtest: {
-      ...playtest,
-      async run(params) {
-        const evidence = await playtest.run(params);
-        await amendLive?.();
-        return evidence;
-      },
-    } });
+    const { host, snap } = await createTestProject({ playtest });
+    const build = vi.spyOn(Phaser2DEngineAdapter.prototype, "build");
+    const run = vi.spyOn(playtest, "run");
+    try {
+      const artSave = await host.updateArtDirection({ ...expectedBaseline(snap), artDirection: art("ink washes") });
+      const afterArt = await host.getProjectState();
+      const v1 = snap.revisions[0]!;
+      expect(artSave).toMatchObject({
+        committed: true, revision: {
+          revision: 2, parentRevision: 1, evidenceId: v1.evidenceId,
+          artifactDigestHex: v1.artifactDigestHex, artifactSourceRev: v1.sourceRev,
+        },
+      });
+      expect(artSave.revision?.sourceRev).not.toBe(v1.sourceRev);
+      expect(afterArt.pointers.casVersion).toBe(snap.pointers.casVersion + 1);
+      expect(afterArt.constraints?.artDirection?.stylePrompt).toBe("ink washes");
+      const rulesSave = await host.updateLockedRules({
+        ...expectedBaseline(afterArt),
+        lockedRules: afterArt.constraints!.lockedRules,
+        customInstructions: "Keep the horizon visible",
+      });
+      expect(rulesSave.revision).toMatchObject({
+        revision: 3, artifactSourceRev: v1.sourceRev, evidenceId: v1.evidenceId,
+      });
+      expect(rulesSave.revision?.sourceRev).not.toBe(artSave.revision?.sourceRev);
+
+      const rolledBack = await host.submitRollback({ ...expectedBaseline(await host.getProjectState()), targetRevision: 1 });
+      expect(rolledBack).toMatchObject({ committed: true, keptRevision: 1 });
+      const restored = await host.getProjectState();
+      expect(restored.pointers.casVersion).toBe(snap.pointers.casVersion + 3);
+      expect(restored.constraints?.artDirection).toEqual(snap.constraints?.artDirection);
+      expect(restored.constraints?.customInstructions).toEqual(snap.constraints?.customInstructions);
+      expect(build).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      build.mockRestore();
+      run.mockRestore();
+    }
+  });
+
+  it("rechecks workspace integrity at Art Style Bible promotion and preserves late external edits", async () => {
+    const { host, snap } = await createTestProject();
     const live = path.join(snap.workspaceDir, "src", "main.ts");
     const draft = path.join(snap.workspaceDir, "draft-during-test.md");
     const edited = await readFile(live, "utf8") + "\n// external edit during verification\n";
-    amendLive = async () => {
+    const restoreSource = LocalCasStore.prototype.restoreSource;
+    const restore = vi.spyOn(LocalCasStore.prototype, "restoreSource").mockImplementationOnce(async function (this: LocalCasStore, ...args) {
       await writeFile(live, edited);
       await writeFile(draft, "still unpublished");
-    };
-    await expect(host.updateArtDirection({ ...expectedBaseline(snap), artDirection: art("staged style") }))
-      .resolves.toMatchObject({ committed: false, errorCode: "MANUAL_EDIT_CONFLICT" });
+      return restoreSource.apply(this, args);
+    });
+    try {
+      await expect(host.updateArtDirection({ ...expectedBaseline(snap), artDirection: art("staged style") }))
+        .resolves.toMatchObject({ committed: false, errorCode: "MANUAL_EDIT_CONFLICT" });
+      expect(restore).toHaveBeenCalledOnce();
+    } finally {
+      restore.mockRestore();
+    }
     expect(await readFile(live, "utf8")).toBe(edited);
     expect(await readFile(draft, "utf8")).toBe("still unpublished");
     expect((await host.getProjectState()).pointers.previewRev).toBe(snap.pointers.previewRev);
@@ -554,7 +595,7 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
     const request = {
       projectId: "fixture", slotId: "hero", prompt: base, expectedRevision: 1, expectedCasVersion: 1,
     };
-    expect(GenerateAndAdoptAssetRequestSchema.parse(request).prompt).toBe(base);
+    expect(GenerateAndAdoptAssetRequestSchema.parse(request)).toMatchObject({ prompt: base });
     expect(GenerateAndAdoptAssetRequestSchema.safeParse({ ...request, prompt: base + "🐈" }).success).toBe(false);
     expect(GenerateAndAdoptAssetRequestSchema.safeParse({ ...request, prompt: "\uD800" }).success).toBe(false);
     const style = art("柔和水彩 🌅");
@@ -564,6 +605,49 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       appliedArtDirection: true,
     });
     expect(enrichImagePrompt(base, null)).toEqual({ prompt: base, appliedArtDirection: false });
+  });
+
+  it("previews a generated slot image and later adopts the verified bytes without a provider", async () => {
+    const png = encodePngRgba({ width: 1, height: 1, rgba: new Uint8Array([48, 190, 148, 255]) });
+    const provider: MediaProvider = {
+      id: "preview-fixture", displayName: "Preview fixture", kind: "byok-http",
+      guaranteesIdempotencyKeyDedup: true,
+      async isAvailable() { return true; },
+      generateImage: vi.fn(async () => ({
+        outcome: "completed" as const, bytes: png, mediaType: "image/png" as const,
+        provider: "preview-fixture", model: "fixture-model", costUsd: 0.02,
+      })),
+    };
+    let connected = true;
+    const factory = vi.fn(() => connected ? { provider, providerAccountId: "preview-account", modelName: "fixture-model" } : null);
+    const { host, snap } = await createTestProject({ mediaProviderFactory: factory });
+    const slot = snap.assetsManifest!.slots[0]!;
+    const request = { ...expectedBaseline(snap), slotId: slot.slotId };
+    const preview = await host.generateAndAdoptAsset({
+      ...request, prompt: "new ink sprite", previewOnly: true, idempotencyKey: "preview-ink", useCurrentSlotAsReference: true,
+    });
+    expect(preview).toMatchObject({ committed: false, previewDataUrl: `data:image/png;base64,${png.toString("base64")}` });
+    const beforeAdoption = await host.getProjectState();
+    expect(beforeAdoption.pointers).toEqual(snap.pointers);
+    expect(beforeAdoption.assetsManifest).toEqual(snap.assetsManifest);
+    expect(beforeAdoption.costSummary).toMatchObject({ imageGenerations: 1, totalUsd: 0.02 });
+
+    connected = false;
+    await expect(host.generateAndAdoptAsset({
+      ...request, slotId: "different-slot", previewCandidateId: preview.candidateId,
+    })).rejects.toThrow("不属于这个素材槽");
+    const adopt = await host.generateAndAdoptAsset({ ...request, previewCandidateId: preview.candidateId });
+    expect(adopt).toMatchObject({ committed: true, keptRevision: 2 });
+    const adopted = await host.getProjectState();
+    const adoptedSlot = adopted.assetsManifest!.slots.find((entry) => entry.slotId === slot.slotId)!;
+    expect(adoptedSlot.provenance).toMatchObject({ source: "generated", provider: "preview-fixture", model: "fixture-model" });
+    expect(await readFile(path.join(adopted.workspaceDir, adoptedSlot.adoptedPath))).toEqual(png);
+    expect(adopted.costSummary).toMatchObject({ imageGenerations: 1, totalUsd: 0.02 });
+    expect(factory).toHaveBeenCalledOnce();
+    expect(provider.generateImage).toHaveBeenCalledOnce();
+    await expect(host.generateAndAdoptAsset({
+      ...expectedBaseline(adopted), slotId: slot.slotId, previewCandidateId: preview.candidateId,
+    })).rejects.toThrow("贴图候选已过期");
   });
 
   it.each(["registered", "legacy"])("recovers a %s pending image job after a style and slot change", async (opFormat) => {

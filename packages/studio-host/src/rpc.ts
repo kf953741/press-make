@@ -241,10 +241,17 @@ export const SubmitPlanTurnRequestSchema = z
   .strict();
 export type SubmitPlanTurnRequest = z.infer<typeof SubmitPlanTurnRequestSchema>;
 
-export const GenerateAndAdoptAssetRequestSchema = z
-  .object({
-    ...ProjectSessionFields,
-    slotId: z.string().min(1).max(128),
+const AssetGenerationSlotFields = {
+  ...ProjectSessionFields,
+  slotId: z.string().min(1).max(128),
+  expectedRevision: z.number().int().positive(),
+  expectedCasVersion: SafeNonNegativeIntSchema,
+  turnToken: z.string().min(1).max(128).optional(),
+};
+
+export const GenerateAndAdoptAssetRequestSchema = z.union([
+  z.object({
+    ...AssetGenerationSlotFields,
     // Limit the creator's base prompt in code points. The sealed Bible is appended after RPC validation.
     prompt: z.string().trim().min(1).refine(
       (prompt) => prompt.length <= 8000 && [...prompt].length <= 4000 && !/[\uD800-\uDFFF]/u.test(prompt),
@@ -255,11 +262,13 @@ export const GenerateAndAdoptAssetRequestSchema = z
     useCurrentSlotAsReference: z.boolean().default(false),
     referenceImageBase64: z.string().max(16 * 1024 * 1024).optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
-    expectedRevision: z.number().int().positive(),
-    expectedCasVersion: SafeNonNegativeIntSchema,
-    turnToken: z.string().min(1).max(128).optional(),
-  })
-  .strict();
+    previewOnly: z.literal(true).optional(),
+  }).strict(),
+  z.object({
+    ...AssetGenerationSlotFields,
+    previewCandidateId: z.string().uuid(),
+  }).strict(),
+]);
 export type GenerateAndAdoptAssetRequest = z.infer<typeof GenerateAndAdoptAssetRequestSchema>;
 
 export const AdoptInlineGeneratedImageRequestSchema = z

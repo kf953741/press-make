@@ -598,16 +598,20 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     slotId: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    turnToken?: string;
+  } & ({
     prompt: string;
     providerId?: string;
     modelId?: string;
     useCurrentSlotAsReference?: boolean;
     referenceImageBase64?: string;
     idempotencyKey?: string;
-    expectedRevision: number;
-    expectedCasVersion: number;
-    turnToken?: string;
-  }): Promise<TurnExecutionResult & { candidateId?: string; idempotencyKey?: string }>;
+    previewOnly?: true;
+  } | {
+    previewCandidateId: string;
+  })): Promise<TurnExecutionResult & { candidateId?: string; idempotencyKey?: string; previewDataUrl?: string }>;
   generateTtsAsset(req: {
     projectId: string;
     projectSessionId: string;

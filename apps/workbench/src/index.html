@@ -27,7 +27,6 @@
             <span class="status-dot" id="verBtnDot"></span>
             <span id="verBtnLabel">v0</span>
           </button>
-          <button class="quiet-btn" id="btn-top-restart" title="重开当前关卡" disabled>重开</button>
           <button class="primary-btn" id="btn-export-zip" title="导出游戏（itch.io ZIP / 单文件 HTML / 源码 ZIP）" disabled>
             导出 ▾
           </button>
@@ -102,12 +101,6 @@
               </button>
               <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本和成果会完整保留）" disabled>
                 新对话
-              </button>
-              <button class="icon-btn" id="historyShortcut" title="版本历史与一键撤销">
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-                  <circle cx="8" cy="8" r="5.5" />
-                  <path d="M8 5v3.2l2 1.2" />
-                </svg>
               </button>
             </div>
           </div>
@@ -271,7 +264,14 @@
                   <path d="M12.8 2.8v2.5h-2.5" />
                 </svg>
               </button>
-              <span class="stage-tool-sep" aria-hidden="true"></span>
+              <button class="quiet-btn" id="btn-ab-toggle" title="用相同开局对比两个版本的手感与画面" disabled>对比</button>
+              <button class="quiet-btn" id="btn-stage-more" type="button" aria-controls="stage-more-popover" aria-expanded="false">
+                <span>更多 ▾</span>
+                <span class="console-badge err hidden" id="stage-more-err-badge" title="运行错误" aria-hidden="true"></span>
+                <span class="console-badge warn hidden" id="stage-more-warn-badge" title="运行警告" aria-hidden="true"></span>
+              </button>
+            </div>
+            <div class="popover stage-more-popover" id="stage-more-popover" popover="manual" role="group" aria-label="更多舞台工具">
               <button class="quiet-btn" id="btn-lan-preview" type="button" title="生成局域网二维码，手机扫码直接试玩" disabled>
                 手机扫码
               </button>
@@ -281,8 +281,7 @@
               <button class="quiet-btn" id="btn-record-clip" type="button" title="录制实机试玩短视频（最长 30 秒）" disabled>
                 录制
               </button>
-              <button class="quiet-btn" id="btn-ab-toggle" title="用相同开局对比两个版本的手感与画面" disabled>对比</button>
-              <span class="stage-tool-sep" aria-hidden="true"></span>
+              <div class="stage-more-sep" aria-hidden="true"></div>
               <button class="quiet-btn console-toggle-btn" id="btn-console-toggle" type="button" title="查看游戏运行日志或把报错一键发给 AI 修复">
                 <span>控制台</span>
                 <span class="console-badge err hidden" id="console-err-badge">0</span>
@@ -403,8 +402,8 @@
                         </g>
                       </svg>
                       <div>
-                        <h2>说一句话，做出能玩的游戏</h2>
-                        <p>挑一款模板立刻开玩，或从空白开始用中文让 AI 帮你做游戏；每次修改都会自动试玩验好，绝不改坏，随时一键撤回。</p>
+                        <h2>先玩一分钟，亲手改一处</h2>
+                        <p>选一款游戏开玩，试着拖动舞台下方的滑条。手感满意后，保存为自己的第一个版本。</p>
                       </div>
                     </div>
                     <button class="welcome-ai-pill" id="btn-welcome-ai-pill" type="button" title="查看或连接 AI 引擎">
@@ -413,33 +412,9 @@
                     </button>
                   </div>
 
-                  <div class="welcome-steps-strip" aria-label="三步上手流程">
-                    <div class="welcome-step-item">
-                      <span class="welcome-step-num">1</span>
-                      <div class="welcome-step-copy">
-                        <strong>选模板或空白起手</strong>
-                        <span>7 套内置 2D/3D 免 Key 试玩</span>
-                      </div>
-                    </div>
-                    <div class="welcome-step-item">
-                      <span class="welcome-step-num">2</span>
-                      <div class="welcome-step-copy">
-                        <strong>聊天 / 拖滑条改游</strong>
-                        <span>点画面选角色，中文说出想法</span>
-                      </div>
-                    </div>
-                    <div class="welcome-step-item">
-                      <span class="welcome-step-num">3</span>
-                      <div class="welcome-step-copy">
-                        <strong>验好后一键发布</strong>
-                        <span>手机扫码试玩，或导出单文件</span>
-                      </div>
-                    </div>
-                  </div>
-
                   <div class="welcome-quick-section">
                     <div class="welcome-section-label">
-                      <span>一键即玩精选模板（免配置 AI 也能先体验调手感与换素材）</span>
+                      <span>一键开玩 · 无需连接 AI</span>
                     </div>
                     <div class="welcome-quick-grid" id="welcome-quick-templates">
                       <button class="welcome-quick-card" type="button" style="--quick-accent:#38BDF8" data-quick-engine="phaser-2d" data-quick-skeleton="sunlit-cove" data-quick-name="Sunlit Cove">
@@ -471,8 +446,8 @@
 
                   <div class="welcome-actions">
                     <div class="welcome-actions-primary">
-                      <button class="primary-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
-                      <button class="outline-btn" id="btn-welcome-start" type="button">浏览全部 7 套模板</button>
+                      <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部 7 套可玩模板</button>
+                      <button class="outline-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
                       <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
                     </div>
                     <div class="welcome-actions-secondary">
@@ -562,8 +537,8 @@
               <div class="tune-list" id="full-tune-list"></div>
               <div class="guardrails-section" id="guardrails-section">
                 <div class="guardrails-head">
-                  <h4>创作护栏（防止 AI 改偏）</h4>
-                  <span>仅钉选的规则会拦截修改，默认自由创作</span>
+                  <h4>创作护栏与项目 AI 指令</h4>
+                  <button class="filter-pill creator-guidance-link" id="btn-jump-art-bible" type="button">统一画风设定 →</button>
                 </div>
                 <div class="guardrails-list" id="guardrails-list"></div>
                 <div class="guardrails-add-row">
@@ -646,7 +621,8 @@
                     <h4>统一画风设定</h4>
                     <span class="secret-badge" id="art-bible-status-badge">未设定</span>
                   </div>
-                  <span class="agent-muted">选好一套画风后，后续 AI 改游戏与生图都会自动保持风格一致</span>
+                  <span class="agent-muted">保存后会自动注入 AI 对话与生图提示词，提升多轮视觉一致性</span>
+                  <button class="filter-pill creator-guidance-link" id="btn-jump-creator-rules" type="button">创作护栏与项目 AI 指令 →</button>
                 </div>
                 <div class="art-preset-chips" id="art-bible-preset-chips" role="group" aria-label="画风预设"></div>
                 <label class="field-label">
@@ -1023,34 +999,37 @@
       </div>
 
       <!-- Floating Export Formats Popover -->
-      <div class="popover export-popover" id="exportPopover" role="menu" aria-label="导出格式">
+      <div class="popover export-popover" id="exportPopover" role="group" aria-label="导出格式">
         <div class="export-target-label" id="export-target-label" aria-live="polite"></div>
-        <button class="export-menu-item" id="btn-export-itch-zip" type="button" role="menuitem">
-          <strong>🌐 网页游戏发布包（itch.io / 网站 ZIP）</strong>
-          <span>可直接上传到 itch.io、CrazyGames 或自己的网站上线</span>
+        <button class="export-menu-item" id="btn-export-itch-zip" type="button">
+          <strong>itch.io / 网页发布 ZIP</strong>
+          <span>上传到游戏平台或独立网站</span>
         </button>
-        <button class="export-menu-item" id="btn-export-single-html" type="button" role="menuitem">
-          <strong>📄 单文件离线 HTML（发朋友双击即玩）</strong>
-          <span id="export-single-html-sub">打包为单个 .html 文件，发给朋友无需联网双击浏览器就能玩</span>
+        <button class="export-menu-item" id="btn-export-single-html" type="button">
+          <strong>单文件离线 HTML</strong>
+          <span id="export-single-html-sub">用浏览器打开即可离线试玩</span>
         </button>
-        <div class="export-mraid-group">
-          <button class="export-menu-item" id="btn-export-mraid-html" type="button" role="menuitem">
-            <strong>📣 试玩广告单文件 HTML（MRAID 渠道）</strong>
-            <span id="export-mraid-html-sub">内置试玩 CTA · 自动计算原始体积与 2/5 MiB gzip 估算档位</span>
-          </button>
-          <input
-            id="export-mraid-cta-input"
-            class="text-field export-mraid-cta-input"
-            type="url"
-            placeholder="可选：商店下载跳转链接（https://...）"
-            maxlength="512"
-            aria-label="MRAID 试玩广告 CTA 跳转链接"
-          />
-        </div>
-        <button class="export-menu-item" id="btn-export-menu-source-zip" type="button" role="menuitem">
-          <strong>📦 纯净项目源码包（继续二次开发）</strong>
-          <span>不含工具缓存，可随时交给其他代码编辑器独立开发</span>
+        <button class="export-menu-item" id="btn-export-menu-source-zip" type="button">
+          <strong>纯净项目源码包</strong>
+          <span>包含项目与素材，便于继续开发</span>
         </button>
+        <details class="advanced-loc-details" id="export-advanced-details">
+          <summary>试玩广告 / 高级导出 (MRAID)</summary>
+          <div class="export-mraid-group">
+            <button class="export-menu-item" id="btn-export-mraid-html" type="button">
+              <strong>MRAID 单文件 HTML</strong>
+              <span id="export-mraid-html-sub">内置试玩按钮 · 估算 gzip 体积</span>
+            </button>
+            <input
+              id="export-mraid-cta-input"
+              class="text-field export-mraid-cta-input"
+              type="url"
+              placeholder="可选：商店下载跳转链接（https://...）"
+              maxlength="512"
+              aria-label="MRAID 试玩广告 CTA 跳转链接"
+            />
+          </div>
+        </details>
       </div>
 
       <!-- Floating Local Compute & Sandbox Popover -->
@@ -1128,14 +1107,14 @@
                 <button class="engine-card selected" type="button" data-starter-mode="blank">
                   <div class="engine-card-head">
                     <span class="engine-card-name">空白项目</span>
-                    <span class="secret-badge">推荐 · 从零开始</span>
+                    <span class="secret-badge">从零开始</span>
                   </div>
                   <span class="engine-card-desc">纯净最小引擎骨架，无预设玩法、素材或锁定规则，直接由 AI 或代码从 0 构建</span>
                 </button>
                 <button class="engine-card" type="button" data-starter-mode="template">
                   <div class="engine-card-head">
                     <span class="engine-card-name">演示模板</span>
-                    <span class="secret-badge">开箱即玩</span>
+                    <span class="secret-badge" id="new-proj-template-badge">推荐入门</span>
                   </div>
                   <span class="engine-card-desc">附带可试玩的示例游戏与调参滑条，适合免 Key 体验热调与 A/B 对比</span>
                 </button>
@@ -1143,7 +1122,7 @@
             </div>
 
             <div class="field-label">
-              <span>选择游戏引擎</span>
+              <span id="new-proj-engine-label">选择游戏引擎</span>
               <div class="engine-card-grid" id="new-proj-engine-grid"></div>
             </div>
 
@@ -1195,7 +1174,7 @@
           <div class="modal-head">
             <div>
               <h3 id="ai-modal-title">设置</h3>
-              <p class="modal-sub">按能力统一管理 AI 对话、生图、配音服务商与本地游戏引擎</p>
+              <p class="modal-sub" id="settings-context-hint">管理 AI 对话、生图、配音与本地游戏引擎</p>
             </div>
             <button class="icon-btn" id="btn-close-ai-modal" type="button" title="关闭">×</button>
           </div>
@@ -1264,11 +1243,11 @@
                 </div>
 
                 <div class="agent-engine-tabs" id="agent-engine-tabs" role="tablist" aria-label="对话引擎">
-                  <button class="agent-engine-tab" data-agent-engine="pi-byok" type="button" role="tab">
+                  <button class="agent-engine-tab active" data-agent-engine="pi-byok" type="button" role="tab">
                     <span>API Key (BYOK)</span>
                     <span class="settings-nav-badge" id="nav-badge-byok">未配置</span>
                   </button>
-                  <button class="agent-engine-tab active" data-agent-engine="codex-cli" type="button" role="tab">
+                  <button class="agent-engine-tab" data-agent-engine="codex-cli" type="button" role="tab">
                     <span>本机 Codex CLI</span>
                     <span class="settings-nav-badge" id="nav-badge-codex">待检测</span>
                   </button>
@@ -1279,7 +1258,7 @@
                 </div>
 
                 <!-- Sub-panel 1a: Local Codex CLI -->
-                <div class="agent-subpanel active" id="ai-panel-codex">
+                <div class="agent-subpanel" id="ai-panel-codex">
                   <section class="settings-section-card">
                     <div class="codex-status-row" id="codex-status-box">
                       <strong id="codex-status-title">正在检测本机 Codex CLI…</strong>
@@ -1322,46 +1301,47 @@
                     </div>
                   </section>
 
-                  <section class="settings-section-card" id="codex-mcp-box">
-                    <div class="settings-section-head">
-                      <span class="settings-section-title">沙箱权限、MCP 白名单与路径</span>
+                  <details class="advanced-loc-details" id="codex-mcp-box">
+                    <summary>
+                      <span>高级权限与自定义路径</span>
                       <span class="secret-badge" id="codex-capabilities-badge">标准能力</span>
-                    </div>
-
-                    <div class="field-grid">
-                      <label class="field-label">
-                        <span>网页检索（web_search）</span>
-                        <select id="sel-codex-websearch" class="text-field">
-                          <option value="cached">cached（缓存检索，推荐）</option>
-                          <option value="live">live（实时联网搜索）</option>
-                          <option value="disabled">disabled（完全关闭）</option>
-                        </select>
-                      </label>
-                      <label class="field-label">
-                        <span>沙箱 Shell 网络权限</span>
-                        <select id="sel-codex-network" class="text-field">
-                          <option value="disabled">disabled（默认离线沙箱）</option>
-                          <option value="project-allowed">project-allowed（允许项目内网络）</option>
-                        </select>
-                      </label>
-                    </div>
-
-                    <div class="field-label">
-                      <span>外部 MCP 白名单（默认全关，递归挂载 Press Make 已被禁止）</span>
-                      <div class="codex-mcp-list" id="codex-mcp-list">
-                        <span class="agent-muted">检测本机 Codex 配置后显示可选外部 MCP 服务器…</span>
+                    </summary>
+                    <div class="advanced-settings-fields">
+                      <div class="field-grid">
+                        <label class="field-label">
+                          <span>网页检索（web_search）</span>
+                          <select id="sel-codex-websearch" class="text-field">
+                            <option value="cached">cached（缓存检索，推荐）</option>
+                            <option value="live">live（实时联网搜索）</option>
+                            <option value="disabled">disabled（完全关闭）</option>
+                          </select>
+                        </label>
+                        <label class="field-label">
+                          <span>沙箱 Shell 网络权限</span>
+                          <select id="sel-codex-network" class="text-field">
+                            <option value="disabled">disabled（默认离线沙箱）</option>
+                            <option value="project-allowed">project-allowed（允许项目内网络）</option>
+                          </select>
+                        </label>
                       </div>
-                    </div>
 
-                    <label class="field-label">
-                      <span>自定义 Codex 可执行路径（可选，留空自动发现）</span>
-                      <input id="inp-codex-binary" class="text-field" type="text" placeholder="/opt/homebrew/bin/codex" />
-                    </label>
-                  </section>
+                      <div class="field-label">
+                        <span>外部 MCP 白名单（默认全关，递归挂载 Press Make 已被禁止）</span>
+                        <div class="codex-mcp-list" id="codex-mcp-list">
+                          <span class="agent-muted">检测本机 Codex 配置后显示可选外部 MCP 服务器…</span>
+                        </div>
+                      </div>
+
+                      <label class="field-label">
+                        <span>自定义 Codex 可执行路径（可选，留空自动发现）</span>
+                        <input id="inp-codex-binary" class="text-field" type="text" placeholder="/opt/homebrew/bin/codex" />
+                      </label>
+                    </div>
+                  </details>
                 </div>
 
                 <!-- Sub-panel 1b: Dedicated API Key Management (BYOK) -->
-                <div class="agent-subpanel" id="ai-panel-byok">
+                <div class="agent-subpanel active" id="ai-panel-byok">
                   <section class="settings-section-card">
                     <div class="settings-section-head">
                       <span class="settings-section-title">1. 选择模型服务商</span>
@@ -1491,10 +1471,8 @@
                     </div>
                   </section>
 
-                  <section class="settings-section-card">
-                    <div class="settings-section-head">
-                      <span class="settings-section-title">编辑权限模式与自定义路径</span>
-                    </div>
+                  <details class="advanced-loc-details" id="claude-advanced-details">
+                    <summary>高级权限与自定义路径</summary>
                     <div class="field-grid">
                       <label class="field-label">
                         <span>权限模式（Permission Mode）</span>
@@ -1509,7 +1487,7 @@
                         <input id="inp-claude-binary" class="text-field" type="text" placeholder="留空自动发现，如 /opt/homebrew/bin/claude" />
                       </label>
                     </div>
-                  </section>
+                  </details>
                 </div>
 
                 <!-- Global Custom Instructions (applies to ALL engines & projects) -->
@@ -1555,8 +1533,6 @@
                   <button class="filter-pill active" data-cap-filter="all" type="button" role="tab" aria-selected="true">全部</button>
                   <button class="filter-pill" data-cap-filter="llm" type="button" role="tab" aria-selected="false">语言</button>
                   <button class="filter-pill" data-cap-filter="image" type="button" role="tab" aria-selected="false">图片</button>
-                  <button class="filter-pill" data-cap-filter="video" type="button" role="tab" aria-selected="false">视频</button>
-                  <button class="filter-pill" data-cap-filter="model3d" type="button" role="tab" aria-selected="false">3D</button>
                   <button class="filter-pill" data-cap-filter="audio" type="button" role="tab" aria-selected="false">音频</button>
                 </div>
 
@@ -1658,7 +1634,7 @@
                 <section class="settings-section-card provider-defaults-card" id="provider-defaults-card">
                   <div class="provider-defaults-head">
                     <span class="settings-section-title">默认模型</span>
-                    <p class="provider-defaults-sub">画布和 Agent 出图、出视频、做 3D 和音频时默认用的模型，每次都还可以再换。</p>
+                    <p class="provider-defaults-sub">生成图片和配音时默认使用的模型，每次生成时仍可单独切换。</p>
                   </div>
                   <div class="provider-defaults-rows" id="provider-defaults-rows"></div>
                 </section>

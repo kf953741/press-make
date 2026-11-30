@@ -178,11 +178,12 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
 
     await page.locator("#btn-mode-plan").click();
     await sendPrompt(page, "让小船转向更快");
-    await page.getByText("请先连接本机 Codex 或填写 API Key，再使用规划模式。").waitFor();
+    await page.getByText("请先在 Agent 设置中连接一个对话引擎，再使用规划模式。").waitFor();
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).__PM_WORKBENCH_TEST__.getState().dirtyKeys)).toEqual([]);
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.planRequests)).toEqual([]);
 
     await page.getByRole("button", { name: "打开 AI 设置" }).click();
+    await page.locator("#codex-mcp-box summary").click();
     const models = page.locator("#sel-codex-model");
     const alpha = page.locator('#codex-mcp-list input[value="alpha"]');
     const beta = page.locator('#codex-mcp-list input[value="beta"]');

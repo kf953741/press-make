@@ -242,6 +242,7 @@ export const RevisionRecordSchema = z
     parentRevision: SafePositiveIntSchema.nullable(),
     commandId: z.string().min(1),
     sourceRev: z.string().refine(isValidSha256Hex, "sourceRev must be a SHA-256 hex digest"),
+    artifactSourceRev: z.string().refine(isValidSha256Hex).optional(),
     artifactDigestHex: z.string().refine(isValidSha256Hex),
     artifactDigestLabel: z.string().refine(isValidBase32Digest),
     evidenceId: z.string().min(1),

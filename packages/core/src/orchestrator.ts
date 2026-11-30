@@ -98,8 +98,10 @@ export async function ensureSealedArtifactForRevision(params: {
       return { manifest: healed.manifest, filesDir: healed.filesDir };
     }
   }
-  await store.verifySealedSource(revision.sourceRev);
-  const staging = await store.createIsolatedStagingFromSourceRev(revision.sourceRev);
+  // Metadata revisions keep the source that originally produced their verified artifact.
+  const artifactSourceRev = revision.artifactSourceRev ?? revision.sourceRev;
+  await store.verifySealedSource(artifactSourceRev);
+  const staging = await store.createIsolatedStagingFromSourceRev(artifactSourceRev);
   try {
     const built = await engine.build(staging.stagingWorkspace, staging.stagingOutDir, {
       timeoutMs: params.timeoutMs ?? 60_000,
@@ -402,6 +404,8 @@ export interface ExecuteTurnOptions {
   signal?: AbortSignal;
   /** Check the active workspace before staging and again under the promotion lock. */
   verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
+  /** Trusted host edit of design-constraints.json only. The sealed source diff is checked before reuse. */
+  metadataOnly?: boolean;
   /** Check operation-specific requirements on the verified, sealed build before playtesting it. */
   verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
 }
@@ -687,6 +691,7 @@ export class TurnOrchestrator {
       const promoteWorkspace = async (
         sourceRev: string,
         commit: () => { nextCasVersion: number; rollbackSnapshot?: SessionSnapshot },
+        designConstraintsOnly = false,
       ) => {
         let committed: ReturnType<typeof commit> | undefined;
         const commitBeforeApply = async () => {
@@ -698,6 +703,7 @@ export class TurnOrchestrator {
           this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
           try {
             await this.deps.store.restoreSource(sourceRev, this.deps.workspaceDir, verifyActiveWorkspace ? {
+              ...(designConstraintsOnly ? { designConstraintsOnly: true } : {}),
               beforeApply: async () => {
                 await verifyActiveWorkspace(baselineSourceRev);
                 this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
@@ -758,6 +764,8 @@ export class TurnOrchestrator {
           return { nextCasVersion: rolled.pointers.casVersion, rollbackSnapshot: rolled.snapshot };
         });
       } else {
+        const metadataEdit = options?.metadataOnly && verifyActiveWorkspace && command.kind === "edit" &&
+          !resumeSourceRev && !options.verifyCandidateArtifact;
         // P0-1 & M3.3: Materialize candidate ONCE via CoW/streaming (externally outside `.pressmake/` when configured)!
         attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(
           resumeSourceRev ?? baselineSourceRev,
@@ -766,9 +774,7 @@ export class TurnOrchestrator {
             : undefined,
         );
         const workDir = attemptWork.stagingWorkspace;
-        if (this.deps.engine.prepareCandidateWorkspace) {
-          await this.deps.engine.prepareCandidateWorkspace(workDir);
-        }
+        if (!metadataEdit) await this.deps.engine.prepareCandidateWorkspace?.(workDir);
 
         const baselineConstraints = await readDesignConstraintsFromSourceRev(
           this.deps.store,
@@ -787,6 +793,20 @@ export class TurnOrchestrator {
         let sourceRev!: string;
         let sealedArtifact!: BuiltArtifact;
         let evidence!: PlaytestEvidence;
+        let reuseParentEvidence = false;
+        const policy = this.deps.ledger.getProjectPolicy(command.projectId)!;
+        const profile = policy.profile;
+        const seed = command.abScenario?.seed ?? profile.defaultSeed;
+        const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
+        const bindCandidate = () => this.deps.ledger.recordAttemptBuildCandidate({
+          projectId: command.projectId,
+          attemptId,
+          expectedWorkerEpoch: command.workerEpoch,
+          sourceRev,
+          artifactDigestHex: sealedArtifact.artifactDigestHex,
+          seed,
+          startSceneId,
+        });
 
         for (let round = 0; ; round++) {
           if (command.kind === "tune_apply") {
@@ -963,20 +983,46 @@ export class TurnOrchestrator {
           // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
           // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
           sourceRev = (await this.deps.store.snapshotSource(workDir)).sourceRev;
+          await verifyDesignConstraintsPreserved({
+            store: this.deps.store,
+            sourceRev,
+            baseline: baselineConstraints,
+            ...(options?.authorizedRuleChangeIds
+              ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
+              : {}),
+            allowCustomInstructionsChange: options?.allowCustomInstructionsChange ?? false,
+            allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
+          });
+
+          if (metadataEdit && priorRev) {
+            const parentEvidence = this.deps.ledger.getEvidence(priorRev.evidenceId);
+            if (parentEvidence && evaluatePromotionGate(parentEvidence, profile, {
+              artifactDigestHex: priorRev.artifactDigestHex,
+              testSuiteVersion: policy.expectedSuiteVersion,
+              seed,
+              startSceneId,
+            }).promotable && await changesOnlyDesignConstraints(this.deps.store, baselineSourceRev, sourceRev)) {
+              const verified = await this.deps.store.verifySealedArtifact(priorRev.artifactDigestHex).catch(() => null);
+              if (verified?.manifest.engineId === this.deps.engine.id) {
+                sealedArtifact = {
+                  manifest: verified.manifest,
+                  artifactDigestHex: priorRev.artifactDigestHex,
+                  artifactDigestLabel: priorRev.artifactDigestLabel,
+                  outDir: verified.filesDir,
+                  durationMs: 0,
+                  warnings: [],
+                };
+                evidence = parentEvidence;
+                reuseParentEvidence = true;
+                bindCandidate();
+                break;
+              }
+            }
+          }
+
           const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
           let buildStageFailure: { stage: "validation" | "build"; message: string; details: string[] } | null = null;
           try {
-            // Locked rules NEVER auto-bypass via repair; they ALWAYS require explicit user authorization!
-            await verifyDesignConstraintsPreserved({
-              workspaceDir: buildStaging.stagingWorkspace,
-              baseline: baselineConstraints,
-              ...(options?.authorizedRuleChangeIds
-                ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
-                : {}),
-              allowCustomInstructionsChange: options?.allowCustomInstructionsChange ?? false,
-              allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
-            });
-
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
             const buildStart = Date.now();
             const validation = await this.deps.engine.validate(buildStaging.stagingWorkspace, {
@@ -1110,20 +1156,7 @@ export class TurnOrchestrator {
           });
 
           // Bind sealed `(sourceRev, artifactDigestHex, seed, startSceneId)` onto DB attempt BEFORE playtest!
-          const policy = this.deps.ledger.getProjectPolicy(command.projectId)!;
-          const profile = policy.profile;
-          const seed = command.abScenario?.seed ?? profile.defaultSeed;
-          const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
-
-          this.deps.ledger.recordAttemptBuildCandidate({
-            projectId: command.projectId,
-            attemptId,
-            expectedWorkerEpoch: command.workerEpoch,
-            sourceRev,
-            artifactDigestHex: sealedArtifact.artifactDigestHex,
-            seed,
-            startSceneId,
-          });
+          bindCandidate();
 
           safeEmit({ type: "playtest_started", attemptId, timestamp: new Date().toISOString() });
           const evidenceOutDir = path.join(
@@ -1255,7 +1288,8 @@ export class TurnOrchestrator {
         }
 
         // M3.3 Pre-commit recoverability check: guarantee sealed `sourceRev` & every blob are intact before SQLite commit!
-        await this.deps.store.assertSourceRecoverable(sourceRev);
+        // The guarded metadata restore already verifies every source blob under the lock before committing.
+        if (!reuseParentEvidence) await this.deps.store.assertSourceRecoverable(sourceRev);
 
         await this.deps.onPhaseHook?.("after_disk_flush");
 
@@ -1272,6 +1306,7 @@ export class TurnOrchestrator {
             artifactDigestHex: sealedArtifact.artifactDigestHex,
             artifactDigestLabel: sealedArtifact.artifactDigestLabel,
             evidence,
+            ...(reuseParentEvidence ? { reuseParentEvidence: true } : {}),
             sessionSnapshot: nextSessionSnapshot,
             ...(options?.recordVisibleChat && (command.kind === "create" || command.kind === "edit")
               ? { visibleChat: createVisibleChatTurn(command.prompt, assistantMessage ?? summary, nextSessionSnapshot.adapterKind) }
@@ -1284,7 +1319,7 @@ export class TurnOrchestrator {
           committedEvidence = evidence;
           committedSummary = summary;
           return { nextCasVersion: committed.nextCasVersion };
-        });
+        }, reuseParentEvidence);
       }
     } catch (err) {
       const committedRevision = commitState.revision;
@@ -1453,24 +1488,28 @@ export async function readDesignConstraintsFromSourceRev(
   return DesignConstraintsSchema.parse(JSON.parse(raw.toString("utf8")));
 }
 
+async function changesOnlyDesignConstraints(store: LocalCasStore, previous: string, next: string): Promise<boolean> {
+  const [before, after] = await Promise.all([store.openSourceSnapshot(previous), store.openSourceSnapshot(next)]);
+  const runtimeFiles = (snapshot: typeof before) => snapshot.files.filter((entry) => entry.path !== "design-constraints.json");
+  const oldFiles = runtimeFiles(before);
+  const newFiles = runtimeFiles(after);
+  return after.files.some((file) => file.path === "design-constraints.json") &&
+    oldFiles.length === newFiles.length && oldFiles.every((entry, index) => {
+      const other = newFiles[index]!;
+      return entry.path === other.path && entry.sha256Hex === other.sha256Hex && entry.bytes === other.bytes;
+    });
+}
+
 async function verifyDesignConstraintsPreserved(params: {
-  workspaceDir: string;
+  store: LocalCasStore;
+  sourceRev: string;
   baseline: DesignConstraints | null;
   authorizedRuleChangeIds?: readonly string[];
   allowCustomInstructionsChange: boolean;
   allowArtDirectionChange: boolean;
 }): Promise<void> {
-  const ops = createRestrictedWorkspaceOps(params.workspaceDir);
-  let candidateRaw: string | null = null;
-  try {
-    candidateRaw = await ops.readText("design-constraints.json");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      candidateRaw = null;
-    } else {
-      throw err;
-    }
-  }
+  const source = await params.store.openSourceSnapshot(params.sourceRev);
+  const candidateRaw = await source.readFile("design-constraints.json", 1024 * 1024);
 
   if (params.baseline && candidateRaw === null) {
     throw new LockedRuleViolationError(
@@ -1484,7 +1523,7 @@ async function verifyDesignConstraintsPreserved(params: {
 
   let candidate: DesignConstraints;
   try {
-    candidate = DesignConstraintsSchema.parse(JSON.parse(candidateRaw));
+    candidate = DesignConstraintsSchema.parse(JSON.parse(candidateRaw.toString("utf8")));
   } catch (err) {
     throw new LockedRuleViolationError(
       `Invalid or corrupted design-constraints.json blocks commit: ${err instanceof Error ? err.message : String(err)}`,

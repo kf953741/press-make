@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { TuningParamSpec } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7ioAAAAASUVORK5CYII=";
@@ -10,6 +11,7 @@ const SESSION = "fixture-session";
 const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
 
 type Request = Record<string, unknown>;
+type TestTuning = { specs: TuningParamSpec[]; values: Record<string, number | boolean> };
 interface FixtureState {
   aiReady: boolean;
   busy: boolean;
@@ -22,6 +24,10 @@ interface FixtureState {
   rejectBeforeStart: boolean;
   agentRequests: Request[];
   planRequests: Request[];
+  previewRequests: Request[];
+  tuning: TestTuning | null;
+  rollbackRequests: Request[];
+  imageRequests: Request[];
   exports: Array<{ format: string; revision: number }>;
   emit(event: Request, turnToken?: string): void;
   complete?: (res: Request) => void;
@@ -36,10 +42,11 @@ type FixtureWindow = typeof window & {
     syncFromHost(): Promise<unknown>;
     openAiSettings(): Promise<void>;
     closeAiSettings(): void;
-    getState(): { activeTab: string; currentPreview: { revision: number } | null };
+    getState(): { activeTab: string; currentPreview: { revision: number } | null; dirtyKeys: string[]; abState: Request | null };
+    getLastProjection(): { phase: string } | null;
     startAbCompare(a: number, b: number): Promise<void>;
     switchAbSide(side: "A" | "B"): Promise<void>;
-    setActiveTab(tab: "assets"): void;
+    setActiveTab(tab: "assets" | "game" | "tuning"): void;
     pickAtNormalized(x: number, y: number): Promise<unknown>;
     getCodeEditorValue(): string;
   };
@@ -67,6 +74,10 @@ async function openWorkbench(opts: {
   revision?: number;
   width?: number;
   height?: number;
+  tuning?: TestTuning;
+  assets?: boolean;
+  imageReady?: boolean;
+  readyCli?: "codex" | "claude";
 } = {}): Promise<Page> {
   page = await browser.newPage({ viewport: { width: opts.width ?? 1440, height: opts.height ?? 900 } });
   page.setDefaultTimeout(4500);
@@ -74,10 +85,16 @@ async function openWorkbench(opts: {
     const url = new URL(route.request().url());
     if (url.origin === GAME_ORIGIN) {
       return route.fulfill({ contentType: "text/html", body: `<!doctype html><script>
+        const qaGame = window.qaGame = { tuning: {}, tuneRequests: [], ackTune: true, pendingTune: null };
         window.addEventListener("message", ({ data, ports }) => {
           if (data.type !== "pm:bridge:connect") return;
           const port = ports[0];
           port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, nonce: data.nonce });
+          qaGame.phase = (phase) => port.postMessage({
+            type: "pm:bridge:projection", phase, protocolVersion: 1, sceneId: "main", seed: 1, tick: 200,
+            ringsPassed: 0, totalRings: 0, score: 0, hull: 1, maxHull: 1, boostCharge: 0,
+            objects: [], viewport: { cssWidth: 640, cssHeight: 400, dpr: 1 }
+          });
           port.onmessage = ({ data: request }) => {
             const { type, reqId, normX, normY, objectId } = request;
             if (type === "pm:bridge:pick") {
@@ -88,6 +105,13 @@ async function openWorkbench(opts: {
               port.postMessage({ type: "pm:bridge:selected", reqId, selectedObjectId: objectId });
             } else if (type === "pm:bridge:teardown") {
               port.postMessage({ type: "pm:bridge:torn_down", reqId });
+            } else if (type === "pm:bridge:tune") {
+              qaGame.tuneRequests.push(request.patch);
+              qaGame.pendingTune = () => {
+                Object.assign(qaGame.tuning, request.patch);
+                port.postMessage({ type: "pm:bridge:tuned", reqId, appliedKeys: Object.keys(request.patch), tuning: qaGame.tuning });
+              };
+              if (qaGame.ackTune) qaGame.pendingTune();
             }
           };
         });
@@ -99,7 +123,7 @@ async function openWorkbench(opts: {
     if (url.pathname === "/styles.css") return route.fulfill({ contentType: "text/css", body: assets[2]! });
     return route.abort();
   });
-  await page.addInitScript(({ opts, gameOrigin, session }) => {
+  await page.addInitScript(({ opts, gameOrigin, session, png }) => {
     let emitToApp: ((ev: unknown) => void) | undefined;
     let seq = 0;
     const qa: FixtureState = {
@@ -108,20 +132,31 @@ async function openWorkbench(opts: {
       busy: false, syncPending: false, hasGlb: false,
       revision: opts.revision ?? 1, casVersion: opts.revision ?? 1,
       engine: "phaser-2d", rejectBeforeStart: false,
-      agentRequests: [], planRequests: [], exports: [],
+      agentRequests: [], planRequests: [], previewRequests: [], rollbackRequests: [], imageRequests: [], exports: [],
+      tuning: opts.tuning ?? null,
       emit(event, turnToken) {
         emitToApp?.({ seq: ++seq, projectId: "fixture-project", projectSessionId: session, event, turnToken });
       },
     };
     const now = () => new Date().toISOString();
+    let nextRevision = opts.revision ?? 1;
+    const cliStatus = (ready: boolean) => ready ? {
+      found: true, signedIn: true, compatible: true, binaryPath: "/usr/bin/fixture",
+      models: [], discoveredMcpServers: [], version: "1.0", imageGenerationAvailable: false,
+    } : null;
     const makeSnapshot = () => ({
       projectSessionId: session,
       project: { projectId: "fixture-project", name: "Fixture", engineId: qa.engine, skeletonId: "sunlit-cove" },
       workspaceDir: "/fixture",
       pointers: { previewRev: qa.revision, casVersion: qa.casVersion, updatedAt: now() },
       syncState: { syncedCasVersion: qa.casVersion, pendingSyncSourceRev: qa.syncPending ? "1".repeat(64) : null },
-      bootstrapState: "ready", config: null, assetsManifest: null, constraints: null, preview: null,
-      revisions: Array.from({ length: qa.revision }, (_, i) => ({
+      bootstrapState: "ready", config: qa.tuning ? { schemaVersion: 1, ...qa.tuning } : null,
+      assetsManifest: opts.assets ? { schemaVersion: 1, slots: [
+        { slotId: "title-poster", label: "Poster", kind: "poster", adoptedPath: "assets/poster.png" },
+        { slotId: "hero-boat", label: "Boat", kind: "sprite", adoptedPath: "assets/boat.png" },
+      ] } : null,
+      constraints: null, preview: null,
+      revisions: Array.from({ length: nextRevision = Math.max(nextRevision, qa.revision) }, (_, i) => ({
         revision: i + 1, parentRevision: i || null, summary: "Saved revision " + (i + 1),
         sourceRev: String(i + 1).repeat(64), createdAt: now(),
       })),
@@ -138,7 +173,7 @@ async function openWorkbench(opts: {
     Object.assign(window, {
       qa,
       pressmakeDesktop: {
-        setWindowTheme: async () => ({}),
+        setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
         onStudioEvent(cb: typeof emitToApp) { emitToApp = cb; },
         getDesktopInfo: async () => null,
         getAiSettings: async () => ({
@@ -146,12 +181,13 @@ async function openWorkbench(opts: {
           byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
           codex: { enabled: qa.aiReady, imageGenerationEnabled: false, projectPermissions: {} },
         }),
-        listConfiguredProviders: async () => [],
+        listConfiguredProviders: async () => opts.imageReady ? ["openai"] : [],
         getByokPresets: async () => [],
         listEngineCatalog: async () => [],
         listManagedProjects: async () => [],
         getProjectStorageStats: async () => null,
-        probeCodexStatus: async () => null,
+        probeCodexStatus: async () => cliStatus(opts.readyCli === "codex"),
+        probeClaudeCodeStatus: async () => cliStatus(opts.readyCli === "claude"),
         getProjectState: async () => qa.hasProject ? makeSnapshot() : null,
         getChatHistory: async () => ({
           revision: qa.revision,
@@ -160,17 +196,21 @@ async function openWorkbench(opts: {
             timestamp: now(), adapterKind: "mock",
           })),
         }),
-        startPreview: async ({ revision }: { revision?: number }) => ({
-          projectSessionId: session, baseUrl: gameOrigin + "/", origin: gameOrigin,
-          bridgeNonce: "test-nonce", revision: revision ?? qa.revision, seed: 1, sceneId: "main",
-        }),
-        getRevisionSummary: async () => ({ configValues: {} }),
+        startPreview: async (req: Request) => {
+          qa.previewRequests.push(req);
+          return {
+            projectSessionId: session, baseUrl: gameOrigin + "/", origin: gameOrigin,
+            bridgeNonce: "test-nonce", revision: req.revision ?? qa.revision, seed: 1, sceneId: "main",
+          };
+        },
+        getRevisionSummary: async () => ({ configValues: qa.tuning?.values ?? {} }),
         captureStageFrame: async () => ({ dataUrl: null }),
         listWorkspaceFiles: async () => [
           { path: "src/main.ts", kind: "code", bytes: 32, editable: true },
           ...(qa.hasGlb ? [{ path: "assets/test.GLB", kind: "model3d", bytes: 100, editable: false }] : []),
         ],
         readWorkspaceFile: async () => ({ path: "src/main.ts", content: "// external edit", sha256Hex: "f".repeat(64), kind: "code" }),
+        readWorkspaceMediaAsset: async () => ({ kind: "image", dataUrl: png, bytes: 64, width: 1, height: 1 }),
         async submitPlanTurn(req: Request) {
           qa.planRequests.push(req);
           return { ok: true, finalText: "Planned", baseRevision: qa.revision };
@@ -182,6 +222,21 @@ async function openWorkbench(opts: {
             qa.complete = (result) => { delete qa.complete; resolve(result); };
           });
         },
+        submitRollback: async (req: Request) => {
+          qa.rollbackRequests.push(req);
+          qa.revision = Number(req.targetRevision);
+          qa.casVersion++;
+          return { committed: true, revision: { revision: qa.revision } };
+        },
+        generateAndAdoptAsset: async (req: Request) => {
+          qa.imageRequests.push(req);
+          if (req.previewOnly) {
+            return { committed: false, candidateId: "fixture-candidate", previewDataUrl: png };
+          }
+          qa.revision++;
+          qa.casVersion++;
+          return { committed: true, revision: { revision: qa.revision } };
+        },
         pickExportZipPath: async () => ({ canceled: false, path: "/test.zip" }),
         pickExportHtmlPath: async () => ({ canceled: false, path: "/test.html" }),
         exportRevisionZip: async (req: { revision: number }) => exportResult("web", req),
@@ -189,7 +244,7 @@ async function openWorkbench(opts: {
         exportSingleFileHtml: async (req: { revision: number; playableAdMode: string }) => exportResult(req.playableAdMode, req),
       },
     });
-  }, { opts, gameOrigin: GAME_ORIGIN, session: SESSION });
+  }, { opts, gameOrigin: GAME_ORIGIN, session: SESSION, png: `data:image/png;base64,${PNG}` });
   await page.goto(WORKBENCH_ORIGIN);
   await page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.waitForInit());
   return page;
@@ -444,7 +499,11 @@ it("exports the same revision in all four formats on each A/B side", async () =>
       expect(await page.locator("#export-target-label").textContent()).toBe(`导出目标：${side} 侧 · v${revision}`);
       const formatButton = page.locator(`#btn-export-${suffix}`);
       expect(await formatButton.isEnabled(), `export ${suffix} on side ${side}`).toBe(true);
-      await formatButton.evaluate((button: HTMLButtonElement) => button.click());
+      if (suffix === "mraid-html") {
+        expect(await formatButton.isVisible()).toBe(false);
+        await page.locator("#export-advanced-details summary").click();
+      }
+      await formatButton.click();
       completed++;
       await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.exports.length), {
         message: `export ${suffix} on side ${side}`,
@@ -455,4 +514,260 @@ it("exports the same revision in all four formats on each A/B side", async () =>
   expect(exported).toEqual([1, 2].flatMap((revision) =>
     ["web", "standard", "mraid", "source"].map((format) => ({ format, revision })),
   ));
+});
+
+type FixtureGameWindow = typeof window & {
+  qaGame: {
+    phase(value: "playing" | "menu" | "failed"): void;
+    ackTune: boolean;
+    pendingTune: (() => void) | null;
+    tuneRequests: Request[];
+    tuning: Record<string, number>;
+  };
+};
+
+const tuning: TestTuning = {
+  specs: [
+    { key: "gravity", label: "重力加速度", type: "number", category: "difficulty", min: 100, max: 1000, step: 25, defaultValue: 500 },
+    { key: "runSpeed", label: "屋檐奔跑速度", type: "number", category: "feel", min: 100, max: 300, step: 5, defaultValue: 160 },
+    { key: "jumpVelocity", label: "起跳初速度", type: "number", category: "feel", min: 200, max: 500, step: 10, defaultValue: 300 },
+  ],
+  values: { runSpeed: 160, jumpVelocity: 300, gravity: 500 },
+};
+
+function gameFrame() {
+  return page.frames().find((frame) => frame.url().startsWith(GAME_ORIGIN))!;
+}
+
+async function setGamePhase(phase: "playing" | "menu" | "failed"): Promise<void> {
+  await gameFrame().evaluate((next) => (window as FixtureGameWindow).qaGame.phase(next), phase);
+  await page.waitForFunction((expected) => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getLastProjection()?.phase === expected, phase);
+}
+
+async function completeAiEdit(): Promise<void> {
+  await page.evaluate(() => {
+    const { qa } = window as FixtureWindow;
+    qa.revision++;
+    qa.casVersion++;
+    qa.complete!({ committed: true, revision: { revision: qa.revision, summary: "Updated gameplay" } });
+  });
+}
+
+describe("Phase B — Quiet Workbench and creator flow", () => {
+  it("keeps secondary stage tools in More and surfaces live errors and warnings in both themes", async () => {
+    await openWorkbench();
+    const more = page.locator("#btn-stage-more");
+    const popover = page.locator("#stage-more-popover");
+    const secondary = ["lan-preview", "capture-cover", "record-clip", "console-toggle", "diagnostics-toggle"];
+    const visibleToolbar = page.locator(".stage-icons > button:visible");
+    expect(await visibleToolbar.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
+      "btn-aspect-toggle", "btn-pick-mode", "btn-stage-fullscreen", "btn-stage-restart", "btn-ab-toggle", "btn-stage-more",
+    ]);
+    expect(await popover.isVisible()).toBe(false);
+    await gameFrame().evaluate(() => {
+      parent.postMessage({ type: "pm:preview:console", level: "error", message: "Game fixture error" }, "*");
+      parent.postMessage({ type: "pm:preview:console", level: "warn", message: "Game fixture warning" }, "*");
+    });
+    await expect.poll(() => more.getAttribute("aria-label")).toContain("1 条运行错误，1 条警告");
+    expect(await page.locator("#stage-more-err-badge").isVisible()).toBe(true);
+    expect(await page.locator("#stage-more-warn-badge").isVisible()).toBe(true);
+    await more.click();
+    expect(await more.getAttribute("aria-expanded")).toBe("true");
+    expect(await popover.locator("button").evaluateAll((buttons) => buttons.map((button) => button.id)))
+      .toEqual(secondary.map((id) => "btn-" + id));
+    // Flush Chromium's cross-origin iframe hit-test regions after showing the overlay.
+    await page.screenshot();
+    await page.locator("#btn-console-toggle").click();
+    expect(await popover.isVisible()).toBe(false);
+    await expect.poll(() => page.locator("#stage-console-drawer").textContent()).toContain("Game fixture error");
+
+    await page.locator("#btn-theme-toggle").click();
+    await expect.poll(() => page.locator("#appWindow").getAttribute("data-theme")).toBe("light");
+    await more.click();
+    expect(await popover.isVisible()).toBe(true);
+    await page.keyboard.press("Escape");
+    expect(await popover.isVisible()).toBe(false);
+    expect(await more.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("opens the all-seven template gallery from the primary play-first action", async () => {
+    await openWorkbench({ hasProject: false });
+    expect(await page.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(3);
+    expect(await page.locator("#btn-welcome-start").getAttribute("class")).toBe("primary-btn");
+    expect(await page.locator("#btn-welcome-new").getAttribute("class")).toBe("outline-btn");
+    await page.locator("#btn-welcome-start").click();
+    const modal = page.locator("#new-project-modal");
+    const cards = modal.locator("[data-skeleton-id]");
+    await expect.poll(() => cards.count()).toBe(7);
+    expect(await modal.locator('[data-template-engine="all"]').textContent()).toBe("全部 (7)");
+    expect(await modal.locator('[data-template-engine="all"]').getAttribute("aria-pressed")).toBe("true");
+    expect(await cards.locator("text=Phaser 2D").count()).toBe(4);
+    expect(await cards.locator("text=Three.js 3D").count()).toBe(2);
+    expect(await modal.locator('[data-skeleton-id="lantern-hopper"]').textContent()).toContain("本机 Godot 4.3+");
+    expect(await modal.locator('[data-starter-mode="blank"]').textContent()).not.toContain("推荐");
+
+    await modal.locator('[data-template-engine="three-3d"]').click();
+    expect(await cards.count()).toBe(2);
+    await modal.locator('[data-template-engine="all"]').click();
+    expect(await cards.count()).toBe(7);
+    await modal.locator('[data-skeleton-id="lantern-hopper"]').click();
+    expect(await modal.locator("#inp-new-proj-name").inputValue()).toBe("Lantern Hopper");
+  });
+
+  it.each([
+    [undefined, "pi-byok"],
+    ["codex", "codex-cli"],
+    ["claude", "claude-code"],
+  ] as const)("selects the useful Agent setup for a %s CLI and keeps the chat draft", async (readyCli, engine) => {
+    await openWorkbench(readyCli ? { readyCli } : {});
+    const composer = page.locator("#composer-input");
+    await composer.fill("以后继续改这个游戏");
+    await page.locator("#btn-composer-ai").click();
+    const settings = page.locator("#ai-settings-modal");
+    await settings.waitFor();
+    await expect.poll(() => settings.locator(".agent-engine-tab.active").getAttribute("data-agent-engine")).toBe(engine);
+    expect(await settings.locator("#codex-mcp-box").getAttribute("open")).toBeNull();
+    expect(await settings.locator("#claude-advanced-details").getAttribute("open")).toBeNull();
+    await settings.locator('[data-settings-tab="providers"]').click();
+    expect(await settings.locator("[data-cap-filter]").allTextContents()).toEqual(["全部", "语言", "图片", "音频"]);
+    expect(await settings.locator("#provider-defaults-rows").textContent()).not.toMatch(/视频|3D/);
+    await settings.locator("#btn-close-ai-modal").click();
+    expect(await composer.inputValue()).toBe("以后继续改这个游戏");
+  });
+
+  it("applies non-boating natural language only after the preview bridge confirms it", async () => {
+    await openWorkbench({ tuning });
+    const game = gameFrame();
+    await game.evaluate(() => { (window as FixtureGameWindow).qaGame.ackTune = false; });
+    const composer = page.locator("#composer-input");
+    const prompt = "跑快一点，同时把重力调到 400";
+    await composer.fill(prompt);
+    await page.locator("#btn-composer-send").click();
+    await game.waitForFunction(() => (window as FixtureGameWindow).qaGame.tuneRequests.length === 1);
+    expect(await composer.inputValue()).toBe(prompt);
+    expect(await page.locator("#quick-runSpeed").inputValue()).toBe("160");
+    expect(await page.locator("#chat-scroll").textContent()).not.toContain("已即时热调");
+    await game.evaluate(() => (window as FixtureGameWindow).qaGame.pendingTune!());
+    await expect.poll(() => page.locator("#chat-scroll").textContent()).toContain("重力加速度 → 400");
+    expect(await page.locator("#quick-runSpeed").inputValue()).toBe("190");
+    expect(await composer.inputValue()).toBe("");
+    expect(await game.evaluate(() => (window as FixtureGameWindow).qaGame.tuning)).toEqual({ runSpeed: 190, gravity: 400 });
+
+    const missingAck = "跳得更高";
+    await composer.fill(missingAck);
+    await page.locator("#btn-composer-send").click();
+    await expect.poll(() => page.locator("#toast").textContent(), { timeout: 3500 }).toContain("舞台未确认这次调参");
+    expect(await composer.inputValue()).toBe(missingAck);
+    expect(await page.locator("#quick-jumpVelocity").inputValue()).toBe("300");
+  });
+
+  it("jumps from the selected object to its tuning rows and visual slot", async () => {
+    await openWorkbench({ tuning, assets: true });
+    const pick = () => page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.pickAtNormalized(0.5, 0.5));
+    await pick();
+    await page.locator("#btn-sel-tune").click();
+    expect(await page.locator("#view-tuning").isVisible()).toBe(true);
+    expect(await page.locator('[data-tuning-row="runSpeed"]').getAttribute("class")).toContain("creator-target-focus");
+    expect(await page.locator('[data-tuning-row="gravity"]').getAttribute("class")).not.toContain("creator-target-focus");
+
+    await page.locator('[data-tab="assets"]').click();
+    await page.locator('[data-assets-cat="audio"]').click();
+    await page.locator('[data-tab="game"]').click();
+    await pick();
+    await page.locator("#btn-sel-asset").click();
+    const slot = page.locator('[data-asset-slot-id="hero-boat"]');
+    await expect.poll(() => slot.getAttribute("class")).toContain("creator-target-focus");
+    expect(await slot.isVisible()).toBe(true);
+    expect(await page.locator('[data-assets-cat="visual"]').getAttribute("aria-selected")).toBe("true");
+    await page.locator("#btn-jump-creator-rules").click();
+    expect(await page.locator("#guardrails-section").isVisible()).toBe(true);
+    await page.locator("#btn-jump-art-bible").click();
+    expect(await page.locator("#assets-art-bible-section").isVisible()).toBe(true);
+  });
+
+  it("keeps a generated slot image in the gallery until the creator adopts that candidate", async () => {
+    await openWorkbench({ assets: true, imageReady: true });
+    await page.locator('[data-tab="assets"]').click();
+    const slot = page.locator('[data-asset-slot-id="hero-boat"]');
+    // Flush the old game iframe's hit-test region after switching to the assets view.
+    await page.screenshot();
+    await slot.locator("[data-gen-slot-id]").click();
+    await slot.getByRole("textbox", { name: "描述候选贴图" }).fill("画一艘水彩帆船");
+    await slot.getByRole("button", { name: "生成候选贴图" }).click();
+    const candidate = slot.locator(".slot-candidate");
+    await candidate.waitFor();
+    expect(await candidate.locator("img").getAttribute("src")).toBe("data:image/png;base64," + PNG);
+    expect(await page.locator("#view-assets").isVisible()).toBe(true);
+    expect(await page.evaluate(() => (window as FixtureWindow).qa.revision)).toBe(1);
+    await candidate.getByRole("button", { name: "采用此图" }).click();
+    await page.waitForFunction(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getState().currentPreview?.revision === 2);
+    const imageRequests = await page.evaluate(() => (window as FixtureWindow).qa.imageRequests);
+    expect(imageRequests).toHaveLength(2);
+    expect(imageRequests[0]).toMatchObject({ previewOnly: true, prompt: "画一艘水彩帆船", slotId: "hero-boat" });
+    expect(imageRequests[1]).toMatchObject({ previewCandidateId: "fixture-candidate", expectedRevision: 1, slotId: "hero-boat" });
+    expect(imageRequests[1]).not.toHaveProperty("prompt");
+    expect(await page.locator("#view-game").isVisible()).toBe(true);
+  });
+
+  it.each(["play", "compare", "undo"] as const)("leaves a live run mounted until the creator chooses %s", async (choice) => {
+    await openWorkbench({ aiReady: true, tuning });
+    await setGamePhase("playing");
+    const slider = page.locator("#quick-runSpeed");
+    await slider.fill("200");
+    await send("让游戏更有节奏感");
+    await completeAiEdit();
+    const actions = page.locator('.ai-revision-actions[data-revision="2"]');
+    await expect.poll(() => actions.getByRole("button", { name: "试玩 v2" }).isEnabled()).toBe(true);
+    expect(await actions.locator("button").allTextContents()).toEqual(["试玩 v2", "同起点对比", "撤回"]);
+    expect(await page.evaluate(() => {
+      const { qa, __PM_WORKBENCH_TEST__: app } = window as FixtureWindow;
+      return { requestCount: qa.previewRequests.length, revision: app.getState().currentPreview?.revision, phase: app.getLastProjection()?.phase };
+    })).toEqual({ requestCount: 1, revision: 1, phase: "playing" });
+    expect(await slider.inputValue()).toBe("200");
+    expect(await page.locator("#chat-scroll").textContent()).toContain("已保留滑条草稿");
+
+    if (choice === "play") {
+      await actions.getByRole("button", { name: "试玩 v2" }).click();
+      await page.waitForFunction(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getState().currentPreview?.revision === 2);
+      await gameFrame().waitForFunction(() => (window as FixtureGameWindow).qaGame.tuning.runSpeed === 200);
+    } else if (choice === "compare") {
+      await actions.getByRole("button", { name: "同起点对比" }).click();
+      await page.waitForFunction(() => {
+        const { qa, __PM_WORKBENCH_TEST__: app } = window as FixtureWindow;
+        return qa.previewRequests.length === 2 && app.getState().abState?.active === true;
+      });
+      await page.locator("#btn-ab-b").click();
+      await page.waitForFunction(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getState().currentPreview?.revision === 2);
+      const requests = await page.evaluate(() => (window as FixtureWindow).qa.previewRequests.slice(1));
+      expect(requests).toMatchObject([{ revision: 1, seed: 1, sceneId: "main" }, { revision: 2, seed: 1, sceneId: "main" }]);
+    } else {
+      await actions.getByRole("button", { name: "撤回" }).click();
+      await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.rollbackRequests)).toMatchObject([
+        { targetRevision: 1, expectedRevision: 2 },
+      ]);
+    }
+  });
+
+  it("automounts on the game menu and restores compatible drafts over the new baseline", async () => {
+    await openWorkbench({ aiReady: true, tuning });
+    await setGamePhase("menu");
+    await page.locator("#quick-runSpeed").fill("210");
+    await page.locator("#quick-jumpVelocity").fill("350");
+    await send("保留动作，更新画面");
+    await page.evaluate(() => {
+      const { qa } = window as FixtureWindow;
+      qa.tuning = {
+        specs: qa.tuning!.specs.filter((spec) => spec.key !== "jumpVelocity"),
+        values: { runSpeed: 175, gravity: 550 },
+      };
+    });
+    await completeAiEdit();
+    await page.waitForFunction(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getState().currentPreview?.revision === 2);
+    await expect.poll(() => page.locator("#chat-scroll").textContent()).toContain("起跳初速度 350");
+    expect(await page.locator("#quick-runSpeed").inputValue()).toBe("210");
+    expect(await page.locator("#quick-gravity").inputValue()).toBe("550");
+    await gameFrame().waitForFunction(() => (window as FixtureGameWindow).qaGame.tuning.runSpeed === 210);
+    await page.locator(".ai-revision-actions").getByRole("button", { name: "撤回" }).click();
+    await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.rollbackRequests.length)).toBe(1);
+  });
 });

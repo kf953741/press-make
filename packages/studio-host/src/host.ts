@@ -20,6 +20,7 @@ import {
   formatQuestionnaireAnswers,
   parseSkillMentions,
   type ArtDirection,
+  type AssetCandidate,
   type AssetsManifest,
   type AudioPresetId,
   type BuiltArtifact,
@@ -621,6 +622,8 @@ const MAX_TTS_AUDIO_BYTES = 32 * 1024 * 1024;
 const MAX_TTS_PREVIEW_BASE64_CHARS = Math.ceil(MAX_TTS_AUDIO_BYTES / 3) * 4;
 const MAX_TTS_PREVIEW_CANDIDATES = 4;
 const TTS_PREVIEW_TTL_MS = 10 * 60_000;
+const IMAGE_PREVIEW_TTL_MS = 30 * 60_000;
+const MAX_IMAGE_PREVIEW_CANDIDATES = 16;
 
 /**
  * Pure-Node Studio Host service powering Press Make's desktop Workbench (run inside Electron's
@@ -646,6 +649,12 @@ export class StudioHost {
   private readonly externalStagingBaseDir?: string;
   private readonly studioSkillsDir?: string;
   private readonly pendingPlans = new Map<string, PendingPlan>();
+  private readonly imagePreviewCandidates = new Map<string, {
+    projectSessionId: string;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    expiresAt: number;
+  }>();
   private readonly ttsPreviewCandidates = new Map<string, {
     projectSessionId: string;
     requestKey: string;
@@ -1025,6 +1034,7 @@ export class StudioHost {
     const ctx = this.activeProject;
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
+    this.imagePreviewCandidates.clear();
     if (ctx) {
       this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
@@ -3839,13 +3849,38 @@ export class StudioHost {
   async generateAndAdoptAsset(
     rawReq: GenerateAndAdoptAssetRequest,
     turnOpts?: { turnToken?: string },
-  ): Promise<TurnExecutionResult & { candidateId: string; idempotencyKey: string }> {
+  ): Promise<TurnExecutionResult & { candidateId: string; idempotencyKey: string; previewDataUrl?: string }> {
     const req = GenerateAndAdoptAssetRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before generating asset: ${ctx.repairReason ?? "unknown"}`);
+    }
+    if ("previewCandidateId" in req) {
+      const turnToken = req.turnToken ?? turnOpts?.turnToken;
+      return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+        const pin = this.imagePreviewCandidates.get(req.previewCandidateId);
+        if (!pin || pin.expiresAt <= Date.now() || pin.projectSessionId !== ctx.projectSessionId ||
+            pin.expectedRevision !== req.expectedRevision || pin.expectedCasVersion !== req.expectedCasVersion) {
+          throw new LedgerConflictError("贴图候选已过期或项目版本已变更，请重新生成");
+        }
+        const candidate = ctx.ledger.getAssetCandidate(req.previewCandidateId);
+        if (!candidate || candidate.projectId !== ctx.project.projectId || candidate.slotId !== req.slotId ||
+            candidate.status !== "ready") {
+          throw new Error("贴图候选不属于这个素材槽，或已不可用");
+        }
+        const op = ctx.ledger.getAssetGenerationOp(ctx.project.projectId, candidate.providerAccountId, candidate.idempotencyKey);
+        const project = ctx.ledger.getProject(ctx.project.projectId);
+        if (!project || op?.candidateId !== candidate.candidateId) throw new Error("找不到贴图生成记录");
+        const result = await this.commitGeneratedSlotCandidate({
+          ctx, req, candidate, turnToken, abortController,
+          logicalFingerprint: op.logicalFingerprint,
+          workerEpoch: project.pointers.workerEpoch,
+        });
+        if (result.committed) this.imagePreviewCandidates.delete(candidate.candidateId);
+        return { ...result, candidateId: candidate.candidateId, idempotencyKey: candidate.idempotencyKey };
+      });
     }
     if (!this.mediaProviderFactory) {
       throw new Error("未配置生图引擎：请先在「设置 → 服务商」连接支持图片能力的服务商，即可一键生成游戏贴图。");
@@ -3856,6 +3891,7 @@ export class StudioHost {
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
     const idempotencyKey = req.idempotencyKey ?? `gen-${randomUUID().slice(0, 12)}`;
     let candidateId = "";
+    let previewDataUrl: string | undefined;
 
     const turnRes = await this.trackProjectWrite(ctx, turnToken, async (abortController) => {
       const { signal } = abortController;
@@ -3878,6 +3914,11 @@ export class StudioHost {
           ...(req.modelId ? { modelId: req.modelId } : {}),
           useCurrentSlotAsReference: req.useCurrentSlotAsReference,
           explicitRefHash,
+          ...(req.previewOnly ? {
+            previewOnly: true,
+            expectedRevision: req.expectedRevision,
+            expectedCasVersion: req.expectedCasVersion,
+          } : {}),
         }),
       );
 
@@ -3972,6 +4013,7 @@ export class StudioHost {
         );
       }
       const { sourceRev } = this.resolveCurrentSourceRev(ctx);
+      if (req.previewOnly) await this.verifyActiveWorkspace(ctx, sourceRev, signal);
       const source = await ctx.store.openSourceSnapshot(sourceRev);
       const manifestData = await source.readFile("src/assets.manifest.json", 16 * 1024 * 1024);
       const slot = manifestData && AssetsManifestSchema.parse(JSON.parse(manifestData.toString("utf8")))
@@ -4011,6 +4053,7 @@ export class StudioHost {
               effectivePrompt: formatArtDirectionImagePrompt(req.prompt, artDirection),
               provider: handle.provider.id,
               model: handle.modelName,
+              ...(req.previewOnly ? { previewOnly: true } : {}),
               ...(sourceReference ? { sourceReference } : {}),
             },
             provider: handle.provider.id,
@@ -4062,65 +4105,93 @@ export class StudioHost {
         });
       }
       candidateId = candidate.candidateId;
-      const resolvedProvider = candidate.provider || handle.provider.id;
-      const resolvedModel = candidate.model || handle.modelName;
-
-      const adoptCommandId = ctx.ledger.getAttemptByCommandId(adoptCommandBase)
-        ? `${adoptCommandBase}-r${randomUUID().slice(0, 8)}`
-        : adoptCommandBase;
-
-      const res = await this.runOrchestratedTurn({
-        ctx,
-        kind: "adopt_asset",
-        turnToken,
-        abortController,
-        command: {
-          commandId: adoptCommandId,
-          projectId: ctx.project.projectId,
-          expectedRevision: req.expectedRevision,
-          expectedCasVersion: req.expectedCasVersion,
-          workerEpoch: latestProj.pointers.workerEpoch,
-          kind: "adopt_asset",
-          adoptAsset: {
-            slotId: req.slotId,
-            candidateId: candidate.candidateId,
-          },
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-        },
+      if (req.previewOnly) {
+        const current = ctx.ledger.getProject(ctx.project.projectId);
+        if (current?.pointers.previewRev !== req.expectedRevision || current.pointers.casVersion !== req.expectedCasVersion) {
+          throw new LedgerConflictError("生成期间项目版本已变更，请在当前版本重新生成贴图");
+        }
+        if (!candidate.localPath || path.dirname(candidate.localPath) !== ctx.store.candidatesDir) {
+          throw new Error("贴图候选路径无效");
+        }
+        const bytes = await createRestrictedWorkspaceOps(ctx.store.candidatesDir).readBytes(path.basename(candidate.localPath), {
+          maxFileBytes: MAX_LOCAL_IMPORT_BYTES, signal,
+        });
+        if (sha256Hex(bytes) !== candidate.contentHash) throw new Error("贴图候选内容校验失败");
+        const { mediaType } = probeImageBytes(bytes);
+        previewDataUrl = `data:${mediaType};base64,${bytes.toString("base64")}`;
+        const now = Date.now();
+        for (const [id, pin] of this.imagePreviewCandidates) {
+          if (pin.expiresAt <= now) this.imagePreviewCandidates.delete(id);
+        }
+        this.imagePreviewCandidates.delete(candidateId);
+        this.imagePreviewCandidates.set(candidateId, {
+          projectSessionId: ctx.projectSessionId, expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion, expiresAt: now + IMAGE_PREVIEW_TTL_MS,
+        });
+        while (this.imagePreviewCandidates.size > MAX_IMAGE_PREVIEW_CANDIDATES) {
+          this.imagePreviewCandidates.delete(this.imagePreviewCandidates.keys().next().value!);
+        }
+        return { attemptId: candidateId, committed: false, keptRevision: req.expectedRevision };
+      }
+      return this.commitGeneratedSlotCandidate({
+        ctx, req, candidate, turnToken, abortController, logicalFingerprint,
+        workerEpoch: latestProj.pointers.workerEpoch,
       });
-
-      // Atomically record image cost (at most once) + completed op receipt in ONE SQLite transaction
-      ctx.ledger.recordAssetOpCompletion({
-        projectId: ctx.project.projectId,
-        providerAccountId: handle.providerAccountId,
-        idempotencyKey,
-        logicalFingerprint,
-        slotId: req.slotId,
-        candidateId: candidate.candidateId,
-        provider: resolvedProvider,
-        model: resolvedModel,
-        costUsd: candidate.costUsd ?? 0,
-        costEntry: {
-          entryId: randomUUID(),
-          projectId: ctx.project.projectId,
-          attemptId: res.attemptId,
-          category: "image",
-          provider: resolvedProvider,
-          model: resolvedModel,
-          inputTokens: 0,
-          outputTokens: 0,
-          costUsd: candidate.costUsd ?? 0,
-          succeeded: res.committed,
-          createdAt: new Date().toISOString(),
-        },
-        completedResultJson: res.committed ? JSON.stringify(res) : null,
-      });
-
-      return res;
     });
 
-    return { ...turnRes, candidateId, idempotencyKey };
+    return { ...turnRes, candidateId, idempotencyKey, ...(previewDataUrl ? { previewDataUrl } : {}) };
+  }
+
+  private async commitGeneratedSlotCandidate(params: {
+    ctx: OpenProjectSession;
+    req: Pick<GenerateAndAdoptAssetRequest, "slotId" | "expectedRevision" | "expectedCasVersion">;
+    candidate: AssetCandidate;
+    logicalFingerprint: string;
+    turnToken: string | undefined;
+    abortController: AbortController;
+    workerEpoch: number;
+  }): Promise<TurnExecutionResult> {
+    const { ctx, req, candidate, turnToken, abortController, workerEpoch, logicalFingerprint } = params;
+    const projectId = ctx.project.projectId;
+    const { providerAccountId, idempotencyKey, candidateId, provider, model } = candidate;
+    const adoptCommandBase = `studio-genadopt-${sha256Hex(`${projectId}:${providerAccountId}:${idempotencyKey}`).slice(0, 24)}`;
+    const commandId = ctx.ledger.getAttemptByCommandId(adoptCommandBase)
+      ? `${adoptCommandBase}-r${randomUUID().slice(0, 8)}`
+      : adoptCommandBase;
+    const res = await this.runOrchestratedTurn({
+      ctx, kind: "adopt_asset", turnToken, abortController,
+      command: {
+        commandId,
+        projectId,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch,
+        kind: "adopt_asset",
+        adoptAsset: { slotId: req.slotId, candidateId },
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      },
+    });
+
+    ctx.ledger.recordAssetOpCompletion({
+      projectId, providerAccountId, idempotencyKey, logicalFingerprint,
+      slotId: req.slotId, candidateId, provider, model, costUsd: candidate.costUsd ?? 0,
+      costEntry: {
+        entryId: randomUUID(),
+        projectId,
+        attemptId: res.attemptId,
+        category: "image",
+        provider,
+        model,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: candidate.costUsd ?? 0,
+        succeeded: res.committed,
+        createdAt: new Date().toISOString(),
+      },
+      completedResultJson: res.committed ? JSON.stringify(res) : null,
+    });
+    return res;
   }
 
   async adoptInlineGeneratedImage(
@@ -4222,8 +4293,9 @@ export class StudioHost {
       if (req.expectedRevision === 0) {
         return this.updateBlankProjectConstraints(ctx, req.expectedCasVersion, updateConstraints, abortController.signal);
       }
-      const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-      const baselineIds = meta.constraints?.lockedRules.map((r) => r.id) ?? [];
+      const prior = ctx.ledger.getRevision(ctx.project.projectId, req.expectedRevision);
+      const constraints = prior ? await readDesignConstraintsFromSourceRev(ctx.store, prior.sourceRev) : null;
+      const baselineIds = constraints?.lockedRules.map((r) => r.id) ?? [];
       const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
       const existingSnap =
         sync && sync.previewRev !== null
@@ -4263,6 +4335,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: ruleUpdaterSession,
+        metadataOnly: true,
         authorizedRuleChangeIds: [...new Set([...baselineIds, ...req.lockedRules.map((r) => r.id)])],
         allowCustomInstructionsChange: req.customInstructions !== undefined,
         maxAiRepairRounds: 0,
@@ -4356,6 +4429,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: artUpdaterSession,
+        metadataOnly: true,
         allowArtDirectionChange: true,
         maxAiRepairRounds: 0,
         command: {
@@ -4451,6 +4525,7 @@ export class StudioHost {
     sessionOverride?: CodingSession;
     manualEdits?: SubmitManualFileEditRequest["edits"];
     verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
+    metadataOnly?: boolean;
     authorizedRuleChangeIds?: readonly string[];
     allowCustomInstructionsChange?: boolean;
     allowArtDirectionChange?: boolean;
@@ -4543,6 +4618,7 @@ export class StudioHost {
         {
           signal: abortController.signal,
           verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal, params.manualEdits),
+          ...(params.metadataOnly ? { metadataOnly: true } : {}),
           ...(params.verifyCandidateArtifact ? { verifyCandidateArtifact: params.verifyCandidateArtifact } : {}),
           ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
           ...(params.authorizedRuleChangeIds

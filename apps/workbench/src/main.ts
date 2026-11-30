@@ -53,6 +53,7 @@ import {
   type BridgeMode,
 } from "./bridge-client.js";
 import { CodeEditorController } from "./code-editor.js";
+import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys, parseZeroKeyTuning, rebaseTuningDraft } from "./creator-flow.js";
 import { RevisionEvidenceCache, evidenceFrameLabel, evidenceFrameViewport } from "./evidence.js";
 import { GlbTurntableViewer, GlbViewerBudgetError } from "./glb-viewer.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
@@ -1124,6 +1125,7 @@ interface StreamNote {
   role: "user" | "agent" | "divider";
   text: string;
   subtext?: string;
+  aiRevision?: number;
   images?: GeneratedTurnImage[];
   userAttachments?: UserPromptImageAttachment[];
   plan?: ExecutionPlanProposal;
@@ -1179,6 +1181,13 @@ interface CodeDraft {
   diskChanged: boolean;
 }
 
+interface SlotImageDraft {
+  prompt: string;
+  useReference: boolean;
+  model: string;
+  candidate?: { id: string; dataUrl: string; casVersion: number };
+}
+
 const DEFAULT_AI_SETTINGS: AiSettings = {
   activeEngine: "pi-byok",
   byok: {
@@ -1209,6 +1218,8 @@ const state = {
   activeTab: "game" as WorkbenchTab,
   draftValues: {} as Record<string, number | boolean>,
   dirtyKeys: new Set<string>(),
+  aiPreviewPending: false,
+  aiRevisionDraft: null as { revision: number; unapplied: Record<string, number | boolean> } | null,
   savedPreAbDraft: null as {
     draftValues: Record<string, number | boolean>;
     dirtyKeys: string[];
@@ -1220,6 +1231,7 @@ const state = {
   consoleOpen: false,
   consoleFilter: "all" as "all" | "error" | "warn" | "log",
   selectedObject: null as ProjectedStageObject | null,
+  creatorTarget: null as { tab: "tuning"; keys: string[] } | { tab: "assets"; slotId: string | null } | null,
   evidenceCache: new RevisionEvidenceCache(closeEvictedProofDrawers),
   openProofRevs: new Set<number>(),
   revisionDiffCache: new Map<string, RevisionDiffSummary>(),
@@ -1270,11 +1282,11 @@ const state = {
   mediaCaps: null as MediaCapabilitiesStatus | null,
   ttsBusy: false,
   ttsPreviewCandidateId: null as string | null,
-  assetImageModelOverride: "",
+  slotImageDrafts: new Map<string, SlotImageDraft>(),
   ttsModelOverride: "",
   lastTtsVoiceModelKey: "",
   aiModalTab: "agent" as SettingsModalTab,
-  agentEngineTab: "codex-cli" as AiEngineMode,
+  agentEngineTab: "pi-byok" as AiEngineMode,
   providerFilter: "all" as ProviderCapabilityFilter,
   providerSearch: "",
   expandedProviderId: null as string | null,
@@ -1311,6 +1323,7 @@ const state = {
   hubRenamingProjectId: null as string | null,
   newProjStarterMode: "blank" as "blank" | "template",
   newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
+  newProjTemplateFilter: "all" as "all" | StudioEngineCatalogItem["engineId"],
   newProjSkeletonId: "sunlit-cove",
   newProjNameEdited: false,
   newProjUseCustomDir: false,
@@ -1384,7 +1397,6 @@ function bindWorkbenchDom() {
     verBtn: el<HTMLButtonElement>("verBtn"),
     verBtnDot: el<HTMLSpanElement>("verBtnDot"),
     verBtnLabel: el<HTMLSpanElement>("verBtnLabel"),
-    btnTopRestart: el<HTMLButtonElement>("btn-top-restart"),
     btnExportZip: el<HTMLButtonElement>("btn-export-zip"),
     exportPopover: el<HTMLDivElement>("exportPopover"),
     exportTargetLabel: el<HTMLDivElement>("export-target-label"),
@@ -1411,7 +1423,6 @@ function bindWorkbenchDom() {
     btnBridgePruneCache: el<HTMLButtonElement>("btn-bridge-prune-cache"),
     btnChatCompact: el<HTMLButtonElement>("btn-chat-compact"),
     btnChatNew: el<HTMLButtonElement>("btn-chat-new"),
-    historyShortcut: el<HTMLButtonElement>("historyShortcut"),
     turnProgressBanner: el<HTMLDivElement>("turn-progress-banner"),
     turnProgressLabel: el<HTMLSpanElement>("turn-progress-label"),
     btnCancelTurn: el<HTMLButtonElement>("btn-cancel-turn"),
@@ -1446,6 +1457,10 @@ function bindWorkbenchDom() {
     btnLanPreview: el<HTMLButtonElement>("btn-lan-preview"),
     btnCaptureCover: el<HTMLButtonElement>("btn-capture-cover"),
     btnRecordClip: el<HTMLButtonElement>("btn-record-clip"),
+    btnStageMore: el<HTMLButtonElement>("btn-stage-more"),
+    stageMorePopover: el("stage-more-popover"),
+    stageMoreErrBadge: el("stage-more-err-badge"),
+    stageMoreWarnBadge: el("stage-more-warn-badge"),
     btnConsoleToggle: el<HTMLButtonElement>("btn-console-toggle"),
     consoleErrBadge: el<HTMLSpanElement>("console-err-badge"),
     consoleWarnBadge: el<HTMLSpanElement>("console-warn-badge"),
@@ -1857,6 +1872,7 @@ function addNote(
     Pick<
       StreamNote,
       | "subtext"
+      | "aiRevision"
       | "images"
       | "userAttachments"
       | "plan"
@@ -1883,6 +1899,7 @@ function addNote(
     role,
     text,
     ...(opts?.subtext ? { subtext: opts.subtext } : {}),
+    ...(opts?.aiRevision !== undefined ? { aiRevision: opts.aiRevision } : {}),
     ...(opts?.images?.length ? { images: opts.images } : {}),
     ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
     ...(opts?.plan ? { plan: opts.plan } : {}),
@@ -1997,6 +2014,7 @@ function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
   state.activeTab = tab;
   dom.stagePane.dataset.activeTab = tab;
   if (tab !== "game") {
+    setStageMoreOpen(false);
     cancelStageRecording();
   }
   if (tab !== "game" && mountingStage) {
@@ -2052,10 +2070,19 @@ function isSyncPendingSnapshot(snap: StudioProjectSnapshot | null): boolean {
     snap.syncState.syncedCasVersion < snap.pointers.casVersion;
 }
 
-function syncDraftFromSnapshot(): void {
+function syncDraftFromSnapshot(draft: Record<string, number | boolean> = {}): Record<string, number | boolean> {
   const cfg = state.snapshot?.config;
   state.draftValues = cfg ? { ...cfg.values } : {};
   state.dirtyKeys.clear();
+  const { compatible, unapplied } = rebaseTuningDraft(draft, cfg?.specs ?? []);
+  for (const [key, value] of Object.entries(compatible)) setDraftParam(key, value);
+  return unapplied;
+}
+
+function setDraftParam(key: string, value: number | boolean): void {
+  state.draftValues[key] = value;
+  if (state.snapshot?.config?.values[key] === value) state.dirtyKeys.delete(key);
+  else state.dirtyKeys.add(key);
 }
 
 function getEffectiveValue(key: string, fallback: number | boolean): number | boolean {
@@ -2204,7 +2231,7 @@ function updateAiFooterChrome(): void {
   dom.welcomeAiDot.className = ready ? "status-dot" : "status-dot amber";
   dom.welcomeAiText.textContent = ready
     ? `AI 已就绪 · ${getActiveConversationModelSummary()}`
-    : "暂未连接 AI · 点此 10 秒接入";
+    : "未连接 AI · 设置";
 
   const cost = state.snapshot?.costSummary;
   if (!cost || (cost.totalInputTokens === 0 && cost.totalOutputTokens === 0 && cost.imageGenerations === 0)) {
@@ -2349,6 +2376,7 @@ function updateStatusChrome(): void {
       !isAnyWriteRunning() &&
       !inAb &&
       !syncPending &&
+      !state.aiPreviewPending &&
       !snap.needsRepair,
   );
 
@@ -2370,7 +2398,6 @@ function updateStatusChrome(): void {
   for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
     card.disabled = quickDisabled;
   }
-  dom.btnTopRestart.disabled = !currentPreview;
   dom.btnStageRestart.disabled = !currentPreview;
   dom.btnStageFullscreen.disabled = !currentPreview;
   dom.btnStageFullscreen.classList.toggle("active", state.stageFullscreen);
@@ -2378,9 +2405,18 @@ function updateStatusChrome(): void {
   dom.btnLanPreview.classList.toggle("active", Boolean(state.lanPreview?.active));
   dom.btnCaptureCover.disabled = !currentPreview || state.coverCaptureBusy || state.projectSwitching;
   const recordingActive = Boolean(stageRecording?.started && !stageRecording.finalizing);
+  const recordParent = stageRecording
+    ? (state.stageFullscreen ? dom.btnExitFullscreen.parentElement! : dom.btnStageMore.parentElement!)
+    : dom.stageMorePopover;
+  if (dom.btnRecordClip.parentElement !== recordParent) {
+    const before = recordParent === dom.stageMorePopover ? dom.btnConsoleToggle
+      : state.stageFullscreen ? dom.btnExitFullscreen : dom.btnStageMore;
+    recordParent.insertBefore(dom.btnRecordClip, before);
+  }
   dom.btnRecordClip.disabled = state.projectSwitching || (stageRecording
     ? !recordingActive : !currentPreview);
   dom.btnRecordClip.classList.toggle("is-recording", recordingActive);
+  dom.btnRecordClip.classList.toggle("fullscreen-record", Boolean(stageRecording && state.stageFullscreen));
   dom.btnRecordClip.textContent = recordingActive
     ? `停止录制 · ${formatRecordingTimer(state.stageRecordingSec)}`
     : stageRecording?.finalizing ? "正在保存录屏…" : stageRecording ? "正在启动录屏…" : "录制";
@@ -2415,6 +2451,9 @@ function updateStatusChrome(): void {
   } else if (isBlankPreV1 && !currentPreview) {
     dom.stageStateDot.classList.add("amber");
     dom.stageStateText.textContent = "空白项目 · 待首版构建";
+  } else if (state.aiPreviewPending) {
+    dom.stageStateDot.classList.add("amber");
+    dom.stageStateText.textContent = `v${snap.pointers.previewRev} 可试玩${mountedRev === null ? "" : ` · 当前 v${mountedRev}`}`;
   } else if (hasDirty || currentPreview?.isPrebuiltSample || mountedRev === null) {
     dom.stageStateDot.classList.add("amber");
     dom.stageStateText.textContent =
@@ -2445,13 +2484,15 @@ function updateStatusChrome(): void {
   // Live tuning sliders stay ENABLED during background v1 bootstrap (`isBootstrapping`)!
   // Locked during read-only A/B compare, explicit mutation turn, or sync recovery!
   const canEditValues = Boolean(
-    currentPreview && snap && !state.isMutatingTurn && !inAb && !syncPending && !snap.needsRepair,
+    currentPreview && snap && !state.isMutatingTurn && !state.aiPreviewPending && !inAb && !syncPending && !snap.needsRepair,
   );
   const canLiveHotPatch = canEditValues && bridgeMode === "connected";
   renderQuickSliders(!canEditValues || isLegacy);
 
   if (inAb) {
     dom.tuningFootHint.textContent = "版本对比中：已锁定参数与视口，退出对比后恢复编辑";
+  } else if (state.aiPreviewPending) {
+    dom.tuningFootHint.textContent = `试玩 v${snap?.pointers.previewRev} 后可继续调参`;
   } else if (isLegacy) {
     dom.tuningFootHint.textContent = "旧版游戏暂不支持实时拖动生效，调完后点击保存即可应用";
   } else if (syncPending) {
@@ -2463,7 +2504,7 @@ function updateStatusChrome(): void {
   }
 
   const nextRevNum = Math.max(0, ...(snap?.revisions.map((r) => r.revision) ?? [])) + 1;
-  dom.btnQuickReset.disabled = !hasDirty || state.isMutatingTurn || inAb || syncPending;
+  dom.btnQuickReset.disabled = !hasDirty || state.isMutatingTurn || state.aiPreviewPending || inAb || syncPending;
   dom.btnQuickSave.disabled = !hasDirty || !canCommit;
   dom.btnQuickSave.textContent = syncPending
     ? "待恢复"
@@ -3179,7 +3220,9 @@ function renderNewProjectEngineCards(): void {
       ];
 
   for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
-    btn.classList.toggle("selected", btn.dataset.starterMode === state.newProjStarterMode);
+    const selected = btn.dataset.starterMode === state.newProjStarterMode;
+    btn.classList.toggle("selected", selected);
+    btn.setAttribute("aria-pressed", String(selected));
   }
 
   const isBlank = state.newProjStarterMode === "blank";
@@ -3189,9 +3232,45 @@ function renderNewProjectEngineCards(): void {
   }
 
   dom.inpNewProjName.placeholder = `例如：${getDefaultNewProjectName(state.newProjEngineId, state.newProjStarterMode, state.newProjSkeletonId)}`;
+  el("new-proj-template-badge").textContent = isAiReady() ? "可试玩" : "推荐入门";
+  el("new-proj-engine-label").textContent = isBlank ? "选择游戏引擎" : "按引擎筛选";
 
   dom.newProjEngineGrid.innerHTML = "";
-  for (const item of catalog) {
+  dom.newProjEngineGrid.classList.toggle("template-engine-filters", !isBlank);
+  const templates = catalog.flatMap((item) => resolveTemplatesForEngine(catalog, item.engineId));
+  if (!isBlank) {
+    const filters = [
+      { id: "all" as const, label: `全部 (${templates.length})` },
+      ...catalog.map((item) => ({
+        id: item.engineId,
+        label: `${item.displayName} (${resolveTemplatesForEngine(catalog, item.engineId).length})`,
+      })),
+    ];
+    for (const { id, label } of filters) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.templateEngine = id;
+      const active = state.newProjTemplateFilter === id;
+      btn.className = `filter-pill${active ? " active" : ""}`;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        if (active) return;
+        state.newProjTemplateFilter = id;
+        if (id !== "all" && state.newProjEngineId !== id) {
+          state.newProjEngineId = id;
+          state.newProjSkeletonId = resolveTemplatesForEngine(catalog, id)[0]?.skeletonId ?? "sunlit-cove";
+          if (!state.newProjNameEdited) {
+            dom.inpNewProjName.value = getDefaultNewProjectName(id, "template", state.newProjSkeletonId);
+          }
+        }
+        renderNewProjectEngineCards();
+        dom.newProjEngineGrid.querySelector<HTMLButtonElement>(`[data-template-engine="${id}"]`)?.focus();
+      });
+      dom.newProjEngineGrid.appendChild(btn);
+    }
+  }
+  for (const item of isBlank ? catalog : []) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `engine-card${state.newProjEngineId === item.engineId ? " selected" : ""}`;
@@ -3199,10 +3278,7 @@ function renderNewProjectEngineCards(): void {
     if (item.engineId === "godot-4") {
       if (state.godotStatus?.available) badgeText = `Godot ${state.godotStatus.version ?? "4"} 已就绪`;
       else if (state.godotStatus?.found && state.godotStatus.problem === null) badgeText = "缺 17MB 模板";
-      else badgeText = "需本机 Godot 4";
-    } else if (!isBlank) {
-      const cnt = resolveTemplatesForEngine(catalog, item.engineId).length;
-      badgeText = `${cnt} 套模板`;
+      else badgeText = "需本机 Godot 4.3+";
     }
     const head = document.createElement("div");
     head.className = "engine-card-head";
@@ -3215,7 +3291,7 @@ function renderNewProjectEngineCards(): void {
     head.append(nameSpan, badgeSpan);
     const descSpan = document.createElement("span");
     descSpan.className = "engine-card-desc";
-    descSpan.textContent = isBlank ? (item.blankTagline ?? item.tagline) : item.tagline;
+    descSpan.textContent = item.blankTagline ?? item.tagline;
     btn.append(head, descSpan);
     btn.addEventListener("click", () => {
       if (state.newProjEngineId === item.engineId) return;
@@ -3237,11 +3313,15 @@ function renderNewProjectEngineCards(): void {
   dom.newProjTemplateSection.classList.toggle("hidden", isBlank);
   dom.newProjTemplateGrid.innerHTML = "";
   if (!isBlank) {
-    for (const tpl of engineTemplates) {
+    const filter = state.newProjTemplateFilter;
+    const visibleTemplates = filter === "all" ? templates : resolveTemplatesForEngine(catalog, filter);
+    el("new-proj-template-count").textContent = `${visibleTemplates.length} 套 · 支持实时调参`;
+    for (const tpl of visibleTemplates) {
       const card = document.createElement("button");
       card.type = "button";
       card.dataset.skeletonId = tpl.skeletonId;
       card.className = `template-card${state.newProjSkeletonId === tpl.skeletonId ? " selected" : ""}`;
+      card.setAttribute("aria-pressed", String(state.newProjSkeletonId === tpl.skeletonId));
       if (tpl.palette[0]) {
         card.style.setProperty("--tpl-accent", tpl.palette[0]);
       }
@@ -3271,6 +3351,11 @@ function renderNewProjectEngineCards(): void {
 
       const meta = document.createElement("div");
       meta.className = "template-card-meta";
+      const engineTag = document.createElement("span");
+      engineTag.className = "template-aspect-pill";
+      engineTag.textContent = tpl.engineId === "godot-4" && !state.godotStatus?.available
+        ? "需本机 Godot 4.3+ 与 Web 模板"
+        : engineDisplayName(tpl.engineId);
       const dots = document.createElement("span");
       dots.className = "template-palette-dots";
       for (const hex of tpl.palette) {
@@ -3279,15 +3364,17 @@ function renderNewProjectEngineCards(): void {
         dot.style.background = hex;
         dots.appendChild(dot);
       }
-      meta.appendChild(dots);
+      meta.append(engineTag, dots);
 
       card.append(top, desc, meta);
       card.addEventListener("click", () => {
+        state.newProjEngineId = tpl.engineId;
         state.newProjSkeletonId = tpl.skeletonId;
         if (!state.newProjNameEdited) {
           dom.inpNewProjName.value = tpl.name;
         }
         renderNewProjectEngineCards();
+        dom.newProjTemplateGrid.querySelector<HTMLButtonElement>(".template-card.selected")?.focus();
       });
       dom.newProjTemplateGrid.appendChild(card);
     }
@@ -3296,10 +3383,12 @@ function renderNewProjectEngineCards(): void {
   const activeTpl = engineTemplates.find((t) => t.skeletonId === state.newProjSkeletonId);
   dom.newProjFootHint.textContent = isBlank
     ? state.newProjEngineId === "godot-4"
-      ? "纯净 Godot 4 空白工程，无预设示例，创建后可用 AI 对话或本地 Godot 从零开始"
-      : "纯净空白骨架，无预设玩法或素材，创建后直接用 AI 对话、Plan 模式或代码页从零创作"
+      ? "从本机 Godot 4.3+ 编辑器或已连接的 AI 开始创作。"
+      : isAiReady()
+        ? "用对话或代码从零创作。"
+        : "空白项目可用代码编辑。首次体验推荐选择演示模板，开玩和调参都无需连接 AI。"
     : state.newProjEngineId === "godot-4"
-      ? "内置 Lantern Hopper 示例，支持一键下载 17 MB Web 模板与自动试玩"
+      ? "Lantern Hopper 需要本机 Godot 4.3+。创建后可在应用内下载 Web 模板。"
       : activeTpl?.aspect === "9:16"
         ? `已选「${activeTpl.nameZh}」（9:16 竖屏），创建后自动切换竖屏舞台并支持单文件试玩导出`
         : `已选「${activeTpl?.nameZh ?? "演示模板"}」，创建后即可立刻开玩并实时调手感`;
@@ -3325,7 +3414,7 @@ let newProjectModalRequest = 0;
 
 async function openNewProjectModal(
   initialEngine?: "phaser-2d" | "three-3d" | "godot-4",
-  initialMode: "blank" | "template" = "blank",
+  initialMode: "blank" | "template" = isAiReady() ? "blank" : "template",
 ): Promise<void> {
   const request = ++newProjectModalRequest;
   closeProjectsHub();
@@ -3336,6 +3425,7 @@ async function openNewProjectModal(
   }
   state.newProjStarterMode = initialMode;
   state.newProjEngineId = initialEngine ?? "phaser-2d";
+  state.newProjTemplateFilter = initialEngine ?? "all";
   const initialTemplates = resolveTemplatesForEngine(state.engineCatalog, state.newProjEngineId);
   state.newProjSkeletonId = initialTemplates[0]?.skeletonId ?? "sunlit-cove";
   state.newProjNameEdited = false;
@@ -3627,11 +3717,13 @@ function renderTuningPanel(): void {
 
   const inAb = Boolean(stage.getAbState()?.active);
   const syncPending = isSyncPendingSnapshot(state.snapshot);
-  const disabled = inAb || state.isMutatingTurn || syncPending || Boolean(state.snapshot?.needsRepair);
+  const disabled = inAb || state.isMutatingTurn || state.aiPreviewPending || syncPending || Boolean(state.snapshot?.needsRepair);
 
   for (const spec of specs) {
     const item = document.createElement("div");
     item.className = "tune-item";
+    item.dataset.tuningRow = spec.key;
+    item.classList.toggle("creator-target-focus", state.creatorTarget?.tab === "tuning" && state.creatorTarget.keys.includes(spec.key));
     const row = document.createElement("div");
     row.className = "tune-row";
 
@@ -4951,10 +5043,14 @@ async function handleSaveArtBible(clear = false): Promise<void> {
           "agent",
           clear
             ? `已清除项目画风圣经（保存为 v${latest.pointers.previewRev}）。`
-            : `已保存项目画风圣经（保存为 v${latest.pointers.previewRev}），后续 AI 改游与全平台生图将自动保持统一视觉风格。`,
+            : `已保存项目画风圣经（v${latest.pointers.previewRev}）。后续 AI 对话与生图会带上这套设定。`,
         );
       }
-      showToast(clear ? "画风圣经已清除" : "画风圣经已保存并生效");
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latest)) {
+        showToast("画风设置已写入版本，重新打开项目可恢复工作区同步。");
+      } else {
+        showToast(clear ? "画风圣经已清除" : "画风圣经已保存");
+      }
     } else {
       showToast(`保存画风圣经未通过：${res.errorMessage ?? "请稍后重试"}`, 4000);
     }
@@ -5345,6 +5441,7 @@ function renderAssetsPanel(): void {
   const snap = state.snapshot;
   const allSlots = snap?.assetsManifest?.slots ?? [];
   const visualSlots = allSlots.filter((s) => isVisualSlotKind(s.kind));
+  dom.assetSlotGrid.classList.toggle("creator-target-focus", state.creatorTarget?.tab === "assets" && state.creatorTarget.slotId === null);
   const manifestPaths = new Set(visualSlots.map((s) => s.adoptedPath.replace(/^\.?\//, "")));
   const extraImages = state.workspaceImages.filter(
     (f) => !manifestPaths.has(f.path.replace(/^\.?\//, "")),
@@ -5384,9 +5481,12 @@ function renderAssetsPanel(): void {
       genBackdropBtn.addEventListener("click", () => {
         const prompt =
           "请调用图像生成工具为当前游戏的开始界面生成一张高辨识度主视觉海报（保存为 assets/title-backdrop.png，画面留出标题和开始按钮安全区，不要在图里直接画文字），将其以 poster 槽位登记到 src/assets.manifest.json（含真实宽高与 sha256），并在游戏开始界面中实际渲染展示，保留现有玩法和试玩检查通过。";
+        if (!getEffectiveMediaCapabilities().imageAvailable) {
+          void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
+          return;
+        }
         if (!isAiReady()) {
-          void openAiSettingsModal("providers");
-          showToast("先连接一个 AI 服务商，再生成游戏海报");
+          void openAiSettingsModal("agent");
           return;
         }
         setComposerMode("execute");
@@ -5403,6 +5503,8 @@ function renderAssetsPanel(): void {
   for (const slot of visualSlots) {
     const wrap = document.createElement("div");
     wrap.className = "slot-row slot-row-wrap";
+    wrap.dataset.assetSlotId = slot.slotId;
+    wrap.classList.toggle("creator-target-focus", state.creatorTarget?.tab === "assets" && state.creatorTarget.slotId === slot.slotId);
 
     const topRow = document.createElement("div");
     topRow.style.display = "flex";
@@ -5479,20 +5581,20 @@ function renderAssetsPanel(): void {
     if (state.openAssetGenSlotId === slot.slotId) {
       const caps = getEffectiveMediaCapabilities();
       const imageModels = caps.availableModels.image;
-      if (state.assetImageModelOverride) {
-        const ref = decodeMediaModelRef(state.assetImageModelOverride);
-        const exists = Boolean(
-          ref && imageModels.some((m) => m.providerId === ref.providerId && m.modelId === ref.modelId),
-        );
-        if (!exists) state.assetImageModelOverride = "";
-      }
+      const draft: SlotImageDraft = state.slotImageDrafts.get(slot.slotId) ?? { prompt: "", useReference: true, model: "" };
+      state.slotImageDrafts.set(slot.slotId, draft);
+      const candidate = draft.candidate?.casVersion === snap?.pointers.casVersion ? draft.candidate : undefined;
 
       const genBox = document.createElement("div");
       genBox.className = "slot-gen-box";
       const promptInput = document.createElement("input");
       promptInput.className = "text-field";
       promptInput.type = "text";
+      promptInput.value = draft.prompt;
+      promptInput.disabled = actionsDisabled;
+      promptInput.setAttribute("aria-label", "描述候选贴图");
       promptInput.placeholder = `描述想要的新「${slot.label}」（如：发光的蒸汽朋克飞艇，俯视角透明底）…`;
+      promptInput.addEventListener("input", () => { draft.prompt = promptInput.value; });
 
       const modelRow = document.createElement("div");
       modelRow.className = "slot-gen-model-row";
@@ -5513,10 +5615,10 @@ function renderAssetsPanel(): void {
         opt.textContent = `${m.providerName} · ${m.displayName}`;
         modelSelect.appendChild(opt);
       }
-      modelSelect.value = state.assetImageModelOverride;
-      modelSelect.disabled = imageModels.length === 0;
+      modelSelect.value = [...modelSelect.options].some((opt) => opt.value === draft.model) ? draft.model : "";
+      modelSelect.disabled = actionsDisabled || imageModels.length === 0;
       modelSelect.addEventListener("change", () => {
-        state.assetImageModelOverride = modelSelect.value;
+        draft.model = modelSelect.value;
       });
       modelRow.append(modelLabel, modelSelect);
 
@@ -5538,26 +5640,53 @@ function renderAssetsPanel(): void {
       refLabel.style.flex = "1";
       const refCheck = document.createElement("input");
       refCheck.type = "checkbox";
-      refCheck.checked = true;
+      refCheck.checked = draft.useReference;
+      refCheck.disabled = actionsDisabled;
+      refCheck.addEventListener("change", () => { draft.useReference = refCheck.checked; });
       const refSpan = document.createElement("span");
       refSpan.textContent = "参考当前贴图构图";
       refLabel.append(refCheck, refSpan);
 
       const submitBtn = document.createElement("button");
-      submitBtn.className = "primary-btn";
-      submitBtn.textContent = "立即生成并替换";
+      submitBtn.type = "button";
+      submitBtn.className = candidate ? "outline-btn" : "primary-btn";
+      submitBtn.textContent = candidate ? "重新生成" : "生成候选贴图";
       submitBtn.disabled = actionsDisabled;
       submitBtn.addEventListener("click", () => {
-        const p = promptInput.value.trim();
-        if (!p) {
-          showToast("请先输入贴图描述");
-          return;
-        }
-        void handleGenerateAssetForSlot(slot.slotId, p, refCheck.checked, modelSelect.value);
+        draft.model = modelSelect.value;
+        void handleGenerateAssetForSlot(slot.slotId, draft, "preview");
       });
 
-      row2.append(refLabel, submitBtn);
+      row2.append(refLabel);
+      if (!candidate) row2.appendChild(submitBtn);
       genBox.append(promptInput, modelRow, row2);
+      if (candidate) {
+        const candidateBox = document.createElement("div");
+        candidateBox.className = "slot-candidate";
+        const thumb = document.createElement("button");
+        thumb.type = "button";
+        thumb.className = "slot-swatch";
+        thumb.title = "放大候选贴图";
+        const img = document.createElement("img");
+        img.src = candidate.dataUrl;
+        img.alt = `${slot.label}的候选贴图`;
+        thumb.appendChild(img);
+        thumb.addEventListener("click", () => openAssetLightbox("候选贴图", slot.label, candidate.dataUrl));
+        const caption = document.createElement("div");
+        caption.className = "agent-muted";
+        caption.textContent = "待采用 · 采用后保存为新版本";
+        const adopt = document.createElement("button");
+        adopt.type = "button";
+        adopt.className = "primary-btn";
+        adopt.textContent = "采用此图";
+        adopt.disabled = actionsDisabled;
+        adopt.addEventListener("click", () => void handleGenerateAssetForSlot(slot.slotId, draft, "adopt"));
+        const candidateActions = document.createElement("div");
+        candidateActions.className = "slot-actions";
+        candidateActions.append(adopt, submitBtn);
+        candidateBox.append(thumb, caption, candidateActions);
+        genBox.appendChild(candidateBox);
+      }
       wrap.appendChild(genBox);
     }
 
@@ -5631,6 +5760,12 @@ function renderStageConsoleDrawer(): void {
   dom.consoleErrBadge.classList.toggle("hidden", errCount === 0);
   dom.consoleWarnBadge.textContent = String(warnCount);
   dom.consoleWarnBadge.classList.toggle("hidden", warnCount === 0);
+  dom.stageMoreErrBadge.textContent = String(errCount);
+  dom.stageMoreErrBadge.classList.toggle("hidden", errCount === 0);
+  dom.stageMoreWarnBadge.textContent = String(warnCount);
+  dom.stageMoreWarnBadge.classList.toggle("hidden", warnCount === 0);
+  const counts = [errCount ? `${errCount} 条运行错误` : "", warnCount ? `${warnCount} 条警告` : ""].filter(Boolean);
+  dom.btnStageMore.setAttribute("aria-label", ["更多舞台工具", ...counts].join("，"));
   dom.stageConsoleDrawer.classList.toggle("hidden", !state.consoleOpen);
 
   for (const pill of dom.consoleFilterPills.querySelectorAll<HTMLButtonElement>("[data-console-filter]")) {
@@ -5733,6 +5868,19 @@ async function handleSendConsoleErrorsToAi(): Promise<void> {
   await runAiAgentTurn(prompt);
 }
 
+function setStageMoreOpen(open: boolean): void {
+  if (open) {
+    const anchor = dom.btnStageMore.getBoundingClientRect();
+    dom.stageMorePopover.style.top = `${anchor.bottom + 7}px`;
+    dom.stageMorePopover.style.right = `${Math.max(12, window.innerWidth - anchor.right)}px`;
+    dom.stageMorePopover.showPopover();
+  } else if (dom.stageMorePopover.matches(":popover-open")) {
+    dom.stageMorePopover.hidePopover();
+  }
+  dom.stageMorePopover.classList.toggle("open", open);
+  dom.btnStageMore.setAttribute("aria-expanded", String(open));
+}
+
 function setStageFullscreen(enabled: boolean): void {
   if (enabled && !stage.getCurrentPreview()) return;
   if (state.stageFullscreen === enabled) return;
@@ -5740,6 +5888,8 @@ function setStageFullscreen(enabled: boolean): void {
   dom.appWindow.classList.toggle("stage-fullscreen", enabled);
   dom.btnExitFullscreen.classList.toggle("hidden", !enabled);
   dom.btnStageFullscreen.classList.toggle("active", enabled);
+  setStageMoreOpen(false);
+  updateStatusChrome();
   if (enabled) {
     const reqFs = dom.appWindow.requestFullscreen?.bind(dom.appWindow);
     if (reqFs) {
@@ -7476,6 +7626,37 @@ function renderLiveStream(update: "all" | "timeline" | "text" = "all"): void {
   if (follow) dom.chatScroll.scrollTop = dom.chatScroll.scrollHeight;
 }
 
+function createAiRevisionActions(snap: StudioProjectSnapshot, rev: StudioProjectSnapshot["revisions"][number]): HTMLElement {
+  const quickActions = document.createElement("div");
+  quickActions.className = "card-quick-actions ai-revision-actions";
+  quickActions.dataset.revision = String(rev.revision);
+  const isCurrent = () => isCurrentWorkspaceRevision(snap) && !isAnyWriteRunning() && !isSyncPendingSnapshot(state.snapshot);
+  const actions = [{
+    label: `试玩 v${rev.revision}`, primary: true,
+    run: () => void playLatestAiRevision(snap),
+  }];
+  if (rev.parentRevision !== null) {
+    const parent = rev.parentRevision;
+    actions.push({
+      label: "同起点对比", primary: false,
+      run: () => void startAbCompare(parent, rev.revision),
+    }, {
+      label: "撤回", primary: false,
+      run: () => void handleRollback(parent, { ...state.aiRevisionDraft?.unapplied, ...getDirtyPatch() }),
+    });
+  }
+  for (const action of actions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = action.primary && state.aiPreviewPending ? "primary-btn" : "outline-btn";
+    button.textContent = action.label;
+    button.disabled = !isCurrent();
+    button.addEventListener("click", () => { if (isCurrent()) action.run(); });
+    quickActions.appendChild(button);
+  }
+  return quickActions;
+}
+
 function renderStream(): void {
   const follow = isChatNearBottom();
   const scrollTop = dom.chatScroll.scrollTop;
@@ -7486,11 +7667,14 @@ function renderStream(): void {
     liveAssistant = null;
     const intro = document.createElement("div");
     intro.className = "msg-agent";
-    intro.innerHTML = `<div class="agent-prose">欢迎来到 <strong>Press Make</strong> 👋<br/>在右侧点任意精选模板即可免配置直接开玩，或点「新建空白项目」用中文让 AI 从零做出你的游戏。</div>`;
+    intro.innerHTML = `<div class="agent-prose">用右侧的精选模板开玩和调参。连接 AI 后，也可以用对话从空白开始。</div>`;
     dom.chatScroll.appendChild(intro);
     return;
   }
 
+  const hasAiCompletionNote = state.streamNotes.some((note) =>
+    note.aiRevision !== undefined && note.aiRevision === snap.pointers.previewRev,
+  );
   for (const rev of snap.revisions) {
     const card = document.createElement("div");
     card.className = "msg-agent";
@@ -7507,7 +7691,8 @@ function renderStream(): void {
     vtag.className = "vtag";
     vtag.textContent = `v${rev.revision}`;
     const label = document.createElement("span");
-    label.textContent = `已自动试玩通过 · 截图详情 ${isOpen ? "▾" : "›"}`;
+    const evidenceLabel = rev.artifactSourceRev ? "沿用试玩结果" : "已自动试玩通过";
+    label.textContent = `${evidenceLabel} · 截图详情 ${isOpen ? "▾" : "›"}`;
     proofBtn.append(dot, vtag, label);
     proofBtn.addEventListener("click", () => {
       void toggleProofDrawer(rev.revision);
@@ -7601,10 +7786,11 @@ function renderStream(): void {
     prose.textContent = rev.summary;
     card.appendChild(prose);
 
-    // Direct creator actions right on the version card: [对比上一版] [撤销/回到此版]
     const quickActions = document.createElement("div");
     quickActions.className = "card-quick-actions";
-    if (rev.parentRevision && snap.pointers.previewRev === rev.revision) {
+    if (snap.pointers.previewRev === rev.revision && (state.aiPreviewPending || state.aiRevisionDraft?.revision === rev.revision)) {
+      if (!hasAiCompletionNote) card.appendChild(createAiRevisionActions(snap, rev));
+    } else if (rev.parentRevision && snap.pointers.previewRev === rev.revision) {
       const cmpPrevBtn = document.createElement("button");
       cmpPrevBtn.className = "outline-btn";
       cmpPrevBtn.style.height = "22px";
@@ -7779,6 +7965,10 @@ function renderStream(): void {
           sub.textContent = note.subtext;
           wrap.appendChild(sub);
         }
+      }
+      if (note.aiRevision !== undefined && note.aiRevision === snap.pointers.previewRev) {
+        const rev = snap.revisions.find((record) => record.revision === note.aiRevision);
+        if (rev) wrap.appendChild(createAiRevisionActions(snap, rev));
       }
       if (note.aiErrorDiagnosis) {
         wrap.appendChild(createAiErrorDiagnosisCardElement(note.aiErrorDiagnosis, note.retryAction));
@@ -7996,7 +8186,7 @@ function renderStream(): void {
     for (const tip of [
       "右侧直接试玩，拖动底部滑条实时调手感",
       "点舞台上方「选元素」可直接圈选画面角色",
-      "在下方用中文提需求，AI 自动改好并试玩验收",
+      "连接 AI 后用中文提需求，试玩验好再保存",
     ]) {
       const row = document.createElement("div");
       row.className = "chat-guide-row";
@@ -8107,6 +8297,22 @@ async function mountPreviewRevision(opts: PreviewMountOptions = {}): Promise<Pre
   });
 }
 
+async function playLatestAiRevision(snap: StudioProjectSnapshot): Promise<void> {
+  if (!isCurrentWorkspaceRevision(snap) || snap.pointers.previewRev === null || isAnyWriteRunning()) return;
+  setActiveTab("game");
+  try {
+    if (stage.getAbState()?.active) {
+      await exitAbCompare();
+    } else {
+      await mountPreviewRevision({ projectSessionId: snap.projectSessionId, revision: snap.pointers.previewRev, captureFreeze: true });
+    }
+  } catch (err) {
+    if (isCurrentWorkspaceRevision(snap)) {
+      showToast(`试玩启动失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
 async function mountPreviewRequest(request: DeferredMountRequest): Promise<PreviewSessionInfo | null> {
   const snap = state.snapshot;
   const canMount = () => {
@@ -8134,7 +8340,8 @@ async function mountPreviewRequest(request: DeferredMountRequest): Promise<Previ
   const controller = new AbortController();
   mountingStage = { request, controller };
   const ab = request.abCommit;
-  const tuningSpecs = snap.config?.specs;
+  const viewingWorkspaceRevision = preview.revision === snap.pointers.previewRev;
+  const tuningSpecs = viewingWorkspaceRevision ? snap.config?.specs : undefined;
   let mounted: Awaited<ReturnType<SingleStageController["mount"]>>;
   try {
     mounted = await stage.mount(dom.stageFrame, {
@@ -8162,7 +8369,7 @@ async function mountPreviewRequest(request: DeferredMountRequest): Promise<Previ
     if (mountingStage?.controller === controller) mountingStage = null;
   }
   if (!mounted.mounted || !isCurrentMount(request)) return null;
-  if (!ab && mounted.bridge.mode === "connected") {
+  if (!ab && mounted.bridge.mode === "connected" && (viewingWorkspaceRevision || !state.aiPreviewPending)) {
     const dirty = getDirtyPatch();
     if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
       await stage.bridge.tune(dirty);
@@ -8170,6 +8377,10 @@ async function mountPreviewRequest(request: DeferredMountRequest): Promise<Previ
     }
   }
 
+  if (!ab && state.aiPreviewPending && preview.revision === state.snapshot?.pointers.previewRev) {
+    state.aiPreviewPending = false;
+    renderStream();
+  }
   updateStatusChrome();
   renderTuningPanel();
   renderVersionPopover();
@@ -8186,6 +8397,7 @@ function invalidateCodeReads(): void {
 function resetWorkspacePanels(): void {
   resetProjectSkillContext();
   cancelStageRecording();
+  setStageMoreOpen(false);
   dom.exportPopover.classList.remove("open");
   invalidateCodeReads();
   state.codeSelectedPath = null;
@@ -8211,6 +8423,8 @@ function resetWorkspacePanels(): void {
   ++state.diffRequestSeq;
   clearDiffEvidenceFilmstrip();
   state.openWorkshopPath = null;
+  state.openAssetGenSlotId = null;
+  state.slotImageDrafts.clear();
   closeAssetLightbox();
   resetWorkspaceMedia();
   renderCodeFileTree();
@@ -8234,6 +8448,9 @@ function setProjectSnapshot(snap: StudioProjectSnapshot | null): void {
     renderArtBibleCard();
   }
   if (sessionChanged) {
+    state.aiPreviewPending = false;
+    state.aiRevisionDraft = null;
+    state.creatorTarget = null;
     state.staleFailureAttemptIds.clear();
     state.evidenceCache.clear();
     state.openProofRevs.clear();
@@ -8241,6 +8458,9 @@ function setProjectSnapshot(snap: StudioProjectSnapshot | null): void {
     resetWorkspacePanels();
     if (!state.projectSwitching) void refreshProjectSkills(snap);
   } else if (revisionChanged || syncChanged) {
+    if (revisionChanged) {
+      for (const draft of state.slotImageDrafts.values()) delete draft.candidate;
+    }
     invalidateCodeReads();
     for (const [filePath, draft] of state.codeDrafts) {
       if (!isDirtyCodeDraft(draft)) state.codeDrafts.delete(filePath);
@@ -8645,19 +8865,13 @@ async function openProjectByPath(projectDir: string): Promise<void> {
 
 async function handleLiveParamChange(key: string, value: number | boolean): Promise<void> {
   // P0-3: Strictly forbid mutating parameters during read-only A/B comparison or sync pending!
-  if (stage.getAbState()?.active || state.isMutatingTurn || isSyncPendingSnapshot(state.snapshot)) {
+  if (stage.getAbState()?.active || state.isMutatingTurn || state.aiPreviewPending || isSyncPendingSnapshot(state.snapshot)) {
     updateStatusChrome();
     renderTuningPanel();
     return;
   }
 
-  state.draftValues[key] = value;
-  const savedVal = state.snapshot?.config?.values[key];
-  if (savedVal === value) {
-    state.dirtyKeys.delete(key);
-  } else {
-    state.dirtyKeys.add(key);
-  }
+  setDraftParam(key, value);
 
   const panelSlider = dom.fullTuneList.querySelector<HTMLInputElement>(
     `input[data-tune-key="${CSS.escape(key)}"]`,
@@ -8677,17 +8891,21 @@ async function handleLiveParamChange(key: string, value: number | boolean): Prom
   updateStatusChrome();
 
   // Hot-patch over MessageChannel with ZERO iframe reload!
-  if (stage.getBridgeMode() === "connected") {
+  const snap = state.snapshot;
+  const preview = stage.getCurrentPreview();
+  if (snap && stage.getBridgeMode() === "connected") {
     const res = await stage.bridge.tune({ [key]: value });
-    if (res?.tuning && key in res.tuning) {
+    if (res?.tuning && res.appliedKeys.includes(key) && state.draftValues[key] === value &&
+        isCurrentWorkspaceRevision(snap) && stage.getCurrentPreview() === preview) {
       // Align local draft value with step-quantized value applied by preview bridge!
-      state.draftValues[key] = res.tuning[key]!;
+      setDraftParam(key, res.tuning[key]!);
+      updateStatusChrome();
     }
   }
 }
 
 async function handleResetDraft(): Promise<void> {
-  if (stage.getAbState()?.active || state.isMutatingTurn) return;
+  if (stage.getAbState()?.active || state.isMutatingTurn || state.aiPreviewPending) return;
   syncDraftFromSnapshot();
   renderTuningPanel();
   updateStatusChrome();
@@ -8703,6 +8921,7 @@ async function handleSaveTuning(): Promise<void> {
     !snap ||
     snap.pointers.previewRev === null ||
     isAnyWriteRunning() ||
+    state.aiPreviewPending ||
     stage.getAbState()?.active ||
     isSyncPendingSnapshot(snap)
   ) {
@@ -8776,7 +8995,7 @@ async function handleSaveTuning(): Promise<void> {
   }
 }
 
-async function handleRollback(targetRevision: number): Promise<void> {
+async function handleRollback(targetRevision: number, draftToKeep?: Record<string, number | boolean>): Promise<void> {
   const snap = state.snapshot;
   if (!snap || state.projectSwitching || snap.pointers.previewRev === null || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) {
     return;
@@ -8837,7 +9056,7 @@ async function handleRollback(targetRevision: number): Promise<void> {
         );
         showToast(`账本已切回 v${targetRevision}，但工作区同步待恢复`, 4500);
       } else {
-        syncDraftFromSnapshot();
+        syncDraftFromSnapshot(draftToKeep);
         stage.setAbState(null);
         state.savedPreAbDraft = null;
         setActiveTab("game");
@@ -9439,6 +9658,7 @@ function setPickMode(active: boolean): void {
 }
 
 function renderSelectedObjectUi(obj: ProjectedStageObject | null): void {
+  if (state.selectedObject?.objectId !== obj?.objectId) state.creatorTarget = null;
   state.selectedObject = obj;
   if (!obj) {
     dom.pickReticle.classList.remove("visible");
@@ -9475,63 +9695,42 @@ function clearSelectionUi(): void {
 
 async function handlePickAtNormalized(normX: number, normY: number): Promise<ProjectedStageObject | null> {
   if (stage.getBridgeMode() !== "connected") return null;
+  const preview = stage.getCurrentPreview();
   const hit = await stage.bridge.pick(normX, normY);
+  if (stage.getCurrentPreview() !== preview) return null;
   renderSelectedObjectUi(hit);
   if (hit) {
     setPickMode(false);
   } else {
-    showToast("该位置未命中可交互游戏对象，请点击帆船、灯塔、光圈或岛屿");
+    showToast("该位置未命中可选对象，试试点击游戏里的角色或道具");
   }
   return hit;
 }
 
-function parseZeroKeyLocalFeelIntent(text: string): {
-  patch: Record<string, number | boolean>;
-  explanation: string;
-} | null {
-  const patch: Record<string, number | boolean> = {};
-  const notes: string[] = [];
-  const curTurn = Number(getEffectiveValue("turnRate", 3.1));
-  const curBoost = Number(getEffectiveValue("boostMultiplier", 1.65));
-  const curSpeed = Number(getEffectiveValue("cruiseSpeed", 230));
+function focusCreatorTarget(target: HTMLElement): void {
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  target.scrollIntoView({ behavior: reducedMotion ? "instant" : "smooth", block: "nearest" });
+}
 
-  if (/转向.*(快|灵|轻|敏)|turn.*fast|snappier/i.test(text)) {
-    const v = Math.min(4.8, Number((curTurn + 0.5).toFixed(1)));
-    patch.turnRate = v;
-    notes.push(`舵向灵敏度 → ${v} rad/s`);
-  } else if (/转向.*(慢|稳|重)|turn.*slow/i.test(text)) {
-    const v = Math.max(1.8, Number((curTurn - 0.5).toFixed(1)));
-    patch.turnRate = v;
-    notes.push(`舵向灵敏度 → ${v} rad/s`);
+function jumpToSelectedObject(tab: "tuning" | "assets"): void {
+  const object = state.selectedObject;
+  if (!object) return;
+  const snap = state.snapshot;
+  if (tab === "tuning") {
+    state.creatorTarget = { tab, keys: getSelectedObjectTuningKeys(object, snap?.config?.specs ?? []) };
+    setActiveTab(tab);
+    renderTuningPanel();
+    focusCreatorTarget(dom.fullTuneList.querySelector<HTMLElement>(".creator-target-focus") ?? dom.fullTuneList);
+  } else {
+    const slots = (snap?.assetsManifest?.slots ?? []).filter((slot) => isVisualSlotKind(slot.kind));
+    state.creatorTarget = { tab, slotId: getSelectedObjectAssetSlot(object, slots) };
+    state.assetsCategory = "visual";
+    setActiveTab(tab);
+    renderAssetsPanel();
+    focusCreatorTarget(dom.assetSlotGrid.querySelector<HTMLElement>(".creator-target-focus") ?? dom.assetSlotGrid);
   }
-
-  if (/冲刺.*(快|强|猛|高)|boost.*(fast|strong|more)/i.test(text)) {
-    const v = Math.min(2.2, Number((curBoost + 0.2).toFixed(2)));
-    patch.boostMultiplier = v;
-    notes.push(`冲刺倍率 → ${v}x`);
-  } else if (/冲刺.*(慢|弱|低)|boost.*(slow|less)/i.test(text)) {
-    const v = Math.max(1.25, Number((curBoost - 0.2).toFixed(2)));
-    patch.boostMultiplier = v;
-    notes.push(`冲刺倍率 → ${v}x`);
-  }
-
-  if (/船速.*(快|提)|巡航.*(快|高)|faster/i.test(text)) {
-    const v = Math.min(340, Math.round((curSpeed + 30) / 10) * 10);
-    patch.cruiseSpeed = v;
-    notes.push(`巡航船速 → ${v} px/s`);
-  } else if (/船速.*(慢|降)|slower/i.test(text)) {
-    const v = Math.max(150, Math.round((curSpeed - 30) / 10) * 10);
-    patch.cruiseSpeed = v;
-    notes.push(`巡航船速 → ${v} px/s`);
-  }
-
-  if (/减弱.*(晃|震|闪)|reduced\s*motion/i.test(text)) {
-    patch.reducedMotion = true;
-    notes.push("减弱镜头震动 → 开启");
-  }
-
-  if (Object.keys(patch).length === 0) return null;
-  return { patch, explanation: notes.join("，") };
 }
 
 function setComposerMode(mode: "execute" | "plan"): void {
@@ -9546,9 +9745,9 @@ function setComposerMode(mode: "execute" | "plan"): void {
 }
 
 function showPlanConnectionPrompt(): void {
-  addNote("agent", "请先连接本机 Codex 或填写 API Key，再使用规划模式。", {
+  addNote("agent", "请先在 Agent 设置中连接一个对话引擎，再使用规划模式。", {
     actionLabel: "打开 AI 设置",
-    onAction: () => void openAiSettingsModal("codex-cli"),
+    onAction: () => void openAiSettingsModal("agent"),
   });
 }
 
@@ -10117,19 +10316,42 @@ async function runAiAgentTurn(
       return;
     }
     if (res.workspaceConflict) return;
-    await refreshSnapshot();
-    // ONLY reset unsaved tuning slider drafts when a new revision actually committed!
-    if (res.committed && res.revision) {
-      state.diffCompareFromRev = null;
-      state.diffCompareToRev = null;
-      syncDraftFromSnapshot();
-    }
+    const latest = await refreshSnapshot(origSessionId);
+    if (state.snapshot?.projectSessionId !== origSessionId || state.projectSwitching) return;
     renderTuningPanel();
     renderAssetsPanel();
     renderVersionPopover();
 
     if (res.committed && res.revision) {
+      const revision = res.revision.revision;
+      if (!latest || latest.pointers.previewRev !== revision) return;
       const settledTimeline = captureTimelineSnapshot("done");
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latest)) {
+        addNote("agent", `v${revision} 已保存，工作区等待同步。当前试玩与滑条草稿已保留。`, {
+          ...settledTimeline,
+          actionLabel: "重新打开并恢复同步",
+          onAction: () => { if (isCurrentWorkspaceRevision(latest)) void openProjectByPath(latest.workspaceDir); },
+        });
+        return;
+      }
+
+      const draft = getDirtyPatch();
+      const unapplied = syncDraftFromSnapshot(draft);
+      state.aiRevisionDraft = { revision, unapplied };
+      state.diffCompareFromRev = null;
+      state.diffCompareToRev = null;
+      const playing = state.activeTab === "game" && stage.getLastProjection()?.phase === "playing";
+      state.aiPreviewPending = true;
+      const draftNotices: string[] = [];
+      if (state.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
+      const incompatible = Object.entries(unapplied);
+      if (incompatible.length) {
+        const values = incompatible.map(([key, value]) => {
+          const spec = snap.config?.specs.find((item) => item.key === key);
+          return `${spec?.label ?? key} ${formatSpecValue(value, spec?.type === "number" ? spec.unit : undefined)}`;
+        });
+        draftNotices.push(`新版无法应用这部分草稿。撤回本次修改可恢复：${values.join("、")}。`);
+      }
       const repairNote =
         res.repairAttempts && res.repairAttempts > 0
           ? `（自动修复 ${res.repairAttempts} 次后通过试玩检查）`
@@ -10140,17 +10362,27 @@ async function runAiAgentTurn(
       const usageNote = res.usage
         ? `消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${cacheNote}${res.usage.costUsd > 0 ? ` · $${res.usage.costUsd.toFixed(4)}` : ""}`
         : undefined;
+      const details = [playing ? `v${revision} 已可试玩，当前这局正在继续。` : "", ...draftNotices, usageNote]
+        .filter(Boolean).join(" ");
       addNote(
         "agent",
         `${res.assistantMessage || res.revision.summary}${repairNote}`,
         {
           ...settledTimeline,
-          ...(usageNote ? { subtext: usageNote } : {}),
+          aiRevision: revision,
+          ...(details ? { subtext: details } : {}),
           ...(res.generatedImages?.length ? { images: res.generatedImages } : {}),
         },
       );
-      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-      showToast(`已更新至 v${res.revision.revision}`);
+      if (!playing) {
+        const preview = await mountPreviewRevision({ projectSessionId: origSessionId, revision, captureFreeze: true }).catch((err: unknown) => {
+          if (isCurrentWorkspaceRevision(latest)) {
+            showToast(`v${revision} 已保存。预览启动失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+          return null;
+        });
+        if (preview) showToast(`已更新至 v${revision}`);
+      }
     } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length) {
       const settledTimeline = captureTimelineSnapshot("error");
       const ruleNames = res.violatedRuleIds
@@ -10258,32 +10490,36 @@ async function runAiAgentTurn(
   }
 }
 
-async function handleGenerateAssetForSlot(
-  slotId: string,
-  prompt: string,
-  useCurrentSlotAsReference: boolean,
-  modelOverrideRaw = "",
-): Promise<void> {
+async function handleGenerateAssetForSlot(slotId: string, draft: SlotImageDraft, action: "preview" | "adopt"): Promise<void> {
   const snap = state.snapshot;
-  if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning()) return;
+  if (!snap || snap.pointers.previewRev === null || isAnyWriteRunning() || state.projectSwitching ||
+      snap.needsRepair || isSyncPendingSnapshot(snap) || stage.getAbState()?.active) return;
+  const candidate = draft.candidate;
   const caps = getEffectiveMediaCapabilities();
-  if (!caps.imageAvailable) {
-    showToast("先连接一个支持图片生成的服务商");
-    void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
-    return;
+  const prompt = draft.prompt.trim();
+  if (action === "adopt") {
+    if (!candidate || candidate.casVersion !== snap.pointers.casVersion) return;
+  } else {
+    if (!caps.imageAvailable) {
+      void openAiSettingsModal("providers", undefined, { providerFilter: "image" });
+      return;
+    }
+    if (!prompt) {
+      showToast("请先输入贴图描述");
+      return;
+    }
   }
 
-  const overrideRef = decodeMediaModelRef(modelOverrideRaw);
-  const effectiveModel = resolveEffectiveImageModel(caps, modelOverrideRaw);
+  const overrideRef = decodeMediaModelRef(draft.model);
+  const model = resolveEffectiveImageModel(caps, draft.model);
   const turnToken = makeTurnToken("gen-img");
-  const modelLabel = effectiveModel
-    ? `${effectiveModel.providerName} · ${effectiveModel.displayName}`
-    : "AI 生图";
+  const isCurrent = () => state.activeTurnToken === turnToken &&
+    state.snapshot?.projectSessionId === snap.projectSessionId && !state.projectSwitching;
   state.isMutatingTurn = true;
   state.activeTurnToken = turnToken;
-  state.activeTurnPhase = `AI 生图（${slotId}）`;
-  beginTurnTimeline(`正在使用 ${modelLabel} 为 ${slotId} 生成新贴图`);
-  state.openAssetGenSlotId = null;
+  state.activeTurnCancelledLocally = false;
+  state.activeTurnPhase = action === "adopt" ? "验证并采用贴图" : "生成候选贴图";
+  beginTurnTimeline(action === "adopt" ? "验证候选贴图" : (model ? `使用 ${model.displayName} 生成候选贴图` : "生成候选贴图"));
   updateStatusChrome();
   renderAssetsPanel();
   renderStream();
@@ -10293,41 +10529,58 @@ async function handleGenerateAssetForSlot(
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       slotId,
-      prompt,
-      ...(overrideRef ? { providerId: overrideRef.providerId, modelId: overrideRef.modelId } : {}),
-      useCurrentSlotAsReference,
-      idempotencyKey: `gen-${slotId}-${Date.now().toString(36)}`,
       expectedRevision: snap.pointers.previewRev,
       expectedCasVersion: snap.pointers.casVersion,
       turnToken,
+      ...(action === "adopt" && candidate ? { previewCandidateId: candidate.id } : {
+        prompt,
+        ...(overrideRef ? { providerId: overrideRef.providerId, modelId: overrideRef.modelId } : {}),
+        useCurrentSlotAsReference: draft.useReference,
+        idempotencyKey: turnToken,
+        previewOnly: true as const,
+      }),
     });
-    await refreshSnapshot();
-    syncDraftFromSnapshot();
-    renderAssetsPanel();
-    renderVersionPopover();
-    if (res.committed && res.revision) {
-      setActiveTab("game");
-      await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-      showToast(`已生成并替换「${slotId}」素材（v${res.revision.revision}）`);
-    } else {
-      showToast(`素材生成或替换未通过：${res.errorMessage ?? "已保留旧版"}`);
+    if (!isCurrent()) return;
+    const latest = await refreshSnapshot(snap.projectSessionId);
+    if (!isCurrent()) return;
+    if (action === "preview" && res.previewDataUrl && res.candidateId &&
+        latest?.pointers.casVersion === snap.pointers.casVersion && !state.activeTurnCancelledLocally) {
+      draft.candidate = { id: res.candidateId, dataUrl: res.previewDataUrl, casVersion: snap.pointers.casVersion };
+    } else if (action === "adopt" && res.committed && res.revision) {
+      if (res.workspaceSyncPending || isSyncPendingSnapshot(latest)) {
+        showToast("贴图版本已保存，重新打开项目可恢复工作区同步。");
+      } else if (latest?.pointers.previewRev === res.revision.revision) {
+        renderVersionPopover();
+        state.openAssetGenSlotId = null;
+        syncDraftFromSnapshot(getDirtyPatch());
+        setActiveTab("game");
+        await mountPreviewRevision({ projectSessionId: snap.projectSessionId, revision: res.revision.revision, captureFreeze: true });
+        if (isCurrent()) showToast(`已采用贴图（v${res.revision.revision}）`);
+      }
+    } else if (!state.activeTurnCancelledLocally && !res.workspaceConflict) {
+      showToast(res.errorMessage ?? "未能完成贴图操作，请确认当前版本后重试。");
     }
   } catch (err) {
-    showToast(`AI 生图失败：${err instanceof Error ? err.message : String(err)}`, 4200);
-  } finally {
-    state.isMutatingTurn = false;
-    state.activeTurnToken = null;
-    state.activeTurnStartedAtMs = null;
-    if (state.liveProgressTimerId !== null) {
-      window.clearInterval(state.liveProgressTimerId);
-      state.liveProgressTimerId = null;
+    if (isCurrent() && !state.activeTurnCancelledLocally) {
+      showToast(`贴图操作失败：${err instanceof Error ? err.message : String(err)}`, 4200);
     }
-    state.activeTurnPhase = null;
-    state.liveStreamSteps = [];
-    state.liveTimeline = [];
-    updateStatusChrome();
-    renderAssetsPanel();
-    renderStream();
+  } finally {
+    if (state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnStartedAtMs = null;
+      state.activeTurnCancelledLocally = false;
+      if (state.liveProgressTimerId !== null) {
+        window.clearInterval(state.liveProgressTimerId);
+        state.liveProgressTimerId = null;
+      }
+      state.activeTurnPhase = null;
+      state.liveStreamSteps = [];
+      state.liveTimeline = [];
+      updateStatusChrome();
+      renderAssetsPanel();
+      renderStream();
+    }
   }
 }
 
@@ -10572,8 +10825,6 @@ function setAgentEngineTab(engine: AiEngineMode): void {
     if (engine === "pi-byok") {
       const curPreset = (dom.selByokPreset.value || state.aiSettings.byok.presetId) as ByokPresetId;
       void loadByokModelsForPreset(curPreset, { forceRefresh: false });
-    } else if (engine === "claude-code") {
-      void probeClaudeCodeSettings();
     }
   }
 }
@@ -10783,27 +11034,12 @@ function renderDefaultModelsCard(caps: MediaCapabilitiesStatus): void {
   chatRow.append(chatLabel, chatCtrl);
   dom.providerDefaultsRows.appendChild(chatRow);
 
-  // 2. Image / Video / 3D rows
   appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
     label: "图片",
     capability: "image",
     models: caps.availableModels.image,
     resolvedDefault: caps.resolvedDefaults.image,
     configuredRef: configured.image,
-  });
-  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
-    label: "视频",
-    capability: "video",
-    models: caps.availableModels.video,
-    resolvedDefault: caps.resolvedDefaults.video,
-    configuredRef: configured.video,
-  });
-  appendCapabilityDefaultSelectRow(dom.providerDefaultsRows, {
-    label: "3D",
-    capability: "model3d",
-    models: caps.availableModels.model3d,
-    resolvedDefault: caps.resolvedDefaults.model3d,
-    configuredRef: configured.model3d,
   });
 
   // 3. Audio subgroup: 配音 / 音效 / 音乐
@@ -13136,6 +13372,18 @@ async function probeClaudeCodeSettings(forceRefresh = false): Promise<void> {
   }
 }
 
+let aiSettingsOpenSequence = 0;
+let aiSettingsInteraction = 0;
+
+function defaultAgentSettingsTab(): AiEngineMode {
+  if (isAiReady()) return state.aiSettings.activeEngine;
+  const codex = state.codexStatus;
+  if (codex?.found && codex.compatible && codex.signedIn) return "codex-cli";
+  const claude = state.claudeStatus;
+  if (claude?.found && claude.compatible && claude.signedIn) return "claude-code";
+  return "pi-byok";
+}
+
 async function openAiSettingsModal(
   preferredTarget?: LegacySettingsModalTarget,
   preferredByokPreset?: ByokPresetId,
@@ -13144,7 +13392,26 @@ async function openAiSettingsModal(
     expandProviderId?: string;
   },
 ): Promise<void> {
+  const request = ++aiSettingsOpenSequence;
+  const explicitEngine = preferredTarget === "pi-byok" || preferredTarget === "codex-cli" || preferredTarget === "claude-code"
+    ? preferredTarget : undefined;
+  const target = explicitEngine ? "agent" : (preferredTarget as SettingsModalTab | undefined) ?? "agent";
+  el("settings-context-hint").textContent = opts?.providerFilter === "image"
+    ? "连接支持图片生成的服务商，再为素材槽生成候选贴图。"
+    : opts?.providerFilter === "audio"
+      ? "连接支持语音合成的服务商，再生成和试听配音。"
+      : target === "agent"
+        ? "选择用于对话改游的引擎。你可以使用 API Key，或登录已安装的本机 CLI。"
+        : "管理 AI 对话、生图、配音与本地游戏引擎";
+  if (dom.aiSettingsModal.classList.contains("open")) {
+    if (opts?.providerFilter) state.providerFilter = opts.providerFilter;
+    if (opts?.expandProviderId) state.expandedProviderId = opts.expandProviderId;
+    if (explicitEngine) state.agentEngineTab = explicitEngine;
+    setAiModalTab(target);
+    return;
+  }
   await refreshAiConfiguration();
+  if (request !== aiSettingsOpenSequence) return;
   dom.selByokPreset.innerHTML = "";
   for (const p of state.byokPresets) {
     const opt = document.createElement("option");
@@ -13207,65 +13474,43 @@ async function openAiSettingsModal(
 
   if (opts?.providerFilter) {
     state.providerFilter = opts.providerFilter;
-  } else if (preferredTarget === "providers") {
+  } else if (target === "providers") {
     state.providerFilter = "all";
   }
   state.expandedProviderId = opts?.expandProviderId ?? null;
   state.providerAddOpen = false;
   resetCustomProviderAddForm();
 
-  // Resolve top-level tab + Agent engine sub-tab cleanly (keeping legacy callers 100% compatible)
-  let resolvedTab: SettingsModalTab;
-  let resolvedAgentEngine: AiEngineMode = state.aiSettings.activeEngine;
-  if (preferredTarget === "pi-byok" || preferredTarget === "codex-cli" || preferredTarget === "claude-code") {
-    resolvedTab = "agent";
-    resolvedAgentEngine = preferredTarget;
-  } else if (
-    preferredTarget === "agent" ||
-    preferredTarget === "providers" ||
-    preferredTarget === "godot-4" ||
-    preferredTarget === "mcp" ||
-    preferredTarget === "diagnostics"
-  ) {
-    resolvedTab = preferredTarget;
-    resolvedAgentEngine =
-      state.aiSettings.activeEngine === "pi-byok" && isAiReady()
-        ? "pi-byok"
-        : state.aiSettings.activeEngine === "claude-code" && state.aiSettings.claudeCode?.enabled
-          ? "claude-code"
-          : state.aiSettings.codex.enabled
-            ? "codex-cli"
-            : state.aiSettings.activeEngine;
-  } else if (isAiReady()) {
-    resolvedTab = "agent";
-    resolvedAgentEngine = state.aiSettings.activeEngine;
-  } else {
-    resolvedTab = "providers";
-    resolvedAgentEngine = state.aiSettings.activeEngine;
-  }
-
-  state.agentEngineTab = resolvedAgentEngine;
+  state.agentEngineTab = explicitEngine ?? defaultAgentSettingsTab();
   dom.aiSettingsModal.classList.add("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "false");
   renderCodexStatusBox({
     modelId: state.aiSettings.codex.modelId ?? "",
     allowedMcpServers: projectPermissions?.allowedMcpServers ?? [],
   });
-  setAiModalTab(resolvedTab);
-  renderProvidersPanel();
-  updateSettingsNavBadges();
-  void probeCodexSettings();
-  void probeClaudeCodeSettings();
+  setAiModalTab(target);
+  const interaction = aiSettingsInteraction;
+  const selectReadyEngine = () => {
+    if (request !== aiSettingsOpenSequence || explicitEngine || interaction !== aiSettingsInteraction || isAiReady()) return;
+    const engine = defaultAgentSettingsTab();
+    if (engine !== state.agentEngineTab) setAgentEngineTab(engine);
+  };
+  void probeCodexSettings().then(selectReadyEngine);
+  void probeClaudeCodeSettings().then(selectReadyEngine);
 }
 
 function closeAiSettingsModal(): void {
+  aiSettingsOpenSequence++;
   state.codexProbeSequence++;
   state.claudeProbeSequence++;
   state.aiModalProjectId = null;
   dom.aiSettingsModal.classList.remove("open");
   dom.aiSettingsModal.setAttribute("aria-hidden", "true");
   dom.inpByokSecret.value = "";
+  if (state.openAssetGenSlotId) renderAssetsPanel();
 }
+
+let localTuningPending = false;
 
 async function handleComposerSubmit(): Promise<void> {
   const draft = dom.composerInput.value;
@@ -13274,6 +13519,10 @@ async function handleComposerSubmit(): Promise<void> {
   if (!rawInput && attachments.length === 0) return;
   const snap = getTurnReadyProject();
   if (!snap) return;
+  if (localTuningPending) {
+    showToast("正在等待舞台确认调参");
+    return;
+  }
   const raw = rawInput || "请参考我附上的参考图片来调整当前游戏。";
   const selectedObj = state.selectedObject;
   let accepted = false;
@@ -13331,18 +13580,45 @@ async function handleComposerSubmit(): Promise<void> {
     return;
   }
 
-  // Zero-key local instant feel fallback when AI isn't connected yet (only for projects with tuning sliders)
-  const hasTuningSpecs = (snap.config?.specs.length ?? 0) > 0;
-  const intent = hasTuningSpecs && attachments.length === 0 && !selectedObj ? parseZeroKeyLocalFeelIntent(raw) : null;
-  if (intent) {
-    onStarted();
-    for (const [k, v] of Object.entries(intent.patch)) {
-      await handleLiveParamChange(k, v);
+  if (snap.config && attachments.length === 0 && !selectedObj) {
+    const specs = snap.config.specs;
+    const patch = parseZeroKeyTuning(raw, specs, state.draftValues);
+    const keys = Object.keys(patch);
+    if (keys.length) {
+      const preview = stage.getCurrentPreview();
+      if (!preview || stage.getBridgeMode() !== "connected" || state.aiPreviewPending) {
+        showToast("打开可调参的试玩舞台后再试，已保留输入。");
+        return;
+      }
+      const before = { ...state.draftValues };
+      localTuningPending = true;
+      try {
+        const ack = await stage.bridge.tune(patch);
+        if (!isCurrentWorkspaceRevision(snap) || stage.getCurrentPreview() !== preview ||
+            stage.getAbState()?.active || state.projectSwitching || isAnyWriteRunning() || isSyncPendingSnapshot(snap)) return;
+        const applied = specs.filter(({ key }) => ack?.appliedKeys.includes(key) && before[key] === state.draftValues[key]);
+        if (!applied.length) {
+          showToast("舞台未确认这次调参，已保留输入。");
+          return;
+        }
+        if (applied.length === keys.length) onStarted();
+        const explanation = applied.map((spec) => {
+          const value = ack!.tuning![spec.key]!;
+          setDraftParam(spec.key, value);
+          return `${spec.label} → ${formatSpecValue(value, spec.type === "number" ? spec.unit : undefined)}`;
+        });
+        updateStatusChrome();
+        renderTuningPanel();
+        addNote("agent", `已即时热调：${explanation.join("，")}。`, {
+          subtext: applied.length === keys.length
+            ? "可以继续试玩，满意后保存为新版本。"
+            : "其余参数尚未确认，已保留输入。",
+        });
+      } finally {
+        localTuningPending = false;
+      }
+      return;
     }
-    addNote("agent", `已即时热调：${intent.explanation}。`, {
-      subtext: "可直接试玩手感，满意后点击「保存版本」锁定。",
-    });
-    return;
   }
 
   addNote(
@@ -13364,8 +13640,8 @@ function wireEvents(): void {
     });
   });
 
-  dom.btnWelcomeStart.addEventListener("click", () => void openNewProjectModal("phaser-2d", "template"));
-  dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal());
+  dom.btnWelcomeStart.addEventListener("click", () => void openNewProjectModal(undefined, "template"));
+  dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank"));
   dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
   dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
   dom.btnWelcomeAi.addEventListener("click", () => void openAiSettingsModal());
@@ -13414,7 +13690,7 @@ function wireEvents(): void {
   });
   dom.btnSwitcherOpenSettings.addEventListener("click", () => {
     closeModelSwitcher();
-    void openAiSettingsModal("providers");
+    void openAiSettingsModal("agent");
   });
   dom.btnSwitcherRefresh.addEventListener("click", () => {
     for (const preset of state.byokPresets) {
@@ -13564,6 +13840,7 @@ function wireEvents(): void {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.starterMode === "template" ? "template" : "blank";
       state.newProjStarterMode = mode;
+      if (mode === "template") state.newProjTemplateFilter = "all";
       if (!state.newProjNameEdited) {
         dom.inpNewProjName.value = getDefaultNewProjectName(
           state.newProjEngineId,
@@ -13576,7 +13853,7 @@ function wireEvents(): void {
   }
   dom.btnBlankStartAi.addEventListener("click", () => {
     if (!isAiReady()) {
-      void openAiSettingsModal("codex-cli");
+      void openAiSettingsModal("agent");
       return;
     }
     setComposerMode("execute");
@@ -13584,7 +13861,7 @@ function wireEvents(): void {
   });
   dom.btnBlankStartPlan.addEventListener("click", () => {
     if (!isAiReady()) {
-      void openAiSettingsModal("codex-cli");
+      void openAiSettingsModal("agent");
       return;
     }
     setComposerMode("plan");
@@ -13650,13 +13927,7 @@ function wireEvents(): void {
 
   dom.verBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    dom.bridgePopover.classList.remove("open");
-    dom.exportPopover.classList.remove("open");
-    renderVersionPopover();
-    dom.verPopover.classList.toggle("open");
-  });
-  dom.historyShortcut.addEventListener("click", (e) => {
-    e.stopPropagation();
+    setStageMoreOpen(false);
     dom.bridgePopover.classList.remove("open");
     dom.exportPopover.classList.remove("open");
     renderVersionPopover();
@@ -13664,6 +13935,7 @@ function wireEvents(): void {
   });
   dom.bridgeIcon.addEventListener("click", (e) => {
     e.stopPropagation();
+    setStageMoreOpen(false);
     dom.verPopover.classList.remove("open");
     dom.exportPopover.classList.remove("open");
     dom.bridgePopover.classList.toggle("open");
@@ -13682,6 +13954,9 @@ function wireEvents(): void {
     if (target && !dom.exportPopover.contains(target) && target !== dom.btnExportZip) {
       dom.exportPopover.classList.remove("open");
     }
+    if (target && !dom.stageMorePopover.contains(target) && !dom.btnStageMore.contains(target)) {
+      setStageMoreOpen(false);
+    }
   });
 
   // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
@@ -13689,6 +13964,7 @@ function wireEvents(): void {
     stopGodotInstallPolling();
     cancelStageRecording();
   });
+  window.addEventListener("resize", () => setStageMoreOpen(false));
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement && state.stageFullscreen) {
       setStageFullscreen(false);
@@ -13722,6 +13998,11 @@ function wireEvents(): void {
       }
       if (dom.exportPopover.classList.contains("open")) {
         dom.exportPopover.classList.remove("open");
+        return;
+      }
+      if (dom.stageMorePopover.classList.contains("open")) {
+        setStageMoreOpen(false);
+        dom.btnStageMore.focus();
         return;
       }
     }
@@ -13849,14 +14130,17 @@ function wireEvents(): void {
   dom.aiSettingsModal.addEventListener("click", (e) => {
     if (e.target === dom.aiSettingsModal) closeAiSettingsModal();
   });
+  dom.aiSettingsModal.addEventListener("input", () => { aiSettingsInteraction++; }, { capture: true });
   for (const tabBtn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
     tabBtn.addEventListener("click", () => {
+      aiSettingsInteraction++;
       const tab = tabBtn.dataset.settingsTab as SettingsModalTab | undefined;
       if (tab) setAiModalTab(tab);
     });
   }
   for (const engineBtn of dom.agentEngineTabs.querySelectorAll<HTMLButtonElement>("[data-agent-engine]")) {
     engineBtn.addEventListener("click", () => {
+      aiSettingsInteraction++;
       const engine = engineBtn.dataset.agentEngine as AiEngineMode | undefined;
       if (engine) setAgentEngineTab(engine);
     });
@@ -14151,8 +14435,14 @@ function wireEvents(): void {
       captureFreeze: true,
     });
   };
-  dom.btnTopRestart.addEventListener("click", () => void restartStage());
   dom.btnStageRestart.addEventListener("click", () => void restartStage());
+  dom.btnStageMore.addEventListener("click", () => setStageMoreOpen(!dom.stageMorePopover.classList.contains("open")));
+  dom.stageMorePopover.addEventListener("click", (ev) => {
+    if (ev.target instanceof Element && ev.target.closest("button:not(:disabled)")) {
+      setStageMoreOpen(false);
+      dom.btnStageMore.focus();
+    }
+  }, { capture: true });
 
   dom.btnAspectToggle.addEventListener("click", () => {
     if (stage.getAbState()?.active) return;
@@ -14174,8 +14464,18 @@ function wireEvents(): void {
 
   dom.btnSelClear.addEventListener("click", () => clearSelectionUi());
   dom.btnClearComposerSelection.addEventListener("click", () => clearSelectionUi());
-  dom.btnSelTune.addEventListener("click", () => setActiveTab("tuning"));
-  dom.btnSelAsset.addEventListener("click", () => setActiveTab("assets"));
+  dom.btnSelTune.addEventListener("click", () => jumpToSelectedObject("tuning"));
+  dom.btnSelAsset.addEventListener("click", () => jumpToSelectedObject("assets"));
+  el("btn-jump-art-bible").addEventListener("click", () => {
+    state.assetsCategory = "visual";
+    setActiveTab("assets");
+    applyAssetsCategoryFilter();
+    focusCreatorTarget(dom.assetsArtBibleSection);
+  });
+  el("btn-jump-creator-rules").addEventListener("click", () => {
+    setActiveTab("tuning");
+    focusCreatorTarget(el("guardrails-section"));
+  });
 
   dom.btnAbToggle.addEventListener("click", () => {
     const ab = stage.getAbState();
@@ -14196,9 +14496,11 @@ function wireEvents(): void {
 
   dom.btnExportZip.addEventListener("click", (e) => {
     e.stopPropagation();
+    setStageMoreOpen(false);
     dom.verPopover.classList.remove("open");
     dom.bridgePopover.classList.remove("open");
     renderExportPopover();
+    el<HTMLDetailsElement>("export-advanced-details").open = false;
     dom.exportPopover.classList.toggle("open");
   });
   dom.btnExportItchZip.addEventListener("click", () => {

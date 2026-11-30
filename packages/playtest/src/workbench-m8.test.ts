@@ -165,6 +165,12 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     await page.goto(origin);
     await page.evaluate(() => (window as unknown as TestWindow).__PM_WORKBENCH_TEST__.waitForInit());
     const record = page.locator("#btn-record-clip");
+    const showMore = async () => {
+      await page.locator("#btn-stage-more").click();
+      // Publish updated compositor hit-test regions over the sandboxed iframe.
+      await page.screenshot();
+    };
+    await showMore();
     await record.click({ trial: true });
     const readQa = (page: Page) => page.evaluate(() => {
       const { recordingStarts, recordingStops, pickers, saves, clipboard } = (window as unknown as TestWindow).qa;
@@ -181,12 +187,14 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     expect((await readQa(page)).recordingStarts).toBe(0);
     await page.evaluate(() => (window as unknown as TestWindow).qa.releaseFrame!());
     await page.waitForFunction(() => document.querySelector("#btn-record-clip")?.classList.contains("is-recording"));
+    expect(await page.locator(".stage-icons #btn-record-clip").isVisible()).toBe(true);
     expect((await readQa(page)).recordingStarts).toBe(1);
     await forcedDoubleClick();
     await page.evaluate(() => (window as unknown as TestWindow).qa.releaseStop!());
     await page.waitForFunction(() => (window as unknown as TestWindow).qa.saves.length === 1);
     expect(await readQa(page)).toMatchObject({ recordingStops: 1, pickers: 1, saves: ["session-a"] });
 
+    await showMore();
     await record.click();
     await page.waitForFunction(() => document.querySelector("#btn-record-clip")?.classList.contains("is-recording"));
     await record.click();
@@ -198,6 +206,7 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     });
     expect(await readQa(page)).toMatchObject({ recordingStarts: 2, recordingStops: 2, pickers: 1, saves: ["session-a"] });
 
+    await showMore();
     await record.click();
     await page.waitForFunction(() => document.querySelector("#btn-record-clip")?.classList.contains("is-recording"));
     await page.evaluate(() => { (window as unknown as TestWindow).qa.clockOffset = 31000; });
@@ -213,6 +222,7 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     });
     expect(await readQa(page)).toMatchObject({ recordingStarts: 3, recordingStops: 3, pickers: 2, saves: ["session-a"] });
 
+    await showMore();
     await page.locator("#btn-capture-cover").click();
     await page.waitForFunction(() => Boolean((window as unknown as TestWindow).qa.releaseCover));
     await page.evaluate(() => {

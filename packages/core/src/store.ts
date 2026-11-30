@@ -639,12 +639,17 @@ export class LocalCasStore {
 
   private async readWorkspaceSourceManifest(workspaceDir: string, signal?: AbortSignal): Promise<SourceSnapshotManifest> {
     const relFiles = await listTrackedSourceFiles(workspaceDir, signal);
-    const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
-    for (const rel of relFiles) {
-      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel), signal);
-      index.push({ path: rel, sha256Hex: digest, bytes });
+    const files: SourceSnapshotManifest["files"] = [];
+    // Keep the canonical path order and bound file descriptors while hashing the live tree.
+    const batchSize = 4;
+    for (let offset = 0; offset < relFiles.length; offset += batchSize) {
+      const batch = await Promise.all(relFiles.slice(offset, offset + batchSize).map(async (rel) => {
+        const hash = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel), signal);
+        return { path: rel, ...hash };
+      }));
+      files.push(...batch);
     }
-    return { schemaVersion: 1, files: index };
+    return { schemaVersion: 1, files };
   }
 
   /** Computes the canonical sourceRev via streaming SHA-256. */
@@ -949,7 +954,12 @@ export class LocalCasStore {
   async restoreSource(
     sourceRev: string,
     targetWorkspaceDir: string,
-    options?: { beforeApply: () => Promise<void>; retainBackup?: boolean },
+    options?: {
+      beforeApply: () => Promise<void>;
+      retainBackup?: boolean;
+      /** The caller has proved the two sealed manifests differ only in this file. */
+      designConstraintsOnly?: true;
+    },
   ): Promise<string | undefined> {
     const manifest = await this.verifySealedSource(sourceRev);
     await assertNoSymlinkPath(targetWorkspaceDir, { leaf: "directory", allowMissing: true });
@@ -966,9 +976,27 @@ export class LocalCasStore {
     let preserveBackup = false;
     try {
       await mkdir(staged);
-      await this.materializeSource(sourceRev, manifest, staged);
-      await this.verifyWorkspaceMatchesSourceRev(staged, sourceRev);
-      const moves = await prepareRestoreMoves(canonicalTarget, staged, backup);
+      let moves: FileMove[];
+      if (options?.designConstraintsOnly) {
+        const entry = manifest.files.find((file) => file.path === "design-constraints.json");
+        if (!entry) throw new Error("Design constraints are missing from the sealed update");
+        const replacement = path.join(staged, entry.path);
+        await this.materializeSource(sourceRev, { ...manifest, files: [entry] }, staged);
+        const actual = await hashRegularFileStreamingNoFollow(replacement);
+        if (actual.sha256Hex !== entry.sha256Hex || actual.bytes !== entry.bytes) {
+          throw new Error("Staged design constraints do not match the sealed update");
+        }
+        await mkdir(backup);
+        const destination = path.join(canonicalTarget, entry.path);
+        moves = [
+          { from: destination, to: path.join(backup, entry.path) },
+          { from: replacement, to: destination },
+        ];
+      } else {
+        await this.materializeSource(sourceRev, manifest, staged);
+        await this.verifyWorkspaceMatchesSourceRev(staged, sourceRev);
+        moves = await prepareRestoreMoves(canonicalTarget, staged, backup);
+      }
       await options?.beforeApply();
       for (const move of moves) {
         await assertNoSymlinkPath(move.from);

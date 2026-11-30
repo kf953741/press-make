@@ -170,6 +170,8 @@ export interface AssetGenerationInput {
   effectivePrompt: string;
   provider: string;
   model: string;
+  /** A completed preview is billable even if it is never adopted into the game. */
+  previewOnly?: true;
   /** The committed source containing the original slot reference, when requested. */
   sourceReference?: { sourceRev: string; path: string };
 }
@@ -329,6 +331,7 @@ export class LocalLedger {
         parent_revision INTEGER,
         command_id TEXT NOT NULL,
         source_rev TEXT NOT NULL,
+        artifact_source_rev TEXT,
         artifact_digest_hex TEXT NOT NULL,
         artifact_digest_label TEXT NOT NULL,
         evidence_id TEXT NOT NULL REFERENCES playtest_evidence(evidence_id),
@@ -445,6 +448,10 @@ export class LocalLedger {
       const opCols = this.db.prepare(`PRAGMA table_info(asset_generation_ops)`).all();
       if (!opCols.some((column) => column.name === "generation_input_json")) {
         this.db.exec(`ALTER TABLE asset_generation_ops ADD COLUMN generation_input_json TEXT`);
+      }
+      const revisionCols = this.db.prepare(`PRAGMA table_info(revisions)`).all();
+      if (!revisionCols.some((column) => column.name === "artifact_source_rev")) {
+        this.db.exec(`ALTER TABLE revisions ADD COLUMN artifact_source_rev TEXT`);
       }
     });
 
@@ -1419,6 +1426,7 @@ export class LocalLedger {
     artifactDigestHex: string;
     artifactDigestLabel: string;
     evidence: PlaytestEvidence;
+    reuseParentEvidence?: boolean;
     sessionSnapshot: SessionSnapshot;
     visibleChat?: readonly ChatHistoryItem[];
     summary: string;
@@ -1525,6 +1533,16 @@ export class LocalLedger {
       const nextRev = this.getNextRevision(params.projectId);
       const storedSnapshot = alignSnapshotRevision(snapshot, nextRev);
       const parentRev = sync.previewRev;
+      let artifactSourceRev: string | undefined;
+      if (params.reuseParentEvidence) {
+        const parent = parentRev === null ? null : this.getRevision(params.projectId, parentRev);
+        const storedEvidence = parent && this.getEvidence(parent.evidenceId);
+        if (!parent || !storedEvidence || parent.artifactDigestHex !== params.artifactDigestHex ||
+            canonicalJson(stripUndefinedForJson(storedEvidence)) !== canonicalJson(stripUndefinedForJson(evidence))) {
+          throw new PromotionGateError("Reused evidence must match the current revision's verified artifact and evidence");
+        }
+        artifactSourceRev = parent.artifactSourceRev ?? parent.sourceRev;
+      }
       const now = new Date().toISOString();
 
       const candidateRecord: RevisionRecord = RevisionRecordSchema.parse({
@@ -1533,6 +1551,7 @@ export class LocalLedger {
         parentRevision: parentRev,
         commandId: params.commandId,
         sourceRev: params.sourceRev,
+        ...(artifactSourceRev ? { artifactSourceRev } : {}),
         artifactDigestHex: params.artifactDigestHex,
         artifactDigestLabel: params.artifactDigestLabel,
         evidenceId: evidence.evidenceId,
@@ -1541,14 +1560,14 @@ export class LocalLedger {
         createdAt: now,
       });
 
-      this.insertEvidenceImmutable(params.projectId, params.attemptId, evidence);
+      if (!params.reuseParentEvidence) this.insertEvidenceImmutable(params.projectId, params.attemptId, evidence);
 
       this.db
         .prepare(
           `INSERT INTO revisions (
-            project_id, revision, parent_revision, command_id, source_rev,
+            project_id, revision, parent_revision, command_id, source_rev, artifact_source_rev,
             artifact_digest_hex, artifact_digest_label, evidence_id, pi_active_leaf_id, summary, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           candidateRecord.projectId,
@@ -1556,6 +1575,7 @@ export class LocalLedger {
           candidateRecord.parentRevision,
           candidateRecord.commandId,
           candidateRecord.sourceRev,
+          candidateRecord.artifactSourceRev ?? null,
           candidateRecord.artifactDigestHex,
           candidateRecord.artifactDigestLabel,
           candidateRecord.evidenceId,
@@ -2264,9 +2284,15 @@ export class LocalLedger {
            COALESCE(SUM(CASE WHEN succeeded = 1 THEN cost_usd ELSE 0 END), 0) AS ok_usd,
            COALESCE(SUM(CASE WHEN succeeded = 0 THEN cost_usd ELSE 0 END), 0) AS fail_usd,
            COUNT(*) AS cnt
-         FROM cost_ledger WHERE project_id = ?`,
+         FROM (
+           SELECT cost_usd, succeeded FROM cost_ledger WHERE project_id = ?
+           UNION ALL
+           SELECT cost_usd, 1 FROM asset_generation_ops WHERE project_id = ?
+             AND cost_recorded = 0 AND candidate_id IS NOT NULL
+             AND json_extract(generation_input_json, '$.previewOnly') = 1
+         )`,
       )
-      .get(projectId) as { total_usd: number; ok_usd: number; fail_usd: number; cnt: number };
+      .get(projectId, projectId) as { total_usd: number; ok_usd: number; fail_usd: number; cnt: number };
     return {
       totalUsd: Number(row.total_usd),
       succeededUsd: Number(row.ok_usd),
@@ -2290,9 +2316,15 @@ export class LocalLedger {
            COALESCE(SUM(output_tokens), 0) AS output_tokens,
            COALESCE(SUM(CASE WHEN category = 'llm' THEN 1 ELSE 0 END), 0) AS llm_turns,
            COALESCE(SUM(CASE WHEN category = 'image' THEN 1 ELSE 0 END), 0) AS image_gens
-         FROM cost_ledger WHERE project_id = ?`,
+         FROM (
+           SELECT cost_usd, input_tokens, output_tokens, category FROM cost_ledger WHERE project_id = ?
+           UNION ALL
+           SELECT cost_usd, 0, 0, 'image' FROM asset_generation_ops WHERE project_id = ?
+             AND cost_recorded = 0 AND candidate_id IS NOT NULL
+             AND json_extract(generation_input_json, '$.previewOnly') = 1
+         )`,
       )
-      .get(projectId) as {
+      .get(projectId, projectId) as {
       total_usd: number;
       input_tokens: number;
       output_tokens: number;
@@ -2695,6 +2727,7 @@ function mapRevisionRow(row: Record<string, unknown>): RevisionRecord {
     parentRevision: row.parent_revision === null ? null : Number(row.parent_revision),
     commandId: String(row.command_id),
     sourceRev: String(row.source_rev),
+    ...(typeof row.artifact_source_rev === "string" ? { artifactSourceRev: row.artifact_source_rev } : {}),
     artifactDigestHex: String(row.artifact_digest_hex),
     artifactDigestLabel: String(row.artifact_digest_label),
     evidenceId: String(row.evidence_id),
