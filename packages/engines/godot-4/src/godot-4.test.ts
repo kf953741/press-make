@@ -5,7 +5,9 @@ import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, truncate, utime
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { crc32, deflateRawSync } from "node:zlib";
+import { GameConfigSchema } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -864,5 +866,180 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     } finally {
       await new Promise<void>((resolve) => liveSrv.close(() => resolve()));
     }
+  });
+
+  it("supports hiding injected Godot mobile touch controls via config, meta tag, snapshot, runtime bridge API, and desktop fine-pointer detection", () => {
+    // 1. GameConfigSchema accepts optional touchControls without breaking existing configs
+    const baseCfg = { schemaVersion: 1 as const, specs: [], values: {} };
+    expect(GameConfigSchema.parse(baseCfg).touchControls).toBeUndefined();
+    expect(GameConfigSchema.parse({ ...baseCfg, touchControls: "none" }).touchControls).toBe("none");
+    expect(GameConfigSchema.parse({ ...baseCfg, touchControls: "dpad" }).touchControls).toBe("dpad");
+
+    type MockEl = {
+      tag: string;
+      id: string;
+      type?: string;
+      textContent: string;
+      hidden: boolean;
+      dataset: Record<string, string>;
+      style: { cssText: string; display?: string };
+      children: MockEl[];
+      listeners: Map<string, Array<(ev?: unknown) => void>>;
+      appendChild(child: MockEl): MockEl;
+      addEventListener(type: string, fn: (ev?: unknown) => void): void;
+      getAttribute(name: string): string | null;
+      dispatch(type: string): void;
+    };
+
+    const runBridge = (opts: {
+      config?: Record<string, unknown> | null;
+      coarsePointer: boolean;
+      maxTouchPoints: number;
+      metaContent?: string;
+      bodyDataset?: Record<string, string>;
+    }) => {
+      const byId = new Map<string, MockEl>();
+      const makeEl = (tag: string, dataset: Record<string, string> = {}): MockEl => {
+        const el: MockEl = {
+          tag,
+          id: "",
+          textContent: "",
+          hidden: false,
+          dataset,
+          style: { cssText: "" },
+          children: [],
+          listeners: new Map(),
+          appendChild(child) {
+            this.children.push(child);
+            const register = (node: MockEl) => {
+              if (node.id) byId.set(node.id, node);
+              for (const c of node.children) register(c);
+            };
+            register(child);
+            return child;
+          },
+          addEventListener(type, fn) {
+            const list = this.listeners.get(type) ?? [];
+            list.push(fn);
+            this.listeners.set(type, list);
+          },
+          getAttribute() {
+            return null;
+          },
+          dispatch(type) {
+            for (const fn of this.listeners.get(type) ?? []) fn({ cancelable: false });
+          },
+        };
+        return el;
+      };
+
+      const body = makeEl("body", opts.bodyDataset ?? {});
+      const documentElement = makeEl("html");
+      const doc = {
+        readyState: "complete",
+        body,
+        documentElement,
+        createElement: (tag: string) => makeEl(tag),
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelector: (sel: string) => {
+          if (sel === 'meta[name="pressmake-touch-controls"]' && opts.metaContent !== undefined) {
+            return { getAttribute: (name: string) => (name === "content" ? opts.metaContent! : null) };
+          }
+          return null;
+        },
+        addEventListener: () => {},
+      };
+
+      const win: Record<string, unknown> = {
+        location: { hostname: "127.0.0.1", search: "" },
+        document: doc,
+        navigator: { maxTouchPoints: opts.maxTouchPoints },
+        matchMedia: (query: string) => ({
+          matches:
+            query.includes("coarse") ? opts.coarsePointer : query.includes("fine") ? !opts.coarsePointer : false,
+        }),
+        addEventListener: () => {},
+        URLSearchParams,
+      };
+      win.window = win;
+      win.parent = win;
+
+      const script = PRESSMAKE_GODOT_WEB_BRIDGE_JS.replace(
+        "/*__PRESSMAKE_GODOT_CONFIG__*/null",
+        () => JSON.stringify(opts.config ?? null),
+      );
+      runInNewContext(script, { window: win, document: doc, navigator: win.navigator, URLSearchParams });
+      const bridge = win.__PRESSMAKE_GODOT__ as {
+        publishSnapshot(json: string): void;
+        getTouchMask(): number;
+        setTouchControlsVisible(visible: boolean | null): void;
+      };
+      return { bridge, byId };
+    };
+
+    // 2. Touch viewport + default arcade config: hidden on menu (display:none), visible on playing
+    const arcade = runBridge({ config: baseCfg, coarsePointer: true, maxTouchPoints: 5 });
+    const arcadeTouch = arcade.byId.get("pm-touch-controls")!;
+    expect(arcadeTouch.hidden).toBe(true);
+    expect(arcadeTouch.style.display).toBe("none");
+    arcade.bridge.publishSnapshot(JSON.stringify({ phase: "menu", tick: 1 }));
+    expect(arcadeTouch.hidden).toBe(true);
+    expect(arcadeTouch.style.display).toBe("none");
+    arcade.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 2 }));
+    expect(arcadeTouch.hidden).toBe(false);
+    expect(arcadeTouch.style.display).toBe("flex");
+
+    // Runtime bridge toggle hides controls and clears active touchMask
+    arcade.byId.get("touch-right")!.dispatch("pointerdown");
+    expect(arcade.bridge.getTouchMask()).toBe(2);
+    arcade.bridge.setTouchControlsVisible(false);
+    expect(arcadeTouch.hidden).toBe(true);
+    expect(arcadeTouch.style.display).toBe("none");
+    expect(arcade.bridge.getTouchMask()).toBe(0);
+    arcade.bridge.setTouchControlsVisible(true);
+    expect(arcadeTouch.hidden).toBe(false);
+    expect(arcadeTouch.style.display).toBe("flex");
+
+    // 3. Pointer / builder game opting out via src/config.json touchControls: "none"
+    const configOptOut = runBridge({
+      config: { ...baseCfg, touchControls: "none" },
+      coarsePointer: true,
+      maxTouchPoints: 5,
+    });
+    configOptOut.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 5 }));
+    expect(configOptOut.byId.get("pm-touch-controls")!.hidden).toBe(true);
+    expect(configOptOut.byId.get("pm-touch-controls")!.style.display).toBe("none");
+
+    // 4. Opting out via <meta name="pressmake-touch-controls" content="none">
+    const metaOptOut = runBridge({
+      config: baseCfg,
+      coarsePointer: true,
+      maxTouchPoints: 5,
+      metaContent: "none",
+    });
+    metaOptOut.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 5 }));
+    expect(metaOptOut.byId.get("pm-touch-controls")!.hidden).toBe(true);
+    expect(metaOptOut.byId.get("pm-touch-controls")!.style.display).toBe("none");
+
+    // 5. Opting out via snapshot payload { touchControls: false }
+    const snapOptOut = runBridge({ config: baseCfg, coarsePointer: true, maxTouchPoints: 5 });
+    snapOptOut.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 5, touchControls: false }));
+    expect(snapOptOut.byId.get("pm-touch-controls")!.hidden).toBe(true);
+    expect(snapOptOut.byId.get("pm-touch-controls")!.style.display).toBe("none");
+
+    // 6. Desktop mouse-only viewport auto-hides D-pad unless touchControls: "dpad" is forced
+    const desktopAuto = runBridge({ config: baseCfg, coarsePointer: false, maxTouchPoints: 0 });
+    desktopAuto.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 5 }));
+    expect(desktopAuto.byId.get("pm-touch-controls")!.hidden).toBe(true);
+    expect(desktopAuto.byId.get("pm-touch-controls")!.style.display).toBe("none");
+
+    const desktopForced = runBridge({
+      config: { ...baseCfg, touchControls: "dpad" },
+      coarsePointer: false,
+      maxTouchPoints: 0,
+    });
+    desktopForced.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 5 }));
+    expect(desktopForced.byId.get("pm-touch-controls")!.hidden).toBe(false);
+    expect(desktopForced.byId.get("pm-touch-controls")!.style.display).toBe("flex");
   });
 });

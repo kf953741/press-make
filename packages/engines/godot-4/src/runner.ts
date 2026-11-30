@@ -846,6 +846,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
   var pendingCommand = "";
   var latestSnapshot = null;
   var touchMask = 0;
+  var touchControlsOverride = null;
   var selectedObjectId = null;
   var pendingTunes = [];
   var consumedTunes = [];
@@ -854,6 +855,42 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
   var onSnapshot = null;
 
   window.addEventListener("blur", function(){ touchMask = 0; });
+
+  function isTouchCapableViewport(){
+    try {
+      if (typeof navigator !== "undefined" && typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 0) return true;
+      if (typeof window.matchMedia === "function") {
+        if (window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(any-pointer: coarse)").matches) return true;
+        if (window.matchMedia("(pointer: fine)").matches) return false;
+      }
+    } catch(_) {}
+    return true;
+  }
+
+  function isStaticTouchControlsDisabled(){
+    if (config && config.touchControls === "none") return true;
+    try {
+      var docEl = document.documentElement;
+      if (docEl && docEl.dataset && docEl.dataset.pmTouchControls === "none") return true;
+      if (document.body && document.body.dataset && document.body.dataset.pmTouchControls === "none") return true;
+      var meta = typeof document.querySelector === "function"
+        ? document.querySelector('meta[name="pressmake-touch-controls"]')
+        : null;
+      if (meta && String(meta.getAttribute("content") || "").toLowerCase() === "none") return true;
+    } catch(_) {}
+    return false;
+  }
+
+  function shouldShowTouchControls(){
+    if (touchControlsOverride !== null) return touchControlsOverride === true;
+    if (latestSnapshot) {
+      if (latestSnapshot.touchControls === false || latestSnapshot.touchControls === "none") return false;
+      if (latestSnapshot.touchControls === true || latestSnapshot.touchControls === "dpad") return true;
+    }
+    if (isStaticTouchControlsDisabled()) return false;
+    if (config && config.touchControls === "dpad") return true;
+    return isTouchCapableViewport();
+  }
 
   function focusGameCanvas(){
     var c = document.getElementById("canvas") || document.querySelector("canvas");
@@ -869,7 +906,12 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
     var phase = latestSnapshot && latestSnapshot.phase;
     if (startBtn) startBtn.hidden = phase !== "menu";
     if (restartBtn) restartBtn.hidden = !phase || phase === "menu";
-    if (touchWrap) touchWrap.hidden = phase !== "playing";
+    var showTouch = phase === "playing" && shouldShowTouchControls();
+    if (touchWrap) {
+      touchWrap.hidden = !showTouch;
+      touchWrap.style.display = showTouch ? "flex" : "none";
+    }
+    if (!showTouch) touchMask = 0;
   }
 
   function bindTouchBit(el, bit){
@@ -909,7 +951,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
     var touchWrap = document.createElement("div");
     touchWrap.id = "pm-touch-controls";
     touchWrap.hidden = true;
-    touchWrap.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:20;display:flex;justify-content:space-between;pointer-events:none;";
+    touchWrap.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:20;display:none;justify-content:space-between;pointer-events:none;";
 
     var leftGroup = document.createElement("div");
     leftGroup.style.cssText = "display:flex;gap:10px;pointer-events:auto;";
@@ -958,6 +1000,10 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
     },
     getTouchMask: function(){
       return touchMask;
+    },
+    setTouchControlsVisible: function(visible){
+      touchControlsOverride = visible == null ? null : Boolean(visible);
+      syncOverlayButtons();
     },
     getSelectedObjectId: function(){
       return selectedObjectId || "";
