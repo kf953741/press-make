@@ -170,6 +170,8 @@ export interface AssetGenerationInput {
   effectivePrompt: string;
   provider: string;
   model: string;
+  aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+  transparentBackground?: boolean;
   /** A completed preview is billable even if it is never adopted into the game. */
   previewOnly?: true;
   /** The committed source containing the original slot reference, when requested. */

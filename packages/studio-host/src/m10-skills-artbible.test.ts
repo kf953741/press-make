@@ -713,4 +713,120 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
     expect(submitted[0]!.prompt).toContain("original ink");
     expect(submitted[0]!.references).toEqual([{ role: "edit-source", mediaType: "image/png", bytesBase64: firstPng.toString("base64") }]);
   });
+
+  it("injects full game context into poster prompts, adopts 16:9 posters into 4:3 slots, and updates direct index.html references", async () => {
+    const poster16x9 = encodePngRgba({ width: 160, height: 90, rgba: new Uint8Array(160 * 90 * 4).fill(210) });
+    const existingImgBytes = encodePngRgba({ width: 4, height: 3, rgba: new Uint8Array(4 * 3 * 4).fill(80) });
+    const posterHash = (await import("@pressmake/protocol/node")).sha256Hex(existingImgBytes);
+    const capturedRequests: ImageGenerationRequest[] = [];
+    const provider: MediaProvider = {
+      id: "poster-fixture",
+      displayName: "Poster fixture",
+      kind: "byok-http",
+      guaranteesIdempotencyKeyDedup: false,
+      async isAvailable() { return true; },
+      async generateImage(req) {
+        capturedRequests.push(req);
+        return { outcome: "completed", bytes: poster16x9, mediaType: "image/png", provider: this.id, model: "poster-v1" };
+      },
+    };
+    const setupSession: CodingSession = {
+      adapterKind: "mock",
+      async run(req) {
+        const constraintsPath = path.join(req.workspaceDir, "design-constraints.json");
+        const constraints = JSON.parse(await readFile(constraintsPath, "utf8")) as Record<string, unknown>;
+        constraints.gameTitle = "烈日车球";
+        constraints.coreFantasy = "Drive a jet-powered desert rally car in a floodlit canyon stadium and outscore a rival in fast 3D car football.";
+        await writeFile(constraintsPath, `${JSON.stringify(constraints, null, 2)}\n`, "utf8");
+        await writeFile(path.join(req.workspaceDir, "assets/title-backdrop.png"), existingImgBytes);
+        await writeFile(
+          path.join(req.workspaceDir, "index.html"),
+          `${await readFile(path.join(req.workspaceDir, "index.html"), "utf8")}\n<!-- backdrop: ./assets/title-backdrop.png -->\n`,
+          "utf8",
+        );
+        const manifestPath = path.join(req.workspaceDir, "src/assets.manifest.json");
+        const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { schemaVersion: number; slots: Array<Record<string, unknown>> };
+        manifest.slots.unshift({
+          slotId: "poster",
+          kind: "poster",
+          label: "开始界面海报",
+          adoptedHash: posterHash,
+          adoptedPath: "assets/title-backdrop.png",
+          expectedWidth: 1242,
+          expectedHeight: 924,
+          maxAspectDelta: 0.15,
+          provenance: { source: "generated", license: "original" },
+        });
+        await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+        return {
+          attemptId: req.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: "Added desert car football poster slot",
+          inputTokens: 10,
+          outputTokens: 10,
+          costUsd: 0,
+          provider: "mock",
+          modelId: "mock-model",
+          snapshot: makeMockSnapshot(),
+        };
+      },
+      async cancel() {},
+      async awaitSettled() {},
+      async exportSnapshot() { return makeMockSnapshot(); },
+      async restore() {},
+    };
+    const { host, snap } = await createTestProject({
+      mediaProviderFactory: () => ({ provider, providerAccountId: "poster-acct", modelName: "poster-v1" }),
+      codingSessionFactory: () => setupSession,
+      studioSkillsDir: STUDIO_SKILLS_DIR,
+    });
+
+    const setupTurn = await host.submitAgentTurn({
+      ...expectedBaseline(snap),
+      prompt: "Convert to desert car football poster",
+      maxAiRepairRounds: 0,
+    });
+    expect(setupTurn.committed).toBe(true);
+
+    const beforePreview = await host.getProjectState();
+    const preview = await host.generateAndAdoptAsset({
+      projectId: beforePreview.project.projectId,
+      projectSessionId: beforePreview.projectSessionId,
+      slotId: "poster",
+      prompt: "生成一张适合我这个游戏的封面贴图",
+      useCurrentSlotAsReference: false,
+      expectedRevision: beforePreview.pointers.previewRev!,
+      expectedCasVersion: beforePreview.pointers.casVersion,
+      idempotencyKey: "poster-context-test",
+      previewOnly: true,
+    });
+    expect(preview.previewDataUrl).toMatch(/^data:image\/png;base64,/);
+    expect(capturedRequests).toHaveLength(1);
+    expect(capturedRequests[0]!.prompt).toContain("烈日车球");
+    expect(capturedRequests[0]!.prompt).toContain("desert rally car");
+    expect(capturedRequests[0]!.aspectRatio).toBe("4:3");
+    expect(capturedRequests[0]!.transparentBackground).toBe(false);
+
+    // Adopt the 16:9 (160x90) candidate into the 4:3 (1242x924) poster slot — must succeed cleanly!
+    const adopted = await host.generateAndAdoptAsset({
+      projectId: beforePreview.project.projectId,
+      projectSessionId: beforePreview.projectSessionId,
+      slotId: "poster",
+      expectedRevision: beforePreview.pointers.previewRev!,
+      expectedCasVersion: beforePreview.pointers.casVersion,
+      previewCandidateId: preview.candidateId,
+    });
+    expect(adopted.committed).toBe(true);
+    expect(capturedRequests).toHaveLength(1);
+
+    const updatedHtml = await readFile(path.join(snap.workspaceDir, "index.html"), "utf8");
+    expect(updatedHtml).not.toContain("./assets/title-backdrop.png");
+    expect(updatedHtml).toMatch(/\.\/assets\/poster-[0-9a-f]{10}\.png/);
+    const afterAdopt = await host.getProjectState();
+    const posterSlot = afterAdopt.assetsManifest!.slots.find((s) => s.slotId === "poster")!;
+    expect(posterSlot.expectedWidth).toBe(160);
+    expect(posterSlot.expectedHeight).toBe(90);
+  });
 });

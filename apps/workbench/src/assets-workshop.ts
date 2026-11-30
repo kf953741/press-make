@@ -41,6 +41,8 @@ interface SlotImageDraft {
   useReference: boolean;
   model: string;
   candidate?: { id: string; dataUrl: string; casVersion: number };
+  error?: string;
+  busyAction?: "preview" | "adopt";
 }
 
 type AssetsWorkshopContext = Pick<WorkbenchAppContext,
@@ -1583,8 +1585,20 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         promptInput.value = draft.prompt;
         promptInput.disabled = actionsDisabled;
         promptInput.setAttribute("aria-label", "描述候选贴图");
-        promptInput.placeholder = `描述想要的新「${slot.label}」（如：发光的蒸汽朋克飞艇，俯视角透明底）…`;
-        promptInput.addEventListener("input", () => { draft.prompt = promptInput.value; });
+        promptInput.placeholder = slot.kind === "poster"
+          ? `描述想要的「${slot.label}」（已自动带上游戏主题与配色，无需手写标题文字）…`
+          : `描述想要的新「${slot.label}」（如：发光的蒸汽朋克飞艇，俯视角透明底）…`;
+        promptInput.addEventListener("input", () => {
+          draft.prompt = promptInput.value;
+          if (draft.error) delete draft.error;
+        });
+
+        const contextHint = document.createElement("div");
+        contextHint.className = "slot-gen-context-hint";
+        const gameTitle = snap?.constraints?.gameTitle?.trim() || snap?.project.name || "";
+        contextHint.textContent = gameTitle
+          ? `将自动附带当前游戏「${gameTitle}」的主题玩法与配色设定${snap?.constraints?.artDirection ? "及统一画风" : ""}`
+          : "将自动附带当前项目主题与画风设定";
 
         const modelRow = document.createElement("div");
         modelRow.className = "slot-gen-model-row";
@@ -1640,7 +1654,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         const submitBtn = document.createElement("button");
         submitBtn.type = "button";
         submitBtn.className = candidate ? "outline-btn" : "primary-btn";
-        submitBtn.textContent = candidate ? "重新生成" : "生成候选贴图";
+        submitBtn.textContent = draft.busyAction === "preview"
+          ? "正在生成…"
+          : candidate ? "重新生成" : "生成候选贴图";
         submitBtn.disabled = actionsDisabled;
         submitBtn.addEventListener("click", () => {
           draft.model = modelSelect.value;
@@ -1649,7 +1665,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
         row2.append(refLabel);
         if (!candidate) row2.appendChild(submitBtn);
-        genBox.append(promptInput, modelRow, row2);
+        genBox.append(promptInput, contextHint, modelRow, row2);
         if (candidate) {
           const candidateBox = document.createElement("div");
           candidateBox.className = "slot-candidate";
@@ -1664,18 +1680,33 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           thumb.addEventListener("click", () => openAssetLightbox("候选贴图", slot.label, candidate.dataUrl));
           const caption = document.createElement("div");
           caption.className = "agent-muted";
-          caption.textContent = "待采用 · 采用后保存为新版本";
+          caption.textContent = draft.busyAction === "adopt"
+            ? "正在验证并保存为新版本…"
+            : "待采用 · 采用后保存为新版本";
           const adopt = document.createElement("button");
           adopt.type = "button";
           adopt.className = "primary-btn";
-          adopt.textContent = "采用此图";
+          adopt.textContent = draft.busyAction === "adopt" ? "采用中…" : "采用此图";
           adopt.disabled = actionsDisabled;
           adopt.addEventListener("click", () => void handleGenerateAssetForSlot(slot.slotId, draft, "adopt"));
           const candidateActions = document.createElement("div");
           candidateActions.className = "slot-actions";
           candidateActions.append(adopt, submitBtn);
           candidateBox.append(thumb, caption, candidateActions);
+          if (draft.error) {
+            const errBox = document.createElement("div");
+            errBox.className = "slot-candidate-error";
+            errBox.setAttribute("role", "alert");
+            errBox.textContent = draft.error;
+            candidateBox.appendChild(errBox);
+          }
           genBox.appendChild(candidateBox);
+        } else if (draft.error) {
+          const errBox = document.createElement("div");
+          errBox.className = "slot-candidate-error";
+          errBox.setAttribute("role", "alert");
+          errBox.textContent = draft.error;
+          genBox.appendChild(errBox);
         }
         wrap.appendChild(genBox);
       }
@@ -1988,15 +2019,50 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
   }
 
+  function formatSlotImageErrorZh(rawMsg: string | undefined, errorCode?: string): string {
+    const text = (rawMsg ?? "").trim();
+    if (errorCode === "ASSET_ADOPTION_REJECTED" || /Decoded candidate aspect ratio/i.test(text)) {
+      return "采用失败：候选贴图的宽高比例与该槽位要求差异过大，请重新生成或调整尺寸后再采用。";
+    }
+    if (errorCode === "MANUAL_EDIT_CONFLICT" || /MANUAL_EDIT_CONFLICT/i.test(text)) {
+      return "采用失败：检测到外部编辑修改了工作区文件，请先处理冲突后再采用贴图。";
+    }
+    if (/贴图候选已过期|版本已变更|Stale revision/i.test(text)) {
+      return "该候选贴图已过期或项目已更新到新版本，请点击「重新生成」。";
+    }
+    if (text) return `操作未完成：${text}`;
+    return "未能完成贴图操作，请确认当前版本后重试。";
+  }
+
   async function handleGenerateAssetForSlot(slotId: string, draft: SlotImageDraft, action: "preview" | "adopt"): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || snap.pointers.previewRev === null || shell.isAnyWriteRunning() || projectState.projectSwitching ||
-        snap.needsRepair || shell.isSyncPendingSnapshot(snap) || stage.getAbState()?.active) return;
+        snap.needsRepair || shell.isSyncPendingSnapshot(snap) || stage.getAbState()?.active) {
+      if (action === "adopt") {
+        const reason = stage.getAbState()?.active
+          ? "请先退出版本对比，再采用贴图。"
+          : shell.isSyncPendingSnapshot(snap)
+            ? "当前项目工作区同步尚未完成，请先重新打开项目恢复同步。"
+            : shell.isAnyWriteRunning()
+              ? "当前已有任务正在执行，请稍候再试。"
+              : "当前状态暂不支持采用贴图，请稍后重试。";
+        draft.error = reason;
+        shell.showToast(reason, 4200);
+        renderAssetsPanel();
+      }
+      return;
+    }
     const candidate = draft.candidate;
     const caps = context.settings.getEffectiveMediaCapabilities();
     const prompt = draft.prompt.trim();
     if (action === "adopt") {
-      if (!candidate || candidate.casVersion !== snap.pointers.casVersion) return;
+      if (!candidate || candidate.casVersion !== snap.pointers.casVersion) {
+        const msg = "该候选贴图已过期或项目已更新到新版本，请点击「重新生成」。";
+        draft.error = msg;
+        shell.showToast(msg, 4200);
+        renderAssetsPanel();
+        return;
+      }
     } else {
       if (!caps.imageAvailable) {
         void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "image" });
@@ -2013,6 +2079,8 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const turnToken = makeTurnToken("gen-img");
     const isCurrent = () => turnState.activeTurnToken === turnToken &&
       projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching;
+    delete draft.error;
+    draft.busyAction = action;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
     turnState.activeTurnCancelledLocally = false;
@@ -2044,7 +2112,10 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       if (action === "preview" && res.previewDataUrl && res.candidateId &&
           latest?.pointers.casVersion === snap.pointers.casVersion && !turnState.activeTurnCancelledLocally) {
         draft.candidate = { id: res.candidateId, dataUrl: res.previewDataUrl, casVersion: snap.pointers.casVersion };
+        delete draft.error;
       } else if (action === "adopt" && res.committed && res.revision) {
+        delete draft.error;
+        delete draft.candidate;
         if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latest)) {
           shell.showToast("贴图版本已保存，重新打开项目可恢复工作区同步。");
         } else if (latest?.pointers.previewRev === res.revision.revision) {
@@ -2055,14 +2126,21 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           await context.preview.mountPreviewRevision({ projectSessionId: snap.projectSessionId, revision: res.revision.revision, captureFreeze: true });
           if (isCurrent()) shell.showToast(`已采用贴图（v${res.revision.revision}）`);
         }
-      } else if (!turnState.activeTurnCancelledLocally && !res.workspaceConflict) {
-        shell.showToast(res.errorMessage ?? "未能完成贴图操作，请确认当前版本后重试。");
+      } else if (!turnState.activeTurnCancelledLocally) {
+        const msg = res.workspaceConflict
+          ? formatSlotImageErrorZh(res.errorMessage, "MANUAL_EDIT_CONFLICT")
+          : formatSlotImageErrorZh(res.errorMessage, res.errorCode);
+        draft.error = msg;
+        shell.showToast(msg, 4800);
       }
     } catch (err) {
       if (isCurrent() && !turnState.activeTurnCancelledLocally) {
-        shell.showToast(`贴图操作失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+        const msg = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
+        draft.error = msg;
+        shell.showToast(msg, 4800);
       }
     } finally {
+      delete draft.busyAction;
       if (turnState.activeTurnToken === turnToken) {
         turnState.isMutatingTurn = false;
         turnState.activeTurnToken = null;

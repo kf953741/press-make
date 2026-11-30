@@ -173,6 +173,9 @@ function startWorkbench(): void {
   function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
     shellState.activeTab = tab;
     dom.stagePane.dataset.activeTab = tab;
+    if (projectState.snapshot) {
+      dom.welcomeOverlay.classList.add("hidden");
+    }
     if (tab !== "game") {
       preview.setStageMoreOpen(false);
       preview.cancelStageRecording();
@@ -239,6 +242,10 @@ function startWorkbench(): void {
         !snap.needsRepair,
     );
 
+    dom.btnWelcomeResume.classList.toggle("hidden", !hasProject);
+    if (hasProject && snap) {
+      dom.btnWelcomeResume.textContent = `← 返回当前项目（${snap.project.name}）`;
+    }
     dom.stagePane.dataset.hasProject = String(hasProject);
     dom.quickTuneStrip.classList.toggle("hidden", !hasProject);
     dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
@@ -257,6 +264,7 @@ function startWorkbench(): void {
     for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
       card.disabled = quickDisabled;
     }
+    dom.btnStageTitle.disabled = !currentPreview;
     dom.btnStageRestart.disabled = !currentPreview;
     dom.btnStageFullscreen.disabled = !currentPreview;
     dom.btnStageFullscreen.classList.toggle("active", stageState.stageFullscreen);

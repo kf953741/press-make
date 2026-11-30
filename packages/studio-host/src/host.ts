@@ -16,7 +16,9 @@ import {
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   evaluatePromotionGate,
+  buildSlotImagePrompt,
   formatArtDirectionImagePrompt,
+  inferSlotAspectRatio,
   formatQuestionnaireAnswers,
   parseSkillMentions,
   type ArtDirection,
@@ -4034,8 +4036,10 @@ export class StudioHost {
       if (!candidate || candidate.status !== "ready") {
         let op = existingOp;
         const recoverOnlyFingerprint = candidate && !op?.generationInput ? candidate.requestFingerprint : undefined;
+        const slotAspectRatio = inferSlotAspectRatio(slot);
+        const slotTransparentBackground = slot.kind !== "poster";
         if (!op?.generationInput && !recoverOnlyFingerprint) {
-          const artDirection = (await readDesignConstraintsFromSourceRev(ctx.store, sourceRev))?.artDirection;
+          const constraints = await readDesignConstraintsFromSourceRev(ctx.store, sourceRev);
           const sourceReference = !explicitRefClean && req.useCurrentSlotAsReference && slot.adoptedPath
             ? { sourceRev, path: slot.adoptedPath }
             : undefined;
@@ -4050,9 +4054,16 @@ export class StudioHost {
             slotId: req.slotId,
             referenceDigest,
             generationInput: {
-              effectivePrompt: formatArtDirectionImagePrompt(req.prompt, artDirection),
+              effectivePrompt: buildSlotImagePrompt({
+                basePrompt: req.prompt,
+                slot,
+                constraints,
+                projectName: ctx.project.name,
+              }),
               provider: handle.provider.id,
               model: handle.modelName,
+              aspectRatio: slotAspectRatio,
+              transparentBackground: slotTransparentBackground,
               ...(req.previewOnly ? { previewOnly: true } : {}),
               ...(sourceReference ? { sourceReference } : {}),
             },
@@ -4079,8 +4090,8 @@ export class StudioHost {
             prompt: input?.effectivePrompt ?? req.prompt,
             ...(req.providerId ? { providerId: req.providerId } : {}),
             ...(req.modelId ? { modelId: req.modelId } : {}),
-            aspectRatio: "1:1",
-            transparentBackground: true,
+            aspectRatio: input?.aspectRatio ?? slotAspectRatio,
+            transparentBackground: input?.transparentBackground ?? slotTransparentBackground,
             references,
             providerAccountId: handle.providerAccountId,
             idempotencyKey,

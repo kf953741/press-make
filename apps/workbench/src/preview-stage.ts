@@ -890,6 +890,17 @@ export function createPreviewStage(context: PreviewStageContext) {
         captureFreeze: true,
       });
     };
+    const returnToGameTitleScreen = async () => {
+      const cur = stage.getCurrentPreview();
+      if (!cur) return;
+      await mountPreviewRevision({
+        ...(cur.revision !== null ? { revision: cur.revision } : {}),
+        seed: cur.seed,
+        sceneId: cur.sceneId,
+        captureFreeze: true,
+      });
+    };
+    dom.btnStageTitle.addEventListener("click", () => void returnToGameTitleScreen());
     dom.btnStageRestart.addEventListener("click", () => void restartStage());
     dom.btnStageMore.addEventListener("click", () => setStageMoreOpen(!dom.stageMorePopover.classList.contains("open")));
     dom.stageMorePopover.addEventListener("click", (ev) => {

@@ -59,7 +59,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`;
       btn.textContent = (proj.name.trim()[0] || "S").toUpperCase();
       btn.addEventListener("click", () => {
-        if (proj.projectId === projectState.snapshot?.project.projectId) return;
+        if (proj.projectId === projectState.snapshot?.project.projectId) {
+          dom.welcomeOverlay.classList.add("hidden");
+          shell.setActiveTab("game");
+          return;
+        }
         void openProjectByPath(proj.workspaceDir);
       });
       dom.railProjects.appendChild(btn);
@@ -90,7 +94,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       subEl.textContent = `${engineDisplayName(proj.engineId)} · ${revStr} · ${formatBytes(proj.diskBytes)}`;
       meta.append(nameEl, subEl);
       btn.appendChild(meta);
-      btn.addEventListener("click", () => void openProjectByPath(proj.workspaceDir));
+      btn.addEventListener("click", () => {
+        if (proj.projectId === projectState.snapshot?.project.projectId) {
+          dom.welcomeOverlay.classList.add("hidden");
+          shell.setActiveTab("game");
+          return;
+        }
+        void openProjectByPath(proj.workspaceDir);
+      });
       dom.welcomeRecentsList.appendChild(btn);
     }
   }
@@ -1227,6 +1238,24 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         }
       });
     }
+    const showWelcomeHome = () => {
+      closeProjectsHub();
+      closeNewProjectModal();
+      if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
+      shell.setActiveTab("game");
+      dom.welcomeOverlay.classList.remove("hidden");
+      dom.welcomeOverlay.scrollTop = 0;
+      void refreshManagedProjects();
+      shell.updateStatusChrome();
+    };
+    dom.btnRailHome.addEventListener("click", () => showWelcomeHome());
+    dom.btnHubHome.addEventListener("click", () => showWelcomeHome());
+    dom.btnWelcomeResume.addEventListener("click", () => {
+      if (projectState.snapshot) {
+        dom.welcomeOverlay.classList.add("hidden");
+        shell.setActiveTab("game");
+      }
+    });
     dom.btnRailHub.addEventListener("click", () => openProjectsHub());
     dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
     const openPickerFlow = async () => {

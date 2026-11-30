@@ -561,7 +561,7 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     const secondary = ["lan-preview", "capture-cover", "record-clip", "console-toggle", "diagnostics-toggle"];
     const visibleToolbar = page.locator(".stage-icons > button:visible");
     expect(await visibleToolbar.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
-      "btn-aspect-toggle", "btn-pick-mode", "btn-stage-fullscreen", "btn-stage-restart", "btn-ab-toggle", "btn-stage-more",
+      "btn-aspect-toggle", "btn-pick-mode", "btn-stage-fullscreen", "btn-stage-title", "btn-stage-restart", "btn-ab-toggle", "btn-stage-more",
     ]);
     expect(await popover.isVisible()).toBe(false);
     await gameFrame().evaluate(() => {
@@ -769,5 +769,53 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await gameFrame().waitForFunction(() => (window as FixtureGameWindow).qaGame.tuning.runSpeed === 210);
     await page.locator(".ai-revision-actions").getByRole("button", { name: "撤回" }).click();
     await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.rollbackRequests.length)).toBe(1);
+  });
+
+  it("returns to Welcome home and game title screen in one click and surfaces inline adopt errors", async () => {
+    await openWorkbench({ assets: true, imageReady: true });
+    // 1. One-click return to Press Make Welcome home screen & resume current project
+    await page.locator("#btn-rail-home").click();
+    await expect.poll(() => page.locator("#welcome-overlay").isVisible()).toBe(true);
+    // Flush the game iframe's OOPIF hit-test surface after covering it with the welcome overlay.
+    await page.screenshot();
+    const resumeBtn = page.locator("#btn-welcome-resume");
+    expect(await resumeBtn.isVisible()).toBe(true);
+    expect(await resumeBtn.textContent()).toContain("返回当前项目");
+    await resumeBtn.click();
+    await expect.poll(() => page.locator("#welcome-overlay").isVisible()).toBe(false);
+
+    // 2. One-click return to the game's own start/title screen via #btn-stage-title
+    const previewsBefore = await page.evaluate(() => (window as FixtureWindow).qa.previewRequests.length);
+    await page.locator("#btn-stage-title").click();
+    await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.previewRequests.length)).toBe(previewsBefore + 1);
+
+    // 3. Inline Chinese error alert when adopting a slot candidate fails
+    await page.locator('[data-tab="assets"]').click();
+    await page.screenshot();
+    const slot = page.locator('[data-asset-slot-id="hero-boat"]');
+    await slot.locator("[data-gen-slot-id]").click();
+    expect(await slot.locator(".slot-gen-context-hint").textContent()).toContain("自动附带当前游戏");
+    await slot.getByRole("textbox", { name: "描述候选贴图" }).fill("测试贴图");
+    await slot.getByRole("button", { name: "生成候选贴图" }).click();
+    const candidate = slot.locator(".slot-candidate");
+    await candidate.waitFor();
+    await page.evaluate(() => {
+      const desktop = (window as unknown as { pressmakeDesktop: { generateAndAdoptAsset: (req: unknown) => Promise<unknown> } }).pressmakeDesktop;
+      const orig = desktop.generateAndAdoptAsset;
+      desktop.generateAndAdoptAsset = async (req: unknown) => {
+        if (req && typeof req === "object" && "previewCandidateId" in req) {
+          return {
+            committed: false,
+            errorCode: "ASSET_ADOPTION_REJECTED",
+            errorMessage: 'Decoded candidate aspect ratio (1672x941=1.777) deviates from slot "hero-boat" (1.000) by 77.7% > 15.0%',
+            candidateId: "fixture-candidate",
+            idempotencyKey: "k",
+          };
+        }
+        return orig(req);
+      };
+    });
+    await candidate.getByRole("button", { name: "采用此图" }).click();
+    await expect.poll(() => slot.locator(".slot-candidate-error").textContent()).toContain("宽高比例");
   });
 });

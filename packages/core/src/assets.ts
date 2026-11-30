@@ -520,11 +520,20 @@ export async function adoptCandidateIntoSlot(params: {
   }
   const slot = manifest.slots[slotIdx]!;
 
+  const isFullBleedArtwork = slot.kind === "poster";
   if (slot.expectedWidth && slot.expectedHeight) {
     const expectedRatio = slot.expectedWidth / slot.expectedHeight;
     const actualRatio = probed.width / probed.height;
     const delta = Math.abs(actualRatio - expectedRatio) / expectedRatio;
-    if (delta > slot.maxAspectDelta) {
+    if (isFullBleedArtwork) {
+      // Posters and full-bleed backgrounds render via cover-fit, so accept standard landscape/portrait ratios
+      // (e.g. 16:9 artwork into a 4:3 poster slot) while still rejecting extreme strip distortions.
+      if (actualRatio < 0.4 || actualRatio > 2.6) {
+        throw new AssetAdoptionError(
+          `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) is too extreme for ${slot.kind} slot "${slot.slotId}"`,
+        );
+      }
+    } else if (delta > slot.maxAspectDelta) {
       throw new AssetAdoptionError(
         `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) deviates from slot "${slot.slotId}" (${expectedRatio.toFixed(3)}) by ${(delta * 100).toFixed(1)}% > ${(slot.maxAspectDelta * 100).toFixed(1)}%`,
       );
@@ -532,7 +541,8 @@ export async function adoptCandidateIntoSlot(params: {
   }
 
   // Extension strictly derived from decoded binary format!
-  const destDir = path.posix.dirname(slot.adoptedPath);
+  const prevAdoptedPath = slot.adoptedPath.replace(/^\.?\//, "");
+  const destDir = path.posix.dirname(prevAdoptedPath);
   const nextAdoptedPath =
     destDir === "."
       ? `${slot.slotId}-${actualHash.slice(0, 10)}${probed.extension}`
@@ -563,6 +573,7 @@ export async function adoptCandidateIntoSlot(params: {
   const updatedSlots = [...manifest.slots];
   updatedSlots[slotIdx] = {
     ...slot,
+    ...(isFullBleedArtwork ? { expectedWidth: probed.width, expectedHeight: probed.height } : {}),
     adoptedHash: actualHash,
     adoptedPath: nextAdoptedPath,
     provenance: nextProvenance,
@@ -572,6 +583,23 @@ export async function adoptCandidateIntoSlot(params: {
     slots: updatedSlots,
   });
   await ops.writeText(manifestRel, `${JSON.stringify(updatedManifest, null, 2)}\n`);
+
+  // Keep games that hardcode the previous slot path (e.g. `<img src="./assets/title-backdrop.png">`)
+  // pointing at the newly adopted hash-suffixed asset path so replacements always take effect live.
+  if (prevAdoptedPath && prevAdoptedPath !== nextAdoptedPath) {
+    const files = await ops.listFiles();
+    const manifestNorm = manifestRel.replace(/^\.?\//, "");
+    for (const relPath of files) {
+      if (relPath === manifestNorm) continue;
+      if (relPath !== "index.html" && !relPath.startsWith("src/")) continue;
+      if (!/\.(?:html|css|js|mjs|ts|tsx|jsx|json)$/i.test(relPath)) continue;
+      const st = await ops.statFile(relPath).catch(() => null);
+      if (!st || st.bytes <= 0 || st.bytes > 2 * 1024 * 1024) continue;
+      const content = await ops.readText(relPath);
+      if (!content.includes(prevAdoptedPath)) continue;
+      await ops.writeText(relPath, content.replaceAll(prevAdoptedPath, nextAdoptedPath));
+    }
+  }
 
   return {
     slotId: slot.slotId,

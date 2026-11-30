@@ -152,6 +152,85 @@ export function formatArtDirectionImagePrompt(basePrompt: string, artDirection?:
   return enrichImagePrompt(basePrompt, artDirection).prompt;
 }
 
+export function inferSlotAspectRatio(slot?: {
+  kind?: string | undefined;
+  expectedWidth?: number | undefined;
+  expectedHeight?: number | undefined;
+} | null): "1:1" | "16:9" | "9:16" | "4:3" | "3:4" {
+  const w = slot?.expectedWidth;
+  const h = slot?.expectedHeight;
+  if (w && h && w > 0 && h > 0) {
+    const ratio = w / h;
+    if (ratio >= 1.55) return "16:9";
+    if (ratio >= 1.15) return "4:3";
+    if (ratio <= 0.65) return "9:16";
+    if (ratio <= 0.87) return "3:4";
+    return "1:1";
+  }
+  if (slot?.kind === "poster" || slot?.kind === "background") return "16:9";
+  return "1:1";
+}
+
+export function buildSlotImagePrompt(params: {
+  basePrompt: string;
+  slot?: {
+    slotId: string;
+    kind: string;
+    label?: string | undefined;
+    expectedWidth?: number | undefined;
+    expectedHeight?: number | undefined;
+  } | null;
+  constraints?: DesignConstraints | null | undefined;
+  projectName?: string | null | undefined;
+}): string {
+  const cleanBase = params.basePrompt.trim();
+  const blocks: string[] = [];
+  if (cleanBase) blocks.push(cleanBase);
+
+  const c = params.constraints;
+  const gameTitle = c?.gameTitle?.trim() || params.projectName?.trim() || "";
+  const isBackdrop = params.slot?.kind === "poster" || params.slot?.kind === "background";
+
+  const contextParts: string[] = [];
+  if (gameTitle) contextParts.push(`Game title: ${gameTitle}`);
+  if (c?.engineId?.trim()) contextParts.push(`Engine: ${c.engineId.trim()}`);
+  if (c?.coreFantasy?.trim()) contextParts.push(`Theme & core fantasy: ${c.coreFantasy.trim()}`);
+  if (c?.coreLoop?.trim()) contextParts.push(`Gameplay: ${c.coreLoop.trim()}`);
+  if (c?.visualDirection) {
+    if (c.visualDirection.palette.length > 0) {
+      contextParts.push(`Game color palette: ${c.visualDirection.palette.join(", ")}`);
+    }
+    if (c.visualDirection.readabilityHierarchy.length > 0) {
+      contextParts.push(`Key visual elements: ${c.visualDirection.readabilityHierarchy.join("; ")}`);
+    }
+    if (c.visualDirection.camera.trim()) {
+      contextParts.push(`Visual perspective: ${c.visualDirection.camera.trim()}`);
+    }
+    if (isBackdrop && c.visualDirection.uiSafeZones.trim()) {
+      contextParts.push(`Title/UI safe zones: ${c.visualDirection.uiSafeZones.trim()}`);
+    }
+  }
+  if (contextParts.length > 0) {
+    blocks.push(`[Game Context] ${contextParts.join(". ")}.`);
+  }
+
+  if (params.slot) {
+    const slotParts: string[] = [];
+    const label = params.slot.label?.trim() || params.slot.slotId;
+    slotParts.push(`Slot: ${label} (${params.slot.kind})`);
+    if (isBackdrop) {
+      slotParts.push(
+        "Full-bleed widescreen key art filling the entire frame to the edges; match the game's theme, vehicles/characters, and atmosphere faithfully; do NOT render any text, title letters, logos, UI buttons, or watermarks",
+      );
+    } else if (params.slot.kind === "sprite") {
+      slotParts.push("Single centered game sprite matching the game's theme and art style, clean silhouette, no text");
+    }
+    blocks.push(`[Target Asset] ${slotParts.join(". ")}.`);
+  }
+
+  return formatArtDirectionImagePrompt(blocks.join("\n\n"), c?.artDirection);
+}
+
 export const MAX_SKILL_FILE_BYTES = 32 * 1024;
 export const SKILL_SLUG_PATTERN = /^(?=.*[a-z])[a-z0-9][a-z0-9-]{1,47}$/;
 

@@ -38,23 +38,25 @@
         <!-- 1. Slim Project Rail -->
         <aside class="rail">
           <div class="rail-top">
-            <svg class="brand-mark" viewBox="0 0 128 128" fill="none" aria-label="Press Make">
-              <defs>
-                <linearGradient id="pm-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stop-color="#FFE047" />
-                  <stop offset="55%" stop-color="#FFD026" />
-                  <stop offset="100%" stop-color="#F0AC00" />
-                </linearGradient>
-              </defs>
-              <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-sh)" />
-              <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
-              <g transform="rotate(-14 64 64)">
-                <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
-                <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
-                <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
-                <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
-              </g>
-            </svg>
+            <button class="rail-brand-btn" id="btn-rail-home" type="button" title="返回开始界面（首页）">
+              <svg class="brand-mark" viewBox="0 0 128 128" fill="none" aria-label="Press Make">
+                <defs>
+                  <linearGradient id="pm-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#FFE047" />
+                    <stop offset="55%" stop-color="#FFD026" />
+                    <stop offset="100%" stop-color="#F0AC00" />
+                  </linearGradient>
+                </defs>
+                <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-sh)" />
+                <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
+                <g transform="rotate(-14 64 64)">
+                  <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
+                  <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
+                  <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
+                  <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
+                </g>
+              </svg>
+            </button>
             <button class="rail-icon rail-hub-btn" id="btn-rail-hub" title="全部项目（预览、新建、重命名、删除）">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2" y="2" width="5" height="5" rx="1.2" />
@@ -258,6 +260,7 @@
                   <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
                 </svg>
               </button>
+              <button class="quiet-btn" id="btn-stage-title" type="button" title="回到游戏开始界面（查看封面海报与标题画面）" disabled>开始界面</button>
               <button class="icon-btn" id="btn-stage-restart" title="重开当前试玩关卡" disabled>
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
                   <path d="M12.5 8a4.5 4.5 0 1 1-1.2-3.1" />
@@ -449,6 +452,7 @@
                       <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部 7 套可玩模板</button>
                       <button class="outline-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
                       <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
+                      <button class="outline-btn hidden" id="btn-welcome-resume" type="button">← 返回当前项目</button>
                     </div>
                     <div class="welcome-actions-secondary">
                       <button class="text-link" id="btn-welcome-ai" type="button">连接 AI 引擎</button>
@@ -1057,6 +1061,7 @@
               <p class="modal-sub" id="hub-modal-sub">查看、新建、打开、重命名、清理缓存或安全移入废纸篓删除</p>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
+              <button class="outline-btn" id="btn-hub-home" type="button">返回开始界面</button>
               <button class="outline-btn" id="btn-hub-open-folder" type="button">打开本地文件夹…</button>
               <button class="primary-btn" id="btn-hub-new-project" type="button">+ 新建项目</button>
               <button class="icon-btn" id="btn-close-hub-modal" type="button" title="关闭">×</button>
