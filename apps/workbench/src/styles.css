@@ -5767,3 +5767,193 @@ body {
   font-family: var(--pm-font-mono);
   color: var(--pm-text);
 }
+
+/* ============================================================================
+ * M11: Procedural 3D Prop Workshop, Interactive GLB Turntable, Diff Filmstrip,
+ *      and MRAID Playable Ad Export Row
+ * ========================================================================== */
+.prop3d-studio-section {
+  margin-top: 14px;
+}
+
+.prop3d-color-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prop3d-color-picker {
+  width: 30px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-pane);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.prop3d-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lightbox-glb-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.lightbox-glb-canvas {
+  width: 100%;
+  max-width: 560px;
+  height: 360px;
+  border-radius: 10px;
+  border: 1px solid var(--pm-line-strong);
+  background: #0d111a;
+  cursor: grab;
+  touch-action: none;
+}
+
+.lightbox-glb-canvas:active {
+  cursor: grabbing;
+}
+
+.lightbox-glb-controls {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lightbox-glb-btn-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lightbox-glb-btn-group .outline-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--pm-text);
+}
+
+.diff-filmstrip-section {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diff-filmstrip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.diff-filmstrip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.diff-filmstrip-col {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-pane);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.diff-filmstrip-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.diff-filmstrip-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line-strong);
+  color: var(--pm-text-2);
+}
+
+.diff-filmstrip-pill.ok {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--pm-mint);
+}
+
+.diff-filmstrip-pill.fail {
+  border-color: rgba(217, 119, 112, 0.5);
+  background: rgba(217, 119, 112, 0.16);
+  color: var(--pm-rose);
+}
+
+.diff-filmstrip-thumbs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 6px;
+}
+
+.diff-filmstrip-thumb {
+  border: 1px solid var(--pm-line);
+  border-radius: 6px;
+  background: var(--pm-surface);
+  padding: 3px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--pm-text-2);
+  font-size: 10px;
+  text-align: left;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.diff-filmstrip-thumb:hover {
+  border-color: var(--pm-accent);
+  transform: translateY(-1px);
+}
+
+.diff-filmstrip-thumb img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+}
+
+.export-mraid-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--pm-line);
+}
+
+.export-mraid-cta-input {
+  width: calc(100% - 16px);
+  margin: 0 8px 2px;
+  height: 26px;
+  font-size: 10.5px;
+}

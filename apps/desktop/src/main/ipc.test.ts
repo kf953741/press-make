@@ -784,6 +784,7 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
     if (method === "processWorkspaceImage") return { committed: true, processResult: { op: (req as Record<string, unknown>)?.op }, req };
     if (method === "checkWorkspacePixelArt") return { passed: true, width: 32, height: 32, logicalWidth: 16, logicalHeight: 16, scale: 2, paletteSize: 4, semiTransparentPixels: 0, opaquePixels: 64, isolatedPixels: 0, outlineCoverage: 1, baselineRow: 15, items: [], path: (req as Record<string, unknown>)?.relPath };
     if (method === "synthesizeProceduralAudio") return { wavDataUrl: "data:audio/wav;base64,UklGRg==", preset: (req as Record<string, unknown>)?.preset, durationSec: 0.22, sampleRate: 22050, bytes: 1000, req };
+    if (method === "generateProcedural3DProp") return { glbDataUrl: "data:model/gltf-binary;base64,Z2xURg==", preset: (req as Record<string, unknown>)?.preset, primaryHex: "#B47B46", accentHex: "#475569", scale: 1, seed: 42, bytes: 1200, report: { valid: true, triangleCount: 36 }, req };
     return {};
   });
 
@@ -976,6 +977,37 @@ it("M5: registers and validates all 8 new IPC channels and invalidates Codex pro
         preset: "coin",
       }),
     ).rejects.toThrow(/non-main subframe|origin|sender/i);
+
+    await expect(
+      invoke(IPC_CHANNELS.generateProcedural3DProp, {
+        projectId: "proj-m5",
+        projectSessionId,
+        preset: "crystal",
+        adoptIntoProject: false,
+      }),
+    ).resolves.toMatchObject({ preset: "crystal" });
+    expect(call).toHaveBeenCalledWith("generateProcedural3DProp", {
+      projectId: "proj-m5", projectSessionId, preset: "crystal", adoptIntoProject: false,
+    }, 30_000);
+    await expect(invoke(IPC_CHANNELS.generateProcedural3DProp, {
+      projectId: "proj-m5", projectSessionId, preset: "crystal", adoptIntoProject: true,
+      expectedRevision: 1,
+    })).rejects.toThrow(/expectedCasVersion/);
+    await expect(invoke(IPC_CHANNELS.generateProcedural3DProp, {
+      projectId: "proj-m5", projectSessionId, preset: "crystal", adoptIntoProject: true,
+      expectedRevision: 1, expectedCasVersion: 1, turnToken: "prop3d-adoption",
+    })).resolves.toMatchObject({ preset: "crystal" });
+    expect(call).toHaveBeenCalledWith("generateProcedural3DProp", {
+      projectId: "proj-m5", projectSessionId, preset: "crystal", adoptIntoProject: true,
+      expectedRevision: 1, expectedCasVersion: 1, turnToken: "prop3d-adoption",
+    }, 300_000);
+    await expect(
+      invokeUntrusted(IPC_CHANNELS.generateProcedural3DProp, {
+        projectId: "proj-m5",
+        projectSessionId,
+        preset: "crystal",
+      }),
+    ).rejects.toThrow(/non-main subframe|origin|sender/i);
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });
@@ -1034,6 +1066,9 @@ it("M8: enforces kind-scoped HTML/clip export grants, writes custom covers with 
         inlinedEntryCount: 3,
         embeddedAssetCount: 2,
         htmlBytes: 42_000,
+        gzipBytes: 18_500,
+        playableAdMode: (req as { playableAdMode?: "standard" | "mraid" }).playableAdMode ?? "standard",
+        budgetTier: "ad_ready_2mb",
         htmlSha256Hex: "b".repeat(64),
       };
     }

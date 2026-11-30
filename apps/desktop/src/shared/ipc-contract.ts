@@ -69,6 +69,7 @@ export const IPC_CHANNELS = {
   processWorkspaceImage: "pressmake:processWorkspaceImage",
   checkWorkspacePixelArt: "pressmake:checkWorkspacePixelArt",
   synthesizeProceduralAudio: "pressmake:synthesizeProceduralAudio",
+  generateProcedural3DProp: "pressmake:generateProcedural3DProp",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
   updateLockedRules: "pressmake:updateLockedRules",
   updateArtDirection: "pressmake:updateArtDirection",
@@ -307,6 +308,7 @@ export interface MainToWorkerRpcRequest {
     | "processWorkspaceImage"
     | "checkWorkspacePixelArt"
     | "synthesizeProceduralAudio"
+    | "generateProcedural3DProp"
     | "adoptInlineGeneratedImage"
     | "updateLockedRules"
     | "updateArtDirection"

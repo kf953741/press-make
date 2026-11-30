@@ -157,6 +157,7 @@ it.each([
   { method: "submitManualFileEdit", payload: {} },
   { method: "processWorkspaceImage", payload: {} },
   { method: "synthesizeProceduralAudio", payload: { adoptIntoProject: true } },
+  { method: "generateProcedural3DProp", payload: { adoptIntoProject: true } },
 ] as const)("cancels a timed-out $method using its own turn token", async ({ method, payload }) => {
   fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-write-timeout-"));
   const received: MainToWorkerRpcRequest[] = [];
@@ -187,7 +188,7 @@ it.each([
     expect(received[1]?.params).toEqual({ turnToken: "explicit-token" });
     expect(received[2]?.params).toEqual({ ...payload, turnToken: received[2]?.id });
     expect(received[3]?.params).toEqual({ turnToken: received[2]?.id });
-    if (method === "synthesizeProceduralAudio") {
+    if (method === "synthesizeProceduralAudio" || method === "generateProcedural3DProp") {
       await expect(bridge.call(method, { adoptIntoProject: false, turnToken: "unrelated-write-token" }, 25))
         .rejects.toThrow(/timed out/);
       expect(received.slice(4).map((req) => req.method)).toEqual([method]);

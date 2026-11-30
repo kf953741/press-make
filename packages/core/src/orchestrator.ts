@@ -381,6 +381,8 @@ export interface ExecuteTurnOptions {
   signal?: AbortSignal;
   /** Guard a manual edit against external writes, both before build and under the promotion lock. */
   verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
+  /** Check operation-specific requirements on the verified, sealed build before playtesting it. */
+  verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
 }
 
 /**
@@ -942,6 +944,7 @@ export class TurnOrchestrator {
                   );
                 }
                 await verifyBuiltArtifactOnDisk(sealedArtifact);
+                options?.verifyCandidateArtifact?.(sealedArtifact);
               } catch (buildErr) {
                 assertNotAborted(options?.signal, "during build");
                 const errText = buildErr instanceof Error ? buildErr.message : String(buildErr);

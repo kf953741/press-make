@@ -693,6 +693,64 @@
                 </div>
               </div>
 
+              <!-- M11: 0-Cost Procedural Low-Poly 3D (.glb) Prop Workshop -->
+              <div class="prop3d-studio-section" id="assets-3d-section">
+                <div class="panel-head">
+                  <div class="panel-head-title-row">
+                    <h4>零成本程序化 3D 低模道具工坊（.glb）</h4>
+                    <span class="secret-badge saved">glTF 2.0 · 免外部服务</span>
+                  </div>
+                  <span>纯本地实时生成 6 类自包含 PBR 低模 3D 道具，支持交互式 360° 旋转台预览或一键保存入库</span>
+                </div>
+                <div class="tts-controls-card" id="prop3d-controls-box">
+                  <div class="sfx-preset-chips" id="prop3d-preset-chips" role="group" aria-label="3D 低模道具预设"></div>
+                  <div class="tts-grid">
+                    <label class="field-label">
+                      <span>主色（Hex）</span>
+                      <div class="prop3d-color-row">
+                        <input id="prop3d-primary-picker" class="prop3d-color-picker" type="color" value="#B47B46" aria-label="选择主色" />
+                        <input id="prop3d-primary-input" class="text-field" type="text" value="#B47B46" maxlength="7" />
+                      </div>
+                    </label>
+                    <label class="field-label">
+                      <span>点缀 / 发光色</span>
+                      <div class="prop3d-color-row">
+                        <input id="prop3d-accent-picker" class="prop3d-color-picker" type="color" value="#475569" aria-label="选择点缀色" />
+                        <input id="prop3d-accent-input" class="text-field" type="text" value="#475569" maxlength="7" />
+                      </div>
+                    </label>
+                    <label class="field-label">
+                      <span>缩放倍率 (0.2 - 10)</span>
+                      <input id="prop3d-scale-input" class="text-field" type="number" min="0.2" max="10" step="0.1" value="1" />
+                    </label>
+                    <label class="field-label">
+                      <span>随机种子 (Seed)</span>
+                      <div class="secret-row">
+                        <input id="prop3d-seed-input" class="text-field" type="number" min="0" max="1000000" step="1" value="42" />
+                        <button class="outline-btn" id="btn-prop3d-random-seed" type="button" title="随机造型变化">随机</button>
+                      </div>
+                    </label>
+                  </div>
+                  <label class="field-label">
+                    <span>项目内保存路径（.glb）</span>
+                    <input id="prop3d-output-path-input" class="text-field" type="text" value="assets/models/prop_crate.glb" placeholder="assets/models/prop_crate.glb" />
+                  </label>
+                  <div class="tts-actions-row">
+                    <span class="agent-muted" id="prop3d-status-hint">点击「即时 3D 预览」直接打开 360° 旋转台；满意后一键保存并验证入库</span>
+                    <div class="tts-btn-group">
+                      <button class="outline-btn" id="btn-prop3d-preview" type="button">即时 3D 预览</button>
+                      <button class="primary-btn" id="btn-prop3d-adopt" type="button">保存并接入项目</button>
+                    </div>
+                  </div>
+                  <div class="tts-preview-box hidden" id="prop3d-preview-box">
+                    <div class="prop3d-preview-row">
+                      <div class="tts-preview-meta" id="prop3d-preview-meta"></div>
+                      <button class="outline-btn" id="btn-prop3d-open-lightbox" type="button" style="height:24px;font-size:10.5px;">🧊 3D 旋转预览</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div class="workspace-media-section" id="workspace-media-section">
                 <div class="panel-head" style="margin-top:14px;">
                   <h4>音效、音乐与 3D 模型（WAV / OGG / MP3 / GLB）</h4>
@@ -715,7 +773,7 @@
                 </div>
                 <button class="icon-btn" id="btn-close-lightbox" type="button" title="关闭">×</button>
               </div>
-              <div class="lightbox-mode-row">
+              <div class="lightbox-mode-row" id="lightbox-mode-row">
                 <div class="lightbox-mode-seg" role="tablist" aria-label="图片预览模式">
                   <button id="btn-lightbox-mode-static" class="active" type="button" role="tab" aria-selected="true">静态原图</button>
                   <button id="btn-lightbox-mode-anim" type="button" role="tab" aria-selected="false">雪碧图动画预览</button>
@@ -742,6 +800,17 @@
                     <button class="outline-btn" id="btn-lightbox-prev-frame" type="button" title="上一帧">上一帧</button>
                     <button class="primary-btn" id="btn-lightbox-play-toggle" type="button">播放</button>
                     <button class="outline-btn" id="btn-lightbox-next-frame" type="button" title="下一帧">下一帧</button>
+                  </div>
+                </div>
+                <div class="lightbox-glb-wrap hidden" id="lightbox-glb-wrap">
+                  <canvas id="lightbox-glb-canvas" class="lightbox-glb-canvas" width="520" height="360"></canvas>
+                  <div class="lightbox-glb-controls">
+                    <span class="agent-muted" id="lightbox-glb-stats">拖拽旋转 · 滚轮缩放</span>
+                    <div class="lightbox-glb-btn-group" id="lightbox-glb-buttons">
+                      <button class="outline-btn active" id="btn-lightbox-glb-spin" type="button">自动旋转</button>
+                      <button class="outline-btn" id="btn-lightbox-glb-wire" type="button">线框模式</button>
+                      <button class="outline-btn" id="btn-lightbox-glb-reset" type="button">重置视角</button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -799,6 +868,13 @@
                 </label>
                 <span class="diff-stats-pill" id="diff-stats-pill"></span>
               </div>
+              <div class="diff-filmstrip-section hidden" id="diff-filmstrip-section">
+                <div class="diff-filmstrip-head">
+                  <strong>双端实机验收画面对照</strong>
+                  <span class="agent-muted" id="diff-filmstrip-meta">点击任意验收关键帧可放大检视</span>
+                </div>
+                <div class="diff-filmstrip-grid" id="diff-filmstrip-grid"></div>
+              </div>
               <div id="diff-body" class="diff-card">创建或打开项目后即可查看每个版本的代码与参数改动明细。</div>
             </div>
           </div>
@@ -824,6 +900,20 @@
           <strong>导出单文件离线 HTML</strong>
           <span id="export-single-html-sub">双击离线可玩单文件 .html（Phaser / Three.js）</span>
         </button>
+        <div class="export-mraid-group">
+          <button class="export-menu-item" id="btn-export-mraid-html" type="button" role="menuitem">
+            <strong>导出 MRAID 试玩广告单文件 HTML</strong>
+            <span id="export-mraid-html-sub">内置试玩 CTA · 显示原始 HTML 体积与 2/5 MiB gzip 估算档位</span>
+          </button>
+          <input
+            id="export-mraid-cta-input"
+            class="text-field export-mraid-cta-input"
+            type="url"
+            placeholder="可选商店 CTA URL（https://...）"
+            maxlength="512"
+            aria-label="MRAID 试玩广告 CTA 跳转链接"
+          />
+        </div>
         <button class="export-menu-item" id="btn-export-menu-source-zip" type="button" role="menuitem">
           <strong>导出纯净引擎源码 ZIP</strong>
           <span>不含 .pressmake 元数据，可随时脱离工具独立二次开发</span>
@@ -1013,7 +1103,7 @@
                 <button class="modal-tab settings-nav-item" data-settings-tab="mcp" type="button">
                   <div class="settings-nav-top">
                     <span class="settings-nav-title">外部 Agent (MCP)</span>
-                    <span class="settings-nav-badge" id="nav-badge-mcp">13 工具</span>
+                    <span class="settings-nav-badge" id="nav-badge-mcp">15 工具</span>
                   </div>
                   <span class="settings-nav-sub">Claude Code · Codex · Cursor</span>
                 </button>
@@ -1509,14 +1599,14 @@
                   <h4>外部 Agent 接入（Press Make 本地 MCP Server）</h4>
                   <p>
                     通过零常驻进程本地 stdio MCP（<code>pressmake mcp</code>），让外部 Claude Code、Codex CLI、Cursor
-                    等直接调用 Press Make 的 13 项工坊工具，所有代码与素材写入仍强制经过独立隔离沙箱与双端自动试玩验收门禁。
+                    等直接调用 Press Make 的 15 项工坊工具，所有代码与素材写入仍强制经过独立隔离沙箱与双端自动试玩验收门禁。
                   </p>
                 </div>
 
                 <section class="settings-section-card">
                   <div class="settings-section-head">
                     <span class="settings-section-title">当前目标项目目录</span>
-                    <span class="secret-badge">13 项标准 MCP 工具</span>
+                    <span class="secret-badge">15 项标准 MCP 工具</span>
                   </div>
                   <code class="mcp-snippet-pre" id="mcp-workspace-label">请先打开一个项目，或将命令中的路径替换为你的 Press Make 项目目录</code>
                 </section>

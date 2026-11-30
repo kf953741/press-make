@@ -493,6 +493,11 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["synthesizeProceduralAudio"]>[0],
           { turnToken: req.id },
         );
+      case "generateProcedural3DProp":
+        return host.generateProcedural3DProp(
+          req.params as Parameters<StudioHost["generateProcedural3DProp"]>[0],
+          { turnToken: req.id },
+        );
       case "adoptInlineGeneratedImage":
         return host.adoptInlineGeneratedImage(
           req.params as Parameters<StudioHost["adoptInlineGeneratedImage"]>[0],

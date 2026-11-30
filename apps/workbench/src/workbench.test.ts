@@ -16,17 +16,22 @@ import {
   detectCodeLanguage,
   getCodeLanguageLabel,
 } from "./code-editor.js";
+import { RevisionEvidenceCache, evidenceFrameLabel } from "./evidence.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
+import { decodeGlbDataUrl, parseGlbTrianglesForViewer } from "./glb-viewer.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
 import {
+  PROP_3D_STUDIO_PRESETS,
   SFX_STUDIO_PRESETS,
   applySkillCompletion,
   buildMcpSetupSnippets,
   filterSkillsForQuery,
   findActiveSkillTrigger,
+  formatPlayableAdBudgetBadge,
   isComposerImeActive,
   parseAvoidListInput,
   parseHexPaletteInput,
+  validatePlayableCtaUrlInput,
 } from "./workshop-helpers.js";
 import {
   BUILTIN_PROVIDER_IDS,
@@ -66,6 +71,7 @@ import { SingleStageController } from "./stage-controller.js";
 import type {
   ByokPresetDefinition,
   PreviewSessionInfo,
+  RevisionEvidenceResponse,
   StageConsoleEntry,
   StageProjectionSnapshot,
 } from "./types.js";
@@ -83,6 +89,63 @@ const preview: PreviewSessionInfo = {
   seed: 42,
   sceneId: "cove-main",
 };
+
+function makeViewerGlb(options: {
+  vertexCount?: number;
+  indexCount?: number;
+  nodeCopies?: number;
+  nodes?: Record<string, unknown>[];
+  roots?: number[];
+} = {}): Buffer {
+  const { vertexCount = 3, indexCount = 3, nodeCopies = 1 } = options;
+  const posLen = vertexCount * 12;
+  const indexLen = indexCount * 2;
+  const bin = Buffer.alloc(posLen + indexLen + (4 - indexLen % 4) % 4);
+  bin.writeFloatLE(1, 12); // [1, 0, 0]
+  bin.writeFloatLE(1, 28); // [0, 1, 0]
+  for (let i = 0; i < indexCount; i++) bin.writeUInt16LE(i % 3, posLen + i * 2);
+  const nodes = options.nodes ?? Array.from({ length: nodeCopies }, () => ({ mesh: 0, translation: [0, 2, 0] }));
+  const gltf = {
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: options.roots ?? nodes.map((_, i) => i) }],
+    nodes,
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0, mode: 4 }] }],
+    materials: [{ pbrMetallicRoughness: { baseColorFactor: [1, 0.25, 0.1, 1] } }],
+    buffers: [{ byteLength: bin.byteLength }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: posLen },
+      { buffer: 0, byteOffset: posLen, byteLength: indexLen },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: vertexCount, type: "VEC3" },
+      { bufferView: 1, componentType: 5123, count: indexCount, type: "SCALAR" },
+    ],
+  };
+  const json = Buffer.from(JSON.stringify(gltf));
+  const jsonLen = json.length + (4 - json.length % 4) % 4;
+  const binHeader = 20 + jsonLen;
+  const glb = Buffer.alloc(binHeader + 8 + bin.length);
+  glb.writeUInt32LE(0x46546c67, 0);
+  glb.writeUInt32LE(2, 4);
+  glb.writeUInt32LE(glb.length, 8);
+  glb.writeUInt32LE(jsonLen, 12);
+  glb.writeUInt32LE(0x4e4f534a, 16);
+  json.copy(glb, 20);
+  glb.fill(0x20, 20 + json.length, binHeader);
+  glb.writeUInt32LE(bin.length, binHeader);
+  glb.writeUInt32LE(0x004e4942, binHeader + 4);
+  bin.copy(glb, binHeader + 8);
+  return glb;
+}
+
+function revisionEvidenceFixture(revision: number, frameCharacters: number): RevisionEvidenceResponse {
+  return {
+    revision: { revision },
+    evidence: { promotable: true, assertions: [] },
+    frames: [{ name: "03-desktop-action.png", dataUrl: `data:image/png;base64,${"A".repeat(frameCharacters)}` }],
+  } as unknown as RevisionEvidenceResponse;
+}
 
 it("ignores a late Godot probe or stale generation after applying the newer save", async () => {
   const request = createGodotStatusRequestGate();
@@ -1416,5 +1479,119 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "文字",
       "blurry",
     ]);
+  });
+
+  it("M11: parses glTF 2.0 binary GLB geometry with node transforms and truncates only the display", () => {
+    const dataUrl = `data:model/gltf-binary;base64,${makeViewerGlb().toString("base64")}`;
+    const decoded = decodeGlbDataUrl(dataUrl);
+    const scene = parseGlbTrianglesForViewer(decoded);
+    expect(scene.triangles).toHaveLength(1);
+    expect(scene.totalTriangles).toBe(1);
+    expect(scene.truncated).toBe(false);
+    expect(scene.bounds.min[1]).toBeCloseTo(2, 4);
+    expect(scene.bounds.max[1]).toBeCloseTo(3, 4);
+    expect(scene.triangles[0]!.colorRgb[0]).toBe(255);
+
+    expect(() => decodeGlbDataUrl("data:image/png;base64,AAAA")).toThrow(/Invalid GLB/i);
+    expect(() => parseGlbTrianglesForViewer(new Uint8Array(32))).toThrow(/Invalid glTF/i);
+    expect(parseGlbTrianglesForViewer(makeViewerGlb({ nodeCopies: 3 }), { maxTriangles: 1 })).toMatchObject({
+      triangles: [expect.any(Object)], totalTriangles: 3, truncated: true,
+    });
+  });
+
+  it.each([
+    { resource: "nodes", opts: { nodeCopies: 10_000 } },
+    { resource: "transformed vertices", opts: { nodeCopies: 64, vertexCount: 2048 } },
+    { resource: "decoded indices", opts: { nodeCopies: 2, indexCount: 66_000 } },
+    { resource: "processed triangles", opts: { nodeCopies: 128, indexCount: 1_200 } },
+    {
+      resource: "node depth",
+      opts: { nodes: Array.from({ length: 40 }, (_, i) => i === 39 ? { mesh: 0 } : { children: [i + 1] }), roots: [0] },
+    },
+  ])("M11: caps total GLB viewer work for $resource before decoding geometry", ({ resource, opts }) => {
+    const glb = makeViewerGlb(opts);
+    const started = performance.now();
+    expect(() => parseGlbTrianglesForViewer(glb, { maxTriangles: 1 }))
+      .toThrow(expect.objectContaining({ name: "GlbViewerBudgetError", resource }));
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+
+  it("M11: rejects repeated roots, shared children and cycles before processing meshes", () => {
+    const repeatedRoots = makeViewerGlb({ roots: [0, 0] });
+    expect(() => parseGlbTrianglesForViewer(repeatedRoots)).toThrow(/repeated root/);
+    const shared = makeViewerGlb({
+      nodes: [{ children: [2] }, { children: [2] }, { mesh: 0 }],
+      roots: [0, 1],
+    });
+    expect(() => parseGlbTrianglesForViewer(shared)).toThrow(/multiple parents/);
+    const cycle = makeViewerGlb({ nodes: [{ children: [1] }, { children: [0], mesh: 0 }], roots: [] });
+    expect(() => parseGlbTrianglesForViewer(cycle)).toThrow(/node cycle/);
+  });
+
+  it("M11: labels evidence images from viewport and phase tokens in their filenames", () => {
+    expect(["04-desktop-restarted.png", "02-mobile-playing.png", "01-desktop-menu.png",
+      "03-desktop-action.png", "desktop-input.png", "mobile.png", "custom-proof.png"].map(evidenceFrameLabel))
+      .toEqual(["桌面 · 重开", "手机 · 游戏中", "桌面 · 菜单", "桌面 · 动作", "桌面 · 输入", "手机", "custom-proof"]);
+  });
+
+  it("M11: evicts the oldest evidence by bytes and returns oversized reads without retaining them", async () => {
+    const onEvicted = vi.fn();
+    const cache = new RevisionEvidenceCache(onEvicted, 4_000);
+    const one = revisionEvidenceFixture(1, 600);
+    const two = revisionEvidenceFixture(2, 600);
+    const three = revisionEvidenceFixture(3, 600);
+    await cache.load("s", 1, async () => one);
+    await cache.load("s", 2, async () => two);
+    expect(cache.get("s", 1)).toBe(one);
+    await cache.load("s", 3, async () => three);
+    expect(cache.get("s", 1)).toBeUndefined();
+    expect(cache.get("s", 2)).toBe(two);
+    expect(cache.get("s", 3)).toBe(three);
+    expect(onEvicted).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ sessionId: "s", revision: 1 })]);
+    const big = revisionEvidenceFixture(4, 3_000);
+    await expect(cache.load("s", 4, async () => big)).resolves.toBe(big);
+    expect(cache.get("s", 4)).toBeUndefined();
+    expect(cache.get("s", 2)).toBe(two);
+  });
+
+  it("M11: deduplicates pending evidence per session and revision and drops reads cleared during project switch", async () => {
+    const cache = new RevisionEvidenceCache(vi.fn(), 4_000);
+    const stale = revisionEvidenceFixture(1, 20);
+    const next = revisionEvidenceFixture(1, 40);
+    let finish!: (evidence: RevisionEvidenceResponse) => void;
+    const readOld = vi.fn(() => new Promise<RevisionEvidenceResponse>((resolve) => { finish = resolve; }));
+    const readNew = vi.fn().mockResolvedValue(next);
+    const pending = cache.load("old", 1, readOld);
+    expect(cache.load("old", 1, readOld)).toBe(pending);
+    await Promise.resolve();
+    expect(readOld).toHaveBeenCalledTimes(1);
+    cache.clear();
+    await expect(cache.load("new", 1, readNew)).resolves.toBe(next);
+    finish(stale);
+    await expect(pending).resolves.toBeNull();
+    expect(cache.get("old", 1)).toBeUndefined();
+    expect(cache.get("new", 1)).toBe(next);
+    expect(readNew).toHaveBeenCalledTimes(1);
+  });
+
+  it("M11: separates raw HTML bytes from gzip estimates and validates CTA URLs", () => {
+    expect(PROP_3D_STUDIO_PRESETS).toHaveLength(6);
+    const mib = 1024 * 1024;
+    expect(formatPlayableAdBudgetBadge(6 * mib, 2 * mib, "ad_ready_2mb")).toEqual({
+      labelZh: "gzip 估算 ≤ 2 MiB", status: "ok", detailZh: "原始 HTML 6.00 MiB · gzip 估算 2.00 MiB",
+    });
+    expect(formatPlayableAdBudgetBadge(7 * mib, 5 * mib, "ad_ready_5mb"))
+      .toMatchObject({ status: "warn", labelZh: expect.stringMatching(/gzip 估算.*2–5 MiB/) });
+    expect(formatPlayableAdBudgetBadge(8 * mib, 6 * mib, "web_only"))
+      .toMatchObject({ status: "over", labelZh: "gzip 估算 > 5 MiB" });
+
+    expect(validatePlayableCtaUrlInput("")).toEqual({ ok: true });
+    expect(validatePlayableCtaUrlInput("https://apps.apple.com/app/id1")).toEqual({
+      ok: true,
+      url: "https://apps.apple.com/app/id1",
+    });
+    expect(validatePlayableCtaUrlInput("javascript:alert(1)").ok).toBe(false);
+    expect(validatePlayableCtaUrlInput("https:example.com").ok).toBe(false);
+    expect(validatePlayableCtaUrlInput("not-a-url").ok).toBe(false);
   });
 });

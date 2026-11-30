@@ -5,6 +5,8 @@ import {
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MAX_SKILL_FILE_BYTES,
+  PlayableAdModeSchema,
+  Prop3DPresetIdSchema,
   SKILL_SLUG_PATTERN,
   SafeNonNegativeIntSchema,
   StableObjectRefSchema,
@@ -167,6 +169,8 @@ export const ExportSingleFileHtmlRequestSchema = z
     ...ProjectSessionFields,
     revision: z.number().int().positive(),
     outHtmlPath: z.string().min(1).max(1024),
+    playableAdMode: PlayableAdModeSchema.optional(),
+    ctaUrl: z.string().trim().max(512).optional(),
   })
   .strict();
 export type ExportSingleFileHtmlRequest = z.infer<typeof ExportSingleFileHtmlRequestSchema>;
@@ -532,3 +536,32 @@ export const UpdateArtDirectionRequestSchema = z
   })
   .strict();
 export type UpdateArtDirectionRequest = z.infer<typeof UpdateArtDirectionRequestSchema>;
+
+// M11: Procedural Low-Poly 3D (.glb) Prop Workshop
+const HEX_COLOR_PATTERN = /^#?[0-9a-fA-F]{6}$/;
+
+export const GenerateProcedural3DPropRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    preset: Prop3DPresetIdSchema,
+    primaryHex: z.string().trim().regex(HEX_COLOR_PATTERN, "primaryHex must be a 6-digit hex color").optional(),
+    accentHex: z.string().trim().regex(HEX_COLOR_PATTERN, "accentHex must be a 6-digit hex color").optional(),
+    scale: z.number().finite().min(0.2).max(10).optional(),
+    seed: z.number().int().min(0).max(1_000_000).optional(),
+    slotId: z.string().trim().min(1).max(128).optional(),
+    outputPath: z.string().trim().min(1).max(256).optional(),
+    adoptIntoProject: z.boolean().default(false),
+    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedCasVersion: SafeNonNegativeIntSchema.optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .superRefine((req, ctx) => {
+    if (!req.adoptIntoProject) return;
+    for (const field of ["expectedRevision", "expectedCasVersion"] as const) {
+      if (req[field] === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: `${field} is required for 3D prop adoption` });
+      }
+    }
+  });
+export type GenerateProcedural3DPropRequest = z.input<typeof GenerateProcedural3DPropRequestSchema>;

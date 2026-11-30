@@ -10,8 +10,11 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createRestrictedWorkspaceOps } from "@pressmake/core";
-import { ArtDirectionSchema, RuntimeEventSchema, type RuntimeEvent, type TurnCommand } from "@pressmake/protocol";
+import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer, type RestrictedWorkspaceOps } from "@pressmake/core";
+import {
+  ArtDirectionSchema, AssetsManifestSchema, RuntimeEventSchema,
+  type AssetSlotEntry, type RuntimeEvent, type TurnCommand,
+} from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CodexCodingSession,
@@ -53,6 +56,13 @@ function makeSpriteWithSolidBackground(w = 16, h = 16): Buffer {
     }
   }
   return encodePngRgba({ width: w, height: h, rgba });
+}
+
+function modelSlot(slotId: string, adoptedPath: string, bytes: Buffer): AssetSlotEntry {
+  return {
+    slotId, adoptedPath, adoptedHash: sha256Hex(bytes), label: slotId, kind: "model3d", maxAspectDelta: 0.15,
+    provenance: { source: "procedural", license: "cc0-procedural" },
+  };
 }
 
 describe("M5 unified media host tools, userAttachments forwarding & enriched timeline events", () => {
@@ -566,5 +576,166 @@ rl.on("line", (line) => {
       }),
     ]);
     await expect(resize("dist/hero.png")).resolves.toMatchObject({ ok: false, text: expect.stringMatching(/tracked source/) });
+  });
+
+  it("M11: exposes pressmake_generate_3d_prop ONLY in execute mode, writes valid .glb, and blocks plan mode & non-.glb paths", async () => {
+    expect(READ_ONLY_TOOLS.has("pressmake_generate_3d_prop")).toBe(false);
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+
+    expect(buildCodexDynamicToolSpecs({ workspaceDir, ops, mode: "execute" }).map((s) => s.name)).toContain(
+      "pressmake_generate_3d_prop",
+    );
+    expect(buildCodexDynamicToolSpecs({ workspaceDir, ops, mode: "plan" }).map((s) => s.name)).not.toContain(
+      "pressmake_generate_3d_prop",
+    );
+
+    const blocked = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "plan" },
+      "pressmake_generate_3d_prop",
+      { preset: "tower", outputPath: "assets/models/tower.glb" },
+    );
+    expect(blocked.ok).toBe(false);
+    expect(blocked.text).toContain("blocked in Plan Mode");
+
+    const badExt = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "execute" },
+      "pressmake_generate_3d_prop",
+      { preset: "tower", outputPath: "assets/models/tower.png" },
+    );
+    expect(badExt.ok).toBe(false);
+
+    const ok = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "execute" },
+      "pressmake_generate_3d_prop",
+      { preset: "tower", outputPath: "assets/models/tower.glb", primaryHex: "#64748B", accentHex: "#FBBF24", scale: 1.3 },
+    );
+    expect(ok.ok).toBe(true);
+    expect(ok.details).toMatchObject({
+      outputPath: "assets/models/tower.glb",
+      preset: "tower",
+    });
+
+    const inspected = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "plan" },
+      "pressmake_inspect_glb",
+      { path: "assets/models/tower.glb" },
+    );
+    expect(inspected.ok).toBe(true);
+    expect(inspected.details).toMatchObject({ valid: true, selfContained: true });
+  });
+
+  it("keeps both model slot hashes after concurrent GLB generation and serializes writes to the same slot", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const manifestPath = "src/assets.manifest.json";
+    const heroPath = "assets/models/hero.glb";
+    const gemPath = "assets/models/gem.glb";
+    const original = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+    await ops.writeBytes(heroPath, original);
+    await ops.writeBytes(gemPath, original);
+    await ops.writeText(manifestPath, JSON.stringify({
+      schemaVersion: 1, slots: [modelSlot("hero", heroPath, original), modelSlot("gem", gemPath, original)],
+    }));
+
+    // Make a split readText/writeText implementation observe the same old
+    // manifest from both tasks. The atomic updater uses the real file lock.
+    let releaseReads!: () => void;
+    const bothReads = new Promise<void>((resolve) => { releaseReads = resolve; });
+    let readers = 0;
+    const racingOps = {
+      ...ops,
+      async readText(relPath: string) {
+        const raw = await ops.readText(relPath);
+        if (relPath === manifestPath) {
+          if (++readers === 2) releaseReads();
+          await bothReads;
+        }
+        return raw;
+      },
+    };
+    const generate = (outputPath: string, preset: "coin" | "tree" | "crystal") =>
+      executeUnifiedHostTool({ workspaceDir, ops: racingOps, mode: "execute" }, "pressmake_generate_3d_prop", { outputPath, preset });
+    const results = await Promise.all([generate(heroPath, "tree"), generate(gemPath, "crystal")]);
+    expect(results.map((result) => result.ok)).toEqual([true, true]);
+    const readSlots = async () => AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath))).slots;
+    for (const slot of await readSlots()) {
+      expect(slot.adoptedHash).toBe(sha256Hex(await ops.readBytes(slot.adoptedPath)));
+      expect(slot.adoptedHash).not.toBe(sha256Hex(original));
+    }
+    const sameSlot = await Promise.all([generate(heroPath, "coin"), generate(heroPath, "crystal")]);
+    expect(sameSlot.map((result) => result.ok)).toEqual([true, true]);
+    const hero = (await readSlots()).find((slot) => slot.slotId === "hero")!;
+    const finalHash = sha256Hex(await ops.readBytes(heroPath));
+    const finalPreset = (["coin", "crystal"] as const).find((preset) =>
+      sha256Hex(generateProceduralGlbBuffer({ preset }).glbBuffer) === finalHash);
+    expect(finalPreset).toBeDefined();
+    expect(hero.adoptedHash).toBe(finalHash);
+    expect(hero.provenance.prompt).toContain(`preset:${finalPreset}`);
+  });
+
+  it("generates standalone GLBs concurrently into a new output directory without a manifest", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const files = ["assets/models/coin.glb", "assets/models/tree.glb"];
+    const calls = await Promise.all(files.map((outputPath) => executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "execute" }, "pressmake_generate_3d_prop", { preset: "coin", outputPath },
+    )));
+    expect(calls.map((result) => result.ok)).toEqual([true, true]);
+    expect(await ops.listFiles()).toEqual(files);
+  });
+
+  it("reconciles a case alias by file identity and hashes bytes read back from disk", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const manifestPath = "src/assets.manifest.json";
+    const adoptedPath = "assets/models/hero.glb";
+    const alias = "assets/models/HERO.glb";
+    const original = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+    const onDisk = generateProceduralGlbBuffer({ preset: "tree" }).glbBuffer;
+    const slot = modelSlot("hero", adoptedPath, original);
+    await ops.writeBytes(adoptedPath, original);
+    await ops.writeText(manifestPath, JSON.stringify({ schemaVersion: 1, slots: [slot] }));
+    const caseInsensitive = await ops.statFile(alias).then(
+      () => true,
+      (err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return false; throw err; },
+    );
+    const diskOps = { ...ops, writeBytes: (rel: string) => ops.writeBytes(rel, onDisk) };
+    const generate = (outputPath: string) => executeUnifiedHostTool(
+      { workspaceDir, ops: diskOps, mode: "execute" }, "pressmake_generate_3d_prop", { preset: "coin", outputPath },
+    );
+    const readSlot = async () => AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath))).slots[0];
+    await expect(generate(alias)).resolves.toMatchObject({ ok: true });
+    if (!caseInsensitive) {
+      expect(await readSlot()).toEqual(slot);
+      expect(await ops.readBytes(adoptedPath)).toEqual(original);
+      await expect(generate(adoptedPath)).resolves.toMatchObject({ ok: true });
+    }
+    expect(await readSlot()).toMatchObject({ adoptedPath, adoptedHash: sha256Hex(onDisk) });
+    expect(await ops.readBytes(adoptedPath)).toEqual(onDisk);
+  });
+
+  it("surfaces manifest parse and publication errors, including ENOENT after a manifest was read", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const manifestPath = "src/assets.manifest.json";
+    const outputPath = "assets/models/hero.glb";
+    const generate = (workspaceOps = ops) => executeUnifiedHostTool(
+      { workspaceDir, ops: workspaceOps, mode: "execute" }, "pressmake_generate_3d_prop", { preset: "crate", outputPath },
+    );
+    await ops.writeText(manifestPath, "{invalid");
+    await expect(generate()).resolves.toMatchObject({
+      ok: false, text: expect.stringContaining("Could not reconcile src/assets.manifest.json"),
+    });
+    await expect(ops.statFile(outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const original = generateProceduralGlbBuffer({ preset: "coin" }).glbBuffer;
+    await ops.writeBytes(outputPath, original);
+    await ops.writeText(manifestPath, JSON.stringify({ schemaVersion: 1, slots: [modelSlot("hero", outputPath, original)] }));
+    const brokenOps: RestrictedWorkspaceOps = {
+      ...ops,
+      updateJsonFile: (rel, transform) => ops.updateJsonFile(rel, async (parsed) => {
+        await transform(parsed);
+        throw Object.assign(new Error("manifest publication lost its destination"), { code: "ENOENT" });
+      }),
+    };
+    await expect(generate(brokenOps)).resolves.toMatchObject({
+      ok: false, text: expect.stringContaining("manifest publication lost its destination"),
+    });
   });
 });

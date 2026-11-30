@@ -353,7 +353,13 @@ it("auto-discovers selectable BYOK models in Settings and supports 1-click quick
 interface M6Fixture {
   opens: string[];
   historyReads: Array<{ projectSessionId: string; revision: number }>;
-  diffReads: Array<{ revision: number; includeFileDiff?: boolean }>;
+  diffReads: Array<{ revision: number; includeFileDiff?: boolean; compareToRevision?: number }>;
+  evidenceReads: Array<{ projectSessionId: string; revision: number }>;
+  evidenceEnabled?: boolean;
+  holdEvidenceRevision?: number;
+  releaseEvidence?: () => void;
+  holdDiffComparison?: { revision: number; compareToRevision: number };
+  releaseDiff?: () => void;
   codeReads: Array<{ projectSessionId: string; relPath: string }>;
   rulesWrites: Array<Record<string, unknown>>;
   compactHold?: (reduce: boolean) => void;
@@ -391,7 +397,8 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
     });
     await page.addInitScript((revisionCount) => {
       const m6: M6Fixture = {
-        opens: [], historyReads: [], diffReads: [], codeReads: [], rulesWrites: [], holdFileList: false, filePresent: true,
+        opens: [], historyReads: [], diffReads: [], evidenceReads: [], codeReads: [],
+        rulesWrites: [], holdFileList: false, filePresent: true,
       };
       let id = "a";
       let revision: number | null = revisionCount;
@@ -481,10 +488,16 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
             casVersion++;
             return { committed: true, keptRevision: null };
           },
-          getRevisionSummary: async (req: { revision: number; includeFileDiff?: boolean }) => {
+          getRevisionSummary: async (req: M6Fixture["diffReads"][number]) => {
             m6.diffReads.push(req);
+            if (m6.holdDiffComparison?.revision === req.revision &&
+                m6.holdDiffComparison.compareToRevision === req.compareToRevision) {
+              delete m6.holdDiffComparison;
+              await new Promise<void>((resolve) => { m6.releaseDiff = resolve; });
+            }
             return {
-              revision: revisionRecord(req.revision), previousRevision: null,
+              revision: revisionRecord(req.revision),
+              previousRevision: req.compareToRevision === undefined ? null : revisionRecord(req.compareToRevision),
               configValues: {}, previousConfigValues: null, assetSlots: [], previousAssetSlots: null,
               ...(req.includeFileDiff === false ? {} : { fileDiff: {
                 filesChanged: 1, totalAdded: 1, totalRemoved: 1, truncatedFiles: false,
@@ -492,6 +505,27 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
                   isBinary: false, truncated: true, approximate: true, oldBytes: 9, newBytes: 9,
                   lines: [{ kind: "add", text: "const x=1", newLine: 1, noNewlineAtEnd: true }] }],
               } }),
+            };
+          },
+          getRevisionEvidence: async (req: M6Fixture["evidenceReads"][number]) => {
+            m6.evidenceReads.push(req);
+            if (m6.holdEvidenceRevision === req.revision) {
+              delete m6.holdEvidenceRevision;
+              await new Promise<void>((resolve) => { m6.releaseEvidence = resolve; });
+            }
+            const names = ["04-desktop-restarted.png", "02-desktop-playing.png", "03-desktop-action.png", "01-mobile-menu.png"];
+            const pixel = document.createElement("canvas").toDataURL();
+            const frames = m6.evidenceEnabled ? names.map((name) => ({ name, dataUrl: pixel })) : [];
+            if (m6.evidenceEnabled && req.revision >= 2) {
+              // Extra frames count toward retained bytes even though the UI
+              // picks the four named proof frames above for display.
+              const largeFrame = "data:image/png;base64," + "A".repeat(5 * 1024 * 1024);
+              frames.push({ name: "extra-1.png", dataUrl: largeFrame }, { name: "extra-2.png", dataUrl: largeFrame });
+            }
+            return {
+              revision: revisionRecord(req.revision),
+              evidence: { promotable: true, assertions: [{ mandatory: true, passed: true }, { mandatory: false, passed: false }] },
+              frames,
             };
           },
           listWorkspaceFiles: async () => {
@@ -634,6 +668,61 @@ it("caps cached diffs, requests lightweight A/B metadata, and binds opening a hi
   });
 }, 40_000);
 
+it("keeps the Diff filmstrip in sync and closes an evicted proof drawer", async () => {
+  await withM6Workbench(3, async (page) => {
+    const filmstrip = page.locator("#diff-filmstrip-section");
+    const filmstripMeta = page.locator("#diff-filmstrip-meta");
+    const target = page.locator("#diff-to-select");
+    const from = page.locator("#diff-from-select");
+    const proof = page.locator(".proof-line").filter({ has: page.locator(".vtag", { hasText: /^v2$/ }) });
+    const readsOfV2 = () => page.evaluate(() =>
+      (window as unknown as M6Window).m6.evidenceReads.filter((req) => req.revision === 2).length,
+    );
+    await page.evaluate(() => {
+      const { m6 } = window as unknown as M6Window;
+      m6.evidenceEnabled = true;
+      m6.holdEvidenceRevision = 2;
+    });
+    await page.locator('[data-tab="diff"]').click();
+    await filmstripMeta.filter({ hasText: "v3 实机验收帧" }).waitFor();
+    await target.selectOption("2");
+    await from.selectOption("1");
+    await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.releaseEvidence));
+    await proof.click();
+    await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      (window as unknown as M6Window).m6.releaseEvidence!();
+    });
+    await filmstripMeta.filter({ hasText: "v1 ↔ v2" }).waitFor();
+    await page.locator(".proof-thumbs").waitFor();
+    expect(await readsOfV2()).toBe(1);
+
+    const targetColumn = filmstrip.locator(".diff-filmstrip-col").filter({ hasText: "目标 v2" });
+    expect(await targetColumn.locator("button span").allTextContents())
+      .toEqual(["桌面 · 重开", "桌面 · 游戏中", "桌面 · 动作", "手机 · 菜单"]);
+    const pill = targetColumn.locator(".diff-filmstrip-pill");
+    expect(await pill.getAttribute("class")).toBe("diff-filmstrip-pill ok");
+    expect(await pill.textContent()).toBe("验收通过 1/2");
+    expect(await pill.getAttribute("title")).toContain("可选检查");
+
+    await page.evaluate(() => {
+      (window as unknown as M6Window).m6.holdDiffComparison = { revision: 3, compareToRevision: 1 };
+    });
+    await target.selectOption("3");
+    await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.releaseDiff));
+    expect(await page.locator("#diff-heading").textContent()).toContain("v1 → v3");
+    expect(await filmstrip.isVisible()).toBe(false);
+    expect(await filmstrip.locator("button").count()).toBe(0);
+    await page.evaluate(() => (window as unknown as M6Window).m6.releaseDiff!());
+    await filmstripMeta.filter({ hasText: "v1 ↔ v3" }).waitFor();
+    expect(await proof.textContent()).toContain("›");
+    expect(await page.getByText("正在加载试玩截图…").count()).toBe(0);
+    await proof.click();
+    await page.locator(".proof-thumbs").waitFor();
+    expect(await readsOfV2()).toBe(2);
+  });
+}, 40_000);
+
 it("keeps Workshop results scoped to the current project and revision and cleans up Lightbox loads", async () => {
   const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
   const pages = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
@@ -651,7 +740,37 @@ it("keeps Workshop results scoped to the current project and revision and cleans
       if (url.pathname === "/styles.css") return route.fulfill({ body: pages[2]!, contentType: "text/css" });
       return route.abort();
     });
-    await page.addInitScript(() => {
+    const nodeCount = 2_100;
+    const json = Buffer.from(JSON.stringify({
+      asset: { version: "2.0" }, scene: 0,
+      scenes: [{ nodes: Array.from({ length: nodeCount }, (_, i) => i) }],
+      nodes: Array.from({ length: nodeCount }, (_, i) => i === 0 ? { mesh: 0 } : {}),
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      buffers: [{ byteLength: 36 }],
+      bufferViews: [{ buffer: 0, byteLength: 36 }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] }],
+    }));
+    const paddedJsonLength = Math.ceil(json.length / 4) * 4;
+    const binStart = 20 + paddedJsonLength;
+    const glb = Buffer.alloc(binStart + 8 + 36);
+    glb.writeUInt32LE(0x46546c67, 0);
+    glb.writeUInt32LE(2, 4);
+    glb.writeUInt32LE(glb.length, 8);
+    glb.writeUInt32LE(paddedJsonLength, 12);
+    glb.writeUInt32LE(0x4e4f534a, 16);
+    json.copy(glb, 20);
+    glb.fill(0x20, 20 + json.length, binStart);
+    glb.writeUInt32LE(36, binStart);
+    glb.writeUInt32LE(0x004e4942, binStart + 4);
+    glb.writeFloatLE(1, binStart + 8 + 12);
+    glb.writeFloatLE(1, binStart + 8 + 28);
+    const model = {
+      path: "assets/models/big.glb", kind: "model3d", bytes: glb.length,
+      dataUrl: `data:model/gltf-binary;base64,${glb.toString("base64")}`,
+      glb: { version: 2, meshCount: 1, triangleCount: 1, materialCount: 0, animationCount: 0,
+        bounds: { size: [1, 1, 0] }, selfContained: true },
+    };
+    await page.addInitScript((model) => {
       const qa: WorkshopQa = {
         session: "project-a", revision: 1, casVersion: 1, pendingImageSync: false, auditions: [], inspections: [],
       };
@@ -696,8 +815,9 @@ it("keeps Workshop results scoped to the current project and revision and cleans
           captureStageFrame: async () => ({ dataUrl: null }),
           getProjectState: async () => projectState(),
           startPreview: async () => ({ projectSessionId: "no-preview-for-fixture" }),
-          listWorkspaceFiles: async () => [],
+          listWorkspaceFiles: async () => [{ path: model.path, kind: model.kind, bytes: model.bytes }],
           readWorkspaceMediaAsset: async ({ relPath }: { relPath: string }) => {
+            if (relPath === model.path) return model;
             const img = document.createElement("canvas");
             img.width = relPath.endsWith("hero.png") ? 10 : 12;
             img.height = 6;
@@ -720,7 +840,7 @@ it("keeps Workshop results scoped to the current project and revision and cleans
         },
       });
       HTMLMediaElement.prototype.play = async () => {};
-    });
+    }, model);
     await page.goto(origin);
     await page.evaluate(async () => {
       const hook = (window as unknown as WorkshopWindow).__PM_WORKBENCH_TEST__;
@@ -827,6 +947,15 @@ it("keeps Workshop results scoped to the current project and revision and cleans
     expect(await listeners()).toEqual(["error", "load"]);
     await page.locator("#btn-close-lightbox").click();
     expect(await listeners()).toEqual([]);
+
+    const modelCard = page.locator(".media-asset-card").filter({ hasText: "big.glb" });
+    await modelCard.getByRole("button", { name: /体检并 3D 预览/ }).click();
+    await modelCard.getByRole("button", { name: /3D 旋转预览/ }).click();
+    await page.locator("#lightbox-glb-stats").filter({ hasText: "模型超出交互预览预算" }).waitFor();
+    expect(await page.locator("#lightbox-meta").textContent()).toContain("网格 1 · 三角面 1");
+    expect(await page.locator("#lightbox-glb-canvas").isVisible()).toBe(false);
+    expect(await page.locator("#lightbox-glb-buttons").isVisible()).toBe(false);
+    await page.locator("#btn-close-lightbox").click();
 
     await page.locator("#btn-sfx-adopt").click();
     await page.locator("#toast").filter({ hasText: "音效版本已保存，工作区待恢复同步" }).waitFor();

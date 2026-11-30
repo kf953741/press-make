@@ -5,7 +5,16 @@ import {
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
 } from "@pressmake/core";
-import { AUDIO_PRESETS, MAX_PIXEL_ART_TARGET_DIMENSION, assertSafeRelativePosixPath, type AudioPresetId } from "@pressmake/protocol";
+import {
+  AUDIO_PRESETS,
+  MAX_PIXEL_ART_TARGET_DIMENSION,
+  PLAYABLE_AD_MODES,
+  PROP_3D_PRESETS,
+  assertSafeRelativePosixPath,
+  type AudioPresetId,
+  type PlayableAdMode,
+  type Prop3DPresetId,
+} from "@pressmake/protocol";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
 import { StudioHost, type StudioProjectSnapshot } from "@pressmake/studio-host";
 
@@ -31,7 +40,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-1
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
 export const PRESSMAKE_MCP_INSTRUCTIONS = [
-  "Press Make local studio MCP server: inspect, edit, playtest, roll back, process pixel/sprite assets, synthesize procedural WAV audio, and export verified games.",
+  "Press Make local studio MCP server: inspect, edit, playtest, roll back, list $skills, process pixel/sprite assets, synthesize procedural WAV audio & 3D .glb props, and export verified games (including MRAID playable ad HTML).",
   "Every mutating tool executes inside an isolated candidate workspace and must pass Press Make's build + dual-viewport playtest gate before committing an immutable CAS revision.",
   "Call pressmake_project_info first to see engineId, current revision, tuning config, design constraints, and asset slots.",
 ].join("\n");
@@ -218,14 +227,41 @@ export const PRESSMAKE_MCP_TOOLS: McpToolSpec[] = [
   {
     name: "pressmake_export_html",
     description:
-      `Export a single-file offline-playable HTML file for a committed revision under ${MCP_EXPORT_DIR}/ (e.g. ${MCP_EXPORT_DIR}/game.html).`,
+      `Export a single-file offline-playable HTML file (standard or MRAID playable ad mode with 2/5 MiB gzip budget readout) for a committed revision under ${MCP_EXPORT_DIR}/ (e.g. ${MCP_EXPORT_DIR}/game.html).`,
     inputSchema: {
       type: "object",
       properties: {
         outPath: { ...NON_BLANK, maxLength: 1024 },
         revision: { type: "integer", minimum: 1 },
+        playableAdMode: { type: "string", enum: [...PLAYABLE_AD_MODES] },
+        ctaUrl: { type: "string", maxLength: 512, description: "Optional http:// or https:// store CTA URL for MRAID playable ad mode" },
       },
       required: ["outPath"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "pressmake_list_skills",
+    description:
+      "List available Press Make $skills (studio built-in, engine-specific, and project-local custom skills) for this project.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "pressmake_generate_3d_prop",
+    description:
+      "Generate a self-contained procedural low-poly glTF 2.0 binary (.glb) 3D prop and commit a verified revision.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        preset: { type: "string", enum: [...PROP_3D_PRESETS] },
+        outputPath: { ...NON_BLANK, maxLength: 256 },
+        primaryHex: { type: "string", pattern: "^#?[0-9a-fA-F]{6}$" },
+        accentHex: { type: "string", pattern: "^#?[0-9a-fA-F]{6}$" },
+        scale: { type: "number", minimum: 0.2, maximum: 10 },
+        seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
+        slotId: { ...NON_BLANK, maxLength: 128 },
+      },
+      required: ["preset", "outputPath"],
       additionalProperties: false,
     },
   },
@@ -471,9 +507,43 @@ export async function dispatchMcpStudioTool(
         ".html",
       );
       return reply(true, await session.host.exportSingleFileHtml(
-        { ...scope, revision: rev, outHtmlPath },
+        {
+          ...scope,
+          revision: rev,
+          outHtmlPath,
+          ...(args.playableAdMode === "standard" || args.playableAdMode === "mraid"
+            ? { playableAdMode: args.playableAdMode as PlayableAdMode }
+            : {}),
+          ...(typeof args.ctaUrl === "string" ? { ctaUrl: args.ctaUrl } : {}),
+        },
         path.join(session.workspaceDir, MCP_EXPORT_DIR),
       ));
+    }
+
+    case "pressmake_list_skills": {
+      const res = await session.host.listProjectSkills(scope);
+      return reply(true, {
+        count: res.skills.length,
+        skills: res.skills.map(({ content: _omitContent, body: _omitBody, ...meta }) => meta),
+      });
+    }
+
+    case "pressmake_generate_3d_prop": {
+      const res = await session.host.generateProcedural3DProp({
+        ...scope,
+        preset: String(args.preset ?? "") as Prop3DPresetId,
+        outputPath: String(args.outputPath ?? ""),
+        adoptIntoProject: true,
+        ...(typeof args.primaryHex === "string" ? { primaryHex: args.primaryHex } : {}),
+        ...(typeof args.accentHex === "string" ? { accentHex: args.accentHex } : {}),
+        ...(typeof args.scale === "number" ? { scale: args.scale } : {}),
+        ...(typeof args.seed === "number" ? { seed: args.seed } : {}),
+        ...(typeof args.slotId === "string" ? { slotId: args.slotId } : {}),
+        expectedRevision: snap.pointers.previewRev ?? 0,
+        expectedCasVersion: snap.pointers.casVersion,
+      });
+      const { glbDataUrl: _omit, ...summary } = res;
+      return reply(Boolean(res.committed), summary);
     }
 
     default:

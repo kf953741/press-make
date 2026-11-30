@@ -42,6 +42,8 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.checkWorkspacePixelArt, req),
   synthesizeProceduralAudio: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.synthesizeProceduralAudio, req),
+  generateProcedural3DProp: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.generateProcedural3DProp, req),
   adoptInlineGeneratedImage: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.adoptInlineGeneratedImage, req),
   updateLockedRules: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateLockedRules, req),

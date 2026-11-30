@@ -1,22 +1,34 @@
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { inspectGlbInWorkspace, type RestrictedWorkspaceOps } from "@pressmake/core";
 import {
+  MAX_MEDIA_FILE_BYTES,
+  findModel3dSlotsAtPath,
+  generateProceduralGlbBuffer,
+  inspectGlbInWorkspace,
+  proceduralGlbProvenance,
+  type RestrictedWorkspaceOps,
+} from "@pressmake/core";
+import {
+  AssetsManifestSchema,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   GameConfigSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
+  PROP_3D_PRESETS,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
+  assertTrackedSourcePath,
   enrichImagePrompt,
   type ArtDirection,
   type ExecutionPlanProposal,
+  type Prop3DPresetId,
   type TtsGenerationResult,
   type TtsSpeakerSpec,
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import {
@@ -398,6 +410,24 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           frequencyHz: { type: "number" },
           volume: { type: "number" },
           seed: { type: "number" },
+        },
+        required: ["preset", "outputPath"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_generate_3d_prop",
+      description:
+        "Generate a zero-cost, self-contained procedural low-poly glTF 2.0 binary (.glb) 3D prop (crate, crystal, tree, spaceship, tower, coin) directly into the candidate workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          preset: { type: "string", enum: [...PROP_3D_PRESETS] },
+          outputPath: { type: "string", description: "Workspace-relative tracked .glb output path (e.g. assets/models/prop-crystal.glb)" },
+          primaryHex: { type: "string", description: "Optional 6-digit hex primary albedo color (e.g. #38BDF8)" },
+          accentHex: { type: "string", description: "Optional 6-digit hex accent/emissive color (e.g. #A855F7)" },
+          scale: { type: "number", minimum: 0.2, maximum: 10 },
+          seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
         },
         required: ["preset", "outputPath"],
       },
@@ -856,6 +886,91 @@ export async function executeUnifiedHostTool(
         text: JSON.stringify(summary, null, 2),
         details: summary,
       };
+    }
+
+    if (toolName === "pressmake_generate_3d_prop") {
+      const preset = String(rawArgs.preset ?? "").trim() as Prop3DPresetId;
+      const rawOutputPath = String(rawArgs.outputPath ?? "").trim();
+      if (!preset || !PROP_3D_PRESETS.includes(preset)) {
+        throw new Error(`preset must be one of: ${PROP_3D_PRESETS.join(", ")}`);
+      }
+      if (!rawOutputPath) throw new Error("outputPath is required");
+      const safeOutputPath = assertTrackedSourcePath(assertSafeRelativePosixPath(rawOutputPath));
+      if (!safeOutputPath.toLowerCase().endsWith(".glb")) {
+        throw new Error(`outputPath must end with .glb (got "${safeOutputPath}")`);
+      }
+      const primaryHex =
+        typeof rawArgs.primaryHex === "string" && rawArgs.primaryHex.trim()
+          ? rawArgs.primaryHex.trim()
+          : undefined;
+      const accentHex =
+        typeof rawArgs.accentHex === "string" && rawArgs.accentHex.trim()
+          ? rawArgs.accentHex.trim()
+          : undefined;
+      const scale =
+        typeof rawArgs.scale === "number" && Number.isFinite(rawArgs.scale)
+          ? rawArgs.scale
+          : undefined;
+      const seed =
+        typeof rawArgs.seed === "number" && Number.isSafeInteger(rawArgs.seed)
+          ? rawArgs.seed
+          : undefined;
+      const prop = generateProceduralGlbBuffer({
+        preset,
+        ...(primaryHex ? { primaryHex } : {}),
+        ...(accentHex ? { accentHex } : {}),
+        ...(scale !== undefined ? { scale } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+      });
+      const manifestPath = "src/assets.manifest.json";
+      const fileLimit = { maxFileBytes: MAX_MEDIA_FILE_BYTES };
+      const writeProp = () => {
+        ctx.signal?.throwIfAborted();
+        return ctx.ops.writeBytes(safeOutputPath, prop.glbBuffer, fileLimit);
+      };
+      let manifestRead = false;
+      try {
+        await ctx.ops.updateJsonFile(manifestPath, async (parsed) => {
+          manifestRead = true;
+          const manifest = AssetsManifestSchema.parse(parsed);
+          // Serialize the model write with reconciliation so simultaneous calls
+          // for the same file also publish the provenance of the final writer.
+          await writeProp();
+          const matches = new Set(
+            await findModel3dSlotsAtPath(ctx.ops, manifest.slots, safeOutputPath),
+          );
+          if (matches.size === 0) return undefined;
+          const bytes = await ctx.ops.readBytes(safeOutputPath, {
+            ...fileLimit,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+          });
+          const adoptedHash = sha256Hex(bytes);
+          const provenance = proceduralGlbProvenance(prop);
+          return {
+            ...manifest,
+            slots: manifest.slots.map((slot) => matches.has(slot) ? { ...slot, adoptedHash, provenance } : slot),
+          };
+        });
+      } catch (err) {
+        if (manifestRead || (err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw new Error(
+            `Could not reconcile ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+        await writeProp();
+      }
+      const summary = {
+        outputPath: safeOutputPath,
+        preset: prop.preset,
+        primaryHex: prop.primaryHex,
+        accentHex: prop.accentHex,
+        scale: prop.scale,
+        seed: prop.seed,
+        bytes: prop.bytes,
+        report: prop.report,
+      };
+      return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
     }
 
     if (toolName === "pressmake_inspect_glb") {

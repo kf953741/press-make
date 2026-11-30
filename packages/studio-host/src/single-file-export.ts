@@ -1,12 +1,31 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { assertNoSymlinkPath } from "@pressmake/core";
-import { inferArtifactContentType, type BuiltArtifact } from "@pressmake/protocol";
+import {
+  inferArtifactContentType,
+  type BuiltArtifact,
+  type PlayableAdBudgetTier,
+  type PlayableAdMode,
+} from "@pressmake/protocol";
 import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { writeAtomicExportFile, type ExportDestinationOptions } from "./export-destination.js";
 
 export const MAX_SINGLE_FILE_HTML_BYTES = 24 * 1024 * 1024;
+export const PLAYABLE_AD_STRICT_GZIP_BYTES = 2 * 1024 * 1024;
+export const PLAYABLE_AD_STANDARD_GZIP_BYTES = 5 * 1024 * 1024;
+
+export function classifyPlayableAdBudget(gzipBytes: number): PlayableAdBudgetTier {
+  if (gzipBytes <= PLAYABLE_AD_STRICT_GZIP_BYTES) return "ad_ready_2mb";
+  if (gzipBytes <= PLAYABLE_AD_STANDARD_GZIP_BYTES) return "ad_ready_5mb";
+  return "web_only";
+}
+
+export interface ExportSingleFileHtmlOptions extends ExportDestinationOptions {
+  playableAdMode?: PlayableAdMode;
+  ctaUrl?: string;
+}
 
 export interface ExportSingleFileHtmlResult {
   outHtmlPath: string;
@@ -15,6 +34,9 @@ export interface ExportSingleFileHtmlResult {
   inlinedEntryCount: number;
   embeddedAssetCount: number;
   htmlBytes: number;
+  gzipBytes: number;
+  playableAdMode: PlayableAdMode;
+  budgetTier: PlayableAdBudgetTier;
   htmlSha256Hex: string;
 }
 
@@ -301,11 +323,150 @@ function makeLoaderShim(assetJson: string, sheetsJson: string): string {
 </script>`;
 }
 
-export function buildSingleFileHtmlFromEntries(entries: ReadonlyMap<string, Buffer>): {
+function validateOptionalCtaUrl(raw?: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 512) {
+    throw new Error("CTA URL exceeds maximum length of 512 characters");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("CTA URL must be a valid http:// or https:// URL");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`Disallowed CTA URL protocol "${parsed.protocol}" (only http/https allowed)`);
+  }
+  if (!/^https?:\/\/[^/\\\s?#]/i.test(trimmed)) {
+    throw new Error("CTA URL must be a valid http:// or https:// URL");
+  }
+  return parsed.toString();
+}
+
+function makeMraidPlayableShim(defaultCtaUrl: string | undefined, hasSdkScript: boolean): string {
+  const defaultUrlJson = scriptJson(defaultCtaUrl ?? "");
+  return String.raw`<script>
+(() => {
+  const defaultUrl = ${defaultUrlJson};
+  // MRAID containers that declare their environment supply this reserved script.
+  // Preinjected SDKs and standalone/Meta/ExitApi hosts need no additional request.
+  let sdkRequest = null;
+  if (!${hasSdkScript} && globalThis.MRAID_ENV && !globalThis.mraid) {
+    const script = document.createElement("script");
+    script.src = "mraid.js";
+    sdkRequest = new Promise((resolve) => {
+      script.addEventListener("load", resolve, { once: true });
+      script.addEventListener("error", resolve, { once: true });
+    });
+    sdkRequest.then(() => { sdkRequest = null; });
+    document.head.appendChild(script);
+  }
+  const safeUrl = (u) => {
+    if (typeof u !== "string" || !u.trim()) return defaultUrl;
+    const candidate = u.trim();
+    if (!/^https?:\/\/[^/\\\s?#]/i.test(candidate)) return "";
+    try {
+      return new URL(candidate).toString();
+    } catch { return ""; }
+  };
+  const isLoading = (m) => typeof m?.getState === "function" && m.getState() === "loading";
+  const open = (overrideUrl) => {
+    if (sdkRequest) return false;
+    const target = safeUrl(overrideUrl);
+    try {
+      const mraid = globalThis.mraid;
+      if (target && typeof mraid?.open === "function") {
+        if (isLoading(mraid)) return false;
+        mraid.open(target);
+        return true;
+      }
+      if (globalThis.FbPlayableAd && typeof globalThis.FbPlayableAd.onCTAClick === "function") {
+        globalThis.FbPlayableAd.onCTAClick();
+        return true;
+      }
+      if (globalThis.ExitApi && typeof globalThis.ExitApi.exit === "function") {
+        globalThis.ExitApi.exit();
+        return true;
+      }
+      if (target && typeof globalThis.open === "function") {
+        globalThis.open(target, "_blank", "noopener,noreferrer");
+        return true;
+      }
+    } catch {}
+    return false;
+  };
+  const ready = (cb) => {
+    if (typeof cb !== "function") return;
+    if (sdkRequest) {
+      sdkRequest.then(() => ready(cb));
+      return;
+    }
+    const m = globalThis.mraid;
+    if (!isLoading(m)) {
+      cb();
+      return;
+    }
+    let called = false;
+    const onReady = () => {
+      if (called) return;
+      called = true;
+      m.removeEventListener?.("ready", onReady);
+      cb();
+    };
+    m.addEventListener?.("ready", onReady);
+  };
+  globalThis.PRESSMAKE_PLAYABLE_CTA = Object.freeze({ mode: "mraid", defaultCtaUrl: defaultUrl, open, ready });
+
+  const mountCta = () => {
+    const cta = document.createElement("button");
+    cta.id = "pressmake-playable-cta";
+    cta.type = "button";
+    cta.textContent = "Learn more";
+    cta.disabled = true;
+    Object.assign(cta.style, {
+      position: "fixed",
+      bottom: "max(88px, calc(env(safe-area-inset-bottom) + 76px))",
+      right: "max(12px, env(safe-area-inset-right))",
+      zIndex: "2147483647",
+      minHeight: "44px",
+      padding: "0 16px",
+      borderRadius: "22px",
+      border: "1px solid #334155",
+      background: "#fff",
+      color: "#0f172a",
+      font: "600 15px/1.2 system-ui, sans-serif",
+      cursor: "pointer",
+      touchAction: "manipulation",
+    });
+    cta.addEventListener("click", (event) => {
+      event.stopPropagation();
+      cta.textContent = globalThis.PRESSMAKE_PLAYABLE_CTA.open() ? "Learn more" : "Link unavailable";
+    });
+    document.body.appendChild(cta);
+    globalThis.PRESSMAKE_PLAYABLE_CTA.ready(() => { cta.disabled = false; });
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mountCta, { once: true });
+  } else {
+    mountCta();
+  }
+})();
+</script>`;
+}
+
+export function buildSingleFileHtmlFromEntries(
+  entries: ReadonlyMap<string, Buffer>,
+  opts?: { playableAdMode?: PlayableAdMode; ctaUrl?: string },
+): {
   html: string;
   inlinedEntryCount: number;
   embeddedAssetCount: number;
+  playableAdMode: PlayableAdMode;
 } {
+  const playableAdMode: PlayableAdMode = opts?.playableAdMode ?? "standard";
+  const validatedCtaUrl = validateOptionalCtaUrl(opts?.ctaUrl);
   const indexBuf = entries.get("index.html");
   if (!indexBuf) throw new Error("Sealed artifact is missing root index.html");
   let rawBytes = 0;
@@ -327,6 +488,7 @@ export function buildSingleFileHtmlFromEntries(entries: ReadonlyMap<string, Buff
   let outputBytes = 0;
   let needsHydration = false;
   let hydrateAtEnd = false;
+  let hasMraidSdkScript = false;
   let shimOffset = document.childNodes.find((node) => node.nodeName === "#documentType")
     ?.sourceCodeLocation?.endOffset ?? (source.startsWith("\uFEFF") ? 1 : 0);
 
@@ -374,6 +536,9 @@ export function buildSingleFileHtmlFromEntries(entries: ReadonlyMap<string, Buff
     const get = (name: string) => node.attrs.find((attr) => attr.name === name)?.value;
     if (node.tagName === "head") shimOffset = start.endOffset;
     if (node.tagName === "script") {
+      if (playableAdMode === "mraid" && resolveRel("index.html", get("src") ?? "") === "mraid.js") {
+        hasMraidSdkScript = true;
+      }
       if (needsHydration) {
         edit(start.startOffset, start.startOffset, HYDRATE);
         needsHydration = false;
@@ -463,10 +628,11 @@ export function buildSingleFileHtmlFromEntries(entries: ReadonlyMap<string, Buff
 
   // Count shim overhead separately. Asset and stylesheet bytes were checked
   // before encoding or adding each entry, so repeated URLs never expand the file.
-  reserve(Buffer.byteLength(makeLoaderShim("[]", "[]")) + 1);
+  const mraidShim = playableAdMode === "mraid" ? `${makeMraidPlayableShim(validatedCtaUrl, hasMraidSdkScript)}\n` : "";
+  reserve(Buffer.byteLength(makeLoaderShim("[]", "[]")) + 1 + Buffer.byteLength(mraidShim));
   edits.unshift({
     start: shimOffset, end: shimOffset,
-    value: `${makeLoaderShim(`[${assets.join(",")}]`, `[${sheets.join(",")}]`)}\n`,
+    value: `${makeLoaderShim(`[${assets.join(",")}]`, `[${sheets.join(",")}]`)}\n${mraidShim}`,
   });
   if (hydrateAtEnd) edit(source.length, source.length, HYDRATE);
   edits.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -481,13 +647,13 @@ export function buildSingleFileHtmlFromEntries(entries: ReadonlyMap<string, Buff
   const tail = source.slice(cursor);
   reserve(Buffer.byteLength(tail));
   parts.push(tail);
-  return { html: parts.join(""), inlinedEntryCount: inlined.size, embeddedAssetCount: assets.length };
+  return { html: parts.join(""), inlinedEntryCount: inlined.size, embeddedAssetCount: assets.length, playableAdMode };
 }
 
 export async function exportSealedArtifactToSingleHtml(
   artifact: BuiltArtifact,
   outHtmlPath: string,
-  opts?: ExportDestinationOptions,
+  opts?: ExportSingleFileHtmlOptions,
 ): Promise<ExportSingleFileHtmlResult> {
   const verified = await verifyBuiltArtifactOnDisk(artifact);
   const entries = new Map<string, Buffer>();
@@ -505,8 +671,12 @@ export async function exportSealedArtifactToSingleHtml(
     entries.set(file.path, data);
   }
 
-  const built = buildSingleFileHtmlFromEntries(entries);
+  const built = buildSingleFileHtmlFromEntries(entries, {
+    ...(opts?.playableAdMode ? { playableAdMode: opts.playableAdMode } : {}),
+    ...(opts?.ctaUrl ? { ctaUrl: opts.ctaUrl } : {}),
+  });
   const htmlBuf = Buffer.from(built.html, "utf8");
+  const gzipBytes = gzipSync(htmlBuf, { level: 9 }).byteLength;
   const resolvedOut = await writeAtomicExportFile(outHtmlPath, htmlBuf, opts);
   return {
     outHtmlPath: resolvedOut,
@@ -515,6 +685,9 @@ export async function exportSealedArtifactToSingleHtml(
     inlinedEntryCount: built.inlinedEntryCount,
     embeddedAssetCount: built.embeddedAssetCount,
     htmlBytes: htmlBuf.byteLength,
+    gzipBytes,
+    playableAdMode: built.playableAdMode,
+    budgetTier: classifyPlayableAdBudget(gzipBytes),
     htmlSha256Hex: sha256Hex(htmlBuf),
   };
 }

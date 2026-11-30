@@ -1,4 +1,10 @@
-import type { ArtDirection, AudioPresetId, ProjectSkillSummary } from "@pressmake/protocol";
+import type {
+  ArtDirection,
+  AudioPresetId,
+  PlayableAdBudgetTier,
+  ProjectSkillSummary,
+  Prop3DPresetId,
+} from "@pressmake/protocol";
 
 export interface SfxPresetDescriptor {
   id: AudioPresetId;
@@ -250,6 +256,56 @@ export function refreshArtBibleDraft(current: ArtBibleDraft | null, latest: ArtB
     }
   }
   return latest;
+}
+
+export interface Prop3DPresetDescriptor {
+  id: Prop3DPresetId;
+  labelZh: string;
+  defaultPrimaryHex: string;
+  defaultAccentHex: string;
+  defaultFileName: string;
+}
+
+export const PROP_3D_STUDIO_PRESETS: readonly Prop3DPresetDescriptor[] = [
+  { id: "crate", labelZh: "补给木箱", defaultPrimaryHex: "#B47B46", defaultAccentHex: "#475569", defaultFileName: "prop_crate.glb" },
+  { id: "crystal", labelZh: "能量水晶", defaultPrimaryHex: "#38BDF8", defaultAccentHex: "#A855F7", defaultFileName: "prop_crystal.glb" },
+  { id: "tree", labelZh: "低模松树", defaultPrimaryHex: "#22C55E", defaultAccentHex: "#78350F", defaultFileName: "prop_tree.glb" },
+  { id: "spaceship", labelZh: "星际战机", defaultPrimaryHex: "#E2E8F0", defaultAccentHex: "#38BDF8", defaultFileName: "prop_spaceship.glb" },
+  { id: "tower", labelZh: "防御哨塔", defaultPrimaryHex: "#64748B", defaultAccentHex: "#FBBF24", defaultFileName: "prop_tower.glb" },
+  { id: "coin", labelZh: "星耀金币", defaultPrimaryHex: "#FBBF24", defaultAccentHex: "#FEF08A", defaultFileName: "prop_coin.glb" },
+] as const;
+
+export function formatPlayableAdBudgetBadge(
+  htmlBytes: number,
+  gzipBytes: number,
+  tier: PlayableAdBudgetTier,
+): { labelZh: string; status: "ok" | "warn" | "over"; detailZh: string } {
+  const formatSize = (bytes: number) => bytes < 1024 * 1024
+    ? `${(bytes / 1024).toFixed(1)} KiB`
+    : `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  const detailZh = `原始 HTML ${formatSize(htmlBytes)} · gzip 估算 ${formatSize(gzipBytes)}`;
+  if (tier === "ad_ready_2mb") {
+    return { labelZh: "gzip 估算 ≤ 2 MiB", status: "ok", detailZh };
+  }
+  if (tier === "ad_ready_5mb") {
+    return { labelZh: "gzip 估算介于 2–5 MiB", status: "warn", detailZh };
+  }
+  return { labelZh: "gzip 估算 > 5 MiB", status: "over", detailZh };
+}
+
+export function validatePlayableCtaUrlInput(raw: string): { ok: true; url?: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true };
+  if (trimmed.length > 512) return { ok: false, error: "CTA 链接不能超过 512 字符" };
+  try {
+    const parsed = new URL(trimmed);
+    if (!/^https?:\/\/[^/\\\s?#]/i.test(trimmed)) {
+      return { ok: false, error: "CTA 链接仅支持 http:// 或 https:// 协议" };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, error: "请输入合法的 http:// 或 https:// 商店跳转链接" };
+  }
 }
 
 export function parseAvoidListInput(raw: string): string[] {

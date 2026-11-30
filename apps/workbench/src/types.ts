@@ -25,11 +25,14 @@ import type {
   MediaModelRef,
   PixelArtCheckItem,
   PixelArtCheckReport,
+  PlayableAdBudgetTier,
+  PlayableAdMode,
   PlaytestEvidence,
   ProjectCostSummary,
   ProjectMeta,
   ProjectPointers,
   ProjectSkillSummary,
+  Prop3DPresetId,
   ProviderCapability,
   ProviderCatalogEntry,
   RevisionCodeDiff,
@@ -682,6 +685,36 @@ export interface PressMakeDesktopBridge {
     turnResult?: TurnExecutionResult;
     errorMessage?: string;
   }>;
+  generateProcedural3DProp?(req: {
+    projectId: string;
+    projectSessionId: string;
+    preset: Prop3DPresetId;
+    primaryHex?: string;
+    accentHex?: string;
+    scale?: number;
+    seed?: number;
+    slotId?: string;
+    outputPath?: string;
+    adoptIntoProject?: boolean;
+    expectedRevision?: number;
+    expectedCasVersion?: number;
+    turnToken?: string;
+  }): Promise<{
+    glbDataUrl: string;
+    preset: Prop3DPresetId;
+    primaryHex: string;
+    accentHex: string;
+    scale: number;
+    seed: number;
+    bytes: number;
+    report: GlbInspectionReport;
+    outputPath?: string;
+    committed?: boolean;
+    revision?: RevisionRecord;
+    workspaceSyncPending?: boolean;
+    turnResult?: TurnExecutionResult;
+    errorMessage?: string;
+  }>;
   adoptInlineGeneratedImage(req: {
     projectId: string;
     projectSessionId: string;
@@ -760,6 +793,8 @@ export interface PressMakeDesktopBridge {
     projectSessionId: string;
     revision: number;
     outHtmlPath: string;
+    playableAdMode?: PlayableAdMode;
+    ctaUrl?: string;
   }): Promise<{
     outHtmlPath: string;
     artifactDigestHex: string;
@@ -767,6 +802,9 @@ export interface PressMakeDesktopBridge {
     inlinedEntryCount: number;
     embeddedAssetCount: number;
     htmlBytes: number;
+    gzipBytes: number;
+    playableAdMode: PlayableAdMode;
+    budgetTier: PlayableAdBudgetTier;
     htmlSha256Hex: string;
   }>;
   exportSourceZip(req: {

@@ -22,6 +22,7 @@ import {
   ExportSingleFileHtmlRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
   GetChatHistoryRequestSchema,
   GetProjectStorageStatsRequestSchema,
@@ -713,6 +714,16 @@ export function registerDesktopIpc(params: {
     }
     const turnToken = req.turnToken ?? randomUUID();
     return params.worker.call("synthesizeProceduralAudio", { ...req, projectSessionId, turnToken }, 300_000);
+  });
+
+  handle(IPC_CHANNELS.generateProcedural3DProp, (_ev, rawReq) => {
+    const req = GenerateProcedural3DPropRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    if (!req.adoptIntoProject) {
+      return params.worker.call("generateProcedural3DProp", { ...req, projectSessionId }, 30_000);
+    }
+    const turnToken = req.turnToken ?? randomUUID();
+    return params.worker.call("generateProcedural3DProp", { ...req, projectSessionId, turnToken }, 300_000);
   });
 
   handle(IPC_CHANNELS.adoptInlineGeneratedImage, (_ev, rawReq) => {

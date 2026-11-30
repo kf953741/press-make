@@ -13,7 +13,7 @@ import { sha256Hex } from "@pressmake/protocol/node";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 import path from "node:path";
 import { probeImageBytes } from "./image-probe.js";
-import type { RestrictedWorkspaceOps } from "./sandbox.js";
+import { workspaceFileIdentity, type RestrictedWorkspaceOps } from "./sandbox.js";
 
 export {
   AUDIO_PRESETS,
@@ -1212,17 +1212,6 @@ export interface ImageProcessArgs {
 }
 
 type ImageWorkspaceOps = MinimalWorkspaceOps & Partial<Pick<RestrictedWorkspaceOps, "statFile" | "updateJsonFile">>;
-
-async function workspaceFileIdentity(
-  statFile: RestrictedWorkspaceOps["statFile"], relPath: string,
-): Promise<string | undefined> {
-  try {
-    return (await statFile(relPath)).identity;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    return undefined;
-  }
-}
 
 async function reconcileWrittenImages(
   ops: ImageWorkspaceOps, writtenPaths: string[], signal?: AbortSignal,

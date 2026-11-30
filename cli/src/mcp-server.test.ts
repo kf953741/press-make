@@ -134,9 +134,11 @@ describe("@pressmake/cli local stdio MCP server", () => {
 
       const toolsList = await rpc(3, "tools/list");
       const tools = (toolsList.result as { tools: Array<{ name: string }> }).tools;
-      expect(tools.length).toBe(13);
+      expect(tools.length).toBe(15);
       expect(tools.map((t) => t.name)).toContain("pressmake_write_and_verify");
       expect(tools.map((t) => t.name)).toContain("pressmake_export_html");
+      expect(tools.map((t) => t.name)).toContain("pressmake_list_skills");
+      expect(tools.map((t) => t.name)).toContain("pressmake_generate_3d_prop");
       expect(tools.filter((tool) => tool.name.startsWith("pressmake_export_"))).toEqual([
         expect.objectContaining({ description: expect.stringContaining(".pressmake/exports/") }),
         expect.objectContaining({ description: expect.stringContaining(".pressmake/exports/") }),
@@ -182,6 +184,34 @@ describe("@pressmake/cli local stdio MCP server", () => {
       });
       expect((sfxCall.result as { isError: boolean }).isError).toBe(false);
 
+      // 4b. M11: List skills & generate procedural 3D .glb prop -> v4
+      const skillsCall = await rpc(81, "tools/call", {
+        name: "pressmake_list_skills",
+        arguments: {},
+      });
+      expect((skillsCall.result as { isError: boolean }).isError).toBe(false);
+      const skillsPayload = JSON.parse((skillsCall.result as { content: Array<{ text: string }> }).content[0]!.text);
+      expect(skillsPayload.count).toBeGreaterThanOrEqual(4);
+      expect(skillsPayload.skills.map((s: { slug: string }) => s.slug)).toContain("visual-juice-vfx");
+
+      const prop3dCall = await rpc(82, "tools/call", {
+        name: "pressmake_generate_3d_prop",
+        arguments: {
+          preset: "crystal",
+          outputPath: "assets/models/mcp_crystal.glb",
+          primaryHex: "#38BDF8",
+          accentHex: "#A855F7",
+          scale: 1.2,
+          seed: 7,
+        },
+      });
+      expect((prop3dCall.result as { isError: boolean }).isError).toBe(false);
+      const prop3dPayload = JSON.parse((prop3dCall.result as { content: Array<{ text: string }> }).content[0]!.text);
+      expect(prop3dPayload.committed).toBe(true);
+      expect(prop3dPayload.glbDataUrl).toBeUndefined();
+      expect(prop3dPayload.report.valid).toBe(true);
+      expect(prop3dPayload.report.triangleCount).toBeGreaterThanOrEqual(12);
+
       // Both exporters are contained in the same CAS-excluded directory.
       const exportDir = path.join(projectDir, ".pressmake", "exports");
       const outsideDir = path.join(root, "outside-mcp");
@@ -214,6 +244,21 @@ describe("@pressmake/cli local stdio MCP server", () => {
       const zipDisk = await readFile(path.join(exportDir, "mcp-game.zip"));
       expect(htmlDisk).toContain("<!doctype html>");
       expect(zipDisk.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+
+      // M11: MRAID playable ad export over MCP
+      const mraidExport = await rpc(1061, "tools/call", {
+        name: "pressmake_export_html",
+        arguments: {
+          outPath: ".pressmake/exports/mcp-mraid.html",
+          playableAdMode: "mraid",
+          ctaUrl: "https://example.com/install",
+        },
+      });
+      expect(mraidExport.result).toMatchObject({ isError: false });
+      const mraidPayload = JSON.parse((mraidExport.result as { content: Array<{ text: string }> }).content[0]!.text);
+      expect(mraidPayload.playableAdMode).toBe("mraid");
+      expect(mraidPayload.gzipBytes).toBeGreaterThan(0);
+      expect(await readFile(path.join(exportDir, "mcp-mraid.html"), "utf8")).toContain("PRESSMAKE_PLAYABLE_CTA");
 
       const listed = await rpc(107, "tools/call", { name: "pressmake_list_files" });
       expect(JSON.stringify(listed)).not.toContain("mcp-game.");
@@ -292,6 +337,9 @@ it("validates envelopes and every advertised tool shape before opening the host,
     ["pressmake_check_pixel_art", { path: 1 }], ["pressmake_image_process", { op: "invalid", inputPath: "sprite.png" }],
     ["pressmake_generate_sfx", { preset: "click", outputPath: "click.wav", durationSec: -1 }],
     ["pressmake_export_zip", { revision: 1 }], ["pressmake_export_html", { outPath: false }],
+    ["pressmake_list_skills", { extra: true }],
+    ["pressmake_generate_3d_prop", { preset: "dragon", outputPath: "assets/models/d.glb" }],
+    ["pressmake_generate_3d_prop", { preset: "crate", outputPath: "assets/models/c.glb", scale: 99 }],
   ];
   invalidTools.forEach(([name, args], id) => {
     input.write(request(id, "tools/call", { name, arguments: args }));

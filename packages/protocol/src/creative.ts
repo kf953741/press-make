@@ -155,6 +155,18 @@ export function formatArtDirectionImagePrompt(basePrompt: string, artDirection?:
 export const MAX_SKILL_FILE_BYTES = 32 * 1024;
 export const SKILL_SLUG_PATTERN = /^(?=.*[a-z])[a-z0-9][a-z0-9-]{1,47}$/;
 
+export const PROP_3D_PRESETS = ["crate", "crystal", "tree", "spaceship", "tower", "coin"] as const;
+export type Prop3DPresetId = (typeof PROP_3D_PRESETS)[number];
+export const Prop3DPresetIdSchema = z.enum(PROP_3D_PRESETS);
+
+export const PLAYABLE_AD_MODES = ["standard", "mraid"] as const;
+export type PlayableAdMode = (typeof PLAYABLE_AD_MODES)[number];
+export const PlayableAdModeSchema = z.enum(PLAYABLE_AD_MODES);
+
+export const PLAYABLE_AD_BUDGET_TIERS = ["ad_ready_2mb", "ad_ready_5mb", "web_only"] as const;
+export type PlayableAdBudgetTier = (typeof PLAYABLE_AD_BUDGET_TIERS)[number];
+export const PlayableAdBudgetTierSchema = z.enum(PLAYABLE_AD_BUDGET_TIERS);
+
 export const ProjectSkillScopeSchema = z.enum(["studio", "engine", "project"]);
 export type ProjectSkillScope = z.infer<typeof ProjectSkillScopeSchema>;
 

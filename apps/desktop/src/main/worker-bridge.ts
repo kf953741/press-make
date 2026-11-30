@@ -430,7 +430,7 @@ export class StudioWorkerBridge {
     ]);
     const id = randomUUID();
     const isTurnMethod = TURN_METHODS.has(method) || (
-      method === "synthesizeProceduralAudio" &&
+      (method === "synthesizeProceduralAudio" || method === "generateProcedural3DProp") &&
       (params as { adoptIntoProject?: unknown } | undefined)?.adoptIntoProject === true
     );
     const suppliedTurnToken =

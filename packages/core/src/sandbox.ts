@@ -414,7 +414,9 @@ export async function ensureParentDirsNoSymlink(
       if (err instanceof SandboxViolationError) throw err;
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {
-        await mkdir(cur);
+        await mkdir(cur).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== "EEXIST") throw err;
+        });
         const st = await lstat(cur);
         if (st.isSymbolicLink() || !st.isDirectory()) {
           throw new SandboxViolationError(`Created parent "${seg}" failed directory check`);
@@ -443,6 +445,17 @@ export interface RestrictedWorkspaceOps {
   updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T | Promise<T>): Promise<T>;
   deleteFile(relPath: string): Promise<void>;
   listFiles(subDir?: string): Promise<string[]>;
+}
+
+export async function workspaceFileIdentity(
+  statFile: RestrictedWorkspaceOps["statFile"], relPath: string,
+): Promise<string | undefined> {
+  try {
+    return (await statFile(relPath)).identity;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    return undefined;
+  }
 }
 
 /**

@@ -34,6 +34,8 @@ import {
   type MediaDefaults,
   type MediaModelRef,
   type PixelArtCheckReport,
+  type PlayableAdMode,
+  type Prop3DPresetId,
   type ProviderCapability,
   type ProviderCatalogEntry,
   type RevisionCodeDiff,
@@ -49,12 +51,15 @@ import {
   type BridgeMode,
 } from "./bridge-client.js";
 import { CodeEditorController } from "./code-editor.js";
+import { RevisionEvidenceCache, evidenceFrameLabel, evidenceFrameViewport } from "./evidence.js";
+import { GlbTurntableViewer, GlbViewerBudgetError } from "./glb-viewer.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SpriteSheetPlayer } from "./sprite-animator.js";
 import { SingleStageController } from "./stage-controller.js";
 import { StageClipRecorder } from "./stage-recorder.js";
 import {
+  PROP_3D_STUDIO_PRESETS,
   SFX_STUDIO_PRESETS,
   applySkillCompletion,
   buildMcpSetupSnippets,
@@ -62,12 +67,14 @@ import {
   createSkillMentionBlurGate,
   filterSkillsForQuery,
   findActiveSkillTrigger,
+  formatPlayableAdBudgetBadge,
   isComposerImeActive,
   parseAvoidListInput,
   parseHexPaletteInput,
   refreshArtBibleDraft,
   resolveSkillDraft,
   skillDraftKey,
+  validatePlayableCtaUrlInput,
   type ArtBibleDraft,
   type ProjectSkillDraft,
 } from "./workshop-helpers.js";
@@ -1203,7 +1210,7 @@ const state = {
   consoleOpen: false,
   consoleFilter: "all" as "all" | "error" | "warn" | "log",
   selectedObject: null as ProjectedStageObject | null,
-  evidenceCache: new Map<number, RevisionEvidenceResponse>(),
+  evidenceCache: new RevisionEvidenceCache(closeEvictedProofDrawers),
   openProofRevs: new Set<number>(),
   revisionDiffCache: new Map<string, RevisionDiffSummary>(),
   openDiffRevs: new Set<number>(),
@@ -1232,6 +1239,7 @@ const state = {
   mountRequestSeq: 0,
   abRequestSeq: 0,
   diffRequestSeq: 0,
+  diffFilmstripSeq: 0,
   imeComposing: false,
   aiSettings: { ...DEFAULT_AI_SETTINGS } as AiSettings,
   byokPresets: [] as ByokPresetDefinition[],
@@ -1271,10 +1279,14 @@ const state = {
   pixelArtCheckSeq: 0,
   pixelArtCheckingPath: null as string | null,
   pixelArtCheckByPath: new Map<string, PixelArtCheckReport & { path: string }>(),
-  lightboxMode: "static" as "static" | "anim",
+  lightboxMode: "static" as "static" | "anim" | "glb",
   sfxPreset: "jump" as AudioPresetId,
   sfxRequestSeq: 0,
   sfxRequest: null as { projectSessionId: string; seq: number } | null,
+  prop3dPreset: "crate" as Prop3DPresetId,
+  prop3dRequestSeq: 0,
+  prop3dRequest: null as { projectSessionId: string; seq: number } | null,
+  prop3dLastPreview: null as { title: string; meta: string; glbDataUrl: string } | null,
   engineCatalog: [] as StudioEngineCatalogItem[],
   storageUsage: null as CasStorageUsage | null,
   godotStatus: null as GodotEnvironmentStatus | null,
@@ -1325,6 +1337,7 @@ const state = {
 
 let godotInstallPollTimer: ReturnType<typeof setInterval> | null = null;
 let spritePlayer: SpriteSheetPlayer | null = null;
+let glbViewer: GlbTurntableViewer | null = null;
 let lightboxImageLoad: AbortController | null = null;
 interface ActiveStageRecording {
   recorder: StageClipRecorder;
@@ -1364,6 +1377,9 @@ function bindWorkbenchDom() {
     btnExportItchZip: el<HTMLButtonElement>("btn-export-itch-zip"),
     btnExportSingleHtml: el<HTMLButtonElement>("btn-export-single-html"),
     exportSingleHtmlSub: el<HTMLSpanElement>("export-single-html-sub"),
+    btnExportMraidHtml: el<HTMLButtonElement>("btn-export-mraid-html"),
+    exportMraidHtmlSub: el<HTMLSpanElement>("export-mraid-html-sub"),
+    exportMraidCtaInput: el<HTMLInputElement>("export-mraid-cta-input"),
     btnExportMenuSourceZip: el<HTMLButtonElement>("btn-export-menu-source-zip"),
     btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
     railProjects: el<HTMLDivElement>("rail-projects"),
@@ -1528,12 +1544,28 @@ function bindWorkbenchDom() {
     sfxPreviewBox: el<HTMLDivElement>("sfx-preview-box"),
     sfxPreviewMeta: el<HTMLDivElement>("sfx-preview-meta"),
     sfxPreviewAudio: el<HTMLAudioElement>("sfx-preview-audio"),
+    prop3dPresetChips: el<HTMLDivElement>("prop3d-preset-chips"),
+    prop3dPrimaryPicker: el<HTMLInputElement>("prop3d-primary-picker"),
+    prop3dPrimaryInput: el<HTMLInputElement>("prop3d-primary-input"),
+    prop3dAccentPicker: el<HTMLInputElement>("prop3d-accent-picker"),
+    prop3dAccentInput: el<HTMLInputElement>("prop3d-accent-input"),
+    prop3dScaleInput: el<HTMLInputElement>("prop3d-scale-input"),
+    prop3dSeedInput: el<HTMLInputElement>("prop3d-seed-input"),
+    btnProp3dRandomSeed: el<HTMLButtonElement>("btn-prop3d-random-seed"),
+    prop3dOutputPathInput: el<HTMLInputElement>("prop3d-output-path-input"),
+    prop3dStatusHint: el<HTMLSpanElement>("prop3d-status-hint"),
+    btnProp3dPreview: el<HTMLButtonElement>("btn-prop3d-preview"),
+    btnProp3dAdopt: el<HTMLButtonElement>("btn-prop3d-adopt"),
+    prop3dPreviewBox: el<HTMLDivElement>("prop3d-preview-box"),
+    prop3dPreviewMeta: el<HTMLDivElement>("prop3d-preview-meta"),
+    btnProp3dOpenLightbox: el<HTMLButtonElement>("btn-prop3d-open-lightbox"),
     workspaceMediaList: el<HTMLDivElement>("workspace-media-list"),
     btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
     assetLightboxModal: el<HTMLDivElement>("asset-lightbox-modal"),
     btnCloseLightbox: el<HTMLButtonElement>("btn-close-lightbox"),
     lightboxTitle: el<HTMLElement>("lightbox-title"),
     lightboxMeta: el<HTMLParagraphElement>("lightbox-meta"),
+    lightboxModeRow: el<HTMLDivElement>("lightbox-mode-row"),
     btnLightboxModeStatic: el<HTMLButtonElement>("btn-lightbox-mode-static"),
     btnLightboxModeAnim: el<HTMLButtonElement>("btn-lightbox-mode-anim"),
     lightboxFrameStatus: el<HTMLSpanElement>("lightbox-frame-status"),
@@ -1546,6 +1578,13 @@ function bindWorkbenchDom() {
     btnLightboxPrevFrame: el<HTMLButtonElement>("btn-lightbox-prev-frame"),
     btnLightboxPlayToggle: el<HTMLButtonElement>("btn-lightbox-play-toggle"),
     btnLightboxNextFrame: el<HTMLButtonElement>("btn-lightbox-next-frame"),
+    lightboxGlbWrap: el<HTMLDivElement>("lightbox-glb-wrap"),
+    lightboxGlbCanvas: el<HTMLCanvasElement>("lightbox-glb-canvas"),
+    lightboxGlbButtons: el<HTMLDivElement>("lightbox-glb-buttons"),
+    lightboxGlbStats: el<HTMLSpanElement>("lightbox-glb-stats"),
+    btnLightboxGlbSpin: el<HTMLButtonElement>("btn-lightbox-glb-spin"),
+    btnLightboxGlbWire: el<HTMLButtonElement>("btn-lightbox-glb-wire"),
+    btnLightboxGlbReset: el<HTMLButtonElement>("btn-lightbox-glb-reset"),
     btnCodeRefresh: el<HTMLButtonElement>("btn-code-refresh"),
     codeFileTree: el<HTMLDivElement>("code-file-tree"),
     codeActivePath: el<HTMLElement>("code-active-path"),
@@ -1563,6 +1602,9 @@ function bindWorkbenchDom() {
     diffFromSelect: el<HTMLSelectElement>("diff-from-select"),
     diffToSelect: el<HTMLSelectElement>("diff-to-select"),
     diffStatsPill: el<HTMLSpanElement>("diff-stats-pill"),
+    diffFilmstripSection: el<HTMLDivElement>("diff-filmstrip-section"),
+    diffFilmstripMeta: el<HTMLSpanElement>("diff-filmstrip-meta"),
+    diffFilmstripGrid: el<HTMLDivElement>("diff-filmstrip-grid"),
     diffBody: el<HTMLDivElement>("diff-body"),
     verPopover: el<HTMLDivElement>("verPopover"),
     verList: el<HTMLDivElement>("ver-list"),
@@ -3607,6 +3649,9 @@ function setLightboxMode(mode: "static" | "anim"): void {
 }
 
 function openAssetLightbox(title: string, meta: string, dataUrl: string): void {
+  glbViewer?.clear();
+  dom.lightboxGlbWrap.classList.add("hidden");
+  dom.lightboxModeRow.classList.remove("hidden");
   dom.lightboxTitle.textContent = title;
   dom.lightboxMeta.textContent = meta;
   setLightboxMode("static");
@@ -3615,7 +3660,36 @@ function openAssetLightbox(title: string, meta: string, dataUrl: string): void {
   dom.assetLightboxModal.setAttribute("aria-hidden", "false");
 }
 
+function openGlbLightbox(title: string, meta: string, glbDataUrl: string): void {
+  lightboxImageLoad?.abort();
+  lightboxImageLoad = null;
+  spritePlayer?.dispose();
+  state.lightboxMode = "glb";
+  dom.lightboxTitle.textContent = title;
+  dom.lightboxMeta.textContent = meta;
+  dom.lightboxModeRow.classList.add("hidden");
+  dom.lightboxImg.classList.add("hidden");
+  dom.lightboxImg.removeAttribute("src");
+  dom.lightboxAnimWrap.classList.add("hidden");
+  dom.lightboxGlbWrap.classList.remove("hidden");
+  dom.lightboxGlbCanvas.classList.remove("hidden");
+  dom.lightboxGlbButtons.classList.remove("hidden");
+  dom.lightboxGlbStats.textContent = "正在解析 glTF 2.0 几何体…";
+  dom.assetLightboxModal.classList.add("open");
+  dom.assetLightboxModal.setAttribute("aria-hidden", "false");
+  if (glbViewer) {
+    glbViewer.setAutoSpin(true);
+    glbViewer.setWireframe(false);
+    dom.btnLightboxGlbSpin.classList.add("active");
+    dom.btnLightboxGlbWire.classList.remove("active");
+    glbViewer.loadGlbDataUrl(glbDataUrl);
+  }
+}
+
 function closeAssetLightbox(): void {
+  glbViewer?.clear();
+  dom.lightboxGlbWrap.classList.add("hidden");
+  dom.lightboxModeRow.classList.remove("hidden");
   setLightboxMode("static");
   dom.assetLightboxModal.classList.remove("open");
   dom.assetLightboxModal.setAttribute("aria-hidden", "true");
@@ -4112,6 +4186,180 @@ async function handleSynthesizeProceduralAudio(adoptIntoProject: boolean): Promi
     if (shouldRender) {
       updateStatusChrome();
       renderProceduralSfxStudio();
+    }
+  }
+}
+
+function renderProcedural3DStudio(): void {
+  dom.prop3dPresetChips.replaceChildren();
+  for (const preset of PROP_3D_STUDIO_PRESETS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `sfx-preset-chip${state.prop3dPreset === preset.id ? " active" : ""}`;
+    chip.dataset.prop3dPreset = preset.id;
+    chip.textContent = preset.labelZh;
+    chip.addEventListener("click", () => {
+      state.prop3dPreset = preset.id;
+      dom.prop3dPrimaryInput.value = preset.defaultPrimaryHex;
+      dom.prop3dPrimaryPicker.value = preset.defaultPrimaryHex;
+      dom.prop3dAccentInput.value = preset.defaultAccentHex;
+      dom.prop3dAccentPicker.value = preset.defaultAccentHex;
+      dom.prop3dOutputPathInput.value = `assets/models/${preset.defaultFileName}`;
+      renderProcedural3DStudio();
+    });
+    dom.prop3dPresetChips.appendChild(chip);
+  }
+  const snap = state.snapshot;
+  const syncPending = isSyncPendingSnapshot(snap);
+  const inAb = Boolean(stage.getAbState()?.active);
+  const busy = Boolean(snap && state.prop3dRequest?.projectSessionId === snap.projectSessionId);
+  const canPreview = Boolean(snap && !busy && typeof desktop.generateProcedural3DProp === "function");
+  const canAdopt = Boolean(
+    canPreview &&
+      snap &&
+      !isAnyWriteRunning() &&
+      !inAb &&
+      !syncPending &&
+      !snap.needsRepair &&
+      (snap.pointers.previewRev !== null || snap.project.skeletonId === "blank"),
+  );
+  dom.btnProp3dPreview.disabled = !canPreview;
+  dom.btnProp3dAdopt.disabled = !canAdopt;
+  const activeDesc = PROP_3D_STUDIO_PRESETS.find((p) => p.id === state.prop3dPreset);
+  dom.prop3dStatusHint.textContent = busy
+    ? `正在生成 3D 道具「${activeDesc?.labelZh ?? state.prop3dPreset}」…`
+    : "点击「即时 3D 预览」直接打开 360° 旋转台；满意后一键保存并验证入库";
+}
+
+function normalizeHexInput(raw: string, fallback: string): string {
+  const cleaned = raw.trim().toUpperCase();
+  if (/^#[0-9A-F]{6}$/.test(cleaned)) return cleaned;
+  if (/^[0-9A-F]{6}$/.test(cleaned)) return `#${cleaned}`;
+  return fallback;
+}
+
+async function handleGenerateProcedural3DProp(adoptIntoProject: boolean): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) {
+    showToast("请先打开或创建一个项目");
+    return;
+  }
+  if (state.projectSwitching || state.prop3dRequest?.projectSessionId === snap.projectSessionId) return;
+  if (typeof desktop.generateProcedural3DProp !== "function") {
+    showToast("当前宿主暂不支持程序化 3D 道具生成");
+    return;
+  }
+  if (adoptIntoProject && isAnyWriteRunning()) {
+    showToast("当前有其他写入任务正在运行，请稍候");
+    return;
+  }
+  const origSessionId = snap.projectSessionId;
+  const seq = ++state.prop3dRequestSeq;
+  const isCurrent = () =>
+    !state.projectSwitching &&
+    state.snapshot?.projectSessionId === origSessionId &&
+    state.prop3dRequest?.seq === seq;
+  const presetDesc = PROP_3D_STUDIO_PRESETS.find((p) => p.id === state.prop3dPreset);
+  const primaryHex = normalizeHexInput(dom.prop3dPrimaryInput.value, presetDesc?.defaultPrimaryHex ?? "#B47B46");
+  const accentHex = normalizeHexInput(dom.prop3dAccentInput.value, presetDesc?.defaultAccentHex ?? "#475569");
+  dom.prop3dPrimaryInput.value = primaryHex;
+  dom.prop3dPrimaryPicker.value = primaryHex;
+  dom.prop3dAccentInput.value = accentHex;
+  dom.prop3dAccentPicker.value = accentHex;
+  const scale = Math.max(0.2, Math.min(10, Number(dom.prop3dScaleInput.value) || 1));
+  const seed = Math.max(0, Math.min(1_000_000, Math.round(Number(dom.prop3dSeedInput.value) || 0)));
+  const rawOut = dom.prop3dOutputPathInput.value.trim() || `assets/models/prop_${state.prop3dPreset}.glb`;
+  const outputPath = rawOut.toLowerCase().endsWith(".glb") ? rawOut : `${rawOut}.glb`;
+
+  const turnToken = adoptIntoProject ? makeTurnToken("prop3d") : undefined;
+  state.prop3dRequest = { projectSessionId: origSessionId, seq };
+  if (adoptIntoProject && turnToken) {
+    state.isMutatingTurn = true;
+    state.activeTurnToken = turnToken;
+    state.activeTurnPhase = `保存程序化 3D 模型（${state.prop3dPreset}）`;
+    updateStatusChrome();
+  }
+  renderProcedural3DStudio();
+
+  try {
+    const res = await desktop.generateProcedural3DProp({
+      projectId: snap.project.projectId,
+      projectSessionId: origSessionId,
+      preset: state.prop3dPreset,
+      primaryHex,
+      accentHex,
+      scale,
+      seed,
+      ...(adoptIntoProject
+        ? {
+            outputPath,
+            adoptIntoProject: true,
+            expectedRevision: snap.pointers.previewRev ?? 0,
+            expectedCasVersion: snap.pointers.casVersion,
+            ...(turnToken ? { turnToken } : {}),
+          }
+        : { adoptIntoProject: false }),
+    });
+    if (!isCurrent()) return;
+    const latest = adoptIntoProject ? await refreshSnapshot(origSessionId) : null;
+    if (!isCurrent()) return;
+    const syncPending = Boolean(
+      adoptIntoProject &&
+        res.committed &&
+        (res.workspaceSyncPending || res.turnResult?.workspaceSyncPending || isSyncPendingSnapshot(latest)),
+    );
+    if (syncPending) state.workspaceSyncPending = true;
+
+    const savedPath = res.committed && !syncPending ? res.outputPath : undefined;
+    const dims = res.report.bounds
+      ? ` · 尺寸 ${res.report.bounds.size.map((n) => n.toFixed(1)).join("×")}`
+      : "";
+    const metaText = `${presetDesc?.labelZh ?? res.preset} · ${res.report.triangleCount} 三角面 · ${res.report.materialCount} 材质${dims} · ${formatBytes(res.bytes)}${savedPath ? ` · ${savedPath}` : "（仅内存预览）"}`;
+    dom.prop3dPreviewMeta.textContent = metaText;
+    dom.prop3dPreviewBox.classList.remove("hidden");
+    state.prop3dLastPreview = {
+      title: `🧊 ${presetDesc?.labelZh ?? res.preset} (${res.preset}.glb)`,
+      meta: metaText,
+      glbDataUrl: res.glbDataUrl,
+    };
+
+    if (adoptIntoProject) {
+      resetWorkspaceMedia();
+      renderAssetsPanel();
+      renderVersionPopover();
+      void refreshWorkspaceMediaSection();
+      if (res.committed && res.revision) {
+        if (syncPending) {
+          addNote("agent", `3D 道具已随 v${res.revision.revision} 写入账本，重新打开项目可恢复工作区同步。`);
+          showToast("3D 模型版本已保存，工作区待恢复同步", 4200);
+        } else {
+          addNote("agent", `已生成程序化 3D 模型并写入 ${res.outputPath ?? outputPath}（保存为 v${res.revision.revision}）。`, {
+            subtext: metaText,
+          });
+          await mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+          if (isCurrent()) showToast(`3D 模型已保存并接入项目（v${res.revision.revision}）`);
+        }
+      } else {
+        showToast(`3D 模型未通过版本校验：${res.errorMessage ?? "已保留旧版"}`, 4200);
+      }
+    } else {
+      openGlbLightbox(state.prop3dLastPreview.title, metaText, res.glbDataUrl);
+    }
+  } catch (err) {
+    if (isCurrent()) {
+      showToast(`程序化 3D 模型生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+  } finally {
+    const shouldRender = isCurrent();
+    if (state.prop3dRequest?.seq === seq) state.prop3dRequest = null;
+    if (adoptIntoProject && turnToken && state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+    }
+    if (shouldRender) {
+      updateStatusChrome();
+      renderProcedural3DStudio();
     }
   }
 }
@@ -4968,6 +5216,7 @@ function renderAssetsPanel(): void {
   renderArtBibleCard();
   renderMediaCapabilitiesUi();
   renderProceduralSfxStudio();
+  renderProcedural3DStudio();
   dom.assetSlotGrid.innerHTML = "";
   const snap = state.snapshot;
   const allSlots = snap?.assetsManifest?.slots ?? [];
@@ -5876,6 +6125,24 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
             pills.appendChild(p);
           }
           previewBox.appendChild(pills);
+          if (payload.dataUrl) {
+            const glbDataUrl = payload.dataUrl;
+            const view3dBtn = document.createElement("button");
+            view3dBtn.type = "button";
+            view3dBtn.className = "outline-btn";
+            view3dBtn.style.height = "24px";
+            view3dBtn.style.fontSize = "10.5px";
+            view3dBtn.style.marginTop = "6px";
+            view3dBtn.textContent = "🧊 3D 旋转预览";
+            view3dBtn.addEventListener("click", () => {
+              openGlbLightbox(
+                `🧊 ${friendlyLabel ? `${friendlyLabel} · ` : ""}${f.path}`,
+                `${items.join(" · ")} · ${formatBytes(payload.bytes)}`,
+                glbDataUrl,
+              );
+            });
+            previewBox.appendChild(view3dBtn);
+          }
         }
       };
 
@@ -5887,7 +6154,7 @@ async function refreshWorkspaceMediaSection(): Promise<void> {
         loadBtn.className = "outline-btn";
         loadBtn.style.height = "22px";
         loadBtn.style.fontSize = "10.5px";
-        loadBtn.textContent = f.kind === "audio" ? "▶ 加载试听" : "体检 GLB 模型";
+        loadBtn.textContent = f.kind === "audio" ? "▶ 加载试听" : "🧊 体检并 3D 预览";
         loadBtn.addEventListener("click", async () => {
           loadBtn.disabled = true;
           loadBtn.textContent = "加载中…";
@@ -6187,7 +6454,15 @@ function syncDiffRevisionSelectors(): void {
   dom.diffToSelect.value = String(targetRev);
 }
 
+function clearDiffEvidenceFilmstrip(): void {
+  ++state.diffFilmstripSeq;
+  dom.diffFilmstripSection.classList.add("hidden");
+  dom.diffFilmstripMeta.textContent = "";
+  dom.diffFilmstripGrid.replaceChildren();
+}
+
 async function refreshDiffPanel(): Promise<void> {
+  clearDiffEvidenceFilmstrip();
   const snap = state.snapshot;
   const currentPreview = stage.getCurrentPreview();
   const defaultRev = currentPreview ? currentPreview.revision : (snap?.pointers.previewRev ?? null);
@@ -6232,6 +6507,12 @@ async function refreshDiffPanel(): Promise<void> {
     dom.diffMeta.textContent = summary.previousRevision
       ? `对比 v${summary.previousRevision.revision} → v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel} · ${summary.revision.summary}`
       : `初始版本 v${summary.revision.revision} · 产物 ${summary.revision.artifactDigestLabel} · ${summary.revision.summary}`;
+
+    void refreshDiffEvidenceFilmstrip(
+      snap,
+      summary.previousRevision ? summary.previousRevision.revision : null,
+      summary.revision.revision,
+    );
 
     dom.diffStatsPill.innerHTML = "";
     if (summary.fileDiff) {
@@ -6320,11 +6601,132 @@ async function refreshDiffPanel(): Promise<void> {
     dom.diffBody.appendChild(metaDetails);
   } catch (err) {
     if (reqSeq !== state.diffRequestSeq) return;
+    clearDiffEvidenceFilmstrip();
     dom.diffBody.innerHTML = "";
     const errNode = document.createElement("div");
     errNode.className = "diff-del";
     errNode.textContent = `读取 v${revNum} 差异失败（CAS 快照不可读或损坏）：${err instanceof Error ? err.message : String(err)}`;
     dom.diffBody.appendChild(errNode);
+  }
+}
+
+function closeEvictedProofDrawers(entries: ReadonlyArray<{ sessionId: string; revision: number }>): void {
+  let changed = false;
+  for (const { sessionId, revision } of entries) {
+    if (state.snapshot?.projectSessionId === sessionId && state.openProofRevs.delete(revision)) {
+      changed = true;
+    }
+  }
+  if (changed) renderStream();
+}
+
+function fetchRevisionEvidenceCached(
+  snap: StudioProjectSnapshot,
+  revNum: number,
+): Promise<RevisionEvidenceResponse | null> {
+  return state.evidenceCache.load(snap.projectSessionId, revNum, () =>
+    desktop.getRevisionEvidence({
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      revision: revNum,
+    }),
+  );
+}
+
+async function refreshDiffEvidenceFilmstrip(
+  snap: StudioProjectSnapshot,
+  fromRev: number | null,
+  toRev: number,
+): Promise<void> {
+  const seq = ++state.diffFilmstripSeq;
+  const expectedSessionId = snap.projectSessionId;
+  const targets: Array<{ rev: number; roleLabel: string }> = [];
+  if (fromRev !== null && fromRev !== toRev) {
+    targets.push({ rev: fromRev, roleLabel: `基准 v${fromRev}` });
+    targets.push({ rev: toRev, roleLabel: `目标 v${toRev}` });
+  } else {
+    targets.push({ rev: toRev, roleLabel: `版本 v${toRev}` });
+  }
+
+  dom.diffFilmstripSection.classList.remove("hidden");
+  dom.diffFilmstripMeta.textContent = "正在加载双端验收关键帧…";
+  dom.diffFilmstripGrid.replaceChildren();
+
+  const results = await Promise.all(
+    targets.map(async (item) => ({
+      ...item,
+      evidence: await fetchRevisionEvidenceCached(snap, item.rev).catch(() => null),
+    })),
+  );
+  if (seq !== state.diffFilmstripSeq || state.snapshot?.projectSessionId !== expectedSessionId) return;
+
+  const anyFrames = results.some((r) => (r.evidence?.frames.length ?? 0) > 0);
+  if (!anyFrames) {
+    dom.diffFilmstripSection.classList.add("hidden");
+    return;
+  }
+
+  dom.diffFilmstripMeta.textContent =
+    targets.length === 2
+      ? `对比 v${fromRev} ↔ v${toRev} 实机验收帧 · 点击任意缩略图放大检视`
+      : `v${toRev} 实机验收帧 · 点击任意缩略图放大检视`;
+  dom.diffFilmstripGrid.replaceChildren();
+
+  for (const item of results) {
+    const col = document.createElement("div");
+    col.className = "diff-filmstrip-col";
+    const head = document.createElement("div");
+    head.className = "diff-filmstrip-col-head";
+    const title = document.createElement("strong");
+    title.textContent = item.roleLabel;
+    const pill = document.createElement("span");
+    const ev = item.evidence?.evidence;
+    if (ev) {
+      const assertions = ev.assertions ?? [];
+      const passed = assertions.filter((a) => a.passed).length;
+      pill.className = `diff-filmstrip-pill ${ev.promotable ? "ok" : "fail"}`;
+      pill.textContent = `${ev.promotable ? "验收通过" : "门禁未通过"} ${passed}/${assertions.length}`;
+      if (ev.promotable && assertions.some((a) => !a.mandatory && !a.passed)) {
+        pill.title = "含未通过的可选检查";
+      }
+    } else {
+      pill.className = "diff-filmstrip-pill";
+      pill.textContent = "无验收摘要";
+    }
+    head.append(title, pill);
+    col.appendChild(head);
+
+    const thumbs = document.createElement("div");
+    thumbs.className = "diff-filmstrip-thumbs";
+    const frames = selectFourEvidenceFrames(item.evidence?.frames ?? [], true);
+    if (frames.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "agent-muted";
+      empty.textContent = "该版本暂无可展示截图";
+      thumbs.appendChild(empty);
+    } else {
+      for (const frame of frames) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "diff-filmstrip-thumb";
+        const img = document.createElement("img");
+        img.src = frame.dataUrl;
+        img.alt = `${item.roleLabel} ${frame.label}`;
+        const cap = document.createElement("span");
+        cap.textContent = frame.label;
+        btn.append(img, cap);
+        btn.addEventListener("click", () => {
+          openAssetLightbox(
+            `${item.roleLabel} · ${frame.label}`,
+            `双端实机验收关键帧`,
+            frame.dataUrl,
+          );
+        });
+        thumbs.appendChild(btn);
+      }
+    }
+    col.appendChild(thumbs);
+    dom.diffFilmstripGrid.appendChild(col);
   }
 }
 
@@ -6422,19 +6824,20 @@ function renderVersionPopover(): void {
 }
 
 function selectFourEvidenceFrames(
-  frames: Array<{ name: string; dataUrl: string }>,
+  frames: RevisionEvidenceResponse["frames"],
+  includeMobile = false,
 ): Array<{ label: string; dataUrl: string }> {
-  const desktopFrames = frames.filter((f) => f.name.includes("desktop"));
-  const pool = desktopFrames.length >= 4 ? desktopFrames : frames;
-  const picks = pool.slice(0, 4);
-  const labels = ["开局", "输入", "动作", "重开✓"];
-  return picks.map((f, idx) => ({
-    label: labels[idx] ?? f.name.replace(/\.png$/i, ""),
-    dataUrl: f.dataUrl,
-  }));
+  const desktopFrames = frames.filter((f) => evidenceFrameViewport(f.name) === "desktop");
+  const mobileFrame = includeMobile ? frames.find((f) => evidenceFrameViewport(f.name) === "mobile") : undefined;
+  const picks = mobileFrame
+    ? [...new Set([...desktopFrames.slice(0, 3), mobileFrame, ...frames])].slice(0, 4)
+    : (desktopFrames.length >= 4 ? desktopFrames : frames).slice(0, 4);
+  return picks.map(({ name, dataUrl }) => ({ label: evidenceFrameLabel(name), dataUrl }));
 }
 
 async function toggleProofDrawer(revNum: number): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap) return;
   if (state.openProofRevs.has(revNum)) {
     state.openProofRevs.delete(revNum);
     renderStream();
@@ -6443,20 +6846,22 @@ async function toggleProofDrawer(revNum: number): Promise<void> {
   state.openProofRevs.add(revNum);
   renderStream();
 
-  const snap = state.snapshot;
-  if (!snap || state.evidenceCache.has(revNum)) return;
+  if (state.evidenceCache.get(snap.projectSessionId, revNum)) return;
+  const drawerIsOpen = () =>
+    state.snapshot?.projectSessionId === snap.projectSessionId && state.openProofRevs.has(revNum);
   try {
-    const res = await desktop.getRevisionEvidence({
-      projectId: snap.project.projectId,
-      projectSessionId: snap.projectSessionId,
-      revision: revNum,
-    });
-    if (state.snapshot?.projectSessionId !== snap.projectSessionId) return;
-    state.evidenceCache.set(revNum, res);
-    renderStream();
+    await fetchRevisionEvidenceCached(snap, revNum);
+    if (!drawerIsOpen()) return;
+    if (!state.evidenceCache.get(snap.projectSessionId, revNum)) {
+      state.openProofRevs.delete(revNum);
+      showToast(`v${revNum} 验收帧超出工作台缓存预算`);
+    }
   } catch (err) {
+    if (!drawerIsOpen()) return;
+    state.openProofRevs.delete(revNum);
     showToast(`加载 v${revNum} 验收帧失败：${err instanceof Error ? err.message : String(err)}`);
   }
+  renderStream();
 }
 
 function formatElapsedShort(sec: number): string {
@@ -6929,7 +7334,7 @@ function renderStream(): void {
     const drawer = document.createElement("div");
     drawer.className = `proof-drawer${isOpen ? " open" : ""}`;
     if (isOpen) {
-      const cached = state.evidenceCache.get(rev.revision);
+      const cached = state.evidenceCache.get(snap.projectSessionId, rev.revision);
       if (!cached) {
         const loading = document.createElement("div");
         loading.className = "agent-muted";
@@ -7572,6 +7977,12 @@ function resetWorkspacePanels(): void {
   dom.sfxPreviewAudio.removeAttribute("src");
   dom.sfxPreviewAudio.load();
   dom.sfxPreviewMeta.textContent = "";
+  state.prop3dRequest = null;
+  state.prop3dLastPreview = null;
+  dom.prop3dPreviewBox.classList.add("hidden");
+  dom.prop3dPreviewMeta.textContent = "";
+  ++state.diffRequestSeq;
+  clearDiffEvidenceFilmstrip();
   state.openWorkshopPath = null;
   closeAssetLightbox();
   resetWorkspaceMedia();
@@ -7595,6 +8006,8 @@ function setProjectSnapshot(snap: StudioProjectSnapshot | null): void {
     renderArtBibleCard();
   }
   if (sessionChanged) {
+    state.evidenceCache.clear();
+    state.openProofRevs.clear();
     state.skillDrafts.clear();
     resetWorkspacePanels();
     if (!state.projectSwitching) void refreshProjectSkills(snap);
@@ -7644,8 +8057,6 @@ async function resetToNoProjectState(): Promise<void> {
   state.draftValues = {};
   state.dirtyKeys.clear();
   state.savedPreAbDraft = null;
-  state.evidenceCache.clear();
-  state.openProofRevs.clear();
   state.revisionDiffCache.clear();
   state.openDiffRevs.clear();
   state.diffCompareFromRev = null;
@@ -7754,8 +8165,6 @@ async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<vo
 
 async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<void> {
   setProjectSnapshot(snap);
-  state.evidenceCache.clear();
-  state.openProofRevs.clear();
   state.revisionDiffCache.clear();
   state.openDiffRevs.clear();
   state.diffCompareFromRev = null;
@@ -7929,8 +8338,6 @@ async function openProjectByPath(projectDir: string): Promise<void> {
   try {
     const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
     setProjectSnapshot(snap);
-    state.evidenceCache.clear();
-    state.openProofRevs.clear();
     state.revisionDiffCache.clear();
     state.openDiffRevs.clear();
     state.diffCompareFromRev = null;
@@ -8473,10 +8880,25 @@ function renderExportPopover(): void {
   dom.exportSingleHtmlSub.textContent = isGodot
     ? "Godot 4 项目请使用上方 itch.io ZIP"
     : "双击离线可玩单文件 .html（Phaser / Three.js）";
+  dom.btnExportMraidHtml.disabled = !canExportBuilt || isGodot;
+  dom.exportMraidCtaInput.disabled = !canExportBuilt || isGodot;
+  dom.exportMraidHtmlSub.textContent = isGodot
+    ? "Godot 4 项目暂不支持单文件 MRAID 导出"
+    : "内置试玩 CTA · 显示原始 HTML 体积与 2/5 MiB gzip 估算档位";
   dom.btnExportMenuSourceZip.disabled = !canExportSource;
 }
 
-async function handleExportSingleHtml(): Promise<void> {
+async function handleExportSingleHtml(playableAdMode: PlayableAdMode = "standard"): Promise<void> {
+  const isMraid = playableAdMode === "mraid";
+  let ctaUrl: string | undefined;
+  if (isMraid) {
+    const check = validatePlayableCtaUrlInput(dom.exportMraidCtaInput.value);
+    if (!check.ok) {
+      showToast(check.error, 3600);
+      return;
+    }
+    ctaUrl = check.url;
+  }
   dom.exportPopover.classList.remove("open");
   const snap = state.snapshot;
   const currentPreview = stage.getCurrentPreview();
@@ -8496,7 +8918,8 @@ async function handleExportSingleHtml(): Promise<void> {
   const fixedProjectId = snap.project.projectId;
   const fixedSessionId = snap.projectSessionId;
   const slug = snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "pressmake-game";
-  const picked = await desktop.pickExportHtmlPath(`${slug}-v${fixedRev}.html`);
+  const defaultName = isMraid ? `${slug}-v${fixedRev}-mraid.html` : `${slug}-v${fixedRev}.html`;
+  const picked = await desktop.pickExportHtmlPath(defaultName);
   if (picked.canceled) return;
 
   try {
@@ -8505,15 +8928,19 @@ async function handleExportSingleHtml(): Promise<void> {
       projectSessionId: fixedSessionId,
       revision: fixedRev,
       outHtmlPath: picked.path,
+      playableAdMode,
+      ...(ctaUrl ? { ctaUrl } : {}),
     });
+    const budget = formatPlayableAdBudgetBadge(res.htmlBytes, res.gzipBytes, res.budgetTier);
+    const modeLabel = res.playableAdMode === "mraid" ? "MRAID 试玩广告单文件 HTML" : "单文件离线 HTML";
     if (state.snapshot?.projectSessionId === fixedSessionId) {
       addNote(
         "agent",
-        `已导出单文件离线 HTML（v${fixedRev}，内嵌 ${res.embeddedAssetCount} 个运行资源，${Math.round(res.htmlBytes / 1024)} KB），无需服务器双击浏览器即可游玩。`,
-        { subtext: res.outHtmlPath },
+        `已导出${modeLabel}（v${fixedRev}，内嵌 ${res.embeddedAssetCount} 个运行资源）。`,
+        { subtext: `${budget.detailZh} · ${budget.labelZh} · ${res.outHtmlPath}` },
       );
     }
-    showToast(`已导出单文件离线 HTML（${Math.round(res.htmlBytes / 1024)} KB）`, 3600);
+    showToast(`已导出${modeLabel}（${budget.detailZh}）`, 4200);
   } catch (err) {
     showToast(`单文件 HTML 导出失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   }
@@ -13076,6 +13503,19 @@ function wireEvents(): void {
   dom.btnLightboxPlayToggle.addEventListener("click", () => spritePlayer?.toggle());
   dom.btnLightboxPrevFrame.addEventListener("click", () => spritePlayer?.step(-1));
   dom.btnLightboxNextFrame.addEventListener("click", () => spritePlayer?.step(1));
+  dom.btnLightboxGlbSpin.addEventListener("click", () => {
+    if (!glbViewer) return;
+    const next = !glbViewer.getAutoSpin();
+    glbViewer.setAutoSpin(next);
+    dom.btnLightboxGlbSpin.classList.toggle("active", next);
+  });
+  dom.btnLightboxGlbWire.addEventListener("click", () => {
+    if (!glbViewer) return;
+    const next = !glbViewer.getWireframe();
+    glbViewer.setWireframe(next);
+    dom.btnLightboxGlbWire.classList.toggle("active", next);
+  });
+  dom.btnLightboxGlbReset.addEventListener("click", () => glbViewer?.resetView());
   dom.btnAiCancel.addEventListener("click", () => closeAiSettingsModal());
   dom.aiSettingsModal.addEventListener("click", (e) => {
     if (e.target === dom.aiSettingsModal) closeAiSettingsModal();
@@ -13436,7 +13876,9 @@ function wireEvents(): void {
     dom.exportPopover.classList.remove("open");
     void handleExportZip();
   });
-  dom.btnExportSingleHtml.addEventListener("click", () => void handleExportSingleHtml());
+  dom.btnExportSingleHtml.addEventListener("click", () => void handleExportSingleHtml("standard"));
+  dom.btnExportMraidHtml.addEventListener("click", () => void handleExportSingleHtml("mraid"));
+  dom.exportMraidCtaInput.addEventListener("click", (e) => e.stopPropagation());
   dom.btnExportMenuSourceZip.addEventListener("click", () => {
     dom.exportPopover.classList.remove("open");
     void handleExportSourceZip();
@@ -13562,6 +14004,35 @@ function wireEvents(): void {
   });
   dom.btnSfxPreview.addEventListener("click", () => void handleSynthesizeProceduralAudio(false));
   dom.btnSfxAdopt.addEventListener("click", () => void handleSynthesizeProceduralAudio(true));
+  dom.prop3dPrimaryPicker.addEventListener("input", () => {
+    dom.prop3dPrimaryInput.value = dom.prop3dPrimaryPicker.value.toUpperCase();
+  });
+  dom.prop3dPrimaryInput.addEventListener("change", () => {
+    const clean = normalizeHexInput(dom.prop3dPrimaryInput.value, dom.prop3dPrimaryPicker.value.toUpperCase());
+    dom.prop3dPrimaryInput.value = clean;
+    dom.prop3dPrimaryPicker.value = clean;
+  });
+  dom.prop3dAccentPicker.addEventListener("input", () => {
+    dom.prop3dAccentInput.value = dom.prop3dAccentPicker.value.toUpperCase();
+  });
+  dom.prop3dAccentInput.addEventListener("change", () => {
+    const clean = normalizeHexInput(dom.prop3dAccentInput.value, dom.prop3dAccentPicker.value.toUpperCase());
+    dom.prop3dAccentInput.value = clean;
+    dom.prop3dAccentPicker.value = clean;
+  });
+  dom.btnProp3dRandomSeed.addEventListener("click", () => {
+    dom.prop3dSeedInput.value = String(Math.floor(Math.random() * 100_000));
+  });
+  dom.btnProp3dPreview.addEventListener("click", () => void handleGenerateProcedural3DProp(false));
+  dom.btnProp3dAdopt.addEventListener("click", () => void handleGenerateProcedural3DProp(true));
+  dom.btnProp3dOpenLightbox.addEventListener("click", () => {
+    if (!state.prop3dLastPreview) return;
+    openGlbLightbox(
+      state.prop3dLastPreview.title,
+      state.prop3dLastPreview.meta,
+      state.prop3dLastPreview.glbDataUrl,
+    );
+  });
 
   dom.btnRefreshMediaAssets.addEventListener("click", () => {
     resetWorkspaceMedia();
@@ -14171,8 +14642,21 @@ async function init(): Promise<void> {
         dom.btnLightboxPlayToggle.textContent = playing ? "暂停" : "播放";
       },
     });
+    glbViewer = new GlbTurntableViewer(dom.lightboxGlbCanvas, {
+      onSceneLoaded: (scene) => {
+        const dims = scene.bounds.size.map((n) => n.toFixed(1)).join("×");
+        dom.lightboxGlbStats.textContent = `${scene.totalTriangles.toLocaleString()} 三角面${scene.truncated ? "（已抽稀显示）" : ""} · ${scene.materialCount} 材质 · 包围盒 ${dims} · 拖拽旋转 / 滚轮缩放`;
+      },
+      onError: (err) => {
+        dom.lightboxGlbCanvas.classList.add("hidden");
+        dom.lightboxGlbButtons.classList.add("hidden");
+        const reason = err instanceof GlbViewerBudgetError ? "模型超出交互预览预算" : "无法显示交互预览";
+        dom.lightboxGlbStats.textContent = `${reason} · 已显示模型体检信息（${err.message}）`;
+      },
+    });
     populateTtsModelAndVoiceSelects();
     renderProceduralSfxStudio();
+    renderProcedural3DStudio();
     wireEvents();
     exposeTestHook();
 

@@ -14,6 +14,7 @@ export type {
   RevisionDiffSummary,
   SequencedStudioEvent,
   StudioImageProcessResult,
+  StudioProcedural3DPropResult,
   StudioProceduralAudioResult,
   StudioProjectSnapshot,
   StudioRollbackResult,

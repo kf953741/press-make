@@ -1,7 +1,8 @@
-import { renameSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { renderSVG } from "uqr";
@@ -36,6 +37,7 @@ import {
   type ProjectMeta,
   type ProjectPointers,
   type ProjectSkillSummary,
+  type Prop3DPresetId,
   type RevisionCodeDiff,
   type RevisionRecord,
   type RuntimeEvent,
@@ -60,14 +62,18 @@ import {
   ensureSealedArtifactForRevision,
   extractChatHistoryFromSnapshot,
   extractEvidenceRetentionTopDir,
+  findModel3dSlotsAtPath,
   formatDesignConstraintsPromptBlock,
   formatInvokedSkillsPromptBlock,
   generateCandidateAsset,
+  generateProceduralGlbBuffer,
   importLocalCandidateAsset,
+  inspectGlbBuffer,
   inspectGlbInWorkspace,
   isProcessAlive,
   listAvailableSkills,
   probeImageBytes,
+  proceduralGlbProvenance,
   processImageInWorkspace,
   pruneOrphanedExternalStaging,
   readDesignConstraintsFromSourceRev,
@@ -121,6 +127,7 @@ import {
   ExportSingleFileHtmlRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
   GetChatHistoryRequestSchema,
   GetProjectStorageStatsRequestSchema,
@@ -163,6 +170,7 @@ import {
   type ExportSingleFileHtmlRequest,
   type ExportSourceZipRequest,
   type GenerateAndAdoptAssetRequest,
+  type GenerateProcedural3DPropRequest,
   type GenerateTtsAssetRequest,
   type GetChatHistoryRequest,
   type GetProjectStorageStatsRequest,
@@ -353,6 +361,23 @@ export interface StudioProceduralAudioResult {
   errorMessage?: string;
 }
 
+export interface StudioProcedural3DPropResult {
+  glbDataUrl: string;
+  preset: Prop3DPresetId;
+  primaryHex: string;
+  accentHex: string;
+  scale: number;
+  seed: number;
+  bytes: number;
+  report: GlbInspectionReport;
+  outputPath?: string;
+  committed?: boolean;
+  revision?: RevisionRecord;
+  workspaceSyncPending?: boolean;
+  turnResult?: TurnExecutionResult;
+  errorMessage?: string;
+}
+
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
@@ -459,6 +484,7 @@ const AUDIO_EXTS = new Set([".wav", ".ogg", ".mp3"]);
 const MODEL3D_EXTS = new Set([".glb", ".gltf", ".blend", ".obj", ".fbx"]);
 const MAX_AUDIO_PREVIEW_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
+const MAX_GLB_PREVIEW_BYTES = 6 * 1024 * 1024;
 const MAX_SOURCE_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 
 function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
@@ -665,7 +691,15 @@ export class StudioHost {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
     }
     if (options.externalStagingBaseDir) this.externalStagingBaseDir = options.externalStagingBaseDir;
-    if (options.studioSkillsDir) this.studioSkillsDir = options.studioSkillsDir;
+    const defaultStudioSkillsDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../agent/skills",
+    );
+    if (options.studioSkillsDir) {
+      this.studioSkillsDir = options.studioSkillsDir;
+    } else if (existsSync(defaultStudioSkillsDir)) {
+      this.studioSkillsDir = defaultStudioSkillsDir;
+    }
   }
 
   setGodotPath(godotPath?: string, templatesFolder?: string): void {
@@ -2039,6 +2073,8 @@ export class StudioHost {
         return await exportSealedArtifactToSingleHtml(artifact, req.outHtmlPath, {
           ...(authorizedRoot ? { authorizedRoot } : {}),
           ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+          ...(req.playableAdMode ? { playableAdMode: req.playableAdMode } : {}),
+          ...(req.ctaUrl !== undefined ? { ctaUrl: req.ctaUrl } : {}),
           signal: ac.signal,
         });
       } finally {
@@ -2233,6 +2269,26 @@ export class StudioHost {
     const rel = req.relPath;
     const ext = path.posix.extname(rel).toLowerCase();
     if (ext === ".glb") {
+      const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+      let buf: Buffer | null = null;
+      try {
+        buf = await ops.readBytes(rel, { maxFileBytes: MAX_GLB_PREVIEW_BYTES });
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.startsWith("File exceeds read limit (")) {
+          throw err;
+        }
+      }
+      if (buf !== null) {
+        const glb = inspectGlbBuffer(buf);
+        return {
+          path: rel,
+          kind: "model3d",
+          bytes: buf.byteLength,
+          mimeType: "model/gltf-binary",
+          dataUrl: `data:model/gltf-binary;base64,${buf.toString("base64")}`,
+          glb,
+        };
+      }
       const glb = await inspectGlbInWorkspace(ctx.canonicalWorkspaceDir, rel);
       return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
     }
@@ -3513,6 +3569,203 @@ export class StudioHost {
     });
   }
 
+  async generateProcedural3DProp(
+    rawReq: GenerateProcedural3DPropRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioProcedural3DPropResult> {
+    const req = GenerateProcedural3DPropRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const propParams = {
+      preset: req.preset,
+      ...(req.primaryHex !== undefined ? { primaryHex: req.primaryHex } : {}),
+      ...(req.accentHex !== undefined ? { accentHex: req.accentHex } : {}),
+      ...(req.scale !== undefined ? { scale: req.scale } : {}),
+      ...(req.seed !== undefined ? { seed: req.seed } : {}),
+    };
+
+    if (!req.adoptIntoProject) {
+      return this.trackMaintenanceOp(ctx, async (abortController) => {
+        abortController.signal.throwIfAborted();
+        const prop = generateProceduralGlbBuffer(propParams);
+        return {
+          glbDataUrl: `data:model/gltf-binary;base64,${prop.glbBuffer.toString("base64")}`,
+          preset: prop.preset,
+          primaryHex: prop.primaryHex,
+          accentHex: prop.accentHex,
+          scale: prop.scale,
+          seed: prop.seed,
+          bytes: prop.bytes,
+          report: prop.report,
+        };
+      });
+    }
+
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before adopting procedural 3D prop: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const { expectedRevision, expectedCasVersion } = req;
+    if (expectedRevision === undefined || expectedCasVersion === undefined) {
+      throw new Error("Procedural 3D prop adoption requires expectedRevision and expectedCasVersion");
+    }
+    const outputPath = resolveSafeProcedural3DPropOutputPath(req.outputPath, req.preset);
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      const currentRev = latestProj.pointers.previewRev;
+      const currentCas = latestProj.pointers.casVersion;
+      if ((currentRev ?? 0) !== expectedRevision) {
+        throw new LedgerConflictError(
+          `Stale revision before procedural 3D prop adoption (expected rev=${req.expectedRevision}, current rev=${String(currentRev)})`,
+        );
+      }
+      if (currentCas !== expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Stale CAS version before procedural 3D prop adoption (expected cas=${req.expectedCasVersion}, current cas=${currentCas})`,
+        );
+      }
+
+      abortController.signal.throwIfAborted();
+      const prop = generateProceduralGlbBuffer(propParams);
+      const glbHash = sha256Hex(prop.glbBuffer);
+      const glbDataUrl = `data:model/gltf-binary;base64,${prop.glbBuffer.toString("base64")}`;
+
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const preservedSnap =
+        (sync && sync.previewRev !== null
+          ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+          : null) ?? makeInitialEmptySessionSnapshot();
+      const summary = `生成程序化 3D 模型 ${outputPath} (${prop.preset}, ${prop.report.triangleCount} tris)`;
+      let adoptedSlotPath: string | undefined;
+
+      const propSession: CodingSession = {
+        adapterKind: preservedSnap.adapterKind,
+        async run(runReq) {
+          const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+          abortController.signal.throwIfAborted();
+          const manifestPath = "src/assets.manifest.json";
+          let manifest: AssetsManifest | undefined;
+          try {
+            manifest = AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath)));
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+          const requestedSlot = manifest?.slots.find((slot) => slot.slotId === req.slotId && slot.kind === "model3d");
+          if (req.slotId !== undefined && !requestedSlot) {
+            throw new Error(`Slot "${req.slotId}" must identify an existing model3d slot in ${manifestPath}`);
+          }
+
+          abortController.signal.throwIfAborted();
+          await ops.writeBytes(outputPath, prop.glbBuffer, { maxFileBytes: 16 * 1024 * 1024 });
+          if (manifest) {
+            const matches = new Set(await findModel3dSlotsAtPath(ops, manifest.slots, outputPath));
+            if (requestedSlot) matches.add(requestedSlot);
+            if (matches.size > 0) {
+              // An atomic replacement via a case alias can keep the original name.
+              // The build and asset server use the tracked file's actual spelling.
+              const files = await listTrackedSourceFiles(runReq.workspaceDir, abortController.signal);
+              const foldedPath = outputPath.toLowerCase();
+              const adoptedPath = files.includes(outputPath)
+                ? outputPath
+                : files.find((file) => file.toLowerCase() === foldedPath);
+              if (!adoptedPath) throw new Error(`Written 3D model "${outputPath}" is missing from tracked source`);
+              const engineId = ctx.project.engineId;
+              if ((engineId === "phaser-2d" || engineId === "three-3d") && !adoptedPath.startsWith("assets/")) {
+                throw new Error(`Model slot path "${adoptedPath}" must be under the engine's served assets/ directory`);
+              }
+              const provenance = proceduralGlbProvenance(prop);
+              const slots = manifest.slots.map((slot) => matches.has(slot)
+                ? { ...slot, adoptedPath, adoptedHash: glbHash, provenance }
+                : slot);
+              await ops.writeText(manifestPath, `${JSON.stringify({ ...manifest, slots }, null, 2)}\n`);
+              adoptedSlotPath = adoptedPath;
+            }
+          }
+
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: summary,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: preservedSnap.provider,
+            modelId: preservedSnap.modelId,
+            snapshot: preservedSnap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return preservedSnap;
+        },
+        async restore() {},
+      };
+
+      const isInitialCreate = expectedRevision === 0;
+      const turnResult = await this.runOrchestratedTurn({
+        ctx,
+        kind: isInitialCreate ? "create" : "edit",
+        turnToken,
+        abortController,
+        sessionOverride: propSession,
+        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
+        verifyCandidateArtifact: (artifact) => {
+          if (adoptedSlotPath === undefined) return;
+          const candidateFile = artifact.manifest.files.find((file) => file.path === adoptedSlotPath);
+          if (candidateFile?.sha256Hex !== glbHash) {
+            throw new Error(`Model slot asset "${adoptedSlotPath}" must be present with the generated bytes in the built candidate artifact`);
+          }
+        },
+        maxAiRepairRounds: 0,
+        command: isInitialCreate
+          ? {
+              commandId: `studio-3d-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "create",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-3d-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision,
+              expectedCasVersion,
+              workerEpoch: latestProj.pointers.workerEpoch,
+              kind: "edit",
+              prompt: summary,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
+      });
+      return {
+        glbDataUrl,
+        preset: prop.preset,
+        primaryHex: prop.primaryHex,
+        accentHex: prop.accentHex,
+        scale: prop.scale,
+        seed: prop.seed,
+        bytes: prop.bytes,
+        report: prop.report,
+        outputPath: adoptedSlotPath ?? outputPath,
+        committed: turnResult.committed,
+        ...(turnResult.revision ? { revision: turnResult.revision } : {}),
+        ...(turnResult.workspaceSyncPending ? { workspaceSyncPending: true } : {}),
+        turnResult,
+        ...(turnResult.errorMessage ? { errorMessage: turnResult.errorMessage } : {}),
+      };
+    });
+  }
+
   private async readAssetGenerationReferences(
     ctx: OpenProjectSession,
     sourceReference: AssetGenerationInput["sourceReference"],
@@ -4130,6 +4383,7 @@ export class StudioHost {
     onSqlCommitted?: () => void;
     sessionOverride?: CodingSession;
     verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
+    verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
     authorizedRuleChangeIds?: readonly string[];
     allowCustomInstructionsChange?: boolean;
     allowArtDirectionChange?: boolean;
@@ -4221,6 +4475,7 @@ export class StudioHost {
         {
           signal: abortController.signal,
           ...(params.verifyActiveWorkspace ? { verifyActiveWorkspace: params.verifyActiveWorkspace } : {}),
+          ...(params.verifyCandidateArtifact ? { verifyCandidateArtifact: params.verifyCandidateArtifact } : {}),
           ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
           ...(params.authorizedRuleChangeIds
             ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }
@@ -4371,6 +4626,22 @@ function resolveSafeProceduralAudioOutputPath(
     return assertTrackedSourcePath(withExt);
   }
   return assertTrackedSourcePath(`assets/audio/sfx-${preset}.wav`);
+}
+
+function resolveSafeProcedural3DPropOutputPath(
+  requestedPath: string | undefined,
+  preset: Prop3DPresetId,
+): string {
+  if (requestedPath && requestedPath.trim()) {
+    const cleaned = requestedPath.trim();
+    const ext = path.posix.extname(cleaned).toLowerCase();
+    if (ext && ext !== ".glb") {
+      throw new Error(`3D prop outputPath must end with .glb (got "${cleaned}")`);
+    }
+    const withExt = ext === ".glb" ? cleaned : `${cleaned}.glb`;
+    return assertTrackedSourcePath(withExt);
+  }
+  return assertTrackedSourcePath(`assets/models/prop-${preset}.glb`);
 }
 
 function estimateTokensFromText(text: string): number {
