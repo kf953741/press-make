@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -24,6 +24,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { listTrackedSourceFiles, sha256FileStreaming } from "@pressmake/protocol/node";
+import { stageCodingSkills } from "../coding-skills.js";
 import {
   buildCodexDynamicToolSpecs,
   executeUnifiedHostTool,
@@ -47,7 +48,6 @@ const IDLE_TIMEOUT_MS = 180_000;
 /** Hard safety ceiling for a single Codex turn (30 minutes; idle watchdog & user cancel remain active). */
 const MAX_TURN_TIMEOUT_MS = 1_800_000;
 const MAX_INLINE_IMAGES_PER_TURN = 4;
-const SKIP_SYNC_NAMES = new Set([".pressmake", ".git", "node_modules"]);
 
 interface CodexTranscriptEntry {
   role: "user" | "assistant";
@@ -78,7 +78,6 @@ export interface CodexCodingSessionOptions {
   /** Project identity key for warm server pool isolation. */
   projectKey?: string;
   engineId?: string;
-  skillPaths?: string[];
   initialSnapshot?: SessionSnapshot;
   /** Controlled non-/tmp base directory for fallback isolated Codex candidate sandboxes. */
   sandboxBaseDir?: string;
@@ -89,27 +88,6 @@ export interface CodexCodingSessionOptions {
   env?: Record<string, string>;
   /** Internal test hook to run a fake JSON-RPC server process. */
   spawnSpec?: CodexSpawnSpec;
-}
-
-async function copyDirectoryWithoutSymlinks(
-  srcDir: string,
-  dstDir: string,
-  skipNames: ReadonlySet<string> = SKIP_SYNC_NAMES,
-): Promise<void> {
-  await mkdir(dstDir, { recursive: true });
-  const entries = await readdir(srcDir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (skipNames.has(entry.name.toLowerCase())) continue;
-    const src = path.join(srcDir, entry.name);
-    const dst = path.join(dstDir, entry.name);
-    const st = await lstat(src);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) {
-      await copyDirectoryWithoutSymlinks(src, dst, skipNames);
-    } else if (st.isFile()) {
-      await cp(src, dst);
-    }
-  }
 }
 
 async function syncIsolatedWorkspaceBack(
@@ -204,43 +182,6 @@ async function canEditCandidateDirectlyInPlace(workspaceDir: string, projectDir?
     }
   }
   return true;
-}
-
-async function stageSkillsOutsideWorkspace(
-  skillPaths: readonly string[],
-): Promise<{ root: string; cleanup: () => Promise<void> } | null> {
-  if (skillPaths.length === 0) return null;
-  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-codex-skills-"));
-  let copied = 0;
-  try {
-    for (let i = 0; i < skillPaths.length; i++) {
-      const p = skillPaths[i]!;
-      const st = await lstat(p).catch(() => null);
-      if (!st || st.isSymbolicLink()) continue;
-      if (st.isDirectory()) {
-        await copyDirectoryWithoutSymlinks(p, path.join(root, `skills-${i}`));
-        copied++;
-      } else if (st.isFile()) {
-        const dest = path.join(root, `skill-${i}`, path.basename(p));
-        await mkdir(path.dirname(dest), { recursive: true });
-        await cp(p, dest);
-        copied++;
-      }
-    }
-    if (copied === 0) {
-      await rm(root, { recursive: true, force: true }).catch(() => {});
-      return null;
-    }
-    return {
-      root,
-      cleanup: async () => {
-        await rm(root, { recursive: true, force: true }).catch(() => {});
-      },
-    };
-  } catch (err) {
-    await rm(root, { recursive: true, force: true }).catch(() => {});
-    throw err;
-  }
 }
 
 function parseStageImageDataUrl(dataUrl?: string): string | null {
@@ -589,7 +530,7 @@ export class CodexCodingSession implements CodingSession {
       request.signal?.addEventListener("abort", onAbort, { once: true });
     }
 
-    let stagedSkills: { root: string; cleanup: () => Promise<void> } | null = null;
+    let stagedSkills: Awaited<ReturnType<typeof stageCodingSkills>> = null;
     let attemptSandboxRoot: string | null = null;
     let ownedPrivateTmpDir: string | null = null;
     let poolLease: CodexPoolLease | null = null;
@@ -672,6 +613,7 @@ export class CodexCodingSession implements CodingSession {
         ...(this.options.engineId ? { engineId: this.options.engineId } : {}),
         ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
         ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
+        ...(request.baselineArtDirection !== undefined ? { baselineArtDirection: request.baselineArtDirection } : {}),
         userPrompt: request.userPrompt,
         signal: attemptAbort.signal,
         callbacks: {
@@ -702,7 +644,7 @@ export class CodexCodingSession implements CodingSession {
         },
       };
 
-      stagedSkills = await stageSkillsOutsideWorkspace(this.options.skillPaths ?? []);
+      stagedSkills = await stageCodingSkills(request.skills ?? []);
       attemptAbort.signal.throwIfAborted();
 
       let streamedText = "";
@@ -1119,8 +1061,8 @@ export class CodexCodingSession implements CodingSession {
         config[`mcp_servers.${name}.enabled`] = allowedMcpSet.has(name) && !isSelfRecursiveMcpName(name);
       }
 
-      if (stagedSkills) {
-        await server.request("skills/extraRoots/set", { extraRoots: [stagedSkills.root] }, 10_000);
+      if (request.skills) {
+        await server.request("skills/extraRoots/set", { extraRoots: stagedSkills ? [stagedSkills.root] : [] }, 10_000);
         await server.request("skills/list", { cwds: [realIsolatedWs], forceReload: true }, 10_000);
       }
 

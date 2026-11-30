@@ -71,6 +71,10 @@ export const IPC_CHANNELS = {
   synthesizeProceduralAudio: "pressmake:synthesizeProceduralAudio",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
   updateLockedRules: "pressmake:updateLockedRules",
+  updateArtDirection: "pressmake:updateArtDirection",
+  listProjectSkills: "pressmake:listProjectSkills",
+  saveProjectSkill: "pressmake:saveProjectSkill",
+  deleteProjectSkill: "pressmake:deleteProjectSkill",
   cancelActiveTurn: "pressmake:cancelActiveTurn",
   getRevisionEvidence: "pressmake:getRevisionEvidence",
   getRevisionSummary: "pressmake:getRevisionSummary",
@@ -305,6 +309,10 @@ export interface MainToWorkerRpcRequest {
     | "synthesizeProceduralAudio"
     | "adoptInlineGeneratedImage"
     | "updateLockedRules"
+    | "updateArtDirection"
+    | "listProjectSkills"
+    | "saveProjectSkill"
+    | "deleteProjectSkill"
     | "cancelActiveTurn"
     | "getRevisionEvidence"
     | "getRevisionSummary"
@@ -458,7 +466,6 @@ export interface WorkerToMainAgentRun {
   params: {
     project: ProjectMeta;
     workspaceDir?: string;
-    skillPaths: string[];
     initialSnapshot?: SessionSnapshot;
     request: Omit<CodingRunRequest, "signal">;
   };

@@ -114,6 +114,8 @@ export async function generateCandidateAsset(params: {
   ledger: LocalLedger;
   store: LocalCasStore;
   signal?: AbortSignal;
+  /** Legacy jobs whose original input was not persisted may only be polled or fetched. */
+  recoverOnlyFingerprint?: string;
 }): Promise<AssetCandidate> {
   const req = ImageGenerationRequestSchema.parse(params.request);
 
@@ -134,7 +136,7 @@ export async function generateCandidateAsset(params: {
     });
   }
 
-  const requestFingerprint = computeCanonicalFingerprint({
+  const requestFingerprint = params.recoverOnlyFingerprint ?? computeCanonicalFingerprint({
     projectId: params.projectId,
     provider: params.provider.id,
     model: params.modelName,
@@ -154,7 +156,8 @@ export async function generateCandidateAsset(params: {
     requestFingerprint,
     provider: params.provider.id,
     model: params.modelName,
-    allowResubmit: params.provider.guaranteesIdempotencyKeyDedup,
+    allowResubmit: params.recoverOnlyFingerprint === undefined && params.provider.guaranteesIdempotencyKeyDedup,
+    recoverOnly: params.recoverOnlyFingerprint !== undefined,
   });
 
   if (claimed.action === "reuse_ready" || claimed.action === "in_progress") {
@@ -292,8 +295,8 @@ export async function generateCandidateAsset(params: {
     }
 
     // polled.status === "failed": ONLY re-submit if provider explicitly confirmed NOT executed or guarantees dedup!
-    const safeToRetry =
-      polled.confirmedNotExecuted === true || params.provider.guaranteesIdempotencyKeyDedup;
+    const safeToRetry = params.recoverOnlyFingerprint === undefined &&
+      (polled.confirmedNotExecuted === true || params.provider.guaranteesIdempotencyKeyDedup);
     const markedFailed = params.ledger.updateAssetCandidateVersioned(
       claimed.candidate.candidateId,
       claimed.candidate.version,

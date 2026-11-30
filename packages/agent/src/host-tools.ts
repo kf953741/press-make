@@ -3,12 +3,15 @@ import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { inspectGlbInWorkspace, type RestrictedWorkspaceOps } from "@pressmake/core";
 import {
+  DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   GameConfigSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
+  enrichImagePrompt,
+  type ArtDirection,
   type ExecutionPlanProposal,
   type TtsGenerationResult,
   type TtsSpeakerSpec,
@@ -97,6 +100,7 @@ export interface UnifiedHostToolContext {
   engineId?: string;
   baseSourceRev?: string;
   baseRevision?: number;
+  baselineArtDirection?: ArtDirection | null;
   userPrompt?: string;
   signal?: AbortSignal;
   callbacks?: UnifiedHostToolCallbacks;
@@ -420,7 +424,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
       type: "function",
       name: "pressmake_generate_image",
       description:
-        "Generate a custom 2D game sprite, icon, tile, or background image directly into the candidate workspace via the configured image provider (args: prompt, outputPath, providerId?, modelId?, aspectRatio?, transparentBackground?, referencePaths?). When transparentBackground=true on PNG output, automatically applies alpha background removal.",
+        "Generate a 2D game sprite, icon, tile, or background via the configured image provider. The project's Art Style Bible applies by default. Set ignoreArtDirection=true to opt out. When transparentBackground=true on PNG output, applies alpha background removal.",
       inputSchema: {
         type: "object",
         properties: {
@@ -439,6 +443,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           },
           aspectRatio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] },
           transparentBackground: { type: "boolean" },
+          ignoreArtDirection: { type: "boolean", description: "Skip the project Art Style Bible for this image" },
           referencePaths: {
             type: "array",
             maxItems: 6,
@@ -721,8 +726,20 @@ export async function executeUnifiedHostTool(
           ? rawArgs.modelId.trim()
           : undefined;
 
+      const ignoreArtDirection = rawArgs.ignoreArtDirection === true;
+      let artDirection = ignoreArtDirection ? null : ctx.baselineArtDirection;
+      if (artDirection === undefined) {
+        try {
+          const dcRaw = await ctx.ops.readText("design-constraints.json");
+          artDirection = DesignConstraintsSchema.parse(JSON.parse(dcRaw)).artDirection;
+        } catch {
+          // Standalone sessions may have no design-constraints.json.
+        }
+      }
+      const { prompt: effectivePrompt, appliedArtDirection } = enrichImagePrompt(prompt, artDirection);
+
       const generated = await ctx.callbacks.generateImage({
-        prompt,
+        prompt: effectivePrompt,
         ...(providerId ? { providerId } : {}),
         ...(modelId ? { modelId } : {}),
         ...(aspectRatio ? { aspectRatio } : {}),
@@ -754,6 +771,7 @@ export async function executeUnifiedHostTool(
         bytes: finalBuf.byteLength,
         provider: generated.provider,
         model: generated.model,
+        appliedArtDirection,
       };
       return {
         ok: true,
@@ -963,7 +981,9 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
       label: spec.name,
       description: spec.description,
       promptSnippet: spec.description,
-      parameters: Type.Record(Type.String(), Type.Any()),
+      parameters: spec.name === "pressmake_generate_image"
+        ? Type.Unsafe(spec.inputSchema)
+        : Type.Record(Type.String(), Type.Any()),
       async execute(_id, params) {
         const res = await executeUnifiedHostTool(ctx, spec.name, asRecord(params) ?? {});
         const content: Array<

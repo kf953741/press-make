@@ -1,4 +1,4 @@
-import type { AudioPresetId } from "@pressmake/protocol";
+import type { ArtDirection, AudioPresetId, ProjectSkillSummary } from "@pressmake/protocol";
 
 export interface SfxPresetDescriptor {
   id: AudioPresetId;
@@ -79,4 +79,190 @@ export function buildMcpSetupSnippets(params: {
     codexCliCommand,
     mcpJson,
   };
+}
+
+export interface SkillTriggerMatch {
+  start: number;
+  end: number;
+  query: string;
+}
+
+const SKILL_TRIGGER_BOUNDARY = /[\s(（【「『,，、;；:：]/;
+
+/**
+ * Finds an active `$skill` mention token immediately preceding the caret in the composer.
+ * Returns null if `$` is embedded inside a word (e.g. `foo$bar`) or followed by invalid characters.
+ */
+export function findActiveSkillTrigger(text: string, cursorPos: number): SkillTriggerMatch | null {
+  if (cursorPos < 1 || cursorPos > text.length) return null;
+  const before = text.slice(0, cursorPos);
+  const dollarIdx = before.lastIndexOf("$");
+  if (dollarIdx < 0) return null;
+  if (dollarIdx > 0 && !SKILL_TRIGGER_BOUNDARY.test(before[dollarIdx - 1]!)) {
+    return null;
+  }
+  const query = before.slice(dollarIdx + 1);
+  const suffix = /^[a-z0-9-]*/i.exec(text.slice(cursorPos))![0];
+  const token = query + suffix;
+  if (token && (!/^[a-z0-9][a-z0-9-]{0,47}$/i.test(token) || /^\d+$/.test(token))) return null;
+  return { start: dollarIdx, end: cursorPos + suffix.length, query: query.toLowerCase() };
+}
+
+export function isComposerImeActive(ev: { isComposing?: boolean; keyCode?: number; imeComposingState: boolean }): boolean {
+  return Boolean(ev.imeComposingState || ev.isComposing || ev.keyCode === 229);
+}
+
+export function createSkillMentionBlurGate(isFocused: () => boolean, close: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cancel = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  return {
+    cancel,
+    schedule() {
+      cancel();
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!isFocused()) close();
+      }, 120);
+    },
+  };
+}
+
+export function filterSkillsForQuery(
+  skills: readonly ProjectSkillSummary[],
+  query: string,
+): ProjectSkillSummary[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...skills];
+  return skills
+    .filter(
+      (s) =>
+        s.slug.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q),
+    )
+    .sort((a, b) => {
+      const aPrefix = a.slug.toLowerCase().startsWith(q) ? 0 : 1;
+      const bPrefix = b.slug.toLowerCase().startsWith(q) ? 0 : 1;
+      return aPrefix - bPrefix || a.slug.localeCompare(b.slug);
+    });
+}
+
+export function applySkillCompletion(
+  text: string,
+  trigger: { start: number; end: number },
+  slug: string,
+): { nextText: string; nextCursor: number } {
+  const prefix = text.slice(0, trigger.start);
+  const suffix = text.slice(trigger.end);
+  const needsTrailingSpace = suffix.length === 0 || !/^\s/.test(suffix);
+  const insert = `$${slug}${needsTrailingSpace ? " " : ""}`;
+  return {
+    nextText: `${prefix}${insert}${suffix}`,
+    nextCursor: prefix.length + insert.length + (needsTrailingSpace ? 0 : 1),
+  };
+}
+
+export function parseHexPaletteInput(raw: string): { colors: string[]; invalid: string[]; excessCount: number } {
+  const tokens = raw
+    .split(/[\s,，;；]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const colors: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    const normalized = tok.startsWith("#") ? tok.toUpperCase() : `#${tok.toUpperCase()}`;
+    if (!/^#[0-9A-F]{6}$/.test(normalized)) {
+      invalid.push(tok);
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (colors.length < 8) colors.push(normalized);
+  }
+  return { colors, invalid, excessCount: seen.size - colors.length };
+}
+
+export interface ProjectSkillDraft {
+  projectSessionId: string;
+  loadedSlug: string | null;
+  slug: string;
+  name: string;
+  description: string;
+  body: string;
+  /** A null digest means the draft may only create a new project skill. */
+  expectedSha256Hex?: string | null;
+}
+
+export function skillDraftKey(projectSessionId: string, slug: string | null): string {
+  return `${projectSessionId}:${slug ?? ""}`;
+}
+
+export function resolveSkillDraft(
+  drafts: ReadonlyMap<string, ProjectSkillDraft>,
+  projectSessionId: string,
+  loadedSlug: string | null,
+  skill?: ProjectSkillSummary,
+): ProjectSkillDraft | null {
+  const cached = drafts.get(skillDraftKey(projectSessionId, loadedSlug));
+  if (cached) return cached;
+  if (loadedSlug === null) {
+    return { projectSessionId, loadedSlug, slug: "", name: "", description: "", body: "# 技能要点\n- ", expectedSha256Hex: null };
+  }
+  if (!skill || skill.slug !== loadedSlug) return null;
+  return {
+    projectSessionId,
+    loadedSlug,
+    slug: skill.slug,
+    name: skill.name,
+    description: skill.description,
+    body: skill.body ?? skill.bodyPreview ?? "",
+    ...(skill.editable && skill.sha256Hex ? { expectedSha256Hex: skill.sha256Hex } : {}),
+  };
+}
+
+export function canWriteSkillDraft(
+  draft: ProjectSkillDraft | null,
+  projectSessionId: string | undefined,
+  projectSwitching: boolean,
+): draft is ProjectSkillDraft {
+  return Boolean(draft && !projectSwitching && draft.projectSessionId === projectSessionId &&
+    draft.expectedSha256Hex !== undefined && (draft.loadedSlug === null || draft.slug === draft.loadedSlug));
+}
+
+export interface ArtBibleDraft {
+  projectSessionId: string;
+  revision: number | null;
+  casVersion: number;
+  artDirection: ArtDirection | null;
+  waitingForCasVersion?: number;
+}
+
+export function refreshArtBibleDraft(current: ArtBibleDraft | null, latest: ArtBibleDraft | null): ArtBibleDraft | null {
+  if (current && latest?.projectSessionId === current.projectSessionId) {
+    if (current.waitingForCasVersion !== undefined) {
+      if (latest.casVersion < current.waitingForCasVersion) return current;
+    } else if (latest.revision === current.revision && latest.casVersion === current.casVersion) {
+      return current;
+    }
+  }
+  return latest;
+}
+
+export function parseAvoidListInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,，\n;；]+/)) {
+    const clean = part.trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/, "");
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
 }

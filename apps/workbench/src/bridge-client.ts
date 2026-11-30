@@ -1,5 +1,6 @@
 import { isOnTuningStepGrid, type TuningParamSpec } from "@pressmake/protocol";
 import type { ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
+import { isComposerImeActive } from "./workshop-helpers.js";
 
 export type BridgeMode = "disconnected" | "connecting" | "connected" | "legacy";
 
@@ -50,8 +51,7 @@ export function shouldSubmitComposerKeydown(ev: {
   imeComposingState: boolean;
 }): boolean {
   if (ev.key !== "Enter" || ev.shiftKey) return false;
-  if (ev.imeComposingState || ev.isComposing || ev.keyCode === 229) return false;
-  return true;
+  return !isComposerImeActive(ev);
 }
 
 function parseTuningRecord(

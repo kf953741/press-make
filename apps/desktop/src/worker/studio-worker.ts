@@ -214,7 +214,7 @@ export function attachStudioHost(
 
   const host = new StudioHost({
     playtest: proxyPlaytest,
-    codingSessionFactory: ({ project, workspaceDir, skillPaths, initialSnapshot, turnToken }) => {
+    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
       const proxySession: CodingSession = {
@@ -264,7 +264,6 @@ export function attachStudioHost(
               params: {
                 project,
                 workspaceDir,
-                skillPaths,
                 initialSnapshot: currentSnapshot,
                 request: serializableReq,
               },
@@ -503,6 +502,23 @@ export function attachStudioHost(
         return host.updateLockedRules(
           req.params as Parameters<StudioHost["updateLockedRules"]>[0],
           { turnToken: req.id },
+        );
+      case "updateArtDirection":
+        return host.updateArtDirection(
+          req.params as Parameters<StudioHost["updateArtDirection"]>[0],
+          { turnToken: req.id },
+        );
+      case "listProjectSkills":
+        return host.listProjectSkills(
+          req.params as Parameters<StudioHost["listProjectSkills"]>[0],
+        );
+      case "saveProjectSkill":
+        return host.saveProjectSkill(
+          req.params as Parameters<StudioHost["saveProjectSkill"]>[0],
+        );
+      case "deleteProjectSkill":
+        return host.deleteProjectSkill(
+          req.params as Parameters<StudioHost["deleteProjectSkill"]>[0],
         );
       case "cancelActiveTurn":
         return host.cancelActiveTurn(

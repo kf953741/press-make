@@ -146,6 +146,15 @@
               </div>
             </div>
 
+            <!-- M10: $skill Autocomplete Popover (anchored above composer) -->
+            <div class="skill-mention-popover hidden" id="skill-mention-popover" role="listbox" aria-label="调用专业游戏技能 ($skill)">
+              <div class="skill-mention-head">
+                <span>调用游戏制作技能（↑↓ 选择 · Enter/Tab 插入）</span>
+                <button class="text-link" id="btn-mention-manage-skills" type="button">管理 / 新建</button>
+              </div>
+              <div class="skill-mention-list" id="skill-mention-list"></div>
+            </div>
+
             <div class="composer" id="composer-box">
               <div class="composer-selection-chip" id="composer-selection-chip">
                 <span id="composer-selection-label">已选对象</span>
@@ -168,6 +177,14 @@
                   <span class="composer-cost" id="composer-cost-label"></span>
                 </div>
                 <div class="composer-foot-right">
+                  <button
+                    class="quiet-btn composer-skills-btn"
+                    id="btn-composer-skills"
+                    type="button"
+                    title="浏览、调用 ($skill) 或创建项目专属游戏制作技能"
+                  >
+                    $技能
+                  </button>
                   <input
                     id="inp-composer-file"
                     type="file"
@@ -487,6 +504,79 @@
                 <span class="agent-muted">先连接一个支持图片生成的服务商</span>
                 <button class="outline-btn" id="btn-assets-open-image-providers" type="button">去设置连接服务商</button>
               </div>
+
+              <!-- M10: Project Art Style Bible (Injected into Coding Agent & Image Generation) -->
+              <section class="art-bible-card" id="assets-art-bible-section">
+                <div class="art-bible-head">
+                  <div class="panel-head-title-row">
+                    <h4>画风圣经（Art Style Bible）</h4>
+                    <span class="secret-badge" id="art-bible-status-badge">未设定</span>
+                  </div>
+                  <span class="agent-muted">自动同步注入到 AI 改游与全平台生图，防止 10 轮迭代后画风漂移</span>
+                </div>
+                <div class="art-preset-chips" id="art-bible-preset-chips" role="group" aria-label="画风预设"></div>
+                <label class="field-label">
+                  <span>画风视觉描述（Style Prompt）</span>
+                  <textarea
+                    id="art-bible-style-input"
+                    class="text-field"
+                    rows="2"
+                    maxlength="800"
+                    placeholder="例如：16-bit 像素复古，清晰深色描边，温暖夕阳色板，角色轮廓高对比易识别…"
+                  ></textarea>
+                </label>
+                <div class="art-bible-grid">
+                  <label class="field-label">
+                    <span>主色板（#RRGGBB，逗号或空格分隔，最多 8 色）</span>
+                    <div class="art-palette-input-row">
+                      <input
+                        id="art-bible-palette-input"
+                        class="text-field"
+                        type="text"
+                        placeholder="#1A1C2C, #38B764, #FFCD75, #EF7D57"
+                      />
+                      <div class="art-palette-swatches" id="art-bible-palette-swatches"></div>
+                    </div>
+                  </label>
+                  <label class="field-label">
+                    <span>光照与材质（Lighting）</span>
+                    <input
+                      id="art-bible-lighting-input"
+                      class="text-field"
+                      type="text"
+                      maxlength="240"
+                      placeholder="例如：柔和暖光 + 清晰轮廓背光"
+                    />
+                  </label>
+                  <label class="field-label">
+                    <span>镜头构图风格（Camera / Framing）</span>
+                    <input
+                      id="art-bible-camera-input"
+                      class="text-field"
+                      type="text"
+                      maxlength="240"
+                      placeholder="例如：俯视角 2D 整数像素缩放 / 等距 3D 低多边形"
+                    />
+                  </label>
+                  <label class="field-label">
+                    <span>禁忌元素（Avoid List，逗号分隔）</span>
+                    <input
+                      id="art-bible-avoid-input"
+                      class="text-field"
+                      type="text"
+                      placeholder="例如：写实照片, 模糊渐变, 水印, 画面内嵌文字"
+                    />
+                  </label>
+                </div>
+                <div class="art-bible-actions">
+                  <span class="agent-muted" id="art-bible-foot-hint">保存后将随版本快照持久化，并对所有生图与对话引擎自动生效</span>
+                  <div class="tts-btn-group">
+                    <button class="outline-btn" id="btn-art-bible-clear" type="button">清除画风</button>
+                    <button class="primary-btn" id="btn-art-bible-save" type="button">保存画风圣经</button>
+                  </div>
+                </div>
+              </section>
+
               <div class="slot-grid" id="asset-slot-grid"></div>
 
               <!-- Vendor-Agnostic AI Voiceover Studio -->
@@ -1531,6 +1621,56 @@
             <div style="display:flex;gap:8px;">
               <button class="outline-btn" id="btn-lan-close-keep" type="button">后台保持共享</button>
               <button class="primary-btn" id="btn-lan-stop" type="button">停止共享</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- M10: $skill Studio Modal (Inspect Built-in & Create/Edit Project Custom Skills) -->
+      <div class="modal-backdrop" id="skills-studio-modal" aria-hidden="true">
+        <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="skills-modal-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="skills-modal-title">$skill 游戏制作技能工坊</h3>
+              <p class="modal-sub">在输入框键入 <code>$技能名</code> 即可按需注入专业游戏策划/手感/美术规范，也支持创建项目专属自定义技能</p>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button class="primary-btn" id="btn-skill-new" type="button">+ 新建项目技能</button>
+              <button class="icon-btn" id="btn-close-skills-modal" type="button" title="关闭">×</button>
+            </div>
+          </div>
+          <div class="modal-body skills-studio-body">
+            <aside class="skills-list-pane" id="skills-studio-list"></aside>
+            <div class="skills-detail-pane">
+              <div class="skills-detail-head">
+                <span class="secret-badge" id="skill-editor-scope-badge">内置工坊技能</span>
+                <div style="display:flex;gap:6px;">
+                  <button class="outline-btn" id="btn-skill-insert-composer" type="button">插入到输入框</button>
+                  <button class="danger-btn hidden" id="btn-skill-delete" type="button">删除技能</button>
+                </div>
+              </div>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>技能短名（$slug，小写字母/数字/短横线）</span>
+                  <input id="inp-skill-slug" class="text-field" type="text" maxlength="48" placeholder="例如：boss-pattern-design" />
+                </label>
+                <label class="field-label">
+                  <span>显示名称</span>
+                  <input id="inp-skill-name" class="text-field" type="text" maxlength="80" placeholder="例如：Boss 阶段与弹幕设计" />
+                </label>
+              </div>
+              <label class="field-label">
+                <span>一句话简介（用于 $ 自动补全检索）</span>
+                <input id="inp-skill-desc" class="text-field" type="text" maxlength="400" placeholder="例如：定义 Boss 多阶段血条、预警红圈与无敌帧节奏…" />
+              </label>
+              <label class="field-label">
+                <span>技能规范正文（Markdown）</span>
+                <textarea id="inp-skill-body" class="text-field skill-body-textarea" rows="10" placeholder="# 技能要点&#10;- 在此编写需要 AI 在调用该技能时严格遵循的设计与代码规范…"></textarea>
+              </label>
+              <div class="skills-detail-foot">
+                <span class="agent-muted" id="skill-editor-hint">项目自定义技能保存在 .pressmake/skills/&lt;slug&gt;/SKILL.md，即时生效且不干扰版本回退</span>
+                <button class="primary-btn hidden" id="btn-skill-save" type="button">保存项目技能</button>
+              </div>
             </div>
           </div>
         </div>

@@ -1,6 +1,7 @@
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Type } from "typebox";
 import {
@@ -9,9 +10,12 @@ import {
   fauxText,
   fauxToolCall,
 } from "@earendil-works/pi-ai";
-import { defineTool, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { defineTool, loadSkills, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { listAvailableSkills } from "@pressmake/core";
 import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
 import { CodexCodingSession, IsolatedPressMakeResourceLoader, PiCodingSession } from "./index.js";
+import { stageCodingSkills } from "./coding-skills.js";
+import { createStage1WorkspaceTools } from "./tools.js";
 
 function makeCmd(commandId: string, expectedRevision: number, prompt: string): TurnCommand {
   const base = {
@@ -42,6 +46,37 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
 
   afterEach(async () => {
     await rm(workspaceDir, { recursive: true, force: true });
+  });
+
+  it("loads all ten built-in YAML skills and exposes only the staged catalog to Pi", async () => {
+    const studioSkillsDir = fileURLToPath(new URL("../skills/", import.meta.url));
+    const available = await listAvailableSkills({ studioSkillsDir });
+    const original = loadSkills({ cwd: workspaceDir, agentDir: workspaceDir,
+      includeDefaults: false, skillPaths: available.map((skill) => skill.filePath) });
+    expect(available).toHaveLength(10);
+    expect(original.skills).toHaveLength(10);
+    expect(original.diagnostics).toEqual([]);
+
+    const overridden = available.map((skill) => skill.slug === "platformer-3c"
+      ? { ...skill, body: "Only this validated platformer override is visible." } : skill);
+    const staged = (await stageCodingSkills(overridden))!;
+    try {
+      const rogue = path.join(staged.root, "extra.md");
+      await writeFile(rogue, "---\nname: not-in-catalog\ndescription: never read this\n---\nrogue instructions");
+      const loader = new IsolatedPressMakeResourceLoader("Turn prompt", staged.files);
+      await loader.reload();
+      expect(loader.getSkills().diagnostics).toEqual([]);
+      expect(loader.getSkills().skills.map((skill) => skill.name)).toEqual(available.map((skill) => skill.slug));
+      expect(loader.getAppendSystemPrompt()[0]).toContain("read_file");
+      expect(loader.getAppendSystemPrompt()[0]).not.toContain("not-in-catalog");
+      const opened = loader.getSkills().skills.find((skill) => skill.name === "platformer-3c")!;
+      const read = createStage1WorkspaceTools(workspaceDir, staged.files).find((tool) => tool.name === "read_file")!;
+      const result = await read.execute("read-skill", { path: opened.filePath }, undefined, undefined, {} as never);
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining("Only this validated platformer override") });
+      await expect(read.execute("read-rogue", { path: rogue }, undefined, undefined, {} as never)).rejects.toThrow();
+    } finally {
+      await staged.cleanup();
+    }
   });
 
   async function setupFauxPi(

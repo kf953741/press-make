@@ -16,6 +16,7 @@ import {
   LocalLedger,
   TurnOrchestrator,
   generateCandidateAsset,
+  listAvailableSkills,
 } from "@pressmake/core";
 import { PiCodingSession, buildSessionManagerFromSnapshot } from "@pressmake/agent";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
@@ -124,6 +125,7 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
   });
   runtime.registerNativeProvider(faux.provider);
   const model = faux.getModel();
+  const skills = await listAvailableSkills({ engineSkillsDir: engine.skillsDir() });
 
   const futureExpiry = "2099-01-01T00:00:00.000Z";
   const createdAt = new Date().toISOString();
@@ -144,7 +146,7 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
       modelId: "eval-model-1",
       model,
       modelRuntime: runtime,
-      skillPaths: [engine.skillsDir()],
+      skills,
     });
 
     faux.setResponses([
@@ -213,7 +215,7 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
     const childTurn2Script = `
       import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
       import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-      import { LocalCasStore, LocalLedger, TurnOrchestrator } from ${JSON.stringify(coreUrl)};
+      import { LocalCasStore, LocalLedger, TurnOrchestrator, listAvailableSkills } from ${JSON.stringify(coreUrl)};
       import { PiCodingSession } from ${JSON.stringify(agentUrl)};
       import { Phaser2DEngineAdapter } from ${JSON.stringify(phaserUrl)};
       import { PlaywrightPlaytestRunner } from ${JSON.stringify(playtestUrl)};
@@ -248,7 +250,7 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
         modelId: "eval-model-1",
         model: faux.getModel(),
         modelRuntime: runtime,
-        skillPaths: [engine.skillsDir()],
+        skills: await listAvailableSkills({ engineSkillsDir: engine.skillsDir() }),
         initialSnapshot: v1Snap,
       });
 
@@ -327,7 +329,7 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
       modelId: "eval-model-1",
       model,
       modelRuntime: runtime,
-      skillPaths: [engine.skillsDir()],
+      skills,
       initialSnapshot: v2Snap,
     });
     orch = new TurnOrchestrator({

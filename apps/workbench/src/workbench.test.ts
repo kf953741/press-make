@@ -18,7 +18,16 @@ import {
 } from "./code-editor.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
-import { SFX_STUDIO_PRESETS, buildMcpSetupSnippets } from "./workshop-helpers.js";
+import {
+  SFX_STUDIO_PRESETS,
+  applySkillCompletion,
+  buildMcpSetupSnippets,
+  filterSkillsForQuery,
+  findActiveSkillTrigger,
+  isComposerImeActive,
+  parseAvoidListInput,
+  parseHexPaletteInput,
+} from "./workshop-helpers.js";
 import {
   BUILTIN_PROVIDER_IDS,
   CUSTOM_SPEECH_VOICE_SENTINEL,
@@ -1368,5 +1377,44 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const combined = `First line\nSecond line\n${first}`;
     expect(applyStarterPrompt("First line\nSecond line\n", first, recipes)).toBe(combined);
     expect(applyStarterPrompt(combined, first, recipes)).toBe(combined);
+  });
+
+  it("M10: detects $skill composer triggers, filters skills, inserts completions, and parses Art Style Bible inputs", () => {
+    expect(findActiveSkillTrigger("用 $rog", 6)).toEqual({ start: 2, end: 6, query: "rog" });
+    expect(findActiveSkillTrigger("$", 1)).toEqual({ start: 0, end: 1, query: "" });
+    expect(findActiveSkillTrigger("价格 $50 美元", 6)).toBeNull();
+    expect(findActiveSkillTrigger("$12.00", 2)).toBeNull();
+    expect(findActiveSkillTrigger("foo$bar", 7)).toBeNull();
+    expect(findActiveSkillTrigger("结合（$pixel", 9)).toEqual({ start: 3, end: 9, query: "pixel" });
+
+    const sampleSkills = [
+      { slug: "visual-juice-vfx", name: "Visual Juice", description: "hitstop & shake", scope: "studio" as const, editable: false },
+      { slug: "roguelike-balance", name: "Roguelike Balance", description: "wave pacing", scope: "studio" as const, editable: false },
+      { slug: "boss-waves", name: "Boss Waves", description: "custom boss script", scope: "project" as const, editable: true },
+    ];
+    expect(filterSkillsForQuery(sampleSkills, "rog").map((s) => s.slug)).toEqual(["roguelike-balance"]);
+    expect(filterSkillsForQuery(sampleSkills, "hitstop").map((s) => s.slug)).toEqual(["visual-juice-vfx"]);
+
+    const completed = applySkillCompletion("请用 $rog 调平衡", { start: 3, end: 7 }, "roguelike-balance");
+    expect(completed.nextText).toBe("请用 $roguelike-balance 调平衡");
+    expect(completed.nextCursor).toBe(22);
+    expect(findActiveSkillTrigger("用 $roguelike 调平衡", 6)).toEqual({ start: 2, end: 12, query: "rog" });
+    expect(isComposerImeActive({ keyCode: 229, imeComposingState: false })).toBe(true);
+
+    const completedEnd = applySkillCompletion("用 $boss", { start: 2, end: 7 }, "boss-waves");
+    expect(completedEnd.nextText).toBe("用 $boss-waves ");
+
+    expect(parseHexPaletteInput("#1a1c2c, 38B764 #1A1C2C badhex")).toEqual({
+      colors: ["#1A1C2C", "#38B764"],
+      invalid: ["badhex"],
+      excessCount: 0,
+    });
+    expect(parseHexPaletteInput("111111 222222 333333 444444 555555 666666 777777 888888 typo 999999 #999999 AAAAAA ???"))
+      .toMatchObject({ invalid: ["typo", "???"], excessCount: 2 });
+    expect(parseAvoidListInput("watermark, 文字，Watermark; blurry\n")).toEqual([
+      "watermark",
+      "文字",
+      "blurry",
+    ]);
   });
 });

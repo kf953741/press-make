@@ -15,7 +15,10 @@ function textResult(text: string, details?: Record<string, unknown>) {
  * Zero unrestricted shell access; all paths pass through hardened case-folded,
  * symlink-free (`O_NOFOLLOW`), per-file-serialized `createRestrictedWorkspaceOps`.
  */
-export function createStage1WorkspaceTools(workspaceDir: string): ToolDefinition<any, any, any>[] {
+export function createStage1WorkspaceTools(
+  workspaceDir: string,
+  skillFiles?: ReadonlyMap<string, string>,
+): ToolDefinition<any, any, any>[] {
   const ops = createRestrictedWorkspaceOps(workspaceDir);
 
   const listFilesTool = defineTool({
@@ -35,13 +38,13 @@ export function createStage1WorkspaceTools(workspaceDir: string): ToolDefinition
   const readFileTool = defineTool({
     name: "read_file",
     label: "Read File",
-    description: "Read a UTF-8 text file inside the project workspace.",
-    promptSnippet: "Read a project text file by workspace-relative path.",
+    description: "Read a UTF-8 text file inside the project workspace or a listed skill file.",
+    promptSnippet: "Read a project text file by workspace-relative path or a listed skill by its exact path.",
     parameters: Type.Object({
-      path: Type.String({ description: "Workspace-relative POSIX file path" }),
+      path: Type.String({ description: "Workspace-relative POSIX file path or listed skill path" }),
     }),
     async execute(_id, params) {
-      const content = await ops.readText(params.path);
+      const content = skillFiles?.get(params.path) ?? await ops.readText(params.path);
       return textResult(content, { path: params.path, bytes: Buffer.byteLength(content, "utf8") });
     },
   });

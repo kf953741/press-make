@@ -165,6 +165,14 @@ export type AssetCandidateClaimResult =
   | { action: "poll_remote"; candidate: AssetCandidate }
   | { action: "submit"; candidate: AssetCandidate };
 
+export interface AssetGenerationInput {
+  effectivePrompt: string;
+  provider: string;
+  model: string;
+  /** The committed source containing the original slot reference, when requested. */
+  sourceReference?: { sourceRev: string; path: string };
+}
+
 /**
  * Single-file SQLite WAL ledger (`synchronous = FULL`) ensuring:
  * - Exclusive DB-enforced project write lease (`active_attempt_id`) spanning edit, commit & workspace sync
@@ -402,6 +410,7 @@ export class LocalLedger {
         logical_fingerprint TEXT NOT NULL,
         slot_id TEXT NOT NULL,
         reference_digest TEXT,
+        generation_input_json TEXT,
         candidate_id TEXT,
         provider TEXT,
         model TEXT,
@@ -426,6 +435,12 @@ export class LocalLedger {
     if (!cols.some((c) => c.name === "fetch_owner_pid")) {
       this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
     }
+    this.runTransaction(() => {
+      const opCols = this.db.prepare(`PRAGMA table_info(asset_generation_ops)`).all();
+      if (!opCols.some((column) => column.name === "generation_input_json")) {
+        this.db.exec(`ALTER TABLE asset_generation_ops ADD COLUMN generation_input_json TEXT`);
+      }
+    });
 
     // Upgrade pre-M2 databases so `cost_ledger` also enforces composite FK `(project_id, attempt_id)`!
     this.db.exec(
@@ -1967,6 +1982,7 @@ export class LocalLedger {
     logicalFingerprint: string;
     slotId: string;
     referenceDigest: string | null;
+    generationInput: AssetGenerationInput | null;
     candidateId: string | null;
     provider: string | null;
     model: string | null;
@@ -1990,6 +2006,9 @@ export class LocalLedger {
       logicalFingerprint: String(row.logical_fingerprint),
       slotId: String(row.slot_id),
       referenceDigest: row.reference_digest === null ? null : String(row.reference_digest),
+      generationInput: row.generation_input_json === null
+        ? null
+        : JSON.parse(String(row.generation_input_json)) as AssetGenerationInput,
       candidateId: row.candidate_id === null ? null : String(row.candidate_id),
       provider: row.provider === null ? null : String(row.provider),
       model: row.model === null ? null : String(row.model),
@@ -2009,6 +2028,7 @@ export class LocalLedger {
     logicalFingerprint: string;
     slotId: string;
     referenceDigest?: string | null;
+    generationInput?: AssetGenerationInput;
     candidateId?: string | null;
     provider?: string | null;
     model?: string | null;
@@ -2018,16 +2038,10 @@ export class LocalLedger {
   }): void {
     const now = new Date().toISOString();
     this.runTransaction(() => {
-      const existing = this.db
-        .prepare(
-          `SELECT logical_fingerprint FROM asset_generation_ops
-           WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
-        )
-        .get(params.projectId, params.providerAccountId, params.idempotencyKey) as
-        | { logical_fingerprint: string }
-        | undefined;
+      const existing = this.getAssetGenerationOp(params.projectId, params.providerAccountId, params.idempotencyKey);
+      const inputJson = params.generationInput ? JSON.stringify(params.generationInput) : null;
       if (existing) {
-        if (existing.logical_fingerprint !== params.logicalFingerprint) {
+        if (existing.logicalFingerprint !== params.logicalFingerprint) {
           throw new CommandPayloadMismatchError(
             `Asset generation idempotencyKey "${params.idempotencyKey}" already registered with different payload fingerprint`,
           );
@@ -2035,7 +2049,8 @@ export class LocalLedger {
         this.db
           .prepare(
             `UPDATE asset_generation_ops
-             SET reference_digest = COALESCE(?, reference_digest),
+             SET reference_digest = ?,
+                 generation_input_json = COALESCE(generation_input_json, ?),
                  candidate_id = COALESCE(?, candidate_id),
                  provider = COALESCE(?, provider),
                  model = COALESCE(?, model),
@@ -2046,7 +2061,8 @@ export class LocalLedger {
              WHERE project_id = ? AND provider_account_id = ? AND idempotency_key = ?`,
           )
           .run(
-            params.referenceDigest ?? null,
+            existing.generationInput || !params.generationInput ? existing.referenceDigest : params.referenceDigest ?? null,
+            inputJson,
             params.candidateId ?? null,
             params.provider ?? null,
             params.model ?? null,
@@ -2063,9 +2079,9 @@ export class LocalLedger {
           .prepare(
             `INSERT INTO asset_generation_ops (
                project_id, provider_account_id, idempotency_key, logical_fingerprint,
-               slot_id, reference_digest, candidate_id, provider, model, cost_usd,
+               slot_id, reference_digest, generation_input_json, candidate_id, provider, model, cost_usd,
                cost_recorded, completed_result_json, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             params.projectId,
@@ -2074,6 +2090,7 @@ export class LocalLedger {
             params.logicalFingerprint,
             params.slotId,
             params.referenceDigest ?? null,
+            inputJson,
             params.candidateId ?? null,
             params.provider ?? null,
             params.model ?? null,
@@ -2326,6 +2343,7 @@ export class LocalLedger {
     provider: string;
     model: string;
     allowResubmit: boolean;
+    recoverOnly?: boolean;
   }): AssetCandidateClaimResult {
     return this.runTransaction(() => {
       const existing = this.getAssetCandidateByKey(
@@ -2336,6 +2354,7 @@ export class LocalLedger {
       const now = new Date().toISOString();
 
       if (!existing) {
+        if (params.recoverOnly) throw new LedgerConflictError(`Missing candidate to recover: ${params.idempotencyKey}`);
         const created: AssetCandidate = AssetCandidateSchema.parse({
           candidateId: randomUUID(),
           projectId: params.projectId,
@@ -2454,6 +2473,7 @@ export class LocalLedger {
       if (existing.remoteStatus === "failed" && !params.allowResubmit) {
         return { action: "poll_remote", candidate: existing };
       }
+      if (params.recoverOnly) return { action: "in_progress", candidate: existing };
 
       const nextVersion = existing.version + 1;
       const res = this.db

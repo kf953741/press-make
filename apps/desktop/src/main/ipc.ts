@@ -15,6 +15,7 @@ import {
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   CreateProjectRequestSchema,
+  DeleteProjectSkillRequestSchema,
   DeleteProviderSecretRequestSchema,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
@@ -27,6 +28,7 @@ import {
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
+  ListProjectSkillsRequestSchema,
   ListWorkspaceFilesRequestSchema,
   OpenProjectRequestSchema,
   ProcessWorkspaceImageRequestSchema,
@@ -36,6 +38,7 @@ import {
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
   STUDIO_ENGINE_CATALOG,
+  SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
   StartLanPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
@@ -44,6 +47,7 @@ import {
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   SynthesizeProceduralAudioRequestSchema,
+  UpdateArtDirectionRequestSchema,
   UpdateLockedRulesRequestSchema,
   defaultSkeletonForEngine,
   inferEngineIdForSkeleton,
@@ -721,6 +725,30 @@ export function registerDesktopIpc(params: {
     const req = UpdateLockedRulesRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("updateLockedRules", { ...req, projectSessionId }, 120_000);
+  });
+
+  handle(IPC_CHANNELS.updateArtDirection, (_ev, rawReq) => {
+    const req = UpdateArtDirectionRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("updateArtDirection", { ...req, projectSessionId }, 120_000);
+  });
+
+  handle(IPC_CHANNELS.listProjectSkills, (_ev, rawReq) => {
+    const req = ListProjectSkillsRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("listProjectSkills", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.saveProjectSkill, (_ev, rawReq) => {
+    const req = SaveProjectSkillRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("saveProjectSkill", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.deleteProjectSkill, (_ev, rawReq) => {
+    const req = DeleteProjectSkillRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("deleteProjectSkill", { ...req, projectSessionId }, 30_000);
   });
 
   handle(IPC_CHANNELS.cancelActiveTurn, (_ev, rawReq) => {

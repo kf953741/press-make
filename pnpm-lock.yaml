@@ -193,6 +193,9 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../protocol
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
 
   packages/engines/godot-4:
     dependencies:

@@ -245,7 +245,6 @@ it("redacts desktop assistant deltas across interleaved tool events", async () =
         servingProfile: "standard-static",
         createdAt: timestamp,
       },
-      skillPaths: [],
       request: {
         attemptId,
         command: {
@@ -623,7 +622,6 @@ it("isolates saved project permissions, preserves a Codex repair session and red
         skeletonId: "sunlit-cove", servingProfile: "standard-static", createdAt: ts,
       },
       workspaceDir: path.join(root, id),
-      skillPaths: [],
       turnToken: token,
       request: {
         attemptId, workspaceDir: root, userPrompt: "creator prompt", systemPrompt: "Studio",

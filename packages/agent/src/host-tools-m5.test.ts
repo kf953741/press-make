@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
-import { RuntimeEventSchema, type RuntimeEvent, type TurnCommand } from "@pressmake/protocol";
+import { ArtDirectionSchema, RuntimeEventSchema, type RuntimeEvent, type TurnCommand } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CodexCodingSession,
@@ -181,6 +181,94 @@ describe("M5 unified media host tools, userAttachments forwarding & enriched tim
     });
     const writtenWav = await readFile(path.join(workspaceDir, "assets/audio/victory.wav"));
     expect(writtenWav.equals(wavBuf)).toBe(true);
+
+    // M10: pressmake_generate_image automatically injects project Art Style Bible from design-constraints.json
+    await writeFile(
+      path.join(workspaceDir, "design-constraints.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          gameTitle: "Art Bible Test",
+          engineId: "phaser-2d",
+          coreFantasy: "Neon arena",
+          coreLoop: "Shoot and dodge",
+          keyChoices: ["Speed vs power"],
+          lockedRules: [],
+          visualDirection: {
+            palette: ["#0B1026", "#22D3EE"],
+            camera: "top-down",
+            readabilityHierarchy: ["hero"],
+            uiSafeZones: "top",
+            referenceAssetHashes: [],
+          },
+          audioDirection: { mood: "synth", eventCues: [] },
+          artDirection: {
+            presetId: "neon-cyber",
+            stylePrompt: "sleek cyberpunk neon arcade",
+            paletteHex: ["#0B1026", "#22D3EE", "#F43F5E"],
+            lighting: "emissive neon rim glow",
+            cameraStyle: "top-down 2D",
+            avoidList: ["watermark"],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    let capturedPrompt = "";
+    const styledRes = await executeUnifiedHostTool(
+      {
+        ...baseCtx,
+        mode: "execute",
+        callbacks: {
+          ...baseCtx.callbacks,
+          generateImage: async (req) => {
+            capturedPrompt = req.prompt;
+            return {
+              bytesBase64: writtenPng.toString("base64"),
+              mediaType: "image/png",
+              provider: "google",
+              model: "gemini-2.5-flash-image",
+            };
+          },
+        },
+      },
+      "pressmake_generate_image",
+      {
+        prompt: "boss turret sprite",
+        outputPath: "assets/sprites/turret.png",
+      },
+    );
+    expect(styledRes.ok).toBe(true);
+    expect(styledRes.details).toMatchObject({ appliedArtDirection: true });
+    expect(capturedPrompt).toContain("boss turret sprite");
+    expect(capturedPrompt).toContain("[Project Art Style Bible]");
+    expect(capturedPrompt).toContain("emissive neon rim glow");
+    expect(capturedPrompt).toContain("#22D3EE");
+
+    const sealedContext = {
+      ...baseCtx,
+      mode: "execute" as const,
+      baselineArtDirection: ArtDirectionSchema.parse({ stylePrompt: "sealed papercut style" }),
+    };
+    const spec = buildCodexDynamicToolSpecs(sealedContext).find((tool) => tool.name === "pressmake_generate_image")!;
+    expect(spec.inputSchema).toMatchObject({ properties: { ignoreArtDirection: { type: "boolean" } } });
+    expect(spec.description).toContain("ignoreArtDirection=true");
+    expect(createUnifiedPiHostTools(sealedContext).find((tool) => tool.name === spec.name)?.parameters)
+      .toMatchObject({ properties: { ignoreArtDirection: { type: "boolean" } } });
+    const args = { prompt: "single icon", outputPath: "assets/sprites/sealed.png" };
+    const sealed = await executeUnifiedHostTool(sealedContext, spec.name, args);
+    expect(sealed.details).toMatchObject({ appliedArtDirection: true });
+    expect(generateImage).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: "single icon\n\n[Project Art Style Bible] Art style: sealed papercut style.",
+    }));
+    const absent = await executeUnifiedHostTool({ ...sealedContext, baselineArtDirection: null }, spec.name, args);
+    expect(absent.details).toMatchObject({ appliedArtDirection: false });
+    expect(generateImage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "single icon" }));
+    const optOut = await executeUnifiedHostTool(sealedContext, spec.name, { ...args, ignoreArtDirection: true });
+    expect(optOut.details).toMatchObject({ appliedArtDirection: false });
+    expect(generateImage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "single icon" }));
   });
 
   it("forwards userAttachments into PiCodingSession and emits thinkingSnippet & tool_finished summary", async () => {

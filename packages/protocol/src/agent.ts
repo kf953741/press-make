@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
+import type { ArtDirection, CodingSkill } from "./creative.js";
 import type { TurnCommand } from "./turn.js";
 
 /**
@@ -1259,6 +1260,9 @@ export interface CodingRunRequest {
   baseRevision?: number;
   nextRevision?: number;
   baseSourceRev?: string;
+  /** Null records a sealed baseline with no Art Style Bible. Omission allows workspace fallback. */
+  baselineArtDirection?: ArtDirection | null;
+  skills?: readonly CodingSkill[];
   /** Creator answers supplied when resuming after a short Plan Mode questionnaire. */
   questionnaireAnswers?: Record<string, string | string[]>;
   questionnaireQuestions?: Record<string, string>;

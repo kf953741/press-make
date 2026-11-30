@@ -8,3 +8,4 @@ export * from "./glb.js";
 export * from "./orchestrator.js";
 export * from "./chat-history.js";
 export * from "./media-workshop.js";
+export * from "./skills.js";

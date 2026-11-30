@@ -15,6 +15,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@pressmake/protocol": "workspace:*"
+    "@pressmake/protocol": "workspace:*",
+    "yaml": "^2.9.0"
   }
 }

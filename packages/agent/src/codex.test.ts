@@ -1120,7 +1120,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       m33ServerScript,
       `
 import readline from "node:readline";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const pngB64 = process.env.FAKE_CODEX_PNG_B64 || "";
@@ -1157,6 +1157,9 @@ const inspected = () => ({
   forkParams: lastForkParams,
   skillsList: lastSkillsList,
   extraRoots: lastExtraRootsParams?.extraRoots || [],
+  stagedSkillFiles: (lastExtraRootsParams?.extraRoots || []).flatMap((root) => readdirSync(root).sort().map((slug) => ({
+    slug, entries: readdirSync(path.join(root, slug)), content: readFileSync(path.join(root, slug, "SKILL.md"), "utf8"),
+  }))),
   filesystem: lastConfig?.permissions?.[lastPermissions]?.filesystem,
   networkEnabled: lastConfig?.permissions?.[lastPermissions]?.network?.enabled,
   blenderEnabled: lastConfig?.["mcp_servers.blender_mcp.enabled"],
@@ -1428,11 +1431,7 @@ rl.on("line", (line) => {
       };
       const cand1 = await candidate("candidate-1");
       const cand2 = await candidate("candidate-2");
-      const skillsDir = path.join(nonTmpBase, "skills");
       await mkdir(path.join(projectDir, ".pressmake"), { recursive: true });
-      await mkdir(path.join(skillsDir, "game-studio"), { recursive: true });
-      const skill = path.join(skillsDir, "game-studio", "SKILL.md");
-      await writeFile(skill, "---\nname: game-studio\ndescription: Test skill\n---\nUse the fixture.\n", "utf8");
       const playtestCandidate = vi.fn(async () => ({
         ok: true,
         promotable: true,
@@ -1453,7 +1452,6 @@ rl.on("line", (line) => {
         projectKey: "proj-m33",
         projectDir: dir,
         sandboxBaseDir: path.join(nonTmpBase, "codex"),
-        skillPaths: [skill],
         webSearchMode: "live",
         shellNetworkMode: "project-allowed",
         allowedMcpServers: ["blender_mcp", "pressmake", "pressmake_studio"],
@@ -1485,6 +1483,10 @@ rl.on("line", (line) => {
         ...cand1,
         systemPrompt: "Studio",
         userPrompt: "Add dash polish",
+        skills: [
+          { slug: "game-studio", description: "Test skill", body: "Use the project override.", disableModelInvocation: false },
+          { slug: "engine-skill", description: "Engine skill", body: "Use the engine skill.", disableModelInvocation: false },
+        ],
       });
       expect(r1.settled, r1.errorMessage).toBe(true);
       expect(r1.cachedInputTokens).toBe(340);
@@ -1495,6 +1497,11 @@ rl.on("line", (line) => {
       expect(m1.method).toBe("thread/start");
       expect(m1.extraRoots).toHaveLength(1);
       expect(m1.skillsList).toEqual({ cwds: [cand1.workspaceDir], forceReload: true });
+      expect(m1.stagedSkillFiles).toEqual([
+        { slug: "engine-skill", entries: ["SKILL.md"], content: expect.stringContaining("Use the engine skill.") },
+        { slug: "game-studio", entries: ["SKILL.md"], content: expect.stringContaining("Use the project override.") },
+      ]);
+      await expect(lstat(m1.extraRoots[0])).rejects.toMatchObject({ code: "ENOENT" });
       expect(m1.blenderEnabled).toBe(true);
       expect(m1.pressmakeEnabled).toBe(false);
       expect(m1.studioEnabled).toBe(false);
@@ -1530,11 +1537,14 @@ rl.on("line", (line) => {
         ...cand2,
         systemPrompt: "Studio",
         userPrompt: "Second turn on warm pool",
+        skills: [],
       };
       const r2 = await s2.run(run2);
       expect(r2.settled, r2.errorMessage).toBe(true);
       const m2 = meta(r2);
       expect(m2.pid).toBe(m1.pid);
+      expect(m2.extraRoots).toEqual([]);
+      expect(m2.stagedSkillFiles).toEqual([]);
       expect(m2.cwd).toBe(m1.cwd);
       expect(m2.tmpdir).toBe(m1.tmpdir);
       expect(m2.tempExists).toBe(true);

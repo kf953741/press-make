@@ -45,6 +45,10 @@ const api = {
   adoptInlineGeneratedImage: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.adoptInlineGeneratedImage, req),
   updateLockedRules: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateLockedRules, req),
+  updateArtDirection: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateArtDirection, req),
+  listProjectSkills: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.listProjectSkills, req),
+  saveProjectSkill: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveProjectSkill, req),
+  deleteProjectSkill: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProjectSkill, req),
   cancelActiveTurn: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.cancelActiveTurn, req),
   getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),

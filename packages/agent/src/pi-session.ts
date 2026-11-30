@@ -5,7 +5,8 @@ import {
   SettingsManager,
   createAgentSession,
   createExtensionRuntime,
-  loadSkillsFromDir,
+  formatSkillsForPrompt,
+  loadSkills,
   type AgentSession,
   type AgentSessionEvent,
   type FileEntry,
@@ -24,6 +25,7 @@ import {
   type ByokApiProtocol,
   type ByokPresetId,
   type ByokThinkingLevel,
+  type CodingSkill,
   type CodingRunRequest,
   type CodingRunResult,
   type CodingSession,
@@ -33,6 +35,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime, type ByokModelCapabilitiesMetadata } from "./byok-presets.js";
+import { stageCodingSkills } from "./coding-skills.js";
 import { createUnifiedPiHostTools, READ_ONLY_TOOLS, type UnifiedHostToolCallbacks } from "./host-tools.js";
 import { downscalePngDataUrlForAi } from "./media-tools.js";
 import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
@@ -74,7 +77,7 @@ export interface PiCodingSessionOptions {
   apiKey?: string;
   model?: Model<Api>;
   modelRuntime?: ModelRuntime;
-  skillPaths?: string[];
+  skills?: readonly CodingSkill[];
   extraTools?: ToolDefinition<any, any, any>[];
   engineId?: string;
   hostToolCallbacks?: UnifiedHostToolCallbacks;
@@ -94,7 +97,7 @@ interface ActiveAttemptState {
 /**
  * Strictly isolated Pi `ResourceLoader` with ZERO filesystem auto-discovery:
  * - Never scans `~/.pi`, ancestor directories, `AGENTS.md`, `SYSTEM.md`, or `APPEND_SYSTEM.md`
- * - Returns ONLY the app-supplied literal `systemPrompt` and explicit whitelisted `skillPaths`
+ * - Uses the app's literal system prompt and the validated skill files staged for this turn
  * - Disables all extensions, MCP, themes, prompt templates, and external context files
  */
 export class IsolatedPressMakeResourceLoader implements ResourceLoader {
@@ -108,7 +111,7 @@ export class IsolatedPressMakeResourceLoader implements ResourceLoader {
 
   constructor(
     private readonly systemPrompt: string,
-    private readonly explicitSkillDirs: readonly string[] = [],
+    private readonly explicitSkillFiles: ReadonlyMap<string, string> = new Map(),
   ) {}
 
   getExtensions(): LoadExtensionsResult {
@@ -140,7 +143,8 @@ export class IsolatedPressMakeResourceLoader implements ResourceLoader {
   }
 
   getAppendSystemPrompt(): string[] {
-    return [];
+    const catalog = formatSkillsForPrompt(this.loadedSkills, "indirect").trim();
+    return catalog ? [`Use read_file with the exact listed path to read a skill.\n\n${catalog}`] : [];
   }
 
   getAppendSystemPromptSources(): Array<{ path: string }> {
@@ -152,15 +156,10 @@ export class IsolatedPressMakeResourceLoader implements ResourceLoader {
   }
 
   async reload(): Promise<void> {
-    const skills: Skill[] = [];
-    const diagnostics: ResourceDiagnostic[] = [];
-    for (const dir of this.explicitSkillDirs) {
-      const res = loadSkillsFromDir({ dir, source: "pressmake-builtin" });
-      skills.push(...res.skills);
-      diagnostics.push(...res.diagnostics);
-    }
-    this.loadedSkills = skills;
-    this.skillDiagnostics = diagnostics;
+    const cwd = process.cwd();
+    const loaded = loadSkills({ cwd, agentDir: cwd, includeDefaults: false, skillPaths: [...this.explicitSkillFiles.keys()] });
+    this.loadedSkills = loaded.skills;
+    this.skillDiagnostics = loaded.diagnostics;
   }
 }
 
@@ -272,6 +271,7 @@ export class PiCodingSession implements CodingSession {
 
     let session: AgentSession | null = null;
     let unsubscribe: (() => void) | null = null;
+    let stagedSkills: Awaited<ReturnType<typeof stageCodingSkills>> = null;
 
     try {
       // Fast-path pre-aborted before init
@@ -299,10 +299,8 @@ export class PiCodingSession implements CodingSession {
         ...(this.options.retrySettings ? { retry: this.options.retrySettings } : {}),
       });
 
-      const resourceLoader = new IsolatedPressMakeResourceLoader(
-        request.systemPrompt,
-        this.options.skillPaths ?? [],
-      );
+      stagedSkills = await stageCodingSkills(request.skills ?? this.options.skills ?? []);
+      const resourceLoader = new IsolatedPressMakeResourceLoader(request.systemPrompt, stagedSkills?.files);
       await resourceLoader.reload();
 
       if (attemptState.aborted) {
@@ -326,7 +324,7 @@ export class PiCodingSession implements CodingSession {
       let proposedPlan: ExecutionPlanProposal | undefined;
       let requestedQuestionnaire: TurnQuestionnaire | undefined;
 
-      const stage1Tools = createStage1WorkspaceTools(request.workspaceDir);
+      const stage1Tools = createStage1WorkspaceTools(request.workspaceDir, stagedSkills?.files);
       const filteredStage1Tools =
         mode === "plan"
           ? stage1Tools.filter((t) => READ_ONLY_TOOLS.has(t.name))
@@ -341,6 +339,7 @@ export class PiCodingSession implements CodingSession {
               ...(this.options.engineId ? { engineId: this.options.engineId } : {}),
               ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
               ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
+              ...(request.baselineArtDirection !== undefined ? { baselineArtDirection: request.baselineArtDirection } : {}),
               userPrompt: request.userPrompt,
               ...(request.signal ? { signal: request.signal } : {}),
               callbacks: {
@@ -698,6 +697,7 @@ export class PiCodingSession implements CodingSession {
       if (this.activeAttempt === attemptState) {
         this.activeAttempt = null;
       }
+      await stagedSkills?.cleanup();
       resolveSettled();
     }
   }

@@ -1,6 +1,8 @@
 import type {
   AiRequestErrorDiagnosis,
   AiSettings,
+  ArtDirection,
+  ArtDirectionPresetId,
   AssetsManifest,
   AudioPresetId,
   BuiltinProviderOverride,
@@ -27,6 +29,7 @@ import type {
   ProjectCostSummary,
   ProjectMeta,
   ProjectPointers,
+  ProjectSkillSummary,
   ProviderCapability,
   ProviderCatalogEntry,
   RevisionCodeDiff,
@@ -43,6 +46,8 @@ import type {
 
 export type {
   AiRequestErrorDiagnosis,
+  ArtDirection,
+  ArtDirectionPresetId,
   AudioPresetId,
   BuiltinProviderOverride,
   CapabilityModelOption,
@@ -53,6 +58,7 @@ export type {
   MediaModelRef,
   PixelArtCheckItem,
   PixelArtCheckReport,
+  ProjectSkillSummary,
   ProviderCapability,
   ProviderCatalogEntry,
   RevisionCodeDiff,
@@ -695,6 +701,32 @@ export interface PressMakeDesktopBridge {
     expectedCasVersion: number;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
+  updateArtDirection?(req: {
+    projectId: string;
+    projectSessionId: string;
+    artDirection: ArtDirection | null;
+    expectedRevision: number;
+    expectedCasVersion: number;
+    turnToken?: string;
+  }): Promise<TurnExecutionResult>;
+  listProjectSkills?(req: {
+    projectId: string;
+    projectSessionId: string;
+  }): Promise<{ skills: ProjectSkillSummary[] }>;
+  saveProjectSkill?(req: {
+    projectId: string;
+    projectSessionId: string;
+    slug: string;
+    name?: string;
+    description: string;
+    body: string;
+    expectedSha256Hex?: string | null;
+  }): Promise<{ skill: ProjectSkillSummary }>;
+  deleteProjectSkill?(req: {
+    projectId: string;
+    projectSessionId: string;
+    slug: string;
+  }): Promise<{ deleted: boolean; slug: string }>;
   cancelActiveTurn(req?: {
     projectId?: string;
     projectSessionId?: string;

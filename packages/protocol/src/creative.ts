@@ -13,6 +13,211 @@ export const LockedRuleSchema = z.object({
 });
 export type LockedRule = z.infer<typeof LockedRuleSchema>;
 
+export const ART_DIRECTION_PRESET_IDS = [
+  "pixel-retro",
+  "cozy-watercolor",
+  "neon-cyber",
+  "cel-anime",
+  "lowpoly-3d",
+  "ink-handdrawn",
+  "custom",
+] as const;
+export type ArtDirectionPresetId = (typeof ART_DIRECTION_PRESET_IDS)[number];
+
+export const ArtDirectionSchema = z
+  .object({
+    presetId: z.enum(ART_DIRECTION_PRESET_IDS).default("custom"),
+    stylePrompt: z.string().trim().max(800).default(""),
+    paletteHex: z
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(/^#[0-9a-fA-F]{6}$/, "Palette color must be a #RRGGBB hex string")
+          .transform((hex) => hex.toUpperCase()),
+      )
+      .max(8)
+      .default([]),
+    lighting: z.string().trim().max(240).default(""),
+    cameraStyle: z.string().trim().max(240).default(""),
+    avoidList: z.array(z.string().trim().min(1).max(80)).max(12).default([]),
+    updatedAt: z.string().datetime().optional(),
+  })
+  .strict();
+export type ArtDirection = z.infer<typeof ArtDirectionSchema>;
+
+export interface ArtDirectionPresetDefinition {
+  id: Exclude<ArtDirectionPresetId, "custom">;
+  labelZh: string;
+  taglineZh: string;
+  stylePrompt: string;
+  paletteHex: readonly string[];
+  lighting: string;
+  cameraStyle: string;
+  avoidList: readonly string[];
+}
+
+export const ART_DIRECTION_PRESETS: readonly ArtDirectionPresetDefinition[] = [
+  {
+    id: "pixel-retro",
+    labelZh: "像素复古",
+    taglineZh: "16-bit 清晰像素轮廓、高对比色块与复古街机氛围",
+    stylePrompt: "crisp 16-bit pixel art, clean dark pixel outlines, limited cohesive color palette, readable game silhouette, zero anti-aliased blur",
+    paletteHex: ["#1A1C2C", "#38B764", "#FFCD75", "#EF7D57", "#F4F4F4"],
+    lighting: "flat stepped pixel shading with crisp top-left highlights",
+    cameraStyle: "orthographic crisp integer-scaled 2D game view",
+    avoidList: ["photorealistic", "blurry gradients", "watermark", "text"],
+  },
+  {
+    id: "cozy-watercolor",
+    labelZh: "暖调手绘",
+    taglineZh: "温暖绘本水彩笔触、柔和阳光与清新治愈配色",
+    stylePrompt: "cozy illustrated indie game art, soft gouache and watercolor brushwork, warm sunlit storybook charm, clean readable silhouettes",
+    paletteHex: ["#264653", "#2A9D8F", "#E9C46A", "#F4A261", "#FAF3E0"],
+    lighting: "warm golden-hour sunlight with gentle pastel bounce shadows",
+    cameraStyle: "inviting stylized storybook 2D/isometric framing",
+    avoidList: ["harsh neon", "gritty realism", "cluttered noise", "text"],
+  },
+  {
+    id: "neon-cyber",
+    labelZh: "霓虹赛博",
+    taglineZh: "深空暗底 + 青粉高能霓虹发光与电音街机质感",
+    stylePrompt: "sleek cyberpunk neon arcade game art, deep midnight navy backdrop, glowing cyan and magenta energy accents, bold geometric silhouettes",
+    paletteHex: ["#0B1026", "#22D3EE", "#F43F5E", "#A855F7", "#F8FAFC"],
+    lighting: "high-contrast rim glow and emissive neon highlights on dark matte surfaces",
+    cameraStyle: "crisp high-contrast arcade viewport with dark negative space",
+    avoidList: ["muddy brown", "washed-out daytime", "photorealistic", "text"],
+  },
+  {
+    id: "cel-anime",
+    labelZh: "赛璐璐动漫",
+    taglineZh: "日系动画清透赛璐璐平涂、明快线条与活力高光",
+    stylePrompt: "clean anime cel-shaded game illustration, crisp ink linework, vibrant two-tone cel shadows, expressive stylized forms",
+    paletteHex: ["#1E293B", "#38BDF8", "#FBBF24", "#FB7185", "#FFF7ED"],
+    lighting: "bright crisp key light with sharp cel shadow cutoffs",
+    cameraStyle: "dynamic vibrant stylized game framing",
+    avoidList: ["muddy painterly noise", "3d uncanny realism", "text", "watermark"],
+  },
+  {
+    id: "lowpoly-3d",
+    labelZh: "低多边形 3D",
+    taglineZh: "明朗几何切面、清爽低模玩具质感与柔和天光",
+    stylePrompt: "stylized low-poly 3D game asset art, clean faceted geometric planes, vibrant matte toy-like PBR materials, crisp readability",
+    paletteHex: ["#1D4E89", "#38BDF8", "#FFD166", "#FF6B6B", "#F1F5F9"],
+    lighting: "bright hemisphere sky light with soft warm directional sun",
+    cameraStyle: "clean 3D isometric or chase-camera game readability",
+    avoidList: ["photorealistic grime", "high-frequency micro noise", "text"],
+  },
+  {
+    id: "ink-handdrawn",
+    labelZh: "水墨国风",
+    taglineZh: "宣纸留白、浓淡墨韵与朱砂鎏金点缀的东方美感",
+    stylePrompt: "stylized East Asian ink wash and mineral-pigment game art, expressive brush silhouettes, clean rice-paper contrast, vermilion and gold accents",
+    paletteHex: ["#1C1917", "#44403C", "#DC2626", "#D97706", "#F5F0E6"],
+    lighting: "atmospheric diffused mist lighting with bold ink contrast",
+    cameraStyle: "clean layered scroll composition with uncluttered negative space",
+    avoidList: ["neon plastic", "3d glossy chrome", "modern UI clutter", "text"],
+  },
+] as const;
+
+export function enrichImagePrompt(basePrompt: string, artDirection?: ArtDirection | null): {
+  prompt: string;
+  appliedArtDirection: boolean;
+} {
+  const cleanBase = basePrompt.trim();
+  const unchanged = { prompt: cleanBase, appliedArtDirection: false };
+  if (!artDirection) return unchanged;
+  const segments: string[] = [];
+  if (artDirection.stylePrompt.trim()) {
+    segments.push(`Art style: ${artDirection.stylePrompt.trim()}`);
+  }
+  if (artDirection.paletteHex.length > 0) {
+    segments.push(`Color palette: ${artDirection.paletteHex.join(", ")}`);
+  }
+  if (artDirection.lighting.trim()) {
+    segments.push(`Lighting: ${artDirection.lighting.trim()}`);
+  }
+  if (artDirection.cameraStyle.trim()) {
+    segments.push(`Framing: ${artDirection.cameraStyle.trim()}`);
+  }
+  if (artDirection.avoidList.length > 0) {
+    segments.push(`Avoid: ${artDirection.avoidList.join(", ")}`);
+  }
+  if (segments.length === 0) return unchanged;
+  const suffix = `[Project Art Style Bible] ${segments.join(". ")}.`;
+  return { prompt: cleanBase ? `${cleanBase}\n\n${suffix}` : suffix, appliedArtDirection: true };
+}
+
+export function formatArtDirectionImagePrompt(basePrompt: string, artDirection?: ArtDirection | null): string {
+  return enrichImagePrompt(basePrompt, artDirection).prompt;
+}
+
+export const MAX_SKILL_FILE_BYTES = 32 * 1024;
+export const SKILL_SLUG_PATTERN = /^(?=.*[a-z])[a-z0-9][a-z0-9-]{1,47}$/;
+
+export const ProjectSkillScopeSchema = z.enum(["studio", "engine", "project"]);
+export type ProjectSkillScope = z.infer<typeof ProjectSkillScopeSchema>;
+
+export const ProjectSkillSummarySchema = z
+  .object({
+    slug: z.string().regex(SKILL_SLUG_PATTERN),
+    name: z.string().min(1).max(80),
+    description: z.string().max(400),
+    scope: ProjectSkillScopeSchema,
+    editable: z.boolean(),
+    engineId: z.string().min(1).max(64).optional(),
+    bodyPreview: z.string().max(280).optional(),
+    content: z.string().max(MAX_SKILL_FILE_BYTES).optional(),
+    body: z.string().max(MAX_SKILL_FILE_BYTES).optional(),
+    sha256Hex: z.string().refine(isValidSha256Hex).optional(),
+  })
+  .strict();
+export type ProjectSkillSummary = z.infer<typeof ProjectSkillSummarySchema>;
+
+/** Validated skill instructions captured for one coding turn. The slug is the agent-facing name. */
+export interface CodingSkill {
+  slug: string;
+  description: string;
+  body: string;
+  disableModelInvocation: boolean;
+}
+
+const SKILL_MENTION_REGEX =
+  /(?:^|[\s(（【「『,，、;；:：])\$([a-z0-9][a-z0-9-]{1,47})(?=$|[\s)）】」』,.，。!！?？;；:：])/gi;
+
+/**
+ * Extracts explicit `$skill-slug` mentions matched against the project's available skills.
+ * Ignores numeric currency (`$5`, `$100`), template tokens (`$&`), and unknown `$words`.
+ */
+export function parseSkillMentions(
+  prompt: string,
+  availableSlugs: readonly string[],
+  maxSkills = 6,
+): string[] {
+  if (!prompt || availableSlugs.length === 0) return [];
+  const canonicalByLower = new Map<string, string>();
+  for (const raw of availableSlugs) {
+    const clean = raw.trim().toLowerCase();
+    if (SKILL_SLUG_PATTERN.test(clean)) {
+      canonicalByLower.set(clean, clean);
+    }
+  }
+  if (canonicalByLower.size === 0) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  SKILL_MENTION_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SKILL_MENTION_REGEX.exec(prompt)) !== null) {
+    const candidate = match[1]!.toLowerCase();
+    const resolved = canonicalByLower.get(candidate);
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    found.push(resolved);
+    if (found.length >= maxSkills) break;
+  }
+  return found;
+}
+
 export const DesignConstraintsSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -41,6 +246,8 @@ export const DesignConstraintsSchema = z
       .default({ reducedMotionDefault: false, reducedFlashDefault: false }),
     /** Optional project-level creator instructions persistently injected into AI turns. */
     customInstructions: z.string().max(4000).optional(),
+    /** Optional structured Art Style Bible persistently injected into Coding Agent & Image Generation. */
+    artDirection: ArtDirectionSchema.optional(),
   })
   .superRefine((doc, ctx) => {
     const seenIds = new Set<string>();

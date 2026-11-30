@@ -11,6 +11,7 @@ import {
   formatPlaytestFailureDiagnosisZh,
   type AiRepairFeedback,
   type BuiltArtifact,
+  type CodingSkill,
   type CodingSession,
   type DesignConstraints,
   type EngineAdapter,
@@ -355,6 +356,11 @@ export interface ExecuteTurnOptions {
   authorizedRuleChangeIds?: readonly string[];
   /** Set only for a creator's project-instructions save. */
   allowCustomInstructionsChange?: boolean;
+  /** Set only for a creator's Art Style Bible save. */
+  allowArtDirectionChange?: boolean;
+  skills?: readonly CodingSkill[];
+  /** Optional extra system prompt blocks (e.g. explicitly invoked $skill bodies). */
+  extraSystemPromptBlocks?: readonly string[];
   /** Optional live stage screenshot data URL passed to multimodal / Codex coding agents. */
   stageScreenshotDataUrl?: string;
   /** Optional creator-pasted/dropped reference images & annotated screenshots. */
@@ -713,7 +719,12 @@ export class TurnOrchestrator {
             const constraintsContext = baselineConstraints
               ? formatDesignConstraintsPromptBlock(baselineConstraints)
               : "";
-            const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext);
+            const systemPrompt = [
+              buildSystemPrompt(this.deps.project, constraintsContext),
+              ...(options?.extraSystemPromptBlocks ?? []),
+            ]
+              .filter(Boolean)
+              .join("\n\n");
             const initialResumeFeedback: AiRepairFeedback | undefined =
               round === 0 && options?.resumeFailureContext
                 ? {
@@ -751,6 +762,8 @@ export class TurnOrchestrator {
                 baseRevision: attempt.baseRevision,
                 nextRevision,
                 baseSourceRev: baselineSourceRev,
+                baselineArtDirection: baselineConstraints?.artDirection ?? null,
+                ...(options?.skills ? { skills: options.skills } : {}),
                 ...(options?.resumeFromCandidateSourceRev
                   ? { resumeFromCandidateSourceRev: options.resumeFromCandidateSourceRev }
                   : {}),
@@ -865,6 +878,7 @@ export class TurnOrchestrator {
                 ? { authorizedRuleChangeIds: options.authorizedRuleChangeIds }
                 : {}),
               allowCustomInstructionsChange: options?.allowCustomInstructionsChange ?? false,
+              allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
             });
 
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
@@ -1368,6 +1382,7 @@ async function verifyDesignConstraintsPreserved(params: {
   baseline: DesignConstraints | null;
   authorizedRuleChangeIds?: readonly string[];
   allowCustomInstructionsChange: boolean;
+  allowArtDirectionChange: boolean;
 }): Promise<void> {
   const ops = createRestrictedWorkspaceOps(params.workspaceDir);
   let candidateRaw: string | null = null;
@@ -1403,6 +1418,12 @@ async function verifyDesignConstraintsPreserved(params: {
 
   if (!params.allowCustomInstructionsChange && candidate.customInstructions !== params.baseline?.customInstructions) {
     throw new LockedRuleViolationError("Project customInstructions can only be changed by the creator in project settings");
+  }
+  if (
+    !params.allowArtDirectionChange &&
+    JSON.stringify(candidate.artDirection ?? null) !== JSON.stringify(params.baseline?.artDirection ?? null)
+  ) {
+    throw new LockedRuleViolationError("Project artDirection (Art Style Bible) can only be changed by the creator in Assets settings");
   }
 
   if (!params.baseline) {
@@ -1454,6 +1475,23 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
   const locks = parsed.lockedRules
     .map((r) => `- [${r.category}] ${r.statement} (locked at v${r.lockedAtRevision})`)
     .join("\n");
+  const artBible = parsed.artDirection
+    ? [
+        `Art Style Bible (MUST FOLLOW across visuals, UI, shaders, and generated assets):`,
+        parsed.artDirection.presetId ? `- Preset: ${parsed.artDirection.presetId}` : "",
+        parsed.artDirection.stylePrompt ? `- Style: ${parsed.artDirection.stylePrompt}` : "",
+        parsed.artDirection.paletteHex.length > 0
+          ? `- Palette: ${parsed.artDirection.paletteHex.join(", ")}`
+          : "",
+        parsed.artDirection.lighting ? `- Lighting: ${parsed.artDirection.lighting}` : "",
+        parsed.artDirection.cameraStyle ? `- Camera/Framing: ${parsed.artDirection.cameraStyle}` : "",
+        parsed.artDirection.avoidList.length > 0
+          ? `- Avoid: ${parsed.artDirection.avoidList.join(", ")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : "";
   return [
     `## Versioned Design Constraints (${parsed.gameTitle})`,
     `Core Fantasy: ${parsed.coreFantasy}`,
@@ -1461,6 +1499,7 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
     `Key Player Choices: ${parsed.keyChoices.join(" | ")}`,
     `Visual Hierarchy: ${parsed.visualDirection.readabilityHierarchy.join(" > ")}`,
     `UI Safe Zones: ${parsed.visualDirection.uiSafeZones}`,
+    artBible,
     locks ? `Locked Rules (MUST PRESERVE unless explicitly revoked by user):\n${locks}` : "",
     parsed.customInstructions?.trim()
       ? `Project Custom Instructions (MUST FOLLOW):\n${parsed.customInstructions.trim()}`
@@ -1487,7 +1526,7 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
     blankGuidance,
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
-    "Preserve customInstructions and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
+    "Preserve customInstructions, artDirection, and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
     constraintsBlock,
   ]
     .filter(Boolean)

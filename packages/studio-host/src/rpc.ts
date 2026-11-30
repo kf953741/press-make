@@ -1,12 +1,16 @@
 import { z } from "zod";
 import {
+  ArtDirectionSchema,
   AudioPresetIdSchema,
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
+  MAX_SKILL_FILE_BYTES,
+  SKILL_SLUG_PATTERN,
   SafeNonNegativeIntSchema,
   StableObjectRefSchema,
   TtsSpeakerSpecSchema,
   UserPromptImageAttachmentSchema,
+  isValidSha256Hex,
 } from "@pressmake/protocol";
 
 const TuningValueSchema = z.union([z.number().finite(), z.boolean()]);
@@ -234,7 +238,11 @@ export const GenerateAndAdoptAssetRequestSchema = z
   .object({
     ...ProjectSessionFields,
     slotId: z.string().min(1).max(128),
-    prompt: z.string().trim().min(1).max(4000),
+    // Limit the creator's base prompt in code points. The sealed Bible is appended after RPC validation.
+    prompt: z.string().trim().min(1).refine(
+      (prompt) => prompt.length <= 8000 && [...prompt].length <= 4000 && !/[\uD800-\uDFFF]/u.test(prompt),
+      "Image prompt must contain at most 4,000 Unicode characters",
+    ),
     providerId: z.string().trim().min(1).max(64).optional(),
     modelId: z.string().trim().min(1).max(160).optional(),
     useCurrentSlotAsReference: z.boolean().default(false),
@@ -482,3 +490,45 @@ export const SynthesizeProceduralAudioRequestSchema = z
     }
   });
 export type SynthesizeProceduralAudioRequest = z.input<typeof SynthesizeProceduralAudioRequestSchema>;
+
+// M10: $skill Studio & Art Style Bible
+export const ListProjectSkillsRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+  })
+  .strict();
+export type ListProjectSkillsRequest = z.infer<typeof ListProjectSkillsRequestSchema>;
+
+export const SaveProjectSkillRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    slug: z.string().trim().toLowerCase().regex(SKILL_SLUG_PATTERN, "Use 2-48 lowercase letters, digits, or hyphens with at least one letter"),
+    name: z.string().trim().min(1).max(80).optional(),
+    description: z.string().trim().max(400).default(""),
+    body: z.string().trim().min(1).max(MAX_SKILL_FILE_BYTES).refine(
+      (body) => Buffer.byteLength(body, "utf8") <= MAX_SKILL_FILE_BYTES,
+      `Skill content exceeds ${MAX_SKILL_FILE_BYTES} UTF-8 bytes`,
+    ),
+    expectedSha256Hex: z.string().toLowerCase().refine(isValidSha256Hex).nullable().optional(),
+  })
+  .strict();
+export type SaveProjectSkillRequest = z.input<typeof SaveProjectSkillRequestSchema>;
+
+export const DeleteProjectSkillRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    slug: z.string().trim().toLowerCase().regex(SKILL_SLUG_PATTERN, "Invalid skill slug"),
+  })
+  .strict();
+export type DeleteProjectSkillRequest = z.infer<typeof DeleteProjectSkillRequestSchema>;
+
+export const UpdateArtDirectionRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    artDirection: ArtDirectionSchema.nullable(),
+    expectedRevision: z.number().int().nonnegative(),
+    expectedCasVersion: SafeNonNegativeIntSchema,
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type UpdateArtDirectionRequest = z.infer<typeof UpdateArtDirectionRequestSchema>;

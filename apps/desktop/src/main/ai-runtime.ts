@@ -65,7 +65,6 @@ const BUILTIN_BYOK_PRESETS = new Set<string>([
 export interface MainAgentTurnRequest {
   project: ProjectMeta;
   workspaceDir?: string;
-  skillPaths: string[];
   initialSnapshot?: SessionSnapshot;
   request: Omit<CodingRunRequest, "signal">;
   turnToken?: string;
@@ -967,7 +966,6 @@ export class DesktopAiRuntime {
           engineId: params.project.engineId,
           sandboxBaseDir,
           ...(params.workspaceDir ? { projectDir: params.workspaceDir } : {}),
-          skillPaths: params.skillPaths,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         if (params.request.mode !== "plan") {
@@ -992,7 +990,6 @@ export class DesktopAiRuntime {
           ...(claudeCfg.modelId ? { modelId: claudeCfg.modelId } : {}),
           ...(claudeCfg.effort ? { effort: claudeCfg.effort } : {}),
           permissionMode: claudeCfg.permissionMode,
-          skillPaths: params.skillPaths,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         result = await session.run(effectiveRequest, safeOnEvent);
@@ -1017,7 +1014,6 @@ export class DesktopAiRuntime {
           ...(cachedMeta ? { modelMetadata: cachedMeta } : {}),
           ...(byokApiKey ? { apiKey: byokApiKey } : {}),
           engineId: params.project.engineId,
-          skillPaths: params.skillPaths,
           hostToolCallbacks,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });

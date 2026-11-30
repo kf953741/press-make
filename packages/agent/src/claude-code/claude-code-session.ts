@@ -52,7 +52,6 @@ export interface ClaudeCodeCodingSessionOptions {
   modelId?: string;
   effort?: ClaudeCodeEffort;
   permissionMode?: ClaudeCodePermissionMode;
-  skillPaths?: string[];
   initialSnapshot?: SessionSnapshot;
   env?: Record<string, string>;
   /** Internal test hook to run a fake NDJSON Claude CLI process. */

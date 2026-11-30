@@ -15,21 +15,27 @@ import {
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   evaluatePromotionGate,
+  formatArtDirectionImagePrompt,
   formatQuestionnaireAnswers,
+  parseSkillMentions,
+  type ArtDirection,
   type AssetsManifest,
   type AudioPresetId,
   type BuiltArtifact,
   type ChatHistoryItem,
+  type CodingSkill,
   type CodingSession,
   type DesignConstraints,
   type ExecutionPlanProposal,
   type GameConfig,
   type MediaProvider,
+  type MediaReferenceImage,
   type PixelArtCheckReport,
   type PlaytestEvidence,
   type ProjectCostSummary,
   type ProjectMeta,
   type ProjectPointers,
+  type ProjectSkillSummary,
   type RevisionCodeDiff,
   type RevisionRecord,
   type RuntimeEvent,
@@ -50,14 +56,17 @@ import {
   copyTrackedWorkspace,
   createRestrictedWorkspaceOps,
   createVisibleChatTurn,
+  deleteProjectCustomSkill,
   ensureSealedArtifactForRevision,
   extractChatHistoryFromSnapshot,
   extractEvidenceRetentionTopDir,
   formatDesignConstraintsPromptBlock,
+  formatInvokedSkillsPromptBlock,
   generateCandidateAsset,
   importLocalCandidateAsset,
   inspectGlbInWorkspace,
   isProcessAlive,
+  listAvailableSkills,
   probeImageBytes,
   processImageInWorkspace,
   pruneOrphanedExternalStaging,
@@ -65,11 +74,14 @@ import {
   readPlaytestScreenshotDataUrls,
   renameWithWindowsRetry,
   resolveWorkspacePath,
+  saveProjectCustomSkill,
   synthesizeProceduralWavBuffer,
   withExclusiveWorkspaceLock,
+  type AssetGenerationInput,
   type CasPruneResult,
   type CasStorageUsage,
   type GlbInspectionReport,
+  type LoadedSkillEntry,
   type PlaytestExecutor,
   type ProjectSyncState,
   type TurnExecutionResult,
@@ -101,6 +113,7 @@ import {
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   CreateProjectRequestSchema,
+  DeleteProjectSkillRequestSchema,
   DeleteProviderSecretRequestSchema,
   DuplicateProjectRequestSchema,
   EnsureV1BootstrappedRequestSchema,
@@ -114,6 +127,7 @@ import {
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
+  ListProjectSkillsRequestSchema,
   ListWorkspaceFilesRequestSchema,
   MAX_MANUAL_EDIT_BYTES,
   OpenProjectRequestSchema,
@@ -123,6 +137,7 @@ import {
   ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
+  SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
   StartLanPreviewRequestSchema,
   StartPreviewRequestSchema,
@@ -132,6 +147,7 @@ import {
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   SynthesizeProceduralAudioRequestSchema,
+  UpdateArtDirectionRequestSchema,
   UpdateLockedRulesRequestSchema,
   type AdoptInlineGeneratedImageRequest,
   type CancelActiveTurnRequest,
@@ -139,6 +155,7 @@ import {
   type CompactChatSessionRequest,
   type CompactChatSessionResult,
   type CreateProjectRequest,
+  type DeleteProjectSkillRequest,
   type DeleteProviderSecretRequest,
   type DuplicateProjectRequest,
   type EnsureV1BootstrappedRequest,
@@ -153,6 +170,7 @@ import {
   type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
   type LanPreviewSessionInfo,
+  type ListProjectSkillsRequest,
   type ListWorkspaceFilesRequest,
   type OpenProjectRequest,
   type ProcessWorkspaceImageRequest,
@@ -162,6 +180,7 @@ import {
   type RenameProjectRequest,
   type ResetChatSessionRequest,
   type ResumeFailureContext,
+  type SaveProjectSkillRequest,
   type SetProviderSecretRequest,
   type StartLanPreviewRequest,
   type StartPreviewRequest,
@@ -171,6 +190,7 @@ import {
   type SubmitRollbackRequest,
   type SubmitTuningSaveRequest,
   type SynthesizeProceduralAudioRequest,
+  type UpdateArtDirectionRequest,
   type UpdateLockedRulesRequest,
 } from "./rpc.js";
 import { diffSourceSnapshots } from "./revision-diff.js";
@@ -286,7 +306,6 @@ export interface StudioPlanTurnResult {
 export interface StudioCodingSessionFactoryParams {
   project: ProjectMeta;
   workspaceDir: string;
-  skillPaths: string[];
   turnToken?: string;
   initialSnapshot?: SessionSnapshot;
   playtestCandidate?: (opts?: {
@@ -539,9 +558,29 @@ interface PendingPlan {
   projectSessionId: string;
   baseCasVersion: number;
   plan: ExecutionPlanProposal;
+  invokedSkillsFingerprint: string;
   selectedObject?: SubmitPlanTurnRequest["selectedObject"];
   questionnaireAnswers?: SubmitPlanTurnRequest["questionnaireAnswers"];
   questionnaireQuestions?: SubmitPlanTurnRequest["questionnaireQuestions"];
+}
+
+function resolveInvokedSkills(prompt: string, skills: readonly LoadedSkillEntry[]) {
+  const bySlug = new Map(skills.map((skill) => [skill.slug, skill]));
+  const invoked = parseSkillMentions(prompt, [...bySlug.keys()]).map((slug) => bySlug.get(slug)!);
+  return {
+    block: formatInvokedSkillsPromptBlock(invoked),
+    fingerprint: sha256Hex(JSON.stringify(invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]))),
+  };
+}
+
+function toCodingSkills(skills: readonly LoadedSkillEntry[]): CodingSkill[] {
+  return skills.map(({ slug, description, body, disableModelInvocation }) => ({
+    slug, description, body, disableModelInvocation,
+  }));
+}
+
+function toProjectSkillSummary({ filePath: _path, disableModelInvocation: _flag, ...summary }: LoadedSkillEntry): ProjectSkillSummary {
+  return summary;
 }
 
 class PlanStaleError extends Error {
@@ -2388,11 +2427,45 @@ export class StudioHost {
     return { configuredProviders: await this.secretStore.listConfiguredProviders() };
   }
 
-  private collectSkillPathsForProject(ctx: OpenProjectSession): string[] {
-    const out: string[] = [];
-    if (this.studioSkillsDir) out.push(this.studioSkillsDir);
-    out.push(ctx.engine.skillsDir());
-    return out;
+  private listSkillsForProject(ctx: OpenProjectSession): Promise<LoadedSkillEntry[]> {
+    return listAvailableSkills({
+      ...(this.studioSkillsDir ? { studioSkillsDir: this.studioSkillsDir } : {}),
+      engineSkillsDir: ctx.engine.skillsDir(),
+      engineId: ctx.project.engineId,
+      workspaceDir: ctx.canonicalWorkspaceDir,
+    });
+  }
+
+  async listProjectSkills(rawReq: ListProjectSkillsRequest): Promise<{ skills: ProjectSkillSummary[] }> {
+    const req = ListProjectSkillsRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const loaded = await this.listSkillsForProject(ctx);
+    return { skills: loaded.map(toProjectSkillSummary) };
+  }
+
+  async saveProjectSkill(rawReq: SaveProjectSkillRequest): Promise<{ skill: ProjectSkillSummary }> {
+    const req = SaveProjectSkillRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const saved = await saveProjectCustomSkill(ctx.canonicalWorkspaceDir, {
+      slug: req.slug,
+      ...(req.name ? { name: req.name } : {}),
+      description: req.description,
+      body: req.body,
+      ...(req.expectedSha256Hex !== undefined ? { expectedSha256Hex: req.expectedSha256Hex } : {}),
+    });
+    return { skill: toProjectSkillSummary(saved) };
+  }
+
+  async deleteProjectSkill(rawReq: DeleteProjectSkillRequest): Promise<{ deleted: boolean; slug: string }> {
+    const req = DeleteProjectSkillRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    return deleteProjectCustomSkill(ctx.canonicalWorkspaceDir, req.slug);
   }
 
   private resolveCurrentSourceRev(ctx: OpenProjectSession): { revision: number; sourceRev: string } {
@@ -2585,6 +2658,8 @@ export class StudioHost {
       );
       const attemptId = `plan-${randomUUID().slice(0, 8)}`;
       const constraints = await readDesignConstraintsFromSourceRev(ctx.store, baseSourceRev);
+      const skills = await this.listSkillsForProject(ctx);
+      const invoked = resolveInvokedSkills(req.prompt, skills);
 
       const staging = await ctx.store.createIsolatedStagingFromSourceRev(
         baseSourceRev,
@@ -2600,7 +2675,6 @@ export class StudioHost {
         const session = await this.codingSessionFactory!({
           project: ctx.project,
           workspaceDir: ctx.canonicalWorkspaceDir,
-          skillPaths: this.collectSkillPathsForProject(ctx),
           ...(turnToken ? { turnToken } : {}),
           ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
         });
@@ -2612,6 +2686,8 @@ export class StudioHost {
             mode: "plan",
             baseRevision,
             baseSourceRev,
+            baselineArtDirection: constraints?.artDirection ?? null,
+            skills: toCodingSkills(skills),
             ...(req.questionnaireAnswers ? { questionnaireAnswers: req.questionnaireAnswers } : {}),
             ...(req.questionnaireQuestions ? { questionnaireQuestions: req.questionnaireQuestions } : {}),
             workspaceDir: staging.stagingWorkspace,
@@ -2620,7 +2696,8 @@ export class StudioHost {
               `You are planning edits for Press Make project "${ctx.project.name}" (${ctx.project.engineId}).`,
               "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
               ...(constraints ? [formatDesignConstraintsPromptBlock(constraints)] : []),
-            ].join("\n\n"),
+              invoked.block,
+            ].filter(Boolean).join("\n\n"),
             userPrompt: req.prompt,
             ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
             ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
@@ -2676,6 +2753,7 @@ export class StudioHost {
           projectSessionId: ctx.projectSessionId,
           baseCasVersion: req.expectedCasVersion,
           plan: structuredClone(boundPlan),
+          invokedSkillsFingerprint: invoked.fingerprint,
           selectedObject: req.selectedObject,
           questionnaireAnswers: req.questionnaireAnswers,
           questionnaireQuestions: req.questionnaireQuestions,
@@ -2723,9 +2801,8 @@ export class StudioHost {
       throw new PlanStaleError();
     }
     return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
-      if (req.approvedPlanId) {
-        this.requireApprovedPlan(ctx, req);
-      } else if (req.expectedBaseSourceRev &&
+      const initialApproved = req.approvedPlanId ? this.requireApprovedPlan(ctx, req) : undefined;
+      if (!req.approvedPlanId && req.expectedBaseSourceRev &&
                  req.expectedBaseSourceRev !== this.resolveCurrentSourceRev(ctx).sourceRev) {
         throw new PlanStaleError();
       }
@@ -2741,10 +2818,15 @@ export class StudioHost {
         sync && sync.previewRev !== null
           ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
           : undefined;
+      const turnPrompt = initialApproved?.plan.prompt ?? req.prompt;
+      let skills = await this.listSkillsForProject(ctx);
+      let invoked = resolveInvokedSkills(turnPrompt, skills);
+      if (initialApproved && initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) {
+        throw new PlanStaleError();
+      }
       const session = await this.codingSessionFactory!({
         project: ctx.project,
         workspaceDir: ctx.canonicalWorkspaceDir,
-        skillPaths: this.collectSkillPathsForProject(ctx),
         ...(turnToken ? { turnToken } : {}),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
         playtestCandidate: (opts) =>
@@ -2757,6 +2839,11 @@ export class StudioHost {
             signal: abortController.signal,
           }),
       });
+      if (initialApproved) {
+        skills = await this.listSkillsForProject(ctx);
+        invoked = resolveInvokedSkills(turnPrompt, skills);
+        if (initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) throw new PlanStaleError();
+      }
       abortController.signal.throwIfAborted();
       this.assertNotClosing(ctx);
       const approved = req.approvedPlanId ? this.requireApprovedPlan(ctx, req) : undefined;
@@ -2771,7 +2858,6 @@ export class StudioHost {
           ].filter(Boolean).join("\n")
         : undefined;
       const isInitialCreate = req.expectedRevision === 0;
-      const turnPrompt = approved?.plan.prompt ?? req.prompt;
       const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
       const res = await this.runOrchestratedTurn({
         ctx,
@@ -2780,6 +2866,8 @@ export class StudioHost {
         abortController,
         sessionOverride: session,
         recordVisibleChat: true,
+        skills: toCodingSkills(skills),
+        ...(invoked.block ? { extraSystemPromptBlocks: [invoked.block] } : {}),
         ...(approvedPlanContext ? { approvedPlanContext } : {}),
         ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
@@ -3425,6 +3513,25 @@ export class StudioHost {
     });
   }
 
+  private async readAssetGenerationReferences(
+    ctx: OpenProjectSession,
+    sourceReference: AssetGenerationInput["sourceReference"],
+    explicitReference: string | null,
+    expectedDigest: string | null,
+  ): Promise<MediaReferenceImage[]> {
+    let bytes: Buffer | null = explicitReference ? Buffer.from(explicitReference, "base64") : null;
+    if (sourceReference) {
+      const originalSource = await ctx.store.openSourceSnapshot(sourceReference.sourceRev);
+      bytes = await originalSource.readFile(sourceReference.path, MAX_LOCAL_IMPORT_BYTES);
+    }
+    if ((bytes ? sha256Hex(bytes) : null) !== expectedDigest) {
+      throw new Error("Original image reference no longer matches the registered generation input");
+    }
+    if (!bytes) return [];
+    const { mediaType } = probeImageBytes(bytes);
+    return [{ role: "edit-source", mediaType, bytesBase64: bytes.toString("base64") }];
+  }
+
   async generateAndAdoptAsset(
     rawReq: GenerateAndAdoptAssetRequest,
     turnOpts?: { turnToken?: string },
@@ -3560,57 +3667,69 @@ export class StudioHost {
           `Stale revision/CAS before asset generation (expected rev=${req.expectedRevision}/cas=${req.expectedCasVersion}, current rev=${String(latestProj.pointers.previewRev)}/cas=${latestProj.pointers.casVersion})`,
         );
       }
-      const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-      const slot = meta.assetsManifest?.slots.find((s) => s.slotId === req.slotId);
+      const { sourceRev } = this.resolveCurrentSourceRev(ctx);
+      const source = await ctx.store.openSourceSnapshot(sourceRev);
+      const manifestData = await source.readFile("src/assets.manifest.json", 16 * 1024 * 1024);
+      const slot = manifestData && AssetsManifestSchema.parse(JSON.parse(manifestData.toString("utf8")))
+        .slots.find((s) => s.slotId === req.slotId);
       if (!slot) {
         throw new Error(`Unknown asset slot "${req.slotId}" in src/assets.manifest.json`);
       }
 
       // 3. Reuse existing ready candidate if already generated for this idempotencyKey, else generate once!
-      let candidate =
-        existingOp?.candidateId ? ctx.ledger.getAssetCandidate(existingOp.candidateId) : null;
+      const opKey = {
+        projectId: ctx.project.projectId,
+        providerAccountId: handle.providerAccountId,
+        idempotencyKey,
+      };
+      let candidate = existingOp ? ctx.ledger.getAssetCandidateByKey(
+        opKey.projectId, opKey.providerAccountId, opKey.idempotencyKey,
+      ) : null;
       if (!candidate || candidate.status !== "ready") {
-        const references: Array<{
-          role: "style-reference" | "concept-mockup" | "character-sheet" | "edit-source";
-          mediaType: "image/png" | "image/jpeg" | "image/webp";
-          bytesBase64: string;
-        }> = [];
-        let referenceDigest: string | null = existingOp?.referenceDigest ?? null;
-        if (explicitRefClean) {
-          const buf = Buffer.from(explicitRefClean, "base64");
-          const probed = probeImageBytes(buf);
-          referenceDigest = explicitRefHash;
-          references.push({ role: "edit-source", mediaType: probed.mediaType, bytesBase64: explicitRefClean });
-        } else if (req.useCurrentSlotAsReference && slot.adoptedPath) {
-          const resolvedPath = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, slot.adoptedPath);
-          const curBytes = await readFile(resolvedPath, { signal });
-          const probed = probeImageBytes(curBytes);
-          referenceDigest = sha256Hex(curBytes);
-          references.push({
-            role: "edit-source",
-            mediaType: probed.mediaType,
-            bytesBase64: curBytes.toString("base64"),
+        let op = existingOp;
+        const recoverOnlyFingerprint = candidate && !op?.generationInput ? candidate.requestFingerprint : undefined;
+        if (!op?.generationInput && !recoverOnlyFingerprint) {
+          const artDirection = (await readDesignConstraintsFromSourceRev(ctx.store, sourceRev))?.artDirection;
+          const sourceReference = !explicitRefClean && req.useCurrentSlotAsReference && slot.adoptedPath
+            ? { sourceRev, path: slot.adoptedPath }
+            : undefined;
+          const referenceDigest = sourceReference
+            ? source.files.find((file) => file.path === sourceReference.path)?.sha256Hex
+            : explicitRefHash;
+          if (referenceDigest === undefined) throw new Error("Slot reference is missing from the committed source");
+          signal.throwIfAborted();
+          ctx.ledger.upsertAssetGenerationOp({
+            ...opKey,
+            logicalFingerprint,
+            slotId: req.slotId,
+            referenceDigest,
+            generationInput: {
+              effectivePrompt: formatArtDirectionImagePrompt(req.prompt, artDirection),
+              provider: handle.provider.id,
+              model: handle.modelName,
+              ...(sourceReference ? { sourceReference } : {}),
+            },
+            provider: handle.provider.id,
+            model: handle.modelName,
           });
+          op = ctx.ledger.getAssetGenerationOp(opKey.projectId, opKey.providerAccountId, opKey.idempotencyKey);
         }
-
-        ctx.ledger.upsertAssetGenerationOp({
-          projectId: ctx.project.projectId,
-          providerAccountId: handle.providerAccountId,
-          idempotencyKey,
-          logicalFingerprint,
-          slotId: req.slotId,
-          referenceDigest,
-          provider: handle.provider.id,
-          model: handle.modelName,
-        });
-
+        const input = op?.generationInput;
+        if (!input && !recoverOnlyFingerprint) throw new Error("Missing registered image generation input");
+        if (input && input.provider !== handle.provider.id) {
+          throw new Error(`Resume this image job with its original provider (${input.provider})`);
+        }
+        const references = input ? await this.readAssetGenerationReferences(
+          ctx, input.sourceReference, explicitRefClean, op!.referenceDigest,
+        ) : [];
+        signal.throwIfAborted();
         candidate = await generateCandidateAsset({
-          projectId: ctx.project.projectId,
+          projectId: opKey.projectId,
           provider: handle.provider,
-          modelName: handle.modelName,
+          modelName: input?.model ?? handle.modelName,
           request: {
             slotId: req.slotId,
-            prompt: req.prompt,
+            prompt: input?.effectivePrompt ?? req.prompt,
             ...(req.providerId ? { providerId: req.providerId } : {}),
             ...(req.modelId ? { modelId: req.modelId } : {}),
             aspectRatio: "1:1",
@@ -3622,15 +3741,14 @@ export class StudioHost {
           ledger: ctx.ledger,
           store: ctx.store,
           signal,
+          ...(recoverOnlyFingerprint ? { recoverOnlyFingerprint } : {}),
         });
         signal.throwIfAborted();
         if (candidate.status !== "ready") {
           throw new Error(candidate.errorMessage ?? `Asset generation ended with status="${candidate.status}"`);
         }
         ctx.ledger.upsertAssetGenerationOp({
-          projectId: ctx.project.projectId,
-          providerAccountId: handle.providerAccountId,
-          idempotencyKey,
+          ...opKey,
           logicalFingerprint,
           slotId: req.slotId,
           candidateId: candidate.candidateId,
@@ -3859,6 +3977,101 @@ export class StudioHost {
     });
   }
 
+  async updateArtDirection(
+    rawReq: UpdateArtDirectionRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<TurnExecutionResult> {
+    const req = UpdateArtDirectionRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before updating Art Style Bible: ${ctx.repairReason ?? "unknown"}`);
+    }
+    const proj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!proj) throw new Error("Project missing from ledger");
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    const nextArtDirection: ArtDirection | null = req.artDirection
+      ? { ...req.artDirection, updatedAt: new Date().toISOString() }
+      : null;
+
+    const updateConstraints = (workspaceDir: string) => {
+      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      return ops.updateJsonFile("design-constraints.json", (parsed) => {
+        const current = DesignConstraintsSchema.parse(parsed);
+        const next: DesignConstraints = { ...current };
+        if (nextArtDirection) {
+          next.artDirection = nextArtDirection;
+        } else {
+          delete next.artDirection;
+        }
+        return DesignConstraintsSchema.parse(next);
+      });
+    };
+
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      if (req.expectedRevision === 0) {
+        return this.updateBlankProjectConstraints(ctx, req.expectedCasVersion, updateConstraints, abortController.signal);
+      }
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const existingSnap =
+        sync && sync.previewRev !== null
+          ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
+          : undefined;
+      const baseSession = createDeterministicStudioSession(existingSnap);
+      const artUpdaterSession: CodingSession = {
+        adapterKind: baseSession.adapterKind,
+        async run(runReq) {
+          await updateConstraints(runReq.workspaceDir);
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: nextArtDirection
+              ? `Updated Art Style Bible (${nextArtDirection.presetId})`
+              : "Cleared Art Style Bible",
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: "pressmake-local",
+            modelId: "art-bible",
+            snapshot: await baseSession.exportSnapshot(),
+          };
+        },
+        cancel: (id) => baseSession.cancel(id),
+        awaitSettled: (id) => baseSession.awaitSettled(id),
+        exportSnapshot: () => baseSession.exportSnapshot(),
+        restore: (s) => baseSession.restore(s),
+      };
+
+      return this.runOrchestratedTurn({
+        ctx,
+        kind: "edit",
+        turnToken,
+        abortController,
+        sessionOverride: artUpdaterSession,
+        allowArtDirectionChange: true,
+        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
+        maxAiRepairRounds: 0,
+        command: {
+          commandId: `studio-artbible-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: proj.pointers.workerEpoch,
+          kind: "edit",
+          prompt: nextArtDirection
+            ? `Update Art Style Bible (${nextArtDirection.presetId})`
+            : "Clear Art Style Bible",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
+    });
+  }
+
   private async updateBlankProjectConstraints(
     ctx: OpenProjectSession,
     expectedCasVersion: number,
@@ -3871,10 +4084,11 @@ export class StudioHost {
     try {
       const sync = ctx.ledger.getProjectSyncState(projectId)!;
       if (sync.previewRev !== null || sync.casVersion !== expectedCasVersion ||
-          sync.syncedCasVersion !== sync.casVersion || !sync.baselineSourceRev) {
+          !sync.baselineSourceRev) {
         throw new LedgerConflictError("Project baseline changed before saving instructions");
       }
       const previousSourceRev = sync.baselineSourceRev;
+      await this.verifyActiveWorkspace(ctx, previousSourceRev, signal);
       const staged = await ctx.store.createIsolatedStagingFromSourceRev(previousSourceRev);
       try {
         await updateConstraints(staged.stagingWorkspace);
@@ -3885,11 +4099,7 @@ export class StudioHost {
         await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
           await ctx.store.restoreSource(sourceRev, ctx.canonicalWorkspaceDir, {
             beforeApply: async () => {
-              const liveSourceRev = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
-              if (liveSourceRev !== previousSourceRev) {
-                throw new LedgerConflictError("Workspace files changed before saving project instructions");
-              }
-              signal.throwIfAborted();
+              await this.verifyActiveWorkspace(ctx, previousSourceRev, signal);
               this.assertNotClosing(ctx);
               committedVersion = ctx.ledger.commitUpdatedBaseline({
                 projectId, leaseId, workerEpoch, expectedCasVersion, previousSourceRev, sourceRev,
@@ -3922,6 +4132,9 @@ export class StudioHost {
     verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
     authorizedRuleChangeIds?: readonly string[];
     allowCustomInstructionsChange?: boolean;
+    allowArtDirectionChange?: boolean;
+    skills?: readonly CodingSkill[];
+    extraSystemPromptBlocks?: readonly string[];
     recordVisibleChat?: boolean;
     stageScreenshotDataUrl?: string;
     userAttachments?: readonly UserPromptImageAttachment[];
@@ -4013,6 +4226,11 @@ export class StudioHost {
             ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }
             : {}),
           ...(params.allowCustomInstructionsChange ? { allowCustomInstructionsChange: true } : {}),
+          ...(params.allowArtDirectionChange ? { allowArtDirectionChange: true } : {}),
+          ...(params.skills ? { skills: params.skills } : {}),
+          ...(params.extraSystemPromptBlocks?.length
+            ? { extraSystemPromptBlocks: params.extraSystemPromptBlocks }
+            : {}),
           ...(params.recordVisibleChat ? { recordVisibleChat: true } : {}),
           ...(params.stageScreenshotDataUrl
             ? { stageScreenshotDataUrl: params.stageScreenshotDataUrl }

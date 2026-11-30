@@ -527,7 +527,6 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
             createdAt: ts,
           },
           workspaceDir: tempDir,
-          skillPaths: [],
           request: {
             attemptId: "att-local-llm",
             workspaceDir: tempDir,
@@ -619,7 +618,6 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
         createdAt: ts,
       },
       workspaceDir: tempDir,
-      skillPaths: [],
       request: {
         attemptId,
         workspaceDir: tempDir,

@@ -1,12 +1,16 @@
 import {
+  ART_DIRECTION_PRESETS,
   DEFAULT_CLAUDE_CODE_SETTINGS,
   GEMINI_TTS_VOICES,
   OPENAI_SPEECH_VOICES,
+  SKILL_SLUG_PATTERN,
   classifyAiRequestError,
   scrubCredentialPatterns,
   type AiEngineMode,
   type AiRequestErrorDiagnosis,
   type AiSettings,
+  type ArtDirection,
+  type ArtDirectionPresetId,
   type AudioPresetId,
   type BuiltinProviderOverride,
   type ByokApiProtocol,
@@ -50,7 +54,23 @@ import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feed
 import { SpriteSheetPlayer } from "./sprite-animator.js";
 import { SingleStageController } from "./stage-controller.js";
 import { StageClipRecorder } from "./stage-recorder.js";
-import { SFX_STUDIO_PRESETS, buildMcpSetupSnippets } from "./workshop-helpers.js";
+import {
+  SFX_STUDIO_PRESETS,
+  applySkillCompletion,
+  buildMcpSetupSnippets,
+  canWriteSkillDraft,
+  createSkillMentionBlurGate,
+  filterSkillsForQuery,
+  findActiveSkillTrigger,
+  isComposerImeActive,
+  parseAvoidListInput,
+  parseHexPaletteInput,
+  refreshArtBibleDraft,
+  resolveSkillDraft,
+  skillDraftKey,
+  type ArtBibleDraft,
+  type ProjectSkillDraft,
+} from "./workshop-helpers.js";
 import type {
   ByokModelCatalogItem,
   ByokModelDiscoveryResult,
@@ -63,6 +83,7 @@ import type {
   ManagedProjectSummary,
   PressMakeDesktopBridge,
   PreviewSessionInfo,
+  ProjectSkillSummary,
   ProjectedStageObject,
   RevisionDiffSummary,
   RevisionEvidenceResponse,
@@ -1269,6 +1290,19 @@ const state = {
   newProjNameEdited: false,
   newProjUseCustomDir: false,
   newProjCustomDir: "",
+  projectSkills: [] as ProjectSkillSummary[],
+  projectSkillsSeq: 0,
+  projectSkillsSessionId: null as string | null,
+  skillMentionOpen: false,
+  skillMentionMatches: [] as ProjectSkillSummary[],
+  skillMentionIndex: 0,
+  skillsModalSelectedSlug: null as string | null,
+  skillsModalCreatingNew: false,
+  skillDrafts: new Map<string, ProjectSkillDraft>(),
+  skillEditorDraft: null as ProjectSkillDraft | null,
+  skillMutation: null as { projectSessionId: string } | null,
+  artBiblePresetId: "custom" as ArtDirectionPresetId,
+  artBibleDraft: null as ArtBibleDraft | null,
   composerMode: "execute" as "execute" | "plan",
   questionnaireAnswersById: new Map<string, Record<string, string | string[]>>(),
   submittedQuestionnaireIds: new Set<string>(),
@@ -1695,6 +1729,34 @@ function bindWorkbenchDom() {
     newProjFootHint: el<HTMLSpanElement>("new-proj-foot-hint"),
     btnCancelNewProj: el<HTMLButtonElement>("btn-cancel-new-proj"),
     btnConfirmNewProj: el<HTMLButtonElement>("btn-confirm-new-proj"),
+    skillMentionPopover: el<HTMLDivElement>("skill-mention-popover"),
+    skillMentionList: el<HTMLDivElement>("skill-mention-list"),
+    btnMentionManageSkills: el<HTMLButtonElement>("btn-mention-manage-skills"),
+    btnComposerSkills: el<HTMLButtonElement>("btn-composer-skills"),
+    skillsStudioModal: el<HTMLDivElement>("skills-studio-modal"),
+    btnCloseSkillsModal: el<HTMLButtonElement>("btn-close-skills-modal"),
+    btnSkillNew: el<HTMLButtonElement>("btn-skill-new"),
+    skillsStudioList: el<HTMLDivElement>("skills-studio-list"),
+    skillEditorScopeBadge: el<HTMLSpanElement>("skill-editor-scope-badge"),
+    btnSkillInsertComposer: el<HTMLButtonElement>("btn-skill-insert-composer"),
+    btnSkillDelete: el<HTMLButtonElement>("btn-skill-delete"),
+    inpSkillSlug: el<HTMLInputElement>("inp-skill-slug"),
+    inpSkillName: el<HTMLInputElement>("inp-skill-name"),
+    inpSkillDesc: el<HTMLInputElement>("inp-skill-desc"),
+    inpSkillBody: el<HTMLTextAreaElement>("inp-skill-body"),
+    skillEditorHint: el<HTMLSpanElement>("skill-editor-hint"),
+    btnSkillSave: el<HTMLButtonElement>("btn-skill-save"),
+    artBibleStatusBadge: el<HTMLSpanElement>("art-bible-status-badge"),
+    artBiblePresetChips: el<HTMLDivElement>("art-bible-preset-chips"),
+    artBibleStyleInput: el<HTMLTextAreaElement>("art-bible-style-input"),
+    artBiblePaletteInput: el<HTMLInputElement>("art-bible-palette-input"),
+    artBiblePaletteSwatches: el<HTMLDivElement>("art-bible-palette-swatches"),
+    artBibleLightingInput: el<HTMLInputElement>("art-bible-lighting-input"),
+    artBibleCameraInput: el<HTMLInputElement>("art-bible-camera-input"),
+    artBibleAvoidInput: el<HTMLInputElement>("art-bible-avoid-input"),
+    artBibleFootHint: el<HTMLSpanElement>("art-bible-foot-hint"),
+    btnArtBibleClear: el<HTMLButtonElement>("btn-art-bible-clear"),
+    btnArtBibleSave: el<HTMLButtonElement>("btn-art-bible-save"),
     toast: el<HTMLDivElement>("toast"),
   };
 }
@@ -2634,6 +2696,7 @@ function renderProjectsHubGrid(): void {
         } finally {
           if (closingActive) {
             state.projectSwitching = false;
+            void refreshProjectSkills(state.snapshot);
             if (state.activeTab === "code") void refreshCodeExplorer();
             if (state.activeTab === "assets") void refreshWorkspaceMediaSection();
             updateStatusChrome();
@@ -4377,7 +4440,532 @@ function buildSpriteWorkshopDrawer(
   return box;
 }
 
+function renderArtBiblePaletteSwatches(rawValue: string): void {
+  const { colors } = parseHexPaletteInput(rawValue);
+  dom.artBiblePaletteSwatches.innerHTML = "";
+  for (const hex of colors) {
+    const pill = document.createElement("span");
+    pill.className = "art-palette-swatch";
+    const dot = document.createElement("span");
+    dot.className = "art-palette-dot";
+    dot.style.background = hex;
+    const label = document.createElement("span");
+    label.textContent = hex;
+    pill.append(dot, label);
+    dom.artBiblePaletteSwatches.appendChild(pill);
+  }
+}
+
+function loadArtBibleDraft(draft: ArtBibleDraft | null): void {
+  state.artBibleDraft = draft;
+  const art = draft?.artDirection;
+  state.artBiblePresetId = art?.presetId ?? "custom";
+  dom.artBibleStyleInput.value = art?.stylePrompt ?? "";
+  dom.artBiblePaletteInput.value = art?.paletteHex?.join(", ") ?? "";
+  dom.artBibleLightingInput.value = art?.lighting ?? "";
+  dom.artBibleCameraInput.value = art?.cameraStyle ?? "";
+  dom.artBibleAvoidInput.value = art?.avoidList?.join(", ") ?? "";
+  renderArtBiblePaletteSwatches(dom.artBiblePaletteInput.value);
+}
+
+function artBibleDraftForSnapshot(snap: StudioProjectSnapshot | null): ArtBibleDraft | null {
+  const pending = snap && snap.syncState.syncedCasVersion < snap.pointers.casVersion;
+  const previouslySaved = state.artBibleDraft?.projectSessionId === snap?.projectSessionId &&
+    state.artBibleDraft?.waitingForCasVersion === snap?.pointers.casVersion ? state.artBibleDraft?.artDirection : null;
+  return snap && {
+    projectSessionId: snap.projectSessionId,
+    revision: snap.pointers.previewRev,
+    casVersion: snap.pointers.casVersion,
+    artDirection: (pending ? previouslySaved : snap.constraints?.artDirection) ?? null,
+  };
+}
+
+function holdArtBibleForSnapshot(snap: StudioProjectSnapshot, artDirection: ArtDirection | null): void {
+  if (state.snapshot?.projectSessionId !== snap.projectSessionId ||
+      state.snapshot.pointers.casVersion > snap.pointers.casVersion) return;
+  loadArtBibleDraft({ ...artBibleDraftForSnapshot(snap)!, artDirection, waitingForCasVersion: snap.pointers.casVersion + 1 });
+}
+
+function canEditArtBible(snap: StudioProjectSnapshot | null): boolean {
+  const draft = state.artBibleDraft;
+  return Boolean(snap && draft?.projectSessionId === snap.projectSessionId &&
+    draft.revision === snap.pointers.previewRev && draft.casVersion === snap.pointers.casVersion &&
+    draft.waitingForCasVersion === undefined && !state.projectSwitching && !isAnyWriteRunning() &&
+    !stage.getAbState()?.active && !isSyncPendingSnapshot(snap) && !snap.needsRepair);
+}
+
+function renderArtBibleCard(): void {
+  const snap = state.snapshot;
+  const savedArt = state.artBibleDraft?.artDirection;
+  const canEdit = canEditArtBible(snap);
+
+  if (savedArt) {
+    const presetMeta = ART_DIRECTION_PRESETS.find((p) => p.id === savedArt.presetId);
+    dom.artBibleStatusBadge.textContent = presetMeta ? `已启用 · ${presetMeta.labelZh}` : "已启用 · 自定义";
+    dom.artBibleStatusBadge.classList.add("saved");
+  } else {
+    dom.artBibleStatusBadge.textContent = state.artBibleDraft?.waitingForCasVersion !== undefined
+      ? "等待版本更新" : snap ? "未设定" : "需打开项目";
+    dom.artBibleStatusBadge.classList.remove("saved");
+  }
+
+  dom.artBiblePresetChips.innerHTML = "";
+  for (const preset of ART_DIRECTION_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `art-preset-chip${state.artBiblePresetId === preset.id ? " active" : ""}`;
+    btn.textContent = preset.labelZh;
+    btn.title = preset.taglineZh;
+    btn.disabled = !canEdit;
+    btn.addEventListener("click", () => {
+      if (!canEditArtBible(state.snapshot)) return;
+      state.artBiblePresetId = preset.id;
+      dom.artBibleStyleInput.value = preset.stylePrompt;
+      dom.artBiblePaletteInput.value = preset.paletteHex.join(", ");
+      dom.artBibleLightingInput.value = preset.lighting;
+      dom.artBibleCameraInput.value = preset.cameraStyle;
+      dom.artBibleAvoidInput.value = preset.avoidList.join(", ");
+      renderArtBiblePaletteSwatches(dom.artBiblePaletteInput.value);
+      renderArtBibleCard();
+    });
+    dom.artBiblePresetChips.appendChild(btn);
+  }
+
+  dom.artBibleStyleInput.disabled = !canEdit;
+  dom.artBiblePaletteInput.disabled = !canEdit;
+  dom.artBibleLightingInput.disabled = !canEdit;
+  dom.artBibleCameraInput.disabled = !canEdit;
+  dom.artBibleAvoidInput.disabled = !canEdit;
+  dom.btnArtBibleSave.disabled = !canEdit || !desktop.updateArtDirection;
+  dom.btnArtBibleClear.disabled = !canEdit || !savedArt || !desktop.updateArtDirection;
+  renderArtBiblePaletteSwatches(dom.artBiblePaletteInput.value);
+}
+
+async function handleSaveArtBible(clear = false): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || !canEditArtBible(snap) || !desktop.updateArtDirection) return;
+  if (clear && !state.artBibleDraft?.artDirection) return;
+
+  let payload: ArtDirection | null = null;
+  if (!clear) {
+    const { colors, invalid, excessCount } = parseHexPaletteInput(dom.artBiblePaletteInput.value);
+    if (invalid.length || excessCount) {
+      showToast([
+        invalid.length ? `色板格式有误（需 #RRGGBB）：${invalid.join(", ")}` : "",
+        excessCount ? `色板最多 8 色，超出 ${excessCount} 色` : "",
+      ].filter(Boolean).join("。"), 4000);
+      return;
+    }
+    const stylePrompt = dom.artBibleStyleInput.value.trim();
+    const lighting = dom.artBibleLightingInput.value.trim();
+    const cameraStyle = dom.artBibleCameraInput.value.trim();
+    const avoidList = parseAvoidListInput(dom.artBibleAvoidInput.value);
+    if (!stylePrompt && colors.length === 0 && !lighting && !cameraStyle && avoidList.length === 0) {
+      showToast("请先选择预设或填写至少一项画风圣经内容");
+      return;
+    }
+    payload = {
+      presetId: state.artBiblePresetId,
+      stylePrompt,
+      paletteHex: colors,
+      lighting,
+      cameraStyle,
+      avoidList,
+    };
+  }
+
+  const sessionId = snap.projectSessionId;
+  const turnToken = `artbible-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  state.isMutatingTurn = true;
+  state.activeTurnToken = turnToken;
+  state.activeTurnPhase = clear ? "清除画风圣经" : "保存画风圣经";
+  updateStatusChrome();
+  renderArtBibleCard();
+
+  try {
+    const res = await desktop.updateArtDirection({
+      projectId: snap.project.projectId,
+      projectSessionId: sessionId,
+      artDirection: payload,
+      expectedRevision: snap.pointers.previewRev ?? 0,
+      expectedCasVersion: snap.pointers.casVersion,
+      turnToken,
+    });
+    if (state.snapshot?.projectSessionId !== sessionId) return;
+    if (res.committed) {
+      holdArtBibleForSnapshot(snap, payload);
+      const latest = await refreshSnapshot(sessionId);
+      if (state.snapshot?.projectSessionId !== sessionId) return;
+      renderAssetsPanel();
+      renderVersionPopover();
+      if (latest && latest.pointers.casVersion > snap.pointers.casVersion && latest.pointers.previewRev !== null) {
+        addNote(
+          "agent",
+          clear
+            ? `已清除项目画风圣经（保存为 v${latest.pointers.previewRev}）。`
+            : `已保存项目画风圣经（保存为 v${latest.pointers.previewRev}），后续 AI 改游与全平台生图将自动保持统一视觉风格。`,
+        );
+      }
+      showToast(clear ? "画风圣经已清除" : "画风圣经已保存并生效");
+    } else {
+      showToast(`保存画风圣经未通过：${res.errorMessage ?? "请稍后重试"}`, 4000);
+    }
+  } catch (err) {
+    if (state.snapshot?.projectSessionId === sessionId) {
+      showToast(`保存画风圣经失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  } finally {
+    if (state.activeTurnToken === turnToken) {
+      state.isMutatingTurn = false;
+      state.activeTurnToken = null;
+      state.activeTurnPhase = null;
+    }
+    updateStatusChrome();
+    renderArtBibleCard();
+  }
+}
+
+async function refreshProjectSkills(snap: StudioProjectSnapshot | null): Promise<void> {
+  const seq = ++state.projectSkillsSeq;
+  if (!snap || !desktop.listProjectSkills) return;
+  const sessionId = snap.projectSessionId;
+  try {
+    const res = await desktop.listProjectSkills({
+      projectId: snap.project.projectId,
+      projectSessionId: sessionId,
+    });
+    if (seq !== state.projectSkillsSeq || state.snapshot?.projectSessionId !== sessionId) return;
+    state.projectSkillsSessionId = sessionId;
+    state.projectSkills = res.skills;
+    if (document.activeElement === dom.composerInput && !state.imeComposing) updateSkillMentionFromComposer();
+    if (dom.skillsStudioModal.classList.contains("open")) renderSkillsStudioModal();
+  } catch {
+    // Keep this session's last catalog and its unsaved drafts if refreshing fails.
+  }
+}
+
+const skillMentionBlur = createSkillMentionBlurGate(
+  () => document.activeElement === dom.composerInput,
+  closeSkillMentionPopover,
+);
+
+function resetProjectSkillContext(): void {
+  ++state.projectSkillsSeq;
+  state.projectSkillsSessionId = null;
+  state.projectSkills = [];
+  state.skillsModalSelectedSlug = null;
+  state.skillsModalCreatingNew = false;
+  state.skillEditorDraft = null;
+  state.skillMutation = null;
+  closeSkillsStudioModal();
+  closeSkillMentionPopover();
+  renderSkillsStudioModal();
+}
+
+function closeSkillMentionPopover(): void {
+  skillMentionBlur.cancel();
+  state.skillMentionOpen = false;
+  state.skillMentionMatches = [];
+  state.skillMentionIndex = 0;
+  dom.skillMentionPopover?.classList.add("hidden");
+}
+
+function skillScopeLabel(scope: ProjectSkillSummary["scope"]): string {
+  if (scope === "project") return "项目自定义";
+  if (scope === "engine") return "引擎技能";
+  return "工坊技能";
+}
+
+function renderSkillMentionPopover(): void {
+  if (!state.skillMentionOpen || state.skillMentionMatches.length === 0) {
+    dom.skillMentionPopover.classList.add("hidden");
+    return;
+  }
+  dom.skillMentionPopover.classList.remove("hidden");
+  dom.skillMentionList.innerHTML = "";
+  const clampedIdx = Math.max(0, Math.min(state.skillMentionMatches.length - 1, state.skillMentionIndex));
+  state.skillMentionIndex = clampedIdx;
+  state.skillMentionMatches.forEach((skill, idx) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.role = "option";
+    item.className = `skill-mention-item${idx === clampedIdx ? " active" : ""}`;
+    item.setAttribute("aria-selected", idx === clampedIdx ? "true" : "false");
+    const top = document.createElement("div");
+    top.className = "skill-mention-top";
+    const slugEl = document.createElement("span");
+    slugEl.className = "skill-mention-slug";
+    slugEl.textContent = `$${skill.slug}`;
+    const badge = document.createElement("span");
+    badge.className = "secret-badge";
+    badge.textContent = skillScopeLabel(skill.scope);
+    top.append(slugEl, badge);
+    const desc = document.createElement("span");
+    desc.className = "skill-mention-desc";
+    desc.textContent = skill.description || skill.name;
+    item.append(top, desc);
+    item.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      insertSelectedSkillMention(skill.slug);
+    });
+    dom.skillMentionList.appendChild(item);
+  });
+}
+
+function currentProjectSkills(): ProjectSkillSummary[] {
+  return !state.projectSwitching && state.projectSkillsSessionId === state.snapshot?.projectSessionId
+    ? state.projectSkills : [];
+}
+
+function liveSkillMention() {
+  const { value, selectionStart, selectionEnd } = dom.composerInput;
+  return selectionStart !== null && selectionStart === selectionEnd
+    ? findActiveSkillTrigger(value, selectionStart) : null;
+}
+
+function insertSelectedSkillMention(slug: string, explicitInsert = false): boolean {
+  const skills = currentProjectSkills();
+  if (state.imeComposing || !skills.some((skill) => skill.slug === slug)) return false;
+  const trigger = liveSkillMention();
+  if (!trigger) {
+    if (!explicitInsert) return false;
+    const cur = dom.composerInput.value;
+    const prefix = cur && !/\s$/.test(cur) ? `${cur} ` : cur;
+    dom.composerInput.value = `${prefix}$${slug} `;
+    dom.composerInput.focus();
+    dom.composerInput.setSelectionRange(dom.composerInput.value.length, dom.composerInput.value.length);
+    closeSkillMentionPopover();
+    return true;
+  }
+  if (!explicitInsert && !filterSkillsForQuery(skills, trigger.query).slice(0, 8).some((skill) => skill.slug === slug)) return false;
+  const { nextText, nextCursor } = applySkillCompletion(dom.composerInput.value, trigger, slug);
+  dom.composerInput.value = nextText;
+  dom.composerInput.focus();
+  dom.composerInput.setSelectionRange(nextCursor, nextCursor);
+  closeSkillMentionPopover();
+  return true;
+}
+
+function updateSkillMentionFromComposer(): void {
+  const trigger = liveSkillMention();
+  if (!trigger) {
+    closeSkillMentionPopover();
+    return;
+  }
+  const matches = filterSkillsForQuery(currentProjectSkills(), trigger.query).slice(0, 8);
+  if (matches.length === 0) {
+    closeSkillMentionPopover();
+    return;
+  }
+  const previousSlug = state.skillMentionMatches[state.skillMentionIndex]?.slug;
+  state.skillMentionMatches = matches;
+  state.skillMentionOpen = true;
+  state.skillMentionIndex = Math.max(0, matches.findIndex((skill) => skill.slug === previousSlug));
+  renderSkillMentionPopover();
+}
+
+function renderSkillsStudioModal(): void {
+  dom.skillsStudioList.innerHTML = "";
+  const snap = state.projectSwitching ? null : state.snapshot;
+  const skills = currentProjectSkills();
+  const creating = Boolean(snap && state.skillsModalCreatingNew);
+  const selectedSlug = creating ? null : state.skillsModalSelectedSlug ?? skills[0]?.slug ?? null;
+  const active = skills.find((skill) => skill.slug === selectedSlug);
+  const draft = snap && (creating || selectedSlug)
+    ? resolveSkillDraft(state.skillDrafts, snap.projectSessionId, selectedSlug, active)
+    : null;
+  state.skillEditorDraft = draft;
+  state.skillsModalSelectedSlug = draft?.loadedSlug ?? null;
+  if (skills.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "agent-muted";
+    empty.style.padding = "8px";
+    empty.textContent = snap ? "当前项目暂无已加载技能，点右上角「+ 新建项目技能」创建。" : "请先打开或创建一个项目。";
+    dom.skillsStudioList.appendChild(empty);
+  }
+  for (const s of skills) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `skills-list-item${!state.skillsModalCreatingNew && state.skillsModalSelectedSlug === s.slug ? " active" : ""}`;
+    const top = document.createElement("div");
+    top.className = "skill-mention-top";
+    const slugEl = document.createElement("span");
+    slugEl.className = "skill-mention-slug";
+    slugEl.textContent = `$${s.slug}`;
+    const badge = document.createElement("span");
+    badge.className = "secret-badge";
+    badge.textContent = skillScopeLabel(s.scope);
+    top.append(slugEl, badge);
+    const desc = document.createElement("span");
+    desc.className = "skill-mention-desc";
+    desc.textContent = s.description || s.name;
+    btn.append(top, desc);
+    btn.addEventListener("click", () => {
+      if (!snap || state.projectSwitching || state.snapshot?.projectSessionId !== snap.projectSessionId) return;
+      state.skillsModalCreatingNew = false;
+      state.skillsModalSelectedSlug = s.slug;
+      renderSkillsStudioModal();
+    });
+    dom.skillsStudioList.appendChild(btn);
+  }
+
+  const editable = canWriteSkillDraft(draft, snap?.projectSessionId, state.projectSwitching);
+  const busy = state.skillMutation?.projectSessionId === snap?.projectSessionId && Boolean(snap);
+  dom.skillEditorScopeBadge.textContent = creating ? "新建项目技能" : active ? skillScopeLabel(active.scope) : "只读";
+  dom.btnSkillInsertComposer.classList.toggle("hidden", !active || creating);
+  dom.btnSkillDelete.classList.toggle("hidden", !active?.editable || !editable || creating);
+  dom.btnSkillSave.classList.toggle("hidden", !editable);
+  dom.btnSkillNew.disabled = !snap || busy;
+  dom.btnSkillSave.disabled = busy || !editable;
+  dom.btnSkillDelete.disabled = busy || !editable;
+
+  dom.inpSkillSlug.readOnly = !creating || busy;
+  dom.inpSkillName.readOnly = !editable || busy;
+  dom.inpSkillDesc.readOnly = !editable || busy;
+  dom.inpSkillBody.readOnly = !editable || busy;
+  dom.inpSkillSlug.value = draft?.slug ?? "";
+  dom.inpSkillName.value = draft?.name ?? "";
+  dom.inpSkillDesc.value = draft?.description ?? "";
+  dom.inpSkillBody.value = draft?.body ?? "";
+
+  if (creating) {
+    dom.skillEditorHint.textContent = "项目自定义技能保存在 .pressmake/skills/<slug>/SKILL.md，随时可用 $<slug> 显式调用";
+  } else {
+    dom.skillEditorHint.textContent = editable
+      ? "可编辑项目自定义技能；修改保存后下次对话立即生效"
+      : active ? "内置技能为只读；如需定制同名规则，可点击「+ 新建项目技能」用相同 slug 覆盖" : "";
+  }
+}
+
+async function openSkillsStudioModal(): Promise<void> {
+  closeSkillMentionPopover();
+  const snap = state.snapshot;
+  if (!snap || state.projectSwitching) {
+    showToast("请先打开或创建一个项目");
+    return;
+  }
+  state.skillsModalCreatingNew = false;
+  dom.skillsStudioModal.classList.add("open");
+  dom.skillsStudioModal.setAttribute("aria-hidden", "false");
+  renderSkillsStudioModal();
+  await refreshProjectSkills(snap);
+}
+
+function closeSkillsStudioModal(): void {
+  dom.skillsStudioModal.classList.remove("open");
+  dom.skillsStudioModal.setAttribute("aria-hidden", "true");
+}
+
+function captureSkillEditorDraft(): ProjectSkillDraft | null {
+  const draft = state.skillEditorDraft;
+  if (!canWriteSkillDraft(draft, state.snapshot?.projectSessionId, state.projectSwitching) || state.skillMutation ||
+      !dom.skillsStudioModal.classList.contains("open")) return null;
+  const edited = {
+    ...draft,
+    slug: draft.loadedSlug ?? dom.inpSkillSlug.value,
+    // Text inputs display a single line. Keep the original YAML scalar if the displayed value was untouched.
+    name: dom.inpSkillName.value === draft.name.replace(/[\r\n]/g, "") ? draft.name : dom.inpSkillName.value,
+    description: dom.inpSkillDesc.value === draft.description.replace(/[\r\n]/g, "")
+      ? draft.description : dom.inpSkillDesc.value,
+    body: dom.inpSkillBody.value,
+  };
+  state.skillEditorDraft = edited;
+  state.skillDrafts.set(skillDraftKey(draft.projectSessionId, draft.loadedSlug), edited);
+  return edited;
+}
+
+async function handleSaveProjectSkillFromModal(): Promise<void> {
+  const snap = state.snapshot;
+  if (!snap || !desktop.saveProjectSkill) return;
+  const draft = captureSkillEditorDraft();
+  if (!draft) return;
+  const slug = draft.slug.trim().toLowerCase();
+  const name = draft.name.trim() || slug;
+  const description = draft.description.trim();
+  const body = draft.body.trim();
+  if (!SKILL_SLUG_PATTERN.test(slug)) {
+    showToast("技能短名需为 2-48 位小写字母、数字或短横线，且至少含一个字母（如 boss-waves）", 3600);
+    return;
+  }
+  if (!body) {
+    showToast("请填写技能规范正文（Markdown）");
+    return;
+  }
+  const sessionId = draft.projectSessionId;
+  const mutation = { projectSessionId: sessionId };
+  const isCurrent = () => state.skillMutation === mutation &&
+    !state.projectSwitching && state.snapshot?.projectSessionId === sessionId;
+  state.skillMutation = mutation;
+  renderSkillsStudioModal();
+  try {
+    const res = await desktop.saveProjectSkill({
+      projectId: snap.project.projectId,
+      projectSessionId: sessionId,
+      slug,
+      name,
+      description,
+      body,
+      expectedSha256Hex: draft.expectedSha256Hex!,
+    });
+    if (!isCurrent()) return;
+    ++state.projectSkillsSeq;
+    state.projectSkillsSessionId = sessionId;
+    state.projectSkills = [res.skill, ...state.projectSkills.filter((skill) => skill.slug !== res.skill.slug)];
+    state.skillDrafts.delete(skillDraftKey(sessionId, draft.loadedSlug));
+    if (state.skillEditorDraft === draft) {
+      state.skillsModalCreatingNew = false;
+      state.skillsModalSelectedSlug = res.skill.slug;
+    }
+    await refreshProjectSkills(snap);
+    if (isCurrent()) showToast(`已保存项目技能 $${res.skill.slug}`);
+  } catch (err) {
+    if (isCurrent()) showToast(`保存技能失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+  } finally {
+    if (isCurrent()) {
+      state.skillMutation = null;
+      renderSkillsStudioModal();
+    }
+  }
+}
+
+async function handleDeleteProjectSkillFromModal(): Promise<void> {
+  const snap = state.snapshot;
+  const draft = state.skillEditorDraft;
+  if (!snap || !desktop.deleteProjectSkill || state.skillMutation || !dom.skillsStudioModal.classList.contains("open") ||
+      !canWriteSkillDraft(draft, snap.projectSessionId, state.projectSwitching) || !draft.loadedSlug ||
+      draft.loadedSlug !== state.skillsModalSelectedSlug) return;
+  const slug = draft.loadedSlug;
+  const sessionId = draft.projectSessionId;
+  const mutation = { projectSessionId: sessionId };
+  const isCurrent = () => state.skillMutation === mutation &&
+    !state.projectSwitching && state.snapshot?.projectSessionId === sessionId;
+  state.skillMutation = mutation;
+  renderSkillsStudioModal();
+  try {
+    await desktop.deleteProjectSkill({
+      projectId: snap.project.projectId,
+      projectSessionId: sessionId,
+      slug,
+    });
+    if (!isCurrent()) return;
+    ++state.projectSkillsSeq;
+    state.projectSkills = state.projectSkills.filter((skill) => skill.slug !== slug);
+    state.skillDrafts.delete(skillDraftKey(sessionId, slug));
+    if (state.skillsModalSelectedSlug === slug) state.skillsModalSelectedSlug = null;
+    await refreshProjectSkills(snap);
+    if (isCurrent()) showToast(`已删除项目技能 $${slug}`);
+  } catch (err) {
+    if (isCurrent()) showToast(`删除技能失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+  } finally {
+    if (isCurrent()) {
+      state.skillMutation = null;
+      renderSkillsStudioModal();
+    }
+  }
+}
+
 function renderAssetsPanel(): void {
+  renderArtBibleCard();
   renderMediaCapabilitiesUi();
   renderProceduralSfxStudio();
   dom.assetSlotGrid.innerHTML = "";
@@ -6967,6 +7555,7 @@ function invalidateCodeReads(): void {
 }
 
 function resetWorkspacePanels(): void {
+  resetProjectSkillContext();
   cancelStageRecording();
   dom.exportPopover.classList.remove("open");
   invalidateCodeReads();
@@ -6999,8 +7588,16 @@ function setProjectSnapshot(snap: StudioProjectSnapshot | null): void {
   const revisionChanged = previous?.pointers.casVersion !== snap?.pointers.casVersion ||
     previous?.pointers.previewRev !== snap?.pointers.previewRev;
   const syncChanged = wasSyncPending !== state.workspaceSyncPending;
+  const artBibleDraft = refreshArtBibleDraft(state.artBibleDraft, artBibleDraftForSnapshot(snap));
+  if (artBibleDraft !== state.artBibleDraft || syncChanged) {
+    loadArtBibleDraft(syncChanged && artBibleDraft?.waitingForCasVersion === undefined
+      ? artBibleDraftForSnapshot(snap) : artBibleDraft);
+    renderArtBibleCard();
+  }
   if (sessionChanged) {
+    state.skillDrafts.clear();
     resetWorkspacePanels();
+    if (!state.projectSwitching) void refreshProjectSkills(snap);
   } else if (revisionChanged || syncChanged) {
     invalidateCodeReads();
     for (const [filePath, draft] of state.codeDrafts) {
@@ -7239,7 +7836,9 @@ async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<
 }
 
 async function startZeroKeyQuickStart(): Promise<void> {
-  if (isAnyWriteRunning()) return;
+  if (isAnyWriteRunning() || state.projectSwitching) return;
+  state.projectSwitching = true;
+  resetProjectSkillContext();
   try {
     state.isBootstrapping = true;
     state.activeTurnPhase = "初始化草稿";
@@ -7251,8 +7850,11 @@ async function startZeroKeyQuickStart(): Promise<void> {
       skeletonId: "sunlit-cove",
       autoBootstrapV1: false,
     });
+    state.projectSwitching = false;
     await activateNewProjectSnapshot(snap);
   } catch (err) {
+    state.projectSwitching = false;
+    void refreshProjectSkills(await refreshSnapshot());
     state.isBootstrapping = false;
     state.activeTurnToken = null;
     state.activeTurnPhase = null;
@@ -7262,7 +7864,7 @@ async function startZeroKeyQuickStart(): Promise<void> {
 }
 
 async function handleCreateProjectFromModal(): Promise<void> {
-  if (isAnyWriteRunning()) return;
+  if (isAnyWriteRunning() || state.projectSwitching) return;
   const name = dom.inpNewProjName.value.trim();
   if (!name) {
     showToast("请填写项目名称");
@@ -7286,6 +7888,8 @@ async function handleCreateProjectFromModal(): Promise<void> {
   }
 
   closeNewProjectModal();
+  state.projectSwitching = true;
+  resetProjectSkillContext();
   try {
     state.isBootstrapping = true;
     state.activeTurnPhase = "创建项目";
@@ -7305,8 +7909,11 @@ async function handleCreateProjectFromModal(): Promise<void> {
           skeletonId,
           autoBootstrapV1: false,
         });
+    state.projectSwitching = false;
     await activateNewProjectSnapshot(snap);
   } catch (err) {
+    state.projectSwitching = false;
+    void refreshProjectSkills(await refreshSnapshot());
     state.isBootstrapping = false;
     state.activeTurnToken = null;
     state.activeTurnPhase = null;
@@ -7386,6 +7993,8 @@ async function openProjectByPath(projectDir: string): Promise<void> {
     showToast(`打开项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
   } finally {
     state.projectSwitching = false;
+    void refreshProjectSkills(state.snapshot);
+    renderArtBibleCard();
     if (state.activeTab === "code") void refreshCodeExplorer();
     if (state.activeTab === "assets") void refreshWorkspaceMediaSection();
     renderGuardrailsSection();
@@ -7552,6 +8161,7 @@ async function handleRollback(targetRevision: number): Promise<void> {
     });
 
     if (!isCurrent()) return;
+    if (res.committed) holdArtBibleForSnapshot(snap, null);
     const latestSnap = await refreshSnapshot(origSessionId);
     if (!isCurrent()) return;
 
@@ -12995,24 +13605,107 @@ function wireEvents(): void {
   // Strict IME composition hygiene for Chinese / Japanese / Korean input methods
   dom.composerInput.addEventListener("compositionstart", () => {
     state.imeComposing = true;
+    closeSkillMentionPopover();
   });
   dom.composerInput.addEventListener("compositionend", () => {
     state.imeComposing = false;
+    updateSkillMentionFromComposer();
   });
+  const updateFocusedSkillMention = () => {
+    if (document.activeElement === dom.composerInput && !state.imeComposing) updateSkillMentionFromComposer();
+  };
+  dom.composerInput.addEventListener("input", updateFocusedSkillMention);
+  dom.composerInput.addEventListener("click", updateFocusedSkillMention);
+  dom.composerInput.addEventListener("keyup", (ev) => {
+    if (ev.key !== "Escape" && !isComposerImeActive({
+      isComposing: ev.isComposing, keyCode: ev.keyCode, imeComposingState: state.imeComposing,
+    })) updateFocusedSkillMention();
+  });
+  document.addEventListener("selectionchange", updateFocusedSkillMention);
+  dom.composerInput.addEventListener("selectionchange", updateFocusedSkillMention);
+  dom.composerInput.addEventListener("focus", () => {
+    skillMentionBlur.cancel();
+    updateFocusedSkillMention();
+  });
+  dom.composerInput.addEventListener("blur", skillMentionBlur.schedule);
   dom.composerInput.addEventListener("keydown", (ev) => {
-    if (
-      shouldSubmitComposerKeydown({
-        key: ev.key,
-        shiftKey: ev.shiftKey,
-        isComposing: ev.isComposing,
-        keyCode: ev.keyCode,
-        imeComposingState: state.imeComposing,
-      })
-    ) {
+    const keyboard = {
+      key: ev.key,
+      shiftKey: ev.shiftKey,
+      isComposing: ev.isComposing,
+      keyCode: ev.keyCode,
+      imeComposingState: state.imeComposing,
+    };
+    if (isComposerImeActive(keyboard)) return;
+    if (state.skillMentionOpen && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(ev.key)) {
+      updateSkillMentionFromComposer();
+    }
+    if (state.skillMentionOpen) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        state.skillMentionIndex = (state.skillMentionIndex + 1) % state.skillMentionMatches.length;
+        renderSkillMentionPopover();
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        state.skillMentionIndex =
+          (state.skillMentionIndex - 1 + state.skillMentionMatches.length) % state.skillMentionMatches.length;
+        renderSkillMentionPopover();
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeSkillMentionPopover();
+        return;
+      }
+      if ((ev.key === "Enter" && !ev.shiftKey) || ev.key === "Tab") {
+        const picked = state.skillMentionMatches[state.skillMentionIndex];
+        if (picked && insertSelectedSkillMention(picked.slug)) {
+          ev.preventDefault();
+          return;
+        }
+      }
+    }
+    if (shouldSubmitComposerKeydown(keyboard)) {
       ev.preventDefault();
+      closeSkillMentionPopover();
       void handleComposerSubmit();
     }
   });
+  dom.btnComposerSkills.addEventListener("click", () => void openSkillsStudioModal());
+  dom.btnMentionManageSkills.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    void openSkillsStudioModal();
+  });
+  dom.btnCloseSkillsModal.addEventListener("click", () => closeSkillsStudioModal());
+  dom.skillsStudioModal.addEventListener("click", (e) => {
+    if (e.target === dom.skillsStudioModal) closeSkillsStudioModal();
+  });
+  dom.btnSkillNew.addEventListener("click", () => {
+    if (!state.snapshot || state.projectSwitching || state.skillMutation) return;
+    state.skillsModalCreatingNew = true;
+    renderSkillsStudioModal();
+    dom.inpSkillSlug.focus();
+  });
+  dom.btnSkillInsertComposer.addEventListener("click", () => {
+    if (!state.skillsModalSelectedSlug) return;
+    const slug = state.skillsModalSelectedSlug;
+    closeSkillsStudioModal();
+    insertSelectedSkillMention(slug, true);
+  });
+  for (const field of [dom.inpSkillSlug, dom.inpSkillName, dom.inpSkillDesc, dom.inpSkillBody]) {
+    field.addEventListener("input", captureSkillEditorDraft);
+  }
+  dom.btnSkillSave.addEventListener("click", () => void handleSaveProjectSkillFromModal());
+  dom.btnSkillDelete.addEventListener("click", () => void handleDeleteProjectSkillFromModal());
+
+  // M10: Art Style Bible events
+  dom.artBiblePaletteInput.addEventListener("input", () => {
+    renderArtBiblePaletteSwatches(dom.artBiblePaletteInput.value);
+  });
+  dom.btnArtBibleSave.addEventListener("click", () => void handleSaveArtBible(false));
+  dom.btnArtBibleClear.addEventListener("click", () => void handleSaveArtBible(true));
   dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
   dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
   dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
