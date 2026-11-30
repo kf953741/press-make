@@ -4273,6 +4273,10 @@ select:focus-visible {
   overflow-y: auto;
 }
 
+.timeline-body[hidden] {
+  display: none;
+}
+
 .timeline-step {
   display: flex;
   flex-direction: column;

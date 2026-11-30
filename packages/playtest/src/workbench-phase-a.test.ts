@@ -818,4 +818,84 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await candidate.getByRole("button", { name: "采用此图" }).click();
     await expect.poll(() => slot.locator(".slot-candidate-error").textContent()).toContain("宽高比例");
   });
+
+  it("auto-scrolls the live timeline body to the latest step without snapping back on timer ticks or manual scroll-up", async () => {
+    await openWorkbench({ aiReady: true });
+    await send("Build a tiny glade garden");
+    const state1 = await page.evaluate(() => {
+      const { qa } = window as FixtureWindow;
+      const token = String(qa.agentRequests[0]?.turnToken);
+      qa.emit({ type: "turn_started" }, token);
+      for (let i = 1; i <= 16; i++) {
+        qa.emit({ type: "tool_started", callId: `c-${i}`, toolName: "commandExecution", target: `step-${i}` }, token);
+        qa.emit({
+          type: "tool_finished",
+          callId: `c-${i}`,
+          toolName: "commandExecution",
+          ok: true,
+          durationMs: 25 + i,
+          summary: `Completed step ${i}`,
+        }, token);
+      }
+      qa.emit({ type: "tool_started", callId: "c-17", toolName: "pressmake_playtest_candidate", target: "desktop+mobile" }, token);
+      const body = document.querySelector<HTMLElement>(".live-stream-card .timeline-body")!;
+      (window as unknown as { __liveTimelineBody?: HTMLElement }).__liveTimelineBody = body;
+      return {
+        overflow: body.scrollHeight > body.clientHeight,
+        distanceToBottom: body.scrollHeight - body.clientHeight - body.scrollTop,
+        scrollTop: body.scrollTop,
+        timer: document.querySelector(".live-stream-card .timeline-head-right span")?.textContent ?? "",
+        headline: document.querySelector(".live-stream-card .timeline-headline")?.textContent ?? "",
+      };
+    });
+
+    expect(state1.overflow).toBe(true);
+    expect(state1.scrollTop).toBeGreaterThan(0);
+    expect(state1.distanceToBottom).toBeLessThanOrEqual(2);
+    expect(state1.headline).toContain("候选试玩自检");
+
+    // Wait past a 1s live progress timer tick: timer updates, DOM node persists, and scroll stays at the bottom (never resets to 0).
+    await expect.poll(() => page.locator(".live-stream-card .timeline-head-right span").first().textContent())
+      .not.toBe(state1.timer);
+    const afterTick = await page.evaluate(() => {
+      const body = document.querySelector<HTMLElement>(".live-stream-card .timeline-body")!;
+      return {
+        sameNode: body === (window as unknown as { __liveTimelineBody?: HTMLElement }).__liveTimelineBody,
+        scrollTop: body.scrollTop,
+        distanceToBottom: body.scrollHeight - body.clientHeight - body.scrollTop,
+      };
+    });
+    expect(afterTick.sameNode).toBe(true);
+    expect(afterTick.scrollTop).toBeGreaterThan(0);
+    expect(afterTick.distanceToBottom).toBeLessThanOrEqual(2);
+
+    // Manually scroll up to inspect early steps: subsequent steps and ticks must NOT yank the user away.
+    const afterManualScrollUp = await page.evaluate(() => {
+      const { qa } = window as FixtureWindow;
+      const body = document.querySelector<HTMLElement>(".live-stream-card .timeline-body")!;
+      body.scrollTop = 12;
+      body.dispatchEvent(new Event("scroll"));
+      const token = String(qa.agentRequests[0]?.turnToken);
+      qa.emit({ type: "tool_finished", callId: "c-17", toolName: "pressmake_playtest_candidate", ok: true, durationMs: 420, summary: "12/12 passed" }, token);
+      qa.emit({ type: "tool_started", callId: "c-18", toolName: "godot_run_headless", target: "scripts/main.gd" }, token);
+      return { scrollTop: body.scrollTop };
+    });
+    expect(afterManualScrollUp.scrollTop).toBe(12);
+
+    // Collapse & re-expand the timeline header: body hides cleanly when collapsed, then resumes following the bottom when reopened.
+    const head = page.locator(".live-stream-card .timeline-head");
+    await head.click();
+    await expect.poll(() => page.locator(".live-stream-card .timeline-body").isVisible()).toBe(false);
+    await head.click();
+    await expect.poll(() => page.locator(".live-stream-card .timeline-body").isVisible()).toBe(true);
+    const afterReopen = await page.evaluate(() => {
+      const body = document.querySelector<HTMLElement>(".live-stream-card .timeline-body")!;
+      return {
+        scrollTop: body.scrollTop,
+        distanceToBottom: body.scrollHeight - body.clientHeight - body.scrollTop,
+      };
+    });
+    expect(afterReopen.scrollTop).toBeGreaterThan(0);
+    expect(afterReopen.distanceToBottom).toBeLessThanOrEqual(2);
+  });
 });

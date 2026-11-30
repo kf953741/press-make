@@ -33,6 +33,8 @@ export function createStreamView(context: StreamViewContext) {
     restoredChatHistorySeq: 0,
     streamNotes: [] as StreamNote[],
     liveTimelineExpanded: true,
+    liveTimelineFollowBottom: true,
+    liveTimelineScrollTop: 0,
     expandedTimelineNoteIds: new Set<string>(),
     staleFailureAttemptIds: new Set<string>(),
     questionnaireAnswersById: new Map<string, Record<string, string | string[]>>(),
@@ -183,6 +185,59 @@ export function createStreamView(context: StreamViewContext) {
     return `${(ms / 1000).toFixed(1)}s`;
   }
 
+  function createTimelineStepElement(step: TurnTimelineStep): HTMLDivElement {
+    const row = document.createElement("div");
+    row.className = `timeline-step ${step.status}`;
+
+    const top = document.createElement("div");
+    top.className = "timeline-step-row";
+
+    const icon = document.createElement("span");
+    icon.className = "timeline-icon";
+    icon.textContent = step.status === "running" ? "▸" : step.status === "error" ? "✕" : "✓";
+
+    const lbl = document.createElement("span");
+    lbl.className = "timeline-step-label";
+    lbl.textContent = step.label;
+    top.append(icon, lbl);
+
+    if (step.target) {
+      const tgt = document.createElement("span");
+      tgt.className = "timeline-step-target";
+      tgt.textContent = step.target;
+      tgt.title = step.target;
+      top.appendChild(tgt);
+    }
+
+    const meta = document.createElement("span");
+    meta.className = "timeline-step-meta";
+    if (step.durationMs !== undefined && step.status !== "running") {
+      const dur = document.createElement("span");
+      dur.textContent = formatDurationMs(step.durationMs);
+      meta.appendChild(dur);
+    }
+    if (step.kind === "tool" && step.status !== "running") {
+      const badge = document.createElement("span");
+      badge.className = `timeline-ok-badge ${step.status === "done" ? "ok" : "fail"}`;
+      badge.textContent = step.status === "done" ? "OK" : "FAIL";
+      meta.appendChild(badge);
+    }
+    if (meta.childElementCount > 0) {
+      top.appendChild(meta);
+    }
+
+    row.appendChild(top);
+
+    const detailText = step.summary || step.snippet;
+    if (detailText) {
+      const det = document.createElement("div");
+      det.className = "timeline-step-detail";
+      det.textContent = detailText;
+      row.appendChild(det);
+    }
+    return row;
+  }
+
   function createTimelineCardElement(opts: {
     steps: readonly TurnTimelineStep[];
     isLive: boolean;
@@ -235,56 +290,7 @@ export function createStreamView(context: StreamViewContext) {
       const body = document.createElement("div");
       body.className = "timeline-body";
       for (const step of opts.steps) {
-        const row = document.createElement("div");
-        row.className = `timeline-step ${step.status}`;
-
-        const top = document.createElement("div");
-        top.className = "timeline-step-row";
-
-        const icon = document.createElement("span");
-        icon.className = "timeline-icon";
-        icon.textContent = step.status === "running" ? "▸" : step.status === "error" ? "✕" : "✓";
-
-        const lbl = document.createElement("span");
-        lbl.className = "timeline-step-label";
-        lbl.textContent = step.label;
-        top.append(icon, lbl);
-
-        if (step.target) {
-          const tgt = document.createElement("span");
-          tgt.className = "timeline-step-target";
-          tgt.textContent = step.target;
-          tgt.title = step.target;
-          top.appendChild(tgt);
-        }
-
-        const meta = document.createElement("span");
-        meta.className = "timeline-step-meta";
-        if (step.durationMs !== undefined && step.status !== "running") {
-          const dur = document.createElement("span");
-          dur.textContent = formatDurationMs(step.durationMs);
-          meta.appendChild(dur);
-        }
-        if (step.kind === "tool" && step.status !== "running") {
-          const badge = document.createElement("span");
-          badge.className = `timeline-ok-badge ${step.status === "done" ? "ok" : "fail"}`;
-          badge.textContent = step.status === "done" ? "OK" : "FAIL";
-          meta.appendChild(badge);
-        }
-        if (meta.childElementCount > 0) {
-          top.appendChild(meta);
-        }
-
-        row.appendChild(top);
-
-        const detailText = step.summary || step.snippet;
-        if (detailText) {
-          const det = document.createElement("div");
-          det.className = "timeline-step-detail";
-          det.textContent = detailText;
-          row.appendChild(det);
-        }
-        body.appendChild(row);
+        body.appendChild(createTimelineStepElement(step));
       }
       card.appendChild(body);
     }
@@ -581,14 +587,101 @@ export function createStreamView(context: StreamViewContext) {
     return card;
   }
 
-  let liveAssistant: { card: HTMLDivElement; prose: HTMLDivElement; timeline?: HTMLDivElement } | null = null;
+  let liveAssistant: {
+    card: HTMLDivElement;
+    prose: HTMLDivElement;
+    timeline?: HTMLDivElement;
+    timelineHead?: HTMLButtonElement;
+    timelineHeadline?: HTMLSpanElement;
+    timelineTimer?: HTMLSpanElement;
+    timelineCount?: HTMLSpanElement;
+    timelineChev?: HTMLSpanElement;
+    timelineBody?: HTMLDivElement;
+    syncingTimelineScroll?: boolean;
+  } | null = null;
 
   function isChatNearBottom(): boolean {
     const chat = dom.chatScroll;
     return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 64;
   }
 
-  function renderLiveStream(update: "all" | "timeline" | "text" = "all"): void {
+  function isTimelineBodyNearBottom(body: HTMLDivElement): boolean {
+    return body.scrollHeight - body.scrollTop - body.clientHeight <= 24;
+  }
+
+  function syncLiveTimelineBodyScroll(live: NonNullable<typeof liveAssistant>): void {
+    const body = live.timelineBody;
+    if (!body || body.hidden) return;
+    live.syncingTimelineScroll = true;
+    if (localState.liveTimelineFollowBottom) {
+      body.scrollTop = body.scrollHeight;
+      localState.liveTimelineScrollTop = body.scrollTop;
+    } else {
+      const maxTop = Math.max(0, body.scrollHeight - body.clientHeight);
+      body.scrollTop = Math.min(localState.liveTimelineScrollTop, maxTop);
+    }
+    live.syncingTimelineScroll = false;
+  }
+
+  function ensureLiveTimelineElements(live: NonNullable<typeof liveAssistant>): void {
+    if (live.timeline) return;
+    const timeline = document.createElement("div");
+    timeline.className = "timeline-card is-live";
+
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "timeline-head";
+
+    const left = document.createElement("span");
+    left.className = "timeline-head-left";
+    const dot = document.createElement("span");
+    dot.className = "status-dot pulse";
+    const titleEl = document.createElement("span");
+    titleEl.className = "timeline-headline";
+    left.append(dot, titleEl);
+
+    const right = document.createElement("span");
+    right.className = "timeline-head-right";
+    const timerEl = document.createElement("span");
+    const countEl = document.createElement("span");
+    countEl.className = "timeline-count-pill";
+    const chev = document.createElement("span");
+    right.append(timerEl, countEl, chev);
+
+    head.append(left, right);
+    head.addEventListener("click", () => {
+      localState.liveTimelineExpanded = !localState.liveTimelineExpanded;
+      if (localState.liveTimelineExpanded) {
+        localState.liveTimelineFollowBottom = true;
+      }
+      renderLiveStream("timeline");
+    });
+
+    const body = document.createElement("div");
+    body.className = "timeline-body";
+    body.hidden = true;
+    body.addEventListener(
+      "scroll",
+      () => {
+        if (live.syncingTimelineScroll) return;
+        localState.liveTimelineFollowBottom = isTimelineBodyNearBottom(body);
+        localState.liveTimelineScrollTop = body.scrollTop;
+      },
+      { passive: true },
+    );
+
+    timeline.append(head, body);
+    live.card.prepend(timeline);
+    live.timeline = timeline;
+    live.timelineHead = head;
+    live.timelineHeadline = titleEl;
+    live.timelineTimer = timerEl;
+    live.timelineCount = countEl;
+    live.timelineChev = chev;
+    live.timelineBody = body;
+  }
+
+  function renderLiveStream(update: "all" | "timeline" | "text" | "tick" = "all"): void {
     if (!turnState.isMutatingTurn || (!turnState.liveStreamText && !turnState.liveTimeline.length && !turnState.liveStreamSteps.length)) {
       liveAssistant?.card.remove();
       liveAssistant = null;
@@ -605,11 +698,28 @@ export function createStreamView(context: StreamViewContext) {
       liveAssistant = { card, prose };
     }
     const live = liveAssistant;
-    if (live.card.parentElement !== dom.chatScroll) dom.chatScroll.appendChild(live.card);
+    const reattached = live.card.parentElement !== dom.chatScroll;
+    if (reattached) dom.chatScroll.appendChild(live.card);
+
+    const elapsedSec = turnState.activeTurnStartedAtMs
+      ? Math.max(0, Math.floor((Date.now() - turnState.activeTurnStartedAtMs) / 1000))
+      : 0;
+
+    if (update === "tick" && live.timeline && live.timelineTimer) {
+      live.timelineTimer.textContent = formatElapsedShort(elapsedSec);
+      if (reattached) syncLiveTimelineBodyScroll(live);
+      return;
+    }
+
     if (update !== "text" || !live.timeline) {
-      const elapsedSec = turnState.activeTurnStartedAtMs
-        ? Math.max(0, Math.floor((Date.now() - turnState.activeTurnStartedAtMs) / 1000))
-        : 0;
+      const hadLiveTimeline = Boolean(live.timeline);
+      ensureLiveTimelineElements(live);
+      const body = live.timelineBody!;
+      if (hadLiveTimeline && !reattached && !body.hidden && body.scrollHeight > body.clientHeight + 2) {
+        localState.liveTimelineFollowBottom = isTimelineBodyNearBottom(body);
+        localState.liveTimelineScrollTop = body.scrollTop;
+      }
+
       const activeStep =
         [...turnState.liveTimeline].reverse().find((s) => s.status === "running") ??
         turnState.liveTimeline[turnState.liveTimeline.length - 1];
@@ -632,22 +742,29 @@ export function createStreamView(context: StreamViewContext) {
               startedAtMs: turnState.activeTurnStartedAtMs ?? Date.now(),
             }));
 
-      const timeline = createTimelineCardElement({
-        steps: timelineSteps,
-        isLive: true,
-        expanded: localState.liveTimelineExpanded,
-        headline,
-        elapsedSec,
-        overallStatus: "running",
-        onToggle: () => {
-          localState.liveTimelineExpanded = !localState.liveTimelineExpanded;
-          renderLiveStream("timeline");
-        },
-      });
-      if (live.timeline) live.timeline.replaceWith(timeline);
-      else live.card.prepend(timeline);
-      live.timeline = timeline;
+      live.timelineHead!.setAttribute("aria-expanded", String(localState.liveTimelineExpanded));
+      live.timelineHeadline!.textContent = headline;
+      live.timelineTimer!.textContent = formatElapsedShort(elapsedSec);
+      live.timelineCount!.textContent = `${timelineSteps.length} 步`;
+      live.timelineChev!.textContent = localState.liveTimelineExpanded ? "▾" : "▸";
+
+      const showBody = localState.liveTimelineExpanded && timelineSteps.length > 0;
+      body.hidden = !showBody;
+      if (showBody) {
+        body.replaceChildren(...timelineSteps.map((step) => createTimelineStepElement(step)));
+        syncLiveTimelineBodyScroll(live);
+        if (localState.liveTimelineFollowBottom) {
+          requestAnimationFrame(() => {
+            if (liveAssistant === live && localState.liveTimelineFollowBottom) {
+              syncLiveTimelineBodyScroll(live);
+            }
+          });
+        }
+      }
+    } else if (reattached) {
+      syncLiveTimelineBodyScroll(live);
     }
+
     if (update !== "timeline") {
       live.prose.hidden = !turnState.liveStreamText;
       live.prose.textContent = turnState.liveStreamText;
@@ -1305,6 +1422,8 @@ export function createStreamView(context: StreamViewContext) {
 
   function expandLiveTimeline(): void {
     localState.liveTimelineExpanded = true;
+    localState.liveTimelineFollowBottom = true;
+    localState.liveTimelineScrollTop = 0;
   }
 
   function retainFailureNotesAfterRollback(): void {

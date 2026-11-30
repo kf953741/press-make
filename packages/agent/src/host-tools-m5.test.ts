@@ -738,4 +738,102 @@ rl.on("line", (line) => {
       ok: false, text: expect.stringContaining("manifest publication lost its destination"),
     });
   });
+
+  it("filters Codex userMessage/dynamicToolCall noise, strips zsh -lc wrapper, and separates commentary from final_answer", async () => {
+    const fakeCodex = path.join(tempRoot, "fake-codex-timeline-hygiene.mjs");
+    await writeFile(
+      fakeCodex,
+      `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let threadId = "thr-hygiene";
+let turnId = "turn-hygiene";
+let waitingDyn = false;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: { userAgent: "fake-codex/0.172.0" } });
+  if (msg.method === "config/read") return send({ id: msg.id, result: { config: {} } });
+  if (msg.method === "thread/start") {
+    const profile = msg.params.permissions;
+    const fsPerm = msg.params.config.permissions[profile].filesystem;
+    const writableRoots = Object.entries(fsPerm).filter(([, v]) => v === "write").map(([k]) => k);
+    return send({
+      id: msg.id,
+      result: {
+        thread: { id: threadId },
+        activePermissionProfile: { id: profile },
+        sandbox: { type: "workspaceWrite", writableRoots, networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+      },
+    });
+  }
+  if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: "item/started", params: { threadId, turnId, item: { id: "um-1", type: "userMessage" } } });
+    send({ method: "item/completed", params: { threadId, turnId, item: { id: "um-1", type: "userMessage", status: "completed" } } });
+    send({ method: "item/started", params: { threadId, turnId, item: { id: "msg-1", type: "agentMessage", phase: "commentary" } } });
+    send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "msg-1", delta: "Inspecting project first." } });
+    send({ method: "item/completed", params: { threadId, turnId, item: { id: "msg-1", type: "agentMessage", phase: "commentary", text: "Inspecting project first." } } });
+    send({ method: "item/started", params: { threadId, turnId, item: { id: "dyn-call-1", type: "dynamicToolCall", tool: "pressmake_get_stage_context" } } });
+    waitingDyn = true;
+    send({ id: 77, method: "item/tool/call", params: { threadId, turnId, callId: "dyn-call-1", tool: "pressmake_get_stage_context", arguments: {} } });
+    return;
+  }
+  if (waitingDyn && msg.id === 77) {
+    waitingDyn = false;
+    send({ method: "item/completed", params: { threadId, turnId, item: { id: "dyn-call-1", type: "dynamicToolCall", status: "completed" } } });
+    send({
+      method: "item/started",
+      params: { threadId, turnId, item: { id: "cmd-zsh", type: "commandExecution", command: "/bin/zsh -lc 'cat scripts/main.gd'" } },
+    });
+    send({
+      method: "item/completed",
+      params: { threadId, turnId, item: { id: "cmd-zsh", type: "commandExecution", command: "/bin/zsh -lc 'cat scripts/main.gd'", status: "completed", aggregatedOutput: "extends Node3D" } },
+    });
+    send({ method: "item/started", params: { threadId, turnId, item: { id: "msg-2", type: "agentMessage", phase: "final_answer" } } });
+    send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "msg-2", delta: "Built the clean final answer." } });
+    send({ method: "item/completed", params: { threadId, turnId, item: { id: "msg-2", type: "agentMessage", phase: "final_answer", text: "Built the clean final answer." } } });
+    send({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed" } } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const events: RuntimeEvent[] = [];
+    const session = new CodexCodingSession({
+      sandboxBaseDir: path.join(tempRoot, "codex-hygiene-sandbox"),
+      spawnSpec: { command: process.execPath, args: [fakeCodex] },
+    });
+
+    const res = await session.run(
+      {
+        attemptId: "att-codex-hygiene",
+        command: makeCmd("cmd-codex-hygiene", "Check timeline hygiene"),
+        workspaceDir,
+        systemPrompt: "System",
+        userPrompt: "Check timeline hygiene",
+      },
+      (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+    );
+
+    expect(res.settled).toBe(true);
+    const starts = events.filter((e): e is Extract<RuntimeEvent, { type: "tool_started" }> => e.type === "tool_started");
+    const ends = events.filter((e): e is Extract<RuntimeEvent, { type: "tool_finished" }> => e.type === "tool_finished");
+    expect(starts.map((e) => e.toolName)).toEqual(["pressmake_get_stage_context", "commandExecution"]);
+    expect(ends.map((e) => e.toolName)).toEqual(["pressmake_get_stage_context", "commandExecution"]);
+    expect(ends[0]?.summary).not.toBe("completed");
+    expect(starts[1]?.target).toBe("cat scripts/main.gd");
+
+    const streamed = events
+      .filter((e): e is Extract<RuntimeEvent, { type: "assistant_delta" }> => e.type === "assistant_delta")
+      .map((e) => e.text)
+      .join("");
+    expect(streamed).toBe("Inspecting project first.\n\nBuilt the clean final answer.");
+    expect(res.finalText).toBe("Built the clean final answer.");
+  });
 });

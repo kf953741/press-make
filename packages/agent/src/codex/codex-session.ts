@@ -49,6 +49,22 @@ const IDLE_TIMEOUT_MS = 180_000;
 const MAX_TURN_TIMEOUT_MS = 1_800_000;
 const MAX_INLINE_IMAGES_PER_TURN = 4;
 
+/**
+ * Codex protocol item types that must NOT emit generic timeline tool events:
+ * - `agentMessage`/`userMessage`/`reasoning` are conversation items, not tools.
+ * - `dynamicToolCall` duplicates host `item/tool/call` (`pressmake_*` / `godot_*`) events
+ *   with the same callId, previously leaving an orphaned running `dynamicToolCall` step.
+ */
+const NON_TIMELINE_CODEX_ITEM_TYPES = new Set([
+  "agentmessage",
+  "usermessage",
+  "reasoning",
+  "dynamictoolcall",
+  "contextcompaction",
+  "enteredreviewmode",
+  "exitedreviewmode",
+]);
+
 interface CodexTranscriptEntry {
   role: "user" | "assistant";
   text: string;
@@ -208,8 +224,32 @@ function tailThinkingSnippet(raw: string, maxLen = 280): string {
   return `…${collapsed.slice(collapsed.length - (maxLen - 1)).trimStart()}`;
 }
 
+function formatCodexCommandPreview(rawCmd: string): string {
+  let cmd = rawCmd.trim();
+  const shellWrap = /^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/i.exec(cmd);
+  if (shellWrap?.[1]) {
+    let inner = shellWrap[1].trim();
+    if (
+      (inner.startsWith("'") && inner.endsWith("'")) ||
+      (inner.startsWith('"') && inner.endsWith('"'))
+    ) {
+      inner = inner.slice(1, -1).trim();
+    }
+    if (inner) cmd = inner;
+  }
+  const firstMeaningfulLine = cmd
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("#"));
+  return truncateSingleLine(firstMeaningfulLine || cmd, 180);
+}
+
 function extractCodexToolTarget(obj: Record<string, unknown> | undefined): string | undefined {
   if (!obj) return undefined;
+  const actionQuery = asRecord(obj.action)?.query;
+  if (typeof actionQuery === "string" && actionQuery.trim()) {
+    return truncateSingleLine(actionQuery, 180);
+  }
   for (const key of [
     "path",
     "file_path",
@@ -225,14 +265,17 @@ function extractCodexToolTarget(obj: Record<string, unknown> | undefined): strin
     "assetId",
     "sceneId",
     "url",
+    "tool",
   ]) {
     const val = obj[key];
     if (typeof val === "string" && val.trim()) {
-      return truncateSingleLine(val, 180);
+      return key === "command" ? formatCodexCommandPreview(val) : truncateSingleLine(val, 180);
     }
     if (Array.isArray(val) && val.every((v) => typeof v === "string")) {
       const joined = val.join(" ").trim();
-      if (joined) return truncateSingleLine(joined, 180);
+      if (joined) {
+        return key === "command" ? formatCodexCommandPreview(joined) : truncateSingleLine(joined, 180);
+      }
     }
   }
   if (Array.isArray(obj.changes) && obj.changes.length > 0) {
@@ -648,6 +691,8 @@ export class CodexCodingSession implements CodingSession {
       attemptAbort.signal.throwIfAborted();
 
       let streamedText = "";
+      let activeAgentItemId: string | null = null;
+      let finalAnswerText = "";
       let thinkingChars = 0;
       let thinkingBuffer = "";
       let lastThinkingEmitAt = 0;
@@ -765,7 +810,25 @@ export class CodexCodingSession implements CodingSession {
           const ts = new Date().toISOString();
           if (method === "item/agentMessage/delta" || method === "agentMessage/delta") {
             const delta = typeof params.delta === "string" ? params.delta : "";
+            const deltaItemId = typeof params.itemId === "string" ? params.itemId : undefined;
             if (delta) {
+              if (
+                deltaItemId &&
+                activeAgentItemId &&
+                deltaItemId !== activeAgentItemId &&
+                streamedText.trim().length > 0 &&
+                !streamedText.endsWith("\n\n")
+              ) {
+                const sep = streamedText.endsWith("\n") ? "\n" : "\n\n";
+                streamedText += sep;
+                emit({
+                  type: "assistant_delta",
+                  attemptId: request.attemptId,
+                  text: sep,
+                  timestamp: ts,
+                });
+              }
+              if (deltaItemId) activeAgentItemId = deltaItemId;
               streamedText += delta;
               emit({
                 type: "assistant_delta",
@@ -825,14 +888,35 @@ export class CodexCodingSession implements CodingSession {
             const item = asRecord(params.item);
             const itemId = typeof item?.id === "string" ? item.id : undefined;
             const itemType = typeof item?.type === "string" ? item.type : undefined;
-            if (itemId && itemType && itemType !== "agentMessage" && itemType !== "reasoning") {
+            const normType = itemType?.toLowerCase();
+            if (normType === "agentmessage") {
+              if (
+                itemId &&
+                activeAgentItemId &&
+                itemId !== activeAgentItemId &&
+                streamedText.trim().length > 0 &&
+                !streamedText.endsWith("\n\n")
+              ) {
+                const sep = streamedText.endsWith("\n") ? "\n" : "\n\n";
+                streamedText += sep;
+                emit({
+                  type: "assistant_delta",
+                  attemptId: request.attemptId,
+                  text: sep,
+                  timestamp: ts,
+                });
+              }
+              if (itemId) activeAgentItemId = itemId;
+              return;
+            }
+            if (itemId && itemType && normType && !NON_TIMELINE_CODEX_ITEM_TYPES.has(normType)) {
               toolStarts.set(itemId, Date.now());
               const target = extractCodexToolTarget(item);
               emit({
                 type: "tool_started",
                 attemptId: request.attemptId,
                 callId: itemId,
-                toolName: itemType === "imageGeneration" ? "generate_image" : itemType,
+                toolName: normType === "imagegeneration" ? "generate_image" : itemType,
                 ...(target ? { target } : {}),
                 timestamp: ts,
               });
@@ -843,7 +927,8 @@ export class CodexCodingSession implements CodingSession {
             const item = asRecord(params.item);
             const itemId = typeof item?.id === "string" ? item.id : undefined;
             const itemType = typeof item?.type === "string" ? item.type : undefined;
-            if (itemType === "reasoning") {
+            const normType = itemType?.toLowerCase();
+            if (normType === "reasoning") {
               const reasoningText = extractCodexReasoningText(item);
               if (reasoningText && !thinkingBuffer.includes(reasoningText.slice(0, 48))) {
                 thinkingChars += reasoningText.length;
@@ -860,8 +945,16 @@ export class CodexCodingSession implements CodingSession {
               }
               return;
             }
-            if (itemType === "agentMessage" && typeof item?.text === "string" && !streamedText) {
-              streamedText = item.text;
+            if (normType === "agentmessage") {
+              const itemText = typeof item?.text === "string" ? item.text.trim() : "";
+              const phase = typeof item?.phase === "string" ? item.phase : undefined;
+              if (phase === "final_answer" && itemText) {
+                finalAnswerText = itemText;
+              }
+              if (itemText && !streamedText) {
+                streamedText = itemText;
+              }
+              return;
             }
             if (
               itemType === "imageGeneration" &&
@@ -930,7 +1023,7 @@ export class CodexCodingSession implements CodingSession {
               imageImports.set(itemId, importTask);
               return;
             }
-            if (itemId && itemType && itemType !== "agentMessage" && itemType !== "reasoning") {
+            if (itemId && itemType && normType && !NON_TIMELINE_CODEX_ITEM_TYPES.has(normType)) {
               const startMs = toolStarts.get(itemId) ?? Date.now();
               toolStarts.delete(itemId);
               const summary = extractCodexItemSummary(item);
@@ -1304,6 +1397,8 @@ export class CodexCodingSession implements CodingSession {
       // Mark server healthy for pool reuse ONLY on clean non-aborted completion!
       serverHealthyForPool = !server.isClosed() && !attemptAbort.signal.aborted;
 
+      const resolvedFinalText = finalAnswerText.trim() || streamedText.trim();
+
       // Advance accepted `(threadId, lastTurnId, transcript)` ONLY in execute mode; Plan Mode never mutates history!
       if (mode === "execute") {
         this.threadId = activeThreadId;
@@ -1317,7 +1412,7 @@ export class CodexCodingSession implements CodingSession {
           { role: "user" as const, text: request.userPrompt.slice(0, 800), at: now },
           {
             role: "assistant" as const,
-            text: (streamedText.trim() || "Applied requested changes.").slice(0, 800),
+            text: (resolvedFinalText || "Applied requested changes.").slice(0, 800),
             at: now,
           },
         ].slice(-16);
@@ -1328,7 +1423,7 @@ export class CodexCodingSession implements CodingSession {
         disposition: "settled",
         settled: true,
         cancelled: false,
-        finalText: streamedText.trim(),
+        finalText: resolvedFinalText,
         inputTokens,
         ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
         outputTokens,

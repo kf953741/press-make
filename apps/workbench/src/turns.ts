@@ -342,7 +342,7 @@ export function createTurnController(context: TurnControllerContext) {
     ];
     if (turnState.liveProgressTimerId !== null) window.clearInterval(turnState.liveProgressTimerId);
     turnState.liveProgressTimerId = window.setInterval(() => {
-      if (turnState.isMutatingTurn) context.stream.renderLiveStream("timeline");
+      if (turnState.isMutatingTurn) context.stream.renderLiveStream("tick");
     }, 1000);
   }
 
@@ -1006,14 +1006,43 @@ export function createTurnController(context: TurnControllerContext) {
           return "AI 生成配音";
         case "pressmake_playtest_candidate":
           return "候选试玩自检";
+        case "pressmake_get_stage_context":
+          return "读取舞台与配置上下文";
         case "pressmake_image_process":
           return "处理精灵贴图";
+        case "pressmake_check_pixel_art":
+          return "检查像素画规范";
+        case "pressmake_library_search":
+          return "检索素材库";
+        case "pressmake_library_use":
+          return "导入素材库资源";
         case "pressmake_generate_audio":
           return "合成程序化音效";
         case "pressmake_submit_plan":
           return "整理执行方案";
         case "pressmake_ask_questionnaire":
           return "生成澄清问卷";
+        case "pressmake_update_config":
+        case "pressmake_patch_config":
+          return "更新调参配置";
+        case "godot_status":
+          return "检查 Godot 环境";
+        case "godot_run_headless":
+          return "Godot 无头启动自检";
+        case "godot_export_web":
+          return "导出 Godot Web 构建";
+        case "godot_inspect_scene":
+          return "检查 Godot 场景结构";
+        case "commandExecution":
+        case "exec_command":
+          return "执行终端命令";
+        case "webSearch":
+        case "web_search":
+          return "联网搜索";
+        case "fileChange":
+          return "修改文件";
+        case "mcpToolCall":
+          return "调用外部工具";
         case "write_file":
           return "写入文件";
         case "edit_file":
@@ -1230,6 +1259,7 @@ export function createTurnController(context: TurnControllerContext) {
               ? ev.errorMessage.trim()
               : undefined;
         const matched =
+          (callId ? [...turnState.liveTimeline].reverse().find((s) => s.callId === callId && s.status === "running") : undefined) ??
           (callId ? [...turnState.liveTimeline].reverse().find((s) => s.callId === callId) : undefined) ??
           [...turnState.liveTimeline]
             .reverse()
