@@ -20,6 +20,7 @@ import type {
   GameConfig,
   GeneratedTurnImage,
   ImageAdapterProtocol,
+  InterruptedTurnSummary,
   LockedRule,
   MediaCapabilitiesStatus,
   MediaDefaults,
@@ -294,6 +295,7 @@ export interface LanPreviewSessionInfo {
   seed: number;
   sceneId: string;
   qrSvg: string;
+  expiresAt?: string;
 }
 
 export interface CompactChatSessionResult {
@@ -593,7 +595,12 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     revision?: number;
-  }): Promise<{ items: ChatHistoryItem[]; adapterKind: string; revision: number }>;
+  }): Promise<{
+    items: ChatHistoryItem[];
+    adapterKind: string;
+    revision: number;
+    interruptedTurn?: InterruptedTurnSummary;
+  }>;
   generateAndAdoptAsset(req: {
     projectId: string;
     projectSessionId: string;
@@ -928,6 +935,8 @@ export interface PressMakeDesktopBridge {
   }): Promise<{ started: true; executablePath: string; pid?: number }>;
   setWindowTheme(req: { theme: WorkbenchTheme }): Promise<{ ok: boolean; theme: WorkbenchTheme }>;
   copyTextToClipboard?(text: string): Promise<{ ok: true }>;
+  openExternalUrl?(req: { url: string }): Promise<{ ok: true }>;
+  notifyTurnFinished?(req: { title: string; body: string; ok?: boolean }): Promise<{ delivered: boolean }>;
   captureStageFrame(req: {
     rect: { x: number; y: number; width: number; height: number };
   }): Promise<{ dataUrl: string | null }>;

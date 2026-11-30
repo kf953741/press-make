@@ -175,6 +175,7 @@ export const AttemptRecordSchema = z
     workerEpoch: SafePositiveIntSchema,
     kind: TurnCommandKindSchema,
     status: TurnStatusSchema,
+    prompt: z.string().optional(),
     candidateDigestHex: z.string().refine(isValidSha256Hex).optional(),
     evidenceId: z.string().min(1).optional(),
     errorCode: z.string().min(1).optional(),

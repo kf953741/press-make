@@ -472,7 +472,24 @@ export async function listCodexModels(
         }
       }
     }
-    models.push({ id, displayName, reasoningEfforts: [...new Set(efforts)] });
+    const serviceTiers: Array<{ id: string; name: string; description?: string }> = [];
+    if (Array.isArray(rec.serviceTiers)) {
+      for (const tier of rec.serviceTiers) {
+        const tr = asRecord(tier);
+        const tid = typeof tr?.id === "string" ? tr.id.trim() : "";
+        const tname = typeof tr?.name === "string" ? tr.name.trim() : tid;
+        if (tid && !serviceTiers.some((s) => s.id === tid)) {
+          serviceTiers.push({
+            id: tid,
+            name: tname || tid,
+            ...(typeof tr?.description === "string" && tr.description.trim()
+              ? { description: tr.description.trim() }
+              : {}),
+          });
+        }
+      }
+    }
+    models.push({ id, displayName, reasoningEfforts: [...new Set(efforts)], serviceTiers });
   }
   return models;
 }

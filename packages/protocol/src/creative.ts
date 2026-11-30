@@ -466,6 +466,7 @@ export const GameConfigSchema = z
     specs: z.array(TuningParamSpecSchema),
     values: z.record(z.union([z.number().finite(), z.boolean()])),
     touchControls: z.enum(["auto", "dpad", "none"]).optional(),
+    playtestMode: z.enum(["action", "sandbox-pointer"]).optional(),
   })
   .superRefine((cfg, ctx) => {
     const specMap = new Map<string, TuningParamSpec>();

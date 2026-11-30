@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { app, clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
+import { Notification, app, clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 import {
   assertLocalNonNetworkRoot,
@@ -72,6 +72,8 @@ import {
   DuplicateManagedProjectRequestSchema,
   ExportDiagnosticsZipRequestSchema,
   IPC_CHANNELS,
+  NotifyTurnFinishedRequestSchema,
+  OpenExternalUrlRequestSchema,
   OpenProjectInGodotRequestSchema,
   ProbeGodotRequestSchema,
   RevealProjectInFolderRequestSchema,
@@ -135,6 +137,7 @@ const ProbeClaudeCodeRequestSchema = z
 
 export interface DesktopIpcController {
   getActivePreviewOrigin(): string | null;
+  hasActiveMutatingTurn(): boolean;
   authorizeProjectDir(dirPath: string): Promise<void>;
   authorizeImportFile(filePath: string): Promise<void>;
   authorizeExportPath(filePath: string): Promise<void>;
@@ -288,6 +291,16 @@ export function registerDesktopIpc(params: {
       ),
   );
   let activePreviewOrigin: string | null = null;
+  const inFlightMutatingTurns = new Set<symbol>();
+  const trackMutatingTurn = <T>(run: () => Promise<T>): Promise<T> => {
+    const id = Symbol("turn");
+    inFlightMutatingTurns.add(id);
+    return Promise.resolve()
+      .then(run)
+      .finally(() => {
+        inFlightMutatingTurns.delete(id);
+      });
+  };
   let activeProject: StudioProjectSnapshot | null = null;
   let projectRequestSequence = 0;
   let lifecycleGeneration = 0;
@@ -626,13 +639,17 @@ export function registerDesktopIpc(params: {
       if (req.approvedPlanId) throw new Error("PLAN_STALE: 当前项目会话已切换，请重新规划。");
       throw err;
     }
-    return params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 2_400_000);
+    return trackMutatingTurn(() =>
+      params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 2_400_000),
+    );
   });
 
   handle(IPC_CHANNELS.submitPlanTurn, (_ev, rawReq) => {
     const req = SubmitPlanTurnRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    return params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 900_000);
+    return trackMutatingTurn(() =>
+      params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 900_000),
+    );
   });
 
   handle(IPC_CHANNELS.resetChatSession, async (_ev, rawReq) => {
@@ -1537,6 +1554,55 @@ export function registerDesktopIpc(params: {
     return { canceled: false as const, path: realPath };
   });
 
+  handle(IPC_CHANNELS.openExternalUrl, async (_ev, rawReq) => {
+    const req = OpenExternalUrlRequestSchema.parse(rawReq);
+    let parsed: URL;
+    try {
+      parsed = new URL(req.url);
+    } catch {
+      throw new Error("无效的外部链接地址");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("仅允许打开 http:// 或 https:// 外部链接");
+    }
+    await shell.openExternal(parsed.toString());
+    return { ok: true as const };
+  });
+
+  handle(IPC_CHANNELS.notifyTurnFinished, (_ev, rawReq) => {
+    const req = NotifyTurnFinishedRequestSchema.parse(rawReq);
+    if (process.env.PRESSMAKE_SMOKE_TEST === "1" || process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1") {
+      return { delivered: false as const };
+    }
+    if (params.mainWindow.isDestroyed() || params.mainWindow.isFocused()) {
+      return { delivered: false as const };
+    }
+    try {
+      if (process.platform === "darwin") {
+        app.dock?.bounce(req.ok ? "informational" : "critical");
+      }
+      if (Notification.isSupported()) {
+        const note = new Notification({
+          title: req.title,
+          body: req.body,
+          silent: false,
+        });
+        note.on("click", () => {
+          if (!params.mainWindow.isDestroyed()) {
+            if (params.mainWindow.isMinimized()) params.mainWindow.restore();
+            params.mainWindow.show();
+            params.mainWindow.focus();
+          }
+        });
+        note.show();
+        return { delivered: true as const };
+      }
+    } catch {
+      // ignore unsupported desktop notification failures
+    }
+    return { delivered: false as const };
+  });
+
   const unsubscribeEvents = params.worker.onEvent((ev) => {
     if (!params.mainWindow.isDestroyed()) {
       params.mainWindow.webContents.send(IPC_CHANNELS.studioEventPush, ev);
@@ -1545,6 +1611,7 @@ export function registerDesktopIpc(params: {
 
   return {
     getActivePreviewOrigin: () => activePreviewOrigin,
+    hasActiveMutatingTurn: () => inFlightMutatingTurns.size > 0,
     authorizeProjectDir: async (dirPath) => {
       authorizedProjectDirs.add(await canonicalize(dirPath));
     },

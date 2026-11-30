@@ -204,6 +204,11 @@ export class SingleStageController {
     const query = new URLSearchParams();
     query.set("seed", String(preview.seed));
     query.set("scene", preview.sceneId);
+    if (typeof preview.revision === "number") {
+      query.set("pm_rev", String(preview.revision));
+    } else if (preview.artifactDigestLabel) {
+      query.set("pm_art", preview.artifactDigestLabel.slice(0, 12));
+    }
     if (enableBridge) {
       query.set("pm_bridge", "1");
     }

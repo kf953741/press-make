@@ -327,6 +327,7 @@ export function createTurnController(context: TurnControllerContext) {
   function beginTurnTimeline(initialLabel: string): void {
     const now = Date.now();
     turnState.activeTurnStartedAtMs = now;
+    turnState.lastActivityAtMs = now;
     turnState.liveStreamText = "";
     localState.liveThinkingChars = 0;
     turnState.liveStreamSteps = [initialLabel];
@@ -512,6 +513,7 @@ export function createTurnController(context: TurnControllerContext) {
         turnState.isMutatingTurn = false;
         turnState.activeTurnToken = null;
         turnState.activeTurnStartedAtMs = null;
+        turnState.lastActivityAtMs = null;
         if (turnState.liveProgressTimerId !== null) {
           window.clearInterval(turnState.liveProgressTimerId);
           turnState.liveProgressTimerId = null;
@@ -683,6 +685,11 @@ export function createTurnController(context: TurnControllerContext) {
             ...(res.generatedImages?.length ? { images: res.generatedImages } : {}),
           },
         );
+        void desktop.notifyTurnFinished?.({
+          title: `${latest.project.name} · v${revision} 已可试玩`,
+          body: (res.assistantMessage || res.revision.summary).replace(/\s+/g, " ").slice(0, 140),
+          ok: true,
+        }).catch(() => {});
         if (!playing) {
           const preview = await context.preview.mountPreviewRevision({ projectSessionId: origSessionId, revision, captureFreeze: true }).catch((err: unknown) => {
             if (shell.isCurrentWorkspaceRevision(latest)) {
@@ -759,6 +766,11 @@ export function createTurnController(context: TurnControllerContext) {
             retryAction: () => void runAiAgentTurn(prompt, opts),
           });
         }
+        void desktop.notifyTurnFinished?.({
+          title: `${snap.project.name} · 本轮修改未通过`,
+          body: errText.replace(/\s+/g, " ").slice(0, 140),
+          ok: false,
+        }).catch(() => {});
       }
     } catch (err) {
       if (projectState.snapshot?.projectSessionId !== origSessionId) return;
@@ -781,6 +793,7 @@ export function createTurnController(context: TurnControllerContext) {
         turnState.isMutatingTurn = false;
         turnState.activeTurnToken = null;
         turnState.activeTurnStartedAtMs = null;
+        turnState.lastActivityAtMs = null;
         if (turnState.liveProgressTimerId !== null) {
           window.clearInterval(turnState.liveProgressTimerId);
           turnState.liveProgressTimerId = null;
@@ -1061,6 +1074,9 @@ export function createTurnController(context: TurnControllerContext) {
       const ev = seqEv.event;
       const type = String(ev.type ?? "");
       const now = Date.now();
+      if (turnState.isMutatingTurn) {
+        turnState.lastActivityAtMs = now;
+      }
 
       if (type === "turn_failed" && ev.code === "MANUAL_EDIT_CONFLICT") {
         const conflict = WorkspaceEditConflictSchema.safeParse(ev.workspaceConflict);

@@ -302,6 +302,7 @@ export class LocalLedger {
         worker_epoch INTEGER NOT NULL,
         kind TEXT NOT NULL,
         status TEXT NOT NULL,
+        prompt TEXT,
         candidate_source_rev TEXT,
         failure_base_source_rev TEXT,
         candidate_digest_hex TEXT,
@@ -446,6 +447,9 @@ export class LocalLedger {
       const attemptCols = this.db.prepare(`PRAGMA table_info(attempts)`).all();
       if (!attemptCols.some((column) => column.name === "failure_base_source_rev")) {
         this.db.exec(`ALTER TABLE attempts ADD COLUMN failure_base_source_rev TEXT`);
+      }
+      if (!attemptCols.some((column) => column.name === "prompt")) {
+        this.db.exec(`ALTER TABLE attempts ADD COLUMN prompt TEXT`);
       }
       const opCols = this.db.prepare(`PRAGMA table_info(asset_generation_ops)`).all();
       if (!opCols.some((column) => column.name === "generation_input_json")) {
@@ -1166,12 +1170,16 @@ export class LocalLedger {
       }
 
       const startedAt = new Date().toISOString();
+      const attemptPrompt =
+        (command.kind === "create" || command.kind === "edit") && typeof command.prompt === "string" && command.prompt.trim()
+          ? command.prompt.trim().slice(0, 8000)
+          : null;
       this.db
         .prepare(
           `INSERT INTO attempts (
             attempt_id, command_id, request_fingerprint, project_id,
-            base_revision, base_cas_version, worker_epoch, kind, status, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+            base_revision, base_cas_version, worker_epoch, kind, status, prompt, started_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
         )
         .run(
           attemptId,
@@ -1182,6 +1190,7 @@ export class LocalLedger {
           command.expectedCasVersion,
           command.workerEpoch,
           command.kind,
+          attemptPrompt,
           startedAt,
         );
 
@@ -1215,6 +1224,7 @@ export class LocalLedger {
           workerEpoch: command.workerEpoch,
           kind: command.kind,
           status: "running",
+          ...(attemptPrompt ? { prompt: attemptPrompt } : {}),
           startedAt,
         },
       };
@@ -1307,6 +1317,49 @@ export class LocalLedger {
       .prepare(`SELECT * FROM attempts WHERE project_id = ? ORDER BY started_at DESC LIMIT ?`)
       .all(projectId, limit) as Record<string, unknown>[];
     return rows.map(mapAttemptRow);
+  }
+
+  getLatestInterruptedTurn(projectId: string): {
+    attemptId: string;
+    kind: "create" | "edit";
+    status: "cancelled" | "failed" | "rejected";
+    baseRevision: number;
+    prompt: string;
+    errorCode?: string;
+    errorMessage?: string;
+    startedAt: string;
+    finishedAt?: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT attempt_id, kind, status, base_revision, prompt, error_code, error_message, started_at, finished_at
+         FROM attempts
+         WHERE project_id = ? AND kind IN ('create', 'edit')
+         ORDER BY started_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const status = String(row.status);
+    const prompt = typeof row.prompt === "string" ? row.prompt.trim() : "";
+    const errorCode = typeof row.error_code === "string" ? row.error_code : undefined;
+    const isInterrupted =
+      status === "cancelled" ||
+      (status === "failed" && errorCode !== undefined && /cancel|interrupt|crash|stale|recover|abort/i.test(errorCode));
+    if (!isInterrupted || !prompt) return null;
+    return {
+      attemptId: String(row.attempt_id),
+      kind: String(row.kind) === "create" ? "create" : "edit",
+      status: status === "cancelled" ? "cancelled" : "failed",
+      baseRevision: Number(row.base_revision),
+      prompt,
+      ...(errorCode ? { errorCode } : {}),
+      ...(typeof row.error_message === "string" && row.error_message.trim()
+        ? { errorMessage: row.error_message.trim() }
+        : {}),
+      startedAt: String(row.started_at),
+      ...(typeof row.finished_at === "string" ? { finishedAt: row.finished_at } : {}),
+    };
   }
 
   getFailedCandidate(projectId: string, attemptId: string): (FailedCandidateBaseline & { candidateSourceRev: string }) | null {
@@ -2712,6 +2765,7 @@ function mapAttemptRow(row: Record<string, unknown>): AttemptRecord {
     workerEpoch: Number(row.worker_epoch),
     kind: String(row.kind) as AttemptRecord["kind"],
     status: String(row.status) as TurnStatus,
+    ...(typeof row.prompt === "string" && row.prompt.length > 0 ? { prompt: row.prompt } : {}),
     ...(row.candidate_digest_hex !== null ? { candidateDigestHex: String(row.candidate_digest_hex) } : {}),
     ...(row.evidence_id !== null ? { evidenceId: String(row.evidence_id) } : {}),
     ...(row.error_code !== null ? { errorCode: String(row.error_code) } : {}),

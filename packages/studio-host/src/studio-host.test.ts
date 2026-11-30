@@ -3058,6 +3058,14 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         ...ids,
         frameAncestorsOrigin: "pressmake://workbench",
       });
+      const desktopPort = Number(new URL(desktopPreview.baseUrl).port);
+      // Verify deterministic per-project preview port for persistent saves across restarts
+      const desktopPreviewAgain = await host.startPreview({
+        ...ids,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      expect(Number(new URL(desktopPreviewAgain.baseUrl).port)).toBe(desktopPort);
+
       const lan = await host.startLanPreview({
         ...ids,
         seed: 77,
@@ -3065,19 +3073,24 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(lan.active).toBe(true);
       expect(lan.port).toBeGreaterThan(0);
-      expect(lan.port).not.toBe(new URL(desktopPreview.baseUrl).port ? Number(new URL(desktopPreview.baseUrl).port) : 0);
-      expect(lan.url).toContain(`:${lan.port}/?seed=77&scene=cove-main`);
+      expect(lan.port).not.toBe(desktopPort);
+      expect(lan.url).toMatch(new RegExp(`:${lan.port}/s/[a-f0-9]{32}/\\?seed=77&scene=cove-main$`));
+      expect(lan.expiresAt).toBeTruthy();
+      expect(Date.parse(lan.expiresAt!)).toBeGreaterThan(Date.now() + 60_000);
       expect(lan.allUrls.length).toBeGreaterThanOrEqual(1);
       expect(lan.qrSvg).toContain("<svg");
       expect(lan.qrSvg).toContain("</svg>");
       expect(host.getLanPreviewStatus()).toEqual(lan);
 
-      // Verify LAN HTTP server serves game with strict frame-ancestors 'none' and NO desktop guard
-      const res = await fetch(`http://127.0.0.1:${lan.port}/`);
+      // Verify LAN HTTP server rejects untokenized / wrong-token paths and serves tokenized path securely
+      expect((await fetch(`http://127.0.0.1:${lan.port}/`)).status).toBe(403);
+      expect((await fetch(`http://127.0.0.1:${lan.port}/s/deadbeef/`)).status).toBe(403);
+      const tokenPath = new URL(lan.url).pathname;
+      const res = await fetch(`http://127.0.0.1:${lan.port}${tokenPath}`);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
       expect(await res.text()).not.toContain("/__pm_preview_guard.js");
-      expect((await fetch(`http://127.0.0.1:${lan.port}/__pm_bridge_nonce`)).status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${lan.port}${tokenPath}__pm_bridge_nonce`)).status).toBe(404);
 
       // Stop LAN preview -> desktop preview stays alive, LAN port closes
       const stoppedPort = lan.port;

@@ -33,6 +33,10 @@ export interface SealedArtifactServerOptions {
   frameAncestorsOrigin?: string;
   /** Per-mount random nonce served strictly on same-origin `/__pm_bridge_nonce` in `desktop-preview` mode only. */
   bridgeNonce?: string;
+  /** Optional deterministic preferred TCP port (falls back to ephemeral port 0 if unavailable). */
+  preferredPort?: number;
+  /** Optional unguessable session path token (`/s/<token>/...`) required on all requests (used for LAN preview). */
+  sessionToken?: string;
   signal?: AbortSignal;
 }
 
@@ -303,6 +307,12 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
     routeTable.set("/", entryTarget);
   }
 
+  const sessionToken = options?.sessionToken?.trim();
+  if (sessionToken !== undefined && !/^[a-f0-9]{16,64}$/i.test(sessionToken)) {
+    throw new Error("Invalid sessionToken format");
+  }
+  const tokenPrefix = sessionToken ? `/s/${sessionToken}` : null;
+
   const profileHeaders = SERVING_PROFILE_HEADERS[verified.canonicalManifest.servingProfile];
   const blockedEgress: string[] = [];
 
@@ -346,8 +356,11 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
       }
 
       let pathname: string;
+      let rawSearch = "";
       try {
-        pathname = new URL(rawUrl, "http://127.0.0.1").pathname;
+        const parsedReqUrl = new URL(rawUrl, "http://127.0.0.1");
+        pathname = parsedReqUrl.pathname;
+        rawSearch = parsedReqUrl.search;
       } catch {
         res.writeHead(400, {
           "content-type": "text/plain; charset=utf-8",
@@ -355,6 +368,28 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
         });
         res.end("Bad Request");
         return;
+      }
+
+      if (tokenPrefix) {
+        if (pathname === tokenPrefix) {
+          res.writeHead(302, {
+            location: `${tokenPrefix}/${rawSearch}`,
+            "content-security-policy": STRICT_OFFLINE_CSP,
+            "cache-control": "no-store",
+          });
+          res.end();
+          return;
+        }
+        if (!pathname.startsWith(`${tokenPrefix}/`)) {
+          res.writeHead(403, {
+            "content-type": "text/plain; charset=utf-8",
+            "content-security-policy": STRICT_OFFLINE_CSP,
+            "cache-control": "no-store",
+          });
+          res.end("Forbidden: missing or expired preview session token");
+          return;
+        }
+        pathname = pathname.slice(tokenPrefix.length) || "/";
       }
 
       if (pathname === "/__pm_preview_guard.js" && mode === "desktop-preview") {
@@ -458,14 +493,34 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
     server.closeAllConnections();
   });
 
-  signal?.throwIfAborted();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, bindHost, () => {
-      server.off("error", reject);
-      resolve();
+  const preferredPort =
+    typeof options?.preferredPort === "number" &&
+    Number.isInteger(options.preferredPort) &&
+    options.preferredPort >= 1024 &&
+    options.preferredPort <= 65535
+      ? options.preferredPort
+      : 0;
+
+  const listenOn = (port: number) =>
+    new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, bindHost, () => {
+        server.off("error", reject);
+        resolve();
+      });
     });
-  });
+
+  signal?.throwIfAborted();
+  try {
+    await listenOn(preferredPort);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (preferredPort !== 0 && (code === "EADDRINUSE" || code === "EACCES")) {
+      await listenOn(0);
+    } else {
+      throw err;
+    }
+  }
 
   if (signal?.aborted) {
     await close().catch(() => {});
@@ -479,7 +534,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   }
 
   return {
-    baseUrl: `http://127.0.0.1:${addr.port}`,
+    baseUrl: tokenPrefix ? `http://127.0.0.1:${addr.port}${tokenPrefix}` : `http://127.0.0.1:${addr.port}`,
     port: addr.port,
     mode,
     getBlockedEgress: () => [...blockedEgress],

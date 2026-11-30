@@ -146,11 +146,42 @@ function readLedgerQuickStats(
   }
 }
 
+async function tryDownscaleCoverWithElectron(buf: Buffer): Promise<string | null> {
+  try {
+    const electronMod = (await import("electron")) as {
+      nativeImage?: {
+        createFromBuffer(buffer: Buffer): {
+          isEmpty(): boolean;
+          getSize(): { width: number; height: number };
+          resize(options: { width?: number; height?: number; quality?: "good" | "better" | "best" }): {
+            toJPEG(quality: number): Buffer;
+          };
+          toJPEG(quality: number): Buffer;
+        };
+      };
+    };
+    const nativeImage = electronMod?.nativeImage;
+    if (!nativeImage || typeof nativeImage.createFromBuffer !== "function") return null;
+    const img = nativeImage.createFromBuffer(buf);
+    if (!img || img.isEmpty()) return null;
+    const { width } = img.getSize();
+    const resized = width > 360 ? img.resize({ width: 360, quality: "good" }) : img;
+    const jpeg = resized.toJPEG(80);
+    if (!jpeg || jpeg.length === 0 || jpeg.length > 192 * 1024) return null;
+    return `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+  } catch {
+    return null;
+  }
+}
+
 async function readCoverDataUrl(projectDir: string): Promise<string | null> {
-  // Prefer lightweight backdrop or hero asset thumbnail (< 192 KiB) for instant hub cards
+  // Prefer lightweight backdrop or hero asset thumbnail (< 192 KiB); transparently downscale
+  // larger PNG/JPEG/WebP posters (e.g., 3 MiB generated title art) via Electron nativeImage.
   const candidates = [
     path.join(projectDir, ".pressmake", "cover.png"),
     path.join(projectDir, "assets", "title-backdrop.png"),
+    path.join(projectDir, "assets", "title-backdrop.jpg"),
+    path.join(projectDir, "assets", "title-backdrop.webp"),
     path.join(projectDir, "assets", "hero-boat.png"),
     path.join(projectDir, "assets", "hero-glider.png"),
     path.join(projectDir, "assets", "hero-lantern.png"),
@@ -159,12 +190,21 @@ async function readCoverDataUrl(projectDir: string): Promise<string | null> {
     try {
       await assertNoSymlinkPath(file, { leaf: "file" });
       const st = await lstat(file);
-      if (!st.isFile() || st.size <= 0 || st.size > 192 * 1024) continue;
+      if (!st.isFile() || st.size <= 0 || st.size > 16 * 1024 * 1024) continue;
       const buf = await readFile(file);
-      if (buf.length < 8 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
-        continue;
+      const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+      const isWebp =
+        buf.length >= 12 &&
+        buf.toString("ascii", 0, 4) === "RIFF" &&
+        buf.toString("ascii", 8, 12) === "WEBP";
+      if (!isPng && !isJpeg && !isWebp) continue;
+      if (st.size <= 192 * 1024) {
+        const mime = isPng ? "image/png" : isJpeg ? "image/jpeg" : "image/webp";
+        return `data:${mime};base64,${buf.toString("base64")}`;
       }
-      return `data:image/png;base64,${buf.toString("base64")}`;
+      const downscaled = await tryDownscaleCoverWithElectron(buf);
+      if (downscaled) return downscaled;
     } catch {
       // try next
     }

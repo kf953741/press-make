@@ -107,6 +107,8 @@ export const IPC_CHANNELS = {
   setWindowTheme: "pressmake:setWindowTheme",
   captureStageFrame: "pressmake:captureStageFrame",
   copyTextToClipboard: "pressmake:copyTextToClipboard",
+  openExternalUrl: "pressmake:openExternalUrl",
+  notifyTurnFinished: "pressmake:notifyTurnFinished",
   listConfiguredProviders: "pressmake:listConfiguredProviders",
   setProviderSecret: "pressmake:setProviderSecret",
   deleteProviderSecret: "pressmake:deleteProviderSecret",
@@ -130,6 +132,20 @@ export const IPC_CHANNELS = {
 export const SetWindowThemeRequestSchema = z
   .object({
     theme: z.enum(["dark", "light"]),
+  })
+  .strict();
+
+export const OpenExternalUrlRequestSchema = z
+  .object({
+    url: z.string().trim().min(1).max(2048),
+  })
+  .strict();
+
+export const NotifyTurnFinishedRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(160),
+    body: z.string().trim().max(400).default(""),
+    ok: z.boolean().default(true),
   })
   .strict();
 export type SetWindowThemeRequest = z.infer<typeof SetWindowThemeRequestSchema>;

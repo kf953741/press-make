@@ -13,6 +13,10 @@ import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { resolveChromiumBinary } from "./browser.js";
 import {
   PlaywrightPlaytestRunner,
+  evaluateRestartCleanliness,
+  evaluateSameTickDifferential,
+  missingRequiredMetrics,
+  parseDrainedTrajectory,
   startSealedArtifactServer,
   verifyAdoptedAssetRendered,
 } from "./index.js";
@@ -1360,4 +1364,155 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       await rm(tmpDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it("supports preferredPort fallback for persistent preview origins and enforces LAN sessionToken paths", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-port-token-"));
+    let srv1: Awaited<ReturnType<typeof startSealedArtifactServer>> | null = null;
+    let srv2: Awaited<ReturnType<typeof startSealedArtifactServer>> | null = null;
+    let lanTokenSrv: Awaited<ReturnType<typeof startSealedArtifactServer>> | null = null;
+    try {
+      const distDir = path.join(tmpDir, "dist");
+      await mkdir(distDir, { recursive: true });
+      const htmlBuf = Buffer.from("<!doctype html><html><body><script src=\"./app.js\"></script></body></html>", "utf8");
+      const jsBuf = Buffer.from("console.log('ok');", "utf8");
+      await writeFile(path.join(distDir, "index.html"), htmlBuf);
+      await writeFile(path.join(distDir, "app.js"), jsBuf);
+      const hashed = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          { path: "index.html", bytes: htmlBuf.byteLength, sha256Hex: sha256Hex(htmlBuf), contentType: "text/html; charset=utf-8" },
+          { path: "app.js", bytes: jsBuf.byteLength, sha256Hex: sha256Hex(jsBuf), contentType: "application/javascript; charset=utf-8" },
+        ],
+        totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+      });
+      const artifact: BuiltArtifact = {
+        manifest: hashed.canonicalManifest,
+        artifactDigestHex: hashed.artifactDigestHex,
+        artifactDigestLabel: hashed.artifactDigestLabel,
+        outDir: distDir,
+        durationMs: 1,
+        warnings: [],
+      };
+
+      // 1. preferredPort reuse and EADDRINUSE fallback
+      srv1 = await startSealedArtifactServer(artifact, {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: "pressmake://workbench",
+        preferredPort: 46789,
+      });
+      const boundPort = srv1.port;
+      expect(boundPort).toBeGreaterThan(0);
+      // Binding a second server to the same occupied preferredPort cleanly falls back to another free port
+      srv2 = await startSealedArtifactServer(artifact, {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: "pressmake://workbench",
+        preferredPort: boundPort,
+      });
+      expect(srv2.port).not.toBe(boundPort);
+      await srv1.close();
+      srv1 = null;
+      await srv2.close();
+      srv2 = null;
+
+      // 2. sessionToken enforcement on lan-preview
+      const token = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+      lanTokenSrv = await startSealedArtifactServer(artifact, {
+        mode: "lan-preview",
+        bindHost: "127.0.0.1",
+        sessionToken: token,
+      });
+      expect(lanTokenSrv.baseUrl).toBe(`http://127.0.0.1:${lanTokenSrv.port}/s/${token}`);
+      const rawOrigin = `http://127.0.0.1:${lanTokenSrv.port}`;
+      expect((await fetch(`${rawOrigin}/`)).status).toBe(403);
+      expect((await fetch(`${rawOrigin}/app.js`)).status).toBe(403);
+      expect((await fetch(`${rawOrigin}/s/wrongtoken/`)).status).toBe(403);
+      const okIndex = await fetch(`${lanTokenSrv.baseUrl}/`);
+      expect(okIndex.status).toBe(200);
+      const okAsset = await fetch(`${lanTokenSrv.baseUrl}/app.js`);
+      expect(okAsset.status).toBe(200);
+      expect(await okAsset.text()).toContain("console.log");
+    } finally {
+      if (srv1) await srv1.close().catch(() => {});
+      if (srv2) await srv2.close().catch(() => {});
+      if (lanTokenSrv) await lanTokenSrv.close().catch(() => {});
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies sandbox-pointer gameplay divergence and clean restart without requiring action-only telemetry", () => {
+    const makeSandboxSnap = (
+      tick: number,
+      wallCount: number,
+      events: string[] = [],
+      phase: "menu" | "playing" = "playing",
+    ) => ({
+      schemaVersion: 1 as const,
+      phase,
+      sceneId: "glade",
+      seed: 42,
+      tick,
+      metrics: { wallCount, windowCount: wallCount > 0 ? 2 : 0 },
+      objects: Array.from({ length: wallCount }, (_, i) => ({
+        sceneId: "glade",
+        objectId: `wall-${i}`,
+        label: `Stone Wall ${i}`,
+        kind: "structure",
+      })),
+      recentEvents: events,
+    });
+
+    const startSnap = makeSandboxSnap(1, 0);
+    expect(missingRequiredMetrics(startSnap, "action").length).toBeGreaterThan(0);
+    expect(missingRequiredMetrics(startSnap, "sandbox-pointer")).toEqual([]);
+
+    const ctrlDrained = parseDrainedTrajectory([makeSandboxSnap(2, 0), makeSandboxSnap(10, 0), makeSandboxSnap(20, 0)], [], "sandbox-pointer");
+    const inputDrained = parseDrainedTrajectory([makeSandboxSnap(2, 0), makeSandboxSnap(10, 1, ["wall_placed"]), makeSandboxSnap(20, 2, ["wall_placed"])], [], "sandbox-pointer");
+    const unchangedDrained = parseDrainedTrajectory([makeSandboxSnap(2, 0), makeSandboxSnap(10, 0), makeSandboxSnap(20, 0)], [], "sandbox-pointer");
+
+    expect(
+      evaluateSameTickDifferential(ctrlDrained, inputDrained, startSnap, startSnap, { tick: 2, recentEvents: [] }, "sandbox-pointer"),
+    ).toEqual({ ok: true });
+
+    const noDiff = evaluateSameTickDifferential(
+      ctrlDrained,
+      unchangedDrained,
+      startSnap,
+      startSnap,
+      { tick: 2, recentEvents: [] },
+      "sandbox-pointer",
+    );
+    expect(noDiff.ok).toBe(false);
+
+    // Clean restart resets walls back to 0 -> PASS
+    const cleanPostRestart = parseDrainedTrajectory([makeSandboxSnap(2, 0), makeSandboxSnap(8, 0)], [], "sandbox-pointer");
+    expect(
+      evaluateRestartCleanliness(
+        startSnap,
+        makeSandboxSnap(20, 2, ["wall_placed"]),
+        makeSandboxSnap(1, 0),
+        ctrlDrained.points,
+        cleanPostRestart,
+        42,
+        "glade",
+        "sandbox-pointer",
+      ),
+    ).toEqual({ ok: true });
+
+    // Leaked walls after restart -> FAIL
+    const dirtyPostRestart = parseDrainedTrajectory([makeSandboxSnap(2, 2), makeSandboxSnap(8, 2)], [], "sandbox-pointer");
+    const dirtyCheck = evaluateRestartCleanliness(
+      startSnap,
+      makeSandboxSnap(20, 2, ["wall_placed"]),
+      makeSandboxSnap(1, 2),
+      ctrlDrained.points,
+      dirtyPostRestart,
+      42,
+      "glade",
+      "sandbox-pointer",
+    );
+    expect(dirtyCheck.ok).toBe(false);
+  });
 });

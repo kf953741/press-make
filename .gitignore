@@ -1,6 +1,9 @@
 node_modules/
 dist/
 build/
+!apps/desktop/build/
+!apps/desktop/build/icon.icns
+!apps/desktop/build/icon.png
 out/
 build-stage/
 release/

@@ -253,6 +253,10 @@ await writeFile(
   "utf8",
 );
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));
+const buildAssetsDir = path.join(desktopDir, "build");
+if (existsSync(buildAssetsDir)) {
+  await cp(buildAssetsDir, path.join(stageDir, "build"), { recursive: true });
+}
 await mkdir(path.join(stageDir, "packaging"), { recursive: true });
 await cp(
   path.join(desktopDir, "packaging", "entitlements.mac.plist"),

@@ -142,6 +142,7 @@ export function createWorkbenchState() {
       activeTurnPhase: null as string | null,
       activeTurnToken: null as string | null,
       activeTurnStartedAtMs: null as number | null,
+      lastActivityAtMs: null as number | null,
       liveProgressTimerId: null as number | null,
       activeTurnCancelledLocally: false,
       liveStreamText: "",

@@ -62,18 +62,25 @@ export function classifyRenderMode(renderer?: string): RenderMode {
   return "unknown";
 }
 
+export type GameplayVerificationMode = "action" | "sandbox-pointer";
+
 export function getFiniteMetric(snap: GameSnapshot, key: string): number | null {
   const v = snap.metrics[key];
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
-export function missingRequiredMetrics(snap: GameSnapshot): string[] {
+export function missingRequiredMetrics(
+  snap: GameSnapshot,
+  gameplayMode: GameplayVerificationMode = "action",
+): string[] {
+  if (gameplayMode === "sandbox-pointer") return [];
   return REQUIRED_GAMEPLAY_NUMERIC_METRICS.filter((k) => getFiniteMetric(snap, k) === null);
 }
 
 export function parseDrainedTrajectory(
   samples: readonly unknown[],
   errors: readonly string[],
+  gameplayMode: GameplayVerificationMode = "action",
 ): DrainedTrajectory {
   const points: TrajectoryPoint[] = [];
   const violations: string[] = [...errors];
@@ -87,7 +94,7 @@ export function parseDrainedTrajectory(
       continue;
     }
     const snap = parsed.data;
-    const missing = missingRequiredMetrics(snap);
+    const missing = missingRequiredMetrics(snap, gameplayMode);
     if (missing.length > 0) {
       violations.push(
         `Tick ${snap.tick} missing mandatory telemetry metric(s): ${missing.join(", ")}`,
@@ -96,10 +103,10 @@ export function parseDrainedTrajectory(
     }
     points.push({
       tick: snap.tick,
-      x: getFiniteMetric(snap, "playerX")!,
-      y: getFiniteMetric(snap, "playerY")!,
-      boostCharge: getFiniteMetric(snap, "boostCharge")!,
-      score: getFiniteMetric(snap, "score")!,
+      x: getFiniteMetric(snap, "playerX") ?? 0,
+      y: getFiniteMetric(snap, "playerY") ?? 0,
+      boostCharge: getFiniteMetric(snap, "boostCharge") ?? 0,
+      score: getFiniteMetric(snap, "score") ?? 0,
       recentEvents: [...snap.recentEvents],
       snapshot: snap,
     });
@@ -123,6 +130,41 @@ function appendedEvents(before: readonly string[], after: readonly string[]): re
   return after;
 }
 
+function sandboxSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  const aObjs = a.objects ?? [];
+  const bObjs = b.objects ?? [];
+  if (aObjs.length !== bObjs.length) return true;
+  for (let i = 0; i < aObjs.length; i++) {
+    const oa = aObjs[i]!;
+    const ob = bObjs[i]!;
+    if (oa.objectId !== ob.objectId || oa.kind !== ob.kind) return true;
+    const ba = oa.screenBounds;
+    const bb = ob.screenBounds;
+    if (Boolean(ba) !== Boolean(bb)) return true;
+    if (
+      ba &&
+      bb &&
+      (Math.abs(ba.x - bb.x) > 0.005 ||
+        Math.abs(ba.y - bb.y) > 0.005 ||
+        Math.abs(ba.w - bb.w) > 0.005 ||
+        Math.abs(ba.h - bb.h) > 0.005)
+    ) {
+      return true;
+    }
+  }
+  const keys = new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]);
+  for (const k of keys) {
+    const va = a.metrics[k];
+    const vb = b.metrics[k];
+    if (typeof va === "number" && typeof vb === "number") {
+      if (Math.abs(va - vb) > 0.01) return true;
+    } else if (va !== vb) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Exact Same-Tick Matched Differential (IDENTICAL cold-start conditions, ZERO interpolation,
  * ZERO silently dropped telemetry frames, DISTINCT tick counting!).
@@ -133,6 +175,7 @@ export function evaluateSameTickDifferential(
   snapCtrlStart: GameSnapshot | null,
   snapInputStart: GameSnapshot | null,
   inputDelivery: InputDeliveryBoundary | null,
+  gameplayMode: GameplayVerificationMode = "action",
 ): { ok: boolean; reason?: string } {
   const allViolations = [...ctrl.violations, ...input.violations];
   if (allViolations.length > 0) {
@@ -162,6 +205,49 @@ export function evaluateSameTickDifferential(
     return {
       ok: false,
       reason: `Initial state inconsistency between control (seed=${snapCtrlStart.seed}, scene=${snapCtrlStart.sceneId}, phase=${snapCtrlStart.phase}) and input (seed=${snapInputStart.seed}, scene=${snapInputStart.sceneId}, phase=${snapInputStart.phase}) runs`,
+    };
+  }
+
+  if (gameplayMode === "sandbox-pointer") {
+    if (ctrl.points.length < 2 || input.points.length < 2) {
+      return {
+        ok: false,
+        reason: `Insufficient sandbox telemetry samples for differential check (ctrl=${ctrl.points.length}, input=${input.points.length})`,
+      };
+    }
+    const ctrlByTick = new Map<number, TrajectoryPoint>();
+    for (const pt of ctrl.points) {
+      if (!ctrlByTick.has(pt.tick)) ctrlByTick.set(pt.tick, pt);
+    }
+    let previousInputEvents = inputDelivery.recentEvents;
+    let matchedCount = 0;
+    let diverged = false;
+    for (const pt of input.points) {
+      if (pt.tick <= effectiveInputStartTick) {
+        if (pt.tick >= inputDelivery.tick) previousInputEvents = pt.recentEvents;
+        continue;
+      }
+      const added = appendedEvents(previousInputEvents, pt.recentEvents);
+      previousInputEvents = pt.recentEvents;
+      const baseline = ctrlByTick.get(pt.tick) ?? ctrl.points[ctrl.points.length - 1]!;
+      matchedCount++;
+      if (
+        sandboxSnapshotsDiffer(pt.snapshot, baseline.snapshot) ||
+        added.some((e) => !baseline.recentEvents.includes(e))
+      ) {
+        diverged = true;
+      }
+    }
+    if (matchedCount < 1) {
+      return {
+        ok: false,
+        reason: "No post-input sandbox snapshots recorded after trusted pointer/touch input",
+      };
+    }
+    if (diverged) return { ok: true };
+    return {
+      ok: false,
+      reason: `Real pointer/touch input produced zero observable scene, object, metric, or event divergence in sandbox-pointer mode across ${matchedCount} post-input snapshot(s)`,
     };
   }
 
@@ -402,6 +488,7 @@ export function evaluateRestartCleanliness(
   postRestartDrained: DrainedTrajectory,
   expectedSeed: number,
   expectedSceneId: string,
+  gameplayMode: GameplayVerificationMode = "action",
 ): { ok: boolean; reason?: string } {
   if (postRestartDrained.violations.length > 0) {
     return {
@@ -417,6 +504,40 @@ export function evaluateRestartCleanliness(
       ok: false,
       reason: `Restart mutated seed/scene: got (seed=${afterRestart.seed}, scene=${afterRestart.sceneId}), expected (seed=${expectedSeed}, scene=${expectedSceneId})`,
     };
+  }
+  if (gameplayMode === "sandbox-pointer") {
+    if (afterRestart.phase !== "playing" && afterRestart.phase !== "menu") {
+      return { ok: false, reason: `Unexpected phase after restart: ${afterRestart.phase}` };
+    }
+    if (afterRestart.tick >= inEnd.tick) {
+      return {
+        ok: false,
+        reason: `Simulation tick did not reset on restart (before=${inEnd.tick}, after=${afterRestart.tick})`,
+      };
+    }
+    if (ctrlPoints.length < 2 || postRestartDrained.points.length < 1) {
+      return {
+        ok: false,
+        reason: `Insufficient post-restart sandbox samples to verify clean reset (ctrl=${ctrlPoints.length}, postRestart=${postRestartDrained.points.length})`,
+      };
+    }
+    for (const pt of postRestartDrained.points) {
+      if (pt.snapshot.seed !== expectedSeed || pt.snapshot.sceneId !== expectedSceneId) {
+        return {
+          ok: false,
+          reason: `Post-restart gameplay drifted seed/scene at tick ${pt.tick}`,
+        };
+      }
+    }
+    const baselineEnd = ctrlPoints[ctrlPoints.length - 1]!.snapshot;
+    const postEnd = postRestartDrained.points[postRestartDrained.points.length - 1]!.snapshot;
+    if ((baselineEnd.objects?.length ?? 0) !== (postEnd.objects?.length ?? 0)) {
+      return {
+        ok: false,
+        reason: `Post-restart object count diverged from clean baseline (baseline=${baselineEnd.objects?.length ?? 0}, postRestart=${postEnd.objects?.length ?? 0})`,
+      };
+    }
+    return { ok: true };
   }
   const missingStart = missingRequiredMetrics(inStart);
   const missingEnd = missingRequiredMetrics(inEnd);

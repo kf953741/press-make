@@ -28,6 +28,8 @@ interface FixtureState {
   tuning: TestTuning | null;
   rollbackRequests: Request[];
   imageRequests: Request[];
+  savedAiSettings: Request[];
+  openedExternalUrls: string[];
   exports: Array<{ format: string; revision: number }>;
   emit(event: Request, turnToken?: string): void;
   complete?: (res: Request) => void;
@@ -78,6 +80,16 @@ async function openWorkbench(opts: {
   assets?: boolean;
   imageReady?: boolean;
   readyCli?: "codex" | "claude";
+  chatItems?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  interruptedTurn?: {
+    attemptId: string;
+    kind: "create" | "edit";
+    status: "cancelled" | "failed" | "rejected";
+    baseRevision: number;
+    prompt: string;
+    startedAt: string;
+    finishedAt?: string;
+  };
 } = {}): Promise<Page> {
   page = await browser.newPage({ viewport: { width: opts.width ?? 1440, height: opts.height ?? 900 } });
   page.setDefaultTimeout(4500);
@@ -132,7 +144,7 @@ async function openWorkbench(opts: {
       busy: false, syncPending: false, hasGlb: false,
       revision: opts.revision ?? 1, casVersion: opts.revision ?? 1,
       engine: "phaser-2d", rejectBeforeStart: false,
-      agentRequests: [], planRequests: [], previewRequests: [], rollbackRequests: [], imageRequests: [], exports: [],
+      agentRequests: [], planRequests: [], previewRequests: [], rollbackRequests: [], imageRequests: [], savedAiSettings: [], openedExternalUrls: [], exports: [],
       tuning: opts.tuning ?? null,
       emit(event, turnToken) {
         emitToApp?.({ seq: ++seq, projectId: "fixture-project", projectSessionId: session, event, turnToken });
@@ -142,7 +154,16 @@ async function openWorkbench(opts: {
     let nextRevision = opts.revision ?? 1;
     const cliStatus = (ready: boolean) => ready ? {
       found: true, signedIn: true, compatible: true, binaryPath: "/usr/bin/fixture",
-      models: [], discoveredMcpServers: [], version: "1.0", imageGenerationAvailable: false,
+      models: [{
+        id: "gpt-6.2-sol",
+        displayName: "GPT-6.2-Sol",
+        reasoningEfforts: ["medium", "high"],
+        serviceTiers: [
+          { id: "priority", name: "Fast", description: "2x speed" },
+          { id: "ultrafast", name: "Ultrafast", description: "Fastest" },
+        ],
+      }],
+      discoveredMcpServers: [], version: "1.0", imageGenerationAvailable: false,
     } : null;
     const makeSnapshot = () => ({
       projectSessionId: session,
@@ -170,17 +191,31 @@ async function openWorkbench(opts: {
         budgetTier: "fits-2mib", embeddedAssetCount: 1, outHtmlPath: "/test.html", playableAdMode: format,
       };
     };
+    let currentAiSettings: Record<string, unknown> = {
+      activeEngine: "codex-cli",
+      byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+      codex: { enabled: qa.aiReady, modelId: "gpt-6.2-sol", imageGenerationEnabled: false, projectPermissions: {} },
+    };
     Object.assign(window, {
       qa,
       pressmakeDesktop: {
         setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
+        openExternalUrl: async ({ url }: { url: string }) => { qa.openedExternalUrls.push(url); return { ok: true }; },
+        notifyTurnFinished: async () => ({ ok: true }),
         onStudioEvent(cb: typeof emitToApp) { emitToApp = cb; },
         getDesktopInfo: async () => null,
         getAiSettings: async () => ({
-          activeEngine: "codex-cli",
-          byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
-          codex: { enabled: qa.aiReady, imageGenerationEnabled: false, projectPermissions: {} },
+          ...currentAiSettings,
+          codex: {
+            ...(currentAiSettings.codex as Record<string, unknown>),
+            enabled: qa.aiReady,
+          },
         }),
+        saveAiSettings: async (next: Record<string, unknown>) => {
+          currentAiSettings = next;
+          qa.savedAiSettings.push(next);
+          return next;
+        },
         listConfiguredProviders: async () => opts.imageReady ? ["openai"] : [],
         getByokPresets: async () => [],
         listEngineCatalog: async () => [],
@@ -191,10 +226,13 @@ async function openWorkbench(opts: {
         getProjectState: async () => qa.hasProject ? makeSnapshot() : null,
         getChatHistory: async () => ({
           revision: qa.revision,
-          items: Array.from({ length: opts.history ?? 0 }, (_, i) => ({
-            id: String(i), role: "assistant", text: `Message ${i} - ${"Earlier context. ".repeat(35)}`,
-            timestamp: now(), adapterKind: "mock",
-          })),
+          items: opts.chatItems
+            ? opts.chatItems.map((item) => ({ ...item, timestamp: now(), adapterKind: "mock" }))
+            : Array.from({ length: opts.history ?? 0 }, (_, i) => ({
+                id: String(i), role: "assistant", text: `Message ${i} - ${"Earlier context. ".repeat(35)}`,
+                timestamp: now(), adapterKind: "mock",
+              })),
+          ...(opts.interruptedTurn ? { interruptedTurn: opts.interruptedTurn } : {}),
         }),
         startPreview: async (req: Request) => {
           qa.previewRequests.push(req);
@@ -897,5 +935,69 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     });
     expect(afterReopen.scrollTop).toBeGreaterThan(0);
     expect(afterReopen.distanceToBottom).toBeLessThanOrEqual(2);
+  });
+
+  it("supports Codex speed pills (Normal/Fast/Ultra Fast), safe Markdown prose, and interrupted-turn recovery", async () => {
+    await openWorkbench({
+      aiReady: true,
+      readyCli: "codex",
+      revision: 3,
+      chatItems: [
+        {
+          id: "m1",
+          role: "assistant",
+          text: [
+            "### 本次更新",
+            "已完成 **曲线石墙** 与 `src/config.json` 调优：",
+            "- 支持拖拽拉墙",
+            "- 查看 [设计文档](https://example.com/docs) 与 [拦截测试](javascript:alert(1))",
+          ].join("\n"),
+        },
+      ],
+      interruptedTurn: {
+        attemptId: "att-lost-1",
+        kind: "edit",
+        status: "cancelled",
+        baseRevision: 2,
+        prompt: "加上昼夜切换滑条和屋顶炊烟",
+        startedAt: "2026-12-01T00:00:00.000Z",
+        finishedAt: "2026-12-01T00:02:15.000Z",
+      },
+    });
+
+    // 1. Safe Markdown rendering: strong/code/list/safe external link button, zero javascript: links
+    const chat = page.locator("#chat-scroll");
+    expect(await chat.locator(".md-heading").textContent()).toBe("本次更新");
+    expect(await chat.locator("strong", { hasText: "曲线石墙" }).count()).toBe(1);
+    expect(await chat.locator("code.md-inline-code", { hasText: "src/config.json" }).count()).toBe(1);
+    expect(await chat.locator("ul.md-list li").count()).toBe(2);
+    expect(await chat.locator("a").count()).toBe(0);
+    expect(await chat.locator("button.md-link").count()).toBe(1);
+    await chat.locator("button.md-link", { hasText: "设计文档" }).click();
+    await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.openedExternalUrls))
+      .toEqual(["https://example.com/docs"]);
+
+    // 2. Interrupted-turn recovery card renders and fills composer on click
+    const card = page.locator(".interrupted-turn-card");
+    expect(await card.isVisible()).toBe(true);
+    expect(await card.textContent()).toContain("加上昼夜切换滑条和屋顶炊烟");
+    expect(await card.textContent()).toContain("基于当前 v3 重试");
+    await card.getByRole("button", { name: "填入输入框" }).click();
+    expect(await page.locator("#composer-input").inputValue()).toBe("加上昼夜切换滑条和屋顶炊烟");
+    expect(await card.count()).toBe(0);
+
+    // 3. Codex speed selector (普通 / Fast / Ultra Fast) in quick model switcher
+    await page.locator("#btn-composer-ai").click();
+    const speedPills = page.locator("#model-switcher-speed-pills button");
+    await expect.poll(() => speedPills.count()).toBe(3);
+    expect(await speedPills.allTextContents()).toEqual(["普通", "Fast", "Ultra Fast"]);
+    await page.locator('#model-switcher-speed-pills button[data-speed-value="priority"]').click();
+    await expect.poll(() => page.locator("#composer-mode-label").textContent()).toContain("Fast");
+    await page.locator('#model-switcher-speed-pills button[data-speed-value="ultrafast"]').click();
+    await expect.poll(() => page.locator("#composer-mode-label").textContent()).toContain("Ultra Fast");
+    const savedTiers = await page.evaluate(() =>
+      (window as FixtureWindow).qa.savedAiSettings.map((s) => (s.codex as { serviceTier?: string })?.serviceTier),
+    );
+    expect(savedTiers).toEqual(["priority", "ultrafast"]);
   });
 });

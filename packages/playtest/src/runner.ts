@@ -380,6 +380,7 @@ export class PlaywrightPlaytestRunner {
     let startOk = false;
     let snapCtrlStart: GameSnapshot | null = null;
     let ctrlDrained: DrainedTrajectory = { points: [], violations: [] };
+    const gameplayMode = params.profile.gameplayMode ?? "action";
 
     // =========================================================================
     // Phase A: Cold-Start Zero-Input Control Run in Fresh Isolated Context A
@@ -537,7 +538,7 @@ export class PlaywrightPlaytestRunner {
       if (!menuSnapRes.ok && probe.hasHook) {
         pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${menuSnapRes.error}`);
       } else if (menuSnapRes.ok) {
-        const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot);
+        const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot, gameplayMode);
         if (missingMenu.length > 0) {
           ctrlDrained.violations.push(`boot/menu snapshot missing metrics: ${missingMenu.join(", ")}`);
         }
@@ -562,7 +563,7 @@ export class PlaywrightPlaytestRunner {
       if (snapCtrlStartRes && !snapCtrlStartRes.ok) {
         ctrlDrained.violations.push(`start snapshot malformed: ${snapCtrlStartRes.error}`);
       } else if (snapCtrlStart) {
-        const missingStart = missingRequiredMetrics(snapCtrlStart);
+        const missingStart = missingRequiredMetrics(snapCtrlStart, gameplayMode);
         if (missingStart.length > 0) {
           ctrlDrained.violations.push(`start snapshot missing metrics: ${missingStart.join(", ")}`);
         }
@@ -594,7 +595,7 @@ export class PlaywrightPlaytestRunner {
 
       if (startOk && probe.hasHook) {
         await waitForRecordedTick(page, 36, 3500);
-        const drained = await drainRecordedTrajectory(page);
+        const drained = await drainRecordedTrajectory(page, gameplayMode);
         ctrlDrained = {
           points: drained.points,
           violations: [...ctrlDrained.violations, ...drained.violations],
@@ -688,7 +689,7 @@ export class PlaywrightPlaytestRunner {
           if (!snapInStartRes.ok) {
             inputDrained.violations.push(`input-run start snapshot malformed: ${snapInStartRes.error}`);
           } else {
-            const missingInStart = missingRequiredMetrics(snapInStartRes.snapshot);
+            const missingInStart = missingRequiredMetrics(snapInStartRes.snapshot, gameplayMode);
             if (missingInStart.length > 0) {
               inputDrained.violations.push(
                 `input-run start snapshot missing metrics: ${missingInStart.join(", ")}`,
@@ -746,7 +747,29 @@ export class PlaywrightPlaytestRunner {
               }
             }
             await waitForRecordedTick(page, 28, 3000);
-            const drained = await drainRecordedTrajectory(page);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
+          } else if (gameplayMode === "sandbox-pointer") {
+            const canvas = page.locator("canvas").first();
+            const box = (await canvas.count().catch(() => 0)) > 0
+              ? await canvas.boundingBox({ timeout: 3000 }).catch(() => null)
+              : null;
+            const cx = box ? Math.round(box.x + box.width * 0.48) : Math.round(vp.width * 0.48);
+            const cy = box ? Math.round(box.y + box.height * 0.52) : Math.round(vp.height * 0.52);
+            const dx1 = box ? Math.round(box.x + box.width * 0.38) : Math.round(vp.width * 0.38);
+            const dx2 = box ? Math.round(box.x + box.width * 0.62) : Math.round(vp.width * 0.62);
+            trace.push({ tick: snapInputStart?.tick ?? 1, action: "pointer_tap", xRatio: 0.48, yRatio: 0.52 });
+            await page.mouse.click(cx, cy);
+            await page.waitForTimeout(80);
+            await page.mouse.move(dx1, cy);
+            await page.mouse.down();
+            await page.mouse.move(dx2, cy + 24, { steps: 8 });
+            await page.mouse.up();
+            await waitForRecordedTick(page, 28, 3500);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained = {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
@@ -759,7 +782,7 @@ export class PlaywrightPlaytestRunner {
             await waitForRecordedTick(page, 28, 3500);
             await page.keyboard.up("ArrowRight");
             await page.keyboard.up("Space");
-            const drained = await drainRecordedTrajectory(page);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained = {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
@@ -800,6 +823,7 @@ export class PlaywrightPlaytestRunner {
             snapCtrlStart,
             snapInputStart,
             inputDelivery,
+            gameplayMode,
           );
 
       assertions.push({
@@ -850,7 +874,7 @@ export class PlaywrightPlaytestRunner {
                 );
               }
               await waitForRecordedTick(page, 22, 3000);
-              const drained = await drainRecordedTrajectory(page);
+              const drained = await drainRecordedTrajectory(page, gameplayMode);
               postRestartDrained = {
                 points: drained.points,
                 violations: [...postRestartDrained.violations, ...drained.violations],
@@ -858,7 +882,7 @@ export class PlaywrightPlaytestRunner {
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
             await waitForRecordedTick(page, 22, 3000);
-            const drained = await drainRecordedTrajectory(page);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
             postRestartDrained = {
               points: drained.points,
               violations: [...postRestartDrained.violations, ...drained.violations],
@@ -892,6 +916,7 @@ export class PlaywrightPlaytestRunner {
             postRestartDrained,
             params.seed,
             params.startSceneId,
+            gameplayMode,
           );
       assertions.push({
         id: "restart_resets_state_cleanly",
@@ -1252,7 +1277,10 @@ async function waitForRecordedTick(
     .catch(() => {});
 }
 
-async function drainRecordedTrajectory(page: Page): Promise<DrainedTrajectory> {
+async function drainRecordedTrajectory(
+  page: Page,
+  gameplayMode: "action" | "sandbox-pointer" = "action",
+): Promise<DrainedTrajectory> {
   const drained = await page
     .evaluate(() => {
       const w = window as unknown as { __pmSamples?: unknown[]; __pmRecorderErrors?: string[] };
@@ -1264,7 +1292,7 @@ async function drainRecordedTrajectory(page: Page): Promise<DrainedTrajectory> {
     })
     .catch(() => ({ samples: [] as unknown[], errors: [] as string[] }));
 
-  return parseDrainedTrajectory(drained.samples, drained.errors);
+  return parseDrainedTrajectory(drained.samples, drained.errors, gameplayMode);
 }
 
 export interface VerifyAdoptedAssetParams {

@@ -82,6 +82,7 @@ export interface CodexCodingSessionOptions {
   binaryPath?: string;
   modelId?: string;
   reasoningEffort?: string;
+  serviceTier?: string;
   imageGenerationEnabled?: boolean;
   /** Tiered web search policy (default `"cached"` in execute mode; `"disabled"` for strict offline). */
   webSearchMode?: "cached" | "live" | "disabled";
@@ -1159,6 +1160,7 @@ export class CodexCodingSession implements CodingSession {
         await server.request("skills/list", { cwds: [realIsolatedWs], forceReload: true }, 10_000);
       }
 
+      const effectiveServiceTier = this.options.serviceTier?.trim() || undefined;
       const dynamicTools = buildCodexDynamicToolSpecs(toolCtx);
       const toolSignature = createHash("sha256").update(JSON.stringify(dynamicTools)).digest("hex");
       const untrustedSearchNote =
@@ -1212,6 +1214,7 @@ export class CodexCodingSession implements CodingSession {
                 approvalPolicy: "never",
                 permissions: profile,
                 ...(this.options.modelId ? { model: this.options.modelId } : {}),
+                ...(effectiveServiceTier ? { serviceTier: effectiveServiceTier } : {}),
                 config,
                 developerInstructions,
                 excludeTurns: true,
@@ -1238,6 +1241,7 @@ export class CodexCodingSession implements CodingSession {
               approvalPolicy: "never",
               permissions: profile,
               ...(this.options.modelId ? { model: this.options.modelId } : {}),
+              ...(effectiveServiceTier ? { serviceTier: effectiveServiceTier } : {}),
               config,
               developerInstructions,
               dynamicTools,
@@ -1311,6 +1315,7 @@ export class CodexCodingSession implements CodingSession {
           threadId: activeThreadId,
           input: inputItems,
           effort: effectiveEffort,
+          ...(effectiveServiceTier ? { serviceTier: effectiveServiceTier } : {}),
         },
         20_000,
       );

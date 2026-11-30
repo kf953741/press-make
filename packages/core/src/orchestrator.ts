@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -1022,6 +1022,7 @@ export class TurnOrchestrator {
 
           const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
           let buildStageFailure: { stage: "validation" | "build"; message: string; details: string[] } | null = null;
+          let candidatePlaytestMode: "action" | "sandbox-pointer" | undefined;
           try {
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
             const buildStart = Date.now();
@@ -1085,6 +1086,15 @@ export class TurnOrchestrator {
                 }
                 await verifyBuiltArtifactOnDisk(sealedArtifact);
                 options?.verifyCandidateArtifact?.(sealedArtifact);
+                try {
+                  const rawCfg = await readFile(path.join(buildStaging.stagingWorkspace, "src", "config.json"), "utf8");
+                  const parsedCfg = GameConfigSchema.safeParse(JSON.parse(rawCfg));
+                  if (parsedCfg.success && parsedCfg.data.playtestMode) {
+                    candidatePlaytestMode = parsedCfg.data.playtestMode;
+                  }
+                } catch {
+                  // optional config.json playtestMode
+                }
               } catch (buildErr) {
                 assertNotAborted(options?.signal, "during build");
                 const errText = buildErr instanceof Error ? buildErr.message : String(buildErr);
@@ -1164,9 +1174,12 @@ export class TurnOrchestrator {
             round === 0 ? attemptId : `${attemptId}-r${round}`,
           );
 
+          const effectiveProfile = candidatePlaytestMode
+            ? { ...profile, gameplayMode: candidatePlaytestMode }
+            : profile;
           evidence = await this.deps.playtest.run({
             artifact: sealedArtifact,
-            profile,
+            profile: effectiveProfile,
             seed,
             startSceneId,
             evidenceOutputDir: evidenceOutDir,
@@ -1174,7 +1187,7 @@ export class TurnOrchestrator {
             ...(options?.signal ? { signal: options.signal } : {}),
           });
 
-          const gate = evaluatePromotionGate(evidence, profile, {
+          const gate = evaluatePromotionGate(evidence, effectiveProfile, {
             artifactDigestHex: sealedArtifact.artifactDigestHex,
             testSuiteVersion: policy.expectedSuiteVersion,
             seed,

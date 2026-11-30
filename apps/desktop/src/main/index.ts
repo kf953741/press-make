@@ -4,7 +4,7 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { BrowserWindow, app, protocol, session, type Session } from "electron";
+import { BrowserWindow, app, dialog, protocol, session, type Session } from "electron";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -2075,7 +2075,11 @@ async function runPackagedSmokeVerification(params: {
 async function bootstrapDesktopApp(): Promise<void> {
   const paths = resolveDesktopRuntimePaths({ moduleUrl: import.meta.url });
 
-  const workbench = session.fromPartition("pressmake-workbench", { cache: false });
+  const workbenchPartition =
+    IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE
+      ? "pressmake-workbench-smoke"
+      : "persist:pressmake-workbench";
+  const workbench = session.fromPartition(workbenchPartition, { cache: false });
   const blockedWorkbenchRequests = new Set<string>();
   lockWorkbenchSession(
     workbench,
@@ -2191,16 +2195,26 @@ async function bootstrapDesktopApp(): Promise<void> {
   // shuts down its preview server, stops any launched Godot editor, and cleans up draft staging!
   let cleaningUpClose = false;
   win.on("close", (ev) => {
-    if (cleaningUpClose || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
+    if (cleaningUpClose || quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
     ev.preventDefault();
-    cleaningUpClose = true;
-    godotService.dispose();
-    void worker
-      .call("closeProject")
-      .catch(() => {})
-      .finally(() => {
-        if (!win.isDestroyed()) win.destroy();
-      });
+    void (async () => {
+      if (ipcController?.hasActiveMutatingTurn() && !win.isDestroyed()) {
+        const { response } = await dialog.showMessageBox(win, {
+          type: "warning",
+          buttons: ["继续等待完成", "中止任务并关闭"],
+          defaultId: 0,
+          cancelId: 0,
+          title: "AI 修改任务仍在运行",
+          message: "当前有正在生成的游戏修改任务",
+          detail: "现在关闭将中断本轮修改。已保存的版本不会丢失，下次打开项目可一键重试原提示词。",
+        });
+        if (response !== 1) return;
+      }
+      cleaningUpClose = true;
+      godotService.dispose();
+      await worker.call("closeProject").catch(() => {});
+      if (!win.isDestroyed()) win.destroy();
+    })();
   });
 
   ipcController = registerDesktopIpc({
@@ -2268,7 +2282,35 @@ app.on("second-instance", () => {
   }
 });
 
-app.on("before-quit", () => {
+let quittingAppConfirmed = false;
+app.on("before-quit", (ev) => {
+  if (quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
+    ipcController?.dispose();
+    void workerBridge?.stop().catch(() => {});
+    return;
+  }
+  if (ipcController?.hasActiveMutatingTurn() && mainWindow && !mainWindow.isDestroyed()) {
+    ev.preventDefault();
+    void (async () => {
+      const { response } = await dialog.showMessageBox(mainWindow!, {
+        type: "warning",
+        buttons: ["继续等待完成", "中止任务并退出"],
+        defaultId: 0,
+        cancelId: 0,
+        title: "AI 修改任务仍在运行",
+        message: "当前有正在生成的游戏修改任务",
+        detail: "现在退出将中断本轮修改。已保存的版本不会丢失，下次打开项目可一键重试原提示词。",
+      });
+      if (response !== 1) return;
+      quittingAppConfirmed = true;
+      ipcController?.dispose();
+      await workerBridge?.call("closeProject").catch(() => {});
+      await workerBridge?.stop().catch(() => {});
+      app.quit();
+    })();
+    return;
+  }
+  quittingAppConfirmed = true;
   ipcController?.dispose();
   void workerBridge?.stop().catch(() => {});
 });

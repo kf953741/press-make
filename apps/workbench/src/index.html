@@ -136,8 +136,14 @@
               </div>
               <div class="model-switcher-list" id="model-switcher-list" role="menu"></div>
               <div class="model-switcher-foot" id="model-switcher-foot">
-                <span class="model-switcher-foot-label">思考强度</span>
-                <div class="model-switcher-thinking-pills" id="model-switcher-thinking-pills" role="radiogroup" aria-label="思考强度"></div>
+                <div class="model-switcher-foot-row">
+                  <span class="model-switcher-foot-label">思考强度</span>
+                  <div class="model-switcher-thinking-pills" id="model-switcher-thinking-pills" role="radiogroup" aria-label="思考强度"></div>
+                </div>
+                <div class="model-switcher-foot-row hidden" id="model-switcher-speed-row">
+                  <span class="model-switcher-foot-label">响应速度</span>
+                  <div class="model-switcher-thinking-pills" id="model-switcher-speed-pills" role="radiogroup" aria-label="Codex 响应速度"></div>
+                </div>
               </div>
             </div>
 
@@ -1301,6 +1307,14 @@
                           <option value="high">high</option>
                           <option value="xhigh">xhigh</option>
                           <option value="max">max</option>
+                        </select>
+                      </label>
+                      <label class="field-label">
+                        <span>响应速度（Codex Speed）</span>
+                        <select id="sel-codex-speed" class="text-field">
+                          <option value="">普通（默认）</option>
+                          <option value="priority">Fast（约 2x 速度，更高用量）</option>
+                          <option value="ultrafast">Ultra Fast（极速，视模型支持）</option>
                         </select>
                       </label>
                     </div>

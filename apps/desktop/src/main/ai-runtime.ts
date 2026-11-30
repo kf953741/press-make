@@ -957,6 +957,7 @@ export class DesktopAiRuntime {
           ...(settings.codex.binaryPath ? { binaryPath: settings.codex.binaryPath } : {}),
           ...(settings.codex.modelId ? { modelId: settings.codex.modelId } : {}),
           ...(settings.codex.reasoningEffort ? { reasoningEffort: settings.codex.reasoningEffort } : {}),
+          ...(settings.codex.serviceTier ? { serviceTier: settings.codex.serviceTier } : {}),
           imageGenerationEnabled: settings.codex.imageGenerationEnabled,
           webSearchMode: settings.codex.webSearchMode,
           shellNetworkMode: permissions.shellNetworkMode,

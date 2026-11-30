@@ -1934,12 +1934,112 @@ select:focus-visible {
 
 .model-switcher-foot {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   padding: 7px 9px;
   border-top: 1px solid var(--pm-line);
   background: var(--pm-pane);
+}
+
+.model-switcher-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.model-switcher-foot-row.hidden {
+  display: none;
+}
+
+.switcher-thinking-pill:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.md-prose .md-para {
+  margin: 0 0 6px;
+}
+
+.md-prose .md-para:last-child {
+  margin-bottom: 0;
+}
+
+.md-prose .md-heading {
+  font-weight: 600;
+  color: var(--pm-text);
+  margin: 8px 0 4px;
+}
+
+.md-prose .md-list {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.md-prose .md-inline-code {
+  font-family: var(--pm-font-mono);
+  font-size: 0.92em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--pm-pane);
+  border: 1px solid var(--pm-line);
+}
+
+.md-prose .md-code-block {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--pm-pane);
+  border: 1px solid var(--pm-line);
+  font-family: var(--pm-font-mono);
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.md-prose .md-link {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--pm-amber);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.interrupted-turn-card {
+  border: 1px solid rgba(240, 172, 0, 0.35);
+  background: rgba(240, 172, 0, 0.06);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.interrupted-turn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--pm-text);
+}
+
+.interrupted-turn-prompt {
+  font-size: 11.5px;
+  color: var(--pm-text-2);
+  background: var(--pm-pane);
+  border: 1px solid var(--pm-line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  white-space: pre-wrap;
+  max-height: 92px;
+  overflow-y: auto;
 }
 
 .model-switcher-foot-label {

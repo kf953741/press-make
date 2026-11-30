@@ -290,8 +290,11 @@ export function createPreviewStage(context: PreviewStageContext) {
       return;
     }
     const revTxt = info.revision !== null ? `v${info.revision}` : "草稿";
-    dom.lanMetaLabel.textContent = `当前共享：${revTxt} · seed=${info.seed} · 场景 ${info.sceneId}`;
-    dom.lanStatusText.textContent = "用同一局域网下的手机或平板相机扫码，即可在浏览器直接试玩";
+    const expLabel = info.expiresAt
+      ? ` · ${new Date(info.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} 自动过期`
+      : "";
+    dom.lanMetaLabel.textContent = `当前共享：${revTxt} · seed=${info.seed} · 场景 ${info.sceneId}${expLabel}`;
+    dom.lanStatusText.textContent = "已启用一次性会话令牌，同一局域网下的手机或平板扫码即可只读试玩（30 分钟后自动停服）";
     dom.lanQrImg.src = formatQrSvgDataUrl(info.qrSvg);
     dom.lanQrCard.classList.remove("hidden");
     dom.lanUrlControls.classList.remove("hidden");
@@ -969,7 +972,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     });
     // LAN QR Code Mobile Playtest Modal
     dom.btnLanPreview.addEventListener("click", () => void openLanPreviewModal());
-    dom.btnCloseLanModal.addEventListener("click", () => closeLanPreviewModal());
+    dom.btnCloseLanModal.addEventListener("click", () => void stopLanPreviewSession());
     dom.btnLanCloseKeep.addEventListener("click", () => closeLanPreviewModal());
     dom.lanPreviewModal.addEventListener("click", (e) => {
       if (e.target === dom.lanPreviewModal) closeLanPreviewModal();

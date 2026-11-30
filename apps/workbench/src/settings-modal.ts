@@ -158,8 +158,17 @@ export function createSettingsModal(context: SettingsModalContext) {
       const modelLabel = codexFound?.displayName ?? modelId;
       const eff = settingsState.aiSettings.codex.reasoningEffort;
       const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
+      const speed = settingsState.aiSettings.codex.serviceTier;
+      const speedSuffix =
+        speed === "ultrafast"
+          ? " · ⚡ Ultra Fast"
+          : speed === "priority"
+            ? " · ⚡ Fast"
+            : speed
+              ? ` · ${speed}`
+              : "";
       return settingsState.aiSettings.codex.enabled
-        ? `本机 Codex · ${modelLabel}${effSuffix}`
+        ? `本机 Codex · ${modelLabel}${effSuffix}${speedSuffix}`
         : "本机 Codex（未开启）";
     }
     if (settingsState.aiSettings.activeEngine === "claude-code") {
@@ -1384,6 +1393,61 @@ export function createSettingsModal(context: SettingsModalContext) {
       });
       dom.modelSwitcherThinkingPills.appendChild(btn);
     }
+
+    renderModelSwitcherSpeedPills();
+  }
+
+  function renderModelSwitcherSpeedPills(): void {
+    const isCodex = settingsState.aiSettings.activeEngine === "codex-cli";
+    dom.modelSwitcherSpeedRow.classList.toggle("hidden", !isCodex);
+    if (!isCodex) return;
+
+    const current = settingsState.aiSettings.codex.serviceTier ?? "";
+    const activeModelId = settingsState.aiSettings.codex.modelId ?? "";
+    const probedModel = localState.codexStatus?.models.find((m) => m.id === activeModelId);
+    const knownTiers = probedModel?.serviceTiers ?? [];
+    const supportsTier = (tierId: string): boolean =>
+      !tierId || knownTiers.length === 0 || knownTiers.some((t) => t.id === tierId);
+
+    const speedOptions: Array<{ value: string; label: string; title: string }> = [
+      { value: "", label: "普通", title: "标准速度（默认用量）" },
+      { value: "priority", label: "Fast", title: "约 2x 响应速度（更高用量）" },
+      { value: "ultrafast", label: "Ultra Fast", title: "极速响应（需当前模型支持）" },
+    ];
+    dom.modelSwitcherSpeedPills.replaceChildren();
+    for (const opt of speedOptions) {
+      const supported = supportsTier(opt.value);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "radio";
+      btn.className = "switcher-thinking-pill";
+      const active = current === opt.value;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+      btn.dataset.speedValue = opt.value;
+      btn.disabled = !supported && !active;
+      btn.title = supported ? opt.title : `${activeModelId || "当前模型"} 暂未声明支持 ${opt.label}`;
+      btn.textContent = opt.label;
+      btn.addEventListener("click", async () => {
+        if (current === opt.value) return;
+        const nextSettings: AiSettings = {
+          ...settingsState.aiSettings,
+          codex: {
+            ...settingsState.aiSettings.codex,
+            ...(opt.value ? { serviceTier: opt.value } : { serviceTier: undefined }),
+          },
+        };
+        try {
+          settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
+          updateAiFooterChrome();
+          renderModelSwitcherSpeedPills();
+          shell.showToast(`Codex 速度已设为：${opt.label}`);
+        } catch (err) {
+          shell.showToast(`更新速度档位失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      });
+      dom.modelSwitcherSpeedPills.appendChild(btn);
+    }
   }
 
   const FALLBACK_CLAUDE_CODE_MODELS = [
@@ -1406,10 +1470,10 @@ export function createSettingsModal(context: SettingsModalContext) {
       const codexModels = [...(localState.codexStatus?.models ?? [])];
       const currentCodexId = settingsState.aiSettings.codex.modelId ?? "";
       if (currentCodexId && !codexModels.some((m) => m.id === currentCodexId)) {
-        codexModels.unshift({ id: currentCodexId, displayName: currentCodexId, reasoningEfforts: [] });
+        codexModels.unshift({ id: currentCodexId, displayName: currentCodexId, reasoningEfforts: [], serviceTiers: [] });
       }
       if (codexModels.length === 0) {
-        codexModels.push({ id: "gpt-6.2-sol", displayName: "默认模型", reasoningEfforts: [] });
+        codexModels.push({ id: "gpt-6.2-sol", displayName: "默认模型", reasoningEfforts: [], serviceTiers: [] });
       }
       const matchingCodex = q
         ? codexModels.filter(
@@ -1787,9 +1851,9 @@ export function createSettingsModal(context: SettingsModalContext) {
     dom.selCodexModel.innerHTML = "";
     const models = [...(st?.models ?? [])];
     if (modelId && !models.some((model) => model.id === modelId)) {
-      models.unshift({ id: modelId, displayName: modelId, reasoningEfforts: [] });
+      models.unshift({ id: modelId, displayName: modelId, reasoningEfforts: [], serviceTiers: [] });
     }
-    if (!models.length) models.push({ id: "gpt-6.2-sol", displayName: "默认模型", reasoningEfforts: [] });
+    if (!models.length) models.push({ id: "gpt-6.2-sol", displayName: "默认模型", reasoningEfforts: [], serviceTiers: [] });
     for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.id;
@@ -2011,6 +2075,7 @@ export function createSettingsModal(context: SettingsModalContext) {
     dom.chkCodexEnabled.checked = settingsState.aiSettings.codex.enabled;
     dom.chkCodexImage.checked = settingsState.aiSettings.codex.imageGenerationEnabled;
     dom.selCodexEffort.value = settingsState.aiSettings.codex.reasoningEffort ?? "";
+    dom.selCodexSpeed.value = settingsState.aiSettings.codex.serviceTier ?? "";
     dom.inpCodexBinary.value = settingsState.aiSettings.codex.binaryPath ?? "";
     dom.selCodexWebSearch.value = settingsState.aiSettings.codex.webSearchMode ?? "cached";
     const projectId = projectState.snapshot?.project.projectId ?? null;
@@ -2387,6 +2452,7 @@ export function createSettingsModal(context: SettingsModalContext) {
           ...(dom.inpCodexBinary.value.trim() ? { binaryPath: dom.inpCodexBinary.value.trim() } : {}),
           ...(dom.selCodexModel.value ? { modelId: dom.selCodexModel.value } : {}),
           ...(dom.selCodexEffort.value ? { reasoningEffort: dom.selCodexEffort.value } : {}),
+          ...(dom.selCodexSpeed.value ? { serviceTier: dom.selCodexSpeed.value } : {}),
         },
         claudeCode: {
           enabled: targetEngine === "claude-code" ? true : dom.chkClaudeEnabled.checked,

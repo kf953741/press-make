@@ -422,6 +422,7 @@ export interface LanPreviewSessionInfo {
   seed: number;
   sceneId: string;
   qrSvg: string;
+  expiresAt?: string;
 }
 
 export interface CompactChatSessionResult {

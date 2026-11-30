@@ -11,6 +11,7 @@ import {
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   ExternalCliSnapshotSchema,
+  GameConfigSchema,
   PiSessionSnapshotSchema,
   TtsGenerationResultSchema,
   assertSafeRelativePosixPath,
@@ -677,6 +678,7 @@ export class StudioHost {
     info: LanPreviewSessionInfo;
     projectSessionId: string;
     artifactDigestHex: string;
+    expiryTimer?: NodeJS.Timeout;
   } | null = null;
   private activeTurnCtx: {
     state: ActiveTurnState;
@@ -1451,6 +1453,7 @@ export class StudioHost {
         mode: "desktop-preview",
         frameAncestorsOrigin: req.frameAncestorsOrigin,
         bridgeNonce,
+        preferredPort: deriveProjectPreviewPort(ctx.project.projectId),
       });
 
       // If another startPreview / stopPreview / closeProject superseded us while starting,
@@ -1505,9 +1508,11 @@ export class StudioHost {
       await this.stopLanPreviewUnlocked();
       this.assertNotClosing(ctx);
 
+      const sessionToken = randomBytes(16).toString("hex");
       const server = await startSealedArtifactServer(artifact, {
         mode: "lan-preview",
         bindHost: "0.0.0.0",
+        sessionToken,
       });
 
       if (
@@ -1525,10 +1530,12 @@ export class StudioHost {
       const ips = detectLanIpv4Addresses();
       const hostIp = ips[0]!;
       const allUrls = ips.map(
-        (ip) => `http://${ip}:${server.port}/?seed=${seed}&scene=${encodeURIComponent(sceneId)}`,
+        (ip) => `http://${ip}:${server.port}/s/${sessionToken}/?seed=${seed}&scene=${encodeURIComponent(sceneId)}`,
       );
       const url = allUrls[0]!;
       const qrSvg = renderSVG(url, { ecc: "M", border: 2 });
+      const ttlMs = 30 * 60_000;
+      const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
       const info: LanPreviewSessionInfo = {
         active: true,
@@ -1541,12 +1548,20 @@ export class StudioHost {
         seed,
         sceneId,
         qrSvg,
+        expiresAt,
       };
+      const expiryTimer = setTimeout(() => {
+        if (this.activeLanPreview?.server === server) {
+          void this.stopLanPreview().catch(() => {});
+        }
+      }, ttlMs);
+      expiryTimer.unref?.();
       this.activeLanPreview = {
         server,
         info,
         projectSessionId: ctx.projectSessionId,
         artifactDigestHex: artifact.artifactDigestHex,
+        expiryTimer,
       };
       return { ...info, allUrls: [...info.allUrls] };
     });
@@ -1561,6 +1576,7 @@ export class StudioHost {
     if (!this.activeLanPreview) return;
     const prev = this.activeLanPreview;
     this.activeLanPreview = null;
+    if (prev.expiryTimer) clearTimeout(prev.expiryTimer);
     await prev.server.close().catch(() => {});
   }
 
@@ -1666,7 +1682,22 @@ export class StudioHost {
 
   async getChatHistory(
     rawReq: GetChatHistoryRequest,
-  ): Promise<{ items: ChatHistoryItem[]; adapterKind: string; revision: number }> {
+  ): Promise<{
+    items: ChatHistoryItem[];
+    adapterKind: string;
+    revision: number;
+    interruptedTurn?: {
+      attemptId: string;
+      kind: "create" | "edit";
+      status: "cancelled" | "failed" | "rejected";
+      baseRevision: number;
+      prompt: string;
+      errorCode?: string;
+      errorMessage?: string;
+      startedAt: string;
+      finishedAt?: string;
+    };
+  }> {
     const req = GetChatHistoryRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
@@ -1674,8 +1705,16 @@ export class StudioHost {
 
     const projectId = ctx.project.projectId;
     const targetRev = req.revision ?? (ctx.ledger.getProject(projectId)?.pointers.previewRev ?? 0);
+    const interruptedTurn = req.revision === undefined ? (ctx.ledger.getLatestInterruptedTurn(projectId) ?? undefined) : undefined;
     const visible = ctx.ledger.getVisibleChat(projectId, req.revision);
-    if (visible) return { items: visible, adapterKind: visible.at(-1)?.adapterKind ?? "none", revision: targetRev };
+    if (visible) {
+      return {
+        items: visible,
+        adapterKind: visible.at(-1)?.adapterKind ?? "none",
+        revision: targetRev,
+        ...(interruptedTurn ? { interruptedTurn } : {}),
+      };
+    }
     const snap =
       targetRev > 0
         ? ctx.ledger.getSessionSnapshot(projectId, targetRev)
@@ -1685,6 +1724,7 @@ export class StudioHost {
       items,
       adapterKind: snap?.adapterKind ?? "none",
       revision: targetRev,
+      ...(interruptedTurn ? { interruptedTurn } : {}),
     };
   }
 
@@ -2624,12 +2664,23 @@ export class StudioHost {
         ...(params.signal ? { signal: params.signal } : {}),
       });
       const baseProfile = ctx.ledger.getProjectPolicy(ctx.project.projectId)?.profile ?? ctx.engine.playtestProfile(ctx.project);
+      let candidatePlaytestMode: "action" | "sandbox-pointer" | undefined;
+      try {
+        const rawCfg = await readFile(path.join(workCopy, "src", "config.json"), "utf8");
+        const parsedCfg = GameConfigSchema.safeParse(JSON.parse(rawCfg));
+        if (parsedCfg.success && parsedCfg.data.playtestMode) {
+          candidatePlaytestMode = parsedCfg.data.playtestMode;
+        }
+      } catch {
+        // optional config.json playtestMode
+      }
       const selectedVps =
         params.viewports && params.viewports.length > 0
           ? baseProfile.viewports.filter((v) => params.viewports!.includes(v.id))
           : baseProfile.viewports;
       const profile = {
         ...baseProfile,
+        ...(candidatePlaytestMode ? { gameplayMode: candidatePlaytestMode } : {}),
         viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
       };
       const usedSeed = params.seed ?? profile.defaultSeed;
@@ -4708,6 +4759,12 @@ export class StudioHost {
     };
     return settledPromise;
   }
+}
+
+function deriveProjectPreviewPort(projectId: string): number {
+  const digest = sha256Hex(`pressmake-preview-port:${projectId}`);
+  const num = Number.parseInt(digest.slice(0, 8), 16);
+  return 41000 + (num % 18000);
 }
 
 function lanIpv4Priority(ip: string): number {

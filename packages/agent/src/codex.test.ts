@@ -1141,6 +1141,8 @@ let lastForkParams = null;
 let lastTurnPrompt = "";
 let lastInputImages = 0;
 let lastToolNames = [];
+let lastThreadServiceTier = null;
+let lastTurnServiceTier = null;
 let pendingCallTool = null;
 const rejectedCalls = new Map();
 const inspected = () => ({
@@ -1167,6 +1169,8 @@ const inspected = () => ({
   pressmakeEnabled: lastConfig?.["mcp_servers.pressmake.enabled"],
   webSearch: lastConfig?.web_search,
   toolNames: lastToolNames,
+  threadServiceTier: lastThreadServiceTier,
+  turnServiceTier: lastTurnServiceTier,
   prompt: lastTurnPrompt,
   inputImages: lastInputImages,
   rejectedCalls: Array.from(rejectedCalls.entries()),
@@ -1197,7 +1201,22 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "model/list") {
-    send({ id: msg.id, result: { data: [{ id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] } });
+    send({
+      id: msg.id,
+      result: {
+        data: [
+          {
+            id: "gpt-6.2-sol",
+            displayName: "GPT-6.2-Sol",
+            supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+            serviceTiers: [
+              { id: "priority", name: "Fast", description: "2x speed" },
+              { id: "ultrafast", name: "Ultrafast", description: "Fastest responses" },
+            ],
+          },
+        ],
+      },
+    });
     return;
   }
   if (msg.method === "account/read") {
@@ -1227,7 +1246,7 @@ rl.on("line", (line) => {
     if (msg.method === "thread/fork") {
       const allowedKeys = new Set([
         "threadId", "lastTurnId", "cwd", "ephemeral", "approvalPolicy", "permissions", "model",
-        "config", "developerInstructions", "excludeTurns",
+        "serviceTier", "config", "developerInstructions", "excludeTurns",
       ]);
       if (!msg.params?.threadId || !msg.params.lastTurnId ||
           Object.keys(msg.params).some((name) => !allowedKeys.has(name))) {
@@ -1241,6 +1260,7 @@ rl.on("line", (line) => {
       lastForkParams = { threadId: msg.params.threadId, lastTurnId: msg.params.lastTurnId };
     }
     lastMethod = msg.method;
+    lastThreadServiceTier = msg.params?.serviceTier ?? null;
     lastConfig = msg.params?.config || {};
     lastPermissions = msg.params?.permissions;
     lastCandidate = msg.params?.cwd;
@@ -1269,6 +1289,7 @@ rl.on("line", (line) => {
     const tid = msg.params.threadId;
     const previous = lastTurnId;
     lastTurnId = "turn_" + (++turnSeq);
+    lastTurnServiceTier = msg.params?.serviceTier ?? null;
     lastTurnPrompt = (msg.params.input || []).filter((i) => i.type === "text").map((i) => i.text).join("\\n");
     lastInputImages = (msg.params.input || []).filter((i) => i.type === "image").length;
     send({ method: "turn/completed", params: { threadId: "wrong-thread", turn: { id: lastTurnId, status: "failed" } } });
@@ -1415,6 +1436,10 @@ rl.on("line", (line) => {
     expect(disc.compatible).toBe(true);
     expect(disc.discoveredMcpServers).toEqual(["blender_mcp"]);
     expect(disc.capabilities).toEqual({ apps: true, hooks: true, multiAgent: true });
+    expect(disc.models[0]?.serviceTiers).toEqual([
+      { id: "priority", name: "Fast", description: "2x speed" },
+      { id: "ultrafast", name: "Ultrafast", description: "Fastest responses" },
+    ]);
 
     const nonTmpBase = await realpath(await mkdtemp(path.join(os.homedir(), ".pm-m33-test-")));
     const pool = new CodexServerPool();
@@ -1446,8 +1471,10 @@ rl.on("line", (line) => {
         initialSnapshot?: CodingRunResult["snapshot"],
         dir = projectDir,
         env: Record<string, string> = baseEnv,
+        serviceTier?: string,
       ) => new CodexCodingSession({
         modelId: "gpt-6.2-sol",
+        ...(serviceTier ? { serviceTier } : {}),
         serverPool: pool,
         projectKey: "proj-m33",
         projectDir: dir,
@@ -1625,6 +1652,16 @@ rl.on("line", (line) => {
       expect(rP.plan?.title).toContain("浪花粒子");
       expect(rP.plan?.steps.length).toBe(2);
       expect(meta(rP).prompt).toContain("希望整体节奏偏快还是偏稳？");
+
+      // Verify Codex speed tier (`priority` / `ultrafast`) propagates on thread/fork & turn/start
+      const rFast = await makeSession(r2.snapshot, projectDir, baseEnv, "ultrafast").run({
+        ...planRequest,
+        attemptId: "att-m33-fast",
+        userPrompt: "Submit plan at ultrafast tier",
+      });
+      expect(rFast.settled, rFast.errorMessage).toBe(true);
+      expect(meta(rFast).threadServiceTier).toBe("ultrafast");
+      expect(meta(rFast).turnServiceTier).toBe("ultrafast");
     } finally {
       await pool.disposeAll();
       await rm(nonTmpBase, { recursive: true, force: true });

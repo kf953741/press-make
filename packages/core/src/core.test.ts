@@ -3580,4 +3580,94 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("persists prompt on attempts and reports the latest interrupted turn until a newer revision commits", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-interrupted-turn-"));
+    try {
+      const ledger = new LocalLedger(path.join(root, "ledger.sqlite"));
+      const projectId = "proj-interrupted";
+      ledger.createProject({
+        projectId,
+        name: "Interrupted Demo",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+        servingProfile: "cross-origin-isolated",
+        createdAt: new Date().toISOString(),
+      });
+      try {
+        const epoch = ledger.bumpWorkerEpoch(projectId);
+        expect(ledger.getLatestInterruptedTurn(projectId)).toBeNull();
+        const att1 = ledger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-int-1",
+            projectId,
+            kind: "create",
+            prompt: "把小镇石墙做成曲线自由拖拽建造，并加上藤蔓与烟囱炊烟",
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: epoch,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: "2026-12-01T00:00:00.000Z",
+          },
+          "att-int-1",
+        );
+        expect(att1.replayed).toBe(false);
+        expect(att1.attempt.prompt).toBe("把小镇石墙做成曲线自由拖拽建造，并加上藤蔓与烟囱炊烟");
+
+        ledger.finishAttemptUnsuccessful({
+          projectId,
+          attemptId: att1.attempt.attemptId,
+          commandId: att1.attempt.commandId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          expectedWorkerEpoch: epoch,
+          status: "cancelled",
+          errorCode: "TURN_CANCELLED",
+          errorMessage: "用户在长任务运行期间取消了本次修改",
+        });
+
+        const latest = ledger.getLatestInterruptedTurn(projectId);
+        expect(latest).toMatchObject({
+          attemptId: att1.attempt.attemptId,
+          kind: "create",
+          status: "cancelled",
+          baseRevision: 0,
+          prompt: "把小镇石墙做成曲线自由拖拽建造，并加上藤蔓与烟囱炊烟",
+          errorCode: "TURN_CANCELLED",
+        });
+
+        // Once a subsequent attempt finishes as a normal non-interrupted rejection, it is no longer an interrupted turn
+        const att2 = ledger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-int-2",
+            projectId,
+            kind: "create",
+            prompt: "重试构建",
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: epoch,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: "2026-12-01T00:01:00.000Z",
+          },
+          "att-int-2",
+        );
+        ledger.finishAttemptUnsuccessful({
+          projectId,
+          attemptId: att2.attempt.attemptId,
+          commandId: att2.attempt.commandId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          expectedWorkerEpoch: epoch,
+          status: "rejected",
+          errorCode: "PLAYTEST_FAILED",
+          errorMessage: "playtest rejected",
+        });
+        expect(ledger.getLatestInterruptedTurn(projectId)).toBeNull();
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

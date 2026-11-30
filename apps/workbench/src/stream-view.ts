@@ -3,10 +3,12 @@ import {
   type AiRequestErrorDiagnosis,
   type ChatHistoryItem,
   type FailedPlaytestDiagnosis,
+  type InterruptedTurnSummary,
   type StableObjectRef,
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
+import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
 import { applyStarterPrompt, resolveStarterPromptRecipes } from "./template-catalog.js";
@@ -30,6 +32,8 @@ export function createStreamView(context: StreamViewContext) {
 
   const localState = {
     restoredChatHistory: [] as ChatHistoryItem[],
+    restoredInterruptedTurn: null as InterruptedTurnSummary | null,
+    dismissedInterruptedAttemptIds: new Set<string>(),
     restoredChatHistorySeq: 0,
     streamNotes: [] as StreamNote[],
     liveTimelineExpanded: true,
@@ -149,6 +153,30 @@ export function createStreamView(context: StreamViewContext) {
     });
   }
 
+  function openSafeExternalLink(url: string): void {
+    if (typeof desktop.openExternalUrl === "function") {
+      void desktop.openExternalUrl({ url }).catch((err) => {
+        shell.showToast(`打开链接失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+    } else {
+      void shell.copyTextWithToast(url, "外部链接");
+    }
+  }
+
+  function renderProse(container: HTMLElement, text: string): void {
+    container.classList.add("md-prose");
+    renderSafeMarkdown(container, text, openSafeExternalLink);
+  }
+
+  function formatLiveTimerWithActivity(elapsedSec: number): string {
+    const base = formatElapsedShort(elapsedSec);
+    const lastMs = turnState.lastActivityAtMs;
+    if (!lastMs) return base;
+    const idleSec = Math.max(0, Math.floor((Date.now() - lastMs) / 1000));
+    if (idleSec < 5) return `${base} · 刚刚活跃`;
+    return `${base} · ${formatElapsedShort(idleSec)}前活跃`;
+  }
+
   async function refreshChatHistory(snap: StudioProjectSnapshot): Promise<void> {
     const isCurrent = () => projectState.snapshot?.projectSessionId === snap.projectSessionId &&
       projectState.snapshot.pointers.casVersion === snap.pointers.casVersion;
@@ -166,6 +194,7 @@ export function createStreamView(context: StreamViewContext) {
         return;
       }
       localState.restoredChatHistory = Array.isArray(res.items) ? res.items : [];
+      localState.restoredInterruptedTurn = res.interruptedTurn ?? null;
       renderStream();
     } catch {
       // Keep any conversation already visible when a history read fails.
@@ -706,7 +735,7 @@ export function createStreamView(context: StreamViewContext) {
       : 0;
 
     if (update === "tick" && live.timeline && live.timelineTimer) {
-      live.timelineTimer.textContent = formatElapsedShort(elapsedSec);
+      live.timelineTimer.textContent = formatLiveTimerWithActivity(elapsedSec);
       if (reattached) syncLiveTimelineBodyScroll(live);
       return;
     }
@@ -744,7 +773,7 @@ export function createStreamView(context: StreamViewContext) {
 
       live.timelineHead!.setAttribute("aria-expanded", String(localState.liveTimelineExpanded));
       live.timelineHeadline!.textContent = headline;
-      live.timelineTimer!.textContent = formatElapsedShort(elapsedSec);
+      live.timelineTimer!.textContent = formatLiveTimerWithActivity(elapsedSec);
       live.timelineCount!.textContent = `${timelineSteps.length} 步`;
       live.timelineChev!.textContent = localState.liveTimelineExpanded ? "▾" : "▸";
 
@@ -927,7 +956,7 @@ export function createStreamView(context: StreamViewContext) {
 
       const prose = document.createElement("div");
       prose.className = "agent-prose";
-      prose.textContent = rev.summary;
+      renderProse(prose, rev.summary);
       card.appendChild(prose);
 
       const quickActions = document.createElement("div");
@@ -1011,7 +1040,7 @@ export function createStreamView(context: StreamViewContext) {
           wrap.className = "msg-agent is-restored";
           const prose = document.createElement("div");
           prose.className = "agent-prose";
-          prose.textContent = item.text;
+          renderProse(prose, item.text);
           wrap.appendChild(prose);
           if (item.toolSummary) {
             const pill = document.createElement("span");
@@ -1022,6 +1051,90 @@ export function createStreamView(context: StreamViewContext) {
           dom.chatScroll.appendChild(wrap);
         }
       }
+    }
+
+    const interrupted = localState.restoredInterruptedTurn;
+    if (
+      interrupted &&
+      !turnState.isMutatingTurn &&
+      !localState.dismissedInterruptedAttemptIds.has(interrupted.attemptId)
+    ) {
+      const card = document.createElement("div");
+      card.className = "interrupted-turn-card";
+      const head = document.createElement("div");
+      head.className = "interrupted-turn-head";
+      const title = document.createElement("strong");
+      title.textContent = interrupted.status === "cancelled" ? "上次 AI 修改未完成（已中断/取消）" : "上次 AI 修改意外中断";
+      const durSec =
+        interrupted.finishedAt && Date.parse(interrupted.finishedAt) >= Date.parse(interrupted.startedAt)
+          ? Math.floor((Date.parse(interrupted.finishedAt) - Date.parse(interrupted.startedAt)) / 1000)
+          : null;
+      const meta = document.createElement("span");
+      meta.className = "agent-muted";
+      const currentRev = snap.pointers.previewRev ?? 0;
+      meta.textContent = [
+        interrupted.baseRevision > 0 ? `原基线 v${interrupted.baseRevision}` : "原基线为空白项目",
+        durSec !== null ? `已运行 ${formatElapsedShort(durSec)}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      head.append(title, meta);
+      card.appendChild(head);
+
+      const promptBox = document.createElement("div");
+      promptBox.className = "interrupted-turn-prompt";
+      promptBox.textContent = interrupted.prompt;
+      card.appendChild(promptBox);
+
+      const actions = document.createElement("div");
+      actions.className = "card-quick-actions";
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "primary-btn";
+      retryBtn.style.height = "24px";
+      retryBtn.style.fontSize = "11px";
+      retryBtn.textContent =
+        currentRev > 0
+          ? currentRev !== interrupted.baseRevision
+            ? `基于当前 v${currentRev} 重试`
+            : `重新发送（基于 v${currentRev}）`
+          : "重新发送";
+      retryBtn.disabled = shell.isAnyWriteRunning();
+      retryBtn.addEventListener("click", () => {
+        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+        localState.restoredInterruptedTurn = null;
+        renderStream();
+        void context.turns.runAiAgentTurn(interrupted.prompt);
+      });
+
+      const fillBtn = document.createElement("button");
+      fillBtn.type = "button";
+      fillBtn.className = "outline-btn";
+      fillBtn.style.height = "24px";
+      fillBtn.style.fontSize = "11px";
+      fillBtn.textContent = "填入输入框";
+      fillBtn.addEventListener("click", () => {
+        dom.composerInput.value = interrupted.prompt;
+        dom.composerInput.focus();
+        dom.composerInput.setSelectionRange(interrupted.prompt.length, interrupted.prompt.length);
+        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+        localState.restoredInterruptedTurn = null;
+        renderStream();
+      });
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "text-link";
+      dismissBtn.textContent = "忽略";
+      dismissBtn.addEventListener("click", () => {
+        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+        localState.restoredInterruptedTurn = null;
+        renderStream();
+      });
+
+      actions.append(retryBtn, fillBtn, dismissBtn);
+      card.appendChild(actions);
+      dom.chatScroll.appendChild(card);
     }
 
     for (const note of localState.streamNotes) {
@@ -1101,7 +1214,7 @@ export function createStreamView(context: StreamViewContext) {
         if (!note.aiErrorDiagnosis) {
           const prose = document.createElement("div");
           prose.className = "agent-prose";
-          prose.textContent = note.text;
+          renderProse(prose, note.text);
           wrap.appendChild(prose);
           if (note.subtext) {
             const sub = document.createElement("div");
@@ -1409,6 +1522,7 @@ export function createStreamView(context: StreamViewContext) {
 
   function clearHistory({ invalidateLoad = true } = {}): void {
     localState.restoredChatHistory = [];
+    localState.restoredInterruptedTurn = null;
     if (invalidateLoad) localState.restoredChatHistorySeq++;
   }
 

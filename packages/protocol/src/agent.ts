@@ -477,6 +477,7 @@ export const AiSettingsSchema = z.object({
       binaryPath: z.string().trim().optional(),
       modelId: z.string().trim().optional(),
       reasoningEffort: z.string().trim().optional(),
+      serviceTier: z.string().trim().min(1).max(40).optional(),
       imageGenerationEnabled: z.boolean().default(true),
       webSearchMode: z.enum(["cached", "live", "disabled"]).default("cached"),
       projectPermissions: z.record(z.string().min(1).max(128), CodexProjectPermissionsSchema).default({}),
@@ -522,10 +523,18 @@ export const ClaudeCodeDiscoveryStatusSchema = z.object({
 });
 export type ClaudeCodeDiscoveryStatus = z.infer<typeof ClaudeCodeDiscoveryStatusSchema>;
 
+export const CodexModelServiceTierSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().optional(),
+});
+export type CodexModelServiceTier = z.infer<typeof CodexModelServiceTierSchema>;
+
 export const CodexModelInfoSchema = z.object({
   id: z.string().min(1),
   displayName: z.string().min(1),
   reasoningEfforts: z.array(z.string()).default([]),
+  serviceTiers: z.array(CodexModelServiceTierSchema).optional(),
 });
 export type CodexModelInfo = z.infer<typeof CodexModelInfoSchema>;
 
@@ -573,6 +582,19 @@ export const ChatHistoryItemSchema = z
   })
   .strict();
 export type ChatHistoryItem = z.infer<typeof ChatHistoryItemSchema>;
+
+export const InterruptedTurnSummarySchema = z.object({
+  attemptId: z.string().min(1),
+  kind: z.enum(["create", "edit"]),
+  status: z.enum(["cancelled", "failed", "rejected"]),
+  baseRevision: SafeNonNegativeIntSchema,
+  prompt: z.string().min(1),
+  errorCode: z.string().optional(),
+  errorMessage: z.string().optional(),
+  startedAt: z.string().datetime(),
+  finishedAt: z.string().datetime().optional(),
+});
+export type InterruptedTurnSummary = z.infer<typeof InterruptedTurnSummarySchema>;
 
 export const RevisionDiffLineSchema = z
   .object({

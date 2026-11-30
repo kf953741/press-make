@@ -599,6 +599,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     let startOk = false;
     let snapCtrlStart: GameSnapshot | null = null;
     let ctrlDrained: DrainedTrajectory = { points: [], violations: [] };
+    const gameplayMode = params.profile.gameplayMode ?? "action";
 
     // =========================================================================
     // Phase A: Cold-Start Zero-Input Control Run in Isolated Partition A
@@ -718,7 +719,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       if (!menuSnapRes.ok && probe.hasHook) {
         pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${menuSnapRes.error}`);
       } else if (menuSnapRes.ok) {
-        const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot);
+        const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot, gameplayMode);
         if (missingMenu.length > 0) {
           ctrlDrained.violations.push(`boot/menu snapshot missing metrics: ${missingMenu.join(", ")}`);
         }
@@ -745,7 +746,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       if (snapCtrlStartRes && !snapCtrlStartRes.ok) {
         ctrlDrained.violations.push(`start snapshot malformed: ${snapCtrlStartRes.error}`);
       } else if (snapCtrlStart) {
-        const missingStart = missingRequiredMetrics(snapCtrlStart);
+        const missingStart = missingRequiredMetrics(snapCtrlStart, gameplayMode);
         if (missingStart.length > 0) {
           ctrlDrained.violations.push(`start snapshot missing metrics: ${missingStart.join(", ")}`);
         }
@@ -778,7 +779,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       if (startOk && probe.hasHook) {
         ctrlHandle.resetPaintCache();
         const reached = await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
-        const drained = await drainRecordedTrajectory(ctrlHandle, params.signal);
+        const drained = await drainRecordedTrajectory(ctrlHandle, params.signal, gameplayMode);
         tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
         ctrlDrained = {
           points: drained.points,
@@ -866,7 +867,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           if (!snapInStartRes.ok) {
             inputDrained.violations.push(`input-run start snapshot malformed: ${snapInStartRes.error}`);
           } else {
-            const missingInStart = missingRequiredMetrics(snapInStartRes.snapshot);
+            const missingInStart = missingRequiredMetrics(snapInStartRes.snapshot, gameplayMode);
             if (missingInStart.length > 0) {
               inputDrained.violations.push(
                 `input-run start snapshot missing metrics: ${missingInStart.join(", ")}`,
@@ -955,8 +956,32 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
               }
             }
             const reachedIn = await waitForRecordedTick(inputHandle, 28, 3000, params.signal);
-            const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             tracePt(params.startMs, inputTag, `mobile input trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
+          } else if (gameplayMode === "sandbox-pointer") {
+            const cx = Math.round(vp.width * 0.48);
+            const cy = Math.round(vp.height * 0.52);
+            const dx1 = Math.round(vp.width * 0.38);
+            const dx2 = Math.round(vp.width * 0.62);
+            trace.push({ tick: snapInputStart?.tick ?? 1, action: "pointer_tap", xRatio: 0.48, yRatio: 0.52 });
+            await cdpMouseClick(inputHandle, cx, cy, params.signal);
+            await sleep(80, params.signal);
+            await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mouseMoved", x: dx1, y: cy }, 8000, params.signal);
+            await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mousePressed", x: dx1, y: cy, button: "left", clickCount: 1 }, 8000, params.signal);
+            for (let step = 1; step <= 6; step++) {
+              const mx = Math.round(dx1 + ((dx2 - dx1) * step) / 6);
+              const my = Math.round(cy + (24 * step) / 6);
+              await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mouseMoved", x: mx, y: my, button: "left", buttons: 1 }, 8000, params.signal);
+              await sleep(20, params.signal);
+            }
+            await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mouseReleased", x: dx2, y: cy + 24, button: "left", clickCount: 1 }, 8000, params.signal);
+            const reachedIn = await waitForRecordedTick(inputHandle, 28, 3500, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
+            tracePt(params.startMs, inputTag, `desktop sandbox pointer trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
             inputDrained = {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
@@ -969,7 +994,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             const reachedIn = await waitForRecordedTick(inputHandle, 28, 3500, params.signal);
             await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight", params.signal);
             await cdpKeyEvent(inputHandle, "keyUp", "Space", params.signal);
-            const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             tracePt(params.startMs, inputTag, `desktop input trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
             inputDrained = {
               points: drained.points,
@@ -1009,7 +1034,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       const inputCheck = inputInteractionError
         ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
-        : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery);
+        : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery, gameplayMode);
 
       assertions.push({
         id: "real_input_moves_player",
@@ -1058,7 +1083,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                 );
               }
               const reachedRb = await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
-              const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+              const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
               tracePt(params.startMs, inputTag, `post-restart trajectory reachedTick=${reachedRb} samples=${drained.points.length}`);
               postRestartDrained = {
                 points: drained.points,
@@ -1067,7 +1092,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
             const reachedRb = await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
-            const drained = await drainRecordedTrajectory(inputHandle, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             tracePt(params.startMs, inputTag, `post-restart trajectory reachedTick=${reachedRb} samples=${drained.points.length}`);
             postRestartDrained = {
               points: drained.points,
@@ -1108,6 +1133,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             postRestartDrained,
             params.seed,
             params.startSceneId,
+            gameplayMode,
           );
       assertions.push({
         id: "restart_resets_state_cleanly",
@@ -1329,6 +1355,7 @@ async function waitForRecordedTick(
 async function drainRecordedTrajectory(
   handle: ElectronPlaytestPageHandle,
   signal?: AbortSignal,
+  gameplayMode: "action" | "sandbox-pointer" = "action",
 ): Promise<DrainedTrajectory> {
   const raw = await evalJson<{ samples: unknown[]; errors: string[] }>(
     handle,
@@ -1338,7 +1365,7 @@ async function drainRecordedTrajectory(
     if ((err as Error).name === "AbortError") throw err;
     return { samples: [], errors: ["Failed to drain recorder"] };
   });
-  return parseDrainedTrajectory(raw.samples, raw.errors);
+  return parseDrainedTrajectory(raw.samples, raw.errors, gameplayMode);
 }
 
 async function locateElementCenter(
