@@ -103,7 +103,15 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     attemptId: z.string().min(1),
     assetId: z.string().min(1),
     filename: z.string().min(1),
-    mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "audio/wav", "audio/mpeg", "audio/ogg"]),
+    mediaType: z.enum([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "audio/wav",
+      "audio/mpeg",
+      "audio/ogg",
+      "model/gltf-binary",
+    ]),
     source: z.enum([
       "codex-inline",
       "codex-image",
@@ -113,6 +121,11 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
       "procedural-audio",
       "ai-image",
       "ai-speech",
+      "ai-sfx",
+      "ai-music",
+      "ai-model3d",
+      "blender-convert",
+      "asset-library",
     ]),
     prompt: z.string().optional(),
     timestamp: z.string().datetime(),
@@ -286,8 +299,27 @@ export type ImageAdapterProtocol = z.infer<typeof ImageAdapterProtocolSchema>;
 export const SpeechAdapterProtocolSchema = z.enum([
   "openai-speech",
   "gemini-tts",
+  "elevenlabs-tts",
 ]);
 export type SpeechAdapterProtocol = z.infer<typeof SpeechAdapterProtocolSchema>;
+
+export const SfxAdapterProtocolSchema = z.enum([
+  "procedural-wav",
+  "elevenlabs-sfx",
+]);
+export type SfxAdapterProtocol = z.infer<typeof SfxAdapterProtocolSchema>;
+
+export const MusicAdapterProtocolSchema = z.enum([
+  "procedural-wav",
+  "elevenlabs-music",
+]);
+export type MusicAdapterProtocol = z.infer<typeof MusicAdapterProtocolSchema>;
+
+export const Model3dAdapterProtocolSchema = z.enum([
+  "tripo-3d",
+  "meshy-3d",
+]);
+export type Model3dAdapterProtocol = z.infer<typeof Model3dAdapterProtocolSchema>;
 
 export const MediaModelRefSchema = z.object({
   providerId: z.string().trim().min(1).max(64),
@@ -326,9 +358,15 @@ export const CustomProviderConfigSchema = z.object({
   llmProtocol: ByokApiProtocolSchema.default("openai-completions"),
   imageProtocol: ImageAdapterProtocolSchema.optional(),
   speechProtocol: SpeechAdapterProtocolSchema.optional(),
+  sfxProtocol: SfxAdapterProtocolSchema.optional(),
+  musicProtocol: MusicAdapterProtocolSchema.optional(),
+  model3dProtocol: Model3dAdapterProtocolSchema.optional(),
   llmModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
   imageModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
   speechModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
+  sfxModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
+  musicModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
+  model3dModels: z.array(z.string().trim().min(1).max(160)).max(32).default([]),
   defaultSpeechVoice: z.string().trim().min(1).max(64).optional(),
 });
 export type CustomProviderConfig = z.infer<typeof CustomProviderConfigSchema>;
@@ -338,6 +376,9 @@ export const BuiltinProviderOverrideSchema = z.object({
   baseUrl: z.string().trim().max(512).optional(),
   imageModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
   speechModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+  sfxModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+  musicModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
+  model3dModels: z.array(z.string().trim().min(1).max(160)).max(32).optional(),
   defaultSpeechVoice: z.string().trim().min(1).max(64).optional(),
 });
 export type BuiltinProviderOverride = z.infer<typeof BuiltinProviderOverrideSchema>;
@@ -377,9 +418,15 @@ export const ProviderCatalogEntrySchema = z.object({
   llmProtocol: ByokApiProtocolSchema.optional(),
   imageProtocol: ImageAdapterProtocolSchema.optional(),
   speechProtocol: SpeechAdapterProtocolSchema.optional(),
+  sfxProtocol: SfxAdapterProtocolSchema.optional(),
+  musicProtocol: MusicAdapterProtocolSchema.optional(),
+  model3dProtocol: Model3dAdapterProtocolSchema.optional(),
   llmModels: z.array(z.string()).default([]),
   imageModels: z.array(z.string()).default([]),
   speechModels: z.array(z.string()).default([]),
+  sfxModels: z.array(z.string()).default([]),
+  musicModels: z.array(z.string()).default([]),
+  model3dModels: z.array(z.string()).default([]),
   defaultSpeechVoice: z.string().optional(),
   statusHint: z.string().optional(),
 });
@@ -675,6 +722,14 @@ export function scrubCredentialPatterns(text: string): string {
       })
     .replace(/(\bBearer\s+)(?:\[REDACTED_SECRET\]|[A-Za-z0-9._~+/=-]+)/gi, `$1${REDACTED_SECRET}`)
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, REDACTED_SECRET);
+}
+
+/** Media provider diagnostics can contain signed URLs, including credentials in their paths. */
+export function scrubMediaProviderText(text: string): string {
+  return scrubCredentialPatterns(text.replace(/\\\//g, "/")
+    .replace(/https?:\/\/[^\s"'<>\x60]+/gi, "[REDACTED_SIGNED_URL]"))
+    .replace(/\b(?:tsk|msy|sk|xi)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SECRET]")
+    .replace(/(\bxi-api-key["']?\s*[:=]\s*["']?)[^\s,"';}]+/gi, "$1[REDACTED_SECRET]");
 }
 
 /**

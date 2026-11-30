@@ -109,6 +109,7 @@ function startWorker(): void {
       driveHelperPath?: string;
       externalStagingBaseDir?: string;
       studioSkillsDir?: string;
+      libraryRoots?: readonly string[];
     } | undefined;
     const port = event.ports?.[0] as MessagePortLike | undefined;
     if (msg?.type !== "init" || !port) return;
@@ -120,6 +121,7 @@ function startWorker(): void {
       msg.driveHelperPath,
       msg.externalStagingBaseDir,
       msg.studioSkillsDir,
+      msg.libraryRoots,
     );
   });
 }
@@ -131,6 +133,7 @@ export function attachStudioHost(
   driveHelperPath?: string,
   externalStagingBaseDir?: string,
   studioSkillsDir?: string,
+  libraryRoots?: readonly string[],
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
@@ -214,6 +217,7 @@ export function attachStudioHost(
 
   const host = new StudioHost({
     playtest: proxyPlaytest,
+    ...(libraryRoots ? { libraryRoots } : {}),
     codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
@@ -504,6 +508,10 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["generateProcedural3DProp"]>[0],
           { turnToken: req.id },
         );
+      case "convertBlendToGlb":
+        return host.convertBlendToGlb(req.params as Parameters<StudioHost["convertBlendToGlb"]>[0]);
+      case "useAssetFromLibrary":
+        return host.useAssetFromLibrary(req.params as Parameters<StudioHost["useAssetFromLibrary"]>[0]);
       case "adoptInlineGeneratedImage":
         return host.adoptInlineGeneratedImage(
           req.params as Parameters<StudioHost["adoptInlineGeneratedImage"]>[0],

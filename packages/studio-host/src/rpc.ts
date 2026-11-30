@@ -489,6 +489,8 @@ export const ProcessWorkspaceImageRequestSchema = z
     cols: z.number().int().min(1).max(32).optional(),
     rows: z.number().int().min(1).max(32).optional(),
     skipEmpty: z.boolean().optional(),
+    emitAtlasJson: z.boolean().optional(),
+    atlasPath: z.string().trim().min(1).max(256).optional(),
     targetWidth: z.number().int().min(1).max(MAX_PIXEL_ART_TARGET_DIMENSION).optional(),
     targetHeight: z.number().int().min(1).max(MAX_PIXEL_ART_TARGET_DIMENSION).optional(),
     mergeDistance: z.number().finite().min(0).max(64).optional(),
@@ -609,3 +611,28 @@ export const GenerateProcedural3DPropRequestSchema = z
     }
   });
 export type GenerateProcedural3DPropRequest = z.input<typeof GenerateProcedural3DPropRequestSchema>;
+
+
+const VerifiedAssetWriteFields = {
+  ...ProjectSessionFields,
+  projectSessionId: z.string().uuid(),
+  expectedRevision: SafeNonNegativeIntSchema,
+  expectedCasVersion: SafeNonNegativeIntSchema,
+  turnToken: z.string().min(1).max(128),
+};
+
+export const ConvertBlendToGlbRequestSchema = z.object({
+  ...VerifiedAssetWriteFields,
+  inputRelPath: z.string().trim().min(1).max(256),
+  outputRelPath: z.string().trim().min(1).max(256),
+  timeoutMs: z.number().int().min(5_000).max(300_000).optional(),
+}).strict();
+export type ConvertBlendToGlbRequest = z.input<typeof ConvertBlendToGlbRequestSchema>;
+
+export const UseAssetFromLibraryRequestSchema = z.object({
+  ...VerifiedAssetWriteFields,
+  assetId: z.string().trim().min(1).max(512).regex(/^lib\d+:/),
+  targetPath: z.string().trim().min(1).max(256),
+  writeCredits: z.literal(true).optional(),
+}).strict();
+export type UseAssetFromLibraryRequest = z.input<typeof UseAssetFromLibraryRequestSchema>;

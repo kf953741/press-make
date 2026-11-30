@@ -7,13 +7,19 @@ import {
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  classifyLibraryAssetKind,
+  createRestrictedWorkspaceOps,
+  importAssetToUserLibrary,
   isOutsideRoot,
+  searchAssetLibrary,
 } from "@pressmake/core";
 import {
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
+  ConvertBlendToGlbRequestSchema,
+  UseAssetFromLibraryRequestSchema,
   CreateProjectRequestSchema,
   DeleteProjectSkillRequestSchema,
   DeleteProviderSecretRequestSchema,
@@ -60,11 +66,22 @@ import {
   type SecretStore,
   type StudioProjectSnapshot,
 } from "@pressmake/studio-host/main";
-import { redactSecrets, resolveMediaCapabilitiesStatus } from "@pressmake/agent";
+import {
+  discoverBlenderCli,
+  redactSecrets,
+  resolveMediaCapabilitiesStatus,
+} from "@pressmake/agent";
 import {
   AiSettingsSchema,
   ByokApiProtocolSchema,
   ByokPresetIdSchema,
+  MAX_MEDIA_FILE_BYTES,
+  MediaOperationIdSchema,
+  MediaOperationKindSchema,
+  MusicGenerationRequestSchema,
+  SfxGenerationRequestSchema,
+  assertTrackedSourcePath,
+  type Model3dGenerationOutcome,
   type ChatHistoryItem,
 } from "@pressmake/protocol";
 import {
@@ -462,6 +479,18 @@ export function registerDesktopIpc(params: {
     return sessionId;
   };
 
+  async function withActiveSession<T>(
+    req: { projectId: string; projectSessionId: string },
+    run: () => Promise<T>,
+  ): Promise<T> {
+    currentSessionFor(req);
+    try {
+      return await run();
+    } finally {
+      currentSessionFor(req);
+    }
+  }
+
   /**
    * Authoritative IPC boundary guard:
    * - Rejects EVERY call not originating from our main BrowserWindow's top-level mainFrame
@@ -806,6 +835,156 @@ export function registerDesktopIpc(params: {
     }
     const turnToken = req.turnToken ?? randomUUID();
     return params.worker.call("generateProcedural3DProp", { ...req, projectSessionId, turnToken }, 300_000);
+  });
+
+  const assetSessionFields = {
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid(),
+  };
+  const assetOperationFields = { ...assetSessionFields, idempotencyKey: MediaOperationIdSchema };
+  const sfxRequestSchema = SfxGenerationRequestSchema.extend(assetOperationFields).strict();
+  const musicRequestSchema = MusicGenerationRequestSchema.extend(assetOperationFields).strict();
+  const model3dRequestSchema = z.object({
+    ...assetOperationFields,
+    prompt: z.string().trim().min(1).max(1024),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    modelId: z.string().trim().min(1).max(160).optional(),
+    mode: z.enum(["text-to-3d", "image-to-3d"]).optional(),
+    targetPolycount: z.number().int().min(100).max(300_000).optional(),
+    texture: z.boolean().optional(),
+    pbr: z.boolean().optional(),
+  }).strict();
+
+  const requireAiRuntime = () => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    return params.aiRuntime;
+  };
+  const serializeModel3d = (outcome: Model3dGenerationOutcome) => {
+    if (outcome.outcome !== "completed") return outcome;
+    const { bytes, ...metadata } = outcome;
+    return { ...metadata, bytes: bytes.byteLength, glbBase64: Buffer.from(bytes).toString("base64") };
+  };
+
+  handle(IPC_CHANNELS.generateSfxAsset, (_ev, rawReq) => {
+    const { projectSessionId, ...req } = sfxRequestSchema.parse(rawReq);
+    return withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
+      requireAiRuntime().generateSfx(req, new AbortController().signal));
+  });
+
+  handle(IPC_CHANNELS.generateMusicAsset, (_ev, rawReq) => {
+    const { projectSessionId, ...req } = musicRequestSchema.parse(rawReq);
+    return withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
+      requireAiRuntime().generateMusic(req, new AbortController().signal));
+  });
+
+  handle(IPC_CHANNELS.generateModel3dAsset, async (_ev, rawReq) => {
+    const { projectSessionId, ...req } = model3dRequestSchema.parse(rawReq);
+    const result = await withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
+      requireAiRuntime().generateModel3d(req, new AbortController().signal));
+    return serializeModel3d(result);
+  });
+
+  handle(IPC_CHANNELS.resumeMediaOperation, async (_ev, rawReq) => {
+    const req = z.object({
+      ...assetSessionFields, kind: MediaOperationKindSchema, operationId: MediaOperationIdSchema,
+    }).strict().parse(rawReq);
+    const result = await withActiveSession(req, () =>
+      requireAiRuntime().resumeMediaOperation(req.projectId, req.kind, req.operationId, new AbortController().signal));
+    return result.kind === "model3d" ? { ...result, result: serializeModel3d(result.result) } : result;
+  });
+
+  handle(IPC_CHANNELS.probeBlenderStatus, () => discoverBlenderCli());
+
+  handle(IPC_CHANNELS.convertBlendToGlb, (_ev, rawReq) => {
+    const req = ConvertBlendToGlbRequestSchema.parse(rawReq);
+    return trackMutatingTurn(() => withActiveSession(req, () => params.worker.call("convertBlendToGlb", req, 420_000)));
+  });
+
+  const resolveUserLibraryDir = (): string =>
+    path.join(
+      typeof app.getPath === "function" ? app.getPath("userData") : path.dirname(params.managedProjectsRoot),
+      "library",
+    );
+
+  const resolveLibraryRoots = (): readonly string[] => {
+    const runtimeRoots = params.aiRuntime?.getLibraryRoots() ?? [];
+    const userDir = resolveUserLibraryDir();
+    return runtimeRoots.includes(userDir) ? runtimeRoots : [userDir, ...runtimeRoots];
+  };
+
+  handle(IPC_CHANNELS.searchAssetLibrary, (_ev, rawReq) => {
+    const req = z.object({
+      ...assetSessionFields,
+      query: z.string().max(160).optional(),
+      kind: z.enum(["all", "image", "audio", "model3d"]).optional(),
+      tag: z.string().max(64).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    }).strict().parse(rawReq);
+    return withActiveSession(req, async () => {
+      const ops = createRestrictedWorkspaceOps(activeProject!.workspaceDir);
+      const items = await searchAssetLibrary(ops, {
+        ...(req.query !== undefined ? { query: req.query } : {}),
+        ...(req.kind !== undefined ? { kind: req.kind } : {}),
+        ...(req.tag !== undefined ? { tag: req.tag } : {}),
+        ...(req.limit !== undefined ? { limit: req.limit } : {}),
+        libraryRoots: resolveLibraryRoots(),
+      });
+      return { items };
+    });
+  });
+
+  const libraryImportMetadata = {
+    targetRelPath: z.string().trim().min(1).max(256),
+    tags: z.array(z.string().trim().min(1).max(48)).max(16).optional(),
+    attribution: z.object({
+      license: z.string().trim().min(1).max(160),
+      author: z.string().trim().max(160).optional(),
+      sourceUrl: z.string().trim().max(512).optional(),
+      title: z.string().trim().max(160).optional(),
+      notes: z.string().trim().max(400).optional(),
+    }).strict().optional(),
+  };
+  const libraryImportSchema = z.union([
+    z.object({ ...libraryImportMetadata, sourcePath: z.string().min(1).max(1024) }).strict(),
+    z.object({ ...libraryImportMetadata, ...assetSessionFields, workspaceRelPath: z.string().min(1).max(256) }).strict(),
+  ]);
+  handle(IPC_CHANNELS.importAssetToUserLibrary, async (_ev, rawReq) => {
+    const req = libraryImportSchema.parse(rawReq);
+    const attribution = req.attribution
+      ? {
+          license: req.attribution.license,
+          ...(req.attribution.author ? { author: req.attribution.author } : {}),
+          ...(req.attribution.sourceUrl ? { sourceUrl: req.attribution.sourceUrl } : {}),
+          ...(req.attribution.title ? { title: req.attribution.title } : {}),
+          ...(req.attribution.notes ? { notes: req.attribution.notes } : {}),
+        }
+      : undefined;
+    const options = {
+      libraryDir: resolveUserLibraryDir(), targetRelPath: req.targetRelPath,
+      ...(req.tags ? { tags: req.tags } : {}),
+      ...(attribution ? { attribution } : {}),
+    };
+    if ("workspaceRelPath" in req) {
+      const bytes = await withActiveSession(req, async () => {
+        const relPath = assertTrackedSourcePath(req.workspaceRelPath);
+        const kind = classifyLibraryAssetKind(relPath);
+        if (!kind || kind !== classifyLibraryAssetKind(req.targetRelPath)) {
+          throw new Error("Workspace library import requires a tracked media file of the same kind");
+        }
+        return createRestrictedWorkspaceOps(activeProject!.workspaceDir).readBytes(relPath, { maxFileBytes: MAX_MEDIA_FILE_BYTES });
+      });
+      return importAssetToUserLibrary({ ...options, bytes });
+    }
+    const sourcePath = await canonicalize(req.sourcePath);
+    if (!authorizedImportFiles.has(sourcePath)) {
+      throw new Error("Source file was not authorized via the native file picker");
+    }
+    return importAssetToUserLibrary({ ...options, sourcePath });
+  });
+
+  handle(IPC_CHANNELS.useAssetFromLibrary, (_ev, rawReq) => {
+    const req = UseAssetFromLibraryRequestSchema.parse(rawReq);
+    return trackMutatingTurn(() => withActiveSession(req, () => params.worker.call("useAssetFromLibrary", req, 180_000)));
   });
 
   handle(IPC_CHANNELS.adoptInlineGeneratedImage, (_ev, rawReq) => {
@@ -1539,6 +1718,22 @@ export function registerDesktopIpc(params: {
       title: "Import Local Artwork Image",
       properties: ["openFile"],
       filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true as const };
+    }
+    const chosen = result.filePaths[0]!;
+    authorizedImportFiles.add(await canonicalize(chosen));
+    return { canceled: false as const, path: chosen };
+  });
+
+  handle(IPC_CHANNELS.pickLocalAssetFile, async () => {
+    const result = await dialog.showOpenDialog(params.mainWindow, {
+      title: "Import Asset to Cross-Project Library",
+      properties: ["openFile"],
+      filters: [
+        { name: "Game Assets", extensions: ["png", "jpg", "jpeg", "webp", "wav", "mp3", "ogg", "glb"] },
+      ],
     });
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true as const };

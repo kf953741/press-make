@@ -62,7 +62,7 @@ describe("Provider Registry (provider-registry.ts)", () => {
     expect(isLoopbackBaseUrl(undefined)).toBe(false);
   });
 
-  it("exposes all 8 built-in provider definitions and validates custom provider IDs", () => {
+  it("exposes all 11 built-in provider definitions and validates custom provider IDs", () => {
     const ids = BUILTIN_PROVIDER_DEFINITIONS.map((d) => d.id);
     expect(ids).toEqual([
       "openai",
@@ -70,6 +70,9 @@ describe("Provider Registry (provider-registry.ts)", () => {
       "anthropic",
       "deepseek",
       "openrouter",
+      "elevenlabs",
+      "tripo",
+      "meshy",
       "codex-cli",
       "claude-code",
       "pressmake-procedural",

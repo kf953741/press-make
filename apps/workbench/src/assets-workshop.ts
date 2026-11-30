@@ -1,5 +1,7 @@
 import {
   ART_DIRECTION_PRESETS,
+  MediaOperationIdSchema,
+  type MediaOperationKind,
   type ArtDirection,
   type ArtDirectionPresetId,
   type AudioPresetId,
@@ -18,7 +20,7 @@ import {
   resolveTtsVoiceUiSelection,
 } from "./ai-config.js";
 import type { WorkbenchAppContext } from "./app-context.js";
-import { GlbTurntableViewer, GlbViewerBudgetError } from "./glb-viewer.js";
+import { AdaptiveGlbViewer, GlbViewerBudgetError } from "./glb-viewer.js";
 import { SpriteSheetPlayer } from "./sprite-animator.js";
 import { formatBytes, makeTurnToken } from "./state.js";
 import type {
@@ -26,6 +28,8 @@ import type {
   StudioProjectSnapshot,
   WorkspaceFileEntry,
   WorkspaceMediaAssetPreview,
+  WorkshopAssetWriteRequest,
+  WorkshopAssetWriteResult,
 } from "./types.js";
 import {
   parseAvoidListInput,
@@ -87,6 +91,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     workspaceImages: [] as WorkspaceFileEntry[],
     mediaPreviewCache: new Map<string, WorkspaceMediaAssetPreview>(),
     mediaLoadSeq: 0,
+    glbAnimPlaying: true,
+    aiAudioBusy: false,
+    ai3dBusy: false,
+    requestSeq: {
+      audio: 0, model3d: 0, blender: 0, librarySearch: 0, libraryUse: 0, libraryImport: 0,
+    },
   };
 
   function initializeViewers(): void {
@@ -101,14 +111,32 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         dom.btnLightboxPlayToggle.textContent = playing ? "暂停" : "播放";
       },
     });
-    glbViewer = new GlbTurntableViewer(dom.lightboxGlbCanvas, {
+    glbViewer = new AdaptiveGlbViewer(dom.lightboxGlbCanvas, {
       onSceneLoaded: (scene) => {
         const dims = scene.bounds.size.map((n) => n.toFixed(1)).join("×");
-        dom.lightboxGlbStats.textContent = `${scene.totalTriangles.toLocaleString()} 三角面${scene.truncated ? "（已抽稀显示）" : ""} · ${scene.materialCount} 材质 · 包围盒 ${dims} · 拖拽旋转 / 滚轮缩放`;
+        const modeTag = scene.renderer === "webgl" ? "WebGL PBR" : "Canvas2D";
+        const texPart = scene.textureCount > 0 ? ` · ${scene.textureCount} 贴图` : "";
+        const animPart = scene.animations.length > 0 ? ` · ${scene.animations.length} 动画` : "";
+        dom.lightboxGlbStats.textContent = `${modeTag} · ${scene.totalTriangles.toLocaleString()} 三角面${scene.truncated ? "（已抽稀显示）" : ""} · ${scene.materialCount} 材质${texPart}${animPart} · 包围盒 ${dims}`;
+        if (scene.animations.length > 0) {
+          dom.lightboxGlbClipSelect.replaceChildren();
+          for (const clip of scene.animations) {
+            const opt = document.createElement("option");
+            opt.value = String(clip.index);
+            opt.textContent = `${clip.name} (${clip.durationSec.toFixed(1)}s)`;
+            dom.lightboxGlbClipSelect.appendChild(opt);
+          }
+          dom.lightboxGlbAnimControls.classList.remove("hidden");
+          dom.btnLightboxGlbAnimToggle.textContent = "暂停动画";
+          localState.glbAnimPlaying = true;
+        } else {
+          dom.lightboxGlbAnimControls.classList.add("hidden");
+        }
       },
       onError: (err) => {
         dom.lightboxGlbCanvas.classList.add("hidden");
         dom.lightboxGlbButtons.classList.add("hidden");
+        dom.lightboxGlbAnimControls.classList.add("hidden");
         const reason = err instanceof GlbViewerBudgetError ? "模型超出交互预览预算" : "无法显示交互预览";
         dom.lightboxGlbStats.textContent = `${reason} · 已显示模型体检信息（${err.message}）`;
       },
@@ -120,7 +148,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
   let spritePlayer: SpriteSheetPlayer | null = null;
 
-  let glbViewer: GlbTurntableViewer | null = null;
+  let glbViewer: AdaptiveGlbViewer | null = null;
 
   let lightboxImageLoad: AbortController | null = null;
 
@@ -217,21 +245,25 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.lightboxGlbWrap.classList.remove("hidden");
     dom.lightboxGlbCanvas.classList.remove("hidden");
     dom.lightboxGlbButtons.classList.remove("hidden");
-    dom.lightboxGlbStats.textContent = "正在解析 glTF 2.0 几何体…";
+    dom.lightboxGlbAnimControls.classList.add("hidden");
+    dom.lightboxGlbLightingSelect.value = "studio";
+    dom.lightboxGlbStats.textContent = "正在加载 WebGL PBR / glTF 2.0 预览…";
     dom.assetLightboxModal.classList.add("open");
     dom.assetLightboxModal.setAttribute("aria-hidden", "false");
     if (glbViewer) {
       glbViewer.setAutoSpin(true);
       glbViewer.setWireframe(false);
+      glbViewer.setLightingPreset("studio");
       dom.btnLightboxGlbSpin.classList.add("active");
       dom.btnLightboxGlbWire.classList.remove("active");
-      glbViewer.loadGlbDataUrl(glbDataUrl);
+      void glbViewer.loadGlbDataUrl(glbDataUrl);
     }
   }
 
   function closeAssetLightbox(): void {
     glbViewer?.clear();
     dom.lightboxGlbWrap.classList.add("hidden");
+    dom.lightboxGlbAnimControls.classList.add("hidden");
     dom.lightboxModeRow.classList.remove("hidden");
     setLightboxMode("static");
     dom.assetLightboxModal.classList.remove("open");
@@ -1120,7 +1152,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     btnSplit.addEventListener("click", () => {
       const cols = Math.max(1, Math.min(32, Math.round(Number(colsInput.value) || 4)));
       const rows = Math.max(1, Math.min(32, Math.round(Number(rowsInput.value) || 1)));
-      void handleWorkshopProcess(relPath, { op: "grid_split", cols, rows, skipEmpty: true }, `雪碧图切帧 (${cols}×${rows})`);
+      void handleWorkshopProcess(
+        relPath,
+        { op: "grid_split", cols, rows, skipEmpty: true, emitAtlasJson: true },
+        `雪碧图切帧与图集 (${cols}×${rows})`,
+      );
     });
 
     const wInput = document.createElement("input");
@@ -1418,8 +1454,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.assetsVisualSection.classList.toggle("hidden", !showVisual);
     dom.assetsArtBibleSection.classList.toggle("hidden", !showVisual);
     dom.assetsSfxSection.classList.toggle("hidden", !showAudio);
+    dom.assetsAiAudioSection.classList.toggle("hidden", !showAudio);
     dom.assetsTtsSection.classList.toggle("hidden", !showAudio);
     dom.assets3dSection.classList.toggle("hidden", !showModel3d);
+    dom.assetsAi3dSection.classList.toggle("hidden", !showModel3d);
+    dom.assetsLibrarySection.classList.toggle("hidden", cat !== "all" && !showVisual && !showAudio && !showModel3d);
     dom.workspaceMediaSection.classList.toggle("hidden", !(cat === "all" || cat === "audio" || cat === "model3d"));
   }
 
@@ -1548,7 +1587,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       });
 
       actions.append(aiGenBtn, importBtn);
-      if (slot.adoptedPath.toLowerCase().endsWith(".png")) {
+      if (/\.(?:png|jpe?g|webp)$/i.test(slot.adoptedPath)) {
         const workshopBtn = document.createElement("button");
         workshopBtn.type = "button";
         workshopBtn.className = "outline-btn";
@@ -1747,7 +1786,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       badge.className = "secret-badge";
       badge.textContent = "项目图片";
       right.appendChild(badge);
-      if (imgFile.path.toLowerCase().endsWith(".png")) {
+      if (/\.(?:png|jpe?g|webp)$/i.test(imgFile.path)) {
         const workshopBtn = document.createElement("button");
         workshopBtn.type = "button";
         workshopBtn.className = "outline-btn";
@@ -2246,6 +2285,45 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       dom.btnLightboxGlbWire.classList.toggle("active", next);
     });
     dom.btnLightboxGlbReset.addEventListener("click", () => glbViewer?.resetView());
+    dom.lightboxGlbLightingSelect.addEventListener("change", () => {
+      const val = dom.lightboxGlbLightingSelect.value;
+      if (val === "studio" || val === "warm" || val === "neutral") {
+        glbViewer?.setLightingPreset(val);
+      }
+    });
+    dom.lightboxGlbClipSelect.addEventListener("change", () => {
+      const idx = Number(dom.lightboxGlbClipSelect.value);
+      if (Number.isInteger(idx) && idx >= 0) {
+        glbViewer?.setAnimationClip(idx);
+        glbViewer?.setAnimationPlaying(true);
+        localState.glbAnimPlaying = true;
+        dom.btnLightboxGlbAnimToggle.textContent = "暂停动画";
+      }
+    });
+    dom.btnLightboxGlbAnimToggle.addEventListener("click", () => {
+      localState.glbAnimPlaying = !localState.glbAnimPlaying;
+      glbViewer?.setAnimationPlaying(localState.glbAnimPlaying);
+      dom.btnLightboxGlbAnimToggle.textContent = localState.glbAnimPlaying ? "暂停动画" : "播放动画";
+    });
+    dom.aiAudioCapBadge.addEventListener("click", () => {
+      void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
+    });
+    dom.ai3dCapBadge.addEventListener("click", () => {
+      void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "model3d" });
+    });
+    dom.aiAudioKindSelect.addEventListener("change", syncAiAudioKind);
+    dom.btnAiAudioGenerate.addEventListener("click", () => void handleAiAudio(false));
+    dom.btnAiAudioResume.addEventListener("click", () => void handleAiAudio(true));
+    dom.btnAi3dGenerate.addEventListener("click", () => void handleAi3d(false));
+    dom.btnAi3dResume.addEventListener("click", () => void handleAi3d(true));
+    dom.btnBlenderProbe.addEventListener("click", () => void handleProbeBlender());
+    dom.btnBlenderConvert.addEventListener("click", () => void handleConvertBlend());
+    dom.btnLibraryRefresh.addEventListener("click", () => void handleRefreshAssetLibrary());
+    dom.btnLibraryImportLocal.addEventListener("click", () => void handleImportLocalToLibrary());
+    dom.librarySearchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") void handleRefreshAssetLibrary();
+    });
+    dom.libraryKindSelect.addEventListener("change", () => void handleRefreshAssetLibrary());
     // Vendor-Agnostic Assets Media Capabilities & AI Voiceover Studio
     dom.assetsImgCapBadge.addEventListener("click", () => {
       void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "image" });
@@ -2330,6 +2408,18 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.sfxPreviewMeta.textContent = "";
     localState.prop3dRequest = null;
     localState.prop3dLastPreview = null;
+    for (const scope of Object.keys(localState.requestSeq) as Array<keyof typeof localState.requestSeq>) {
+      localState.requestSeq[scope]++;
+    }
+    syncAiAudioKind();
+    setAi3dBusy(false);
+    setBlenderBusy(false);
+    const projectId = projectState.snapshot?.project.projectId;
+    dom.ai3dOperationId.value = projectId ? readMediaOperationId(projectId, "model3d") : "";
+    dom.ai3dStatusHint.textContent = "";
+    dom.blenderStatusHint.textContent = "";
+    dom.libraryStatusHint.textContent = "";
+    dom.libraryResultsList.replaceChildren();
     localState.assetsCategory = "all";
     localState.workspaceHasGlb = null;
     applyAssetsCategoryFilter();
@@ -2357,6 +2447,367 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
   function refreshOpenSlotDrawer(): void {
     if (localState.openAssetGenSlotId) renderAssetsPanel();
+  }
+
+  function workshopRequest(scope: keyof typeof localState.requestSeq, sessionId: string | undefined): () => boolean {
+    const sequence = ++localState.requestSeq[scope];
+    return () => localState.requestSeq[scope] === sequence && projectState.snapshot?.projectSessionId === sessionId;
+  }
+
+  function mediaOperationStorageKey(projectId: string, kind: MediaOperationKind): string {
+    return `pressmake.media-operation.${projectId}.${kind}`;
+  }
+
+  function readMediaOperationId(projectId: string, kind: MediaOperationKind): string {
+    try {
+      return window.localStorage.getItem(mediaOperationStorageKey(projectId, kind)) ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  function rememberMediaOperationId(projectId: string, kind: MediaOperationKind, operationId: string): void {
+    try {
+      window.localStorage.setItem(mediaOperationStorageKey(projectId, kind), operationId);
+    } catch {
+      // The host still records the operation before making the provider request.
+    }
+  }
+
+  function aiAudioKind(): "sfx" | "music" {
+    return dom.aiAudioKindSelect.value === "music" ? "music" : "sfx";
+  }
+
+  function setAiAudioBusy(busy: boolean): void {
+    localState.aiAudioBusy = busy;
+    dom.aiAudioOperationId.disabled = busy;
+    dom.btnAiAudioGenerate.disabled = busy;
+    dom.btnAiAudioResume.disabled = busy;
+  }
+
+  function syncAiAudioKind(): void {
+    localState.requestSeq.audio++;
+    setAiAudioBusy(false);
+    const music = aiAudioKind() === "music";
+    dom.aiAudioDurationInput.min = music ? "3" : "0.5";
+    dom.aiAudioDurationInput.max = music ? "180" : "30";
+    dom.aiAudioDurationInput.value = music ? "10" : "2.5";
+    const projectId = projectState.snapshot?.project.projectId;
+    dom.aiAudioOperationId.value = projectId ? readMediaOperationId(projectId, aiAudioKind()) : "";
+    dom.aiAudioStatusHint.textContent = "";
+    dom.aiAudioPreviewBox.classList.add("hidden");
+    dom.aiAudioPreviewAudio.pause();
+    dom.aiAudioPreviewAudio.removeAttribute("src");
+    dom.aiAudioPreviewAudio.load();
+    dom.aiAudioPreviewMeta.textContent = "";
+  }
+
+  function mediaOperationStatus(result: { outcome: string; errorMessage?: string }): string {
+    const label = result.outcome === "pending" ? "任务处理中，可稍后读取结果"
+      : result.outcome === "unknown_outcome" ? "结果待服务商核对" : "任务失败";
+    return result.errorMessage ? `${label}：${result.errorMessage}` : label;
+  }
+
+  async function handleAiAudio(resume: boolean): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || localState.aiAudioBusy) return;
+    const kind = aiAudioKind();
+    const generate = kind === "music" ? desktop.generateMusicAsset : desktop.generateSfxAsset;
+    const recover = desktop.resumeMediaOperation;
+    if ((resume && !recover) || (!resume && !generate)) {
+      shell.showToast("当前宿主不支持此音频操作");
+      return;
+    }
+    const prompt = dom.aiAudioPromptInput.value.trim();
+    if (!resume && !prompt) {
+      shell.showToast("请先输入音效或音乐提示词");
+      return;
+    }
+    const duration = dom.aiAudioDurationInput;
+    const durationSec = duration.value === "" ? (kind === "music" ? 10 : 2.5) : duration.valueAsNumber;
+    if (!resume && (!Number.isFinite(durationSec) || durationSec < Number(duration.min) || durationSec > Number(duration.max))) {
+      shell.showToast(`时长须为 ${duration.min}–${duration.max} 秒`);
+      return;
+    }
+    const id = MediaOperationIdSchema.safeParse(resume ? dom.aiAudioOperationId.value : crypto.randomUUID());
+    if (!id.success) {
+      shell.showToast("请输入有效的音频任务 ID");
+      return;
+    }
+    const projectId = snap.project.projectId;
+    const projectSessionId = snap.projectSessionId;
+    const isCurrent = workshopRequest("audio", projectSessionId);
+    const operationId = id.data;
+    rememberMediaOperationId(projectId, kind, operationId);
+    dom.aiAudioOperationId.value = operationId;
+    setAiAudioBusy(true);
+    dom.aiAudioStatusHint.textContent = resume ? "正在读取任务结果…" : kind === "music" ? "正在生成 AI 背景音乐…" : "正在生成 AI 音效…";
+    try {
+      const loop = dom.aiAudioLoopCheck.checked;
+      const session = { projectId, projectSessionId };
+      const recovered = resume ? await recover!({ ...session, kind, operationId }) : undefined;
+      const res = recovered
+        ? (recovered.kind !== "model3d" ? recovered.result : null)
+        : await generate!({ ...session, idempotencyKey: operationId, prompt, durationSec, loop, ...(kind === "music" ? { instrumental: loop } : {}) });
+      if (!isCurrent() || !res) return;
+      if (res.outcome !== "completed") {
+        dom.aiAudioStatusHint.textContent = mediaOperationStatus(res);
+        return;
+      }
+      dom.aiAudioPreviewAudio.src = `data:${res.mediaType};base64,${res.bytesBase64}`;
+      const budget = res.budget ? ` · ${res.budget.kb.toFixed(1)} KB (${res.budget.budgetStatus})` : "";
+      dom.aiAudioPreviewMeta.textContent = `${res.provider} / ${res.model} · ${res.durationSec.toFixed(1)}s${budget}`;
+      dom.aiAudioPreviewBox.classList.remove("hidden");
+      dom.aiAudioStatusHint.textContent = "音频已就绪";
+    } catch (err) {
+      if (isCurrent()) dom.aiAudioStatusHint.textContent = `音频任务失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (isCurrent()) setAiAudioBusy(false);
+    }
+  }
+
+  function setAi3dBusy(busy: boolean): void {
+    localState.ai3dBusy = busy;
+    dom.ai3dOperationId.disabled = busy;
+    dom.btnAi3dGenerate.disabled = busy;
+    dom.btnAi3dResume.disabled = busy;
+  }
+
+  async function handleAi3d(resume: boolean): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || localState.ai3dBusy) return;
+    const generate = desktop.generateModel3dAsset;
+    const recover = desktop.resumeMediaOperation;
+    if ((resume && !recover) || (!resume && !generate)) {
+      shell.showToast("当前宿主不支持此 3D 操作");
+      return;
+    }
+    const prompt = dom.ai3dPromptInput.value.trim();
+    if (!resume && !prompt) {
+      shell.showToast("请先输入 3D 模型描述");
+      return;
+    }
+    const id = MediaOperationIdSchema.safeParse(resume ? dom.ai3dOperationId.value : crypto.randomUUID());
+    if (!id.success) {
+      shell.showToast("请输入有效的 3D 任务 ID");
+      return;
+    }
+    const projectId = snap.project.projectId;
+    const projectSessionId = snap.projectSessionId;
+    const isCurrent = workshopRequest("model3d", projectSessionId);
+    const operationId = id.data;
+    rememberMediaOperationId(projectId, "model3d", operationId);
+    dom.ai3dOperationId.value = operationId;
+    setAi3dBusy(true);
+    dom.ai3dStatusHint.textContent = resume ? "正在读取 3D 任务结果…" : "正在生成 3D 模型…";
+    try {
+      const session = { projectId, projectSessionId };
+      const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId }) : undefined;
+      const res = recovered
+        ? (recovered.kind === "model3d" ? recovered.result : null)
+        : await generate!({
+            ...session, idempotencyKey: operationId, prompt,
+            targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
+            texture: true, pbr: dom.ai3dPbrCheck.checked,
+          });
+      if (!isCurrent() || !res) return;
+      if (res.outcome !== "completed") {
+        dom.ai3dStatusHint.textContent = mediaOperationStatus(res);
+        return;
+      }
+      const meta = `${res.provider} · ${res.model} · ${formatBytes(res.bytes)}`;
+      dom.ai3dStatusHint.textContent = `3D 模型已就绪（${meta}）`;
+      openGlbLightbox(resume ? "AI 3D" : `AI 3D · ${prompt.slice(0, 28)}`, meta, `data:model/gltf-binary;base64,${res.glbBase64}`);
+    } catch (err) {
+      if (isCurrent()) dom.ai3dStatusHint.textContent = `3D 任务失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (isCurrent()) setAi3dBusy(false);
+    }
+  }
+
+  function setBlenderBusy(busy: boolean): void {
+    dom.btnBlenderProbe.disabled = busy;
+    dom.btnBlenderConvert.disabled = busy;
+  }
+
+  async function handleProbeBlender(): Promise<void> {
+    if (!desktop.probeBlenderStatus || dom.btnBlenderProbe.disabled) return;
+    const isCurrent = workshopRequest("blender", projectState.snapshot?.projectSessionId);
+    dom.blenderStatusHint.textContent = "正在检测本机 Blender 4.0+ CLI…";
+    setBlenderBusy(true);
+    try {
+      const status = await desktop.probeBlenderStatus();
+      if (!isCurrent()) return;
+      dom.blenderStatusHint.textContent = status.found && status.compatible
+        ? `已检测到 Blender ${status.version ?? ""}（${status.binaryPath ?? ""}）`
+        : `未检测到可用 Blender 4.0+：${status.diagnostic ?? "请安装 Blender 4.0 或更高版本"}`;
+    } catch (err) {
+      if (isCurrent()) dom.blenderStatusHint.textContent = `检测失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (isCurrent()) setBlenderBusy(false);
+    }
+  }
+
+  async function runVerifiedAssetWrite<T>(
+    snap: StudioProjectSnapshot, label: string, isCurrent: () => boolean,
+    run: (req: WorkshopAssetWriteRequest) => Promise<WorkshopAssetWriteResult<T>>,
+  ): Promise<{ asset: T; revision: number; syncPending: boolean } | null> {
+    if (shell.isAnyWriteRunning()) throw new Error("当前有其他写入任务正在运行，请稍候");
+    const turnToken = makeTurnToken("asset");
+    turnState.isMutatingTurn = true;
+    turnState.activeTurnToken = turnToken;
+    turnState.activeTurnPhase = label;
+    shell.updateStatusChrome();
+    try {
+      const res = await run({
+        projectId: snap.project.projectId, projectSessionId: snap.projectSessionId,
+        expectedRevision: snap.pointers.previewRev ?? 0, expectedCasVersion: snap.pointers.casVersion, turnToken,
+      });
+      if (!isCurrent()) return null;
+      const latest = await context.projects.refreshSnapshot(snap.projectSessionId);
+      if (!isCurrent()) return null;
+      if (!res.committed || !res.revision || !res.assetResult) {
+        throw new Error(res.errorMessage ?? "资产变更未通过验证");
+      }
+      const syncPending = Boolean(res.workspaceSyncPending || shell.isSyncPendingSnapshot(latest));
+      if (syncPending) projectState.workspaceSyncPending = true;
+      resetWorkspaceMedia();
+      renderAssetsPanel();
+      context.revisions.renderVersionPopover();
+      void refreshWorkspaceMediaSection();
+      if (!syncPending) await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+      return isCurrent() ? { asset: res.assetResult, revision: res.revision.revision, syncPending } : null;
+    } finally {
+      if (turnState.activeTurnToken === turnToken) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+      }
+    }
+  }
+
+  async function handleConvertBlend(): Promise<void> {
+    const snap = projectState.snapshot;
+    const convert = desktop.convertBlendToGlb;
+    if (!snap || !convert || dom.btnBlenderConvert.disabled) return;
+    const inputRelPath = dom.blenderInputPath.value.trim();
+    const outputRelPath = dom.blenderOutputPath.value.trim();
+    if (!inputRelPath || !outputRelPath) {
+      shell.showToast("请填写工作区内 .blend 输入路径与 .glb 输出路径");
+      return;
+    }
+    const isCurrent = workshopRequest("blender", snap.projectSessionId);
+    setBlenderBusy(true);
+    dom.blenderStatusHint.textContent = "正在转换并验证 .glb…";
+    try {
+      const saved = await runVerifiedAssetWrite(snap, "Blender 转换", isCurrent, (req) =>
+        convert({ ...req, inputRelPath, outputRelPath }));
+      if (!saved || !isCurrent()) return;
+      dom.blenderStatusHint.textContent = `已保存 ${saved.asset.outputPath} 至 v${saved.revision}${saved.syncPending ? "，工作区待同步" : ""}`;
+    } catch (err) {
+      if (isCurrent()) dom.blenderStatusHint.textContent = `转换失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (isCurrent()) setBlenderBusy(false);
+    }
+  }
+
+  async function handleRefreshAssetLibrary(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || !desktop.searchAssetLibrary) return;
+    const isCurrent = workshopRequest("librarySearch", snap.projectSessionId);
+    dom.libraryResultsList.replaceChildren();
+    dom.libraryStatusHint.textContent = "正在检索本地资产库…";
+    try {
+      const query = dom.librarySearchInput.value.trim();
+      const rawKind = dom.libraryKindSelect.value;
+      const kind = rawKind === "image" || rawKind === "audio" || rawKind === "model3d" ? rawKind : "all";
+      const { items } = await desktop.searchAssetLibrary({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        ...(query ? { query } : {}),
+        kind,
+        limit: 40,
+      });
+      if (!isCurrent()) return;
+      dom.libraryResultsList.replaceChildren();
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "agent-muted";
+        empty.textContent = "未找到匹配资产。点击「导入到资产库」可跨项目沉淀常用素材。";
+        dom.libraryResultsList.appendChild(empty);
+      } else {
+        for (const item of items) {
+          const card = document.createElement("div");
+          card.className = "media-asset-card";
+          const info = document.createElement("div");
+          const title = document.createElement("strong");
+          title.textContent = item.path;
+          const meta = document.createElement("div");
+          meta.className = "agent-muted";
+          const lic = item.attribution?.license ? ` · ${item.attribution.license}` : "";
+          meta.textContent = `${item.source === "library" ? "全局库" : "当前项目"} · ${item.kind} · ${formatBytes(item.bytes)}${lic}`;
+          info.append(title, meta);
+          const btnUse = document.createElement("button");
+          btnUse.type = "button";
+          btnUse.className = "outline-btn";
+          btnUse.textContent = "导入当前项目";
+          btnUse.disabled = item.source === "workspace" || !desktop.useAssetFromLibrary;
+          btnUse.addEventListener("click", async () => {
+            if (!isCurrent() || btnUse.disabled) return;
+            const use = desktop.useAssetFromLibrary;
+            const latest = projectState.snapshot;
+            if (!use || !latest) return;
+            if (shell.isAnyWriteRunning()) {
+              shell.showToast("当前有其他写入任务正在运行，请稍候");
+              return;
+            }
+            const isUseCurrent = workshopRequest("libraryUse", snap.projectSessionId);
+            const fileName = item.path.split("/").pop() || "imported-asset";
+            btnUse.disabled = true;
+            try {
+              const saved = await runVerifiedAssetWrite(latest, "资产库导入", isUseCurrent, (req) =>
+                use({ ...req, assetId: item.id, targetPath: `assets/library/${fileName}` }));
+              if (saved && isUseCurrent()) {
+                shell.showToast(`已保存 ${saved.asset.targetPath} 至 v${saved.revision}${saved.syncPending ? "，工作区待同步" : ""}`);
+              }
+            } catch (err) {
+              if (isUseCurrent()) shell.showToast(err instanceof Error ? err.message : String(err));
+            } finally {
+              if (isCurrent() && isUseCurrent()) btnUse.disabled = false;
+            }
+          });
+          card.append(info, btnUse);
+          dom.libraryResultsList.appendChild(card);
+        }
+      }
+      dom.libraryStatusHint.textContent = `共检索到 ${items.length} 项跨项目资产`;
+    } catch (err) {
+      if (isCurrent()) dom.libraryStatusHint.textContent = `检索失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  async function handleImportLocalToLibrary(): Promise<void> {
+    if (!desktop.pickLocalAssetFile || !desktop.importAssetToUserLibrary) return;
+    const isCurrent = workshopRequest("libraryImport", projectState.snapshot?.projectSessionId);
+    const picked = await desktop.pickLocalAssetFile();
+    if (picked.canceled || !picked.path) return;
+    const baseName = picked.path.split(/[\\/]/).pop() || "asset.bin";
+    const ext = baseName.split(".").pop()?.toLowerCase() ?? "";
+    const folder = ext === "glb" ? "models" : ext === "wav" || ext === "mp3" || ext === "ogg" ? "audio" : "images";
+    try {
+      const entry = await desktop.importAssetToUserLibrary({
+        sourcePath: picked.path,
+        targetRelPath: `${folder}/${baseName}`,
+        tags: [folder],
+        attribution: { license: "Creator Imported (Local)" },
+      });
+      if (!isCurrent()) return;
+      shell.showToast(`已收录到跨项目资产库：${entry.path}`);
+      void handleRefreshAssetLibrary();
+    } catch (err) {
+      if (isCurrent()) shell.showToast(`入库失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   function selectVisualCategory(): void {

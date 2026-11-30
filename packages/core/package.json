@@ -16,6 +16,10 @@
   },
   "dependencies": {
     "@pressmake/protocol": "workspace:*",
+    "jpeg-js": "^0.4.4",
     "yaml": "^2.9.0"
+  },
+  "devDependencies": {
+    "@types/jpeg-js": "^0.3.7"
   }
 }

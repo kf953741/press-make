@@ -1,6 +1,6 @@
 import { watch } from "node:fs";
 
-const RENDERER_FILES = new Set(["app.js", "styles.css", "index.html"]);
+const RENDERER_FILES = new Set(["app.js", "glb-webgl.js", "styles.css", "index.html"]);
 const RELOAD_DEBOUNCE_MS = 120;
 
 export function watchWorkbenchDevReload({

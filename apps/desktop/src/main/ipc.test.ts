@@ -21,6 +21,8 @@ const handlers = vi.hoisted(() => new Map<string, Handler>());
 const trashItemMock = vi.hoisted(() => vi.fn(async (_target: string) => {}));
 const showItemInFolderMock = vi.hoisted(() => vi.fn((_target: string) => {}));
 const launchGodotEditorMock = vi.hoisted(() => vi.fn());
+const getAppPathMock = vi.hoisted(() => vi.fn());
+const showOpenDialogMock = vi.hoisted(() => vi.fn());
 const showSaveDialogMock = vi.hoisted(() => vi.fn());
 const writeClipboardMock = vi.hoisted(() => vi.fn());
 vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
@@ -28,8 +30,8 @@ vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
   launchGodotEditor: launchGodotEditorMock,
 }));
 vi.mock("electron", () => ({
-  app: { getPath: () => os.tmpdir() },
-  dialog: { showSaveDialog: showSaveDialogMock },
+  app: { getPath: (name: string) => getAppPathMock(name) ?? os.tmpdir() },
+  dialog: { showSaveDialog: showSaveDialogMock, showOpenDialog: showOpenDialogMock },
   clipboard: { writeText: writeClipboardMock },
   shell: {
     trashItem: trashItemMock,
@@ -1376,4 +1378,102 @@ it("bounds tall cover dimensions and retries high-entropy PNGs until they fit th
   expect(noisy.height).toBeLessThan(480);
   expect(noisy.width).toBe(noisy.height);
   expect(noisy.pngBuffer.byteLength).toBeLessThanOrEqual(MAX_COVER_PNG_OUTPUT_BYTES);
+});
+
+it("fences paid media IPC, stages asset writes on the worker, and restricts workspace library imports", async () => {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "pressmake-wave2-ipc-"));
+  const firstDir = path.join(root, "project-a");
+  const secondDir = path.join(root, "project-b");
+  const userData = path.join(root, "user-data");
+  const projectId = "project";
+  const firstSession = "11111111-1111-4111-8111-111111111111";
+  const secondSession = "22222222-2222-4222-8222-222222222222";
+  const ids = { projectId, projectSessionId: firstSession };
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, args?: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+  await mkdir(path.join(firstDir, "assets"), { recursive: true });
+  await mkdir(secondDir);
+  const asset = path.join(firstDir, "assets", "tracked.png");
+  const nativeFile = path.join(root, "chosen.wav");
+  await writeFile(asset, "tracked media");
+  await writeFile(nativeFile, "chosen media");
+  if (process.platform !== "win32") await symlink(nativeFile, path.join(firstDir, "assets", "link.wav"));
+  getAppPathMock.mockImplementation(() => userData);
+  showOpenDialogMock.mockResolvedValue({ filePaths: [nativeFile], canceled: false });
+  const delayed = gate();
+  const reply = { outcome: "pending", provider: "fixture", model: "fixture" };
+  const generateSfx = vi.fn(async () => { await delayed.promise; return reply; });
+  const generateMusic = vi.fn(async () => { await delayed.promise; return reply; });
+  const generateModel3d = vi.fn(async () => { await delayed.promise; return { ...reply, providerJobId: "fixture-job" }; });
+  const resumeMediaOperation = vi.fn(async () => ({ result: reply, kind: "sfx", operationId: "operation-1" }));
+  const call = vi.fn(async (method: string, req?: unknown) => {
+    if (method === "openProject") {
+      const workspaceDir = (req as { projectDir: string }).projectDir;
+      return { workspaceDir, project: { projectId }, projectSessionId: workspaceDir === firstDir ? firstSession : secondSession };
+    }
+    if (method === "useAssetFromLibrary" || method === "convertBlendToGlb") return { committed: true };
+    return {};
+  });
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    aiRuntime: {
+      generateSfx, generateMusic, generateModel3d, resumeMediaOperation,
+      invalidateCodexProject: vi.fn(async () => {}), getLibraryRoots: () => [path.join(userData, "library")],
+    } as unknown as DesktopAiRuntime,
+    secretStore: new InMemorySecretStore(), managedProjectsRoot: root, isPackaged: false,
+  });
+
+  try {
+    await invoke(IPC_CHANNELS.openProject, { projectDir: firstDir });
+    const adopt = { ...ids, assetId: "lib0:tracked.png", targetPath: "assets/imported.png" };
+    const convert = { ...ids, inputRelPath: "assets/source.blend", outputRelPath: "assets/target.glb" };
+    await expect(invoke(IPC_CHANNELS.useAssetFromLibrary, adopt)).rejects.toThrow(/expectedRevision/);
+    await expect(invoke(IPC_CHANNELS.convertBlendToGlb, convert)).rejects.toThrow(/turnToken/);
+    const fence = { expectedRevision: 2, expectedCasVersion: 3, turnToken: "verified-turn" };
+    await invoke(IPC_CHANNELS.useAssetFromLibrary, { ...adopt, ...fence });
+    await invoke(IPC_CHANNELS.convertBlendToGlb, { ...convert, ...fence });
+    expect(call).toHaveBeenCalledWith("useAssetFromLibrary", { ...adopt, ...fence }, 180_000);
+    expect(call).toHaveBeenCalledWith("convertBlendToGlb", { ...convert, ...fence }, 420_000);
+
+    await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, { sourcePath: asset, targetRelPath: "copy.png" }))
+      .rejects.toThrow(/native file picker/);
+    await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, { projectId, workspaceRelPath: "assets/tracked.png", targetRelPath: "copy.png" }))
+      .rejects.toThrow();
+    const workspaceImport = { ...ids, workspaceRelPath: "assets/tracked.png", targetRelPath: "copy.png" };
+    await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, workspaceImport)).resolves.toMatchObject({ path: "copy.png", bytes: 13 });
+    if (process.platform !== "win32") {
+      await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, { ...ids, workspaceRelPath: "assets/link.wav", targetRelPath: "link.wav" }))
+        .rejects.toThrow(/symlink/i);
+    }
+    await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, { ...workspaceImport, workspaceRelPath: "dist/tracked.png" }))
+      .rejects.toThrow(/ignored/i);
+    await invoke(IPC_CHANNELS.pickLocalAssetFile);
+    const resume = { ...ids, kind: "sfx", operationId: "operation-1" };
+    await expect(invoke(IPC_CHANNELS.resumeMediaOperation, resume)).resolves.toMatchObject({ kind: "sfx", operationId: "operation-1" });
+    expect(resumeMediaOperation).toHaveBeenCalledWith(projectId, "sfx", "operation-1", expect.any(AbortSignal));
+
+    const pending = [];
+    for (const channel of [IPC_CHANNELS.generateSfxAsset, IPC_CHANNELS.generateMusicAsset, IPC_CHANNELS.generateModel3dAsset]) {
+      await expect(invoke(channel, { ...ids, prompt: "fixture" })).rejects.toThrow(/idempotencyKey/);
+      pending.push(expect(invoke(channel, { ...ids, prompt: "fixture", idempotencyKey: "operation-1" }))
+        .rejects.toThrow(/Project session has changed/));
+    }
+    expect(generateSfx).toHaveBeenCalledWith({ projectId, prompt: "fixture", idempotencyKey: "operation-1" }, expect.any(AbortSignal));
+    await invoke(IPC_CHANNELS.openProject, { projectDir: secondDir });
+    delayed.release();
+    await Promise.all(pending);
+    await expect(invoke(IPC_CHANNELS.searchAssetLibrary, ids)).rejects.toThrow(/Project session has changed/);
+    await expect(invoke(IPC_CHANNELS.resumeMediaOperation, resume)).rejects.toThrow(/Project session has changed/);
+    await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, workspaceImport)).rejects.toThrow(/Project session has changed/);
+    await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, { sourcePath: nativeFile, targetRelPath: "global.wav" }))
+      .resolves.toMatchObject({ path: "global.wav" });
+  } finally {
+    delayed.release();
+    controller.dispose();
+    getAppPathMock.mockReset();
+    showOpenDialogMock.mockReset();
+    await rm(root, { recursive: true, force: true });
+  }
 });

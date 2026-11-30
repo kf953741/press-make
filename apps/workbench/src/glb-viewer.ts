@@ -6,11 +6,14 @@
  * - Strictly bounds-checked and unit-testable directly in Node/Vitest
  */
 
+import { MAX_MEDIA_FILE_BYTES } from "@pressmake/protocol";
+import { readGlbTextureDimensions } from "./glb-texture-budget.js";
+
 const GLB_MAGIC = 0x46546c67; // "glTF"
 const GLB_VERSION_2 = 2;
 const CHUNK_TYPE_JSON = 0x4e4f534a; // "JSON"
 const CHUNK_TYPE_BIN = 0x004e4942; // "BIN\0"
-const MAX_GLB_VIEWER_BYTES = 8 * 1024 * 1024;
+const MAX_GLB_VIEWER_BYTES = MAX_MEDIA_FILE_BYTES;
 const MAX_GLB_DATA_URL_CHARS = 4 * Math.ceil(MAX_GLB_VIEWER_BYTES / 3) + 64;
 const MAX_GLB_VIEWER_JSON_BYTES = 1024 * 1024;
 const DEFAULT_MAX_TRIANGLES = 12_000;
@@ -292,6 +295,34 @@ function faceNormal(a: Vec3, b: Vec3, c: Vec3): Vec3 {
   return [nx / len, ny / len, nz / len];
 }
 
+export { MAX_GLB_VIEWER_BYTES };
+
+/**
+ * Decodes a base64 string into bytes in pure JS without using `fetch()`.
+ * Works identically in Electron renderer (`atob`) and Node/Vitest (`Buffer`).
+ */
+export function decodeBase64ToBytes(base64: string, maxBytes = MAX_GLB_VIEWER_BYTES): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, "");
+  if (cleaned.length === 0) throw new Error("Empty base64 payload");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 === 1) {
+    throw new Error("Invalid base64 payload");
+  }
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  checkBudget("GLB bytes", Math.floor(cleaned.length * 3 / 4) - padding, maxBytes);
+  if (typeof globalThis.atob === "function") {
+    const bin = globalThis.atob(cleaned);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(cleaned, "base64"));
+  }
+  throw new Error("No base64 decoder available");
+}
+
 /**
  * Decodes a `data:model/gltf-binary;base64,...` (or octet-stream) data URL into bytes.
  * Works identically in Electron renderer (`atob`) and Node/Vitest (`Buffer`).
@@ -306,35 +337,44 @@ export function decodeGlbDataUrl(dataUrl: string): Uint8Array {
   }
   const b64 = m[1]!.replace(/\s+/g, "");
   if (b64.length === 0) throw new Error("Empty GLB payload");
-  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
-  checkBudget("GLB bytes", Math.floor(b64.length * 3 / 4) - padding, MAX_GLB_VIEWER_BYTES);
-  if (typeof globalThis.atob === "function") {
-    const bin = globalThis.atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
-  }
-  if (typeof Buffer !== "undefined") {
-    return new Uint8Array(Buffer.from(b64, "base64"));
-  }
-  throw new Error("No base64 decoder available");
+  return decodeBase64ToBytes(b64, MAX_GLB_VIEWER_BYTES);
 }
 
-/**
- * Parses a self-contained glTF 2.0 binary (.glb) buffer into world-space triangles,
- * material colors, and bounding sphere for interactive 3D turntable preview.
- */
-export function parseGlbTrianglesForViewer(
-  bytes: Uint8Array,
-  opts?: { maxTriangles?: number },
-): ParsedGlbViewerScene {
-  const requestedMax = opts?.maxTriangles ?? DEFAULT_MAX_TRIANGLES;
-  const maxTriangles = Number.isFinite(requestedMax)
-    ? Math.max(1, Math.min(MAX_PROCESSED_TRIANGLES, Math.floor(requestedMax)))
-    : DEFAULT_MAX_TRIANGLES;
-  if (bytes.byteLength < 28) {
+const MAX_GLTF_LAYOUTS = 8192;
+const MAX_GLTF_ALLOCATED_BYTES = 64 * 1024 * 1024;
+const MAX_GLTF_TRIANGLES = 500_000;
+const MAX_GLTF_MESH_ELEMENTS = 2_000_000;
+const MAX_GLTF_TEXTURES = 128;
+const MAX_GLTF_TEXTURE_DIMENSION = 4096;
+const MAX_GLTF_TEXTURE_PIXELS = 32 * 1024 * 1024;
+const MAX_GLTF_TEXTURE_BYTES = 128 * 1024 * 1024;
+const COMPONENT_BYTES: Readonly<Record<number, number>> = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+const TYPE_COMPONENTS: Readonly<Record<string, number>> = {
+  SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16,
+};
+
+function gltfInteger(value: unknown, label: string): number {
+  if (!validIndex(value, Number.MAX_SAFE_INTEGER)) throw new Error(`Invalid GLB ${label}`);
+  return value;
+}
+
+function gltfIndex<T>(items: readonly T[], index: unknown, label: string): T {
+  if (!validIndex(index, items.length)) throw new Error(`Invalid GLB ${label} reference`);
+  return items[index]!;
+}
+
+function offlineDataBytes(value: unknown, type: "buffer" | "image"): Uint8Array {
+  const pattern = type === "buffer"
+    ? /^data:(?:application\/(?:octet-stream|gltf-buffer))?;base64,([A-Za-z0-9+/=\s]+)$/i
+    : /^data:image\/[a-z0-9.+-]+(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i;
+  const match = typeof value === "string" ? pattern.exec(value) : null;
+  if (!match) throw new Error(`External or invalid GLB ${type} URI is blocked by offline preview`);
+  return decodeBase64ToBytes(match[1]!);
+}
+
+/** Validate the shared container and allocation budgets before either renderer reads geometry or images. */
+export function preflightGlbForViewer(bytes: Uint8Array) {
+  if (bytes.byteLength < 20) {
     throw new Error("GLB file is too small");
   }
   checkBudget("GLB bytes", bytes.byteLength, MAX_GLB_VIEWER_BYTES);
@@ -346,7 +386,7 @@ export function parseGlbTrianglesForViewer(
   if (magic !== GLB_MAGIC || version !== GLB_VERSION_2) {
     throw new Error("Invalid glTF 2.0 binary header");
   }
-  if (totalLen < 28 || totalLen > bytes.byteLength) {
+  if (totalLen !== bytes.byteLength) {
     throw new Error("Truncated GLB container length");
   }
 
@@ -374,7 +414,6 @@ export function parseGlbTrianglesForViewer(
     if (chunkIndex > 32) throw new Error("Too many GLB chunks");
   }
   if (!jsonBytes) throw new Error("Missing glTF JSON chunk");
-  if (!binBytes) throw new Error("GLB contains no embedded binary geometry chunk");
 
   const rootText = new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes);
   const root = asRecord(JSON.parse(rootText));
@@ -382,11 +421,220 @@ export function parseGlbTrianglesForViewer(
   const asset = asRecord(root.asset);
   if (asset?.version !== "2.0") throw new Error("Unsupported glTF version");
 
+
+  const meshes = asArray(root.meshes);
+  checkBudget("meshes", meshes.length, MAX_NODE_VISITS);
+  const { nodes, roots } = validateHierarchy(root, meshes.length);
+  const rawBuffers = asArray(root.buffers);
+  checkBudget("buffers", rawBuffers.length, MAX_GLTF_LAYOUTS);
+  let bufferBytes = 0;
+  const buffers = rawBuffers.map((raw, i) => {
+    const spec = asRecord(raw);
+    const length = gltfInteger(spec?.byteLength, "buffer byte length");
+    const data = spec?.uri !== undefined ? offlineDataBytes(spec.uri, "buffer") : i === 0 ? binBytes : null;
+    if (!data || length > data.byteLength) throw new Error("Invalid GLB buffer bounds");
+    bufferBytes += data.byteLength;
+    checkBudget("binary buffer bytes", bufferBytes, MAX_GLB_VIEWER_BYTES);
+    return data.subarray(0, length);
+  });
+  const rawViews = asArray(root.bufferViews);
+  checkBudget("buffer views", rawViews.length, MAX_GLTF_LAYOUTS);
+  let allocatedBytes = 0;
+  const reserve = (count: number) => {
+    allocatedBytes += count;
+    checkBudget("decoded geometry bytes", allocatedBytes, MAX_GLTF_ALLOCATED_BYTES);
+  };
+  const views = rawViews.map((raw) => {
+    const spec = asRecord(raw);
+    if (!spec) throw new Error("Invalid GLB buffer view");
+    const buffer = gltfIndex(buffers, spec.buffer, "buffer");
+    const offset = gltfInteger(spec.byteOffset ?? 0, "buffer view offset");
+    const length = gltfInteger(spec.byteLength, "buffer view length");
+    const stride = gltfInteger(spec.byteStride ?? 0, "buffer view stride");
+    if (offset > buffer.byteLength || length > buffer.byteLength - offset ||
+        (stride !== 0 && (stride < 4 || stride > 252 || stride % 4 !== 0))) {
+      throw new Error("Invalid GLB buffer view bounds");
+    }
+    reserve(length); // GLTFLoader slices each loaded buffer view, even when they overlap.
+    return { data: buffer.subarray(offset, offset + length), offset, stride };
+  });
+  const checkAccessorRange = (index: unknown, rawOffset: unknown, count: number, itemBytes: number, componentBytes: number) => {
+    const view = gltfIndex(views, index, "accessor buffer view");
+    const offset = gltfInteger(rawOffset ?? 0, "accessor offset");
+    const stride = view.stride || itemBytes;
+    if (stride < itemBytes || stride % componentBytes || (offset + view.offset) % componentBytes ||
+        offset + (count - 1) * stride + itemBytes > view.data.byteLength) {
+      throw new Error("Invalid GLB accessor bounds");
+    }
+  };
+  const rawAccessors = asArray(root.accessors);
+  checkBudget("accessors", rawAccessors.length, MAX_GLTF_LAYOUTS);
+  const accessors = rawAccessors.map((raw) => {
+    const acc = asRecord(raw);
+    const count = gltfInteger(acc?.count, "accessor count");
+    const component = typeof acc?.componentType === "number" ? COMPONENT_BYTES[acc.componentType] : undefined;
+    const components = typeof acc?.type === "string" && Object.hasOwn(TYPE_COMPONENTS, acc.type) ? TYPE_COMPONENTS[acc.type] : undefined;
+    if (!acc || !component || !components || count === 0) throw new Error("Invalid GLB accessor layout");
+    checkBudget("accessor elements", count, MAX_GLTF_MESH_ELEMENTS);
+    // Small-component matrix columns are padded to four-byte alignment.
+    const itemBytes = acc.type === "MAT2" ? 2 * Math.ceil(2 * component / 4) * 4
+      : acc.type === "MAT3" ? 3 * Math.ceil(3 * component / 4) * 4 : component * components;
+    const decodedBytes = count * itemBytes;
+    reserve(decodedBytes);
+    if (acc.bufferView !== undefined) checkAccessorRange(acc.bufferView, acc.byteOffset, count, itemBytes, component);
+    if (acc.sparse !== undefined) {
+      const sparse = asRecord(acc.sparse);
+      const sparseCount = gltfInteger(sparse?.count, "sparse accessor count");
+      const indices = asRecord(sparse?.indices);
+      const values = asRecord(sparse?.values);
+      const indexType = indices?.componentType;
+      if (sparseCount === 0 || sparseCount > count || !values ||
+          (indexType !== 5121 && indexType !== 5123 && indexType !== 5125)) {
+        throw new Error("Invalid GLB sparse accessor");
+      }
+      const indexBytes = COMPONENT_BYTES[indexType]!;
+      checkAccessorRange(indices?.bufferView, indices?.byteOffset, sparseCount, indexBytes, indexBytes);
+      checkAccessorRange(values.bufferView, values.byteOffset, sparseCount, itemBytes, component);
+      reserve(decodedBytes + sparseCount * (itemBytes + indexBytes));
+    }
+    return { count, decodedBytes };
+  });
+  let primitiveDefinitions = 0;
+  const meshBudgets = meshes.map((raw) => {
+    const primitives = asArray(asRecord(raw)?.primitives);
+    primitiveDefinitions += primitives.length;
+    checkBudget("mesh primitive definitions", primitiveDefinitions, MAX_PRIMITIVE_VISITS);
+    let elements = 0;
+    let triangles = 0;
+    for (const rawPrim of primitives) {
+      const prim = asRecord(rawPrim);
+      const attrs = asRecord(prim?.attributes);
+      const vertexCount = gltfIndex(accessors, attrs?.POSITION, "POSITION accessor").count;
+      const drawCount = prim?.indices === undefined ? vertexCount : gltfIndex(accessors, prim.indices, "index accessor").count;
+      const mode = gltfInteger(prim?.mode ?? 4, "primitive mode");
+      if (mode > 6) throw new Error("Invalid GLB primitive mode");
+      elements += vertexCount + drawCount;
+      triangles += mode === 4 ? Math.floor(drawCount / 3) : mode >= 5 ? Math.max(0, drawCount - 2) : 0;
+      const targets = asArray(prim?.targets);
+      checkBudget("morph targets", targets.length, 64);
+      for (const target of [attrs, ...targets.map(asRecord)]) {
+        for (const accessor of Object.values(target ?? {})) {
+          if (gltfIndex(accessors, accessor, "vertex accessor").count !== vertexCount) {
+            throw new Error("GLB vertex accessor counts do not match");
+          }
+        }
+      }
+    }
+    return { elements, triangles, primitives: primitives.length };
+  });
+  let meshElements = 0;
+  let triangles = 0;
+  let meshPrimitives = 0;
+  const countMesh = (mesh: (typeof meshBudgets)[number], copies: number) => {
+    meshElements += mesh.elements * copies;
+    triangles += mesh.triangles * copies;
+    meshPrimitives += mesh.primitives;
+    checkBudget("mesh draw elements", meshElements, MAX_GLTF_MESH_ELEMENTS);
+    checkBudget("mesh triangles", triangles, MAX_GLTF_TRIANGLES);
+    checkBudget("mesh primitive instances", meshPrimitives, MAX_PRIMITIVE_VISITS);
+  };
+  for (const mesh of meshBudgets) countMesh(mesh, 1);
+  for (const node of nodes) {
+    if (node.mesh === undefined) continue;
+    const instancing = asRecord(asRecord(node.spec.extensions)?.EXT_mesh_gpu_instancing);
+    let copies = 1;
+    if (instancing) {
+      const counts = Object.values(asRecord(instancing.attributes) ?? {})
+        .map((index) => gltfIndex(accessors, index, "instance accessor").count);
+      copies = counts[0] ?? 0;
+      if (copies === 0 || counts.some((count) => count !== copies)) throw new Error("Invalid GLB GPU instancing attributes");
+      reserve(copies * 64); // One 4x4 float matrix per rendered instance.
+    }
+    countMesh(meshBudgets[node.mesh]!, copies);
+  }
+
+  const skins = asArray(root.skins);
+  checkBudget("skins", skins.length, 128);
+  let joints = 0;
+  for (const raw of skins) {
+    const skin = asRecord(raw);
+    const links = asArray(skin?.joints);
+    checkBudget("joints per skin", links.length, 256);
+    joints += links.length;
+    checkBudget("skin joints", joints, MAX_GLTF_LAYOUTS);
+    for (const index of links) gltfIndex(nodes, index, "joint");
+    if (skin?.inverseBindMatrices !== undefined &&
+        gltfIndex(accessors, skin.inverseBindMatrices, "inverse bind matrices").count < links.length) {
+      throw new Error("GLB inverse bind matrices do not cover the skin's joints");
+    }
+  }
+  const rawAnimations = asArray(root.animations);
+  checkBudget("animations", rawAnimations.length, 128);
+  let channels = 0;
+  for (const raw of rawAnimations) {
+    const animation = asRecord(raw);
+    const samplers = asArray(animation?.samplers);
+    const tracks = asArray(animation?.channels);
+    channels += tracks.length;
+    checkBudget("animation channels", channels, MAX_GLTF_LAYOUTS);
+    checkBudget("animation samplers", samplers.length, MAX_GLTF_LAYOUTS);
+    for (const track of tracks) {
+      const sampler = asRecord(gltfIndex(samplers, asRecord(track)?.sampler, "animation sampler"));
+      reserve(gltfIndex(accessors, sampler?.input, "animation time accessor").decodedBytes);
+      reserve(gltfIndex(accessors, sampler?.output, "animation value accessor").decodedBytes);
+    }
+  }
+
+  const images = asArray(root.images);
+  const textures = asArray(root.textures);
+  checkBudget("textures", textures.length, MAX_GLTF_TEXTURES);
+  checkBudget("texture images", images.length, MAX_GLTF_TEXTURES);
+  const uses = new Uint32Array(images.length);
+  for (const raw of textures) {
+    const texture = asRecord(raw);
+    const webp = asRecord(asRecord(texture?.extensions)?.EXT_texture_webp);
+    for (const source of new Set([texture?.source, webp?.source])) {
+      if (source === undefined) continue;
+      if (!validIndex(source, images.length)) throw new Error("Invalid GLB texture image reference");
+      uses[source]!++;
+    }
+  }
+  let pixels = 0;
+  let decodedTextureBytes = 0;
+  for (const [index, raw] of images.entries()) {
+    const image = asRecord(raw);
+    const imageBytes = image?.uri !== undefined ? offlineDataBytes(image.uri, "image")
+      : gltfIndex(views, image?.bufferView, "image buffer view").data;
+    const { width, height, bytesPerPixel } = readGlbTextureDimensions(imageBytes);
+    if (width === 0 || height === 0) throw new Error("Invalid GLB texture dimensions");
+    checkBudget("texture dimension", Math.max(width, height), MAX_GLTF_TEXTURE_DIMENSION);
+    const pixelCount = width * height * Math.max(1, uses[index]!);
+    pixels += pixelCount;
+    decodedTextureBytes += pixelCount * bytesPerPixel;
+    checkBudget("decoded texture pixels", pixels, MAX_GLTF_TEXTURE_PIXELS);
+    checkBudget("decoded texture bytes", decodedTextureBytes, MAX_GLTF_TEXTURE_BYTES);
+  }
+  return { root, binBytes, nodes, roots };
+}
+
+/**
+ * Parses a self-contained glTF 2.0 binary (.glb) buffer into world-space triangles,
+ * material colors, and bounding sphere for interactive 3D turntable preview.
+ */
+export function parseGlbTrianglesForViewer(
+  bytes: Uint8Array,
+  opts?: { maxTriangles?: number },
+): ParsedGlbViewerScene {
+  const requestedMax = opts?.maxTriangles ?? DEFAULT_MAX_TRIANGLES;
+  const maxTriangles = Number.isFinite(requestedMax)
+    ? Math.max(1, Math.min(MAX_PROCESSED_TRIANGLES, Math.floor(requestedMax)))
+    : DEFAULT_MAX_TRIANGLES;
+  const { root, binBytes, nodes, roots } = preflightGlbForViewer(bytes);
+  if (!binBytes) throw new Error("GLB contains no embedded binary geometry chunk");
   const bufferViews = asArray(root.bufferViews);
   const accessors = asArray(root.accessors);
   const materials = asArray(root.materials);
   const meshes = asArray(root.meshes);
-  const { nodes, roots } = validateHierarchy(root, meshes.length);
   const binLength = binBytes.byteLength;
   const binDv = new DataView(binBytes.buffer, binBytes.byteOffset, binBytes.byteLength);
 
@@ -581,6 +829,11 @@ export function parseGlbTrianglesForViewer(
     },
   };
 }
+
+/**
+ * Alias preserved for compatibility with tests and callers referencing `parseGlbForViewer`.
+ */
+export const parseGlbForViewer = parseGlbTrianglesForViewer;
 
 export interface GlbTurntableViewerCallbacks {
   onSceneLoaded?: (scene: ParsedGlbViewerScene) => void;
@@ -918,5 +1171,615 @@ export class GlbTurntableViewer {
     }
 
     ctx.restore();
+  }
+}
+
+export const GLB_WEBGL_BUNDLE_FILENAME = "glb-webgl.js";
+export const GLB_WEBGL_GLOBAL_KEY = "__PRESSMAKE_GLB_WEBGL__";
+
+export type GlbLightingPreset = "studio" | "warm" | "neutral";
+
+export interface GlbAnimationClipInfo {
+  index: number;
+  name: string;
+  durationSec: number;
+}
+
+export interface GlbViewerDiagnostics {
+  minY: number;
+  grounded: boolean;
+  hasDraco: boolean;
+  hasBlendAlpha: boolean;
+}
+
+export interface GlbViewerBounds {
+  min: Vec3;
+  max: Vec3;
+  size: Vec3;
+  center: Vec3;
+  radius: number;
+}
+
+export interface GlbViewerSceneInfo {
+  renderer: "webgl" | "canvas2d";
+  meshCount: number;
+  materialCount: number;
+  totalTriangles: number;
+  truncated: boolean;
+  textureCount: number;
+  animations: GlbAnimationClipInfo[];
+  bounds: GlbViewerBounds;
+  diagnostics: GlbViewerDiagnostics;
+}
+
+export interface GlbWebGlViewerCallbacks {
+  onSceneLoaded?: (scene: GlbViewerSceneInfo) => void;
+  onError?: (error: Error) => void;
+  onAnimationTick?: (timeSec: number, durationSec: number) => void;
+  onContextLost?: () => void;
+}
+
+export interface GlbWebGlViewer {
+  loadGlbBytes(bytes: Uint8Array): Promise<GlbViewerSceneInfo>;
+  loadGlbDataUrl(dataUrl: string): Promise<GlbViewerSceneInfo>;
+  setAutoSpin(enabled: boolean): void;
+  getAutoSpin(): boolean;
+  setWireframe(enabled: boolean): void;
+  getWireframe(): boolean;
+  setLightingPreset(preset: GlbLightingPreset): void;
+  getLightingPreset(): GlbLightingPreset;
+  setAnimationClip(index: number | null): void;
+  getAnimationClip(): number | null;
+  setAnimationPlaying(playing: boolean): void;
+  isAnimationPlaying(): boolean;
+  seekAnimation(timeSec: number): void;
+  resetView(): void;
+  resize(): void;
+  clear(): void;
+  dispose(): void;
+}
+
+export interface GlbWebGlBundleApi {
+  version: 1;
+  isWebGlAvailable(): boolean;
+  createWebGlGlbViewer(canvas: HTMLCanvasElement, callbacks?: GlbWebGlViewerCallbacks): GlbWebGlViewer;
+}
+
+export interface GlbViewerMetadata {
+  textureCount: number;
+  animations: GlbAnimationClipInfo[];
+  hasDraco: boolean;
+  hasBlendAlpha: boolean;
+}
+
+/**
+ * Lightweight bounds-checked GLB JSON chunk inspection used by both WebGL and
+ * Canvas2D fallback paths to report texture count, animation clips, and diagnostics.
+ */
+export function inspectGlbViewerMetadata(bytes: Uint8Array): GlbViewerMetadata {
+  const empty: GlbViewerMetadata = {
+    textureCount: 0,
+    animations: [],
+    hasDraco: false,
+    hasBlendAlpha: false,
+  };
+  if (bytes.byteLength < 20) return empty;
+  try {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (dv.getUint32(0, true) !== GLB_MAGIC || dv.getUint32(4, true) !== GLB_VERSION_2) {
+      return empty;
+    }
+    const totalLen = dv.getUint32(8, true);
+    if (totalLen < 20 || totalLen > bytes.byteLength) return empty;
+    const chunkLen = dv.getUint32(12, true);
+    const chunkType = dv.getUint32(16, true);
+    if (
+      chunkType !== CHUNK_TYPE_JSON ||
+      chunkLen % 4 !== 0 ||
+      chunkLen > MAX_GLB_VIEWER_JSON_BYTES ||
+      20 + chunkLen > totalLen
+    ) {
+      return empty;
+    }
+    const jsonBytes = bytes.subarray(20, 20 + chunkLen);
+    const root = asRecord(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes)));
+    if (!root) return empty;
+
+    return glbMetadataFromRoot(root);
+  } catch {
+    return empty;
+  }
+}
+
+export function glbMetadataFromRoot(root: Record<string, unknown>): GlbViewerMetadata {
+  const textures = asArray(root.textures);
+  const materials = asArray(root.materials);
+  const accessors = asArray(root.accessors);
+  const rawAnimations = asArray(root.animations);
+  const extensionsUsed = asArray(root.extensionsUsed);
+  const extensionsRequired = asArray(root.extensionsRequired);
+
+  const hasDraco =
+    extensionsUsed.includes("KHR_draco_mesh_compression") ||
+    extensionsRequired.includes("KHR_draco_mesh_compression");
+  const hasBlendAlpha = materials.some((mat) => asRecord(mat)?.alphaMode === "BLEND");
+
+  const animations: GlbAnimationClipInfo[] = rawAnimations.map((raw, index) => {
+    const anim = asRecord(raw);
+    const rawName = typeof anim?.name === "string" ? anim.name.trim() : "";
+    let durationSec = 0;
+    for (const rawSampler of asArray(anim?.samplers)) {
+      const sampler = asRecord(rawSampler);
+      const inputIdx = sampler?.input;
+      if (!validIndex(inputIdx, accessors.length)) continue;
+      const acc = asRecord(accessors[inputIdx]);
+      const maxVals = asArray(acc?.max);
+      const maxT = maxVals[0];
+      if (typeof maxT === "number" && Number.isFinite(maxT) && maxT > durationSec) {
+        durationSec = maxT;
+      }
+    }
+    return {
+      index,
+      name: rawName || `Clip ${index + 1}`,
+      durationSec,
+    };
+  });
+
+  return {
+    textureCount: textures.length,
+    animations,
+    hasDraco,
+    hasBlendAlpha,
+  };
+}
+
+export interface LoadGlbWebGlBundleOptions {
+  scriptUrl?: string;
+  timeoutMs?: number;
+}
+
+let cachedGlbWebGlBundlePromise: Promise<GlbWebGlBundleApi | null> | null = null;
+
+function readGlobalGlbWebGlBundle(): GlbWebGlBundleApi | null {
+  if (typeof window === "undefined") return null;
+  const candidate = (window as unknown as Record<string, unknown>)[GLB_WEBGL_GLOBAL_KEY];
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    (candidate as GlbWebGlBundleApi).version === 1 &&
+    typeof (candidate as GlbWebGlBundleApi).isWebGlAvailable === "function" &&
+    typeof (candidate as GlbWebGlBundleApi).createWebGlGlbViewer === "function"
+  ) {
+    return candidate as GlbWebGlBundleApi;
+  }
+  return null;
+}
+
+/**
+ * Lazily injects `./glb-webgl.js` under `script-src 'self'` using a cached
+ * singleton promise. Resolves to `null` on failure/timeout instead of throwing.
+ */
+export function loadGlbWebGlBundle(
+  options: LoadGlbWebGlBundleOptions = {},
+): Promise<GlbWebGlBundleApi | null> {
+  const existing = readGlobalGlbWebGlBundle();
+  if (existing) return Promise.resolve(existing);
+
+  if (typeof window === "undefined" || typeof document === "undefined" || !document.head) {
+    return Promise.resolve(null);
+  }
+
+  const defaultUrl = `./${GLB_WEBGL_BUNDLE_FILENAME}`;
+  const scriptUrl = options.scriptUrl ?? defaultUrl;
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const useDefaultCache = scriptUrl === defaultUrl;
+
+  if (useDefaultCache && cachedGlbWebGlBundlePromise) {
+    return cachedGlbWebGlBundlePromise;
+  }
+
+  const promise = new Promise<GlbWebGlBundleApi | null>((resolve) => {
+    const script = document.createElement("script");
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (api: GlbWebGlBundleApi | null, removeScript: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      script.removeEventListener("load", onLoad);
+      script.removeEventListener("error", onError);
+      if (removeScript) {
+        script.remove();
+      }
+      if (!api && useDefaultCache && cachedGlbWebGlBundlePromise === promise) {
+        cachedGlbWebGlBundlePromise = null;
+      }
+      resolve(api);
+    };
+
+    const onLoad = () => {
+      const loaded = readGlobalGlbWebGlBundle();
+      finish(loaded, !loaded);
+    };
+
+    const onError = () => {
+      finish(null, true);
+    };
+
+    script.src = scriptUrl;
+    script.async = true;
+    script.dataset.pressmakeGlbWebgl = "1";
+    script.addEventListener("load", onLoad);
+    script.addEventListener("error", onError);
+
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => finish(null, true), timeoutMs);
+    }
+
+    document.head.appendChild(script);
+  });
+
+  if (useDefaultCache) {
+    cachedGlbWebGlBundlePromise = promise;
+  }
+  return promise;
+}
+
+export interface AdaptiveGlbViewerCallbacks {
+  onSceneLoaded?: (scene: GlbViewerSceneInfo) => void;
+  onError?: (error: Error) => void;
+  onAnimationTick?: (timeSec: number, durationSec: number) => void;
+  onRendererChange?: (renderer: "webgl" | "canvas2d", reason?: string) => void;
+}
+
+export interface AdaptiveGlbViewerOptions {
+  loadBundle?: (options?: LoadGlbWebGlBundleOptions) => Promise<GlbWebGlBundleApi | null>;
+  preferWebGl?: boolean;
+}
+
+/**
+ * Adaptive GLB Viewer that lazily upgrades to Three.js PBR WebGL on a dedicated
+ * sibling `<canvas class="lightbox-glb-webgl-canvas hidden">` (never calling
+ * `getContext("webgl2")` on the 2D fallback canvas) and seamlessly falls back
+ * to `GlbTurntableViewer` on WebGL unavailability, bundle failure, or context loss.
+ */
+export class AdaptiveGlbViewer {
+  private readonly canvas2d: HTMLCanvasElement;
+  private readonly callbacks: AdaptiveGlbViewerCallbacks;
+  private readonly loadBundleFn: (options?: LoadGlbWebGlBundleOptions) => Promise<GlbWebGlBundleApi | null>;
+  private readonly preferWebGl: boolean;
+
+  private webglCanvas: HTMLCanvasElement | null = null;
+  private webglViewer: GlbWebGlViewer | null = null;
+  private canvas2dViewer: GlbTurntableViewer | null = null;
+  private activeRenderer: "webgl" | "canvas2d" | null = null;
+  private webglDisabledDueToContextLoss = false;
+  private lastLoadedBytes: Uint8Array | null = null;
+  private loadSeq = 0;
+  private disposed = false;
+
+  private autoSpin = true;
+  private wireframe = false;
+  private lightingPreset: GlbLightingPreset = "studio";
+  private animationClip: number | null = 0;
+  private animationPlaying = true;
+
+  constructor(
+    canvas2d: HTMLCanvasElement,
+    callbacks: AdaptiveGlbViewerCallbacks = {},
+    options: AdaptiveGlbViewerOptions = {},
+  ) {
+    this.canvas2d = canvas2d;
+    this.callbacks = callbacks;
+    this.loadBundleFn = options.loadBundle ?? loadGlbWebGlBundle;
+    this.preferWebGl = options.preferWebGl ?? true;
+  }
+
+  getActiveRenderer(): "webgl" | "canvas2d" | null {
+    return this.activeRenderer;
+  }
+
+  getWebGlCanvas(): HTMLCanvasElement | null {
+    return this.webglCanvas;
+  }
+
+  async loadGlbDataUrl(dataUrl: string): Promise<GlbViewerSceneInfo | null> {
+    if (this.disposed) return null;
+    try {
+      const bytes = decodeGlbDataUrl(dataUrl);
+      return await this.loadGlbBytes(bytes);
+    } catch (err) {
+      this.clear();
+      this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      return null;
+    }
+  }
+
+  async loadGlbBytes(bytes: Uint8Array): Promise<GlbViewerSceneInfo | null> {
+    if (this.disposed) return null;
+    const seq = ++this.loadSeq;
+    try {
+      preflightGlbForViewer(bytes);
+    } catch (err) {
+      this.clear();
+      this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      return null;
+    }
+    this.lastLoadedBytes = bytes;
+
+    let fallbackReason: string | undefined;
+
+    if (this.preferWebGl && !this.webglDisabledDueToContextLoss) {
+      const bundle = await this.safeLoadBundle();
+      if (this.disposed || seq !== this.loadSeq) return null;
+
+      if (!bundle) {
+        fallbackReason = "webgl-bundle-unavailable";
+      } else if (!bundle.isWebGlAvailable()) {
+        fallbackReason = "webgl-unavailable";
+      } else if (!this.canvas2d.parentElement) {
+        fallbackReason = "missing-canvas-parent";
+      } else {
+        try {
+          const viewer = this.ensureWebGlViewer(bundle);
+          if (viewer) {
+            this.showWebGlCanvas();
+            viewer.resize();
+            const info = await viewer.loadGlbBytes(bytes);
+            if (this.disposed || seq !== this.loadSeq) return null;
+            this.canvas2dViewer?.clear();
+            this.animationClip = info.animations.length > 0 ? 0 : null;
+            this.setActiveRenderer("webgl");
+            this.callbacks.onSceneLoaded?.(info);
+            return info;
+          }
+          fallbackReason = "webgl-init-failed";
+        } catch (err) {
+          if (this.disposed || seq !== this.loadSeq) return null;
+          this.webglViewer?.clear();
+          this.hideWebGlCanvas();
+          fallbackReason = err instanceof Error ? err.message : String(err);
+        }
+      }
+    } else if (this.webglDisabledDueToContextLoss) {
+      fallbackReason = "webglcontextlost";
+    } else {
+      fallbackReason = "webgl-disabled";
+    }
+
+    return this.loadWithCanvas2d(bytes, fallbackReason);
+  }
+
+  setAutoSpin(enabled: boolean): void {
+    this.autoSpin = enabled;
+    this.webglViewer?.setAutoSpin(enabled);
+    this.canvas2dViewer?.setAutoSpin(enabled);
+  }
+
+  getAutoSpin(): boolean {
+    return this.autoSpin;
+  }
+
+  setWireframe(enabled: boolean): void {
+    this.wireframe = enabled;
+    this.webglViewer?.setWireframe(enabled);
+    this.canvas2dViewer?.setWireframe(enabled);
+  }
+
+  getWireframe(): boolean {
+    return this.wireframe;
+  }
+
+  setLightingPreset(preset: GlbLightingPreset): void {
+    this.lightingPreset = preset;
+    this.webglViewer?.setLightingPreset(preset);
+  }
+
+  getLightingPreset(): GlbLightingPreset {
+    return this.lightingPreset;
+  }
+
+  setAnimationClip(index: number | null): void {
+    this.animationClip = index;
+    this.webglViewer?.setAnimationClip(index);
+  }
+
+  getAnimationClip(): number | null {
+    return this.animationClip;
+  }
+
+  setAnimationPlaying(playing: boolean): void {
+    this.animationPlaying = playing;
+    this.webglViewer?.setAnimationPlaying(playing);
+  }
+
+  isAnimationPlaying(): boolean {
+    return this.animationPlaying;
+  }
+
+  seekAnimation(timeSec: number): void {
+    this.webglViewer?.seekAnimation(timeSec);
+  }
+
+  resetView(): void {
+    if (this.activeRenderer === "webgl") {
+      this.webglViewer?.resetView();
+    } else {
+      this.canvas2dViewer?.resetView();
+    }
+  }
+
+  resize(): void {
+    if (this.activeRenderer === "webgl") {
+      this.webglViewer?.resize();
+    } else if (this.activeRenderer === "canvas2d") {
+      this.canvas2dViewer?.renderFrame();
+    }
+  }
+
+  clear(): void {
+    this.loadSeq++;
+    this.lastLoadedBytes = null;
+    this.webglViewer?.clear();
+    this.canvas2dViewer?.clear();
+    this.hideWebGlCanvas();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.loadSeq++;
+    this.lastLoadedBytes = null;
+    this.teardownWebGlViewer();
+    this.canvas2dViewer?.dispose();
+    this.canvas2dViewer = null;
+    this.activeRenderer = null;
+  }
+
+  private async safeLoadBundle(): Promise<GlbWebGlBundleApi | null> {
+    try {
+      return await this.loadBundleFn();
+    } catch {
+      return null;
+    }
+  }
+
+  private ensureWebGlViewer(bundle: GlbWebGlBundleApi): GlbWebGlViewer | null {
+    if (this.webglViewer) return this.webglViewer;
+    const parent = this.canvas2d.parentElement;
+    if (!parent) return null;
+
+    const ownerDoc = this.canvas2d.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+    if (!ownerDoc) return null;
+
+    const webglCanvas = ownerDoc.createElement("canvas");
+    webglCanvas.className = "lightbox-glb-canvas lightbox-glb-webgl-canvas hidden";
+    webglCanvas.width = this.canvas2d.width || 520;
+    webglCanvas.height = this.canvas2d.height || 360;
+    parent.insertBefore(webglCanvas, this.canvas2d.nextSibling);
+
+    try {
+      const viewerCallbacks: GlbWebGlViewerCallbacks = {
+        onContextLost: () => {
+          this.handleWebGlContextLost();
+        },
+      };
+      if (this.callbacks.onAnimationTick) {
+        viewerCallbacks.onAnimationTick = this.callbacks.onAnimationTick;
+      }
+      const viewer = bundle.createWebGlGlbViewer(webglCanvas, viewerCallbacks);
+      viewer.setAutoSpin(this.autoSpin);
+      viewer.setWireframe(this.wireframe);
+      viewer.setLightingPreset(this.lightingPreset);
+      viewer.setAnimationPlaying(this.animationPlaying);
+      this.webglCanvas = webglCanvas;
+      this.webglViewer = viewer;
+      return viewer;
+    } catch (err) {
+      webglCanvas.remove();
+      throw err;
+    }
+  }
+
+  private teardownWebGlViewer(): void {
+    if (this.webglViewer) {
+      try {
+        this.webglViewer.dispose();
+      } catch {
+        // Ignore disposal errors when WebGL context is already lost.
+      }
+      this.webglViewer = null;
+    }
+    if (this.webglCanvas) {
+      this.webglCanvas.remove();
+      this.webglCanvas = null;
+    }
+  }
+
+  private showWebGlCanvas(): void {
+    if (this.webglCanvas) {
+      this.webglCanvas.classList.remove("hidden");
+    }
+    this.canvas2d.classList.add("hidden");
+  }
+
+  private hideWebGlCanvas(): void {
+    if (this.webglCanvas) {
+      this.webglCanvas.classList.add("hidden");
+    }
+  }
+
+  private showCanvas2d(): void {
+    this.hideWebGlCanvas();
+    this.canvas2d.classList.remove("hidden");
+  }
+
+  private setActiveRenderer(renderer: "webgl" | "canvas2d", reason?: string): void {
+    const changed = this.activeRenderer !== renderer;
+    this.activeRenderer = renderer;
+    if (changed) {
+      this.callbacks.onRendererChange?.(renderer, reason);
+    }
+  }
+
+  private handleWebGlContextLost(): void {
+    if (this.disposed) return;
+    this.webglDisabledDueToContextLoss = true;
+    const bytesToRestore = this.lastLoadedBytes;
+    this.teardownWebGlViewer();
+    this.showCanvas2d();
+    this.setActiveRenderer("canvas2d", "webglcontextlost");
+    if (bytesToRestore) {
+      this.loadWithCanvas2d(bytesToRestore, "webglcontextlost");
+    }
+  }
+
+  private loadWithCanvas2d(bytes: Uint8Array, reason?: string): GlbViewerSceneInfo | null {
+    if (this.disposed) return null;
+    this.showCanvas2d();
+
+    let capturedError: Error | null = null;
+    if (!this.canvas2dViewer) {
+      this.canvas2dViewer = new GlbTurntableViewer(this.canvas2d, {
+        onError: (err) => {
+          capturedError = err;
+        },
+      });
+    }
+    this.canvas2dViewer.setAutoSpin(this.autoSpin);
+    this.canvas2dViewer.setWireframe(this.wireframe);
+
+    const parsed = this.canvas2dViewer.loadGlbBytes(bytes);
+    if (!parsed) {
+      this.callbacks.onError?.(capturedError ?? new Error("Failed to parse GLB scene"));
+      return null;
+    }
+
+    const meta = inspectGlbViewerMetadata(bytes);
+    const minY = parsed.bounds.min[1];
+    const sizeY = parsed.bounds.size[1];
+    const info: GlbViewerSceneInfo = {
+      renderer: "canvas2d",
+      meshCount: parsed.meshCount,
+      materialCount: parsed.materialCount,
+      totalTriangles: parsed.totalTriangles,
+      truncated: parsed.truncated,
+      textureCount: meta.textureCount,
+      animations: meta.animations,
+      bounds: parsed.bounds,
+      diagnostics: {
+        minY,
+        grounded: Math.abs(minY) <= Math.max(0.05, sizeY * 0.03),
+        hasDraco: meta.hasDraco,
+        hasBlendAlpha: meta.hasBlendAlpha,
+      },
+    };
+    this.setActiveRenderer("canvas2d", reason);
+    this.callbacks.onSceneLoaded?.(info);
+    return info;
   }
 }

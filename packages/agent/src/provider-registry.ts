@@ -1,5 +1,6 @@
 import {
   DEFAULT_MEDIA_GENERATION_SETTINGS,
+  ELEVENLABS_SPEECH_VOICES,
   GEMINI_TTS_VOICES,
   MediaCapabilitiesStatusSchema,
   OPENAI_SPEECH_VOICES,
@@ -12,8 +13,11 @@ import {
   type MediaCapabilitiesStatus,
   type MediaDefaults,
   type MediaModelRef,
+  type Model3dAdapterProtocol,
+  type MusicAdapterProtocol,
   type ProviderCapability,
   type ProviderCatalogEntry,
+  type SfxAdapterProtocol,
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
 
@@ -29,11 +33,15 @@ export interface BuiltinProviderDefinition {
   readonly llmProtocol?: ByokApiProtocol;
   readonly imageProtocol?: ImageAdapterProtocol;
   readonly speechProtocol?: SpeechAdapterProtocol;
+  readonly sfxProtocol?: SfxAdapterProtocol;
+  readonly musicProtocol?: MusicAdapterProtocol;
+  readonly model3dProtocol?: Model3dAdapterProtocol;
   readonly llmModels: readonly string[];
   readonly imageModels: readonly string[];
   readonly speechModels: readonly string[];
   readonly sfxModels?: readonly string[];
   readonly musicModels?: readonly string[];
+  readonly model3dModels?: readonly string[];
   readonly defaultSpeechVoice?: string;
 }
 
@@ -116,6 +124,55 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     speechModels: [],
   },
   {
+    id: "elevenlabs",
+    displayName: "ElevenLabs",
+    description: "AI 语音合成（TTS）、游戏音效（SFX）与原创背景音乐（BGM）",
+    kind: "byok-cloud",
+    builtIn: true,
+    requiresSecret: true,
+    capabilities: ["speech", "sfx", "music"],
+    baseUrl: "https://api.elevenlabs.io/v1",
+    speechProtocol: "elevenlabs-tts",
+    sfxProtocol: "elevenlabs-sfx",
+    musicProtocol: "elevenlabs-music",
+    llmModels: [],
+    imageModels: [],
+    speechModels: ["eleven_flash_v2_5", "eleven_v4"],
+    sfxModels: ["eleven_text_to_sound_v3", "eleven_text_to_sound_v2"],
+    musicModels: ["music_v2_5", "music_v1"],
+    defaultSpeechVoice: "JBFqnCBsd6RMkjVDRZzb",
+  },
+  {
+    id: "tripo",
+    displayName: "Tripo 3D",
+    description: "文生 3D / 图生 3D GLB 模型生成（Tripo V3）",
+    kind: "byok-cloud",
+    builtIn: true,
+    requiresSecret: true,
+    capabilities: ["model3d"],
+    baseUrl: "https://openapi.tripo3d.ai/v3",
+    model3dProtocol: "tripo-3d",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    model3dModels: ["v3.0-20250812", "v3.1-20260211", "P2-20260801"],
+  },
+  {
+    id: "meshy",
+    displayName: "Meshy 3D",
+    description: "文生 3D / 图生 3D PBR 材质网格生成",
+    kind: "byok-cloud",
+    builtIn: true,
+    requiresSecret: true,
+    capabilities: ["model3d"],
+    baseUrl: "https://api.meshy.ai/openapi/v1",
+    model3dProtocol: "meshy-3d",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    model3dModels: ["meshy-6", "meshy-7", "meshy-t2.5"],
+  },
+  {
     id: "codex-cli",
     displayName: "Codex CLI",
     description: "本机 Codex CLI 编程代理与隔离生图",
@@ -148,6 +205,8 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     builtIn: true,
     requiresSecret: false,
     capabilities: ["sfx", "music"],
+    sfxProtocol: "procedural-wav",
+    musicProtocol: "procedural-wav",
     llmModels: [],
     imageModels: [],
     speechModels: [],
@@ -198,7 +257,9 @@ export function getSpeechVoicesForProtocol(
       ? OPENAI_SPEECH_VOICES
       : protocol === "gemini-tts"
         ? GEMINI_TTS_VOICES
-        : [];
+        : protocol === "elevenlabs-tts"
+          ? ELEVENLABS_SPEECH_VOICES
+          : [];
   return source.map((v) => ({
     id: v.id,
     label: v.label,
@@ -208,7 +269,7 @@ export function getSpeechVoicesForProtocol(
 }
 
 export function validateCustomProviders(
-  customProviders?: readonly CustomProviderConfig[],
+  customProviders?: readonly (Pick<CustomProviderConfig, "id"> & Partial<CustomProviderConfig>)[],
 ): void {
   if (!customProviders || customProviders.length === 0) return;
   const seen = new Set<string>();
@@ -274,9 +335,13 @@ function matchConfiguredModelOption(
         ? provider.imageProtocol
         : capability === "speech"
           ? provider.speechProtocol
-          : capability === "sfx" || capability === "music"
-            ? "procedural-wav"
-            : undefined;
+          : capability === "sfx"
+            ? provider.sfxProtocol
+            : capability === "music"
+              ? provider.musicProtocol
+              : capability === "model3d"
+                ? provider.model3dProtocol
+                : undefined;
     if (protocol) {
       return {
         providerId: provider.id,
@@ -360,6 +425,9 @@ export function resolveMediaCapabilitiesStatus(params: {
 
     const imageModels = uniqueModels(def.imageModels, override?.imageModels);
     const speechModels = uniqueModels(def.speechModels, override?.speechModels);
+    const sfxModels = uniqueModels(def.sfxModels, override?.sfxModels);
+    const musicModels = uniqueModels(def.musicModels, override?.musicModels);
+    const model3dModels = uniqueModels(def.model3dModels, override?.model3dModels);
     const defaultSpeechVoice = override?.defaultSpeechVoice?.trim() || def.defaultSpeechVoice;
 
     const entry: ProviderCatalogEntry = {
@@ -377,9 +445,15 @@ export function resolveMediaCapabilitiesStatus(params: {
       ...(def.llmProtocol ? { llmProtocol: def.llmProtocol } : {}),
       ...(def.imageProtocol ? { imageProtocol: def.imageProtocol } : {}),
       ...(def.speechProtocol ? { speechProtocol: def.speechProtocol } : {}),
+      ...(def.sfxProtocol ? { sfxProtocol: def.sfxProtocol } : {}),
+      ...(def.musicProtocol ? { musicProtocol: def.musicProtocol } : {}),
+      ...(def.model3dProtocol ? { model3dProtocol: def.model3dProtocol } : {}),
       llmModels: [...def.llmModels],
       imageModels,
       speechModels,
+      sfxModels,
+      musicModels,
+      model3dModels,
       ...(defaultSpeechVoice ? { defaultSpeechVoice } : {}),
       ...(statusHint ? { statusHint } : {}),
     };
@@ -418,25 +492,39 @@ export function resolveMediaCapabilitiesStatus(params: {
           });
         }
       }
-      if (def.id === "pressmake-procedural") {
-        for (const modelId of def.sfxModels ?? []) {
+      if (entry.capabilities.includes("sfx") && entry.sfxProtocol) {
+        for (const modelId of entry.sfxModels) {
           availableSfx.push({
             providerId: entry.id,
             providerName: entry.displayName,
             modelId,
             displayName: formatBuiltinModelDisplayName(modelId),
             capability: "sfx",
-            protocol: "procedural-wav",
+            protocol: entry.sfxProtocol,
           });
         }
-        for (const modelId of def.musicModels ?? []) {
+      }
+      if (entry.capabilities.includes("music") && entry.musicProtocol) {
+        for (const modelId of entry.musicModels) {
           availableMusic.push({
             providerId: entry.id,
             providerName: entry.displayName,
             modelId,
             displayName: formatBuiltinModelDisplayName(modelId),
             capability: "music",
-            protocol: "procedural-wav",
+            protocol: entry.musicProtocol,
+          });
+        }
+      }
+      if (entry.capabilities.includes("model3d") && entry.model3dProtocol) {
+        for (const modelId of entry.model3dModels) {
+          availableModel3d.push({
+            providerId: entry.id,
+            providerName: entry.displayName,
+            modelId,
+            displayName: formatBuiltinModelDisplayName(modelId),
+            capability: "model3d",
+            protocol: entry.model3dProtocol,
           });
         }
       }
@@ -459,6 +547,15 @@ export function resolveMediaCapabilitiesStatus(params: {
     const speechProtocol: SpeechAdapterProtocol | undefined = custom.capabilities.includes("speech")
       ? (custom.speechProtocol ?? "openai-speech")
       : custom.speechProtocol;
+    const sfxProtocol: SfxAdapterProtocol | undefined = custom.capabilities.includes("sfx")
+      ? (custom.sfxProtocol ?? "elevenlabs-sfx")
+      : custom.sfxProtocol;
+    const musicProtocol: MusicAdapterProtocol | undefined = custom.capabilities.includes("music")
+      ? (custom.musicProtocol ?? "elevenlabs-music")
+      : custom.musicProtocol;
+    const model3dProtocol: Model3dAdapterProtocol | undefined = custom.capabilities.includes("model3d")
+      ? (custom.model3dProtocol ?? "tripo-3d")
+      : custom.model3dProtocol;
 
     const llmModels = uniqueModels(custom.llmModels);
     const rawImageModels = uniqueModels(custom.imageModels);
@@ -475,15 +572,40 @@ export function resolveMediaCapabilitiesStatus(params: {
       custom.capabilities.includes("speech") && rawSpeechModels.length === 0
         ? speechProtocol === "gemini-tts"
           ? ["gemini-3.1-flash-tts-preview"]
-          : ["tts-1"]
+          : speechProtocol === "elevenlabs-tts"
+            ? ["eleven_flash_v2_5"]
+            : ["tts-1"]
         : rawSpeechModels;
+    const rawSfxModels = uniqueModels(custom.sfxModels);
+    const sfxModels =
+      custom.capabilities.includes("sfx") && rawSfxModels.length === 0
+        ? sfxProtocol === "procedural-wav"
+          ? ["procedural-sfx"]
+          : ["eleven_text_to_sound_v3"]
+        : rawSfxModels;
+    const rawMusicModels = uniqueModels(custom.musicModels);
+    const musicModels =
+      custom.capabilities.includes("music") && rawMusicModels.length === 0
+        ? musicProtocol === "procedural-wav"
+          ? ["procedural-bgm"]
+          : ["music_v2_5"]
+        : rawMusicModels;
+    const rawModel3dModels = uniqueModels(custom.model3dModels);
+    const model3dModels =
+      custom.capabilities.includes("model3d") && rawModel3dModels.length === 0
+        ? model3dProtocol === "meshy-3d"
+          ? ["meshy-6"]
+          : ["v3.0-20250812"]
+        : rawModel3dModels;
     const defaultSpeechVoice =
       custom.defaultSpeechVoice?.trim() ||
       (speechProtocol === "gemini-tts"
         ? "Sadaltager"
-        : speechProtocol === "openai-speech"
-          ? "coral"
-          : undefined);
+        : speechProtocol === "elevenlabs-tts"
+          ? "JBFqnCBsd6RMkjVDRZzb"
+          : speechProtocol === "openai-speech"
+            ? "coral"
+            : undefined);
 
     const statusHint = !connected
       ? "填写 API Key 或使用本地地址连接"
@@ -508,9 +630,15 @@ export function resolveMediaCapabilitiesStatus(params: {
       ...(custom.capabilities.includes("llm") ? { llmProtocol: custom.llmProtocol } : {}),
       ...(imageProtocol ? { imageProtocol } : {}),
       ...(speechProtocol ? { speechProtocol } : {}),
+      ...(sfxProtocol ? { sfxProtocol } : {}),
+      ...(musicProtocol ? { musicProtocol } : {}),
+      ...(model3dProtocol ? { model3dProtocol } : {}),
       llmModels,
       imageModels,
       speechModels,
+      sfxModels,
+      musicModels,
+      model3dModels,
       ...(defaultSpeechVoice ? { defaultSpeechVoice } : {}),
       statusHint,
     };
@@ -542,6 +670,42 @@ export function resolveMediaCapabilitiesStatus(params: {
             protocol: speechProtocol,
             voices,
             supportsFreeformVoice: true,
+          });
+        }
+      }
+      if (entry.capabilities.includes("sfx") && sfxProtocol) {
+        for (const modelId of sfxModels) {
+          availableSfx.push({
+            providerId: entry.id,
+            providerName: entry.displayName,
+            modelId,
+            displayName: modelId,
+            capability: "sfx",
+            protocol: sfxProtocol,
+          });
+        }
+      }
+      if (entry.capabilities.includes("music") && musicProtocol) {
+        for (const modelId of musicModels) {
+          availableMusic.push({
+            providerId: entry.id,
+            providerName: entry.displayName,
+            modelId,
+            displayName: modelId,
+            capability: "music",
+            protocol: musicProtocol,
+          });
+        }
+      }
+      if (entry.capabilities.includes("model3d") && model3dProtocol) {
+        for (const modelId of model3dModels) {
+          availableModel3d.push({
+            providerId: entry.id,
+            providerName: entry.displayName,
+            modelId,
+            displayName: modelId,
+            capability: "model3d",
+            protocol: model3dProtocol,
           });
         }
       }

@@ -2131,8 +2131,10 @@ async function bootstrapDesktopApp(): Promise<void> {
   const godotService = new DesktopGodotService(
     path.join(app.getPath("userData"), "engine-settings.json"),
   );
+  const userLibraryDir = path.join(app.getPath("userData"), "library");
   const aiRuntime = new DesktopAiRuntime(secretStore, {
     libraryRoots: [
+      userLibraryDir,
       path.join(paths.enginesOptions.phaser!.templatesDir!, "sunlit-cove", "assets"),
       path.join(paths.enginesOptions.three!.templatesDir!, "skyward-drift", "assets"),
       path.join(paths.enginesOptions.godot!.templatesDir!, "lantern-hopper", "assets"),
@@ -2199,6 +2201,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     engineOptions: paths.engineOptions,
     enginesOptions: effectiveEnginesOptions,
     playtest,
+    libraryRoots: aiRuntime.getLibraryRoots(),
     aiRuntime,
   });
   aiRuntime.setCandidatePlaytestProvider((req) =>

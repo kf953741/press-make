@@ -10,6 +10,7 @@ import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
+  MAX_MEDIA_FILE_BYTES,
   ExternalCliSnapshotSchema,
   PiSessionSnapshotSchema,
   TtsGenerationResultSchema,
@@ -64,6 +65,8 @@ import {
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   checkPixelArtInWorkspace,
+  classifyLibraryAssetKind,
+  convertBlendToGlb,
   copyTrackedWorkspace,
   createRestrictedWorkspaceOps,
   createVisibleChatTurn,
@@ -91,6 +94,10 @@ import {
   resolveWorkspacePath,
   saveProjectCustomSkill,
   synthesizeProceduralWavBuffer,
+  useAssetFromLibrary,
+  upsertCreditsMarkdown,
+  type ConvertBlendToGlbResult,
+  type UseAssetFromLibraryResult,
   withExclusiveWorkspaceLock,
   type AssetGenerationInput,
   type CasPruneResult,
@@ -129,6 +136,8 @@ import {
   CancelActiveTurnRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
+  ConvertBlendToGlbRequestSchema,
+  UseAssetFromLibraryRequestSchema,
   CreateProjectRequestSchema,
   DeleteProjectSkillRequestSchema,
   DeleteProviderSecretRequestSchema,
@@ -173,6 +182,8 @@ import {
   type CancelActiveTurnRequest,
   type CheckWorkspacePixelArtRequest,
   type CompactChatSessionRequest,
+  type ConvertBlendToGlbRequest,
+  type UseAssetFromLibraryRequest,
   type CompactChatSessionResult,
   type CreateProjectRequest,
   type DeleteProjectSkillRequest,
@@ -363,6 +374,10 @@ export interface StudioTtsAssetResult extends TtsAssetPreview {
   turnResult?: TurnExecutionResult;
 }
 
+export interface StudioAssetWriteResult<T> extends TurnExecutionResult {
+  assetResult?: T;
+}
+
 export interface StudioImageProcessResult extends TurnExecutionResult {
   processResult?: Record<string, unknown>;
 }
@@ -426,6 +441,7 @@ export interface StudioHostOptions {
   enginesOptions?: StudioEnginesOptions;
   driveHelperPath?: string;
   secretStore?: SecretStore;
+  libraryRoots?: readonly string[];
 }
 
 type OpenProjectSession = OpenedStudioProject & {
@@ -505,7 +521,7 @@ const AUDIO_EXTS = new Set([".wav", ".ogg", ".mp3"]);
 const MODEL3D_EXTS = new Set([".glb", ".gltf", ".blend", ".obj", ".fbx"]);
 const MAX_AUDIO_PREVIEW_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
-const MAX_GLB_PREVIEW_BYTES = 6 * 1024 * 1024;
+const MAX_GLB_PREVIEW_BYTES = MAX_MEDIA_FILE_BYTES;
 const MAX_SOURCE_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 
 function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
@@ -588,6 +604,7 @@ function hasMp3Header(bytes: Buffer): boolean {
 }
 
 interface PendingProjectWrite {
+  writesProject?: boolean;
   ctx: OpenProjectSession;
   turnToken: string | undefined;
   abortController: AbortController;
@@ -658,6 +675,7 @@ export class StudioHost {
   private readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];
   private readonly ttsProviderFactory?: StudioHostOptions["ttsProviderFactory"];
   private readonly secretStore: SecretStore;
+  private readonly libraryRoots: readonly string[];
   private readonly driveHelperPath?: string;
   private readonly engineOptions?: Phaser2DEngineOptions;
   private enginesOptions?: StudioEnginesOptions;
@@ -721,6 +739,7 @@ export class StudioHost {
     if (options.mediaProviderFactory) this.mediaProviderFactory = options.mediaProviderFactory;
     if (options.ttsProviderFactory) this.ttsProviderFactory = options.ttsProviderFactory;
     this.secretStore = options.secretStore ?? new InMemorySecretStore();
+    this.libraryRoots = [...(options.libraryRoots ?? [])];
     if (options.engineOptions) this.engineOptions = options.engineOptions;
     if (options.enginesOptions) this.enginesOptions = options.enginesOptions;
     if (options.driveHelperPath) this.driveHelperPath = options.driveHelperPath;
@@ -1140,7 +1159,7 @@ export class StudioHost {
       this.assertNotClosing(ctx);
       return run(abortController);
     }).finally(() => this.pendingWrites.delete(write));
-    const write: PendingProjectWrite = { ctx, turnToken, abortController, settledPromise };
+    const write: PendingProjectWrite = { ctx, turnToken, abortController, settledPromise, writesProject: true };
     this.pendingWrites.add(write);
     return settledPromise;
   }
@@ -3462,8 +3481,8 @@ export class StudioHost {
       throw new Error(`Project needs repair before processing image: ${ctx.repairReason ?? "unknown"}`);
     }
     const safeInput = assertSafeRelativePosixPath(req.inputPath);
-    if (!safeInput.toLowerCase().endsWith(".png")) {
-      throw new Error(`Image workshop inputPath must end with .png (got "${safeInput}")`);
+    if (!/\.(?:png|jpe?g|webp)$/i.test(safeInput)) {
+      throw new Error(`Image workshop inputPath must end with .png, .jpg, .jpeg, or .webp (got "${safeInput}")`);
     }
     if (safeInput.startsWith(".pressmake/") || safeInput === ".pressmake" || safeInput.startsWith("node_modules/")) {
       throw new Error(`Image workshop inputPath targets a protected directory: "${safeInput}"`);
@@ -3473,11 +3492,18 @@ export class StudioHost {
       throw new Error(`Image workshop outputPath must end with .png (got "${safeOutput}")`);
     }
     const safeOutputDir = req.outputDir !== undefined ? assertTrackedSourcePath(req.outputDir) : undefined;
+    const safeAtlasPath = req.atlasPath !== undefined ? assertTrackedSourcePath(req.atlasPath) : undefined;
+    if (safeAtlasPath !== undefined && !safeAtlasPath.toLowerCase().endsWith(".json")) {
+      throw new Error(`Image workshop atlasPath must end with .json (got "${safeAtlasPath}")`);
+    }
     if (req.op === "grid_split") {
       const dir = safeOutputDir ?? path.posix.dirname(safeInput);
       if (dir !== ".") assertTrackedSourcePath(dir);
     } else if (safeOutput === undefined) {
-      assertTrackedSourcePath(safeInput);
+      const effectiveOut = safeInput.toLowerCase().endsWith(".png")
+        ? safeInput
+        : safeInput.replace(/\.(?:jpe?g|webp)$/i, ".png");
+      assertTrackedSourcePath(effectiveOut);
     }
 
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
@@ -3537,6 +3563,8 @@ export class StudioHost {
             ...(req.cols !== undefined ? { cols: req.cols } : {}),
             ...(req.rows !== undefined ? { rows: req.rows } : {}),
             ...(req.skipEmpty !== undefined ? { skipEmpty: req.skipEmpty } : {}),
+            ...(req.emitAtlasJson !== undefined ? { emitAtlasJson: req.emitAtlasJson } : {}),
+            ...(safeAtlasPath !== undefined ? { atlasPath: safeAtlasPath } : {}),
             ...(req.targetWidth !== undefined ? { targetWidth: req.targetWidth } : {}),
             ...(req.targetHeight !== undefined ? { targetHeight: req.targetHeight } : {}),
             ...(req.mergeDistance !== undefined ? { mergeDistance: req.mergeDistance } : {}),
@@ -3780,6 +3808,112 @@ export class StudioHost {
         turnResult,
         ...(turnResult.errorMessage ? { errorMessage: turnResult.errorMessage } : {}),
       };
+    });
+  }
+
+  async convertBlendToGlb(rawReq: ConvertBlendToGlbRequest): Promise<StudioAssetWriteResult<ConvertBlendToGlbResult>> {
+    const req = ConvertBlendToGlbRequestSchema.parse(rawReq);
+    const inputRelPath = assertTrackedSourcePath(req.inputRelPath);
+    const outputRelPath = assertTrackedSourcePath(req.outputRelPath);
+    if (!/\.blend$/i.test(inputRelPath) || !/\.glb$/i.test(outputRelPath)) {
+      throw new Error("Blender conversion requires a tracked .blend input and .glb output");
+    }
+    return this.runVerifiedAssetWrite(req, `Convert ${inputRelPath} to ${outputRelPath}`, async (workspaceDir, signal) => {
+      const result = await convertBlendToGlb({
+        workspaceDir, inputRelPath, outputRelPath, signal,
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
+      if (result.inspection.fileBytes > MAX_MEDIA_FILE_BYTES) {
+        throw new Error(`Converted GLB exceeds the ${MAX_MEDIA_FILE_BYTES}-byte workspace media limit`);
+      }
+      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      let credits: string | null = null;
+      try {
+        credits = (await ops.readBytes("CREDITS.md", { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal })).toString("utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      const updated = upsertCreditsMarkdown(credits, {
+        targetPath: outputRelPath, sourceId: `blend:${inputRelPath}`,
+        attribution: { license: "See the source .blend file" },
+      });
+      if (updated !== credits) await ops.writeBytes("CREDITS.md", Buffer.from(updated, "utf8"), { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
+      return result;
+    });
+  }
+
+  async useAssetFromLibrary(rawReq: UseAssetFromLibraryRequest): Promise<StudioAssetWriteResult<UseAssetFromLibraryResult>> {
+    const req = UseAssetFromLibraryRequestSchema.parse(rawReq);
+    const targetPath = assertTrackedSourcePath(req.targetPath);
+    const sourcePath = req.assetId.slice(req.assetId.indexOf(":") + 1);
+    const kind = classifyLibraryAssetKind(sourcePath);
+    if (!kind || path.posix.extname(sourcePath).toLowerCase() !== path.posix.extname(targetPath).toLowerCase()) {
+      throw new Error("Library adoption requires a media destination with the source file extension");
+    }
+    return this.runVerifiedAssetWrite(req, `Adopt library asset at ${targetPath}`, (workspaceDir, signal) =>
+      useAssetFromLibrary(createRestrictedWorkspaceOps(workspaceDir), {
+        assetId: req.assetId, targetPath, libraryRoots: this.libraryRoots,
+        writeCredits: true, defaultAttribution: { license: "Unspecified" },
+      }, signal));
+  }
+
+  private async runVerifiedAssetWrite<T>(
+    req: Pick<ConvertBlendToGlbRequest, "projectId" | "projectSessionId" | "expectedRevision" | "expectedCasVersion" | "turnToken">,
+    summary: string,
+    stage: (workspaceDir: string, signal: AbortSignal) => Promise<T>,
+  ): Promise<StudioAssetWriteResult<T>> {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) throw new Error(`Project needs repair before editing assets: ${ctx.repairReason ?? "unknown"}`);
+    if (this.activeTurnCtx || [...this.pendingWrites].some((write) => write.writesProject)) {
+      throw new Error("Another project write is already in progress");
+    }
+    return this.trackProjectWrite(ctx, req.turnToken, async (abortController) => {
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      const latest = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latest || !sync) throw new Error("Project missing from ledger");
+      if ((sync.previewRev ?? 0) !== req.expectedRevision || sync.casVersion !== req.expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Stale revision/CAS before asset edit (expected rev=${req.expectedRevision}/cas=${req.expectedCasVersion}, current rev=${sync.previewRev ?? 0}/cas=${sync.casVersion})`,
+        );
+      }
+      const snapshot = (sync.previewRev === null ? null : ctx.ledger.getSessionSnapshot(req.projectId, sync.previewRev))
+        ?? makeInitialEmptySessionSnapshot();
+      let assetResult: T | undefined;
+      const sessionOverride: CodingSession = {
+        adapterKind: snapshot.adapterKind,
+        async run(runReq) {
+          const signal = abortController.signal;
+          signal.throwIfAborted();
+          assetResult = await stage(runReq.workspaceDir, signal);
+          return {
+            attemptId: runReq.attemptId, disposition: "settled", settled: true, cancelled: false,
+            finalText: summary, inputTokens: 0, outputTokens: 0, costUsd: 0,
+            provider: snapshot.provider, modelId: snapshot.modelId, snapshot,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() { return snapshot; },
+        async restore() {},
+      };
+      const command = {
+        commandId: `studio-asset-${randomUUID()}`,
+        projectId: req.projectId,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch: latest.pointers.workerEpoch,
+        prompt: summary,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      };
+      const kind = req.expectedRevision === 0 ? "create" : "edit";
+      const result = await this.runOrchestratedTurn({
+        ctx, kind, turnToken: req.turnToken, abortController, sessionOverride, maxAiRepairRounds: 0,
+        command: kind === "create" ? { ...command, kind, expectedRevision: 0 }
+          : { ...command, kind, expectedRevision: req.expectedRevision },
+      });
+      return { ...result, ...(result.committed && assetResult !== undefined ? { assetResult } : {}) };
     });
   }
 

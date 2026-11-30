@@ -126,7 +126,7 @@ const UNSUPPORTED_DIR_FSYNC_CODES = new Set([
   "ENOSYS",
 ]);
 
-async function syncDir(dirPath: string): Promise<void> {
+export async function syncDir(dirPath: string): Promise<void> {
   // Windows NTFS FlushFileBuffers does not support read-only directory handles opened via libuv.
   // On win32, individual file fsync + atomic same-volume rename + startup reference verification
   // provide process-crash safety; on POSIX (macOS/Linux) NEVER swallow EPERM/EACCES/EIO!

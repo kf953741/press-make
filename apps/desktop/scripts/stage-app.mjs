@@ -157,8 +157,8 @@ await cp(subPkgDir, path.join(workerStageDir, "node_modules", subPkgName), {
 
 // 2. Copy static Quiet Workbench renderer (`apps/workbench/dist`)
 const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
-if (!existsSync(path.join(workbenchDistDir, "index.html"))) {
-  throw new Error(`Missing built Quiet Workbench renderer at ${workbenchDistDir}; run pnpm build first`);
+if (!existsSync(path.join(workbenchDistDir, "index.html")) || !existsSync(path.join(workbenchDistDir, "glb-webgl.js"))) {
+  throw new Error(`Missing built Quiet Workbench renderer (index.html / glb-webgl.js) at ${workbenchDistDir}; run pnpm build first`);
 }
 await cp(workbenchDistDir, path.join(stageDir, "renderer"), {
   recursive: true,

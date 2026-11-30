@@ -156,6 +156,8 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
 it.each([
   { method: "submitManualFileEdit", payload: {} },
   { method: "processWorkspaceImage", payload: {} },
+  { method: "convertBlendToGlb", payload: {} },
+  { method: "useAssetFromLibrary", payload: {} },
   { method: "synthesizeProceduralAudio", payload: { adoptIntoProject: true } },
   { method: "generateProcedural3DProp", payload: { adoptIntoProject: true } },
 ] as const)("cancels a timed-out $method using its own turn token", async ({ method, payload }) => {

@@ -1,5 +1,6 @@
 import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
+  ELEVENLABS_SPEECH_VOICES,
   GEMINI_TTS_VOICES,
   OPENAI_SPEECH_VOICES,
   type AiSettings,
@@ -16,8 +17,11 @@ import {
   type MediaCapabilitiesStatus,
   type MediaDefaults,
   type MediaModelRef,
+  type Model3dAdapterProtocol,
+  type MusicAdapterProtocol,
   type ProviderCapability,
   type ProviderCatalogEntry,
+  type SfxAdapterProtocol,
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
 import type { ByokPresetDefinition } from "./types.js";
@@ -107,6 +111,9 @@ export const BUILTIN_PROVIDER_IDS: readonly string[] = [
   "anthropic",
   "deepseek",
   "openrouter",
+  "elevenlabs",
+  "tripo",
+  "meshy",
   "custom-openai",
   "codex-cli",
   "claude-code",
@@ -176,9 +183,15 @@ export interface CustomProviderFormDraft {
   llmProtocol?: ByokApiProtocol;
   imageProtocol?: ImageAdapterProtocol;
   speechProtocol?: SpeechAdapterProtocol;
+  sfxProtocol?: SfxAdapterProtocol;
+  musicProtocol?: MusicAdapterProtocol;
+  model3dProtocol?: Model3dAdapterProtocol;
   llmModelsRaw?: string;
   imageModelsRaw?: string;
   speechModelsRaw?: string;
+  sfxModelsRaw?: string;
+  musicModelsRaw?: string;
+  model3dModelsRaw?: string;
   defaultSpeechVoice?: string;
 }
 
@@ -220,6 +233,9 @@ export function validateCustomProviderDraft(
   const llmModels = parseModelIdList(draft.llmModelsRaw ?? "");
   const imageModels = parseModelIdList(draft.imageModelsRaw ?? "");
   const speechModels = parseModelIdList(draft.speechModelsRaw ?? "");
+  const sfxModels = parseModelIdList(draft.sfxModelsRaw ?? "");
+  const musicModels = parseModelIdList(draft.musicModelsRaw ?? "");
+  const model3dModels = parseModelIdList(draft.model3dModelsRaw ?? "");
   const defaultSpeechVoice = draft.defaultSpeechVoice?.trim().slice(0, 64) || undefined;
   const description = draft.description?.trim().slice(0, 200) || undefined;
 
@@ -237,9 +253,21 @@ export function validateCustomProviderDraft(
     ...(capabilities.includes("speech")
       ? { speechProtocol: draft.speechProtocol ?? "openai-speech" }
       : {}),
+    ...(capabilities.includes("sfx") && draft.sfxProtocol
+      ? { sfxProtocol: draft.sfxProtocol }
+      : {}),
+    ...(capabilities.includes("music") && draft.musicProtocol
+      ? { musicProtocol: draft.musicProtocol }
+      : {}),
+    ...(capabilities.includes("model3d") && draft.model3dProtocol
+      ? { model3dProtocol: draft.model3dProtocol }
+      : {}),
     llmModels: capabilities.includes("llm") ? llmModels : [],
     imageModels: capabilities.includes("image") ? imageModels : [],
     speechModels: capabilities.includes("speech") ? speechModels : [],
+    sfxModels: capabilities.includes("sfx") ? sfxModels : [],
+    musicModels: capabilities.includes("music") ? musicModels : [],
+    model3dModels: capabilities.includes("model3d") ? model3dModels : [],
     ...(capabilities.includes("speech") && defaultSpeechVoice ? { defaultSpeechVoice } : {}),
   };
   return { ok: true, config };
@@ -397,6 +425,8 @@ export function resolveSpeechVoiceOptions(model: CapabilityModelOption | null): 
   if (voices.length === 0) {
     if (model.protocol === "gemini-tts") {
       voices = GEMINI_TTS_VOICES;
+    } else if (model.protocol === "elevenlabs-tts") {
+      voices = ELEVENLABS_SPEECH_VOICES;
     } else if (model.protocol === "openai-speech" && model.providerId === "openai") {
       voices = OPENAI_SPEECH_VOICES;
     }
@@ -472,9 +502,15 @@ interface BuiltinFallbackProviderSpec {
   llmProtocol?: ByokApiProtocol;
   imageProtocol?: ImageAdapterProtocol;
   speechProtocol?: SpeechAdapterProtocol;
+  sfxProtocol?: SfxAdapterProtocol;
+  musicProtocol?: MusicAdapterProtocol;
+  model3dProtocol?: Model3dAdapterProtocol;
   llmModels: string[];
   imageModels: string[];
   speechModels: string[];
+  sfxModels?: string[];
+  musicModels?: string[];
+  model3dModels?: string[];
   defaultSpeechVoice?: string;
 }
 
@@ -552,6 +588,52 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     speechModels: [],
   },
   {
+    id: "elevenlabs",
+    displayName: "ElevenLabs",
+    description: "高保真游戏配音（TTS）、AI 音效（SFX v3）与背景音乐（BGM）",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["speech", "sfx", "music"],
+    baseUrl: "https://api.elevenlabs.io/v1",
+    speechProtocol: "elevenlabs-tts",
+    sfxProtocol: "elevenlabs-sfx",
+    musicProtocol: "elevenlabs-music",
+    llmModels: [],
+    imageModels: [],
+    speechModels: ["eleven_flash_v2_5", "eleven_v4"],
+    sfxModels: ["eleven_text_to_sound_v3", "eleven_text_to_sound_v2"],
+    musicModels: ["music_v2_5", "music_v1"],
+    defaultSpeechVoice: "JBFqnCBsd6RMkjVDRZzb",
+  },
+  {
+    id: "tripo",
+    displayName: "Tripo 3D",
+    description: "文本/图片生成游戏就绪 PBR glTF (.glb) 3D 资产",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["model3d"],
+    baseUrl: "https://openapi.tripo3d.ai/v3",
+    model3dProtocol: "tripo-3d",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    model3dModels: ["v3.0-20250812", "v3.1-20260211", "P2-20260801"],
+  },
+  {
+    id: "meshy",
+    displayName: "Meshy 3D",
+    description: "文本/图片转 3D 网格与 PBR 贴图（.glb）",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["model3d"],
+    baseUrl: "https://api.meshy.ai/openapi/v1",
+    model3dProtocol: "meshy-3d",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    model3dModels: ["meshy-6", "meshy-7", "meshy-t2.5"],
+  },
+  {
     id: "codex-cli",
     displayName: "Codex CLI",
     description: "复用本机已登录的 Codex CLI，免 API Key",
@@ -599,6 +681,7 @@ export function buildFallbackMediaCapabilities(
   const availableSpeech: CapabilityModelOption[] = [];
   const availableSfx: CapabilityModelOption[] = [];
   const availableMusic: CapabilityModelOption[] = [];
+  const availableModel3d: CapabilityModelOption[] = [];
 
   for (const def of FALLBACK_BUILTIN_PROVIDERS) {
     const override = settings.providers?.[def.id];
@@ -638,6 +721,12 @@ export function buildFallbackMediaCapabilities(
       override?.imageModels && override.imageModels.length > 0 ? override.imageModels : def.imageModels;
     const speechModels =
       override?.speechModels && override.speechModels.length > 0 ? override.speechModels : def.speechModels;
+    const sfxModels =
+      override?.sfxModels && override.sfxModels.length > 0 ? override.sfxModels : (def.sfxModels ?? []);
+    const musicModels =
+      override?.musicModels && override.musicModels.length > 0 ? override.musicModels : (def.musicModels ?? []);
+    const model3dModels =
+      override?.model3dModels && override.model3dModels.length > 0 ? override.model3dModels : (def.model3dModels ?? []);
     const baseUrl = override?.baseUrl?.trim() || def.baseUrl;
     const defaultSpeechVoice = override?.defaultSpeechVoice?.trim() || def.defaultSpeechVoice;
 
@@ -656,9 +745,15 @@ export function buildFallbackMediaCapabilities(
       ...(def.llmProtocol ? { llmProtocol: def.llmProtocol } : {}),
       ...(def.imageProtocol ? { imageProtocol: def.imageProtocol } : {}),
       ...(def.speechProtocol ? { speechProtocol: def.speechProtocol } : {}),
+      ...(def.sfxProtocol ? { sfxProtocol: def.sfxProtocol } : {}),
+      ...(def.musicProtocol ? { musicProtocol: def.musicProtocol } : {}),
+      ...(def.model3dProtocol ? { model3dProtocol: def.model3dProtocol } : {}),
       llmModels: [...def.llmModels],
       imageModels: [...imageModels],
       speechModels: [...speechModels],
+      sfxModels: [...sfxModels],
+      musicModels: [...musicModels],
+      model3dModels: [...model3dModels],
       ...(defaultSpeechVoice ? { defaultSpeechVoice } : {}),
       ...(statusHint ? { statusHint } : {}),
     });
@@ -680,7 +775,9 @@ export function buildFallbackMediaCapabilities(
       const voices =
         def.speechProtocol === "gemini-tts"
           ? [...GEMINI_TTS_VOICES]
-          : [...OPENAI_SPEECH_VOICES];
+          : def.speechProtocol === "elevenlabs-tts"
+            ? [...ELEVENLABS_SPEECH_VOICES]
+            : [...OPENAI_SPEECH_VOICES];
       for (const modelId of speechModels) {
         availableSpeech.push({
           providerId: def.id,
@@ -690,7 +787,43 @@ export function buildFallbackMediaCapabilities(
           capability: "speech",
           protocol: def.speechProtocol,
           voices,
-          supportsFreeformVoice: def.speechProtocol === "openai-speech",
+          supportsFreeformVoice: def.speechProtocol === "openai-speech" || def.speechProtocol === "elevenlabs-tts",
+        });
+      }
+    }
+    if (connected && enabled && def.sfxProtocol) {
+      for (const modelId of sfxModels) {
+        availableSfx.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "sfx",
+          protocol: def.sfxProtocol,
+        });
+      }
+    }
+    if (connected && enabled && def.musicProtocol) {
+      for (const modelId of musicModels) {
+        availableMusic.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "music",
+          protocol: def.musicProtocol,
+        });
+      }
+    }
+    if (connected && enabled && def.model3dProtocol) {
+      for (const modelId of model3dModels) {
+        availableModel3d.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "model3d",
+          protocol: def.model3dProtocol,
         });
       }
     }
@@ -734,9 +867,15 @@ export function buildFallbackMediaCapabilities(
       llmProtocol: custom.llmProtocol,
       ...(custom.imageProtocol ? { imageProtocol: custom.imageProtocol } : {}),
       ...(custom.speechProtocol ? { speechProtocol: custom.speechProtocol } : {}),
+      ...(custom.sfxProtocol ? { sfxProtocol: custom.sfxProtocol } : {}),
+      ...(custom.musicProtocol ? { musicProtocol: custom.musicProtocol } : {}),
+      ...(custom.model3dProtocol ? { model3dProtocol: custom.model3dProtocol } : {}),
       llmModels: [...(custom.llmModels ?? [])],
       imageModels: [...(custom.imageModels ?? [])],
       speechModels: [...(custom.speechModels ?? [])],
+      sfxModels: [...(custom.sfxModels ?? [])],
+      musicModels: [...(custom.musicModels ?? [])],
+      model3dModels: [...(custom.model3dModels ?? [])],
       ...(custom.defaultSpeechVoice ? { defaultSpeechVoice: custom.defaultSpeechVoice } : {}),
       statusHint: hasSecret ? "已存 Key" : keylessLoopback ? "本机免 Key" : "未配置 Key",
     });
@@ -798,13 +937,14 @@ export function buildFallbackMediaCapabilities(
   const resolvedSpeech = pickDefault(availableSpeech, defaults.speech);
   const resolvedSfx = pickDefault(availableSfx, defaults.sfx);
   const resolvedMusic = pickDefault(availableMusic, defaults.music);
+  const resolvedModel3d = pickDefault(availableModel3d, defaults.model3d);
 
   return {
     providers,
     availableModels: {
       image: availableImage,
       video: [],
-      model3d: [],
+      model3d: availableModel3d,
       speech: availableSpeech,
       sfx: availableSfx,
       music: availableMusic,
@@ -812,7 +952,7 @@ export function buildFallbackMediaCapabilities(
     resolvedDefaults: {
       image: resolvedImage,
       video: null,
-      model3d: null,
+      model3d: resolvedModel3d,
       speech: resolvedSpeech,
       sfx: resolvedSfx,
       music: resolvedMusic,
@@ -823,7 +963,7 @@ export function buildFallbackMediaCapabilities(
     sfxAvailable: availableSfx.length > 0,
     musicAvailable: availableMusic.length > 0,
     videoAvailable: false,
-    model3dAvailable: false,
+    model3dAvailable: availableModel3d.length > 0,
   };
 }
 

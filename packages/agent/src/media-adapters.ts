@@ -7,6 +7,7 @@ import {
 } from "@pressmake/protocol";
 import { generateImageWithCodex } from "./codex/codex-image-provider.js";
 import { sniffImageMediaType } from "./codex/images.js";
+import { generateTtsWithElevenLabs } from "./elevenlabs-audio.js";
 import {
   DEFAULT_GEMINI_IMAGE_MODEL,
   DEFAULT_GEMINI_TTS_MODEL,
@@ -1222,5 +1223,39 @@ export async function generateSpeechViaProtocol(
       }
       return generateSpeechWithGeminiCompat(req);
     }
+
+    case "elevenlabs-tts":
+      return generateTtsWithElevenLabs({
+        ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        text: req.text,
+        ...(req.voice ? { voice: req.voice } : {}),
+        ...(req.stylePrompt ? { stylePrompt: req.stylePrompt } : {}),
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
   }
 }
+
+export {
+  DEFAULT_ELEVENLABS_BASE_URL,
+  DEFAULT_ELEVENLABS_MUSIC_MODEL,
+  DEFAULT_ELEVENLABS_SFX_MODEL,
+  DEFAULT_ELEVENLABS_TTS_MODEL,
+  DEFAULT_ELEVENLABS_VOICE_ID,
+  estimateAudioBudgetSummary,
+  generateMusicViaProtocol,
+  generateMusicWithElevenLabs,
+  generateSfxViaProtocol,
+  generateSfxWithElevenLabs,
+  generateTtsWithElevenLabs,
+  type AudioBudgetSummary,
+  type ElevenLabsMusicRequest,
+  type ElevenLabsSfxRequest,
+  type ElevenLabsTtsRequest,
+  type ProtocolMusicDispatchRequest,
+  type ProtocolSfxDispatchRequest,
+} from "./elevenlabs-audio.js";

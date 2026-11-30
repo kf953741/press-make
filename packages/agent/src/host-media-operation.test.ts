@@ -1,0 +1,69 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
+import { buildCodexDynamicToolSpecs, executeUnifiedHostTool, type UnifiedHostToolCallbacks } from "./host-tools.js";
+
+it("propagates stable operation IDs for all paid media tools and resumes by ID into the candidate", async () => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-media-tools-"));
+  try {
+    const pending = { outcome: "pending", provider: "fixture", model: "fixture" } as const;
+    const generateSfx = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateSfx"]>>(async () => {
+      throw new Error("Request timed out at https://cdn.example.test/download?signature=private-token");
+    });
+    const generateMusic = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateMusic"]>>(async () => pending);
+    const generateModel3d = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateModel3d"]>>(async () => ({ ...pending, providerJobId: "fixture-task" }));
+    const resumeMediaOperation = vi.fn<NonNullable<UnifiedHostToolCallbacks["resumeMediaOperation"]>>(async (_kind, operationId) => ({
+      kind: "sfx", operationId,
+      result: { ...pending, outcome: "completed", bytesBase64: "YXVkaW8=", mediaType: "audio/wav", sampleRate: 22050, durationSec: 1, costUsd: 0 },
+    }));
+    const ctx = {
+      workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute" as const,
+      callbacks: { mediaOperationScope: "stable-turn", generateSfx, generateMusic, generateModel3d, resumeMediaOperation },
+    };
+    const specs = buildCodexDynamicToolSpecs(ctx);
+    expect(specs.some((spec) => spec.name === "pressmake_resume_media_operation")).toBe(true);
+    const toolCalls = [
+      { name: "pressmake_generate_sfx", outputPath: "assets/coin.wav", callback: generateSfx },
+      { name: "pressmake_generate_music", outputPath: "assets/bgm.wav", callback: generateMusic },
+      { name: "pressmake_generate_3d_model", outputPath: "assets/coin.glb", callback: generateModel3d },
+    ];
+    for (const { name, outputPath, callback } of toolCalls) {
+      const args = { prompt: "fixture", outputPath };
+      const first = await executeUnifiedHostTool(ctx, name, args);
+      const second = await executeUnifiedHostTool(ctx, name, args);
+      expect(first.details?.operationId).toMatch(/^[a-f0-9]{64}$/);
+      expect(second.details?.operationId).toBe(first.details?.operationId);
+      expect(callback.mock.calls[0]?.[0].operationId).toBe(first.details?.operationId);
+      expect(first.text).not.toContain("private-token");
+    }
+    const supplied = "creator-operation-id";
+    await executeUnifiedHostTool(ctx, "pressmake_generate_sfx", { prompt: "fixture", outputPath: "assets/coin.wav", operationId: supplied });
+    expect(generateSfx.mock.calls.at(-1)?.[0].operationId).toBe(supplied);
+    const resumed = await executeUnifiedHostTool(ctx, "pressmake_resume_media_operation", {
+      kind: "sfx", operationId: supplied, outputPath: "assets/recovered.wav",
+    });
+    expect(resumed).toMatchObject({ ok: true, details: { operationId: supplied } });
+    expect(resumeMediaOperation).toHaveBeenCalledWith("sfx", supplied, undefined);
+    expect(await readFile(path.join(workspaceDir, "assets/recovered.wav"), "utf8")).toBe("audio");
+  } finally {
+    await rm(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+it("shares the Asset Library manifest lock across Agent and Core imports", async () => {
+  const { importAssetToUserLibrary: coreImport, loadLibraryManifest } = await import("@pressmake/core");
+  const { importAssetToUserLibrary: agentImport } = await import("./media-tools.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-shared-library-"));
+  try {
+    expect(agentImport).toBe(coreImport);
+    await Promise.all(Array.from({ length: 12 }, (_, index) => {
+      const importer = index % 2 ? agentImport : coreImport;
+      return importer({ libraryDir: root, targetRelPath: `audio/sound-${index}.mp3`, bytes: Buffer.from([index + 1]) });
+    }));
+    expect((await loadLibraryManifest(root))?.entries).toHaveLength(12);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

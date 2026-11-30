@@ -46,6 +46,16 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.synthesizeProceduralAudio, req),
   generateProcedural3DProp: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.generateProcedural3DProp, req),
+  generateSfxAsset: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.generateSfxAsset, req),
+  generateMusicAsset: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.generateMusicAsset, req),
+  generateModel3dAsset: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.generateModel3dAsset, req),
+  resumeMediaOperation: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.resumeMediaOperation, req),
+  probeBlenderStatus: () => ipcRenderer.invoke(IPC_CHANNELS.probeBlenderStatus),
+  convertBlendToGlb: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.convertBlendToGlb, req),
+  searchAssetLibrary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.searchAssetLibrary, req),
+  importAssetToUserLibrary: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importAssetToUserLibrary, req),
+  useAssetFromLibrary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.useAssetFromLibrary, req),
   adoptInlineGeneratedImage: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.adoptInlineGeneratedImage, req),
   updateLockedRules: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.updateLockedRules, req),
@@ -108,6 +118,7 @@ const api = {
   getMediaCapabilities: () => ipcRenderer.invoke(IPC_CHANNELS.getMediaCapabilities),
   pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),
   pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
+  pickLocalAssetFile: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalAssetFile),
   pickExportZipPath: (defaultFileName?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.pickExportZipPath, defaultFileName),
   pickExportHtmlPath: (defaultFileName?: string) =>

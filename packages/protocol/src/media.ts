@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Model3dAdapterProtocolSchema } from "./agent.js";
 import { decodedBase64ByteLength, isValidSha256Hex } from "./codec.js";
 
 const MAX_REFERENCE_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
@@ -166,6 +167,14 @@ export const GEMINI_TTS_VOICES: readonly SpeechVoiceInfo[] = [
   { id: "Orus", label: "Orus（男声·沉稳）", gender: "male", tone: "利落清晰、系统提示" },
 ] as const;
 
+export const ELEVENLABS_SPEECH_VOICES: readonly SpeechVoiceInfo[] = [
+  { id: "JBFqnCBsd6RMkjVDRZzb", label: "George（沉稳叙事·默认）", gender: "male", tone: "温暖磁性、开场旁白" },
+  { id: "EXAVITQu4vr4xnSDxMaL", label: "Sarah（清晰女声·推荐）", gender: "female", tone: "自然流畅、角色引导" },
+  { id: "TX3LPaxmHKxFdv7VOQHJ", label: "Liam（年轻男声）", gender: "male", tone: "轻快利落、互动对话" },
+  { id: "XB0fDUnXU5powFXDhCwa", label: "Charlotte（温柔女声）", gender: "female", tone: "柔和细腻、治愈剧情" },
+  { id: "pNInz6obpgDQGcFmaJgB", label: "Adam（低沉男声）", gender: "male", tone: "厚重有力、史诗解说" },
+] as const;
+
 export const TtsSpeakerSpecSchema = z
   .object({
     label: z.string().trim().min(1).max(40),
@@ -266,3 +275,190 @@ export const PixelArtCheckReportSchema = z
   })
   .strict();
 export type PixelArtCheckReport = z.infer<typeof PixelArtCheckReportSchema>;
+
+// Shared by downloads, workspace adoption and browser preview.
+export const MAX_MEDIA_FILE_BYTES = 16 * 1024 * 1024;
+export const MediaOperationIdSchema = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/);
+export const MediaOperationKindSchema = z.enum(["sfx", "music", "model3d"]);
+export type MediaOperationKind = z.infer<typeof MediaOperationKindSchema>;
+
+export const SfxGenerationRequestSchema = z
+  .object({
+    prompt: z.string().trim().min(1).max(2000),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
+    durationSec: z.number().finite().min(0.5).max(30).optional(),
+    promptInfluence: z.number().finite().min(0).max(1).optional(),
+    loop: z.boolean().optional(),
+    preset: AudioPresetIdSchema.optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type SfxGenerationRequest = z.infer<typeof SfxGenerationRequestSchema>;
+
+export const SfxGenerationResultSchema = z
+  .object({
+    bytesBase64: z.string().min(1),
+    mediaType: z.enum(["audio/wav", "audio/mpeg"]),
+    sampleRate: z.number().int().positive(),
+    durationSec: z.number().finite().nonnegative(),
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    costUsd: z.number().finite().nonnegative().default(0),
+  })
+  .strict();
+export type SfxGenerationResult = z.infer<typeof SfxGenerationResultSchema>;
+
+export const MusicGenerationRequestSchema = z
+  .object({
+    prompt: z.string().trim().min(1).max(2000),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    model: z.string().trim().min(1).max(160).optional(),
+    durationSec: z.number().finite().min(3).max(180).optional(),
+    instrumental: z.boolean().optional(),
+    loop: z.boolean().optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type MusicGenerationRequest = z.infer<typeof MusicGenerationRequestSchema>;
+
+export const MusicGenerationResultSchema = z
+  .object({
+    bytesBase64: z.string().min(1),
+    mediaType: z.enum(["audio/wav", "audio/mpeg"]),
+    sampleRate: z.number().int().positive(),
+    durationSec: z.number().finite().nonnegative(),
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    costUsd: z.number().finite().nonnegative().default(0),
+  })
+  .strict();
+export type MusicGenerationResult = z.infer<typeof MusicGenerationResultSchema>;
+
+export const Model3dGenerationRequestSchema = z
+  .object({
+    idempotencyKey: z.string().trim().min(1).max(128),
+    providerAccountId: z.string().trim().min(1).max(128).default("default"),
+    prompt: z.string().trim().min(1).max(1024),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    modelId: z.string().trim().min(1).max(160).optional(),
+    mode: z.enum(["text-to-3d", "image-to-3d"]).default("text-to-3d"),
+    referenceImage: MediaReferenceImageSchema.optional(),
+    targetPolycount: z.number().int().min(100).max(300_000).optional(),
+    texture: z.boolean().default(true),
+    pbr: z.boolean().default(true),
+    rig: z.boolean().default(false),
+  })
+  .strict();
+export type Model3dGenerationRequest = z.infer<typeof Model3dGenerationRequestSchema>;
+
+export const Model3dJobPollResultSchema = z
+  .object({
+    status: z.enum(["pending", "running", "completed", "failed", "unknown_outcome"]),
+    confirmedNotExecuted: z.boolean().optional(),
+    providerJobId: z.string().min(1),
+    progressPct: z.number().finite().min(0).max(100).optional(),
+    downloadUrl: z.string().url().optional(),
+    mediaType: z.literal("model/gltf-binary").optional(),
+    costUsd: z.number().finite().nonnegative().optional(),
+    errorMessage: z.string().optional(),
+  })
+  .strict();
+export type Model3dJobPollResult = z.infer<typeof Model3dJobPollResultSchema>;
+
+export type Model3dGenerationOutcome =
+  | {
+      outcome: "completed";
+      bytes: Uint8Array;
+      mediaType: "model/gltf-binary";
+      provider: string;
+      model: string;
+      providerJobId: string;
+      costUsd?: number;
+    }
+  | {
+      outcome: "pending";
+      provider: string;
+      model: string;
+      providerJobId: string;
+      progressPct?: number;
+    }
+  | {
+      outcome: "failed";
+      provider: string;
+      model: string;
+      retryable: boolean;
+      errorMessage: string;
+      providerJobId?: string;
+    }
+  | {
+      outcome: "unknown_outcome";
+      provider: string;
+      model: string;
+      errorMessage: string;
+      providerJobId?: string;
+    };
+
+export type AudioAssetGenerationOutcome =
+  | ({ outcome: "completed" } & SfxGenerationResult)
+  | {
+      outcome: "pending" | "failed" | "unknown_outcome";
+      provider: string;
+      model: string;
+      errorMessage?: string;
+    };
+
+export type MediaAssetOperationResult =
+  | { kind: "sfx" | "music"; operationId: string; result: AudioAssetGenerationOutcome }
+  | { kind: "model3d"; operationId: string; result: Model3dGenerationOutcome };
+
+export const Model3dResumeSettingsSchema = z.object({
+  protocol: Model3dAdapterProtocolSchema,
+  endpointFingerprint: z.string().refine(isValidSha256Hex),
+  mode: z.enum(["text-to-3d", "image-to-3d"]),
+  refine: z.boolean(),
+  pbr: z.boolean(),
+}).strict();
+export type Model3dResumeSettings = z.infer<typeof Model3dResumeSettingsSchema>;
+
+export const MediaJobKindSchema = z.enum(["image", "speech", "sfx", "music", "model3d"]);
+export type MediaJobKind = z.infer<typeof MediaJobKindSchema>;
+
+export const MediaJobStatusSchema = z.enum([
+  "claimed",
+  "submitted",
+  "completed",
+  "failed",
+  "unknown_outcome",
+]);
+export type MediaJobStatus = z.infer<typeof MediaJobStatusSchema>;
+
+export const MediaJobRecordSchema = z
+  .object({
+    jobId: z.string().min(1),
+    projectId: z.string().min(1),
+    kind: MediaJobKindSchema,
+    providerId: z.string().min(1),
+    providerAccountId: z.string().min(1),
+    model: z.string().min(1),
+    idempotencyKey: z.string().min(1),
+    requestFingerprint: z.string().refine(isValidSha256Hex),
+    status: MediaJobStatusSchema,
+    providerJobId: z.string().min(1).nullable(),
+    previewProviderJobId: z.string().min(1).nullable().optional(),
+    refineProviderJobId: z.string().min(1).nullable().optional(),
+    model3dResume: Model3dResumeSettingsSchema.nullable().optional(),
+    localPath: z.string().min(1).nullable(),
+    contentHash: z.string().refine(isValidSha256Hex).nullable(),
+    mediaType: z.string().min(1).nullable(),
+    costUsd: z.number().finite().nonnegative(),
+    confirmedNotExecuted: z.boolean(),
+    errorMessage: z.string().nullable(),
+    resultJson: z.string().nullable(),
+    ownerPid: z.number().int().positive().nullable(),
+    version: z.number().int().positive(),
+    createdAt: z.string().min(1),
+    updatedAt: z.string().min(1),
+  })
+  .strict();
+export type MediaJobRecord = z.infer<typeof MediaJobRecordSchema>;

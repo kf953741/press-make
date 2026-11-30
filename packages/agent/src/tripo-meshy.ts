@@ -1,0 +1,1467 @@
+import {
+  MAX_MEDIA_FILE_BYTES,
+  Model3dGenerationRequestSchema,
+  Model3dJobPollResultSchema,
+  type MediaJobKind,
+  type MediaJobRecord,
+  type Model3dAdapterProtocol,
+  type Model3dGenerationOutcome,
+  type Model3dGenerationRequest,
+  type Model3dJobPollResult,
+  type Model3dResumeSettings,
+} from "@pressmake/protocol";
+import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import { sniffImageMediaType } from "./codex/images.js";
+import { isLoopbackBaseUrl } from "./provider-registry.js";
+import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
+
+export const DEFAULT_TRIPO_BASE_URL = "https://openapi.tripo3d.ai/v3";
+export const DEFAULT_TRIPO_MODEL = "v3.0-20250812";
+export const DEFAULT_MESHY_BASE_URL = "https://api.meshy.ai/openapi/v1";
+export const DEFAULT_MESHY_MODEL = "meshy-6";
+export const DEFAULT_MODEL3D_MAX_BYTES = MAX_MEDIA_FILE_BYTES;
+
+const MAX_REFERENCE_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
+const DEFAULT_HTTP_TIMEOUT_MS = 60_000;
+const DEFAULT_POLL_INTERVAL_MS = 2_500;
+const DEFAULT_MAX_WAIT_MS = 300_000;
+const DEFAULT_MAX_POLL_ATTEMPTS = 120;
+const MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+export type Model3dErrorCategory =
+  | "auth"
+  | "rate_limit"
+  | "bad_request"
+  | "server"
+  | "network"
+  | "protocol";
+
+export class Model3dProviderError extends Error {
+  readonly category: Model3dErrorCategory;
+  readonly confirmedNotExecuted: boolean;
+  readonly retryable: boolean;
+  readonly httpStatus?: number;
+  readonly providerCode?: number;
+
+  constructor(
+    message: string,
+    opts: {
+      category: Model3dErrorCategory;
+      confirmedNotExecuted: boolean;
+      retryable: boolean;
+      httpStatus?: number;
+      providerCode?: number;
+      apiKey?: string;
+      cause?: unknown;
+    },
+  ) {
+    super(redactMediaProviderText(message, opts.apiKey ? [opts.apiKey] : []));
+    this.name =
+      opts.cause instanceof Error && opts.cause.name === "AbortError"
+        ? "AbortError"
+        : "Model3dProviderError";
+    this.category = opts.category;
+    this.confirmedNotExecuted = opts.confirmedNotExecuted;
+    this.retryable = opts.retryable;
+    if (opts.httpStatus !== undefined) this.httpStatus = opts.httpStatus;
+    if (opts.providerCode !== undefined) this.providerCode = opts.providerCode;
+  }
+}
+
+export interface MediaJobClaimInputLike {
+  projectId: string;
+  kind: MediaJobKind;
+  providerId: string;
+  providerAccountId?: string;
+  model: string;
+  idempotencyKey: string;
+  requestFingerprint: string;
+  ownerPid?: number;
+  operationScoped?: boolean;
+  model3dResume?: Model3dResumeSettings;
+  legacyRequestFingerprint?: string;
+}
+
+export interface MediaJobClaimResultLike {
+  action: "submit" | "reuse_completed" | "poll_remote" | "in_progress" | "failed_terminal";
+  job: MediaJobRecord;
+}
+
+/** Structural interface matching `MediaJobJournal` from `@pressmake/core`. */
+export interface MediaJobJournalLike {
+  claimSubmission(input: MediaJobClaimInputLike): MediaJobClaimResultLike;
+  claimMeshyRefine(jobId: string, params: {
+    previewProviderJobId: string;
+    expectedVersion: number;
+    ownerPid?: number;
+  }): { claimed: boolean; job: MediaJobRecord };
+  resumeJob(jobId: string): MediaJobClaimResultLike;
+  recordRemoteSubmitted(
+    jobId: string,
+    params: { providerJobId: string; expectedVersion?: number },
+  ): MediaJobRecord;
+  recordCompleted(
+    jobId: string,
+    params: {
+      localPath?: string;
+      contentHash: string;
+      mediaType: string;
+      costUsd?: number;
+      providerJobId?: string;
+      resultJson?: string;
+      expectedVersion?: number;
+    },
+  ): MediaJobRecord;
+  recordUnknownOutcome(
+    jobId: string,
+    params: { errorMessage: string; providerJobId?: string; expectedVersion?: number },
+  ): MediaJobRecord;
+  recordFailed(
+    jobId: string,
+    params: {
+      errorMessage: string;
+      confirmedNotExecuted: boolean;
+      providerJobId?: string;
+      expectedVersion?: number;
+    },
+  ): MediaJobRecord;
+  getJob(jobId: string): MediaJobRecord | null;
+  getJobByKey(key: {
+    projectId: string;
+    kind: MediaJobKind;
+    providerAccountId?: string;
+    idempotencyKey: string;
+  }): MediaJobRecord | null;
+}
+
+export interface Model3dProviderConfig {
+  protocol: Model3dAdapterProtocol;
+  providerId?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  diagnosticSecrets?: readonly string[];
+}
+
+export interface Model3dSubmitResult {
+  providerJobId: string;
+  provider: string;
+  model: string;
+}
+
+export interface DownloadModel3dOptions {
+  maxBytes?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface DownloadedModel3dArtifact {
+  bytes: Uint8Array;
+  mediaType: "model/gltf-binary";
+  contentHash: string;
+}
+
+export interface GenerateModel3dWithJournalParams {
+  projectId: string;
+  config: Model3dProviderConfig;
+  request: Model3dGenerationRequest;
+  journal: MediaJobJournalLike;
+  persistArtifact?: (artifact: {
+    job: MediaJobRecord;
+    bytes: Uint8Array;
+    mediaType: "model/gltf-binary";
+    contentHash: string;
+    providerJobId: string;
+  }) => Promise<{ localPath: string; contentHash?: string } | string>;
+  readPersistedArtifact?: (job: MediaJobRecord) => Promise<Uint8Array>;
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  pollIntervalMs?: number;
+  maxPollAttempts?: number;
+  maxWaitMs?: number;
+  maxBytes?: number;
+  /** For Meshy v2 text-to-3d when texture=true, automatically run stage-2 refine (default true). */
+  meshyRefine?: boolean;
+  ownerPid?: number;
+  signal?: AbortSignal;
+  onProgress?: (update: { job: MediaJobRecord; poll: Omit<Model3dJobPollResult, "downloadUrl"> }) => void;
+}
+
+export interface GenerateModel3dWithJournalResult {
+  outcome: Model3dGenerationOutcome;
+  job: MediaJobRecord;
+  reused: boolean;
+  localPath?: string;
+  contentHash?: string;
+}
+
+function makeRedactedError(message: string, apiKey?: string, cause?: unknown): Error {
+  const safeMsg = redactMediaProviderText(message, apiKey ? [apiKey] : []);
+  const err = new Error(safeMsg);
+  if (cause instanceof Error && cause.name === "AbortError") {
+    err.name = "AbortError";
+  }
+  return err;
+}
+
+function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+function normalizeBaseUrl(rawUrl: string): string {
+  try {
+    return normalizeMediaProviderBaseUrl(rawUrl);
+  } catch {
+    throw new Model3dProviderError("3D provider base URL must use HTTPS or loopback HTTP and contain no credentials, query or fragment", {
+      category: "bad_request",
+      confirmedNotExecuted: true,
+      retryable: false,
+    });
+  }
+}
+
+function safeTaskId(value: unknown, apiKey?: string, secrets: readonly string[] = []): string | undefined {
+  const id = typeof value === "string" ? value.trim() : "";
+  const bare = id.replace(/^(?:preview|refine|image):/, "");
+  return /^[A-Za-z0-9_-]{1,200}$/.test(bare) && redactMediaProviderText(id, apiKey ? [apiKey, ...secrets] : secrets) === id
+    ? id
+    : undefined;
+}
+
+function resolveAuthHeader(
+  baseUrl: string,
+  apiKey: string | undefined,
+  providerLabel: string,
+): Record<string, string> {
+  const trimmedKey = apiKey?.trim() ?? "";
+  if (!trimmedKey) {
+    if (isLoopbackBaseUrl(baseUrl)) {
+      return {};
+    }
+    throw new Model3dProviderError(`Missing API key for ${providerLabel}`, {
+      category: "auth",
+      confirmedNotExecuted: true,
+      retryable: false,
+    });
+  }
+  return { Authorization: `Bearer ${trimmedKey}` };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function extractErrorDetail(rawBody: string, parsed: unknown, apiKey?: string): string {
+  const safe = (text: string) => redactMediaProviderText(text.trim(), apiKey ? [apiKey] : []).slice(0, 400);
+  const rec = asRecord(parsed);
+  if (rec) {
+    const errObj = asRecord(rec.error);
+    if (errObj && typeof errObj.message === "string" && errObj.message.trim()) {
+      return safe(errObj.message);
+    }
+    if (typeof rec.error === "string" && rec.error.trim()) {
+      return safe(rec.error);
+    }
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return safe(rec.message);
+    }
+    const taskErr = asRecord(rec.task_error);
+    if (taskErr && typeof taskErr.message === "string" && taskErr.message.trim()) {
+      return safe(taskErr.message);
+    }
+  }
+  const trimmed = rawBody.trim();
+  return trimmed ? safe(trimmed) : "empty response body";
+}
+
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  apiKey?: string,
+  label = "response",
+): Promise<Buffer> {
+  const lenHeader = response.headers.get("content-length");
+  if (lenHeader) {
+    const parsedLen = Number.parseInt(lenHeader, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw makeRedactedError(
+        `${label} size (${parsedLen}B) exceeds maximum allowed limit (${maxBytes}B)`,
+        apiKey,
+      );
+    }
+  }
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw makeRedactedError(
+            `${label} exceeds maximum allowed limit (${maxBytes}B)`,
+            apiKey,
+          );
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const arr = await response.arrayBuffer();
+  if (arr.byteLength > maxBytes) {
+    throw makeRedactedError(
+      `${label} size (${arr.byteLength}B) exceeds maximum allowed limit (${maxBytes}B)`,
+      apiKey,
+    );
+  }
+  return Buffer.from(arr);
+}
+
+function decodeReferenceImage(
+  ref: NonNullable<Model3dGenerationRequest["referenceImage"]>,
+  apiKey?: string,
+): { bytes: Buffer; mimeType: "image/png" | "image/jpeg" | "image/webp"; base64: string } {
+  const raw = ref.bytesBase64.trim();
+  const dataUrlMatch = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(raw);
+  const cleanB64 = (dataUrlMatch ? dataUrlMatch[2]! : raw).replace(/\s+/g, "");
+  if (
+    cleanB64.length === 0 ||
+    cleanB64.length > Math.ceil(MAX_REFERENCE_IMAGE_BYTES / 3) * 4 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)
+  ) {
+    throw new Model3dProviderError("Invalid or oversized reference image base64", {
+      category: "bad_request",
+      confirmedNotExecuted: true,
+      retryable: false,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+    });
+  }
+  const bytes = Buffer.from(cleanB64, "base64");
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_REFERENCE_IMAGE_BYTES) {
+    throw new Model3dProviderError("Reference image exceeds allowed 16 MiB byte budget", {
+      category: "bad_request",
+      confirmedNotExecuted: true,
+      retryable: false,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+    });
+  }
+  const sniffed = sniffImageMediaType(bytes);
+  const mimeType = sniffed ?? ref.mediaType;
+  if (!sniffed) {
+    throw new Model3dProviderError(
+      "Reference image has unrecognized magic bytes (requires valid PNG, JPEG, or WebP)",
+      {
+        category: "bad_request",
+        confirmedNotExecuted: true,
+        retryable: false,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      },
+    );
+  }
+  return { bytes, mimeType, base64: cleanB64 };
+}
+
+function pickUrlString(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  const rec = asRecord(value);
+  if (rec && typeof rec.url === "string" && rec.url.trim()) return rec.url.trim();
+  return undefined;
+}
+
+function clampProgressPct(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.max(0, Math.min(100, value));
+}
+
+async function fetchJsonSafe(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  apiKey: string | undefined,
+  label: string,
+): Promise<{ status: number; ok: boolean; rawBody: string; parsed: unknown }> {
+  let response: Response;
+  try {
+    response = await fetchFn(url, { ...init, redirect: "manual" });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Model3dProviderError(`${label} network error: ${msg}`, {
+      category: "network",
+      confirmedNotExecuted: false,
+      retryable: true,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      cause: err,
+    });
+  }
+  if ((response.status >= 300 && response.status < 400) || response.redirected) {
+    await response.body?.cancel().catch(() => {});
+    throw new Model3dProviderError(`${label} refused an API redirect (HTTP ${response.status})`, {
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: false,
+      httpStatus: response.status,
+    });
+  }
+  let rawBytes: Buffer;
+  try {
+    rawBytes = await readBoundedResponseBytes(response, MAX_JSON_RESPONSE_BYTES, apiKey, label);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Model3dProviderError(`${label} response read error: ${msg}`, {
+      category: "network",
+      confirmedNotExecuted: false,
+      retryable: true,
+      httpStatus: response.status,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      cause: err,
+    });
+  }
+  const rawBody = rawBytes.toString("utf8");
+  let parsed: unknown = null;
+  if (rawBody.trim()) {
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      parsed = null;
+    }
+  }
+  return { status: response.status, ok: response.ok, rawBody, parsed };
+}
+
+function parseTripoEnvelope(
+  res: { status: number; ok: boolean; rawBody: string; parsed: unknown },
+  apiKey: string | undefined,
+  actionLabel: string,
+): Record<string, unknown> {
+  const rec = asRecord(res.parsed);
+  const code = typeof rec?.code === "number" ? rec.code : undefined;
+
+  if (!res.ok || !rec || code !== 0) {
+    const detail = extractErrorDetail(res.rawBody, res.parsed, apiKey);
+    const auth = res.status === 401 || res.status === 403;
+    const rejected = auth || res.status === 400 || res.status === 422;
+    throw new Model3dProviderError(
+      `Tripo 3D ${auth ? "authentication failed" : "request failed"} (${actionLabel}, HTTP ${res.status}${code !== undefined ? `, code ${code}` : ""}): ${detail}`,
+      {
+        category: auth ? "auth" : res.status === 429 ? "rate_limit" : rejected ? "bad_request" : res.status >= 500 ? "server" : "protocol",
+        confirmedNotExecuted: rejected,
+        retryable: false,
+        httpStatus: res.status,
+        ...(code !== undefined ? { providerCode: code } : {}),
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      },
+    );
+  }
+
+  const data = asRecord(rec.data);
+  if (!data) {
+    throw new Model3dProviderError(`Tripo 3D response missing data object (${actionLabel})`, {
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: false,
+      httpStatus: res.status,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+    });
+  }
+  return data;
+}
+
+function throwMeshyHttpError(
+  res: { status: number; rawBody: string; parsed: unknown },
+  apiKey: string | undefined,
+  actionLabel: string,
+): never {
+  const detail = extractErrorDetail(res.rawBody, res.parsed, apiKey);
+  if (res.status === 401 || res.status === 403) {
+    throw new Model3dProviderError(
+      `Meshy authentication failed (${actionLabel}, HTTP ${res.status}): ${detail}`,
+      {
+        category: "auth",
+        confirmedNotExecuted: true,
+        retryable: false,
+        httpStatus: res.status,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      },
+    );
+  }
+  if (res.status === 429) {
+    throw new Model3dProviderError(
+      `Meshy rate limited (${actionLabel}, HTTP 429): ${detail}`,
+      {
+        category: "rate_limit",
+        confirmedNotExecuted: true,
+        retryable: true,
+        httpStatus: res.status,
+        ...(apiKey !== undefined ? { apiKey } : {}),
+      },
+    );
+  }
+  const isClientRejection = res.status >= 400 && res.status < 500 && res.status !== 408;
+  throw new Model3dProviderError(
+    `Meshy request failed (${actionLabel}, HTTP ${res.status}): ${detail}`,
+    {
+      category: isClientRejection ? "bad_request" : "server",
+      confirmedNotExecuted: isClientRejection,
+      retryable: !isClientRejection,
+      httpStatus: res.status,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+    },
+  );
+}
+
+function resolveMeshyV2Base(baseUrl: string): string {
+  return baseUrl.replace(/\/v1$/i, "/v2");
+}
+
+function resolveMeshyV1Base(baseUrl: string): string {
+  return baseUrl.replace(/\/v2$/i, "/v1");
+}
+
+export function computeModel3dRequestFingerprint(params: {
+  protocol: Model3dAdapterProtocol;
+  providerId: string;
+  model: string;
+  request: Model3dGenerationRequest;
+}): string {
+  const req = Model3dGenerationRequestSchema.parse(params.request);
+  const semantic: Record<string, unknown> = {
+    protocol: params.protocol,
+    providerId: params.providerId,
+    model: params.model,
+    mode: req.mode,
+    prompt: req.prompt,
+    texture: req.texture,
+    pbr: req.texture ? req.pbr : false,
+    rig: req.rig,
+  };
+  if (req.targetPolycount !== undefined) {
+    semantic.targetPolycount = req.targetPolycount;
+  }
+  if (req.referenceImage !== undefined) {
+    const cleanB64 = req.referenceImage.bytesBase64.trim().replace(/\s+/g, "");
+    const decoded = Buffer.from(
+      cleanB64.replace(/^data:image\/(?:png|jpeg|jpg|webp);base64,/i, ""),
+      "base64",
+    );
+    semantic.referenceImage = {
+      mediaType: req.referenceImage.mediaType,
+      role: req.referenceImage.role,
+      bytesSha256: sha256Hex(decoded),
+    };
+  }
+  return computeCanonicalFingerprint(semantic);
+}
+
+export async function submitTripoModel3dJob(
+  cfg: Model3dProviderConfig,
+  rawRequest: Model3dGenerationRequest,
+  signal?: AbortSignal,
+): Promise<Model3dSubmitResult> {
+  const req = Model3dGenerationRequestSchema.parse(rawRequest);
+  const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_TRIPO_BASE_URL);
+  const model = req.modelId ?? cfg.model ?? DEFAULT_TRIPO_MODEL;
+  const provider = cfg.providerId ?? req.providerId ?? "tripo";
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Tripo 3D");
+  const effectivePbr = req.texture ? req.pbr : false;
+
+  if (req.mode === "image-to-3d") {
+    if (!req.referenceImage) {
+      throw new Model3dProviderError("Tripo image-to-3d requires a referenceImage", {
+        category: "bad_request",
+        confirmedNotExecuted: true,
+        retryable: false,
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
+    const decoded = decodeReferenceImage(req.referenceImage, cfg.apiKey);
+    if (decoded.mimeType === "image/webp") {
+      throw new Model3dProviderError("Tripo file upload requires a PNG or JPEG reference image", {
+        category: "bad_request",
+        confirmedNotExecuted: true,
+        retryable: false,
+      });
+    }
+    const ext = decoded.mimeType === "image/png" ? "png" : "jpg";
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([new Uint8Array(decoded.bytes)], { type: decoded.mimeType }),
+      `reference.${ext}`,
+    );
+
+    const uploadRes = await fetchJsonSafe(
+      fetchFn,
+      `${baseUrl}/files`,
+      {
+        method: "POST",
+        headers: { ...authHeaders, Accept: "application/json" },
+        body: form,
+        signal: combineSignal(signal, timeoutMs),
+      },
+      cfg.apiKey,
+      "Tripo 3D file upload",
+    );
+    const uploadData = parseTripoEnvelope(uploadRes, cfg.apiKey, "file upload");
+    const fileToken =
+      typeof uploadData.file_token === "string" && uploadData.file_token.trim()
+        ? uploadData.file_token.trim()
+        : typeof uploadData.image_token === "string" && uploadData.image_token.trim()
+          ? uploadData.image_token.trim()
+          : "";
+    if (!fileToken) {
+      throw new Model3dProviderError("Tripo 3D file upload response missing data.file_token", {
+        category: "protocol",
+        confirmedNotExecuted: true,
+        retryable: false,
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
+
+    const body: Record<string, unknown> = {
+      model,
+      input: fileToken,
+      texture: req.texture,
+      pbr: effectivePbr,
+      ...(req.targetPolycount !== undefined ? { face_limit: req.targetPolycount } : {}),
+    };
+    const submitRes = await fetchJsonSafe(
+      fetchFn,
+      `${baseUrl}/generation/image-to-model`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: combineSignal(signal, timeoutMs),
+      },
+      cfg.apiKey,
+      "Tripo 3D image-to-model",
+    );
+    const submitData = parseTripoEnvelope(submitRes, cfg.apiKey, "image-to-model");
+    const taskId = safeTaskId(submitData.task_id, cfg.apiKey, cfg.diagnosticSecrets);
+    if (!taskId) {
+      throw new Model3dProviderError("Tripo 3D image-to-model response missing data.task_id", {
+        category: "protocol",
+        confirmedNotExecuted: false,
+        retryable: false,
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
+    return { providerJobId: taskId, provider, model };
+  }
+
+  const body: Record<string, unknown> = {
+    model,
+    prompt: req.prompt,
+    texture: req.texture,
+    pbr: effectivePbr,
+    ...(req.targetPolycount !== undefined ? { face_limit: req.targetPolycount } : {}),
+  };
+  const submitRes = await fetchJsonSafe(
+    fetchFn,
+    `${baseUrl}/generation/text-to-model`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: combineSignal(signal, timeoutMs),
+    },
+    cfg.apiKey,
+    "Tripo 3D text-to-model",
+  );
+  const submitData = parseTripoEnvelope(submitRes, cfg.apiKey, "text-to-model");
+  const taskId = safeTaskId(submitData.task_id, cfg.apiKey, cfg.diagnosticSecrets);
+  if (!taskId) {
+    throw new Model3dProviderError("Tripo 3D text-to-model response missing data.task_id", {
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: false,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  return { providerJobId: taskId, provider, model };
+}
+
+export async function pollTripoModel3dJob(
+  cfg: Model3dProviderConfig,
+  providerJobId: string,
+  signal?: AbortSignal,
+): Promise<Model3dJobPollResult> {
+  const taskId = safeTaskId(providerJobId, cfg.apiKey, cfg.diagnosticSecrets);
+  if (!taskId) {
+    throw new Model3dProviderError("Tripo 3D poll requires a non-empty task ID", {
+      category: "bad_request",
+      confirmedNotExecuted: true,
+      retryable: false,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_TRIPO_BASE_URL);
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Tripo 3D");
+
+  const pollRes = await fetchJsonSafe(
+    fetchFn,
+    `${baseUrl}/tasks/${encodeURIComponent(taskId)}`,
+    {
+      method: "GET",
+      headers: { ...authHeaders, Accept: "application/json" },
+      signal: combineSignal(signal, timeoutMs),
+    },
+    cfg.apiKey,
+    "Tripo 3D poll task",
+  );
+  const data = parseTripoEnvelope(pollRes, cfg.apiKey, "poll task");
+  const rawStatus = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+  const progressPct = clampProgressPct(data.progress);
+
+  if (rawStatus === "queued" || rawStatus === "pending") {
+    return Model3dJobPollResultSchema.parse({
+      status: "pending",
+      providerJobId: taskId,
+      ...(progressPct !== undefined ? { progressPct } : {}),
+    });
+  }
+  if (rawStatus === "running" || rawStatus === "in_progress" || rawStatus === "processing") {
+    return Model3dJobPollResultSchema.parse({
+      status: "running",
+      providerJobId: taskId,
+      ...(progressPct !== undefined ? { progressPct } : {}),
+    });
+  }
+  if (rawStatus === "success" || rawStatus === "succeeded" || rawStatus === "completed") {
+    const output = asRecord(data.output) ?? asRecord(data.result);
+    const downloadUrl =
+      pickUrlString(output?.model_url) ??
+      pickUrlString(output?.pbr_model) ??
+      pickUrlString(output?.model) ??
+      pickUrlString(output?.base_model);
+    if (!downloadUrl) {
+      return Model3dJobPollResultSchema.parse({
+        status: "unknown_outcome",
+        providerJobId: taskId,
+        errorMessage: "Tripo 3D task reported success without a GLB model URL",
+      });
+    }
+    return Model3dJobPollResultSchema.parse({
+      status: "completed",
+      providerJobId: taskId,
+      progressPct: progressPct ?? 100,
+      downloadUrl,
+      mediaType: "model/gltf-binary",
+    });
+  }
+  if (
+    rawStatus === "failed" ||
+    rawStatus === "cancelled" ||
+    rawStatus === "canceled" ||
+    rawStatus === "banned" ||
+    rawStatus === "expired"
+  ) {
+    const rawMsg =
+      typeof data.message === "string" && data.message.trim()
+        ? data.message.trim()
+        : typeof data.error === "string" && data.error.trim()
+          ? data.error.trim()
+          : `Tripo 3D task ${rawStatus}`;
+    return Model3dJobPollResultSchema.parse({
+      status: "failed",
+      confirmedNotExecuted: false,
+      providerJobId: taskId,
+      errorMessage: redactMediaProviderText(rawMsg, cfg.apiKey ? [cfg.apiKey] : []),
+    });
+  }
+
+  return Model3dJobPollResultSchema.parse({
+    status: "unknown_outcome",
+    providerJobId: taskId,
+    errorMessage: redactMediaProviderText(
+      `Tripo 3D returned unrecognized task status "${rawStatus || "missing"}"`,
+      cfg.apiKey ? [cfg.apiKey] : [],
+    ),
+  });
+}
+
+function extractMeshyTaskId(parsed: unknown): string {
+  const rec = asRecord(parsed);
+  if (!rec) return "";
+  for (const field of ["result", "id", "task_id"]) {
+    const val = rec[field];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+export async function submitMeshyModel3dJob(
+  cfg: Model3dProviderConfig,
+  rawRequest: Model3dGenerationRequest,
+  signal?: AbortSignal,
+): Promise<Model3dSubmitResult> {
+  const req = Model3dGenerationRequestSchema.parse(rawRequest);
+  const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_MESHY_BASE_URL);
+  const model = req.modelId ?? cfg.model ?? DEFAULT_MESHY_MODEL;
+  const provider = cfg.providerId ?? req.providerId ?? "meshy";
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Meshy");
+
+  const smartTopology = model === "meshy-t2" || model === "meshy-t2.5";
+  const geometry = {
+    ai_model: model,
+    ...(smartTopology ? { model_type: "smart-topology" } : { should_remesh: true }),
+    topology: "triangle",
+    ...(req.targetPolycount !== undefined ? { target_polycount: req.targetPolycount } : {}),
+  };
+
+  if (req.mode === "image-to-3d") {
+    if (!req.referenceImage) {
+      throw new Model3dProviderError("Meshy image-to-3d requires a referenceImage", {
+        category: "bad_request",
+        confirmedNotExecuted: true,
+        retryable: false,
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
+    const decoded = decodeReferenceImage(req.referenceImage, cfg.apiKey);
+    const v1Base = resolveMeshyV1Base(baseUrl);
+    const body: Record<string, unknown> = {
+      image_url: `data:${decoded.mimeType};base64,${decoded.base64}`,
+      ...geometry,
+      should_texture: req.texture,
+      enable_pbr: req.texture && req.pbr,
+    };
+    const res = await fetchJsonSafe(
+      fetchFn,
+      `${v1Base}/image-to-3d`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: combineSignal(signal, timeoutMs),
+      },
+      cfg.apiKey,
+      "Meshy image-to-3d",
+    );
+    if (!res.ok) {
+      throwMeshyHttpError(res, cfg.apiKey, "image-to-3d");
+    }
+    const taskId = safeTaskId(extractMeshyTaskId(res.parsed), cfg.apiKey, cfg.diagnosticSecrets);
+    if (!taskId) {
+      throw new Model3dProviderError("Meshy image-to-3d response missing task ID", {
+        category: "protocol",
+        confirmedNotExecuted: false,
+        retryable: false,
+        httpStatus: res.status,
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
+    return { providerJobId: `image:${taskId}`, provider, model };
+  }
+
+  const v2Base = resolveMeshyV2Base(baseUrl);
+  const body: Record<string, unknown> = {
+    mode: "preview",
+    prompt: req.prompt,
+    ...geometry,
+  };
+  const res = await fetchJsonSafe(
+    fetchFn,
+    `${v2Base}/text-to-3d`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: combineSignal(signal, timeoutMs),
+    },
+    cfg.apiKey,
+    "Meshy text-to-3d preview",
+  );
+  if (!res.ok) {
+    throwMeshyHttpError(res, cfg.apiKey, "text-to-3d preview");
+  }
+  const taskId = safeTaskId(extractMeshyTaskId(res.parsed), cfg.apiKey, cfg.diagnosticSecrets);
+  if (!taskId) {
+    throw new Model3dProviderError("Meshy text-to-3d preview response missing task ID", {
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: false,
+      httpStatus: res.status,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  return { providerJobId: `preview:${taskId}`, provider, model };
+}
+
+export async function submitMeshyRefineTask(
+  cfg: Model3dProviderConfig,
+  params: { previewTaskId: string; enablePbr: boolean },
+  signal?: AbortSignal,
+): Promise<Model3dSubmitResult> {
+  const previewTaskId = safeTaskId(params.previewTaskId, cfg.apiKey, cfg.diagnosticSecrets)?.replace(/^preview:/, "");
+  if (!previewTaskId) {
+    throw new Model3dProviderError("Meshy refine requires a non-empty previewTaskId", {
+      category: "bad_request",
+      confirmedNotExecuted: true,
+      retryable: false,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_MESHY_BASE_URL);
+  const v2Base = resolveMeshyV2Base(baseUrl);
+  const model = cfg.model ?? DEFAULT_MESHY_MODEL;
+  const provider = cfg.providerId ?? "meshy";
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Meshy");
+
+  const res = await fetchJsonSafe(
+    fetchFn,
+    `${v2Base}/text-to-3d`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        mode: "refine",
+        preview_task_id: previewTaskId,
+        enable_pbr: params.enablePbr,
+      }),
+      signal: combineSignal(signal, timeoutMs),
+    },
+    cfg.apiKey,
+    "Meshy text-to-3d refine",
+  );
+  if (!res.ok) {
+    throwMeshyHttpError(res, cfg.apiKey, "text-to-3d refine");
+  }
+  const taskId = safeTaskId(extractMeshyTaskId(res.parsed), cfg.apiKey, cfg.diagnosticSecrets);
+  if (!taskId) {
+    throw new Model3dProviderError("Meshy text-to-3d refine response missing task ID", {
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: false,
+      httpStatus: res.status,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  return { providerJobId: `refine:${taskId}`, provider, model };
+}
+
+export async function pollMeshyModel3dJob(
+  cfg: Model3dProviderConfig,
+  providerJobId: string,
+  opts?: { mode?: "text-to-3d" | "image-to-3d"; signal?: AbortSignal },
+): Promise<Model3dJobPollResult> {
+  const trimmed = safeTaskId(providerJobId, cfg.apiKey, cfg.diagnosticSecrets);
+  if (!trimmed) {
+    throw new Model3dProviderError("Meshy poll requires a non-empty task ID", {
+      category: "bad_request",
+      confirmedNotExecuted: true,
+      retryable: false,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_MESHY_BASE_URL);
+  const v1Base = resolveMeshyV1Base(baseUrl);
+  const v2Base = resolveMeshyV2Base(baseUrl);
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Meshy");
+
+  let endpointUrl: string;
+  if (trimmed.startsWith("preview:")) {
+    const rawId = trimmed.slice("preview:".length);
+    endpointUrl = `${v2Base}/text-to-3d/${encodeURIComponent(rawId)}`;
+  } else if (trimmed.startsWith("refine:")) {
+    const rawId = trimmed.slice("refine:".length);
+    endpointUrl = `${v2Base}/text-to-3d/${encodeURIComponent(rawId)}`;
+  } else if (trimmed.startsWith("image:")) {
+    const rawId = trimmed.slice("image:".length);
+    endpointUrl = `${v1Base}/image-to-3d/${encodeURIComponent(rawId)}`;
+  } else if (opts?.mode === "image-to-3d") {
+    endpointUrl = `${v1Base}/image-to-3d/${encodeURIComponent(trimmed)}`;
+  } else {
+    endpointUrl = `${v2Base}/text-to-3d/${encodeURIComponent(trimmed)}`;
+  }
+
+  const res = await fetchJsonSafe(
+    fetchFn,
+    endpointUrl,
+    {
+      method: "GET",
+      headers: { ...authHeaders, Accept: "application/json" },
+      signal: combineSignal(opts?.signal, timeoutMs),
+    },
+    cfg.apiKey,
+    "Meshy poll task",
+  );
+  if (!res.ok) {
+    throwMeshyHttpError(res, cfg.apiKey, "poll task");
+  }
+  const rec = asRecord(res.parsed);
+  if (!rec) {
+    throw new Model3dProviderError("Meshy poll response was not a JSON object", {
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: false,
+      httpStatus: res.status,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+
+  const statusUpper = typeof rec.status === "string" ? rec.status.trim().toUpperCase() : "";
+  const progressPct = clampProgressPct(rec.progress);
+
+  if (statusUpper === "SUCCEEDED" || statusUpper === "COMPLETED") {
+    const modelUrls = asRecord(rec.model_urls);
+    const downloadUrl = pickUrlString(modelUrls?.glb);
+    if (!downloadUrl) {
+      return Model3dJobPollResultSchema.parse({
+        status: "unknown_outcome",
+        providerJobId: trimmed,
+        errorMessage: "Meshy task succeeded without model_urls.glb",
+      });
+    }
+    return Model3dJobPollResultSchema.parse({
+      status: "completed",
+      providerJobId: trimmed,
+      progressPct: progressPct ?? 100,
+      downloadUrl,
+      mediaType: "model/gltf-binary",
+    });
+  }
+
+  if (
+    statusUpper === "FAILED" ||
+    statusUpper === "CANCELED" ||
+    statusUpper === "CANCELLED" ||
+    statusUpper === "EXPIRED"
+  ) {
+    const detail = extractErrorDetail("", rec, cfg.apiKey);
+    return Model3dJobPollResultSchema.parse({
+      status: "failed",
+      confirmedNotExecuted: false,
+      providerJobId: trimmed,
+      errorMessage: redactMediaProviderText(
+        detail === "empty response body" ? `Meshy task ${statusUpper}` : detail,
+        cfg.apiKey ? [cfg.apiKey] : [],
+      ),
+    });
+  }
+
+  if (statusUpper === "PENDING" || statusUpper === "QUEUED") {
+    return Model3dJobPollResultSchema.parse({
+      status: "pending",
+      providerJobId: trimmed,
+      ...(progressPct !== undefined ? { progressPct } : {}),
+    });
+  }
+
+  if (statusUpper === "IN_PROGRESS" || statusUpper === "RUNNING" || statusUpper === "PROCESSING") {
+    return Model3dJobPollResultSchema.parse({
+      status: "running",
+      providerJobId: trimmed,
+      ...(progressPct !== undefined ? { progressPct } : {}),
+    });
+  }
+
+  return Model3dJobPollResultSchema.parse({
+    status: "pending",
+    providerJobId: trimmed,
+    ...(progressPct !== undefined ? { progressPct } : {}),
+  });
+}
+
+export async function submitModel3dJob(
+  cfg: Model3dProviderConfig,
+  request: Model3dGenerationRequest,
+  signal?: AbortSignal,
+): Promise<Model3dSubmitResult> {
+  if (cfg.protocol === "tripo-3d") {
+    return submitTripoModel3dJob(cfg, request, signal);
+  }
+  return submitMeshyModel3dJob(cfg, request, signal);
+}
+
+export async function pollModel3dJob(
+  cfg: Model3dProviderConfig,
+  providerJobId: string,
+  opts?: { mode?: "text-to-3d" | "image-to-3d"; signal?: AbortSignal },
+): Promise<Model3dJobPollResult> {
+  if (cfg.protocol === "tripo-3d") {
+    return pollTripoModel3dJob(cfg, providerJobId, opts?.signal);
+  }
+  return pollMeshyModel3dJob(cfg, providerJobId, opts);
+}
+
+function hasValidGlbHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 12) return false;
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return header.getUint32(0, true) === 0x46546c67 &&
+    header.getUint32(4, true) === 2 &&
+    header.getUint32(8, true) === bytes.byteLength;
+}
+
+function assertValidDownloadUrl(rawUrl: string): URL {
+  try {
+    return parseMediaTransportUrl(rawUrl);
+  } catch {
+    throw new Error("3D artifact download URL must use HTTPS or loopback HTTP and contain no credentials");
+  }
+}
+
+/** Download a GLB over a bounded chain of unauthenticated, individually verified CDN requests. */
+export async function downloadModel3dArtifact(
+  cfg: Pick<Model3dProviderConfig, "apiKey" | "fetchImpl" | "timeoutMs">,
+  downloadUrl: string,
+  opts?: DownloadModel3dOptions,
+): Promise<DownloadedModel3dArtifact> {
+  let url = assertValidDownloadUrl(downloadUrl);
+  const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
+  const signal = combineSignal(opts?.signal, opts?.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  let buf: Buffer;
+  for (let redirects = 0; ; redirects++) {
+    let response: Response;
+    try {
+      response = await fetchFn(url.href, { method: "GET", redirect: "manual", signal });
+    } catch (err) {
+      throw makeRedactedError("Failed to download 3D GLB artifact", cfg.apiKey, err);
+    }
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => {});
+      if (redirects >= 5 || !location) {
+        throw new Error("3D GLB artifact redirect limit exceeded or Location missing");
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, url).href;
+      } catch {
+        throw new Error("3D GLB artifact redirect has an invalid Location");
+      }
+      url = assertValidDownloadUrl(nextUrl);
+      continue;
+    }
+    if (!response.ok || response.redirected) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Failed to download 3D GLB artifact (HTTP ${response.status})`);
+    }
+    try {
+      buf = await readBoundedResponseBytes(response, maxBytes, cfg.apiKey, "Downloaded 3D GLB artifact");
+    } catch (err) {
+      throw makeRedactedError(safeErrorMessage(err, cfg.apiKey), cfg.apiKey, err);
+    }
+    break;
+  }
+
+  if (!hasValidGlbHeader(buf)) {
+    throw new Error('Downloaded 3D artifact failed GLB magic byte check (expected "glTF")');
+  }
+
+  const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  const contentHash = sha256Hex(bytes);
+  return {
+    bytes,
+    mediaType: "model/gltf-binary",
+    contentHash,
+  };
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(makeRedactedError("3D generation aborted"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeRedactedError("3D generation aborted", undefined, signal?.reason));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function safeErrorMessage(err: unknown, apiKey?: string, secrets: readonly string[] = []): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return redactMediaProviderText(raw || "Unknown 3D generation error", apiKey ? [apiKey, ...secrets] : secrets);
+}
+
+type Model3dExecutionOptions = Omit<GenerateModel3dWithJournalParams, "projectId" | "request" | "config">;
+
+function model3dEndpointFingerprint(config: Model3dProviderConfig): string {
+  const url = config.baseUrl ?? (config.protocol === "tripo-3d" ? DEFAULT_TRIPO_BASE_URL : DEFAULT_MESHY_BASE_URL);
+  return computeCanonicalFingerprint({ protocol: config.protocol, url: url.trim().replace(/\/+$/, "") });
+}
+
+function jobIdentity(job: MediaJobRecord, config?: Model3dProviderConfig) {
+  const secrets = [...(config?.apiKey ? [config.apiKey] : []), ...(config?.diagnosticSecrets ?? [])];
+  return {
+    provider: redactMediaProviderText(job.providerId, secrets),
+    model: redactMediaProviderText(job.model, secrets),
+    providerJobId: safeTaskId(job.providerJobId, config?.apiKey, config?.diagnosticSecrets) ?? job.jobId,
+  };
+}
+
+function currentJobResult(job: MediaJobRecord, config?: Model3dProviderConfig): GenerateModel3dWithJournalResult {
+  const identity = jobIdentity(job, config);
+  const errorMessage = job.errorMessage
+    ? safeErrorMessage(job.errorMessage, config?.apiKey, config?.diagnosticSecrets)
+    : "3D generation is awaiting provider reconciliation";
+  switch (job.status) {
+    case "unknown_outcome":
+      return { job, reused: false, outcome: { ...identity, outcome: "unknown_outcome", errorMessage } };
+    case "failed":
+      return {
+        job, reused: false,
+        outcome: { ...identity, outcome: "failed", errorMessage, retryable: job.confirmedNotExecuted },
+      };
+    default:
+      return { job, reused: false, outcome: { ...identity, outcome: "pending" } };
+  }
+}
+
+async function completedModel3d(
+  opts: Model3dExecutionOptions,
+  job: MediaJobRecord,
+  config?: Model3dProviderConfig,
+): Promise<GenerateModel3dWithJournalResult> {
+  const maxBytes = Math.min(opts.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
+  let bytes: Uint8Array;
+  if (job.localPath && opts.readPersistedArtifact) {
+    bytes = await opts.readPersistedArtifact(job);
+  } else if (!job.localPath && config && job.providerJobId && opts.persistArtifact) {
+    // Before the artifact cache existed, completed rows stored only the hash and task ID.
+    const poll = await pollModel3dJob(config, job.providerJobId, {
+      mode: job.model3dResume?.mode ?? "text-to-3d",
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    if (poll.status !== "completed" || !poll.downloadUrl) {
+      throw new Error("The provider no longer has a downloadable copy of this completed GLB");
+    }
+    const artifact = await downloadModel3dArtifact(config, poll.downloadUrl, {
+      maxBytes, ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    if (artifact.contentHash !== job.contentHash) {
+      throw new Error("The provider's GLB does not match the completed operation's SHA-256");
+    }
+    const persisted = await opts.persistArtifact({ ...artifact, job, providerJobId: job.providerJobId });
+    const localPath = typeof persisted === "string" ? persisted : persisted.localPath;
+    const latest = opts.journal.getJob(job.jobId) ?? job;
+    job = latest.localPath ? latest : opts.journal.recordCompleted(job.jobId, {
+      localPath, contentHash: artifact.contentHash, mediaType: artifact.mediaType, expectedVersion: latest.version,
+    });
+    bytes = artifact.bytes;
+  } else {
+    throw new Error("The completed GLB is unavailable in the local artifact cache");
+  }
+  if (!hasValidGlbHeader(bytes) || bytes.byteLength > maxBytes || sha256Hex(bytes) !== job.contentHash) {
+    throw new Error("The cached GLB failed size, format or SHA-256 verification");
+  }
+  return {
+    outcome: { ...jobIdentity(job, config), outcome: "completed", bytes, mediaType: "model/gltf-binary", costUsd: job.costUsd },
+    job, reused: true, contentHash: job.contentHash,
+    ...(job.localPath ? { localPath: job.localPath } : {}),
+  };
+}
+
+async function continueModel3dJob(
+  opts: Model3dExecutionOptions,
+  initialJob: MediaJobRecord,
+  config: Model3dProviderConfig,
+  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr">,
+): Promise<GenerateModel3dWithJournalResult> {
+  const { journal, signal } = opts;
+  let job = initialJob;
+  const pollOptions = { mode: settings.mode, ...(signal ? { signal } : {}) };
+  const deadline = Date.now() + (opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
+  const maxPollAttempts = opts.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS;
+  const sleep = opts.sleepImpl ?? defaultSleep;
+  try {
+    for (let attempt = 0; attempt < maxPollAttempts && Date.now() <= deadline; attempt++) {
+      const providerJobId = job.providerJobId;
+      if (!providerJobId) return currentJobResult(job, config);
+      signal?.throwIfAborted();
+      const { downloadUrl, ...poll } = await pollModel3dJob(config, providerJobId, pollOptions);
+      if (poll.errorMessage) poll.errorMessage = safeErrorMessage(poll.errorMessage, config.apiKey, config.diagnosticSecrets);
+      opts.onProgress?.({ job, poll });
+
+      if (poll.status === "pending" || poll.status === "running") {
+        if (attempt + 1 < maxPollAttempts && Date.now() < deadline) {
+          await sleep(opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS, signal);
+        }
+        continue;
+      }
+      if (poll.status === "failed") {
+        job = journal.recordFailed(job.jobId, {
+          errorMessage: poll.errorMessage ?? "Remote 3D generation failed",
+          confirmedNotExecuted: false,
+          expectedVersion: job.version,
+        });
+        return currentJobResult(job, config);
+      }
+      if (poll.status !== "completed" || !downloadUrl) {
+        throw new Error(poll.errorMessage ?? "Remote 3D generation did not return a GLB");
+      }
+
+      if (settings.refine && providerJobId.startsWith("preview:")) {
+        signal?.throwIfAborted();
+        const claim = journal.claimMeshyRefine(job.jobId, {
+          previewProviderJobId: providerJobId,
+          expectedVersion: job.version,
+          ...(opts.ownerPid !== undefined ? { ownerPid: opts.ownerPid } : {}),
+        });
+        job = claim.job;
+        if (!claim.claimed) {
+          return job.status === "completed" ? await completedModel3d(opts, job, config) : currentJobResult(job, config);
+        }
+        const refine = await submitMeshyRefineTask(config, { previewTaskId: providerJobId, enablePbr: settings.pbr }, signal);
+        job = journal.recordRemoteSubmitted(job.jobId, {
+          providerJobId: refine.providerJobId, expectedVersion: job.version,
+        });
+        continue;
+      }
+
+      const artifact = await downloadModel3dArtifact(config, downloadUrl, {
+        ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      let localPath: string | undefined;
+      if (opts.persistArtifact) {
+        const persisted = await opts.persistArtifact({ ...artifact, job, providerJobId });
+        localPath = typeof persisted === "string" ? persisted : persisted.localPath;
+      }
+      job = journal.recordCompleted(job.jobId, {
+        ...(localPath ? { localPath } : {}),
+        contentHash: artifact.contentHash,
+        mediaType: artifact.mediaType,
+        ...(poll.costUsd !== undefined ? { costUsd: poll.costUsd } : {}),
+        resultJson: JSON.stringify({ bytes: artifact.bytes.byteLength }),
+        expectedVersion: job.version,
+      });
+      return {
+        outcome: { ...jobIdentity(job, config), outcome: "completed", bytes: artifact.bytes, mediaType: artifact.mediaType, costUsd: job.costUsd },
+        job, reused: false, contentHash: artifact.contentHash, ...(localPath ? { localPath } : {}),
+      };
+    }
+    throw new Error("Timed out waiting for remote 3D generation task");
+  } catch (err) {
+    const latest = journal.getJob(job.jobId);
+    if (latest && latest.version !== job.version) {
+      return latest.status === "completed" ? completedModel3d(opts, latest, config) : currentJobResult(latest, config);
+    }
+    if (job.status === "completed") throw err;
+    const confirmedRefineRejection = job.status === "claimed" && job.previewProviderJobId &&
+      err instanceof Model3dProviderError && err.confirmedNotExecuted;
+    const failure = { errorMessage: safeErrorMessage(err, config.apiKey, config.diagnosticSecrets), expectedVersion: job.version };
+    job = confirmedRefineRejection
+      ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: false })
+      : journal.recordUnknownOutcome(job.jobId, failure);
+    return currentJobResult(job, config);
+  }
+}
+
+export async function generateModel3dWithJournal(
+  params: GenerateModel3dWithJournalParams,
+): Promise<GenerateModel3dWithJournalResult> {
+  const req = Model3dGenerationRequestSchema.parse(params.request);
+  const { config, journal, signal } = params;
+  const providerId = config.providerId ?? req.providerId ?? (config.protocol === "tripo-3d" ? "tripo" : "meshy");
+  const model = req.modelId ?? config.model ?? (config.protocol === "tripo-3d" ? DEFAULT_TRIPO_MODEL : DEFAULT_MESHY_MODEL);
+  const model3dResume = {
+    protocol: config.protocol,
+    endpointFingerprint: model3dEndpointFingerprint(config),
+    mode: req.mode,
+    refine: config.protocol === "meshy-3d" && req.mode === "text-to-3d" && req.texture && params.meshyRefine !== false,
+    pbr: req.texture && req.pbr,
+  };
+  const legacyRequestFingerprint = computeModel3dRequestFingerprint({ protocol: config.protocol, providerId, model, request: req });
+  const secrets = [...(config.apiKey ? [config.apiKey] : []), ...(config.diagnosticSecrets ?? [])];
+  const requestFingerprint = computeCanonicalFingerprint({
+    request: legacyRequestFingerprint,
+    endpoint: model3dResume.endpointFingerprint,
+    refine: model3dResume.refine,
+  });
+  const claim = journal.claimSubmission({
+    projectId: params.projectId,
+    kind: "model3d",
+    providerId: redactMediaProviderText(providerId, secrets),
+    providerAccountId: req.providerAccountId,
+    model: redactMediaProviderText(model, secrets),
+    idempotencyKey: req.idempotencyKey,
+    operationScoped: true,
+    requestFingerprint,
+    legacyRequestFingerprint,
+    model3dResume,
+    ...(params.ownerPid !== undefined ? { ownerPid: params.ownerPid } : {}),
+  });
+  let job = claim.job;
+  if (claim.action === "reuse_completed") return completedModel3d(params, job, config);
+  if (claim.action === "in_progress" || claim.action === "failed_terminal") return currentJobResult(job, config);
+
+  if (claim.action === "submit") {
+    try {
+      const submitted = await submitModel3dJob(config, req, signal);
+      job = journal.recordRemoteSubmitted(job.jobId, { providerJobId: submitted.providerJobId, expectedVersion: job.version });
+    } catch (err) {
+      const failure = { errorMessage: safeErrorMessage(err, config.apiKey, config.diagnosticSecrets), expectedVersion: job.version };
+      job = err instanceof Model3dProviderError && err.confirmedNotExecuted
+        ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+        : journal.recordUnknownOutcome(job.jobId, failure);
+      return currentJobResult(job, config);
+    }
+  }
+  return continueModel3dJob(params, job, config, model3dResume);
+}
+
+/** Resume from a journal row. Only a known provider task may be polled; initial POSTs are never replayed here. */
+export async function resumeModel3dWithJournal(
+  opts: Model3dExecutionOptions,
+  jobId: string,
+  config?: Model3dProviderConfig,
+): Promise<GenerateModel3dWithJournalResult> {
+  const { action, job } = opts.journal.resumeJob(jobId);
+  const settings = job.model3dResume;
+  if (config && settings && model3dEndpointFingerprint(config) !== settings.endpointFingerprint) {
+    config = undefined;
+  }
+  if (action === "reuse_completed") return completedModel3d(opts, job, config);
+  if (action !== "poll_remote") return currentJobResult(job, config);
+  if (!config) throw new Error("Reconnect the original 3D provider endpoint to resume this operation");
+  return continueModel3dJob(opts, job, config, settings ?? { mode: "text-to-3d", refine: false, pbr: false });
+}

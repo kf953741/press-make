@@ -60,6 +60,7 @@ export class StudioWorkerBridge {
       workerEntryPath: string;
       driveHelperPath?: string;
       studioSkillsDir?: string;
+      libraryRoots?: readonly string[];
       engineOptions: Phaser2DEngineOptions;
       enginesOptions?: StudioEnginesOptions;
       playtest: PlaytestExecutor;
@@ -382,6 +383,7 @@ export class StudioWorkerBridge {
         driveHelperPath: this.opts.driveHelperPath,
         externalStagingBaseDir,
         studioSkillsDir: this.opts.studioSkillsDir,
+        libraryRoots: this.opts.libraryRoots,
       }, [workerPort]);
     });
 
@@ -425,6 +427,8 @@ export class StudioWorkerBridge {
       "generateAndAdoptAsset",
       "generateTtsAsset",
       "processWorkspaceImage",
+      "convertBlendToGlb",
+      "useAssetFromLibrary",
       "adoptInlineGeneratedImage",
       "updateLockedRules",
     ]);

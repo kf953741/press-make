@@ -72,6 +72,15 @@ export const IPC_CHANNELS = {
   checkWorkspacePixelArt: "pressmake:checkWorkspacePixelArt",
   synthesizeProceduralAudio: "pressmake:synthesizeProceduralAudio",
   generateProcedural3DProp: "pressmake:generateProcedural3DProp",
+  generateSfxAsset: "pressmake:generateSfxAsset",
+  generateMusicAsset: "pressmake:generateMusicAsset",
+  generateModel3dAsset: "pressmake:generateModel3dAsset",
+  resumeMediaOperation: "pressmake:resumeMediaOperation",
+  probeBlenderStatus: "pressmake:probeBlenderStatus",
+  convertBlendToGlb: "pressmake:convertBlendToGlb",
+  searchAssetLibrary: "pressmake:searchAssetLibrary",
+  importAssetToUserLibrary: "pressmake:importAssetToUserLibrary",
+  useAssetFromLibrary: "pressmake:useAssetFromLibrary",
   adoptInlineGeneratedImage: "pressmake:adoptInlineGeneratedImage",
   updateLockedRules: "pressmake:updateLockedRules",
   updateArtDirection: "pressmake:updateArtDirection",
@@ -124,6 +133,7 @@ export const IPC_CHANNELS = {
   getMediaCapabilities: "pressmake:getMediaCapabilities",
   pickProjectDirectory: "pressmake:dialog:pickProjectDirectory",
   pickLocalImage: "pressmake:dialog:pickLocalImage",
+  pickLocalAssetFile: "pressmake:dialog:pickLocalAssetFile",
   pickExportZipPath: "pressmake:dialog:pickExportZipPath",
   pickExportHtmlPath: "pressmake:dialog:pickExportHtmlPath",
   pickExportClipPath: "pressmake:dialog:pickExportClipPath",
@@ -329,6 +339,8 @@ export interface MainToWorkerRpcRequest {
     | "checkWorkspacePixelArt"
     | "synthesizeProceduralAudio"
     | "generateProcedural3DProp"
+    | "convertBlendToGlb"
+    | "useAssetFromLibrary"
     | "adoptInlineGeneratedImage"
     | "updateLockedRules"
     | "updateArtDirection"

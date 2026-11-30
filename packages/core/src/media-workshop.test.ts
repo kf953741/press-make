@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { crc32, deflateSync } from "node:zlib";
+import { encode as encodeJpeg } from "jpeg-js";
 import { MAX_PIXEL_ART_TARGET_DIMENSION, PixelArtCheckReportSchema } from "@pressmake/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,7 +11,10 @@ import {
   checkPixelArtRgba,
   createRestrictedWorkspaceOps,
   cropRgba,
+  decodeImageRgba,
   decodePngRgba,
+  downscalePngDataUrlForAi,
+  emitAtlasJson,
   encodePngRgba,
   fixPixelArtRgba,
   generateProceduralWavAudio,
@@ -19,6 +23,7 @@ import {
   resizeRgba,
   synthesizeProceduralWavBuffer,
   trimTransparentRgba,
+  type SpriteAtlasJson,
 } from "./index.js";
 
 function makePixelSprite(logicalSize = 16, scale = 4, uneven = false): { width: number; height: number; rgba: Uint8Array } {
@@ -343,4 +348,351 @@ describe("@pressmake/core media-workshop", () => {
     })).resolves.toMatchObject({ outputPath: "sprite.png", width: 8, height: 8 });
     expect(writeBytes).toHaveBeenCalledOnce();
   });
+
+  it("decodes JPEG images via decodeImageRgba, rewrites omitted .jpg outputPath to .png, and downscales JPEG data URLs", async () => {
+    const w = 32;
+    const h = 32;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const inner = x >= 8 && x < 24 && y >= 8 && y < 24;
+        rgba[i] = inner ? 220 : 250;
+        rgba[i + 1] = inner ? 40 : 250;
+        rgba[i + 2] = inner ? 50 : 250;
+        rgba[i + 3] = 255;
+      }
+    }
+    const jpegBuf = encodeJpeg({ width: w, height: h, data: Buffer.from(rgba) }, 95).data;
+    const decoded = decodeImageRgba(jpegBuf);
+    expect(decoded.width).toBe(w);
+    expect(decoded.height).toBe(h);
+    expect(decoded.rgba.byteLength).toBe(w * h * 4);
+    // Center pixel stays bright red, corner pixel stays near-white
+    const centerIdx = (16 * w + 16) * 4;
+    expect(decoded.rgba[centerIdx]).toBeGreaterThan(190);
+    expect(decoded.rgba[centerIdx + 1]).toBeLessThan(80);
+    expect(decoded.rgba[centerIdx + 3]).toBe(255);
+    expect(decoded.rgba[0]).toBeGreaterThan(230);
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-jpeg-ws-"));
+    dirs.push(dir);
+    const ops = createRestrictedWorkspaceOps(dir);
+    await ops.writeBytes("assets/hero.jpg", jpegBuf);
+
+    const processed = await processImageInWorkspace(ops, {
+      op: "bg_remove",
+      inputPath: "assets/hero.jpg",
+      tolerance: 36,
+      feather: 0,
+    });
+    expect(processed.outputPath).toBe("assets/hero.png");
+    const outPng = decodePngRgba(await ops.readBytes("assets/hero.png"));
+    expect(outPng.rgba[3]).toBe(0);
+    expect(outPng.rgba[centerIdx + 3]).toBe(255);
+
+    const split = await processImageInWorkspace(ops, {
+      op: "grid_split",
+      inputPath: "assets/hero.jpg",
+      cols: 2,
+      rows: 2,
+    });
+    expect(split.frames).toEqual([
+      "assets/hero_00.png",
+      "assets/hero_01.png",
+      "assets/hero_02.png",
+      "assets/hero_03.png",
+    ]);
+
+    const check = await checkPixelArtInWorkspace(ops, "assets/hero.jpg");
+    expect(check.width).toBe(w);
+    expect(check.height).toBe(h);
+
+    // Large noisy JPEG downscales cleanly via downscalePngDataUrlForAi
+    const bigW = 160;
+    const bigH = 160;
+    const bigRgba = new Uint8Array(bigW * bigH * 4);
+    for (let y = 0; y < bigH; y++) {
+      for (let x = 0; x < bigW; x++) {
+        const i = (y * bigW + x) * 4;
+        bigRgba[i] = (x * 7 + y * 3) & 255;
+        bigRgba[i + 1] = (x * 11 ^ y * 5) & 255;
+        bigRgba[i + 2] = (y * 13) & 255;
+        bigRgba[i + 3] = 255;
+      }
+    }
+    const bigJpeg = encodeJpeg({ width: bigW, height: bigH, data: Buffer.from(bigRgba) }, 95).data;
+    const jpegDataUrl = `data:image/jpeg;base64,${bigJpeg.toString("base64")}`;
+    const downscaled = downscalePngDataUrlForAi(jpegDataUrl, 32);
+    expect(downscaled.startsWith("data:image/png;base64,")).toBe(true);
+    const downDecoded = decodePngRgba(Buffer.from(downscaled.slice("data:image/png;base64,".length), "base64"));
+    expect(downDecoded.width).toBe(32);
+    expect(downDecoded.height).toBe(32);
+  });
+
+  it("decodes lossless WebP (VP8L & VP8X+VP8L) pixel-accurately and rejects lossy VP8 / animated WebP clearly", async () => {
+    // Real libwebp (cwebp -lossless -exact) fixtures: 8x8 indexed+alpha sprite & 16x16 predictor/color gradient
+    const smallVp8l = Buffer.from(
+      "UklGRkIAAABXRUJQVlA4TDUAAAAvB8ABEBcgEEhi259oErFgMn/MMLrEgsmI8mfrEpAk06XlxT+qgEwYYl79AwgrRET/I1gfAAA=",
+      "base64",
+    );
+    const gradVp8l = Buffer.from(
+      "UklGRjQAAABXRUJQVlA4TCcAAAAvD8ADEM1lRP9jEYUY8P5HgUjbphLm3/Dh6UCEgKDI/9EmgLSGvwUA",
+      "base64",
+    );
+    const lossyVp8 = Buffer.from(
+      "UklGRpYAAABXRUJQVlA4WAoAAAAQAAAABwAABwAAQUxQSBIAAAABD/DA/4iIIBBI2l97iIj+Rw5WUDggXgAAAFACAJ0BKggACAABQCYliALsBpR7YAbk3XvXIAD+/P7w+s/+yP/X6cua6vtG53GvP79Sx1hlb4ZL7w/65t+JS+qaEuC6HzEFpd/8QHx4S/5DP/SH//Od/n5vn8ngAAA=",
+      "base64",
+    );
+
+    const dSmall = decodeImageRgba(smallVp8l);
+    expect(dSmall.width).toBe(8);
+    expect(dSmall.height).toBe(8);
+    expect(Array.from(dSmall.rgba.subarray(0, 4))).toEqual([250, 250, 250, 128]);
+    expect(Array.from(dSmall.rgba.subarray((3 * 8 + 3) * 4, (3 * 8 + 3) * 4 + 4))).toEqual([220, 60, 40, 255]);
+
+    const dGrad = decodeImageRgba(gradVp8l);
+    expect(dGrad.width).toBe(16);
+    expect(dGrad.height).toBe(16);
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const i = (y * 16 + x) * 4;
+        expect([dGrad.rgba[i], dGrad.rgba[i + 1], dGrad.rgba[i + 2], dGrad.rgba[i + 3]]).toEqual([
+          (x * 16) & 255,
+          (y * 16) & 255,
+          ((x + y) * 8) & 255,
+          x === 0 || y === 0 ? 0 : 255,
+        ]);
+      }
+    }
+
+    // Wrap VP8L inside VP8X + odd-length EXIF chunk to verify extended WebP container + RIFF padding
+    const makeRiffChunk = (fourcc: string, payload: Buffer): Buffer => {
+      const hdr = Buffer.alloc(8);
+      hdr.write(fourcc, 0, "ascii");
+      hdr.writeUInt32LE(payload.byteLength, 4);
+      return Buffer.concat([hdr, payload, payload.byteLength & 1 ? Buffer.from([0]) : Buffer.alloc(0)]);
+    };
+    const vp8xHeader = Buffer.alloc(10);
+    vp8xHeader[0] = 0x18; // EXIF | Alpha
+    vp8xHeader[4] = 7;
+    vp8xHeader[7] = 7;
+    const vp8xBody = Buffer.concat([
+      Buffer.from("WEBP", "ascii"),
+      makeRiffChunk("VP8X", vp8xHeader),
+      makeRiffChunk("EXIF", Buffer.from("Exif\0\0odd")),
+      smallVp8l.subarray(12),
+    ]);
+    const riffHdr = Buffer.alloc(8);
+    riffHdr.write("RIFF", 0, "ascii");
+    riffHdr.writeUInt32LE(vp8xBody.byteLength, 4);
+    const vp8xWebp = Buffer.concat([riffHdr, vp8xBody]);
+    expect(decodeImageRgba(vp8xWebp)).toEqual(dSmall);
+
+    // Omitted outputPath rewrites .webp -> .png in workspace
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-webp-ws-"));
+    dirs.push(dir);
+    const ops = createRestrictedWorkspaceOps(dir);
+    await ops.writeBytes("assets/sprite.webp", vp8xWebp);
+    const res = await processImageInWorkspace(ops, { op: "bg_remove", inputPath: "assets/sprite.webp", feather: 0 });
+    expect(res.outputPath).toBe("assets/sprite.png");
+    const outPng = decodePngRgba(await ops.readBytes("assets/sprite.png"));
+    expect(outPng.rgba[3]).toBe(0);
+    expect(outPng.rgba[(3 * 8 + 3) * 4 + 3]).toBe(255);
+
+    // Lossy VP8 throws a clear structured error (never an opaque PNG signature error)
+    expect(() => decodeImageRgba(lossyVp8)).toThrow(/Unsupported lossy WebP \(VP8\).*PNG or JPEG/i);
+    expect(() => decodeImageRgba(lossyVp8)).not.toThrow(/PNG signature/i);
+
+    // Animated VP8X rejected cleanly
+    const animHeader = Buffer.from(vp8xHeader);
+    animHeader[0] = 0x02;
+    const animBody = Buffer.concat([Buffer.from("WEBP", "ascii"), makeRiffChunk("VP8X", animHeader), smallVp8l.subarray(12)]);
+    const animHdr = Buffer.alloc(8);
+    animHdr.write("RIFF", 0, "ascii");
+    animHdr.writeUInt32LE(animBody.byteLength, 4);
+    expect(() => decodeImageRgba(Buffer.concat([animHdr, animBody]))).toThrow(/Animated WebP/i);
+  });
+
+  it("mutates ONLY alpha bytes in removeBackgroundRgba (exact RGB byte-equality across all pixels)", () => {
+    const w = 12;
+    const h = 12;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const inOuterRing = x >= 2 && x <= 9 && y >= 2 && y <= 9;
+        const inBody = x >= 3 && x <= 8 && y >= 3 && y <= 8;
+        const inEnclosedHole = x >= 5 && x <= 6 && y >= 5 && y <= 6;
+        if (inEnclosedHole) {
+          // Same color as border background, but enclosed by opaque foreground -> must stay opaque!
+          rgba.set([245, 240, 235, 255], i);
+        } else if (inBody) {
+          rgba.set([200, 45, 70, 255], i);
+        } else if (inOuterRing) {
+          // Within tolerance+feather of background so feathering modifies alpha!
+          rgba.set([225, 222, 219, 255], i);
+        } else {
+          // Border background with slight per-pixel variation inside tolerance
+          rgba.set([245 - (x % 3), 240 - (y % 3), 235, 255], i);
+        }
+      }
+    }
+    const origSnapshot = new Uint8Array(rgba);
+    const input = { width: w, height: h, rgba };
+
+    for (const feather of [16, 0]) {
+      const out = removeBackgroundRgba(input, { tolerance: 12, feather });
+      // Input buffer itself must never be mutated
+      expect(Buffer.from(input.rgba).equals(Buffer.from(origSnapshot))).toBe(true);
+      // Border background pixel cleared to alpha=0
+      expect(out.rgba[3]).toBe(0);
+      // Enclosed interior hole pixel NOT connected to border stays alpha=255
+      expect(out.rgba[(5 * w + 5) * 4 + 3]).toBe(255);
+      // Solid body pixel stays alpha=255
+      expect(out.rgba[(4 * w + 4) * 4 + 3]).toBe(255);
+      // Feathered boundary pixel has intermediate alpha when feather > 0
+      const ringAlpha = out.rgba[(2 * w + 5) * 4 + 3]!;
+      if (feather > 0) {
+        expect(ringAlpha).toBeGreaterThan(0);
+        expect(ringAlpha).toBeLessThan(255);
+      } else {
+        expect(ringAlpha).toBe(255);
+      }
+      // CRITICAL: R, G, B bytes MUST remain byte-for-byte identical for EVERY pixel (cleared, feathered, and opaque!)
+      for (let i = 0; i < origSnapshot.length; i += 4) {
+        expect(out.rgba[i]).toBe(origSnapshot[i]);
+        expect(out.rgba[i + 1]).toBe(origSnapshot[i + 1]);
+        expect(out.rgba[i + 2]).toBe(origSnapshot[i + 2]);
+      }
+    }
+  });
+
+  it("exports Phaser 3 / PixiJS standard JSON hash atlas via emitAtlasJson and grid_split emitAtlasJson", async () => {
+    const direct = emitAtlasJson({
+      imagePath: "assets/sheets/hero-run.png",
+      imageWidth: 128,
+      imageHeight: 64,
+      cols: 4,
+      rows: 2,
+      prefix: "hero_run",
+    });
+    expect(direct.meta).toEqual({
+      app: "pressmake",
+      version: "1",
+      image: "hero-run.png",
+      format: "RGBA8888",
+      size: { w: 128, h: 64 },
+      scale: "1",
+    });
+    expect(Object.keys(direct.frames)).toHaveLength(8);
+    expect(direct.frames["hero_run_05"]).toEqual({
+      frame: { x: 32, y: 32, w: 32, h: 32 },
+      rotated: false,
+      trimmed: false,
+      spriteSourceSize: { x: 0, y: 0, w: 32, h: 32 },
+      sourceSize: { w: 32, h: 32 },
+      pivot: { x: 0.5, y: 0.5 },
+    });
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-atlas-ws-"));
+    dirs.push(dir);
+    const ops = createRestrictedWorkspaceOps(dir);
+    // 32x16 sheet with 2x1 tiles: left tile opaque, right tile completely transparent
+    const sheetRgba = new Uint8Array(32 * 16 * 4);
+    for (let y = 2; y < 14; y++) {
+      for (let x = 2; x < 14; x++) {
+        sheetRgba.set([80, 200, 120, 255], (y * 32 + x) * 4);
+      }
+    }
+    await ops.writeBytes("assets/sheets/slime.png", encodePngRgba({ width: 32, height: 16, rgba: sheetRgba }));
+
+    // Untracked atlasPath rejected before writing any frames
+    const writeSpy = vi.spyOn(ops, "writeBytes");
+    await expect(
+      processImageInWorkspace(ops, {
+        op: "grid_split",
+        inputPath: "assets/sheets/slime.png",
+        cols: 2,
+        rows: 1,
+        emitAtlasJson: true,
+        atlasPath: "dist/slime.atlas.json",
+      }),
+    ).rejects.toThrow(/Ignored path.*tracked source/);
+    expect(writeSpy).not.toHaveBeenCalled();
+    writeSpy.mockRestore();
+
+    // Valid grid_split + emitAtlasJson + skipEmpty writes atlas matching non-empty frames
+    const split = await processImageInWorkspace(ops, {
+      op: "grid_split",
+      inputPath: "assets/sheets/slime.png",
+      cols: 2,
+      rows: 1,
+      skipEmpty: true,
+      emitAtlasJson: true,
+    });
+    expect(split.frameCount).toBe(1);
+    expect(split.atlasPath).toBe("assets/sheets/slime.atlas.json");
+    const atlas = JSON.parse(await ops.readText("assets/sheets/slime.atlas.json")) as SpriteAtlasJson;
+    expect(atlas.meta).toEqual({
+      app: "pressmake",
+      version: "1",
+      image: "slime.png",
+      format: "RGBA8888",
+      size: { w: 32, h: 16 },
+      scale: "1",
+    });
+    expect(Object.keys(atlas.frames)).toEqual(["slime_00"]);
+    expect(atlas.frames["slime_00"]?.frame).toEqual({ x: 0, y: 0, w: 16, h: 16 });
+  });
+});
+
+it("rejects excessive VP8L Huffman groups even for a one-pixel image", () => {
+  const bits: number[] = [];
+  const append = (value: number, count: number) => {
+    for (let i = 0; i < count; i++) bits.push((value >>> i) & 1);
+  };
+  append(0, 32); // 1×1, base VP8L format.
+  append(0, 1); // No transforms.
+  append(0, 1); // No color cache.
+  append(1, 1); // A Huffman group image follows.
+  append(0, 3); // One group image pixel.
+  append(0, 1); // No group image color cache.
+  for (const symbol of [0, 8, 0, 0, 0]) {
+    append(1, 1); // Simple code.
+    append(0, 1); // Single symbol.
+    append(symbol > 1 ? 1 : 0, 1);
+    append(symbol, symbol > 1 ? 8 : 1);
+  }
+  // The group image's red/green fields select group 2048. There is ample
+  // compressed data for the old bit-count check, but no tables should be read.
+  const payload = Buffer.alloc(1 + Math.ceil(bits.length / 8) + 4096);
+  payload[0] = 0x2f;
+  for (const [i, bit] of bits.entries()) payload[1 + (i >> 3)]! |= bit << (i % 8);
+  const webp = Buffer.alloc(20 + payload.length + (payload.length % 2));
+  webp.write("RIFF", 0);
+  webp.writeUInt32LE(webp.length - 8, 4);
+  webp.write("WEBPVP8L", 8);
+  webp.writeUInt32LE(payload.length, 16);
+  payload.copy(webp, 20);
+  expect(() => decodeImageRgba(webp)).toThrow(/aggregate Huffman group budget/);
+});
+
+it("writes the atlas texture path relative to the atlas directory", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-atlas-relative-"));
+  try {
+    const ops = createRestrictedWorkspaceOps(root);
+    const imagePath = "assets/textures/robot.png";
+    const atlasPath = "assets/animations/robot.atlas.json";
+    const png = encodePngRgba({ width: 4, height: 4, rgba: new Uint8Array(4 * 4 * 4).fill(255) });
+    await ops.writeBytes(imagePath, png);
+    await processImageInWorkspace(ops, {
+      op: "grid_split", inputPath: imagePath, outputDir: "assets/frames", rows: 2, cols: 2, emitAtlasJson: true, atlasPath,
+    });
+    const atlas = JSON.parse(await ops.readText(atlasPath)) as SpriteAtlasJson;
+    expect(atlas.meta.image).toBe("../textures/robot.png");
+    expect(path.posix.normalize(path.posix.join(path.posix.dirname(atlasPath), atlas.meta.image))).toBe(imagePath);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

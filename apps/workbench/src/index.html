@@ -842,6 +842,52 @@
                 </div>
               </div>
 
+              <!-- Wave 2: AI SFX & BGM Studio (ElevenLabs / Procedural) -->
+              <div class="tts-studio-section" id="assets-ai-audio-section">
+                <div class="panel-head">
+                  <div class="panel-head-title-row">
+                    <h4>AI 音效与背景音乐工坊（ElevenLabs）</h4>
+                    <button class="cap-status-badge" id="ai-audio-cap-badge" type="button">按能力配置</button>
+                  </div>
+                  <span>通过 ElevenLabs SFX v3 / Music API 或程序化兜底生成游戏音效与 BGM，带体积预算体检</span>
+                </div>
+                <div class="tts-controls-card" id="ai-audio-controls-box">
+                  <div class="tts-grid">
+                    <label class="field-label">
+                      <span>生成类型</span>
+                      <select id="ai-audio-kind-select" class="text-field">
+                        <option value="sfx">游戏音效（SFX）</option>
+                        <option value="music">背景音乐（BGM）</option>
+                      </select>
+                    </label>
+                    <label class="field-label">
+                      <span>时长（秒）</span>
+                      <input id="ai-audio-duration-input" class="text-field" type="number" min="0.5" max="30" step="0.5" value="2.5" />
+                    </label>
+                    <label class="checkbox-inline"><input id="ai-audio-loop-check" type="checkbox" /> 可循环 / 纯器乐</label>
+                  </div>
+                  <label class="field-label">
+                    <span>提示词</span>
+                    <input id="ai-audio-prompt-input" class="text-field" type="text" placeholder="例如：清脆的金币收集音效，带微弱金属共鸣" />
+                  </label>
+                  <div class="tts-actions-row">
+                    <span class="agent-muted" id="ai-audio-status-hint">配置 ElevenLabs API Key 后自动启用 AI 音效与 BGM</span>
+                    <div class="tts-btn-group">
+                      <button class="primary-btn" id="btn-ai-audio-generate" type="button">生成新音频</button>
+                    </div>
+                  </div>
+                  <div class="secret-row">
+                    <label for="ai-audio-operation-id">任务 ID</label>
+                    <input id="ai-audio-operation-id" class="text-field" type="text" maxlength="128" spellcheck="false" />
+                    <button class="outline-btn" id="btn-ai-audio-resume" type="button">读取任务结果</button>
+                  </div>
+                  <div class="tts-preview-box hidden" id="ai-audio-preview-box">
+                    <div class="tts-preview-meta" id="ai-audio-preview-meta"></div>
+                    <audio id="ai-audio-preview-audio" controls></audio>
+                  </div>
+                </div>
+              </div>
+
               <!-- M11: 0-Cost Procedural Low-Poly 3D (.glb) Prop Workshop -->
               <div class="prop3d-studio-section" id="assets-3d-section">
                 <div class="panel-head">
@@ -899,6 +945,96 @@
                   </div>
                 </div>
               </div>
+
+              <!-- Wave 2: AI 3D Generation (Tripo / Meshy) & Blender .blend -> .glb -->
+              <div class="prop3d-studio-section" id="assets-ai-3d-section">
+                <div class="panel-head">
+                  <div class="panel-head-title-row">
+                    <h4>AI 3D 建模（Tripo / Meshy）与 Blender 转换</h4>
+                    <button class="cap-status-badge" id="ai-3d-cap-badge" type="button">配置 3D 服务</button>
+                  </div>
+                  <span>文本生成 PBR glTF (.glb) 资产（内置防重复扣费任务日志），或调用本机 Blender 4.0+ 转换 .blend 文件</span>
+                </div>
+                <div class="tts-controls-card">
+                  <div class="tts-grid">
+                    <label class="field-label">
+                      <span>面数预算预设</span>
+                      <select id="ai-3d-poly-select" class="text-field">
+                        <option value="5000">道具低模（~5,000 面）</option>
+                        <option value="10000" selected>均衡主角（~10,000 面）</option>
+                        <option value="18000">精细模型（~18,000 面）</option>
+                      </select>
+                    </label>
+                    <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> 启用 PBR 材质贴图</label>
+                  </div>
+                  <label class="field-label">
+                    <span>3D 资产描述</span>
+                    <input id="ai-3d-prompt-input" class="text-field" type="text" placeholder="例如：卡通低多边形灯塔，红白条纹，温暖发光灯罩" />
+                  </label>
+                  <div class="tts-actions-row">
+                    <span class="agent-muted" id="ai-3d-status-hint">支持 Tripo V3 与 Meshy BYOK；生成后可直接在 WebGL PBR 预览台检查</span>
+                    <div class="tts-btn-group">
+                      <button class="outline-btn" id="btn-blender-probe" type="button">检测 Blender</button>
+                      <button class="primary-btn" id="btn-ai-3d-generate" type="button">生成新 3D (.glb)</button>
+                    </div>
+                  </div>
+                  <div class="secret-row">
+                    <label for="ai-3d-operation-id">任务 ID</label>
+                    <input id="ai-3d-operation-id" class="text-field" type="text" maxlength="128" spellcheck="false" />
+                    <button class="outline-btn" id="btn-ai-3d-resume" type="button">读取任务结果</button>
+                  </div>
+                  <div class="tts-grid" style="margin-top:8px;">
+                    <label class="field-label">
+                      <span>工作区 .blend 输入路径</span>
+                      <input id="blender-input-path" class="text-field" type="text" placeholder="assets/models/hero.blend" />
+                    </label>
+                    <label class="field-label">
+                      <span>输出 .glb 路径</span>
+                      <div class="secret-row">
+                        <input id="blender-output-path" class="text-field" type="text" placeholder="assets/models/hero.glb" />
+                        <button class="outline-btn" id="btn-blender-convert" type="button">转换 .glb</button>
+                      </div>
+                    </label>
+                  </div>
+                  <span class="agent-muted" id="blender-status-hint" role="status"></span>
+                </div>
+              </div>
+
+              <!-- Wave 2: Persistent Cross-Project Asset Library -->
+              <div class="tts-studio-section" id="assets-library-section">
+                <div class="panel-head">
+                  <div class="panel-head-title-row">
+                    <h4>跨项目本地资产库</h4>
+                    <span class="secret-badge saved">SHA-256 去重 · 自动写 CREDITS.md</span>
+                  </div>
+                  <span>跨项目沉淀与复用 2D 贴图、音频与 3D 模型，导入时自动追踪署名与许可协议</span>
+                </div>
+                <div class="tts-controls-card">
+                  <div class="tts-grid">
+                    <label class="field-label">
+                      <span>搜索资产库</span>
+                      <input id="library-search-input" class="text-field" type="text" placeholder="按名称、路径或标签搜索…" />
+                    </label>
+                    <label class="field-label">
+                      <span>类型筛选</span>
+                      <select id="library-kind-select" class="text-field">
+                        <option value="all">全部类型</option>
+                        <option value="image">图片 / 贴图</option>
+                        <option value="audio">音效 / 配音</option>
+                        <option value="model3d">3D 模型 (.glb)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="tts-actions-row">
+                    <span class="agent-muted" id="library-status-hint">点击「刷新检索」查看可用资产，或将本地素材加入全局资产库</span>
+                    <div class="tts-btn-group">
+                      <button class="outline-btn" id="btn-library-import-local" type="button">导入到资产库</button>
+                      <button class="primary-btn" id="btn-library-refresh" type="button">刷新检索</button>
+                    </div>
+                  </div>
+                  <div class="workspace-media-list" id="library-results-list"></div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -946,10 +1082,22 @@
                   <div class="lightbox-glb-controls">
                     <span class="agent-muted" id="lightbox-glb-stats">拖拽旋转 · 滚轮缩放</span>
                     <div class="lightbox-glb-btn-group" id="lightbox-glb-buttons">
+                      <select class="text-field" id="lightbox-glb-lighting-select" style="height:26px;font-size:11px;width:auto;" aria-label="3D 照明预设">
+                        <option value="studio">摄影棚光</option>
+                        <option value="warm">暖色日光</option>
+                        <option value="neutral">中性棚光</option>
+                      </select>
                       <button class="outline-btn active" id="btn-lightbox-glb-spin" type="button">自动旋转</button>
                       <button class="outline-btn" id="btn-lightbox-glb-wire" type="button">线框模式</button>
                       <button class="outline-btn" id="btn-lightbox-glb-reset" type="button">重置视角</button>
                     </div>
+                  </div>
+                  <div class="lightbox-anim-controls hidden" id="lightbox-glb-anim-controls">
+                    <label>
+                      <span>动画片段</span>
+                      <select class="text-field" id="lightbox-glb-clip-select" style="height:26px;font-size:11px;width:auto;"></select>
+                    </label>
+                    <button class="primary-btn" id="btn-lightbox-glb-anim-toggle" type="button">暂停动画</button>
                   </div>
                 </div>
               </div>

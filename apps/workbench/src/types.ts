@@ -5,6 +5,9 @@ import type {
   ArtDirectionPresetId,
   AssetsManifest,
   AudioPresetId,
+  AudioAssetGenerationOutcome,
+  MediaOperationKind,
+  Model3dGenerationOutcome,
   BuiltinProviderOverride,
   ByokApiProtocol,
   ByokPresetId,
@@ -529,6 +532,24 @@ export interface StageProjectionSnapshot {
   perf?: StageProjectionPerf;
 }
 
+export type WorkbenchAudioAssetOutcome = AudioAssetGenerationOutcome & {
+  budget?: { bytes: number; kb: number; bitrateKbps: number; budgetStatus: string; recommendation?: string };
+};
+export type WorkbenchModel3dOutcome =
+  | (Omit<Extract<Model3dGenerationOutcome, { outcome: "completed" }>, "bytes"> & { bytes: number; glbBase64: string })
+  | Exclude<Model3dGenerationOutcome, { outcome: "completed" }>;
+
+export interface WorkshopProjectSession {
+  projectId: string;
+  projectSessionId: string;
+}
+export interface WorkshopAssetWriteRequest extends WorkshopProjectSession {
+  expectedRevision: number;
+  expectedCasVersion: number;
+  turnToken: string;
+}
+export type WorkshopAssetWriteResult<T> = TurnExecutionResult & { assetResult?: T };
+
 export interface PressMakeDesktopBridge {
   getDesktopInfo(): Promise<DesktopInfo>;
   getHostStatus(): Promise<Record<string, unknown>>;
@@ -712,6 +733,8 @@ export interface PressMakeDesktopBridge {
     cols?: number;
     rows?: number;
     skipEmpty?: boolean;
+    emitAtlasJson?: boolean;
+    atlasPath?: string;
     targetWidth?: number;
     targetHeight?: number;
     mergeDistance?: number;
@@ -757,6 +780,89 @@ export interface PressMakeDesktopBridge {
     turnResult?: TurnExecutionResult;
     errorMessage?: string;
   }>;
+  generateSfxAsset?(req: WorkshopProjectSession & {
+    prompt: string;
+    providerId?: string;
+    model?: string;
+    durationSec?: number;
+    promptInfluence?: number;
+    loop?: boolean;
+    idempotencyKey: string;
+  }): Promise<WorkbenchAudioAssetOutcome>;
+  generateMusicAsset?(req: WorkshopProjectSession & {
+    prompt: string;
+    providerId?: string;
+    model?: string;
+    durationSec?: number;
+    instrumental?: boolean;
+    loop?: boolean;
+    idempotencyKey: string;
+  }): Promise<WorkbenchAudioAssetOutcome>;
+  generateModel3dAsset?(req: WorkshopProjectSession & {
+    prompt: string;
+    providerId?: string;
+    modelId?: string;
+    mode?: "text-to-3d" | "image-to-3d";
+    targetPolycount?: number;
+    texture?: boolean;
+    pbr?: boolean;
+    idempotencyKey: string;
+  }): Promise<WorkbenchModel3dOutcome>;
+  resumeMediaOperation?(req: WorkshopProjectSession & { kind: MediaOperationKind; operationId: string }): Promise<
+    | { kind: "sfx" | "music"; operationId: string; result: WorkbenchAudioAssetOutcome }
+    | { kind: "model3d"; operationId: string; result: WorkbenchModel3dOutcome }
+  >;
+  probeBlenderStatus?(): Promise<{
+    found: boolean;
+    compatible: boolean;
+    version: string | null;
+    binaryPath: string | null;
+    diagnostic: string | null;
+  }>;
+  convertBlendToGlb?(req: {
+    projectId: string;
+    projectSessionId: string;
+    inputRelPath: string;
+    outputRelPath: string;
+    timeoutMs?: number;
+  }): Promise<WorkshopAssetWriteResult<{
+    ok: true;
+    inputPath: string;
+    outputPath: string;
+    blenderVersion: string | null;
+    durationMs: number;
+  }>>;
+  searchAssetLibrary?(req: {
+    projectId: string;
+    projectSessionId: string;
+    query?: string;
+    kind?: "all" | "image" | "audio" | "model3d";
+    tag?: string;
+    limit?: number;
+  }): Promise<{
+    items: Array<{
+      id: string;
+      path: string;
+      source: "workspace" | "library";
+      kind: "image" | "audio" | "model3d";
+      bytes: number;
+      tags?: string[];
+      attribution?: { license: string; author?: string; sourceUrl?: string; title?: string; notes?: string };
+    }>;
+  }>;
+  importAssetToUserLibrary?(req: (
+    { sourcePath: string } | (WorkshopProjectSession & { workspaceRelPath: string })
+  ) & {
+    targetRelPath: string;
+    tags?: string[];
+    attribution?: { license: string; author?: string; sourceUrl?: string; title?: string; notes?: string };
+  }): Promise<{ id: string; path: string; kind: string; bytes: number }>;
+  useAssetFromLibrary?(req: WorkshopAssetWriteRequest & {
+    assetId: string;
+    targetPath: string;
+    writeCredits?: true;
+  }): Promise<WorkshopAssetWriteResult<{ assetId: string; targetPath: string; bytes: number; creditsUpdated: boolean }>>;
+  pickLocalAssetFile?(): Promise<{ canceled: boolean; path?: string }>;
   generateProcedural3DProp?(req: {
     projectId: string;
     projectSessionId: string;

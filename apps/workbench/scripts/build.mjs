@@ -10,11 +10,15 @@ const pkgDir = path.resolve(path.dirname(scriptPath), "..");
 const srcDir = path.join(pkgDir, "src");
 const distDir = path.join(pkgDir, "dist");
 const staticFiles = ["index.html", "styles.css"];
+const bundleOutputs = ["app.js", "glb-webgl.js"];
 
 function buildOptions(outDir, sourcemap) {
   return {
-    entryPoints: [path.join(srcDir, "main.ts")],
-    outfile: path.join(outDir, "app.js"),
+    entryPoints: {
+      app: path.join(srcDir, "main.ts"),
+      "glb-webgl": path.join(srcDir, "glb-webgl.ts"),
+    },
+    outdir: outDir,
     bundle: true,
     format: "iife",
     platform: "browser",
@@ -32,7 +36,11 @@ async function copyStaticFiles(outDir, files = staticFiles) {
 
 async function prepareOutput(outDir, sourcemap) {
   await mkdir(outDir, { recursive: true });
-  if (!sourcemap) await rm(path.join(outDir, "app.js.map"), { force: true });
+  if (!sourcemap) {
+    await Promise.all(
+      bundleOutputs.map((file) => rm(path.join(outDir, `${file}.map`), { force: true })),
+    );
+  }
 }
 
 export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {}) {

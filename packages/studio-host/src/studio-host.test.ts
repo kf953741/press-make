@@ -16,6 +16,7 @@ import {
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { LocalCasStore, LocalLedger, TurnOrchestrator, type PlaytestExecutor } from "@pressmake/core";
+import * as core from "@pressmake/core";
 import { Godot4EngineAdapter } from "@pressmake/engine-godot-4";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
 import { createDeterministicStudioSession } from "./project-lifecycle.js";
@@ -192,6 +193,96 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
   afterEach(async () => {
     await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("commits Blender output and Library adoption with CREDITS through the same fenced CAS turn", async () => {
+    const targetDir = path.join(tmpRoot, "asset-write-game");
+    const libraryRoot = path.join(tmpRoot, "library");
+    const glb = core.generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+    await core.importAssetToUserLibrary({
+      libraryDir: libraryRoot, targetRelPath: "models/crate.glb", bytes: glb, attribution: { license: "CC0" },
+    });
+    const assetGate = latch();
+    const playtestEntered = latch();
+    const liveSource = path.join(targetDir, "src", "main.ts");
+    let pause = false;
+    let drift: string | undefined;
+    const playtest = makePassingPlaytestExecutor({ onRun: async () => {
+      if (drift) await writeFile(liveSource, drift);
+      if (pause) {
+        playtestEntered.resolve();
+        await assetGate.promise;
+      }
+    } });
+    const host = new StudioHost({ playtest, libraryRoots: [libraryRoot] });
+    const conversion = vi.spyOn(core, "convertBlendToGlb").mockImplementation(async (opts) => {
+      expect(opts.workspaceDir).not.toBe(targetDir);
+      const ops = core.createRestrictedWorkspaceOps(opts.workspaceDir);
+      await ops.writeBytes(opts.outputRelPath, glb);
+      return {
+        ok: true, inputPath: opts.inputRelPath, outputPath: opts.outputRelPath,
+        blenderVersion: "5.2.0", durationMs: 1, inspection: core.inspectGlbBuffer(glb),
+      };
+    });
+    try {
+      const created = await host.createProject({
+        targetDir, name: "Asset Write Meshes", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
+      const before = await host.getProjectState();
+      const revision = { ...ids, expectedRevision: 1, expectedCasVersion: before.pointers.casVersion };
+      const use = { ...revision, assetId: "lib0:models/crate.glb", targetPath: "assets/library/crate.glb", turnToken: "library-adopt" };
+      const convert = { ...revision, inputRelPath: "assets/mesh.blend", outputRelPath: "assets/converted.glb", turnToken: "convert-glb" };
+      await expect(host.useAssetFromLibrary({ ...use, expectedCasVersion: before.pointers.casVersion + 1 }))
+        .rejects.toThrow(/Stale revision\/CAS/);
+      await expect(host.convertBlendToGlb({ ...convert, expectedRevision: 0 })).rejects.toThrow(/Stale revision\/CAS/);
+
+      const originalSource = await readFile(liveSource, "utf8");
+      const editedSource = originalSource + "\n// editor save while managing an asset\n";
+      await writeFile(liveSource, editedSource);
+      await expect(host.useAssetFromLibrary(use)).resolves.toMatchObject({ committed: false, errorCode: "MANUAL_EDIT_CONFLICT" });
+      expect(await readFile(liveSource, "utf8")).toBe(editedSource);
+      await expect(lstat(path.join(targetDir, "CREDITS.md"))).rejects.toHaveProperty("code", "ENOENT");
+      await writeFile(liveSource, originalSource);
+
+      pause = true;
+      const adoption = host.useAssetFromLibrary(use);
+      await playtestEntered.promise;
+      try {
+        await expect(lstat(path.join(targetDir, use.targetPath))).rejects.toHaveProperty("code", "ENOENT");
+        await expect(lstat(path.join(targetDir, "CREDITS.md"))).rejects.toHaveProperty("code", "ENOENT");
+        await expect(host.convertBlendToGlb(convert)).rejects.toThrow(/Another project write/);
+        expect(conversion).not.toHaveBeenCalled();
+      } finally {
+        pause = false;
+        assetGate.resolve();
+      }
+      await expect(adoption).resolves.toMatchObject({ committed: true, assetResult: { creditsUpdated: true }, revision: { revision: 2 } });
+      expect(await readFile(path.join(targetDir, use.targetPath))).toEqual(glb);
+      const credits = await readFile(path.join(targetDir, "CREDITS.md"), "utf8");
+      expect(credits).toContain("`assets/library/crate.glb`");
+
+      const mid = await host.getProjectState();
+      const updatedConvert = { ...convert, expectedRevision: 2, expectedCasVersion: mid.pointers.casVersion };
+      drift = editedSource;
+      await expect(host.convertBlendToGlb(updatedConvert)).resolves.toMatchObject({ committed: false, errorCode: "MANUAL_EDIT_CONFLICT" });
+      await expect(lstat(path.join(targetDir, convert.outputRelPath))).rejects.toHaveProperty("code", "ENOENT");
+      expect(await readFile(path.join(targetDir, "CREDITS.md"), "utf8")).toBe(credits);
+      expect(await readFile(liveSource, "utf8")).toBe(editedSource);
+
+      drift = undefined;
+      await writeFile(liveSource, originalSource);
+      await expect(host.convertBlendToGlb({ ...updatedConvert, turnToken: "convert-clean" }))
+        .resolves.toMatchObject({ committed: true, assetResult: { outputPath: convert.outputRelPath }, revision: { revision: 3 } });
+      expect(await readFile(path.join(targetDir, convert.outputRelPath))).toEqual(glb);
+      expect(await readFile(path.join(targetDir, "CREDITS.md"), "utf8")).toContain("`assets/converted.glb`");
+      expect((await host.getProjectState()).pointers.casVersion).toBe(mid.pointers.casVersion + 1);
+    } finally {
+      assetGate.resolve();
+      conversion.mockRestore();
+      await host.closeProject();
+    }
   });
 
   it("preserves external edits before a tuning save and at promotion, and guards rollback", async () => {
