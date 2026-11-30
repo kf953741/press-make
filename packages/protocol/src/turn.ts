@@ -18,6 +18,22 @@ export const TurnCommandKindSchema = z.enum([
 ]);
 export type TurnCommandKind = z.infer<typeof TurnCommandKindSchema>;
 
+export const FailedCandidateBaselineSchema = z.object({
+  attemptId: z.string().min(1).max(128),
+  baseSourceRev: z.string().refine(isValidSha256Hex),
+  baseRevision: SafeNonNegativeIntSchema,
+  baseCasVersion: SafeNonNegativeIntSchema,
+}).strict();
+export type FailedCandidateBaseline = z.infer<typeof FailedCandidateBaselineSchema>;
+
+export const MAX_WORKSPACE_CONFLICT_FILES = 20;
+export const WorkspaceEditConflictSchema = z.object({
+  reason: z.enum(["changed", "unverifiable", "sync_pending"]),
+  changedFiles: z.array(z.string()).max(MAX_WORKSPACE_CONFLICT_FILES),
+  changedFileCount: SafeNonNegativeIntSchema,
+}).strict();
+export type WorkspaceEditConflict = z.infer<typeof WorkspaceEditConflictSchema>;
+
 export const CanvasAnnotationSchema = z
   .object({
     id: z.string().min(1),

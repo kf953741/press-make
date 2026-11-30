@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
 import type { ArtDirection, CodingSkill } from "./creative.js";
-import type { TurnCommand } from "./turn.js";
+import { WorkspaceEditConflictSchema, type TurnCommand } from "./turn.js";
 
 /**
  * Narrow, SDK-agnostic runtime events emitted to UI/CLI/Bridge.
@@ -87,6 +87,7 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     code: z.string().min(1),
     message: z.string().min(1),
     keptRevision: z.number().int().positive().nullable(),
+    workspaceConflict: WorkspaceEditConflictSchema.optional(),
     timestamp: z.string().datetime(),
   }),
   z.object({

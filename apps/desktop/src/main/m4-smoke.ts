@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { WebContents } from "electron";
 import type { TurnExecutionResult } from "@pressmake/core";
@@ -28,20 +28,22 @@ export async function verifyM4Workbench(
   worker: StudioWorkerBridge,
   record: (name: string, ok: boolean, detail: string) => void,
 ): Promise<void> {
-  const create = async (name: string, samples: number) => {
+  const create = async (name: string, durationSec: number) => {
     const snap = (await contents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: ${JSON.stringify(name)}, autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
-    const scope = { projectId: snap.project.projectId, projectSessionId: snap.projectSessionId };
     const boot = (await contents.executeJavaScript(
-      `window.pressmakeDesktop.ensureV1Bootstrapped(${JSON.stringify(scope)})`,
+      `window.pressmakeDesktop.synthesizeProceduralAudio(${JSON.stringify({
+        projectId: snap.project.projectId, projectSessionId: snap.projectSessionId,
+        preset: "coin", durationSec, outputPath: "assets/m4-smoke.wav", adoptIntoProject: true,
+        expectedRevision: 0, expectedCasVersion: snap.pointers.casVersion,
+      })})`,
     )) as TurnExecutionResult;
     if (!boot.committed) throw new Error(`Could not bootstrap ${name}: ${boot.errorMessage}`);
-    await writeFile(path.join(snap.workspaceDir, "assets", "m4-smoke.wav"), makeWav(samples));
     return snap;
   };
-  await create("M4 Workspace B", 4000);
-  const a = await create("M4 Workspace A", 8000);
+  await create("M4 Workspace B", 0.5);
+  const a = await create("M4 Workspace A", 1);
   const stateA = (await contents.executeJavaScript(
     "window.__PM_WORKBENCH_TEST__.syncFromHost()",
   )) as StudioProjectSnapshot;
@@ -139,10 +141,22 @@ export async function verifyM4Workbench(
   record("m4_workbench_csp_decodes_wav_data_url",
     draft.cspBlockedExternal && draft.dataUri && Math.abs(draft.duration - 1) < 0.01, JSON.stringify(draft));
 
-  const tune = (await contents.executeJavaScript(`window.pressmakeDesktop.submitTuningSave(${JSON.stringify({
+  const submitTune = () => contents.executeJavaScript(`window.pressmakeDesktop.submitTuningSave(${JSON.stringify({
     projectId: a.project.projectId, projectSessionId: a.projectSessionId,
     expectedRevision: 1, expectedCasVersion: stateA.pointers.casVersion, tuningPatch: { turnRate: 3.9 },
-  })})`)) as TurnExecutionResult;
+  })})`) as Promise<TurnExecutionResult>;
+  const audioPath = path.join(a.workspaceDir, "assets", "m4-smoke.wav");
+  const originalAudio = await readFile(audioPath);
+  const editedAudio = makeWav(6000);
+  await writeFile(audioPath, editedAudio);
+  const conflict = await submitTune();
+  const externalPreserved = (await readFile(audioPath)).equals(editedAudio);
+  record("m4_tuning_preserves_external_changes",
+    !conflict.committed && conflict.errorCode === "MANUAL_EDIT_CONFLICT" && externalPreserved &&
+      conflict.workspaceConflict?.changedFiles.includes("assets/m4-smoke.wav") === true,
+    JSON.stringify({ externalPreserved, conflict: conflict.workspaceConflict }));
+  await writeFile(audioPath, originalAudio);
+  const tune = await submitTune();
   if (!tune.committed) throw new Error(`M4 fixture tuning failed: ${tune.errorMessage}`);
   const updated = await contents.executeJavaScript(`(async () => {
     ${browserHelpers}
@@ -158,7 +172,7 @@ export async function verifyM4Workbench(
   record("m4_new_revision_keeps_conflicted_draft_and_disposes_media",
     updated.conflict && updated.draftKept && updated.disposedAudio, JSON.stringify(updated));
 
-  await writeFile(path.join(a.workspaceDir, "assets", "m4-smoke.wav"), makeWav(6000));
+  await writeFile(audioPath, editedAudio);
   // Keep A's code and media responses in Main while the production project-switch button opens B.
   const originalCall = worker.call;
   const pending = new Set(["readWorkspaceFile", "readWorkspaceMediaAsset"]);

@@ -280,6 +280,13 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
       expect(await readFile(external, "utf8")).toBe("preserve while sync is pending");
       await expect(lstat(pendingOutput)).rejects.toMatchObject({ code: "ENOENT" });
       expect((await host.getProjectState()).pointers.casVersion).toBe(next.expectedCasVersion);
+
+      const recovered = await host.openProject({ projectDir: snap.workspaceDir, autoBootstrapV1: false });
+      expect(recovered.syncState).toMatchObject({ pendingSyncSourceRev: null, syncedCasVersion: next.expectedCasVersion });
+      expect(recovered.workspaceBackupDir).toMatch(/^\.pressmake\/restore-[^/]+\/backup$/);
+      expect(await readFile(path.join(snap.workspaceDir, recovered.workspaceBackupDir!, "assets/external.txt"), "utf8"))
+        .toBe("preserve while sync is pending");
+      expect((await lstat(pendingOutput)).isFile()).toBe(true);
     } finally {
       await host.closeProject();
     }

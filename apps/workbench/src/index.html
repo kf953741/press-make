@@ -775,7 +775,7 @@
                     <span class="agent-muted" id="tts-status-hint">支持任意已连接配音服务商，生成后可试听或直接导入项目</span>
                     <div class="tts-btn-group">
                       <button class="outline-btn" id="btn-tts-preview" type="button">生成试听</button>
-                      <button class="primary-btn" id="btn-tts-adopt" type="button">生成并导入项目</button>
+                      <button class="primary-btn" id="btn-tts-adopt" type="button">导入项目</button>
                     </div>
                   </div>
                   <div class="tts-preview-box hidden" id="tts-preview-box">
@@ -1024,6 +1024,7 @@
 
       <!-- Floating Export Formats Popover -->
       <div class="popover export-popover" id="exportPopover" role="menu" aria-label="导出格式">
+        <div class="export-target-label" id="export-target-label" aria-live="polite"></div>
         <button class="export-menu-item" id="btn-export-itch-zip" type="button" role="menuitem">
           <strong>🌐 网页游戏发布包（itch.io / 网站 ZIP）</strong>
           <span>可直接上传到 itch.io、CrazyGames 或自己的网站上线</span>

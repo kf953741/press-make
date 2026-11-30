@@ -576,6 +576,7 @@ export interface OpenedStudioProject {
   busyByOtherProcess: boolean;
   needsRepair: boolean;
   repairReason?: string;
+  workspaceBackupDir?: string;
 }
 
 /**
@@ -614,6 +615,7 @@ export async function openStudioProject(params: {
     });
 
     let busyByOtherProcess = false;
+    let workspaceBackupDir: string | undefined;
     const syncBefore = ledger.getProjectSyncState(project.projectId);
     if (syncBefore) {
       if (
@@ -642,7 +644,7 @@ export async function openStudioProject(params: {
           playtest: params.playtest,
           deferPolicyRegistration: true,
         });
-        await recoveryOrch.recoverAfterProcessRestart();
+        ({ workspaceBackupDir } = await recoveryOrch.recoverAfterProcessRestart({ preserveDisplacedWorkspace: true }));
       }
     }
 
@@ -761,6 +763,7 @@ export async function openStudioProject(params: {
       busyByOtherProcess,
       needsRepair,
       ...(repairReason ? { repairReason } : {}),
+      ...(workspaceBackupDir ? { workspaceBackupDir } : {}),
     };
   } catch (err) {
     try {

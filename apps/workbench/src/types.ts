@@ -15,6 +15,7 @@ import type {
   CustomProviderConfig,
   DesignConstraints,
   ExecutionPlanProposal,
+  FailedCandidateBaseline,
   FailedPlaytestDiagnosis,
   GameConfig,
   GeneratedTurnImage,
@@ -41,10 +42,11 @@ import type {
   RevisionRecord,
   SpeechAdapterProtocol,
   StableObjectRef,
-  TtsGenerationResult,
+  TtsAssetPreview,
   TtsSpeakerSpec,
   TurnQuestionnaire,
   UserPromptImageAttachment,
+  WorkspaceEditConflict,
 } from "@pressmake/protocol";
 
 export type {
@@ -329,6 +331,8 @@ export interface ActiveTurnState {
 export interface ProjectSyncState {
   projectId: string;
   syncedCasVersion: number;
+  pendingSyncSourceRev?: string | null;
+  baselineSourceRev?: string | null;
   activeAttemptId: string | null;
   updatedAt: string;
 }
@@ -343,6 +347,7 @@ export interface StudioProjectSnapshot {
   busyByOtherProcess: boolean;
   needsRepair: boolean;
   repairReason?: string;
+  workspaceBackupDir?: string;
   activeTurn: ActiveTurnState | null;
   revisions: RevisionRecord[];
   config: GameConfig | null;
@@ -374,6 +379,7 @@ export interface TurnExecutionResult {
     costUsd: number;
   };
   failedDiagnosis?: FailedPlaytestDiagnosis;
+  workspaceConflict?: WorkspaceEditConflict;
   errorCode?: string;
   errorMessage?: string;
   rollbackTimingMs?: {
@@ -441,6 +447,7 @@ export interface SequencedStudioEvent {
   projectId: string | null;
   projectSessionId: string | null;
   attemptId?: string;
+  turnToken?: string;
   timestamp: string;
   event: Record<string, unknown>;
 }
@@ -548,6 +555,7 @@ export interface PressMakeDesktopBridge {
     stageScreenshotDataUrl?: string;
     userAttachments?: UserPromptImageAttachment[];
     resumeFromCandidateSourceRev?: string;
+    resumeCandidateBaseline?: FailedCandidateBaseline;
     resumeFailureContext?: {
       stage?: "validation" | "build" | "playtest";
       summary: string;
@@ -609,14 +617,14 @@ export interface PressMakeDesktopBridge {
     stylePrompt?: string;
     model?: string;
     speakers?: TtsSpeakerSpec[];
+    previewCandidateId?: string;
     slotId?: string;
     outputPath?: string;
     adoptIntoProject?: boolean;
     expectedRevision?: number;
     expectedCasVersion?: number;
     turnToken?: string;
-  }): Promise<{
-    tts: TtsGenerationResult;
+  }): Promise<TtsAssetPreview & {
     outputPath?: string;
     turnResult?: TurnExecutionResult;
   }>;
@@ -811,6 +819,7 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     revision?: number;
+    expectedCasVersion?: number;
     outZipPath: string;
   }): Promise<{
     outZipPath: string;

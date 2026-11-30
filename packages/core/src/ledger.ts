@@ -15,6 +15,7 @@ import {
   type ChatHistoryItem,
   type CostLedgerEntry,
   type EngineId,
+  type FailedCandidateBaseline,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
@@ -298,6 +299,7 @@ export class LocalLedger {
         kind TEXT NOT NULL,
         status TEXT NOT NULL,
         candidate_source_rev TEXT,
+        failure_base_source_rev TEXT,
         candidate_digest_hex TEXT,
         expected_seed INTEGER,
         expected_scene_id TEXT,
@@ -436,6 +438,10 @@ export class LocalLedger {
       this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
     }
     this.runTransaction(() => {
+      const attemptCols = this.db.prepare(`PRAGMA table_info(attempts)`).all();
+      if (!attemptCols.some((column) => column.name === "failure_base_source_rev")) {
+        this.db.exec(`ALTER TABLE attempts ADD COLUMN failure_base_source_rev TEXT`);
+      }
       const opCols = this.db.prepare(`PRAGMA table_info(asset_generation_ops)`).all();
       if (!opCols.some((column) => column.name === "generation_input_json")) {
         this.db.exec(`ALTER TABLE asset_generation_ops ADD COLUMN generation_input_json TEXT`);
@@ -1294,6 +1300,22 @@ export class LocalLedger {
     return rows.map(mapAttemptRow);
   }
 
+  getFailedCandidate(projectId: string, attemptId: string): (FailedCandidateBaseline & { candidateSourceRev: string }) | null {
+    const row = this.db.prepare(`
+      SELECT base_revision, base_cas_version, failure_base_source_rev, candidate_source_rev
+      FROM attempts
+      WHERE project_id = ? AND attempt_id = ? AND status IN ('failed', 'rejected')
+        AND failure_base_source_rev IS NOT NULL AND candidate_source_rev IS NOT NULL
+    `).get(projectId, attemptId);
+    return row ? {
+      attemptId,
+      baseRevision: Number(row.base_revision),
+      baseCasVersion: Number(row.base_cas_version),
+      baseSourceRev: String(row.failure_base_source_rev),
+      candidateSourceRev: String(row.candidate_source_rev),
+    } : null;
+  }
+
   finishAttemptUnsuccessful(params: {
     projectId: string;
     attemptId: string;
@@ -1303,6 +1325,7 @@ export class LocalLedger {
     expectedWorkerEpoch: number;
     status: Extract<TurnStatus, "rejected" | "failed" | "cancelled">;
     candidateDigestHex?: string;
+    failureCandidate?: { baseSourceRev: string; candidateSourceRev: string };
     evidence?: PlaytestEvidence;
     pendingSyncSourceRev?: string | null;
     errorCode: string;
@@ -1321,6 +1344,7 @@ export class LocalLedger {
         .prepare(
           `UPDATE attempts
            SET status = ?, candidate_digest_hex = COALESCE(?, candidate_digest_hex), evidence_id = ?,
+               candidate_source_rev = COALESCE(?, candidate_source_rev), failure_base_source_rev = ?,
                error_code = ?, error_message = ?, finished_at = ?
            WHERE attempt_id = ?
              AND project_id = ?
@@ -1334,6 +1358,8 @@ export class LocalLedger {
           params.status,
           params.candidateDigestHex ?? null,
           evidenceId,
+          params.failureCandidate?.candidateSourceRev ?? null,
+          params.failureCandidate?.baseSourceRev ?? null,
           params.errorCode,
           params.errorMessage,
           now,

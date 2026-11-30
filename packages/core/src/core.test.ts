@@ -3384,7 +3384,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         expect(await readFile(path.join(projDir, "src", "main.ts"), "utf8")).toBe("export const v = 'baseline';\n");
         expect(ledger.getProject(meta.projectId)!.pointers.previewRev).toBe(1);
 
-        // 4. Missing/pruned resumeFromCandidateSourceRev throws a clear error
+        // A digest without a matching failed attempt and baseline cannot select a candidate.
         const missingResume = await orch.execute(
           {
             commandId: "m5-missing-resume",
@@ -3401,7 +3401,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
           { resumeFromCandidateSourceRev: "f".repeat(64) },
         );
         expect(missingResume.committed).toBe(false);
-        expect(missingResume.errorMessage).toMatch(/missing or pruned/i);
+        expect(missingResume.errorCode).toBe("STALE_FAILURE_CANDIDATE");
 
         // 5. Targeted resume from failed candidate CAS snapshot materializes candidate files & forwards attachments + repairFeedback
         const candidateRev = ptFail.failedDiagnosis!.candidateSourceRev!;
@@ -3426,6 +3426,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
           undefined,
           {
             resumeFromCandidateSourceRev: candidateRev,
+            resumeCandidateBaseline: ptFail.failedDiagnosis!.baseline!,
             resumeFailureContext: {
               stage: "playtest",
               summary: ptFail.failedDiagnosis!.summaryZh,

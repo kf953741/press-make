@@ -1110,7 +1110,7 @@ select:focus-visible {
     radial-gradient(circle at 78% 28%, rgba(56, 189, 248, 0.12), transparent 46%),
     radial-gradient(circle at 50% 60%, rgba(44, 66, 98, 0.28), var(--pm-app) 76%);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   padding: 24px;
   overflow-y: auto;
@@ -1129,6 +1129,7 @@ select:focus-visible {
 
 .welcome-card {
   width: min(680px, 100%);
+  margin: auto 0;
   background: var(--pm-pane);
   border: 1px solid var(--pm-line-strong);
   border-radius: 18px;
@@ -6083,6 +6084,13 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.export-target-label {
+  padding: 5px 10px;
+  color: var(--pm-text);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .export-menu-item {

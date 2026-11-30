@@ -31,6 +31,7 @@ import {
   canonicalJson,
   inferArtifactContentType,
   isValidSha256Hex,
+  MAX_WORKSPACE_CONFLICT_FILES,
   type ArtifactFileEntry,
   type ArtifactManifest,
   type BuiltArtifact,
@@ -636,17 +637,38 @@ export class LocalCasStore {
     return canonical;
   }
 
-  /**
-   * Computes canonical sourceRev digest of a directory via streaming SHA-256 without buffering files in RAM!
-   */
-  async computeSourceDigest(workspaceDir: string, signal?: AbortSignal): Promise<string> {
+  private async readWorkspaceSourceManifest(workspaceDir: string, signal?: AbortSignal): Promise<SourceSnapshotManifest> {
     const relFiles = await listTrackedSourceFiles(workspaceDir, signal);
     const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
     for (const rel of relFiles) {
       const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel), signal);
       index.push({ path: rel, sha256Hex: digest, bytes });
     }
-    return sha256Hex(canonicalJson({ schemaVersion: 1, files: index }));
+    return { schemaVersion: 1, files: index };
+  }
+
+  /** Computes the canonical sourceRev via streaming SHA-256. */
+  async computeSourceDigest(workspaceDir: string, signal?: AbortSignal): Promise<string> {
+    return sha256Hex(canonicalJson(await this.readWorkspaceSourceManifest(workspaceDir, signal)));
+  }
+
+  async getWorkspaceSourceChanges(
+    workspaceDir: string, expectedSourceRev: string, signal?: AbortSignal,
+  ): Promise<{ changedFiles: string[]; changedFileCount: number } | null> {
+    const active = await this.readWorkspaceSourceManifest(workspaceDir, signal);
+    if (sha256Hex(canonicalJson(active)) === expectedSourceRev) {
+      return null;
+    }
+    const { manifest: expected } = await this.readSourceManifest(expectedSourceRev);
+    const previous = new Map(expected.files.map((entry) => [entry.path, entry]));
+    const changed: string[] = [];
+    for (const entry of active.files) {
+      const baseline = previous.get(entry.path);
+      if (baseline?.sha256Hex !== entry.sha256Hex || baseline.bytes !== entry.bytes) changed.push(entry.path);
+      previous.delete(entry.path);
+    }
+    for (const removed of previous.keys()) changed.push(removed);
+    return { changedFiles: changed.sort().slice(0, MAX_WORKSPACE_CONFLICT_FILES), changedFileCount: changed.length };
   }
 
   /**
@@ -927,8 +949,8 @@ export class LocalCasStore {
   async restoreSource(
     sourceRev: string,
     targetWorkspaceDir: string,
-    options?: { beforeApply: () => Promise<void> },
-  ): Promise<void> {
+    options?: { beforeApply: () => Promise<void>; retainBackup?: boolean },
+  ): Promise<string | undefined> {
     const manifest = await this.verifySealedSource(sourceRev);
     await assertNoSymlinkPath(targetWorkspaceDir, { leaf: "directory", allowMissing: true });
     await mkdir(targetWorkspaceDir, { recursive: true });
@@ -961,6 +983,10 @@ export class LocalCasStore {
         }
         await renameWithWindowsRetry(move.from, move.to);
         applied.push(move);
+      }
+      if (options?.retainBackup && moves.some((move) => move.to.startsWith(backup + path.sep))) {
+        preserveBackup = true;
+        return path.relative(canonicalTarget, backup).split(path.sep).join("/");
       }
     } catch (err) {
       const rollbackErrors: unknown[] = [];

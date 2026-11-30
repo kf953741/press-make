@@ -15,6 +15,7 @@ import {
   type CodingSession,
   type DesignConstraints,
   type EngineAdapter,
+  type FailedCandidateBaseline,
   type FailedPlaytestDiagnosis,
   type FailedPlaytestFrame,
   type GeneratedTurnImage,
@@ -27,6 +28,7 @@ import {
   type TurnCommand,
   type UserPromptImageAttachment,
   type ViewportId,
+  type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
@@ -43,6 +45,23 @@ export class LockedRuleViolationError extends Error {
     super(message);
     this.name = "LockedRuleViolationError";
     this.violatedRuleIds = violatedRuleIds;
+  }
+}
+
+export class WorkspaceEditConflictError extends Error {
+  readonly code = "MANUAL_EDIT_CONFLICT";
+
+  constructor(message: string, readonly workspaceConflict: WorkspaceEditConflict, cause?: unknown) {
+    super(`MANUAL_EDIT_CONFLICT: ${message}`, { cause });
+    this.name = "WorkspaceEditConflictError";
+  }
+}
+
+class StaleFailureCandidateError extends Error {
+  readonly code = "STALE_FAILURE_CANDIDATE";
+
+  constructor(message = "The failed candidate no longer matches the active project baseline. Retry from the current version.") {
+    super(message);
   }
 }
 
@@ -329,6 +348,7 @@ export interface TurnExecutionResult {
   };
   /** Structured Chinese failure diagnosis + desktop/mobile screenshots + failed candidate CAS snapshot ref. */
   failedDiagnosis?: FailedPlaytestDiagnosis;
+  workspaceConflict?: WorkspaceEditConflict;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -367,6 +387,7 @@ export interface ExecuteTurnOptions {
   userAttachments?: readonly UserPromptImageAttachment[];
   /** Optional sealed CAS sourceRev from a previous failed candidate for targeted resume-repair (never commits unverified drafts). */
   resumeFromCandidateSourceRev?: string;
+  resumeCandidateBaseline?: FailedCandidateBaseline;
   /** Structured failure diagnosis carried into round-0 prompt when resuming from a failed candidate. */
   resumeFailureContext?: {
     stage?: "validation" | "build" | "playtest";
@@ -379,7 +400,7 @@ export interface ExecuteTurnOptions {
   approvedPlanContext?: string;
   recordVisibleChat?: boolean;
   signal?: AbortSignal;
-  /** Guard a manual edit against external writes, both before build and under the promotion lock. */
+  /** Check the active workspace before staging and again under the promotion lock. */
   verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
   /** Check operation-specific requirements on the verified, sealed build before playtesting it. */
   verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
@@ -423,7 +444,8 @@ export class TurnOrchestrator {
    */
   async recoverAfterProcessRestart(opts?: {
     forceTakeover?: boolean;
-  }): Promise<{ fencedDeadWorker: boolean; reconciled: boolean }> {
+    preserveDisplacedWorkspace?: boolean;
+  }): Promise<{ fencedDeadWorker: boolean; reconciled: boolean; workspaceBackupDir?: string }> {
     return withExclusiveWorkspaceLock(this.deps.store.locksDir, this.deps.workspaceDir, async () => {
       const sync = this.deps.ledger.getProjectSyncState(this.deps.project.projectId);
       if (!sync) return { fencedDeadWorker: false, reconciled: false };
@@ -438,8 +460,11 @@ export class TurnOrchestrator {
         this.deps.ledger.bumpWorkerEpoch(this.deps.project.projectId);
         fencedDeadWorker = true;
       }
-      const reconciled = await this.reconcileWorkspaceLocked();
-      return { fencedDeadWorker, reconciled };
+      let workspaceBackupDir: string | undefined;
+      const reconciled = await this.reconcileWorkspaceLocked(opts?.preserveDisplacedWorkspace
+        ? (backupDir) => { workspaceBackupDir = backupDir; }
+        : undefined);
+      return { fencedDeadWorker, reconciled, ...(workspaceBackupDir ? { workspaceBackupDir } : {}) };
     });
   }
 
@@ -461,7 +486,7 @@ export class TurnOrchestrator {
     );
   }
 
-  private async reconcileWorkspaceLocked(): Promise<boolean> {
+  private async reconcileWorkspaceLocked(onWorkspaceBackup?: (backupDir: string) => void): Promise<boolean> {
     const sync = this.deps.ledger.getProjectSyncState(this.deps.project.projectId);
     if (!sync) return false;
     if (sync.activeAttemptId !== null) return false;
@@ -488,7 +513,29 @@ export class TurnOrchestrator {
     }
 
     if (targetSourceRev) {
-      await this.deps.store.restoreSource(targetSourceRev, this.deps.workspaceDir);
+      if (onWorkspaceBackup) {
+        // Crash recovery can see external edits or a partial restore. Keep the displaced files
+        // even when the original baseline can no longer be inferred from the ledger.
+        const { store, workspaceDir } = this.deps;
+        const liveSourceRev = await store.computeSourceDigest(workspaceDir);
+        if (liveSourceRev === targetSourceRev) {
+          await store.verifySealedSource(targetSourceRev);
+        } else {
+          const backupDir = await store.restoreSource(targetSourceRev, workspaceDir, {
+            retainBackup: true,
+            beforeApply: async () => {
+              if (await store.computeSourceDigest(workspaceDir) !== liveSourceRev) {
+                throw new WorkspaceEditConflictError("Workspace changed during recovery. External edits were preserved.", {
+                  reason: "changed", changedFiles: [], changedFileCount: 0,
+                });
+              }
+            },
+          });
+          if (backupDir) onWorkspaceBackup(backupDir);
+        }
+      } else {
+        await this.deps.store.restoreSource(targetSourceRev, this.deps.workspaceDir);
+      }
     }
     if (targetSnapshot) {
       await this.deps.session.restore(targetSnapshot);
@@ -523,7 +570,23 @@ export class TurnOrchestrator {
     };
 
     const attemptId = randomUUID();
-    const begin = this.deps.ledger.beginOrReplayAttempt(command, attemptId);
+    let begin: ReturnType<LocalLedger["beginOrReplayAttempt"]>;
+    try {
+      begin = this.deps.ledger.beginOrReplayAttempt(command, attemptId);
+    } catch (err) {
+      if (options?.resumeFromCandidateSourceRev && err instanceof LedgerConflictError) {
+        const current = this.deps.ledger.getProjectSyncState(command.projectId);
+        if (current && ((current.previewRev ?? 0) !== command.expectedRevision ||
+            current.casVersion !== command.expectedCasVersion)) {
+          const stale = new StaleFailureCandidateError();
+          return {
+            attemptId, committed: false, keptRevision: current.previewRev,
+            errorCode: stale.code, errorMessage: stale.message,
+          };
+        }
+      }
+      throw err;
+    }
 
     if (begin.replayed) {
       const existing = begin.attempt;
@@ -555,19 +618,63 @@ export class TurnOrchestrator {
       | { stagingWorkspace: string; stagingOutDir: string; privateTmpDir: string; cleanup: () => Promise<void> }
       | null = null;
 
-    let committedRevision: RevisionRecord | null = null;
+    const commitState: { revision?: RevisionRecord } = {};
     let committedArtifact: BuiltArtifact | undefined;
     let committedEvidence: PlaytestEvidence | undefined;
     let committedSummary = `${command.kind} update`;
-    let sqlCommitted = false;
     let sqlCommitMs: number | undefined;
     let repairAttempts = 0;
     let assistantMessage: string | undefined;
     const generatedImages: GeneratedTurnImage[] = [];
     let turnUsage: TurnExecutionResult["usage"] | undefined;
     let failedDiagnosis: FailedPlaytestDiagnosis | undefined;
+    let turnBaselineSourceRev = priorRev?.sourceRev ?? null;
 
     try {
+      // Preserve initial scaffold & empty session baseline inside lease-protected try block!
+      if (attempt.baseRevision === 0) {
+        const syncBefore = this.deps.ledger.getProjectSyncState(command.projectId);
+        if (syncBefore?.baselineSourceRev && syncBefore.baselineSessionSnapshot) {
+          turnBaselineSourceRev = syncBefore.baselineSourceRev;
+          baselineSnapshot = syncBefore.baselineSessionSnapshot;
+        } else {
+          const snap = await this.deps.store.snapshotSource(this.deps.workspaceDir);
+          const sess = await this.deps.session.exportSnapshot();
+          this.deps.ledger.setProjectBaseline(command.projectId, snap.sourceRev, sess);
+          turnBaselineSourceRev = snap.sourceRev;
+          baselineSnapshot = sess;
+        }
+      }
+
+      const baselineSourceRev = turnBaselineSourceRev;
+      if (!baselineSourceRev) {
+        throw new Error(`Missing baseline sourceRev for revision v${attempt.baseRevision}`);
+      }
+      const resumeSourceRev = options?.resumeFromCandidateSourceRev;
+      if (resumeSourceRev) {
+        const requested = options?.resumeCandidateBaseline;
+        const failed = requested && this.deps.ledger.getFailedCandidate(command.projectId, requested.attemptId);
+        if (!requested || !failed || failed.candidateSourceRev !== resumeSourceRev ||
+            failed.baseSourceRev !== requested.baseSourceRev || failed.baseSourceRev !== baselineSourceRev ||
+            failed.baseRevision !== requested.baseRevision || failed.baseRevision !== attempt.baseRevision ||
+            failed.baseCasVersion !== requested.baseCasVersion || failed.baseCasVersion !== attempt.baseCasVersion) {
+          throw new StaleFailureCandidateError();
+        }
+        try {
+          await this.deps.store.verifySealedSource(resumeSourceRev);
+        } catch {
+          throw new StaleFailureCandidateError("The failed candidate snapshot is missing or pruned. Retry from the current version.");
+        }
+      }
+      await verifyActiveWorkspace?.(baselineSourceRev);
+      assertNotAborted(options?.signal, "before staging");
+
+      const failureBaseline: FailedCandidateBaseline = {
+        attemptId,
+        baseRevision: attempt.baseRevision,
+        baseCasVersion: attempt.baseCasVersion,
+        baseSourceRev: baselineSourceRev,
+      };
       safeEmit({
         type: "turn_started",
         commandId: command.commandId,
@@ -576,23 +683,46 @@ export class TurnOrchestrator {
         timestamp: new Date().toISOString(),
       });
 
-      // Preserve initial scaffold & empty session baseline inside lease-protected try block!
-      let baselineSourceRev: string | null = priorRev?.sourceRev ?? null;
-      if (attempt.baseRevision === 0) {
-        const syncBefore = this.deps.ledger.getProjectSyncState(command.projectId);
-        if (syncBefore?.baselineSourceRev && syncBefore.baselineSessionSnapshot) {
-          baselineSourceRev = syncBefore.baselineSourceRev;
-          baselineSnapshot = syncBefore.baselineSessionSnapshot;
-        } else {
-          const snap = await this.deps.store.snapshotSource(this.deps.workspaceDir);
-          const sess = await this.deps.session.exportSnapshot();
-          this.deps.ledger.setProjectBaseline(command.projectId, snap.sourceRev, sess);
-          baselineSourceRev = snap.sourceRev;
-          baselineSnapshot = sess;
-        }
-      }
+      // Prepare the replacement first for guarded turns, then check and commit at the apply boundary.
+      const promoteWorkspace = async (
+        sourceRev: string,
+        commit: () => { nextCasVersion: number; rollbackSnapshot?: SessionSnapshot },
+      ) => {
+        let committed: ReturnType<typeof commit> | undefined;
+        const commitBeforeApply = async () => {
+          committed = commit();
+          await this.deps.onPhaseHook?.("after_sql_commit");
+        };
+        if (!verifyActiveWorkspace) await commitBeforeApply();
+        await withExclusiveWorkspaceLock(this.deps.store.locksDir, this.deps.workspaceDir, async () => {
+          this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
+          try {
+            await this.deps.store.restoreSource(sourceRev, this.deps.workspaceDir, verifyActiveWorkspace ? {
+              beforeApply: async () => {
+                await verifyActiveWorkspace(baselineSourceRev);
+                this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
+                await commitBeforeApply();
+              },
+            } : undefined);
+          } catch (err) {
+            // A symlink or special file can invalidate the move plan before beforeApply runs.
+            if (verifyActiveWorkspace && !commitState.revision && err instanceof SandboxViolationError) {
+              await verifyActiveWorkspace(baselineSourceRev);
+            }
+            throw err;
+          }
+          if (!committed) throw new Error("Verified revision was not committed");
+          if (committed.rollbackSnapshot) await this.deps.session.restore(committed.rollbackSnapshot);
+          this.deps.ledger.completeWorkspaceSync({
+            projectId: command.projectId,
+            attemptId,
+            expectedWorkerEpoch: command.workerEpoch,
+            expectedCasVersion: committed.nextCasVersion,
+          });
+        });
+      };
 
-      // Fast path: rollback pointer flip (<100ms) with lease-protected workspace sync!
+      // Rollback reuses the verified revision and its artifact without creating a new revision.
       if (command.kind === "rollback") {
         const targetPreview = this.deps.ledger.getRevision(
           command.projectId,
@@ -610,63 +740,27 @@ export class TurnOrchestrator {
           ...(options?.signal ? { signal: options.signal } : {}),
         });
 
-        // Final atomic pre-commit cancel check strictly AFTER the last await and BEFORE SQLite tx!
-        assertNotAborted(options?.signal, "before rollback commit");
-
-        const sqlT0 = performance.now();
-        const rolled = this.deps.ledger.rollbackPreviewPointer({
-          projectId: command.projectId,
-          attemptId,
-          commandId: command.commandId,
-          targetRevision: command.rollbackTargetRevision,
-          expectedRevision: command.expectedRevision,
-          expectedCasVersion: command.expectedCasVersion,
-          expectedWorkerEpoch: command.workerEpoch,
+        await promoteWorkspace(targetPreview.sourceRev, () => {
+          assertNotAborted(options?.signal, "before rollback commit");
+          const sqlT0 = performance.now();
+          const rolled = this.deps.ledger.rollbackPreviewPointer({
+            projectId: command.projectId,
+            attemptId,
+            commandId: command.commandId,
+            targetRevision: command.rollbackTargetRevision,
+            expectedRevision: command.expectedRevision,
+            expectedCasVersion: command.expectedCasVersion,
+            expectedWorkerEpoch: command.workerEpoch,
+          });
+          sqlCommitMs = Math.round((performance.now() - sqlT0) * 100) / 100;
+          commitState.revision = rolled.target;
+          committedSummary = `Rolled back to v${rolled.target.revision}`;
+          return { nextCasVersion: rolled.pointers.casVersion, rollbackSnapshot: rolled.snapshot };
         });
-        sqlCommitMs = Math.round((performance.now() - sqlT0) * 100) / 100;
-        sqlCommitted = true;
-        committedRevision = rolled.target;
-        committedSummary = `Rolled back to v${rolled.target.revision}`;
-
-        await this.deps.onPhaseHook?.("after_sql_commit");
-
-        // Perform live workspace restore inside cross-process exclusive lock while re-verifying lease!
-        await withExclusiveWorkspaceLock(
-          this.deps.store.locksDir,
-          this.deps.workspaceDir,
-          async () => {
-            this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
-            await this.deps.store.restoreSource(rolled.target.sourceRev, this.deps.workspaceDir);
-            await this.deps.session.restore(rolled.snapshot);
-            this.deps.ledger.completeWorkspaceSync({
-              projectId: command.projectId,
-              attemptId,
-              expectedWorkerEpoch: command.workerEpoch,
-              expectedCasVersion: rolled.pointers.casVersion,
-            });
-          },
-        );
       } else {
-        if (!baselineSourceRev) {
-          throw new Error(`Missing baseline sourceRev for revision v${attempt.baseRevision}`);
-        }
-        if (verifyActiveWorkspace) await verifyActiveWorkspace(baselineSourceRev);
-
-        let materializeSourceRev = baselineSourceRev;
-        if (options?.resumeFromCandidateSourceRev) {
-          try {
-            await this.deps.store.verifySealedSource(options.resumeFromCandidateSourceRev);
-          } catch (err) {
-            throw new Error(
-              `Cannot resume from failed candidate snapshot "${options.resumeFromCandidateSourceRev}" (missing or pruned): ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          materializeSourceRev = options.resumeFromCandidateSourceRev;
-        }
-
         // P0-1 & M3.3: Materialize candidate ONCE via CoW/streaming (externally outside `.pressmake/` when configured)!
         attemptWork = await this.deps.store.createIsolatedStagingFromSourceRev(
-          materializeSourceRev,
+          resumeSourceRev ?? baselineSourceRev,
           this.deps.externalStagingBaseDir
             ? { externalBaseDir: this.deps.externalStagingBaseDir }
             : undefined,
@@ -1128,6 +1222,7 @@ export class TurnOrchestrator {
               expectedWorkerEpoch: command.workerEpoch,
               status: "rejected",
               candidateDigestHex: sealedArtifact.artifactDigestHex,
+              failureCandidate: { baseSourceRev: baselineSourceRev, candidateSourceRev: sourceRev },
               evidence: { ...evidence, promotable: false },
               errorCode: "PLAYTEST_REJECTED",
               errorMessage: errMsg,
@@ -1150,7 +1245,7 @@ export class TurnOrchestrator {
               ...(assistantMessage ? { assistantMessage } : {}),
               ...(generatedImages.length ? { generatedImages } : {}),
               ...(turnUsage ? { usage: turnUsage } : {}),
-              failedDiagnosis: playtestDiagnosis,
+              failedDiagnosis: { ...playtestDiagnosis, baseline: failureBaseline },
               errorCode: "PLAYTEST_REJECTED",
               errorMessage: errMsg,
             };
@@ -1164,8 +1259,7 @@ export class TurnOrchestrator {
 
         await this.deps.onPhaseHook?.("after_disk_flush");
 
-        let nextCasVersion: number | undefined;
-        const commit = () => {
+        await promoteWorkspace(sourceRev, () => {
           assertNotAborted(options?.signal, "before SQLite commit");
           const committed = this.deps.ledger.commitVerifiedRevision({
             projectId: command.projectId,
@@ -1185,54 +1279,16 @@ export class TurnOrchestrator {
             summary,
             expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
           });
-          sqlCommitted = true;
-          committedRevision = committed.revision;
+          commitState.revision = committed.revision;
           committedArtifact = sealedArtifact;
           committedEvidence = evidence;
           committedSummary = summary;
-          nextCasVersion = committed.nextCasVersion;
-        };
-
-        if (!verifyActiveWorkspace) {
-          commit();
-          await this.deps.onPhaseHook?.("after_sql_commit");
-        }
-
-        // P0-1: Lease-protected live workspace promotion strictly serialized by OS-level lock!
-        await withExclusiveWorkspaceLock(
-          this.deps.store.locksDir,
-          this.deps.workspaceDir,
-          async () => {
-            this.deps.ledger.assertActiveLease(command.projectId, attemptId, command.workerEpoch);
-            const restoreGuard = verifyActiveWorkspace ? {
-              beforeApply: async () => {
-                // The replacement is staged. Check the live tree immediately before committing.
-                await verifyActiveWorkspace(baselineSourceRev);
-                commit();
-                await this.deps.onPhaseHook?.("after_sql_commit");
-              },
-            } : undefined;
-            try {
-              await this.deps.store.restoreSource(sourceRev, this.deps.workspaceDir, restoreGuard);
-            } catch (err) {
-              // A newly introduced symlink or special file can invalidate the move plan first.
-              if (verifyActiveWorkspace && !sqlCommitted && err instanceof SandboxViolationError) {
-                await verifyActiveWorkspace(baselineSourceRev);
-              }
-              throw err;
-            }
-            if (nextCasVersion === undefined) throw new Error("Verified revision was not committed");
-            this.deps.ledger.completeWorkspaceSync({
-              projectId: command.projectId,
-              attemptId,
-              expectedWorkerEpoch: command.workerEpoch,
-              expectedCasVersion: nextCasVersion,
-            });
-          },
-        );
+          return { nextCasVersion: committed.nextCasVersion };
+        });
       }
     } catch (err) {
-      if (sqlCommitted && committedRevision) {
+      const committedRevision = commitState.revision;
+      if (committedRevision) {
         // SQLite commit ALREADY succeeded (e.g., workspace sync threw or was fenced right after commit).
         // Release this exiting attempt's active lease while preserving `pending_sync_source_rev` &
         // `synced_cas_version < cas_version` so the next turn reconciles cleanly without deadlocking!
@@ -1269,6 +1325,14 @@ export class TurnOrchestrator {
         (err instanceof Error && err.name === "AbortError");
       const typedCode = isCancelled ? "TURN_CANCELLED" : rawCode;
       const terminalStatus = isCancelled ? "cancelled" : "failed";
+      const workspaceConflict = !isCancelled && err instanceof WorkspaceEditConflictError
+        ? err.workspaceConflict : undefined;
+      if (!isCancelled && failedDiagnosis?.candidateSourceRev && turnBaselineSourceRev) {
+        failedDiagnosis.baseline = {
+          attemptId, baseRevision: attempt.baseRevision, baseCasVersion: attempt.baseCasVersion,
+          baseSourceRev: turnBaselineSourceRev,
+        };
+      }
 
       // NEVER mutate live workspaceDir on failure/fencing/cancel — only restore in-memory session if we still hold lease!
       try {
@@ -1289,6 +1353,12 @@ export class TurnOrchestrator {
           expectedCasVersion: command.expectedCasVersion,
           expectedWorkerEpoch: command.workerEpoch,
           status: terminalStatus,
+          ...(failedDiagnosis?.baseline && failedDiagnosis.candidateSourceRev ? {
+            failureCandidate: {
+              baseSourceRev: failedDiagnosis.baseline.baseSourceRev,
+              candidateSourceRev: failedDiagnosis.candidateSourceRev,
+            },
+          } : {}),
           errorCode: typedCode,
           errorMessage: message,
         });
@@ -1302,6 +1372,7 @@ export class TurnOrchestrator {
         code: typedCode,
         message,
         keptRevision: priorRev?.revision ?? null,
+        ...(workspaceConflict ? { workspaceConflict } : {}),
         timestamp: new Date().toISOString(),
       });
       const violatedRuleIds =
@@ -1316,6 +1387,7 @@ export class TurnOrchestrator {
         ...(generatedImages.length ? { generatedImages } : {}),
         ...(turnUsage ? { usage: turnUsage } : {}),
         ...(failedDiagnosis && !isCancelled ? { failedDiagnosis } : {}),
+        ...(workspaceConflict ? { workspaceConflict } : {}),
         errorCode: typedCode,
         errorMessage: message,
       };
@@ -1325,6 +1397,7 @@ export class TurnOrchestrator {
       }
     }
 
+    const committedRevision = commitState.revision;
     if (!committedRevision) throw new Error("Turn finished without a committed revision");
     // Post-commit hooks & events run strictly AFTER SQLite commit + lease release!
     try {

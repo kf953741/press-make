@@ -28,6 +28,7 @@ import {
   type CodingSession,
   type DesignConstraints,
   type ExecutionPlanProposal,
+  type FailedCandidateBaseline,
   type GameConfig,
   type MediaProvider,
   type MediaReferenceImage,
@@ -42,6 +43,7 @@ import {
   type RevisionRecord,
   type RuntimeEvent,
   type SessionSnapshot,
+  type TtsAssetPreview,
   type TtsGenerationRequest,
   type TtsGenerationResult,
   type TurnCommandKind,
@@ -51,7 +53,9 @@ import {
 import {
   CommandPayloadMismatchError,
   LedgerConflictError,
+  SandboxViolationError,
   TurnOrchestrator,
+  WorkspaceEditConflictError,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   checkPixelArtInWorkspace,
@@ -248,6 +252,7 @@ export interface StudioProjectSnapshot {
   busyByOtherProcess: boolean;
   needsRepair: boolean;
   repairReason?: string;
+  workspaceBackupDir?: string;
   activeTurn: ActiveTurnState | null;
   revisions: RevisionRecord[];
   config: GameConfig | null;
@@ -262,6 +267,7 @@ export interface SequencedStudioEvent {
   projectId: string | null;
   projectSessionId: string | null;
   attemptId?: string;
+  turnToken?: string;
   timestamp: string;
   event:
     | RuntimeEvent
@@ -337,8 +343,7 @@ export interface StudioTtsProvider {
   ): Promise<TtsGenerationResult>;
 }
 
-export interface StudioTtsAssetResult {
-  tts: TtsGenerationResult;
+export interface StudioTtsAssetResult extends TtsAssetPreview {
   outputPath?: string;
   turnResult?: TurnExecutionResult;
 }
@@ -566,12 +571,6 @@ function hasMp3Header(bytes: Buffer): boolean {
   return bytes.length > 10 + tagBytes + footerBytes;
 }
 
-function manualEditConflict(message: string, cause?: unknown): Error {
-  return Object.assign(new Error(`MANUAL_EDIT_CONFLICT: ${message}`, { cause }), {
-    code: "MANUAL_EDIT_CONFLICT",
-  });
-}
-
 interface PendingProjectWrite {
   ctx: OpenProjectSession;
   turnToken: string | undefined;
@@ -618,6 +617,10 @@ class PlanStaleError extends Error {
 }
 
 const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
+const MAX_TTS_AUDIO_BYTES = 32 * 1024 * 1024;
+const MAX_TTS_PREVIEW_BASE64_CHARS = Math.ceil(MAX_TTS_AUDIO_BYTES / 3) * 4;
+const MAX_TTS_PREVIEW_CANDIDATES = 4;
+const TTS_PREVIEW_TTL_MS = 10 * 60_000;
 
 /**
  * Pure-Node Studio Host service powering Press Make's desktop Workbench (run inside Electron's
@@ -643,6 +646,12 @@ export class StudioHost {
   private readonly externalStagingBaseDir?: string;
   private readonly studioSkillsDir?: string;
   private readonly pendingPlans = new Map<string, PendingPlan>();
+  private readonly ttsPreviewCandidates = new Map<string, {
+    projectSessionId: string;
+    requestKey: string;
+    expiresAt: number;
+    tts: TtsGenerationResult;
+  }>();
 
   private activeProject: OpenProjectSession | null = null;
   private readonly pendingWrites = new Set<PendingProjectWrite>();
@@ -832,12 +841,14 @@ export class StudioHost {
   private emit(
     event: SequencedStudioEvent["event"],
     attemptId?: string,
+    turnToken?: string,
   ): SequencedStudioEvent {
     const wrapped: SequencedStudioEvent = {
       seq: ++this.eventSeq,
       projectId: this.activeProject?.project.projectId ?? null,
       projectSessionId: this.activeProject?.projectSessionId ?? null,
       ...(attemptId ? { attemptId } : {}),
+      ...(turnToken ? { turnToken } : {}),
       timestamp: new Date().toISOString(),
       event,
     };
@@ -1013,6 +1024,7 @@ export class StudioHost {
   private async closeProjectUnlocked(): Promise<void> {
     const ctx = this.activeProject;
     this.pendingPlans.clear();
+    this.ttsPreviewCandidates.clear();
     if (ctx) {
       this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
@@ -1186,6 +1198,7 @@ export class StudioHost {
       busyByOtherProcess,
       needsRepair: ctx.needsRepair,
       ...(ctx.repairReason ? { repairReason: ctx.repairReason } : {}),
+      ...(ctx.workspaceBackupDir ? { workspaceBackupDir: ctx.workspaceBackupDir } : {}),
       activeTurn: this.activeTurnCtx ? { ...this.activeTurnCtx.state } : null,
       revisions,
       config: meta.config,
@@ -2099,13 +2112,18 @@ export class StudioHost {
       try {
         let targetRevNum: number | null = null;
         let sourceRev: string;
-        if (req.revision !== undefined) {
+        if (req.revision !== undefined && req.revision > 0) {
           const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
           if (!rev) throw new Error(`Revision v${req.revision} not found`);
           targetRevNum = rev.revision;
           sourceRev = rev.sourceRev;
         } else {
           const resolved = this.resolveCurrentSourceRev(ctx);
+          if ((req.revision === 0 && resolved.revision !== 0) ||
+              (req.expectedCasVersion !== undefined &&
+                ctx.ledger.getProjectSyncState(ctx.project.projectId)?.casVersion !== req.expectedCasVersion)) {
+            throw new LedgerConflictError("Project baseline changed before exporting source ZIP. Select the export target again.");
+          }
           targetRevNum = resolved.revision > 0 ? resolved.revision : null;
           sourceRev = resolved.sourceRev;
         }
@@ -2335,7 +2353,9 @@ export class StudioHost {
     signal.throwIfAborted();
     const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
     if (!sync || sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
-      throw manualEditConflict("Active workspace synchronization is pending. Reopen the project before editing.");
+      throw new WorkspaceEditConflictError("Active workspace synchronization is pending.", {
+        reason: "sync_pending", changedFiles: [], changedFileCount: 0,
+      });
     }
     const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
     for (const edit of edits) {
@@ -2345,22 +2365,27 @@ export class StudioHost {
         bytes = await ops.readBytes(edit.path, { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
       } catch (err) {
         signal.throwIfAborted();
-        throw manualEditConflict(`Cannot verify "${edit.path}" on disk. Reload the file before editing.`, err);
+        throw new WorkspaceEditConflictError(`Cannot verify "${edit.path}" on disk. Reload the file before editing.`, {
+          reason: "unverifiable", changedFiles: [edit.path], changedFileCount: 1,
+        }, err);
       }
       if (sha256Hex(bytes) !== edit.expectedSha256Hex.toLowerCase()) {
-        throw manualEditConflict(`"${edit.path}" changed on disk. Reload the file before editing.`);
+        throw new WorkspaceEditConflictError(`"${edit.path}" changed on disk. Reload the file before editing.`, {
+          reason: "changed", changedFiles: [edit.path], changedFileCount: 1,
+        });
       }
     }
 
-    let activeSourceRev: string;
-    try {
-      activeSourceRev = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
-    } catch (err) {
+    const changes = await ctx.store.getWorkspaceSourceChanges(ctx.canonicalWorkspaceDir, baselineSourceRev, signal).catch((err: unknown) => {
       signal.throwIfAborted();
-      throw manualEditConflict("Cannot verify the active source tree. Review external workspace changes.", err);
-    }
-    if (activeSourceRev !== baselineSourceRev) {
-      throw manualEditConflict("The active workspace differs from the committed source. External edits were preserved.");
+      throw new WorkspaceEditConflictError("Cannot verify the active source tree. Review external workspace changes.", {
+        reason: "unverifiable", changedFiles: [], changedFileCount: 0,
+      }, err);
+    });
+    if (changes) {
+      throw new WorkspaceEditConflictError("The active workspace differs from the committed source. External edits were preserved.", {
+        reason: "changed", ...changes,
+      });
     }
   }
 
@@ -2436,7 +2461,7 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: manualSession,
-        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal, req.edits),
+        manualEdits: req.edits,
         maxAiRepairRounds: 0,
         command: isInitialCreate
           ? {
@@ -2736,6 +2761,10 @@ export class StudioHost {
         });
         abortController.signal.throwIfAborted();
         this.assertNotClosing(ctx);
+        const commandId = `studio-plan-${randomUUID().slice(0, 8)}`;
+        this.emit({
+          type: "turn_started", commandId, attemptId, baseRevision, timestamp: new Date().toISOString(),
+        }, attemptId, turnToken);
         res = await session.run(
           {
             attemptId,
@@ -2758,7 +2787,7 @@ export class StudioHost {
             ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
             ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
             command: {
-              commandId: `studio-plan-${randomUUID().slice(0, 8)}`,
+              commandId,
               projectId: ctx.project.projectId,
               expectedRevision: baseRevision,
               expectedCasVersion: req.expectedCasVersion,
@@ -2932,6 +2961,7 @@ export class StudioHost {
         ...(req.resumeFromCandidateSourceRev
           ? { resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev }
           : {}),
+        ...(req.resumeCandidateBaseline ? { resumeCandidateBaseline: req.resumeCandidateBaseline } : {}),
         ...(req.resumeFailureContext ? { resumeFailureContext: req.resumeFailureContext } : {}),
         maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
         command: isInitialCreate
@@ -2991,6 +3021,38 @@ export class StudioHost {
     });
   }
 
+  private async synthesizeTts(
+    ctx: OpenProjectSession, request: TtsGenerationRequest, turnToken: string | undefined, signal: AbortSignal,
+  ): Promise<TtsGenerationResult> {
+    const provider = await this.ttsProviderFactory?.({ turnToken });
+    if (!provider) {
+      throw new Error("当前未启用语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
+    }
+    signal.throwIfAborted();
+    const tts = TtsGenerationResultSchema.parse(await provider.generateTts(request, signal));
+    signal.throwIfAborted();
+    this.assertNotClosing(ctx);
+    const isMp3 = tts.mediaType === "audio/mpeg";
+    if (tts.bytesBase64.length <= MAX_TTS_PREVIEW_BASE64_CHARS) {
+      const bytes = Buffer.from(tts.bytesBase64, "base64");
+      if (bytes.byteLength <= MAX_TTS_AUDIO_BYTES && (isMp3 ? hasMp3Header(bytes) : hasWavChunks(bytes))) return tts;
+    }
+    throw new Error(`TTS provider returned invalid or oversized ${isMp3 ? "MP3" : "WAV"} audio payload`);
+  }
+
+  private pruneTtsPreviewCandidates(now: number): void {
+    let totalChars = 0;
+    for (const [id, entry] of this.ttsPreviewCandidates) {
+      if (entry.expiresAt <= now) this.ttsPreviewCandidates.delete(id);
+      else totalChars += entry.tts.bytesBase64.length;
+    }
+    for (const [id, entry] of this.ttsPreviewCandidates) {
+      if (this.ttsPreviewCandidates.size <= MAX_TTS_PREVIEW_CANDIDATES && totalChars <= MAX_TTS_PREVIEW_BASE64_CHARS) break;
+      this.ttsPreviewCandidates.delete(id);
+      totalChars -= entry.tts.bytesBase64.length;
+    }
+  }
+
   async generateTtsAsset(
     rawReq: GenerateTtsAssetRequest,
     turnOpts?: { turnToken?: string },
@@ -2999,9 +3061,6 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-    if (!this.ttsProviderFactory) {
-      throw new Error("未配置语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
-    }
     const turnToken = req.turnToken ?? turnOpts?.turnToken;
     const ttsRequest: TtsGenerationRequest = {
       text: req.text,
@@ -3011,18 +3070,19 @@ export class StudioHost {
       ...(req.model ? { model: req.model } : {}),
       ...(req.speakers?.length ? { speakers: req.speakers } : {}),
     };
+    const requestKey = sha256Hex(JSON.stringify(ttsRequest));
 
     if (!req.adoptIntoProject) {
-      return this.trackMaintenanceOp(ctx, async (abortController) => {
-        const provider = await this.ttsProviderFactory!({ turnToken });
-        if (!provider) {
-          throw new Error("当前未启用语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
-        }
-        abortController.signal.throwIfAborted();
-        const tts = TtsGenerationResultSchema.parse(
-          await provider.generateTts(ttsRequest, abortController.signal),
-        );
-        return { tts };
+      return this.trackMaintenanceOp(ctx, async ({ signal }) => {
+        const tts = await this.synthesizeTts(ctx, ttsRequest, turnToken, signal);
+        const previewCandidateId = randomUUID();
+        const now = Date.now();
+        this.ttsPreviewCandidates.set(previewCandidateId, {
+          projectSessionId: ctx.projectSessionId, requestKey,
+          expiresAt: now + TTS_PREVIEW_TTL_MS, tts: { ...tts },
+        });
+        this.pruneTtsPreviewCandidates(now);
+        return { tts, previewCandidateId };
       });
     }
 
@@ -3054,24 +3114,18 @@ export class StudioHost {
         );
       }
 
-      const provider = await this.ttsProviderFactory!({ turnToken });
-      if (!provider) {
-        throw new Error("当前未启用语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
+      this.pruneTtsPreviewCandidates(Date.now());
+      const id = req.previewCandidateId;
+      const cached = id ? this.ttsPreviewCandidates.get(id) : undefined;
+      const reusePreview = id !== undefined && cached !== undefined &&
+        cached.projectSessionId === ctx.projectSessionId && cached.requestKey === requestKey;
+      if (reusePreview) {
+        this.ttsPreviewCandidates.delete(id);
+        this.ttsPreviewCandidates.set(id, cached);
       }
-      abortController.signal.throwIfAborted();
-      const tts = TtsGenerationResultSchema.parse(
-        await provider.generateTts(ttsRequest, abortController.signal),
-      );
+      const tts = reusePreview ? { ...cached.tts }
+        : await this.synthesizeTts(ctx, ttsRequest, turnToken, abortController.signal);
       const audioBytes = Buffer.from(tts.bytesBase64, "base64");
-      const validAudio =
-        tts.mediaType === "audio/mpeg"
-          ? audioBytes.byteLength >= 4 && audioBytes.byteLength <= 32 * 1024 * 1024 && hasMp3Header(audioBytes)
-          : audioBytes.byteLength >= 44 && audioBytes.byteLength <= 32 * 1024 * 1024 && hasWavChunks(audioBytes);
-      if (!validAudio) {
-        throw new Error(
-          `TTS provider returned invalid or oversized ${tts.mediaType === "audio/mpeg" ? "MP3" : "WAV"} audio payload`,
-        );
-      }
 
       const outputPath = resolveSafeTtsOutputPath(
         req.outputPath,
@@ -3094,7 +3148,7 @@ export class StudioHost {
         async run(runReq, onEvent) {
           const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
           abortController.signal.throwIfAborted();
-          await ops.writeBytes(outputPath, audioBytes, { maxFileBytes: 32 * 1024 * 1024 });
+          await ops.writeBytes(outputPath, audioBytes, { maxFileBytes: MAX_TTS_AUDIO_BYTES });
 
           if (req.slotId) {
             let manifestExists = true;
@@ -3203,7 +3257,7 @@ export class StudioHost {
               expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
             },
       });
-      return { tts, outputPath, turnResult };
+      return { tts, outputPath, turnResult, ...(reusePreview ? { previewCandidateId: id } : {}) };
     });
   }
 
@@ -3357,7 +3411,6 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: workshopSession,
-        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
         maxAiRepairRounds: 0,
         command: isInitialCreate
           ? {
@@ -3527,7 +3580,6 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: synthSession,
-        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
         maxAiRepairRounds: 0,
         command: isInitialCreate
           ? {
@@ -3714,7 +3766,6 @@ export class StudioHost {
         turnToken,
         abortController,
         sessionOverride: propSession,
-        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
         verifyCandidateArtifact: (artifact) => {
           if (adoptedSlotPath === undefined) return;
           const candidateFile = artifact.manifest.files.find((file) => file.path === adoptedSlotPath);
@@ -4306,7 +4357,6 @@ export class StudioHost {
         abortController,
         sessionOverride: artUpdaterSession,
         allowArtDirectionChange: true,
-        verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal),
         maxAiRepairRounds: 0,
         command: {
           commandId: `studio-artbible-${randomUUID().slice(0, 8)}`,
@@ -4350,15 +4400,23 @@ export class StudioHost {
         if (sourceRev === previousSourceRev) return { attemptId: leaseId, committed: true, keptRevision: null };
 
         await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
-          await ctx.store.restoreSource(sourceRev, ctx.canonicalWorkspaceDir, {
-            beforeApply: async () => {
+          try {
+            await ctx.store.restoreSource(sourceRev, ctx.canonicalWorkspaceDir, {
+              beforeApply: async () => {
+                await this.verifyActiveWorkspace(ctx, previousSourceRev, signal);
+                signal.throwIfAborted();
+                this.assertNotClosing(ctx);
+                committedVersion = ctx.ledger.commitUpdatedBaseline({
+                  projectId, leaseId, workerEpoch, expectedCasVersion, previousSourceRev, sourceRev,
+                });
+              },
+            });
+          } catch (err) {
+            if (committedVersion === undefined && err instanceof SandboxViolationError) {
               await this.verifyActiveWorkspace(ctx, previousSourceRev, signal);
-              this.assertNotClosing(ctx);
-              committedVersion = ctx.ledger.commitUpdatedBaseline({
-                projectId, leaseId, workerEpoch, expectedCasVersion, previousSourceRev, sourceRev,
-              });
-            },
-          });
+            }
+            throw err;
+          }
           ctx.ledger.completeWorkspaceSync({
             projectId, attemptId: leaseId, expectedWorkerEpoch: workerEpoch, expectedCasVersion: committedVersion!,
           });
@@ -4368,6 +4426,15 @@ export class StudioHost {
       }
       return { attemptId: leaseId, committed: true, keptRevision: null };
     } catch (err) {
+      if (err instanceof WorkspaceEditConflictError) {
+        const conflict = {
+          attemptId: leaseId, keptRevision: null, workspaceConflict: err.workspaceConflict,
+        };
+        this.emit({
+          type: "turn_failed", ...conflict, code: err.code, message: err.message, timestamp: new Date().toISOString(),
+        }, leaseId);
+        return { ...conflict, committed: false, errorCode: err.code, errorMessage: err.message };
+      }
       if (committedVersion === undefined) throw err;
       return { attemptId: leaseId, committed: true, keptRevision: null, workspaceSyncPending: true };
     } finally {
@@ -4382,7 +4449,7 @@ export class StudioHost {
     abortController: AbortController;
     onSqlCommitted?: () => void;
     sessionOverride?: CodingSession;
-    verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
+    manualEdits?: SubmitManualFileEditRequest["edits"];
     verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
     authorizedRuleChangeIds?: readonly string[];
     allowCustomInstructionsChange?: boolean;
@@ -4393,6 +4460,7 @@ export class StudioHost {
     stageScreenshotDataUrl?: string;
     userAttachments?: readonly UserPromptImageAttachment[];
     resumeFromCandidateSourceRev?: string;
+    resumeCandidateBaseline?: FailedCandidateBaseline;
     resumeFailureContext?: ResumeFailureContext;
     maxAiRepairRounds?: number;
     approvedPlanContext?: string;
@@ -4470,11 +4538,11 @@ export class StudioHost {
           } else if (ev.type === "playtest_finished") {
             turnState.phase = "committing";
           }
-          this.emit(ev, ev.attemptId);
+          this.emit(ev, ev.attemptId, ev.type === "turn_started" ? params.turnToken : undefined);
         },
         {
           signal: abortController.signal,
-          ...(params.verifyActiveWorkspace ? { verifyActiveWorkspace: params.verifyActiveWorkspace } : {}),
+          verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal, params.manualEdits),
           ...(params.verifyCandidateArtifact ? { verifyCandidateArtifact: params.verifyCandidateArtifact } : {}),
           ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
           ...(params.authorizedRuleChangeIds
@@ -4496,6 +4564,7 @@ export class StudioHost {
           ...(params.resumeFromCandidateSourceRev
             ? { resumeFromCandidateSourceRev: params.resumeFromCandidateSourceRev }
             : {}),
+          ...(params.resumeCandidateBaseline ? { resumeCandidateBaseline: params.resumeCandidateBaseline } : {}),
           ...(params.resumeFailureContext
             ? {
                 resumeFailureContext: {

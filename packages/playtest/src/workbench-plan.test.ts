@@ -405,6 +405,7 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
       let casVersion = revisionCount;
       let didReset = false;
       let didCompact = false;
+      let onStudioEvent: ((message: unknown) => void) | undefined;
       let holdRollbackMount = false;
       let instructions = "";
       const nameFor = (id: string) => `Project ${id.toUpperCase()}`;
@@ -427,12 +428,12 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
         m6,
         pressmakeDesktop: {
           setWindowTheme: async () => ({}),
-          onStudioEvent() {},
+          onStudioEvent: (listener: typeof onStudioEvent) => { onStudioEvent = listener; },
           getDesktopInfo: async () => null,
           getAiSettings: async () => ({
-            activeEngine: "pi-byok",
+            activeEngine: "codex-cli",
             byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
-            codex: { enabled: false, imageGenerationEnabled: true, webSearchMode: "cached" },
+            codex: { enabled: true, imageGenerationEnabled: true, webSearchMode: "cached" },
           }),
           getByokPresets: async () => [], listConfiguredProviders: async () => [], listEngineCatalog: async () => [],
           listManagedProjects: async () => ["a", "b"].map((id) => ({
@@ -448,6 +449,10 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
           },
           captureStageFrame: async () => null,
           getProjectState: async () => snapshot(),
+          submitAgentTurn: async ({ turnToken }: { turnToken: string }) => {
+            onStudioEvent?.({ projectSessionId: `session-${id}`, turnToken, event: { type: "turn_started" } });
+            return { committed: false, errorCode: "TURN_CANCELLED" };
+          },
           startPreview: async () => {
             if (holdRollbackMount) {
               holdRollbackMount = false;
@@ -557,6 +562,7 @@ it("settles chat actions against the original project, preserves live compaction
     const reset = page.locator("#btn-chat-new");
     await page.getByText("A saved turn", { exact: true }).waitFor();
     await sendPrompt(page, "A live note");
+    await page.getByText("A live note", { exact: true }).waitFor();
     for (const reduce of [false, true]) {
       await compaction.click();
       await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.compactHold));

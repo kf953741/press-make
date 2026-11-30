@@ -201,6 +201,13 @@ export const TtsGenerationResultSchema = z
   .strict();
 export type TtsGenerationResult = z.infer<typeof TtsGenerationResultSchema>;
 
+export const TtsPreviewCandidateIdSchema = z.string().uuid();
+
+export interface TtsAssetPreview {
+  tts: TtsGenerationResult;
+  previewCandidateId?: string;
+}
+
 export const AUDIO_PRESETS = [
   "jump",
   "coin",

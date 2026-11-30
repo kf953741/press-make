@@ -358,10 +358,13 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       // 6. Image generation via StudioHost `generateAndAdoptAsset` auto-injects Art Style Bible
       const latestBeforeImg = await host.getProjectState();
       const targetSlotId = latestBeforeImg.assetsManifest!.slots[0]!.slotId;
-      await writeFile(path.join(created.workspaceDir, "design-constraints.json"), JSON.stringify({
+      const constraintsPath = path.join(created.workspaceDir, "design-constraints.json");
+      const styleBefore = await readFile(constraintsPath);
+      const externalStyle = JSON.stringify({
         ...latestBeforeImg.constraints, artDirection: art("unpublished workspace style"),
-      }));
-      const genRes = await host.generateAndAdoptAsset({
+      });
+      await writeFile(constraintsPath, externalStyle);
+      const generate = () => host.generateAndAdoptAsset({
         projectId: latestBeforeImg.project.projectId,
         projectSessionId: latestBeforeImg.projectSessionId,
         slotId: targetSlotId,
@@ -370,6 +373,13 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
         expectedRevision: latestBeforeImg.pointers.previewRev!,
         expectedCasVersion: latestBeforeImg.pointers.casVersion,
       });
+      await expect(generate()).resolves.toMatchObject({
+        committed: false, errorCode: "MANUAL_EDIT_CONFLICT",
+        workspaceConflict: { changedFiles: ["design-constraints.json"] },
+      });
+      expect(await readFile(constraintsPath, "utf8")).toBe(externalStyle);
+      await writeFile(constraintsPath, styleBefore);
+      const genRes = await generate();
       expect(genRes.committed).toBe(true);
       expect(capturedImagePrompts[0]).toContain("futuristic neon catamaran");
       expect(capturedImagePrompts[0]).toContain("[Project Art Style Bible]");
@@ -402,11 +412,10 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
     await writeFile(constraints, edited);
     await writeFile(draft, "external draft");
     const update = host.updateArtDirection({ ...expectedBaseline(snap), artDirection: art("proposed style") });
-    if (skeletonId === "blank") {
-      await expect(update).rejects.toMatchObject({ code: "MANUAL_EDIT_CONFLICT" });
-    } else {
-      await expect(update).resolves.toMatchObject({ committed: false, errorCode: "MANUAL_EDIT_CONFLICT" });
-    }
+    await expect(update).resolves.toMatchObject({
+      committed: false, errorCode: "MANUAL_EDIT_CONFLICT",
+      workspaceConflict: { changedFiles: ["creator-draft.txt", "design-constraints.json"] },
+    });
     expect(await readFile(constraints, "utf8")).toBe(edited);
     expect(await readFile(draft, "utf8")).toBe("external draft");
     expect((await host.getProjectState()).pointers.casVersion).toBe(snap.pointers.casVersion);

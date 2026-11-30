@@ -786,10 +786,12 @@ describe("@pressmake/workbench M5 — CodeMirror 6, console bridge, attachments,
         { name: "mobile-gameplay.png", viewportId: "mobile", dataUrl: mobileShot },
       ],
       candidateSourceRev: candidateRev,
+      baseline: { attemptId: "attempt-a", baseRevision: 1, baseCasVersion: 1, baseSourceRev: "c".repeat(64) },
     };
 
     const payload = buildFailureDiagnosisRepairPayload(diagnosis);
     expect(payload.resumeFromCandidateSourceRev).toBe(candidateRev);
+    expect(payload.resumeCandidateBaseline).toEqual(diagnosis.baseline);
     expect(payload.resumeFailureContext.stage).toBe("playtest");
     expect(payload.resumeFailureContext.summary).toBe(diagnosis.summaryZh);
     expect(payload.resumeFailureContext.screenshotDataUrls).toEqual([desktopShot, mobileShot]);
@@ -801,6 +803,11 @@ describe("@pressmake/workbench M5 — CodeMirror 6, console bridge, attachments,
     ).toHaveLength(1);
     expect(payload.prompt).toContain("定向续修");
     expect(payload.prompt).toContain(diagnosis.headlineZh);
+    const fromCurrent = buildFailureDiagnosisRepairPayload(diagnosis, false);
+    expect(fromCurrent.resumeFromCandidateSourceRev).toBeUndefined();
+    expect(fromCurrent.resumeCandidateBaseline).toBeUndefined();
+    expect(fromCurrent.prompt).toContain("保留当前版本中与这些问题无关的改动");
+    expect(fromCurrent.resumeFailureContext).toEqual(payload.resumeFailureContext);
   });
 
   it("caps oversized multi-error failure diagnoses so repair payloads always satisfy RPC Zod bounds", () => {
@@ -826,6 +833,7 @@ describe("@pressmake/workbench M5 — CodeMirror 6, console bridge, attachments,
       consoleErrors: oversizedConsoleErrs,
       frames,
       candidateSourceRev: candidateRev,
+      baseline: { attemptId: "attempt-b", baseRevision: 2, baseCasVersion: 3, baseSourceRev: "c".repeat(64) },
     };
 
     const payload = buildFailureDiagnosisRepairPayload(oversizedDiagnosis);

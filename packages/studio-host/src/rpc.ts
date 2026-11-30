@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   ArtDirectionSchema,
   AudioPresetIdSchema,
+  FailedCandidateBaselineSchema,
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MAX_SKILL_FILE_BYTES,
@@ -10,7 +11,8 @@ import {
   SKILL_SLUG_PATTERN,
   SafeNonNegativeIntSchema,
   StableObjectRefSchema,
-  TtsSpeakerSpecSchema,
+  TtsGenerationRequestSchema,
+  TtsPreviewCandidateIdSchema,
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
 } from "@pressmake/protocol";
@@ -210,6 +212,7 @@ export const SubmitAgentTurnRequestSchema = z
     stageScreenshotDataUrl: z.string().max(14 * 1024 * 1024).optional(),
     userAttachments: z.array(UserPromptImageAttachmentSchema).max(4).optional(),
     resumeFromCandidateSourceRev: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+    resumeCandidateBaseline: FailedCandidateBaselineSchema.optional(),
     resumeFailureContext: ResumeFailureContextSchema.optional(),
     authorizedRuleChangeIds: z.array(z.string().min(1).max(128)).max(32).optional(),
     maxAiRepairRounds: z.number().int().min(0).max(2).optional(),
@@ -341,7 +344,9 @@ export type SubmitManualFileEditRequest = z.infer<typeof SubmitManualFileEditReq
 export const ExportSourceZipRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    revision: z.number().int().positive().optional(),
+    // Zero selects the project baseline before its first verified revision.
+    revision: SafeNonNegativeIntSchema.optional(),
+    expectedCasVersion: SafeNonNegativeIntSchema.optional(),
     outZipPath: z.string().min(1).max(1024),
   })
   .strict();
@@ -360,12 +365,8 @@ export type DuplicateProjectRequest = z.infer<typeof DuplicateProjectRequestSche
 export const GenerateTtsAssetRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    text: z.string().trim().min(1).max(4000),
-    providerId: z.string().trim().min(1).max(64).optional(),
-    voice: z.string().trim().min(1).max(64).optional(),
-    stylePrompt: z.string().trim().max(600).optional(),
-    model: z.string().trim().min(1).max(160).optional(),
-    speakers: z.array(TtsSpeakerSpecSchema).max(4).optional(),
+    ...TtsGenerationRequestSchema.omit({ idempotencyKey: true }).shape,
+    previewCandidateId: TtsPreviewCandidateIdSchema.optional(),
     slotId: z.string().trim().min(1).max(128).optional(),
     outputPath: z.string().trim().min(1).max(256).optional(),
     adoptIntoProject: z.boolean().default(true),

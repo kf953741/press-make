@@ -193,6 +193,138 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
+  it("preserves external edits before a tuning save and at promotion, and guards rollback", async () => {
+    const targetDir = path.join(tmpRoot, "external-edits");
+    const liveFile = path.join(targetDir, "src", "main.ts");
+    let writeDuringPlaytest: (() => Promise<void>) | undefined;
+    const onRun = vi.fn(async () => { await writeDuringPlaytest?.(); });
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor({ onRun }) });
+    try {
+      const created = await host.createProject({
+        targetDir, name: "External Edits", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
+      const v1 = await host.getProjectState();
+      const original = await readFile(liveFile, "utf8");
+      const external = original + "\n// saved outside Workbench\n";
+      const tune = () => host.submitTuningSave({
+        ...ids, expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion, tuningPatch: { turnRate: 4.1 },
+      });
+      const conflict = {
+        committed: false, keptRevision: 1, errorCode: "MANUAL_EDIT_CONFLICT",
+        workspaceConflict: { reason: "changed", changedFiles: ["src/main.ts"], changedFileCount: 1 },
+      };
+      onRun.mockClear();
+      await writeFile(liveFile, external);
+      await expect(tune()).resolves.toMatchObject(conflict);
+      expect(onRun).not.toHaveBeenCalled();
+      expect(await readFile(liveFile, "utf8")).toBe(external);
+
+      await writeFile(liveFile, original);
+      writeDuringPlaytest = () => writeFile(liveFile, external);
+      await expect(tune()).resolves.toMatchObject(conflict);
+      expect(onRun).toHaveBeenCalledOnce();
+      expect(await readFile(liveFile, "utf8")).toBe(external);
+      expect((await host.getProjectState()).pointers).toMatchObject({
+        previewRev: 1, casVersion: v1.pointers.casVersion,
+      });
+
+      writeDuringPlaytest = undefined;
+      await writeFile(liveFile, original);
+      const v2 = await tune();
+      expect(v2.committed, v2.errorMessage).toBe(true);
+      const afterTune = await host.getProjectState();
+      await writeFile(liveFile, external);
+      await expect(host.submitRollback({
+        ...ids, targetRevision: 1, expectedRevision: 2, expectedCasVersion: afterTune.pointers.casVersion,
+      })).resolves.toMatchObject({ ...conflict, keptRevision: 2 });
+      expect(await readFile(liveFile, "utf8")).toBe(external);
+      expect((await host.getProjectState()).pointers.previewRev).toBe(2);
+    } finally {
+      await host.closeProject();
+    }
+  });
+
+  it("rejects a failed v1 candidate after v2 saves turnRate 4.1, including after rollback to v1", async () => {
+    const targetDir = path.join(tmpRoot, "stale-candidate");
+    const playtest = makePassingPlaytestExecutor();
+    const pass = playtest.run.bind(playtest);
+    const play = vi.spyOn(playtest, "run");
+    const run = vi.fn();
+    const host = new StudioHost({
+      playtest,
+      codingSessionFactory: ({ initialSnapshot }) => {
+        const base = createDeterministicStudioSession(initialSnapshot);
+        return {
+          ...base,
+          async run(req) {
+            run(req);
+            await writeFile(path.join(req.workspaceDir, "src", "failed-candidate.txt"), "isolated draft");
+            return base.run(req);
+          },
+        };
+      },
+    });
+    try {
+      const created = await host.createProject({
+        targetDir, name: "Stale Candidate", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
+      const v1 = await host.getProjectState();
+      expect(v1.config?.values.turnRate).toBe(3.1);
+      play.mockImplementationOnce(async (params) => ({
+        ...await pass(params), verificationLevel: "failed", promotable: false,
+      }));
+      const failed = await host.submitAgentTurn({
+        ...ids, prompt: "Add an obstacle", expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion,
+        maxAiRepairRounds: 0,
+      });
+      expect(failed).toMatchObject({
+        committed: false, errorCode: "PLAYTEST_REJECTED",
+        failedDiagnosis: {
+          candidateSourceRev: expect.stringMatching(/^[0-9a-f]{64}$/),
+          baseline: {
+            attemptId: failed.attemptId, baseRevision: 1, baseCasVersion: v1.pointers.casVersion,
+            baseSourceRev: v1.revisions[0]!.sourceRev,
+          },
+        },
+      });
+      const tuned = await host.submitTuningSave({
+        ...ids, expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion, tuningPatch: { turnRate: 4.1 },
+      });
+      expect(tuned.committed, tuned.errorMessage).toBe(true);
+      const v2 = await host.getProjectState();
+      const resume = (expectedRevision: number, expectedCasVersion: number) => host.submitAgentTurn({
+        ...ids, prompt: "Fix the obstacle", expectedRevision, expectedCasVersion,
+        resumeFromCandidateSourceRev: failed.failedDiagnosis!.candidateSourceRev!,
+        resumeCandidateBaseline: failed.failedDiagnosis!.baseline!,
+      });
+      for (const [rev, cas] of [[1, v1.pointers.casVersion], [2, v2.pointers.casVersion]] as const) {
+        await expect(resume(rev, cas)).resolves.toMatchObject({
+          committed: false, errorCode: "STALE_FAILURE_CANDIDATE", keptRevision: 2,
+        });
+      }
+      const current = await host.getProjectState();
+      expect(current.pointers).toMatchObject({ previewRev: 2, casVersion: v2.pointers.casVersion });
+      expect(current.config?.values.turnRate).toBe(4.1);
+      expect(JSON.parse(await readFile(path.join(targetDir, "src", "config.json"), "utf8")).values.turnRate).toBe(4.1);
+      await expect(readFile(path.join(targetDir, "src", "failed-candidate.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      const rollback = await host.submitRollback({
+        ...ids, targetRevision: 1, expectedRevision: 2, expectedCasVersion: v2.pointers.casVersion,
+      });
+      expect(rollback.committed, rollback.errorMessage).toBe(true);
+      const rolled = await host.getProjectState();
+      await expect(resume(1, rolled.pointers.casVersion)).resolves.toMatchObject({
+        committed: false, errorCode: "STALE_FAILURE_CANDIDATE", keptRevision: 1,
+      });
+      expect(run).toHaveBeenCalledOnce();
+    } finally {
+      await host.closeProject();
+    }
+  });
+
   it("enforces explicit minimal child env whitelist with zero secret/canary leakage on both macOS and Windows", async () => {
     const poisoned = {
       OPENAI_API_KEY: "sk-canary-secret",
@@ -711,12 +843,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const dirA = path.join(tmpRoot, "proj-a");
       const dirB = path.join(tmpRoot, "proj-b");
       const createdA = await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
-      await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8").catch(async () => {
-        await mkdir(path.join(dirA, "assets"), { recursive: true });
-        await writeFile(path.join(dirA, "assets", "readme.txt"), "hello text mime\n", "utf8");
-      });
       const v1A = await host.ensureV1Bootstrapped({ projectId: createdA.project.projectId });
-      expect(v1A?.committed).toBe(true);
+      expect(v1A?.committed, v1A?.errorMessage).toBe(true);
       const createdB = await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
       const v1B = await host.ensureV1Bootstrapped({ projectId: createdB.project.projectId });
       expect(v1B?.committed).toBe(true);
@@ -2356,6 +2484,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(ptDirect.screenshotDataUrls[0]?.startsWith("data:image/png;base64,")).toBe(true);
       expect((await host.getProjectState()).pointers.previewRev).toBe(1);
       await writeFile(main, pristine);
+      await rm(path.join(projectDir, "src", "Library"), { recursive: true });
+      await rm(path.join(projectDir, "src", "Obj"), { recursive: true });
 
       const orphan = path.join(externalStaging, "run-stale");
       await mkdir(orphan, { recursive: true });
@@ -2413,7 +2543,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         expectedCasVersion: snapV1.pointers.casVersion,
         tuningPatch: { turnRate: 3.4 },
       });
-      expect(tuneRes.committed).toBe(true);
+      expect(tuneRes.committed, tuneRes.errorMessage).toBe(true);
       const snapV2 = await host.getProjectState();
       releaseSlowFactory.resolve();
       await slowApprovalRejected;
@@ -2679,6 +2809,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         expectedCasVersion: snap.pointers.casVersion,
         userAttachments: [attachment],
         resumeFromCandidateSourceRev: failedSourceRev!,
+        resumeCandidateBaseline: failRes.failedDiagnosis!.baseline!,
         resumeFailureContext: {
           stage: "playtest",
           summary: failRes.failedDiagnosis!.summaryZh,
@@ -2966,7 +3097,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     }
   }, 60_000);
 
-  it("M5: generates TTS WAV assets (preview-only and validated adoption into workspace + audio slot)", async () => {
+  it("reuses the exact TTS preview audio on adoption and invalidates it for changed inputs or sessions", async () => {
     const targetDir = path.join(tmpRoot, "m5-tts-asset");
     const makeMinimalWavBase64 = () => {
       const sampleRate = 24_000;
@@ -2996,8 +3127,10 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         async generateTts(req) {
           const voice = req.voice ?? "Sadaltager";
           ttsCalls.push({ text: req.text, voice });
+          const bytes = Buffer.from(wavB64, "base64");
+          bytes.writeInt16LE(ttsCalls.length, 44);
           return {
-            bytesBase64: wavB64,
+            bytesBase64: bytes.toString("base64"),
             mediaType: "audio/wav",
             sampleRate: 24_000,
             durationSec: 0.1,
@@ -3023,33 +3156,53 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const snap = await host.getProjectState();
 
       // 1. Audition-only (adoptIntoProject: false) does not commit a revision
-      const previewOnly = await host.generateTtsAsset({
+      const synthesis = {
         ...ids,
         text: "欢迎来到阳光海湾",
         voice: "Leda",
-        adoptIntoProject: false,
-      });
+        model: "gemini-3.1-flash-tts-preview",
+        stylePrompt: "Warm and welcoming",
+      };
+      const previewOnly = await host.generateTtsAsset({ ...synthesis, adoptIntoProject: false });
+      expect(previewOnly.previewCandidateId).toBeTruthy();
       expect(previewOnly.tts.voice).toBe("Leda");
       expect(previewOnly.outputPath).toBeUndefined();
       expect(previewOnly.turnResult).toBeUndefined();
       expect((await host.getProjectState()).pointers.previewRev).toBe(1);
 
-      // 2. Adopt into project -> writes WAV and commits verified v2
-      const adopted = await host.generateTtsAsset({
-        ...ids,
-        text: "开始起航",
-        voice: "Sadaltager",
+      const adoption = {
+        ...synthesis,
+        previewCandidateId: previewOnly.previewCandidateId!,
         outputPath: "assets/audio/intro-voice.wav",
         adoptIntoProject: true,
         expectedRevision: 1,
         expectedCasVersion: snap.pointers.casVersion,
-      });
+      };
+      const adopted = await host.generateTtsAsset(adoption);
       expect(adopted.outputPath).toBe("assets/audio/intro-voice.wav");
       expect(adopted.turnResult?.committed, adopted.turnResult?.errorMessage).toBe(true);
       expect(adopted.turnResult?.revision?.revision).toBe(2);
       const writtenWav = await readFile(path.join(targetDir, "assets", "audio", "intro-voice.wav"));
-      expect(writtenWav.toString("ascii", 0, 4)).toBe("RIFF");
+      expect(writtenWav).toEqual(Buffer.from(previewOnly.tts.bytesBase64, "base64"));
+      expect(adopted.tts).toEqual(previewOnly.tts);
+      expect(ttsCalls).toHaveLength(1);
+
+      const v2 = await host.getProjectState();
+      const changed = await host.generateTtsAsset({
+        ...adoption, stylePrompt: "Soft and serious",
+        expectedRevision: 2, expectedCasVersion: v2.pointers.casVersion,
+      });
+      expect(changed.turnResult?.committed, changed.turnResult?.errorMessage).toBe(true);
+      expect(changed.tts.bytesBase64).not.toBe(previewOnly.tts.bytesBase64);
       expect(ttsCalls).toHaveLength(2);
+
+      const reopened = await host.openProject({ projectDir: targetDir, autoBootstrapV1: false });
+      const adoptedAfterReopen = await host.generateTtsAsset({
+        ...adoption, projectSessionId: reopened.projectSessionId, expectedRevision: 3,
+        expectedCasVersion: reopened.pointers.casVersion,
+      });
+      expect(adoptedAfterReopen.turnResult?.committed, adoptedAfterReopen.turnResult?.errorMessage).toBe(true);
+      expect(ttsCalls).toHaveLength(3);
     } finally {
       await host.closeProject();
     }

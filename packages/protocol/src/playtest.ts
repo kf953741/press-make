@@ -3,6 +3,7 @@ import { SafeNonNegativeIntSchema } from "./artifact.js";
 import { isValidSha256Hex } from "./codec.js";
 import { StableObjectRefSchema } from "./creative.js";
 import type { PlaytestProfile } from "./engine.js";
+import { FailedCandidateBaselineSchema } from "./turn.js";
 
 export const VerificationLevelSchema = z.enum([
   "gameplay_verified",
@@ -354,6 +355,7 @@ export const FailedPlaytestDiagnosisSchema = z
     frames: z.array(FailedPlaytestFrameSchema).max(4).default([]),
     candidateSourceRev: z.string().refine(isValidSha256Hex).optional(),
     candidateDigestHex: z.string().refine(isValidSha256Hex).optional(),
+    baseline: FailedCandidateBaselineSchema.optional(),
   })
   .strict();
 export type FailedPlaytestDiagnosis = z.infer<typeof FailedPlaytestDiagnosisSchema>;
