@@ -1,0 +1,1346 @@
+import type { WorkbenchAppContext } from "./app-context.js";
+import { el } from "./dom.js";
+import {
+  engineDisplayName,
+  formatBytes,
+  formatRelativeTime,
+  isBlankUninitializedProject,
+  makeTurnToken,
+} from "./state.js";
+import {
+  FALLBACK_TEMPLATE_CATALOG,
+  findCatalogTemplateBySkeleton,
+  resolveTemplatesForEngine,
+} from "./template-catalog.js";
+import type { CasStorageUsage, StudioEngineCatalogItem, StudioProjectSnapshot } from "./types.js";
+
+type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
+  "assets" | "desktop" | "dom" | "preview" | "revisions" | "settings" | "shell" | "skills"
+  | "stage" | "state" | "stream" | "tuning" | "turns"
+>;
+
+export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
+  const { dom, desktop, stage, shell, state } = context;
+
+  const {
+    project: projectState,
+    shell: shellState,
+    settings: settingsState,
+    turn: turnState,
+    stage: stageState,
+    tuning: tuningState,
+  } = state;
+
+  const localState = {
+    storageUsage: null as CasStorageUsage | null,
+    hubSearch: "",
+    hubEngineFilter: "all" as "all" | "phaser-2d" | "three-3d" | "godot-4",
+    hubSort: "updated" as "updated" | "name" | "size",
+    hubConfirmDeleteDir: null as string | null,
+    hubRenamingProjectId: null as string | null,
+    newProjStarterMode: "blank" as "blank" | "template",
+    newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
+    newProjTemplateFilter: "all" as "all" | StudioEngineCatalogItem["engineId"],
+    newProjSkeletonId: "sunlit-cove",
+    newProjNameEdited: false,
+    newProjUseCustomDir: false,
+    newProjCustomDir: "",
+  };
+
+  let managedProjectsRefreshSeq = 0;
+
+  function renderRail(): void {
+    dom.railProjects.innerHTML = "";
+    const activeId = projectState.snapshot?.project.projectId;
+    for (const proj of projectState.managedProjects.filter((p) => !p.missing).slice(0, 8)) {
+      const btn = document.createElement("button");
+      btn.className = "game-thumb";
+      if (proj.projectId === activeId) btn.classList.add("active");
+      btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`;
+      btn.textContent = (proj.name.trim()[0] || "S").toUpperCase();
+      btn.addEventListener("click", () => {
+        if (proj.projectId === projectState.snapshot?.project.projectId) return;
+        void openProjectByPath(proj.workspaceDir);
+      });
+      dom.railProjects.appendChild(btn);
+    }
+    renderWelcomeRecents();
+    if (dom.projectsHubModal.classList.contains("open")) {
+      renderProjectsHubGrid();
+    }
+  }
+
+  function renderWelcomeRecents(): void {
+    const valid = projectState.managedProjects.filter((p) => !p.missing);
+    dom.welcomeRecents.classList.toggle("hidden", valid.length === 0);
+    if (valid.length === 0) return;
+    dom.welcomeRecentsList.innerHTML = "";
+    for (const proj of valid.slice(0, 4)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "welcome-recent-item";
+      const meta = document.createElement("div");
+      meta.className = "welcome-recent-meta";
+      const nameEl = document.createElement("span");
+      nameEl.className = "welcome-recent-name";
+      nameEl.textContent = proj.name;
+      const subEl = document.createElement("span");
+      subEl.className = "welcome-recent-sub";
+      const revStr = proj.previewRev ? `v${proj.previewRev}` : "草稿";
+      subEl.textContent = `${engineDisplayName(proj.engineId)} · ${revStr} · ${formatBytes(proj.diskBytes)}`;
+      meta.append(nameEl, subEl);
+      btn.appendChild(meta);
+      btn.addEventListener("click", () => void openProjectByPath(proj.workspaceDir));
+      dom.welcomeRecentsList.appendChild(btn);
+    }
+  }
+
+  function renderStoragePopoverSection(): void {
+    const snap = projectState.snapshot;
+    const usage = localState.storageUsage;
+    dom.bridgeCasSection.classList.toggle("hidden", !snap);
+    if (!snap) return;
+    if (!usage) {
+      dom.bridgeCasSize.textContent = "统计中…";
+      dom.bridgeCasDetail.textContent = "已自动节省重复文件空间（历史版本随时可回退）";
+      dom.btnBridgePruneCache.disabled = true;
+      return;
+    }
+    dom.bridgeCasSize.textContent = formatBytes(usage.totalBytes);
+    dom.bridgeCasDetail.textContent = `历史快照 ${usage.sourceSnapshotCount} 个 · 构建缓存 ${usage.artifactCount} 份 · 可清理释放约 ${formatBytes(usage.reclaimableBytes)}`;
+    dom.btnBridgePruneCache.disabled = shell.isAnyWriteRunning();
+  }
+
+  async function refreshStorageUsage(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap) {
+      localState.storageUsage = null;
+      renderStoragePopoverSection();
+      return;
+    }
+    try {
+      localState.storageUsage = await desktop.getProjectStorageStats({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+      });
+    } catch {
+      localState.storageUsage = null;
+    }
+    renderStoragePopoverSection();
+  }
+
+  async function handlePruneProjectCache(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || shell.isAnyWriteRunning()) return;
+    dom.btnBridgePruneCache.disabled = true;
+    try {
+      const res = await desktop.pruneProjectCache({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+      });
+      localState.storageUsage = res.usageAfter;
+      renderStoragePopoverSection();
+      await refreshManagedProjects();
+      shell.showToast(
+        res.freedBytes > 0
+          ? `已释放 ${formatBytes(res.freedBytes)} 缓存（所有历史版本仍可随时按需回退）`
+          : "当前项目缓存已处于最精简状态",
+        3600,
+      );
+    } catch (err) {
+      shell.showToast(`清理缓存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    } finally {
+      renderStoragePopoverSection();
+    }
+  }
+
+  function openProjectsHub(): void {
+    localState.hubConfirmDeleteDir = null;
+    localState.hubRenamingProjectId = null;
+    dom.projectsHubModal.classList.add("open");
+    dom.projectsHubModal.setAttribute("aria-hidden", "false");
+    renderProjectsHubGrid();
+    void refreshManagedProjects().then(() => renderProjectsHubGrid());
+  }
+
+  function closeProjectsHub(): void {
+    localState.hubConfirmDeleteDir = null;
+    localState.hubRenamingProjectId = null;
+    dom.projectsHubModal.classList.remove("open");
+    dom.projectsHubModal.setAttribute("aria-hidden", "true");
+  }
+
+  function renderProjectsHubGrid(): void {
+    const q = localState.hubSearch.trim().toLowerCase();
+    const filtered = projectState.managedProjects
+      .filter((p) => {
+        if (localState.hubEngineFilter !== "all" && p.engineId !== localState.hubEngineFilter) return false;
+        if (!q) return true;
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.workspaceDir.toLowerCase().includes(q) ||
+          p.engineId.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (localState.hubSort === "name") return a.name.localeCompare(b.name);
+        if (localState.hubSort === "size") return (b.diskBytes ?? 0) - (a.diskBytes ?? 0);
+        return Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0");
+      });
+
+    const totalBytes = projectState.managedProjects.reduce((acc, p) => acc + (p.diskBytes ?? 0), 0);
+    dom.hubModalSub.textContent = `共 ${projectState.managedProjects.length} 个项目 · 总占用 ${formatBytes(totalBytes)} · 删除操作安全移入系统废纸篓`;
+
+    dom.hubProjectGrid.innerHTML = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "hub-empty";
+      empty.textContent =
+        projectState.managedProjects.length === 0
+          ? "还没有游戏项目，点击右上角「+ 新建项目」创建 Phaser 2D、Three.js 3D 或 Godot 4 游戏吧。"
+          : "没有匹配当前筛选条件的项目。";
+      dom.hubProjectGrid.appendChild(empty);
+      return;
+    }
+
+    const activeId = projectState.snapshot?.project.projectId;
+    for (const proj of filtered) {
+      const isActive = Boolean(activeId && proj.projectId === activeId && !proj.missing);
+      const card = document.createElement("div");
+      card.className = `proj-card${isActive ? " active" : ""}`;
+
+      const cover = document.createElement("div");
+      cover.className = "proj-cover";
+      cover.setAttribute("data-engine", proj.engineId);
+      if (proj.coverDataUrl) {
+        const img = document.createElement("img");
+        img.src = proj.coverDataUrl;
+        img.alt = proj.name;
+        cover.appendChild(img);
+      }
+      const badges = document.createElement("div");
+      badges.className = "proj-cover-badges";
+      const engineBadge = document.createElement("span");
+      engineBadge.className = "proj-badge";
+      engineBadge.textContent = engineDisplayName(proj.engineId);
+      badges.appendChild(engineBadge);
+      if (proj.missing) {
+        const warn = document.createElement("span");
+        warn.className = "proj-badge warn";
+        warn.textContent = "目录已移动";
+        badges.appendChild(warn);
+      } else if (isActive) {
+        const cur = document.createElement("span");
+        cur.className = "proj-badge active";
+        cur.textContent = "当前打开";
+        badges.appendChild(cur);
+      } else if (proj.isExternal) {
+        const ext = document.createElement("span");
+        ext.className = "proj-badge";
+        ext.textContent = "外部目录";
+        badges.appendChild(ext);
+      }
+      cover.appendChild(badges);
+      card.appendChild(cover);
+
+      const body = document.createElement("div");
+      body.className = "proj-card-body";
+
+      if (isActive && localState.hubRenamingProjectId === proj.projectId) {
+        const renameRow = document.createElement("div");
+        renameRow.className = "proj-rename-row";
+        const inp = document.createElement("input");
+        inp.className = "text-field";
+        inp.value = proj.name;
+        inp.maxLength = 80;
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "primary-btn";
+        saveBtn.textContent = "保存";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "outline-btn";
+        cancelBtn.textContent = "取消";
+        const commitRename = async () => {
+          const nextName = inp.value.trim();
+          if (!nextName || !projectState.snapshot) return;
+          try {
+            const updated = await desktop.renameProject({
+              projectId: projectState.snapshot.project.projectId,
+              projectSessionId: projectState.snapshot.projectSessionId,
+              name: nextName,
+            });
+            if (projectState.snapshot?.projectSessionId !== updated.projectSessionId) return;
+            setProjectSnapshot(updated);
+            localState.hubRenamingProjectId = null;
+            shell.updateStatusChrome();
+            await refreshManagedProjects();
+            shell.showToast(`项目已重命名为「${nextName}」`);
+          } catch (err) {
+            shell.showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+        };
+        saveBtn.addEventListener("click", () => void commitRename());
+        cancelBtn.addEventListener("click", () => {
+          localState.hubRenamingProjectId = null;
+          renderProjectsHubGrid();
+        });
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") void commitRename();
+          if (ev.key === "Escape") {
+            localState.hubRenamingProjectId = null;
+            renderProjectsHubGrid();
+          }
+        });
+        renameRow.append(inp, saveBtn, cancelBtn);
+        body.appendChild(renameRow);
+      } else {
+        const title = document.createElement("div");
+        title.className = "proj-card-title";
+        title.textContent = proj.name;
+        title.title = proj.name;
+        body.appendChild(title);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "proj-card-meta";
+      const revSpan = document.createElement("span");
+      revSpan.textContent = proj.previewRev
+        ? `v${proj.previewRev}（共 ${proj.revisionCount ?? 1} 版）`
+        : "尚未生成 v1";
+      const sizeSpan = document.createElement("span");
+      sizeSpan.textContent = `${formatBytes(proj.diskBytes)} · ${formatRelativeTime(proj.updatedAt)}`;
+      meta.append(revSpan, sizeSpan);
+      body.appendChild(meta);
+
+      const pathEl = document.createElement("div");
+      pathEl.className = "proj-card-path";
+      pathEl.textContent = proj.workspaceDir;
+      pathEl.title = proj.workspaceDir;
+      body.appendChild(pathEl);
+
+      if (localState.hubConfirmDeleteDir === proj.workspaceDir) {
+        const confirmRow = document.createElement("div");
+        confirmRow.className = "proj-delete-confirm";
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "danger-btn";
+        confirmBtn.textContent = proj.missing ? "确认移除记录" : "确认移入废纸篓";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "outline-btn";
+        cancelBtn.textContent = "取消";
+        confirmBtn.addEventListener("click", async () => {
+          const closingActive = isActive && !projectState.projectSwitching &&
+            projectState.snapshot?.project.projectId === proj.projectId;
+          if (closingActive) {
+            projectState.projectSwitching = true;
+            resetWorkspacePanels();
+          }
+          try {
+            const res = await desktop.deleteProject({
+              workspaceDir: proj.workspaceDir,
+              projectId: proj.projectId,
+              mode: proj.missing ? "remove_recent" : "trash",
+            });
+            localState.hubConfirmDeleteDir = null;
+            if (res.closedActive) {
+              await resetToNoProjectState();
+            }
+            await refreshManagedProjects();
+            shell.showToast(
+              proj.missing
+                ? `已从最近列表中移除「${proj.name}」`
+                : `已将「${proj.name}」安全移入系统废纸篓`,
+            );
+          } catch (err) {
+            shell.showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+          } finally {
+            if (closingActive) {
+              projectState.projectSwitching = false;
+              void context.skills.refreshProjectSkills(projectState.snapshot);
+              if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
+              if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
+              shell.updateStatusChrome();
+            }
+          }
+        });
+        cancelBtn.addEventListener("click", () => {
+          localState.hubConfirmDeleteDir = null;
+          renderProjectsHubGrid();
+        });
+        confirmRow.append(confirmBtn, cancelBtn);
+        body.appendChild(confirmRow);
+      } else {
+        const actions = document.createElement("div");
+        actions.className = "proj-card-actions";
+        if (proj.missing) {
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "danger-btn";
+          removeBtn.textContent = "从列表移除";
+          removeBtn.addEventListener("click", () => {
+            localState.hubConfirmDeleteDir = proj.workspaceDir;
+            renderProjectsHubGrid();
+          });
+          actions.appendChild(removeBtn);
+        } else {
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = isActive ? "outline-btn" : "primary-btn";
+          openBtn.textContent = isActive ? "继续编辑" : "打开";
+          openBtn.addEventListener("click", () => {
+            closeProjectsHub();
+            if (!isActive) void openProjectByPath(proj.workspaceDir);
+          });
+          actions.appendChild(openBtn);
+
+          if (isActive) {
+            const renameBtn = document.createElement("button");
+            renameBtn.type = "button";
+            renameBtn.className = "outline-btn";
+            renameBtn.textContent = "重命名";
+            renameBtn.addEventListener("click", () => {
+              localState.hubRenamingProjectId = proj.projectId;
+              renderProjectsHubGrid();
+            });
+            actions.appendChild(renameBtn);
+
+            const pruneBtn = document.createElement("button");
+            pruneBtn.type = "button";
+            pruneBtn.className = "outline-btn";
+            pruneBtn.textContent = "清理缓存";
+            pruneBtn.addEventListener("click", () => void handlePruneProjectCache());
+            actions.appendChild(pruneBtn);
+          }
+
+          const dupBtn = document.createElement("button");
+          dupBtn.type = "button";
+          dupBtn.className = "outline-btn";
+          dupBtn.textContent = "克隆";
+          dupBtn.addEventListener("click", async () => {
+            dupBtn.disabled = true;
+            try {
+              const copyName = `${proj.name.slice(0, 68)} 副本`;
+              await desktop.duplicateProject({
+                sourceWorkspaceDir: proj.workspaceDir,
+                newName: copyName,
+              });
+              await refreshManagedProjects();
+              shell.showToast(`已克隆为新项目「${copyName}」`);
+            } catch (err) {
+              shell.showToast(`克隆失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+            } finally {
+              dupBtn.disabled = false;
+            }
+          });
+          actions.appendChild(dupBtn);
+
+          const revealBtn = document.createElement("button");
+          revealBtn.type = "button";
+          revealBtn.className = "outline-btn";
+          revealBtn.textContent = "显示目录";
+          revealBtn.addEventListener("click", () => {
+            void desktop.revealProjectInFolder({ workspaceDir: proj.workspaceDir }).catch((err) => {
+              shell.showToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
+            });
+          });
+          actions.appendChild(revealBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "danger-btn";
+          delBtn.textContent = "删除";
+          delBtn.addEventListener("click", () => {
+            localState.hubConfirmDeleteDir = proj.workspaceDir;
+            renderProjectsHubGrid();
+          });
+          actions.appendChild(delBtn);
+        }
+        body.appendChild(actions);
+      }
+
+      card.appendChild(body);
+      dom.hubProjectGrid.appendChild(card);
+    }
+  }
+
+  function getDefaultNewProjectName(
+    engineId: "phaser-2d" | "three-3d" | "godot-4",
+    mode: "blank" | "template",
+    skeletonId?: string,
+  ): string {
+    const matched = projectState.engineCatalog.find((e) => e.engineId === engineId);
+    if (mode === "blank") {
+      if (matched?.blankProjectName) return matched.blankProjectName;
+      if (engineId === "three-3d") return "My 3D Game";
+      if (engineId === "godot-4") return "My Godot Game";
+      return "My 2D Game";
+    }
+    const tpl = findCatalogTemplateBySkeleton(projectState.engineCatalog, skeletonId);
+    if (tpl && tpl.engineId === engineId) return tpl.name;
+    if (matched?.defaultProjectName) return matched.defaultProjectName;
+    if (engineId === "three-3d") return "Skyward Drift";
+    if (engineId === "godot-4") return "Lantern Hopper";
+    return "Sunlit Cove";
+  }
+
+  function renderNewProjectEngineCards(): void {
+    const catalog: StudioEngineCatalogItem[] = projectState.engineCatalog.length
+      ? projectState.engineCatalog
+      : [
+          {
+            engineId: "phaser-2d",
+            displayName: "Phaser 2D",
+            tagline: "内置 4 款可玩 2D 模板（航海/割草/横版跑酷/9:16 试玩），免 Key 试玩调参",
+            defaultSkeletonId: "sunlit-cove",
+            defaultProjectName: "Sunlit Cove",
+            blankSkeletonId: "blank",
+            blankProjectName: "My 2D Game",
+            blankTagline: "纯净 Phaser 3 空白画布骨架，无预设玩法与素材，适合从零创作",
+            requiresLocalRuntime: false,
+            templates: FALLBACK_TEMPLATE_CATALOG.filter((t) => t.engineId === "phaser-2d"),
+          },
+          {
+            engineId: "three-3d",
+            displayName: "Three.js 3D",
+            tagline: "内置 2 款 3D 可玩模板（云端滑翔 / 方块防御），支持 3D 点选与实时调参",
+            defaultSkeletonId: "skyward-drift",
+            defaultProjectName: "Skyward Drift",
+            blankSkeletonId: "blank",
+            blankProjectName: "My 3D Game",
+            blankTagline: "纯净 Three.js WebGL 空白场景骨架，无预设关卡，自由搭建 3D 玩法",
+            requiresLocalRuntime: false,
+            templates: FALLBACK_TEMPLATE_CATALOG.filter((t) => t.engineId === "three-3d"),
+          },
+          {
+            engineId: "godot-4",
+            displayName: "Godot 4",
+            tagline: "内置 Lantern Hopper 示例（需本机 Godot 4.3+ 与 17 MB Web 模板）",
+            defaultSkeletonId: "lantern-hopper",
+            defaultProjectName: "Lantern Hopper",
+            blankSkeletonId: "blank",
+            blankProjectName: "My Godot Game",
+            blankTagline: "纯净 Godot 4.3+ Compatibility 空白工程，随时用 AI 或本地 Godot 编辑",
+            requiresLocalRuntime: true,
+            templates: FALLBACK_TEMPLATE_CATALOG.filter((t) => t.engineId === "godot-4"),
+          },
+        ];
+
+    for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
+      const selected = btn.dataset.starterMode === localState.newProjStarterMode;
+      btn.classList.toggle("selected", selected);
+      btn.setAttribute("aria-pressed", String(selected));
+    }
+
+    const isBlank = localState.newProjStarterMode === "blank";
+    const engineTemplates = resolveTemplatesForEngine(catalog, localState.newProjEngineId);
+    if (!engineTemplates.some((t) => t.skeletonId === localState.newProjSkeletonId)) {
+      localState.newProjSkeletonId = engineTemplates[0]?.skeletonId ?? "sunlit-cove";
+    }
+
+    dom.inpNewProjName.placeholder = `例如：${getDefaultNewProjectName(localState.newProjEngineId, localState.newProjStarterMode, localState.newProjSkeletonId)}`;
+    el("new-proj-template-badge").textContent = context.settings.isAiReady() ? "可试玩" : "推荐入门";
+    el("new-proj-engine-label").textContent = isBlank ? "选择游戏引擎" : "按引擎筛选";
+
+    dom.newProjEngineGrid.innerHTML = "";
+    dom.newProjEngineGrid.classList.toggle("template-engine-filters", !isBlank);
+    const templates = catalog.flatMap((item) => resolveTemplatesForEngine(catalog, item.engineId));
+    if (!isBlank) {
+      const filters = [
+        { id: "all" as const, label: `全部 (${templates.length})` },
+        ...catalog.map((item) => ({
+          id: item.engineId,
+          label: `${item.displayName} (${resolveTemplatesForEngine(catalog, item.engineId).length})`,
+        })),
+      ];
+      for (const { id, label } of filters) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.dataset.templateEngine = id;
+        const active = localState.newProjTemplateFilter === id;
+        btn.className = `filter-pill${active ? " active" : ""}`;
+        btn.setAttribute("aria-pressed", String(active));
+        btn.textContent = label;
+        btn.addEventListener("click", () => {
+          if (active) return;
+          localState.newProjTemplateFilter = id;
+          if (id !== "all" && localState.newProjEngineId !== id) {
+            localState.newProjEngineId = id;
+            localState.newProjSkeletonId = resolveTemplatesForEngine(catalog, id)[0]?.skeletonId ?? "sunlit-cove";
+            if (!localState.newProjNameEdited) {
+              dom.inpNewProjName.value = getDefaultNewProjectName(id, "template", localState.newProjSkeletonId);
+            }
+          }
+          renderNewProjectEngineCards();
+          dom.newProjEngineGrid.querySelector<HTMLButtonElement>(`[data-template-engine="${id}"]`)?.focus();
+        });
+        dom.newProjEngineGrid.appendChild(btn);
+      }
+    }
+    for (const item of isBlank ? catalog : []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `engine-card${localState.newProjEngineId === item.engineId ? " selected" : ""}`;
+      let badgeText = "零依赖";
+      if (item.engineId === "godot-4") {
+        if (settingsState.godotStatus?.available) badgeText = `Godot ${settingsState.godotStatus.version ?? "4"} 已就绪`;
+        else if (settingsState.godotStatus?.found && settingsState.godotStatus.problem === null) badgeText = "缺 17MB 模板";
+        else badgeText = "需本机 Godot 4.3+";
+      }
+      const head = document.createElement("div");
+      head.className = "engine-card-head";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "engine-card-name";
+      nameSpan.textContent = item.displayName;
+      const badgeSpan = document.createElement("span");
+      badgeSpan.className = "secret-badge";
+      badgeSpan.textContent = badgeText;
+      head.append(nameSpan, badgeSpan);
+      const descSpan = document.createElement("span");
+      descSpan.className = "engine-card-desc";
+      descSpan.textContent = item.blankTagline ?? item.tagline;
+      btn.append(head, descSpan);
+      btn.addEventListener("click", () => {
+        if (localState.newProjEngineId === item.engineId) return;
+        localState.newProjEngineId = item.engineId;
+        const nextTemplates = resolveTemplatesForEngine(catalog, item.engineId);
+        localState.newProjSkeletonId = nextTemplates[0]?.skeletonId ?? item.defaultSkeletonId;
+        if (!localState.newProjNameEdited) {
+          dom.inpNewProjName.value = getDefaultNewProjectName(
+            item.engineId,
+            localState.newProjStarterMode,
+            localState.newProjSkeletonId,
+          );
+        }
+        renderNewProjectEngineCards();
+      });
+      dom.newProjEngineGrid.appendChild(btn);
+    }
+
+    dom.newProjTemplateSection.classList.toggle("hidden", isBlank);
+    dom.newProjTemplateGrid.innerHTML = "";
+    if (!isBlank) {
+      const filter = localState.newProjTemplateFilter;
+      const visibleTemplates = filter === "all" ? templates : resolveTemplatesForEngine(catalog, filter);
+      el("new-proj-template-count").textContent = `${visibleTemplates.length} 套 · 支持实时调参`;
+      for (const tpl of visibleTemplates) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.dataset.skeletonId = tpl.skeletonId;
+        card.className = `template-card${localState.newProjSkeletonId === tpl.skeletonId ? " selected" : ""}`;
+        card.setAttribute("aria-pressed", String(localState.newProjSkeletonId === tpl.skeletonId));
+        if (tpl.palette[0]) {
+          card.style.setProperty("--tpl-accent", tpl.palette[0]);
+        }
+
+        const top = document.createElement("div");
+        top.className = "template-card-top";
+        const title = document.createElement("span");
+        title.className = "template-card-title";
+        title.textContent = `${tpl.nameZh} · ${tpl.name}`;
+        const badges = document.createElement("div");
+        badges.className = "template-card-badges";
+        const genrePill = document.createElement("span");
+        genrePill.className = "template-genre-pill";
+        genrePill.textContent = tpl.genre;
+        badges.appendChild(genrePill);
+        if (!tpl.genre.includes(tpl.aspect)) {
+          const aspectPill = document.createElement("span");
+          aspectPill.className = `template-aspect-pill${tpl.aspect === "9:16" ? " portrait" : ""}`;
+          aspectPill.textContent = tpl.aspect;
+          badges.appendChild(aspectPill);
+        }
+        top.append(title, badges);
+
+        const desc = document.createElement("span");
+        desc.className = "template-card-desc";
+        desc.textContent = tpl.tagline;
+
+        const meta = document.createElement("div");
+        meta.className = "template-card-meta";
+        const engineTag = document.createElement("span");
+        engineTag.className = "template-aspect-pill";
+        engineTag.textContent = tpl.engineId === "godot-4" && !settingsState.godotStatus?.available
+          ? "需本机 Godot 4.3+ 与 Web 模板"
+          : engineDisplayName(tpl.engineId);
+        const dots = document.createElement("span");
+        dots.className = "template-palette-dots";
+        for (const hex of tpl.palette) {
+          const dot = document.createElement("span");
+          dot.className = "template-palette-dot";
+          dot.style.background = hex;
+          dots.appendChild(dot);
+        }
+        meta.append(engineTag, dots);
+
+        card.append(top, desc, meta);
+        card.addEventListener("click", () => {
+          localState.newProjEngineId = tpl.engineId;
+          localState.newProjSkeletonId = tpl.skeletonId;
+          if (!localState.newProjNameEdited) {
+            dom.inpNewProjName.value = tpl.name;
+          }
+          renderNewProjectEngineCards();
+          dom.newProjTemplateGrid.querySelector<HTMLButtonElement>(".template-card.selected")?.focus();
+        });
+        dom.newProjTemplateGrid.appendChild(card);
+      }
+    }
+
+    const activeTpl = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
+    dom.newProjFootHint.textContent = isBlank
+      ? localState.newProjEngineId === "godot-4"
+        ? "从本机 Godot 4.3+ 编辑器或已连接的 AI 开始创作。"
+        : context.settings.isAiReady()
+          ? "用对话或代码从零创作。"
+          : "空白项目可用代码编辑。首次体验推荐选择演示模板，开玩和调参都无需连接 AI。"
+      : localState.newProjEngineId === "godot-4"
+        ? "Lantern Hopper 需要本机 Godot 4.3+。创建后可在应用内下载 Web 模板。"
+        : activeTpl?.aspect === "9:16"
+          ? `已选「${activeTpl.nameZh}」（9:16 竖屏），创建后自动切换竖屏舞台并支持单文件试玩导出`
+          : `已选「${activeTpl?.nameZh ?? "演示模板"}」，创建后即可立刻开玩并实时调手感`;
+  }
+
+  function updateNewProjectLocationUi(): void {
+    dom.radLocManaged.checked = !localState.newProjUseCustomDir;
+    dom.radLocCustom.checked = localState.newProjUseCustomDir;
+    dom.btnPickNewProjDir.classList.toggle("hidden", !localState.newProjUseCustomDir);
+    if (localState.newProjUseCustomDir) {
+      dom.inpNewProjDir.value = localState.newProjCustomDir;
+      dom.inpNewProjDir.placeholder = "点击右侧选择一个空文件夹（可在系统弹窗内新建目录）";
+      dom.newProjLocSummary.textContent = localState.newProjCustomDir
+        ? `自定义目录：${localState.newProjCustomDir}`
+        : "自定义目录（待选择）";
+    } else {
+      dom.inpNewProjDir.value = shellState.desktopInfo?.managedProjectsRoot ?? "Documents/PressMakeProjects";
+      dom.newProjLocSummary.textContent = "默认项目目录（点击可修改）";
+    }
+  }
+
+  let newProjectModalRequest = 0;
+
+  async function openNewProjectModal(
+    initialEngine?: "phaser-2d" | "three-3d" | "godot-4",
+    initialMode: "blank" | "template" = context.settings.isAiReady() ? "blank" : "template",
+  ): Promise<void> {
+    const request = ++newProjectModalRequest;
+    closeProjectsHub();
+    if (projectState.engineCatalog.length === 0) {
+      const catalog = await desktop.listEngineCatalog().catch(() => []);
+      if (request !== newProjectModalRequest) return;
+      projectState.engineCatalog = catalog;
+    }
+    localState.newProjStarterMode = initialMode;
+    localState.newProjEngineId = initialEngine ?? "phaser-2d";
+    localState.newProjTemplateFilter = initialEngine ?? "all";
+    const initialTemplates = resolveTemplatesForEngine(projectState.engineCatalog, localState.newProjEngineId);
+    localState.newProjSkeletonId = initialTemplates[0]?.skeletonId ?? "sunlit-cove";
+    localState.newProjNameEdited = false;
+    localState.newProjUseCustomDir = false;
+    localState.newProjCustomDir = "";
+    dom.inpNewProjName.value = getDefaultNewProjectName(
+      localState.newProjEngineId,
+      localState.newProjStarterMode,
+      localState.newProjSkeletonId,
+    );
+    updateNewProjectLocationUi();
+    renderNewProjectEngineCards();
+    dom.newProjectModal.classList.add("open");
+    dom.newProjectModal.setAttribute("aria-hidden", "false");
+    void context.settings.refreshGodotStatus().then(() => {
+      if (request === newProjectModalRequest) renderNewProjectEngineCards();
+    });
+  }
+
+  function closeNewProjectModal(): void {
+    newProjectModalRequest += 1;
+    dom.newProjectModal.classList.remove("open");
+    dom.newProjectModal.setAttribute("aria-hidden", "true");
+  }
+
+  function renderBlankStageBanner(): void {
+    const snap = projectState.snapshot;
+    const godotBannerVisible = !dom.godotStageBanner.classList.contains("hidden");
+    const show = Boolean(
+      isBlankUninitializedProject(snap) && !stage.getCurrentPreview() && !godotBannerVisible,
+    );
+    dom.blankStageBanner.classList.toggle("hidden", !show);
+    if (show && snap) {
+      dom.blankStageTitle.textContent = `${snap.project.name} · 空白项目已就绪`;
+      dom.blankStageBadge.textContent = `${engineDisplayName(snap.project.engineId)} · 空白`;
+      dom.blankStageDesc.textContent = shell.isAnyWriteRunning()
+        ? `正在${turnState.activeTurnPhase ?? "生成首版游戏"}… 完成后将自动通过双视口试玩并保存为 v1。`
+        : "这是一个纯净的空白项目，没有预设游戏玩法或锁定规则。在左侧直接告诉 AI 你想做什么游戏（推荐先用 Plan 模式规划方案），或切到「代码」页开始编写；首版构建并通过双视口自动试玩后将自动保存为 v1 并呈现在此舞台。";
+      dom.btnBlankStartAi.disabled = shell.isAnyWriteRunning();
+      dom.btnBlankStartPlan.disabled = shell.isAnyWriteRunning();
+      dom.btnBlankOpenCode.disabled = shell.isAnyWriteRunning();
+    }
+  }
+
+  function resetWorkspacePanels(): void {
+    context.skills.resetProjectSkillContext();
+    context.preview.cancelStageRecording();
+    context.preview.setStageMoreOpen(false);
+    dom.exportPopover.classList.remove("open");
+    context.revisions.resetWorkspaceCode();
+    context.preview.resetLanPreview();
+    context.revisions.resetDiffFilmstrip();
+    context.assets.resetWorkspaceAssets();
+    context.revisions.renderCodeFileTree();
+    context.revisions.updateCodeEditorChrome();
+  }
+
+  function setProjectSnapshot(snap: StudioProjectSnapshot | null): void {
+    const previous = projectState.snapshot;
+    const wasSyncPending = shell.isSyncPendingSnapshot(previous);
+    projectState.snapshot = snap;
+    projectState.workspaceSyncPending = Boolean(snap && (snap.syncState.pendingSyncSourceRev ||
+      snap.syncState.syncedCasVersion < snap.pointers.casVersion));
+    const sessionChanged = previous?.projectSessionId !== snap?.projectSessionId;
+    const revisionChanged = previous?.pointers.casVersion !== snap?.pointers.casVersion ||
+      previous?.pointers.previewRev !== snap?.pointers.previewRev;
+    const syncChanged = wasSyncPending !== projectState.workspaceSyncPending;
+    context.assets.syncArtBibleSnapshot(snap, syncChanged);
+    if (sessionChanged) {
+      stageState.aiPreviewPending = false;
+      stageState.aiRevisionDraft = null;
+      stageState.creatorTarget = null;
+      context.stream.clearStaleFailureAttempts();
+      context.revisions.resetRevisionEvidence();
+      context.skills.clearProjectSkillDrafts();
+      resetWorkspacePanels();
+      if (!projectState.projectSwitching) void context.skills.refreshProjectSkills(snap);
+    } else if (revisionChanged || syncChanged) {
+      if (revisionChanged) context.assets.invalidateImageCandidates();
+      context.revisions.resetWorkspaceCode({ keepDirtyDrafts: true });
+      context.assets.resetWorkspaceMedia();
+      context.revisions.renderCodeFileTree();
+    }
+    context.revisions.updateCodeEditorChrome();
+    if (snap && !projectState.projectSwitching && !projectState.workspaceSyncPending &&
+        (sessionChanged || revisionChanged || syncChanged)) {
+      if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
+      if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
+    }
+  }
+
+  async function refreshSnapshot(expectedSessionId?: string): Promise<StudioProjectSnapshot | null> {
+    const atStart = projectState.snapshot;
+    if (expectedSessionId && atStart?.projectSessionId !== expectedSessionId) return null;
+    const canApply = () => projectState.snapshot?.projectSessionId === atStart?.projectSessionId;
+    try {
+      const snap = await desktop.getProjectState();
+      if (!canApply() || (expectedSessionId && snap.projectSessionId !== expectedSessionId)) return null;
+      if (snap.projectSessionId === projectState.snapshot?.projectSessionId && snap.pointers.casVersion < projectState.snapshot.pointers.casVersion) {
+        return projectState.snapshot;
+      }
+      setProjectSnapshot(snap);
+      return snap;
+    } catch {
+      if (!expectedSessionId && canApply()) setProjectSnapshot(null);
+      return null;
+    }
+  }
+
+  async function resetToNoProjectState(): Promise<void> {
+    if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
+    setProjectSnapshot(null);
+    resetWorkspacePanels();
+    context.turns.resetComposerAttachments();
+    localState.storageUsage = null;
+    projectState.workspaceSyncPending = false;
+    context.preview.discardDeferredMount();
+    tuningState.draftValues = {};
+    tuningState.dirtyKeys.clear();
+    tuningState.savedPreAbDraft = null;
+    context.revisions.clearRevisionDiffs();
+    context.stream.clearHistory();
+    await stage.unmount(dom.stageFrame);
+    context.preview.clearSelectionUi();
+    dom.godotStageBanner.classList.add("hidden");
+    dom.blankStageBanner.classList.add("hidden");
+    dom.welcomeOverlay.classList.remove("hidden");
+    renderStoragePopoverSection();
+    renderRail();
+    context.tuning.renderTuningPanel();
+    context.assets.renderAssetsPanel();
+    context.revisions.renderVersionPopover();
+    context.stream.renderStream();
+    shell.updateStatusChrome();
+  }
+
+  async function refreshManagedProjects(): Promise<void> {
+    const seq = ++managedProjectsRefreshSeq;
+    const projects = await desktop.listManagedProjects().catch(() => []);
+    if (seq !== managedProjectsRefreshSeq) return;
+    projectState.managedProjects = projects;
+    renderRail();
+  }
+
+  async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<void> {
+    const token = makeTurnToken("v1");
+    turnState.isBootstrapping = true;
+    turnState.activeTurnToken = token;
+    turnState.activeTurnPhase = "后台验收 v1";
+    shell.updateStatusChrome();
+    try {
+      const res = await desktop.ensureV1Bootstrapped({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        turnToken: token,
+      });
+      if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+
+      const latestSnap = await refreshSnapshot();
+      turnState.isBootstrapping = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+
+      if (res?.committed && res.revision) {
+        if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latestSnap)) {
+          projectState.workspaceSyncPending = true;
+          context.stream.addNote("agent", `v${res.revision.revision} 已提交到账本，但工作区同步待恢复。`, {
+            subtext: "请点击下方按钮重新打开项目自动完成工作区同步。",
+            actionLabel: "重新打开恢复工作区",
+            onAction: () => {
+              if (latestSnap) void openProjectByPath(latestSnap.workspaceDir);
+            },
+          });
+        } else {
+          context.stream.addNote("agent", `已锁定首个可回退版本 v${res.revision.revision}（双视口试玩验收全部通过）。`, {
+            subtext:
+              tuningState.dirtyKeys.size > 0
+                ? "你当前的滑条草稿已保留，点击「保存为 v2」即可生成你的专属版本。"
+                : "你可以继续微调手感、点击「点选」图标框选舞台对象，或导出 itch.io HTML5 ZIP。",
+          });
+          if (
+            !stage.getCurrentPreview() ||
+            (tuningState.dirtyKeys.size === 0 && stage.getCurrentPreview()?.isPrebuiltSample)
+          ) {
+            // Mount newly committed v1 immediately for Godot (no draft preview) or menu-phase draft!
+            const phase = stage.getLastProjection()?.phase;
+            if (!stage.getCurrentPreview() || !phase || phase === "menu") {
+              await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: Boolean(stage.getCurrentPreview()) });
+            }
+          }
+        }
+      } else if (res?.errorCode === "TURN_CANCELLED") {
+        context.stream.addNote("agent", "已取消后台 v1 初始化（草稿仍可继续试玩和实时调手感）。", {
+          actionLabel: "重新初始化 v1",
+          onAction: () => {
+            if (projectState.snapshot && !shell.isAnyWriteRunning()) {
+              void runBackgroundV1Bootstrap(projectState.snapshot);
+            }
+          },
+        });
+      } else if (res?.errorMessage) {
+        shell.showToast(`v1 验证未通过：${res.errorMessage}`, 4200);
+      }
+
+      context.tuning.renderTuningPanel();
+      context.assets.renderAssetsPanel();
+      context.revisions.renderVersionPopover();
+      context.stream.renderStream();
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+      void refreshStorageUsage();
+      void refreshManagedProjects();
+    } catch (err) {
+      turnState.isBootstrapping = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+      shell.showToast(`v1 初始化异常：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+  }
+
+  async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<void> {
+    setProjectSnapshot(snap);
+    context.revisions.clearRevisionDiffs();
+    context.stream.clearHistory();
+    context.stream.clearNotes();
+    tuningState.savedPreAbDraft = null;
+    stage.setAbState(null);
+    await stage.unmount(dom.stageFrame);
+    context.tuning.syncDraftFromSnapshot();
+    context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
+    shell.setActiveTab("game");
+    context.tuning.renderTuningPanel();
+    context.assets.renderAssetsPanel();
+    context.stream.renderStream();
+    await refreshManagedProjects();
+    void refreshStorageUsage();
+
+    if (isBlankUninitializedProject(snap)) {
+      dom.welcomeOverlay.classList.add("hidden");
+      turnState.isBootstrapping = false;
+      turnState.activeTurnPhase = null;
+      if (snap.project.engineId === "godot-4") {
+        await context.settings.refreshGodotStatus();
+      }
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+      context.stream.addNote(
+        "agent",
+        `已创建空白 ${engineDisplayName(snap.project.engineId)} 项目「${snap.project.name}」（无预设玩法、素材与锁定规则）。`,
+        {
+          subtext:
+            "直接在下方告诉 AI 你想做什么游戏（推荐先切到「规划」模式出方案），或点上方「代码」页查看和编写初始文件；首版通过自动试玩后会保存为 v1。",
+        },
+      );
+      return;
+    }
+
+    if (snap.project.engineId === "godot-4") {
+      dom.welcomeOverlay.classList.add("hidden");
+      const st = await context.settings.refreshGodotStatus();
+      turnState.isBootstrapping = false;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+      if (st?.available) {
+        context.stream.addNote(
+          "agent",
+          `已创建 Godot 4 项目「${snap.project.name}」（Lantern Hopper）。本机 Godot ${st.version ?? "4"} 与 Web 模板已就绪，正在后台构建并验收 v1…`,
+        );
+        await runBackgroundV1Bootstrap(snap);
+      } else {
+        context.stream.addNote(
+          "agent",
+          `已创建 Godot 4 项目「${snap.project.name}」。请按右侧引导完成本机 Godot 4.3+ 路径关联或下载 17 MB Web 导出模板，完成后即可自动构建试玩。`,
+        );
+      }
+      return;
+    }
+
+    const tplMeta = findCatalogTemplateBySkeleton(projectState.engineCatalog, snap.project.skeletonId);
+    const label =
+      snap.project.skeletonId === "neon-survivor"
+        ? `${snap.project.name}（霓虹割草模板）已启动！使用 WASD / 方向键走位、自动索敌射击、空格释放脉冲清屏，拖动下方滑条即可实时调参。`
+        : snap.project.skeletonId === "pixel-dash"
+          ? `${snap.project.name}（横版跳跃跑酷模板）已启动！A/D 移动、W/↑/空格跳跃（含土狼时间与缓冲）、Shift 空中冲刺，拖动下方滑条实时调 3C 手感。`
+          : snap.project.skeletonId === "gate-rush"
+            ? `${snap.project.name}（9:16 竖屏算术门试玩模板）已启动！已自动切到 9:16 竖屏比例，左右移动穿过蓝色增益门壮大军团，拖动下方滑条可实时调节奏。`
+            : snap.project.skeletonId === "voxel-arena"
+              ? `${snap.project.name}（Three.js 3D 方块防御模板）已启动！使用 WASD / 方向键驾驶机甲巡防星核、空格释放等离子脉冲，也可拖动下方滑条实时调参。`
+              : snap.project.engineId === "three-3d"
+                ? `${snap.project.name}（${tplMeta?.nameZh ?? "Three.js 3D 滑翔模板"}）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
+                : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
+    context.stream.addNote("agent", label, { subtext: "后台正在自动完成构建与双视口试玩验收（v1）…" });
+    await context.preview.mountPreviewRevision({ captureFreeze: false });
+    await runBackgroundV1Bootstrap(snap);
+  }
+
+  async function startZeroKeyQuickStart(opts?: {
+    name?: string;
+    engineId?: "phaser-2d" | "three-3d" | "godot-4";
+    skeletonId?: string;
+  }): Promise<void> {
+    if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    projectState.projectSwitching = true;
+    context.skills.resetProjectSkillContext();
+    try {
+      turnState.isBootstrapping = true;
+      turnState.activeTurnPhase = "准备试玩舞台";
+      shell.updateStatusChrome();
+
+      const snap = await desktop.createManagedProject({
+        name: opts?.name ?? "Sunlit Cove",
+        engineId: opts?.engineId ?? "phaser-2d",
+        skeletonId: opts?.skeletonId ?? "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      projectState.projectSwitching = false;
+      await activateNewProjectSnapshot(snap);
+    } catch (err) {
+      projectState.projectSwitching = false;
+      void context.skills.refreshProjectSkills(await refreshSnapshot());
+      turnState.isBootstrapping = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      shell.showToast(`启动失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+  }
+
+  async function handleCreateProjectFromModal(): Promise<void> {
+    if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    const name = dom.inpNewProjName.value.trim();
+    if (!name) {
+      shell.showToast("请填写项目名称");
+      return;
+    }
+    const engineId = localState.newProjEngineId;
+    const engineTemplates = resolveTemplatesForEngine(projectState.engineCatalog, engineId);
+    const selectedTemplate = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
+    const skeletonId =
+      localState.newProjStarterMode === "blank"
+        ? "blank"
+        : selectedTemplate?.skeletonId ??
+          (engineId === "three-3d"
+            ? "skyward-drift"
+            : engineId === "godot-4"
+              ? "lantern-hopper"
+              : "sunlit-cove");
+    if (localState.newProjUseCustomDir && !localState.newProjCustomDir) {
+      shell.showToast("请先选择自定义空文件夹");
+      return;
+    }
+
+    closeNewProjectModal();
+    projectState.projectSwitching = true;
+    context.skills.resetProjectSkillContext();
+    try {
+      turnState.isBootstrapping = true;
+      turnState.activeTurnPhase = "创建项目";
+      shell.updateStatusChrome();
+
+      const snap = localState.newProjUseCustomDir
+        ? await desktop.createProjectAtAuthorizedDir({
+            targetDir: localState.newProjCustomDir,
+            name,
+            engineId,
+            skeletonId,
+            autoBootstrapV1: false,
+          })
+        : await desktop.createManagedProject({
+            name,
+            engineId,
+            skeletonId,
+            autoBootstrapV1: false,
+          });
+      projectState.projectSwitching = false;
+      await activateNewProjectSnapshot(snap);
+    } catch (err) {
+      projectState.projectSwitching = false;
+      void context.skills.refreshProjectSkills(await refreshSnapshot());
+      turnState.isBootstrapping = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      shell.showToast(`创建项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    }
+  }
+
+  async function openProjectByPath(projectDir: string): Promise<void> {
+    if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    projectState.projectSwitching = true;
+    resetWorkspacePanels();
+    try {
+      const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
+      setProjectSnapshot(snap);
+      context.revisions.clearRevisionDiffs();
+      context.stream.clearHistory({ invalidateLoad: false });
+      context.stream.clearNotes();
+      tuningState.savedPreAbDraft = null;
+      stage.setAbState(null);
+      await stage.unmount(dom.stageFrame);
+      context.tuning.syncDraftFromSnapshot();
+      context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
+      shell.setActiveTab("game");
+      await refreshManagedProjects();
+      void refreshStorageUsage();
+      await context.stream.refreshChatHistory(snap);
+      context.tuning.renderTuningPanel();
+      context.assets.renderAssetsPanel();
+      context.revisions.renderVersionPopover();
+      context.stream.showWorkspaceRecoveryBackup(snap);
+      context.stream.renderStream();
+
+      if (isBlankUninitializedProject(snap)) {
+        dom.welcomeOverlay.classList.add("hidden");
+        if (snap.project.engineId === "godot-4") {
+          await context.settings.refreshGodotStatus();
+        }
+        shell.updateStatusChrome();
+        context.settings.renderGodotUi();
+        return;
+      }
+
+      if (snap.project.engineId === "godot-4" && snap.pointers.previewRev === null) {
+        dom.welcomeOverlay.classList.add("hidden");
+        const st = await context.settings.refreshGodotStatus();
+        shell.updateStatusChrome();
+        context.settings.renderGodotUi();
+        if (st?.available && !snap.needsRepair) {
+          await runBackgroundV1Bootstrap(snap);
+        }
+        return;
+      }
+
+      await context.preview.mountPreviewRevision({ captureFreeze: false });
+      if (snap.pointers.previewRev === null && !snap.needsRepair) {
+        await runBackgroundV1Bootstrap(snap);
+      }
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+    } catch (err) {
+      // Reconcile UI strictly with actual Host state so failed open NEVER leaves ghost UI!
+      const actual = await refreshSnapshot();
+      if (!actual) {
+        await resetToNoProjectState();
+      } else {
+        renderRail();
+        context.tuning.renderTuningPanel();
+        context.assets.renderAssetsPanel();
+        context.revisions.renderVersionPopover();
+        shell.updateStatusChrome();
+      }
+      shell.showToast(`打开项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+    } finally {
+      projectState.projectSwitching = false;
+      void context.skills.refreshProjectSkills(projectState.snapshot);
+      context.assets.renderArtBibleCard();
+      if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
+      if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
+      context.tuning.renderGuardrailsSection();
+      shell.updateStatusChrome();
+    }
+  }
+
+  function bindEvents(): void {
+    dom.btnWelcomeStart.addEventListener("click", () => void openNewProjectModal(undefined, "template"));
+    dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank"));
+    dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
+    dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
+    for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
+      card.addEventListener("click", () => {
+        const engineId = (card.dataset.quickEngine as "phaser-2d" | "three-3d" | "godot-4" | undefined) ?? "phaser-2d";
+        const skeletonId = card.dataset.quickSkeleton ?? "sunlit-cove";
+        const name = card.dataset.quickName ?? "Sunlit Cove";
+        void startZeroKeyQuickStart({ engineId, skeletonId, name });
+      });
+    }
+    for (const chip of dom.blankIdeaChips.querySelectorAll<HTMLButtonElement>("[data-blank-idea]")) {
+      chip.addEventListener("click", () => {
+        const idea = chip.dataset.blankIdea?.trim();
+        if (!idea) return;
+        dom.composerInput.value = idea;
+        dom.composerInput.focus();
+        dom.composerInput.setSelectionRange(idea.length, idea.length);
+        if (!context.settings.isAiReady()) {
+          shell.showToast("已填入想法！请先点左下角连接 AI 引擎即可发送生成", 3400);
+        } else {
+          shell.showToast("已填入想法，按回车即可让 AI 开始制作！", 2600);
+        }
+      });
+    }
+    dom.btnRailHub.addEventListener("click", () => openProjectsHub());
+    dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
+    const openPickerFlow = async () => {
+      const picked = await desktop.pickProjectDirectory();
+      if (!picked.canceled) {
+        closeProjectsHub();
+        await openProjectByPath(picked.path);
+      }
+    };
+    dom.btnWelcomeOpen.addEventListener("click", () => void openPickerFlow());
+    dom.btnRailOpen.addEventListener("click", () => void openPickerFlow());
+    dom.btnOpenProjectTop.addEventListener("click", () => openProjectsHub());
+    // Projects Hub events
+    dom.btnCloseHubModal.addEventListener("click", () => closeProjectsHub());
+    dom.projectsHubModal.addEventListener("click", (e) => {
+      if (e.target === dom.projectsHubModal) closeProjectsHub();
+    });
+    dom.btnHubOpenFolder.addEventListener("click", () => void openPickerFlow());
+    dom.btnHubNewProject.addEventListener("click", () => void openNewProjectModal());
+    dom.hubSearchInput.addEventListener("input", () => {
+      localState.hubSearch = dom.hubSearchInput.value;
+      renderProjectsHubGrid();
+    });
+    for (const pill of dom.hubFilterPills.querySelectorAll<HTMLButtonElement>(".filter-pill")) {
+      pill.addEventListener("click", () => {
+        const f = pill.dataset.engineFilter as "all" | "phaser-2d" | "three-3d" | "godot-4" | undefined;
+        if (!f) return;
+        localState.hubEngineFilter = f;
+        for (const b of dom.hubFilterPills.querySelectorAll<HTMLButtonElement>(".filter-pill")) {
+          b.classList.toggle("active", b === pill);
+        }
+        renderProjectsHubGrid();
+      });
+    }
+    dom.hubSortSelect.addEventListener("change", () => {
+      localState.hubSort = dom.hubSortSelect.value as "updated" | "name" | "size";
+      renderProjectsHubGrid();
+    });
+    // New Project Modal events
+    dom.btnCloseNewProjModal.addEventListener("click", () => closeNewProjectModal());
+    dom.btnCancelNewProj.addEventListener("click", () => closeNewProjectModal());
+    dom.newProjectModal.addEventListener("click", (e) => {
+      if (e.target === dom.newProjectModal) closeNewProjectModal();
+    });
+    dom.inpNewProjName.addEventListener("input", () => {
+      localState.newProjNameEdited = true;
+    });
+    for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.starterMode === "template" ? "template" : "blank";
+        localState.newProjStarterMode = mode;
+        if (mode === "template") localState.newProjTemplateFilter = "all";
+        if (!localState.newProjNameEdited) {
+          dom.inpNewProjName.value = getDefaultNewProjectName(
+            localState.newProjEngineId,
+            mode,
+            localState.newProjSkeletonId,
+          );
+        }
+        renderNewProjectEngineCards();
+      });
+    }
+    dom.btnBlankStartAi.addEventListener("click", () => {
+      if (!context.settings.isAiReady()) {
+        void context.settings.openAiSettingsModal("agent");
+        return;
+      }
+      context.turns.setComposerMode("execute");
+      dom.composerInput.focus();
+    });
+    dom.btnBlankStartPlan.addEventListener("click", () => {
+      if (!context.settings.isAiReady()) {
+        void context.settings.openAiSettingsModal("agent");
+        return;
+      }
+      context.turns.setComposerMode("plan");
+      dom.composerInput.focus();
+    });
+    dom.btnBlankOpenCode.addEventListener("click", () => {
+      shell.setActiveTab("code");
+    });
+    dom.radLocManaged.addEventListener("change", () => {
+      localState.newProjUseCustomDir = false;
+      updateNewProjectLocationUi();
+    });
+    dom.radLocCustom.addEventListener("change", () => {
+      localState.newProjUseCustomDir = true;
+      updateNewProjectLocationUi();
+    });
+    dom.btnPickNewProjDir.addEventListener("click", async () => {
+      const picked = await desktop.pickProjectDirectory();
+      if (!picked.canceled) {
+        localState.newProjCustomDir = picked.path;
+        updateNewProjectLocationUi();
+      }
+    });
+    dom.btnConfirmNewProj.addEventListener("click", () => void handleCreateProjectFromModal());
+    // CAS Cache Cleanup inside Environment Popover
+    dom.btnBridgePruneCache.addEventListener("click", () => void handlePruneProjectCache());
+  }
+
+  return {
+    bindEvents,
+    closeNewProjectModal,
+    closeProjectsHub,
+    openNewProjectModal,
+    openProjectByPath,
+    openProjectsHub,
+    refreshManagedProjects,
+    refreshSnapshot,
+    refreshStorageUsage,
+    renderBlankStageBanner,
+    renderProjectsHubGrid,
+    renderRail,
+    runBackgroundV1Bootstrap,
+  };
+}

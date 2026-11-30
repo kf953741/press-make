@@ -1,0 +1,1327 @@
+import {
+  classifyAiRequestError,
+  WorkspaceEditConflictSchema,
+  type FailedCandidateBaseline,
+  type FailedPlaytestDiagnosis,
+  type StableObjectRef,
+  type UserPromptImageAttachment,
+} from "@pressmake/protocol";
+import type { WorkbenchAppContext } from "./app-context.js";
+import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  appendComposerAttachment,
+  MAX_COMPOSER_ATTACHMENTS,
+} from "./composer-attachments.js";
+import { parseZeroKeyTuning } from "./creator-flow.js";
+import {
+  formatCompactTokens,
+  formatSpecValue,
+  isBlankUninitializedProject,
+  makeTurnToken,
+  type TurnTimelineStep,
+} from "./state.js";
+import type { StudioProjectSnapshot } from "./types.js";
+
+type TurnControllerContext = Pick<WorkbenchAppContext,
+  "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell"
+  | "skills" | "stage" | "state" | "stream" | "tuning"
+>;
+
+export function createTurnController(context: TurnControllerContext) {
+  const { dom, desktop, stage, shell, state } = context;
+
+  const {
+    project: projectState,
+    turn: turnState,
+    stage: stageState,
+    shell: shellState,
+    tuning: tuningState,
+  } = state;
+
+  const localState = {
+    composerAttachments: [] as UserPromptImageAttachment[],
+    liveThinkingChars: 0,
+    composerMode: "execute" as "execute" | "plan",
+  };
+
+  function setComposerMode(mode: "execute" | "plan"): void {
+    localState.composerMode = mode;
+    dom.btnModeExecute.classList.toggle("active", mode === "execute");
+    dom.btnModePlan.classList.toggle("active", mode === "plan");
+    dom.composerPlanBanner.classList.toggle("hidden", mode !== "plan");
+    dom.composerInput.placeholder =
+      mode === "plan"
+        ? "规划模式：说出你想加的玩法或改法，AI 会先出方案并向你确认，不会直接改动当前游戏…"
+        : "说说你想怎么改游戏，例如「让角色跑更快、加一个双段跳」…（支持贴图或点选右侧画面元素）";
+  }
+
+  function showPlanConnectionPrompt(): void {
+    context.stream.addNote("agent", "请先在 Agent 设置中连接一个对话引擎，再使用规划模式。", {
+      actionLabel: "打开 AI 设置",
+      onAction: () => void context.settings.openAiSettingsModal("agent"),
+    });
+  }
+
+  async function showStalePlan(
+    prompt: string,
+    projectSessionId: string,
+    opts?: { selectedObject?: StableObjectRef },
+  ): Promise<void> {
+    if (projectState.snapshot?.projectSessionId !== projectSessionId) return;
+    const latest = await context.projects.refreshSnapshot(projectSessionId);
+    if (latest?.projectSessionId !== projectSessionId) return;
+    context.stream.addNote("agent", "该方案已过期。请基于当前版本重新规划。", {
+      actionLabel: "基于最新版重新规划",
+      onAction: () => {
+        if (projectState.snapshot?.projectSessionId !== projectSessionId) return;
+        setComposerMode("plan");
+        void context.projects.refreshSnapshot(projectSessionId).then((fresh) => {
+          if (fresh?.projectSessionId === projectSessionId) {
+            void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+          }
+        });
+      },
+    });
+  }
+
+  async function showStaleFailureCandidate(projectSessionId: string, baseline: FailedCandidateBaseline | undefined): Promise<void> {
+    if (projectState.snapshot?.projectSessionId !== projectSessionId) return;
+    if (baseline) context.stream.markStaleFailureAttempt(baseline.attemptId);
+    await context.projects.refreshSnapshot(projectSessionId);
+    if (projectState.snapshot?.projectSessionId !== projectSessionId) return;
+    context.stream.addNote("agent", "无法载入旧候选。原诊断仍可查看，请在诊断卡片上选择「基于当前版本重新修改」。");
+  }
+
+  function renderComposerAttachments(): void {
+    dom.composerAttachmentsRow.innerHTML = "";
+    const items = localState.composerAttachments;
+    dom.composerAttachmentsRow.classList.toggle("hidden", items.length === 0);
+    for (const att of items) {
+      const chip = document.createElement("div");
+      chip.className = "composer-att-chip";
+
+      const img = document.createElement("img");
+      img.className = "composer-att-thumb";
+      img.src = att.dataUrl;
+      img.alt = att.name ?? "参考图";
+      img.title = `${att.name ?? "参考图"}（点击放大）`;
+      img.addEventListener("click", () => {
+        context.assets.openAssetLightbox(att.name ?? "参考图", att.mediaType, att.dataUrl);
+      });
+
+      const name = document.createElement("span");
+      name.className = "composer-att-name";
+      name.textContent = att.name ?? "参考图";
+      name.title = att.name ?? "参考图";
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "composer-att-remove";
+      rm.title = "移除此参考图";
+      rm.textContent = "×";
+      rm.addEventListener("click", () => {
+        localState.composerAttachments = localState.composerAttachments.filter((item) => item.id !== att.id);
+        renderComposerAttachments();
+      });
+
+      chip.append(img, name, rm);
+      dom.composerAttachmentsRow.appendChild(chip);
+    }
+  }
+
+  async function downscaleImageFileToAttachment(file: File): Promise<UserPromptImageAttachment> {
+    const rawType = file.type.toLowerCase();
+    const mediaType: UserPromptImageAttachment["mediaType"] =
+      rawType === "image/png" || rawType === "image/jpeg" || rawType === "image/webp"
+        ? rawType
+        : "image/png";
+
+    const rawDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(new Error("读取图片文件失败"));
+      reader.readAsDataURL(file);
+    });
+
+    const maxLongEdge = 1400;
+    const finalDataUrl = await new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        const longEdge = Math.max(w, h);
+        if (w <= 0 || h <= 0 || (longEdge <= maxLongEdge && rawDataUrl.length <= 2 * 1024 * 1024)) {
+          resolve(rawDataUrl);
+          return;
+        }
+        const scale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
+        const targetW = Math.max(1, Math.round(w * scale));
+        const targetH = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        try {
+          const encoded =
+            mediaType === "image/jpeg"
+              ? canvas.toDataURL("image/jpeg", 0.88)
+              : mediaType === "image/webp"
+                ? canvas.toDataURL("image/webp", 0.88)
+                : canvas.toDataURL("image/png");
+          resolve(encoded.startsWith(`data:${mediaType};base64,`) ? encoded : rawDataUrl);
+        } catch {
+          resolve(rawDataUrl);
+        }
+      };
+      img.onerror = () => resolve(rawDataUrl);
+      img.src = rawDataUrl;
+    });
+
+    const outMimeMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(finalDataUrl);
+    const finalMediaType = (outMimeMatch?.[1]?.toLowerCase() ?? mediaType) as UserPromptImageAttachment["mediaType"];
+    return {
+      id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: (file.name || `reference.${finalMediaType.split("/")[1]}`).slice(0, 160),
+      mediaType: finalMediaType,
+      dataUrl: finalDataUrl,
+    };
+  }
+
+  async function addComposerImageFiles(files: readonly File[]): Promise<void> {
+    let added = 0;
+    for (const file of files) {
+      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(file.type.toLowerCase() as UserPromptImageAttachment["mediaType"])) {
+        shell.showToast(`跳过不支持的格式：${file.name || file.type}（仅支持 PNG / JPEG / WebP）`);
+        continue;
+      }
+      if (localState.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+        shell.showToast(`最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张参考图`);
+        break;
+      }
+      try {
+        const att = await downscaleImageFileToAttachment(file);
+        const res = appendComposerAttachment(localState.composerAttachments, att);
+        if (!res.ok) {
+          shell.showToast(res.reason);
+          continue;
+        }
+        localState.composerAttachments = res.next;
+        added++;
+      } catch (err) {
+        shell.showToast(`添加图片失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (added > 0) {
+      renderComposerAttachments();
+      shell.showToast(`已添加 ${added} 张参考图`);
+    }
+  }
+
+  async function handleCompactChatSession(): Promise<void> {
+    if (typeof desktop.compactChatSession !== "function") {
+      shell.showToast("当前宿主暂不支持一键压缩上下文");
+      return;
+    }
+    await mutateChatSession("压缩上下文", async (snap, isCurrent) => {
+      const res = await desktop.compactChatSession({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+      });
+      if (!isCurrent()) return;
+      if (!res.ok || res.afterEntries >= res.beforeEntries) {
+        shell.showToast(res.summary);
+        return;
+      }
+      const tokenInfo =
+        res.estimatedTokensBefore !== undefined && res.estimatedTokensAfter !== undefined
+          ? ` · 约 ${formatCompactTokens(res.estimatedTokensBefore)} → ${formatCompactTokens(res.estimatedTokensAfter)} tokens`
+          : "";
+      context.stream.addNote("divider", `上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条${tokenInfo}）`, {
+        ...(res.summary ? { subtext: res.summary } : {}),
+      });
+      shell.showToast(`对话上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条）`);
+    });
+  }
+
+  async function handleResetChatSession(): Promise<void> {
+    if (typeof desktop.resetChatSession !== "function") {
+      shell.showToast("当前宿主暂不支持开启新对话");
+      return;
+    }
+    await mutateChatSession("新开对话", async (snap, isCurrent) => {
+      const res = await desktop.resetChatSession({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+      });
+      if (!isCurrent()) return;
+      if (!res.ok) throw new Error("宿主未能开启新对话");
+      context.stream.clearHistory();
+      context.stream.clearNotes();
+      context.stream.collapseSavedTimelines();
+      context.stream.addNote("divider", "已开启新对话，当前游戏版本已保留");
+      shell.showToast("已开启新对话");
+    });
+  }
+
+  async function mutateChatSession(
+    label: string,
+    run: (snap: StudioProjectSnapshot, isCurrent: () => boolean) => Promise<void>,
+  ): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || projectState.projectSwitching || shell.isAnyWriteRunning()) return;
+    const token = makeTurnToken("chat");
+    const isCurrent = () => turnState.activeTurnToken === token && shell.isCurrentWorkspaceRevision(snap);
+    turnState.isMutatingTurn = true;
+    turnState.activeTurnToken = token;
+    turnState.activeTurnPhase = label;
+    shell.updateStatusChrome();
+    try {
+      await run(snap, isCurrent);
+    } catch (err) {
+      if (isCurrent()) shell.showToast(`${label}失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    } finally {
+      if (turnState.activeTurnToken === token) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+        context.stream.renderStream();
+      }
+    }
+  }
+
+  function finalizeRunningTimelineSteps(finalStatus: "done" | "error"): void {
+    const now = Date.now();
+    for (const step of turnState.liveTimeline) {
+      if (step.status === "running") {
+        step.status = finalStatus;
+        if (step.durationMs === undefined) {
+          step.durationMs = Math.max(0, now - step.startedAtMs);
+        }
+      }
+    }
+  }
+
+  function captureTimelineSnapshot(status: "done" | "error" | "cancelled"): {
+    timeline?: TurnTimelineStep[];
+    timelineDurationSec?: number;
+    timelineStatus?: "done" | "error" | "cancelled";
+  } {
+    if (turnState.liveTimeline.length === 0) return {};
+    finalizeRunningTimelineSteps(status === "error" ? "error" : "done");
+    const elapsedSec = turnState.activeTurnStartedAtMs
+      ? Math.max(0, Math.floor((Date.now() - turnState.activeTurnStartedAtMs) / 1000))
+      : 0;
+    return {
+      timeline: turnState.liveTimeline.map((s) => ({ ...s })),
+      timelineDurationSec: elapsedSec,
+      timelineStatus: status,
+    };
+  }
+
+  function beginTurnTimeline(initialLabel: string): void {
+    const now = Date.now();
+    turnState.activeTurnStartedAtMs = now;
+    turnState.liveStreamText = "";
+    localState.liveThinkingChars = 0;
+    turnState.liveStreamSteps = [initialLabel];
+    context.stream.expandLiveTimeline();
+    turnState.liveTimeline = [
+      {
+        id: `step-${now}-0`,
+        kind: "phase",
+        label: initialLabel,
+        status: "running",
+        startedAtMs: now,
+      },
+    ];
+    if (turnState.liveProgressTimerId !== null) window.clearInterval(turnState.liveProgressTimerId);
+    turnState.liveProgressTimerId = window.setInterval(() => {
+      if (turnState.isMutatingTurn) context.stream.renderLiveStream("timeline");
+    }, 1000);
+  }
+
+  function getTurnReadyProject(): StudioProjectSnapshot | null {
+    const snap = projectState.snapshot;
+    if (!snap) {
+      shell.showToast("请先打开或创建一个项目。");
+    } else if (projectState.projectSwitching || shell.isAnyWriteRunning() || snap.busyByOtherProcess || snap.activeTurn) {
+      shell.showToast("项目正在处理其他任务，请稍候再发送。");
+    } else if (stage.getAbState()?.active) {
+      shell.showToast("退出版本对比后即可继续修改游戏。");
+    } else if (shell.isSyncPendingSnapshot(snap)) {
+      shell.showToast("工作区正在等待同步，请在同步完成后再发送。");
+    } else if (snap.needsRepair) {
+      shell.showToast("项目需要修复，请在恢复后再发送。");
+    } else if (snap.pointers.previewRev === null && snap.project.skeletonId !== "blank") {
+      shell.showToast("请等待初始版本 v1 准备完成后再发送。");
+    } else {
+      return snap;
+    }
+    return null;
+  }
+
+  let pendingComposerTurn: { turnToken: string; onStarted: () => void } | null = null;
+
+  function settleComposerTurnStart(turnToken: string, started: boolean): void {
+    if (pendingComposerTurn?.turnToken !== turnToken) return;
+    const { onStarted } = pendingComposerTurn;
+    pendingComposerTurn = null;
+    if (started) onStarted();
+  }
+
+  async function runAiPlanTurn(
+    prompt: string,
+    opts?: {
+      selectedObject?: StableObjectRef;
+      userAttachments?: UserPromptImageAttachment[];
+      questionnaireAnswers?: Record<string, string | string[]>;
+      questionnaireQuestions?: Record<string, string>;
+      onStarted?: () => void;
+    },
+  ): Promise<boolean> {
+    const snap = getTurnReadyProject();
+    if (!snap) return false;
+    if (!context.settings.isAiReady()) {
+      showPlanConnectionPrompt();
+      return false;
+    }
+    if (typeof desktop.submitPlanTurn !== "function") {
+      shell.showToast("当前宿主暂不支持 AI 规划。");
+      return false;
+    }
+
+    const turnToken = makeTurnToken("plan");
+    const origSessionId = snap.projectSessionId;
+    turnState.isMutatingTurn = true;
+    turnState.activeTurnToken = turnToken;
+    turnState.activeTurnCancelledLocally = false;
+    turnState.activeTurnPhase = "只读规划中";
+    beginTurnTimeline("阅读项目结构并制定方案（只读模式）");
+    shell.updateStatusChrome();
+    context.stream.renderStream();
+
+    try {
+      const screenshot =
+        context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+          ? await context.preview.captureStageFreezeUrl().catch(() => null)
+          : null;
+      if (
+        turnState.activeTurnCancelledLocally ||
+        turnState.activeTurnToken !== turnToken ||
+        projectState.snapshot?.projectSessionId !== origSessionId
+      ) {
+        context.stream.addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
+        return false;
+      }
+      if (!shell.isCurrentWorkspaceRevision(snap) || shell.isSyncPendingSnapshot(projectState.snapshot) || !context.settings.isAiReady()) {
+        shell.showToast("项目或 AI 连接状态已变更，请重试。");
+        return false;
+      }
+      if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
+      const res = await desktop.submitPlanTurn({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        prompt,
+        expectedRevision: snap.pointers.previewRev ?? 0,
+        expectedCasVersion: snap.pointers.casVersion,
+        ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+        ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
+        ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
+        ...(opts?.questionnaireAnswers ? { questionnaireAnswers: opts.questionnaireAnswers } : {}),
+        ...(opts?.questionnaireQuestions ? { questionnaireQuestions: opts.questionnaireQuestions } : {}),
+        turnToken,
+      });
+      if (projectState.snapshot?.projectSessionId !== origSessionId) return false;
+      if (res.ok) settleComposerTurnStart(turnToken, true);
+
+      if (res.cancelled) {
+        context.stream.addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
+        return false;
+      }
+      if (!res.ok) {
+        const diag = classifyAiRequestError(res.errorMessage ?? "未知错误", context.stream.getCurrentAiErrorContext());
+        context.stream.addNote("agent", diag.titleZh, {
+          ...captureTimelineSnapshot("error"),
+          aiErrorDiagnosis: diag,
+          retryAction: () => void runAiPlanTurn(prompt, opts),
+        });
+        return false;
+      }
+      const settledTimeline = captureTimelineSnapshot("done");
+      const usageNote = res.usage
+        ? `规划消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${res.usage.cachedInputTokens ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）` : ""}`
+        : undefined;
+      if (res.questionnaire) {
+        context.stream.addNote("agent", res.finalText || "开始动手前，先确认下面几个细节：", {
+          ...settledTimeline,
+          ...(usageNote ? { subtext: usageNote } : {}),
+          questionnaire: res.questionnaire,
+          planPrompt: prompt,
+          ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+          ...(opts?.userAttachments?.length ? { planUserAttachments: opts.userAttachments } : {}),
+        });
+      } else if (res.plan) {
+        context.stream.addNote("agent", res.finalText || `已生成执行方案「${res.plan.title}」，确认无误后点击下方按钮开始修改：`, {
+          ...settledTimeline,
+          ...(usageNote ? { subtext: usageNote } : {}),
+          plan: res.plan,
+          planPrompt: prompt,
+          ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+          ...(opts?.userAttachments?.length ? { planUserAttachments: opts.userAttachments } : {}),
+        });
+      } else {
+        context.stream.addNote("agent", res.finalText || "规划完成（未提出修改步骤）。", {
+          ...settledTimeline,
+          ...(usageNote ? { subtext: usageNote } : {}),
+          actionLabel: "切回执行模式并直接改游",
+          onAction: () => {
+            setComposerMode("execute");
+            void runAiAgentTurn(prompt, {
+              ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+              ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
+            });
+          },
+        });
+      }
+      return true;
+    } catch (err) {
+      if (projectState.snapshot?.projectSessionId !== origSessionId) return false;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (turnState.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
+        context.stream.addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
+      } else if (msg.includes("PLAN_STALE")) {
+        await showStalePlan(prompt, origSessionId, opts);
+      } else {
+        const diag = classifyAiRequestError(msg, context.stream.getCurrentAiErrorContext());
+        context.stream.addNote("agent", diag.titleZh, {
+          ...captureTimelineSnapshot("error"),
+          aiErrorDiagnosis: diag,
+          retryAction: () => void runAiPlanTurn(prompt, opts),
+        });
+      }
+      return false;
+    } finally {
+      settleComposerTurnStart(turnToken, false);
+      if (turnState.activeTurnToken === turnToken) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnStartedAtMs = null;
+        if (turnState.liveProgressTimerId !== null) {
+          window.clearInterval(turnState.liveProgressTimerId);
+          turnState.liveProgressTimerId = null;
+        }
+        turnState.activeTurnCancelledLocally = false;
+        turnState.activeTurnPhase = null;
+        turnState.liveStreamText = "";
+        localState.liveThinkingChars = 0;
+        turnState.liveStreamSteps = [];
+        turnState.liveTimeline = [];
+      }
+      shell.updateStatusChrome();
+      context.stream.renderStream();
+    }
+  }
+
+  async function runAiAgentTurn(
+    prompt: string,
+    opts?: {
+      selectedObject?: StableObjectRef;
+      userAttachments?: UserPromptImageAttachment[];
+      resumeFromCandidateSourceRev?: string;
+      resumeCandidateBaseline?: FailedCandidateBaseline;
+      originalIntent?: string;
+      resumeFailureContext?: {
+        stage?: "validation" | "build" | "playtest";
+        summary: string;
+        details: string[];
+        screenshotDataUrls?: string[];
+      };
+      authorizedRuleChangeIds?: string[];
+      approvedPlanId?: string;
+      onStarted?: () => void;
+    },
+  ): Promise<void> {
+    const snap = getTurnReadyProject();
+    if (!snap) return;
+    if (!context.settings.isAiReady()) {
+      shell.showToast("请先连接 AI 引擎。");
+      void context.settings.openAiSettingsModal();
+      return;
+    }
+    if (typeof desktop.submitAgentTurn !== "function") {
+      shell.showToast("当前宿主暂不支持 AI 修改。");
+      return;
+    }
+
+    const turnToken = makeTurnToken("ai");
+    const origSessionId = snap.projectSessionId;
+    turnState.isMutatingTurn = true;
+    turnState.activeTurnToken = turnToken;
+    turnState.activeTurnCancelledLocally = false;
+    turnState.activeTurnPhase = opts?.resumeFromCandidateSourceRev ? "定向续修候选版本" : "思考与修改代码";
+    beginTurnTimeline(
+      opts?.resumeFromCandidateSourceRev ? "载入失败候选快照并准备定向修复" : "准备隔离候选环境",
+    );
+    shell.updateStatusChrome();
+    context.tuning.renderTuningPanel();
+    context.assets.renderAssetsPanel();
+    context.stream.renderStream();
+
+    try {
+      // Capture current stage screenshot so multimodal models & Codex can visually inspect the game!
+      const screenshot =
+        context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+          ? await context.preview.captureStageFreezeUrl().catch(() => null)
+          : null;
+      // If the user clicked Cancel or switched projects while capturing screenshot, abort BEFORE submitting!
+      if (
+        turnState.activeTurnCancelledLocally ||
+        turnState.activeTurnToken !== turnToken ||
+        projectState.snapshot?.projectSessionId !== origSessionId
+      ) {
+        context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
+        return;
+      }
+      if (!shell.isCurrentWorkspaceRevision(snap) || shell.isSyncPendingSnapshot(projectState.snapshot) || !context.settings.isAiReady()) {
+        shell.showToast("项目或 AI 连接状态已变更，请重试。");
+        return;
+      }
+      if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
+      const res = await desktop.submitAgentTurn({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        prompt,
+        expectedRevision: snap.pointers.previewRev ?? 0,
+        expectedCasVersion: snap.pointers.casVersion,
+        ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+        ...(screenshot ? { stageScreenshotDataUrl: screenshot } : {}),
+        ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
+        ...(opts?.resumeFromCandidateSourceRev
+          ? { resumeFromCandidateSourceRev: opts.resumeFromCandidateSourceRev }
+          : {}),
+        ...(opts?.resumeCandidateBaseline ? { resumeCandidateBaseline: opts.resumeCandidateBaseline } : {}),
+        ...(opts?.resumeFailureContext ? { resumeFailureContext: opts.resumeFailureContext } : {}),
+        ...(opts?.authorizedRuleChangeIds ? { authorizedRuleChangeIds: opts.authorizedRuleChangeIds } : {}),
+        ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
+        maxAiRepairRounds: 2,
+        turnToken,
+      });
+
+      if (projectState.snapshot?.projectSessionId !== origSessionId) {
+        return;
+      }
+      if (res.committed) settleComposerTurnStart(turnToken, true);
+      if (res.errorCode === "PLAN_STALE") {
+        await showStalePlan(prompt, origSessionId, opts);
+        return;
+      }
+      if (res.errorCode === "STALE_FAILURE_CANDIDATE") {
+        await showStaleFailureCandidate(origSessionId, opts?.resumeCandidateBaseline);
+        return;
+      }
+      if (res.workspaceConflict) return;
+      const latest = await context.projects.refreshSnapshot(origSessionId);
+      if (projectState.snapshot?.projectSessionId !== origSessionId || projectState.projectSwitching) return;
+      context.tuning.renderTuningPanel();
+      context.assets.renderAssetsPanel();
+      context.revisions.renderVersionPopover();
+
+      if (res.committed && res.revision) {
+        const revision = res.revision.revision;
+        if (!latest || latest.pointers.previewRev !== revision) return;
+        const settledTimeline = captureTimelineSnapshot("done");
+        if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latest)) {
+          context.stream.addNote("agent", `v${revision} 已保存，工作区等待同步。当前试玩与滑条草稿已保留。`, {
+            ...settledTimeline,
+            actionLabel: "重新打开并恢复同步",
+            onAction: () => { if (shell.isCurrentWorkspaceRevision(latest)) void context.projects.openProjectByPath(latest.workspaceDir); },
+          });
+          return;
+        }
+
+        const draft = context.tuning.getDirtyPatch();
+        const unapplied = context.tuning.syncDraftFromSnapshot(draft);
+        stageState.aiRevisionDraft = { revision, unapplied };
+        context.revisions.resetDiffComparison();
+        const playing = shellState.activeTab === "game" && stage.getLastProjection()?.phase === "playing";
+        stageState.aiPreviewPending = true;
+        const draftNotices: string[] = [];
+        if (tuningState.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
+        const incompatible = Object.entries(unapplied);
+        if (incompatible.length) {
+          const values = incompatible.map(([key, value]) => {
+            const spec = snap.config?.specs.find((item) => item.key === key);
+            return `${spec?.label ?? key} ${formatSpecValue(value, spec?.type === "number" ? spec.unit : undefined)}`;
+          });
+          draftNotices.push(`新版无法应用这部分草稿。撤回本次修改可恢复：${values.join("、")}。`);
+        }
+        const repairNote =
+          res.repairAttempts && res.repairAttempts > 0
+            ? `（自动修复 ${res.repairAttempts} 次后通过试玩检查）`
+            : "";
+        const cacheNote = res.usage?.cachedInputTokens
+          ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）`
+          : "";
+        const usageNote = res.usage
+          ? `消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${cacheNote}${res.usage.costUsd > 0 ? ` · $${res.usage.costUsd.toFixed(4)}` : ""}`
+          : undefined;
+        const details = [playing ? `v${revision} 已可试玩，当前这局正在继续。` : "", ...draftNotices, usageNote]
+          .filter(Boolean).join(" ");
+        context.stream.addNote(
+          "agent",
+          `${res.assistantMessage || res.revision.summary}${repairNote}`,
+          {
+            ...settledTimeline,
+            aiRevision: revision,
+            ...(details ? { subtext: details } : {}),
+            ...(res.generatedImages?.length ? { images: res.generatedImages } : {}),
+          },
+        );
+        if (!playing) {
+          const preview = await context.preview.mountPreviewRevision({ projectSessionId: origSessionId, revision, captureFreeze: true }).catch((err: unknown) => {
+            if (shell.isCurrentWorkspaceRevision(latest)) {
+              shell.showToast(`v${revision} 已保存。预览启动失败：${err instanceof Error ? err.message : String(err)}`);
+            }
+            return null;
+          });
+          if (preview) shell.showToast(`已更新至 v${revision}`);
+        }
+      } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length) {
+        const settledTimeline = captureTimelineSnapshot("error");
+        const ruleNames = res.violatedRuleIds
+          .map((id) => projectState.snapshot?.constraints?.lockedRules.find((r) => r.id === id)?.statement ?? id)
+          .join("；");
+        context.stream.addNote("agent", `本次改动触及了你钉选的创作护栏：${ruleNames}`, {
+          ...settledTimeline,
+          subtext: "你可以确认解锁该护栏并重试，或保持护栏不变。",
+          actionLabel: "解锁护栏并重试",
+          onAction: () => {
+            void runAiAgentTurn(prompt, {
+              ...opts,
+              authorizedRuleChangeIds: res.violatedRuleIds!,
+            });
+          },
+        });
+      } else if (res.errorCode === "CANCELLED" || res.errorCode === "TURN_CANCELLED") {
+        context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
+      } else {
+        const settledTimeline = captureTimelineSnapshot("error");
+        const errText = res.errorMessage ?? "未知错误";
+        const inferredStage: "validation" | "build" | "playtest" | null = res.failedDiagnosis
+          ? res.failedDiagnosis.stage
+          : res.errorCode === "PLAYTEST_FAILED" || /playtest|assertion/i.test(errText)
+            ? "playtest"
+            : res.errorCode === "BUILD_FAILED" || /build|compile|tsc|esbuild/i.test(errText)
+              ? "build"
+              : res.errorCode === "VALIDATION_FAILED" || /validation|manifest|schema/i.test(errText)
+                ? "validation"
+                : null;
+
+        const diagnosis: FailedPlaytestDiagnosis | undefined =
+          res.failedDiagnosis ??
+          (inferredStage
+            ? {
+                stage: inferredStage,
+                headlineZh:
+                  inferredStage === "build"
+                    ? "候选代码构建编译失败"
+                    : inferredStage === "validation"
+                      ? "候选代码静态校验未通过"
+                      : "自动试玩验收未通过",
+                summaryZh: `${errText}。当前可玩版本已安全保留。`,
+                itemsZh: [errText],
+                rawReasons: [errText],
+                failedAssertions: [],
+                consoleErrors: [],
+                pageErrors: [],
+                frames: [],
+              }
+            : undefined);
+
+        if (diagnosis) {
+          context.stream.addNote("agent", "本轮候选未通过验收，当前可玩版本已安全保留：", {
+            ...settledTimeline,
+            failedDiagnosis: diagnosis,
+            failedIntent: opts?.originalIntent ?? prompt,
+            ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+          });
+        } else {
+          const aiDiag = classifyAiRequestError(errText, context.stream.getCurrentAiErrorContext());
+          context.stream.addNote("agent", aiDiag.titleZh, {
+            ...settledTimeline,
+            aiErrorDiagnosis: aiDiag,
+            retryAction: () => void runAiAgentTurn(prompt, opts),
+          });
+        }
+      }
+    } catch (err) {
+      if (projectState.snapshot?.projectSessionId !== origSessionId) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("PLAN_STALE")) {
+        await showStalePlan(prompt, origSessionId, opts);
+      } else if (msg.includes("STALE_FAILURE_CANDIDATE")) {
+        await showStaleFailureCandidate(origSessionId, opts?.resumeCandidateBaseline);
+      } else {
+        const aiDiag = classifyAiRequestError(msg, context.stream.getCurrentAiErrorContext());
+        context.stream.addNote("agent", aiDiag.titleZh, {
+          ...captureTimelineSnapshot("error"),
+          aiErrorDiagnosis: aiDiag,
+          retryAction: () => void runAiAgentTurn(prompt, opts),
+        });
+      }
+    } finally {
+      settleComposerTurnStart(turnToken, false);
+      if (turnState.activeTurnToken === turnToken) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnStartedAtMs = null;
+        if (turnState.liveProgressTimerId !== null) {
+          window.clearInterval(turnState.liveProgressTimerId);
+          turnState.liveProgressTimerId = null;
+        }
+        turnState.activeTurnCancelledLocally = false;
+        turnState.activeTurnPhase = null;
+        turnState.liveStreamText = "";
+        localState.liveThinkingChars = 0;
+        turnState.liveStreamSteps = [];
+        turnState.liveTimeline = [];
+      }
+      shell.updateStatusChrome();
+      context.tuning.renderTuningPanel();
+      context.assets.renderAssetsPanel();
+      context.stream.renderStream();
+    }
+  }
+
+  let localTuningPending = false;
+
+  async function handleComposerSubmit(): Promise<void> {
+    const draft = dom.composerInput.value;
+    const rawInput = draft.trim();
+    const attachments = [...localState.composerAttachments];
+    if (!rawInput && attachments.length === 0) return;
+    const snap = getTurnReadyProject();
+    if (!snap) return;
+    if (localTuningPending) {
+      shell.showToast("正在等待舞台确认调参");
+      return;
+    }
+    const raw = rawInput || "请参考我附上的参考图片来调整当前游戏。";
+    const selectedObj = stageState.selectedObject;
+    let accepted = false;
+    const onStarted = () => {
+      if (accepted || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+      accepted = true;
+      if (dom.composerInput.value === draft) {
+        dom.composerInput.value = "";
+        context.skills.closeSkillMentionPopover();
+      }
+      localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
+      renderComposerAttachments();
+      if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
+      const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
+      context.stream.addNote("user", `${ctxPrefix}${raw}`, {
+        ...(attachments.length ? { userAttachments: attachments } : {}),
+      });
+    };
+
+    // If a real AI engine (BYOK API Key, Codex CLI, or Claude Code CLI) is configured, run a full verified AI turn!
+    if (context.settings.isAiReady()) {
+      const selectedRef: StableObjectRef | undefined = selectedObj
+        ? {
+            sceneId: selectedObj.sceneId ?? stage.getCurrentPreview()?.sceneId ?? "cove-main",
+            objectId: selectedObj.objectId,
+            label: selectedObj.label,
+            kind:
+              selectedObj.kind === "player" ||
+              selectedObj.kind === "enemy" ||
+              selectedObj.kind === "npc" ||
+              selectedObj.kind === "prop" ||
+              selectedObj.kind === "ui" ||
+              selectedObj.kind === "fx" ||
+              selectedObj.kind === "platform" ||
+              selectedObj.kind === "pickup"
+                ? selectedObj.kind
+                : "prop",
+          }
+        : undefined;
+      const turnOpts = {
+        ...(selectedRef ? { selectedObject: selectedRef } : {}),
+        ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
+        onStarted,
+      };
+      if (localState.composerMode === "plan") {
+        await runAiPlanTurn(raw, turnOpts);
+      } else {
+        await runAiAgentTurn(raw, turnOpts);
+      }
+      return;
+    }
+
+    if (localState.composerMode === "plan") {
+      showPlanConnectionPrompt();
+      return;
+    }
+
+    if (snap.config && attachments.length === 0 && !selectedObj) {
+      const specs = snap.config.specs;
+      const patch = parseZeroKeyTuning(raw, specs, tuningState.draftValues);
+      const keys = Object.keys(patch);
+      if (keys.length) {
+        const preview = stage.getCurrentPreview();
+        if (!preview || stage.getBridgeMode() !== "connected" || stageState.aiPreviewPending) {
+          shell.showToast("打开可调参的试玩舞台后再试，已保留输入。");
+          return;
+        }
+        const before = { ...tuningState.draftValues };
+        localTuningPending = true;
+        try {
+          const ack = await stage.bridge.tune(patch);
+          if (!shell.isCurrentWorkspaceRevision(snap) || stage.getCurrentPreview() !== preview ||
+              stage.getAbState()?.active || projectState.projectSwitching || shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap)) return;
+          const applied = specs.filter(({ key }) => ack?.appliedKeys.includes(key) && before[key] === tuningState.draftValues[key]);
+          if (!applied.length) {
+            shell.showToast("舞台未确认这次调参，已保留输入。");
+            return;
+          }
+          if (applied.length === keys.length) onStarted();
+          const explanation = applied.map((spec) => {
+            const value = ack!.tuning![spec.key]!;
+            context.tuning.setDraftParam(spec.key, value);
+            return `${spec.label} → ${formatSpecValue(value, spec.type === "number" ? spec.unit : undefined)}`;
+          });
+          shell.updateStatusChrome();
+          context.tuning.renderTuningPanel();
+          context.stream.addNote("agent", `已即时热调：${explanation.join("，")}。`, {
+            subtext: applied.length === keys.length
+              ? "可以继续试玩，满意后保存为新版本。"
+              : "其余参数尚未确认，已保留输入。",
+          });
+        } finally {
+          localTuningPending = false;
+        }
+        return;
+      }
+    }
+
+    context.stream.addNote(
+      "agent",
+      isBlankUninitializedProject(snap)
+        ? "当前空白项目尚未连接 AI 引擎：请先连接 API Key、本机 Codex 或 Claude Code CLI，再让我从零生成游戏；也可以切到「代码」标签直接编写。"
+        : "尚未连接 AI 引擎：你可以直接拖动下方滑条微调手感，或一键连接本机 Codex / Claude Code CLI / 自有 API Key。",
+      {
+        actionLabel: "连接 AI 引擎",
+        onAction: () => void context.settings.openAiSettingsModal(),
+      },
+    );
+  }
+
+  function bindEvents(): void {
+    // One-Click Context Compact & New Chat Session
+    dom.btnChatCompact.addEventListener("click", () => void handleCompactChatSession());
+    dom.btnChatNew.addEventListener("click", () => void handleResetChatSession());
+    // Composer Reference Image Paste / Drag-and-Drop / Attach
+    dom.btnComposerAttach.addEventListener("click", () => {
+      dom.inpComposerFile.value = "";
+      dom.inpComposerFile.click();
+    });
+    dom.inpComposerFile.addEventListener("change", () => {
+      const files = dom.inpComposerFile.files ? Array.from(dom.inpComposerFile.files) : [];
+      if (files.length > 0) {
+        void addComposerImageFiles(files);
+      }
+      dom.inpComposerFile.value = "";
+    });
+    dom.composerBox.addEventListener("paste", (ev) => {
+      const items = ev.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (imageFiles.length > 0) {
+        ev.preventDefault();
+        void addComposerImageFiles(imageFiles);
+      }
+    });
+    dom.composerBox.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer?.types && Array.from(ev.dataTransfer.types).includes("Files")) {
+        ev.preventDefault();
+        dom.composerBox.classList.add("drag-over");
+      }
+    });
+    dom.composerBox.addEventListener("dragleave", (ev) => {
+      if (!dom.composerBox.contains(ev.relatedTarget as Node | null)) {
+        dom.composerBox.classList.remove("drag-over");
+      }
+    });
+    dom.composerBox.addEventListener("drop", (ev) => {
+      dom.composerBox.classList.remove("drag-over");
+      const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+      const images = files.filter((f) => f.type.startsWith("image/"));
+      if (images.length > 0) {
+        ev.preventDefault();
+        void addComposerImageFiles(images);
+      }
+    });
+    dom.btnCancelTurn.addEventListener("click", () => {
+      turnState.activeTurnCancelledLocally = true;
+      const snap = projectState.snapshot;
+      if (!snap) return;
+      void desktop
+        .cancelActiveTurn({
+          projectId: snap.project.projectId,
+          projectSessionId: snap.projectSessionId,
+          ...(turnState.activeTurnToken ? { turnToken: turnState.activeTurnToken } : {}),
+        })
+        .then((res) => {
+          if (res.outcome === "cancelled") {
+            shell.showToast("已取消当前更新任务");
+          } else if (res.outcome === "already_committed_syncing") {
+            shell.showToast("新版本已完成保存，正在完成最后同步");
+          }
+        })
+        .catch((err) => {
+          shell.showToast(`取消请求失败：${err instanceof Error ? err.message : String(err)}`);
+        });
+    });
+    dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
+    dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
+    dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
+    const localizeToolLabel = (toolName: string): string => {
+      switch (toolName) {
+        case "pressmake_generate_image":
+        case "generate_image":
+          return "AI 生成图片";
+        case "pressmake_generate_tts":
+          return "AI 生成配音";
+        case "pressmake_playtest_candidate":
+          return "候选试玩自检";
+        case "pressmake_image_process":
+          return "处理精灵贴图";
+        case "pressmake_generate_audio":
+          return "合成程序化音效";
+        case "pressmake_submit_plan":
+          return "整理执行方案";
+        case "pressmake_ask_questionnaire":
+          return "生成澄清问卷";
+        case "write_file":
+          return "写入文件";
+        case "edit_file":
+          return "修改代码";
+        case "read_file":
+          return "读取文件";
+        case "list_files":
+          return "扫描目录";
+        default:
+          return toolName.includes("tuning") ? "微调手感参数" : `执行 ${toolName}`;
+      }
+    };
+    desktop.onStudioEvent((seqEv) => {
+      const snap = projectState.snapshot;
+      if (!snap || projectState.projectSwitching || seqEv.projectSessionId !== snap.projectSessionId) return;
+      const ev = seqEv.event;
+      const type = String(ev.type ?? "");
+      const now = Date.now();
+
+      if (type === "turn_failed" && ev.code === "MANUAL_EDIT_CONFLICT") {
+        const conflict = WorkspaceEditConflictSchema.safeParse(ev.workspaceConflict);
+        if (conflict.success) context.stream.showWorkspaceEditConflict(snap, conflict.data);
+        return;
+      }
+
+      if (type === "turn_started") {
+        if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken) {
+          settleComposerTurnStart(seqEv.turnToken, true);
+        }
+        turnState.activeTurnPhase = "准备更新";
+        if (turnState.isMutatingTurn) {
+          turnState.liveStreamSteps.push("准备更新");
+        }
+        shell.updateStatusChrome();
+        if (turnState.isMutatingTurn) context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "build_started") {
+        turnState.activeTurnPhase = "打包游戏";
+        if (turnState.isMutatingTurn) {
+          finalizeRunningTimelineSteps("done");
+          turnState.liveStreamSteps.push("打包游戏");
+          turnState.liveTimeline.push({
+            id: `build-${now}-${turnState.liveTimeline.length}`,
+            kind: "build",
+            label: "构建与打包游戏",
+            status: "running",
+            startedAtMs: now,
+          });
+        }
+        shell.updateStatusChrome();
+        if (turnState.isMutatingTurn) context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "build_finished" && turnState.isMutatingTurn) {
+        const ok = Boolean(ev.ok);
+        const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+        const digest = typeof ev.artifactDigestLabel === "string" ? ev.artifactDigestLabel : undefined;
+        const runningBuild = [...turnState.liveTimeline]
+          .reverse()
+          .find((s) => s.kind === "build" && s.status === "running");
+        if (runningBuild) {
+          runningBuild.status = ok ? "done" : "error";
+          if (durationMs !== undefined) runningBuild.durationMs = durationMs;
+          runningBuild.summary = ok ? (digest ? `构建通过 · ${digest}` : "构建通过") : "构建编译失败";
+        } else {
+          turnState.liveTimeline.push({
+            id: `build-fin-${now}`,
+            kind: "build",
+            label: "构建与打包游戏",
+            status: ok ? "done" : "error",
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            summary: ok ? "构建通过" : "构建编译失败",
+            startedAtMs: now,
+          });
+        }
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "playtest_started") {
+        turnState.activeTurnPhase = "自动试玩检查";
+        if (turnState.isMutatingTurn) {
+          finalizeRunningTimelineSteps("done");
+          turnState.liveStreamSteps.push("自动试玩检查");
+          turnState.liveTimeline.push({
+            id: `playtest-${now}-${turnState.liveTimeline.length}`,
+            kind: "playtest",
+            label: "双视口自动试玩验收",
+            status: "running",
+            startedAtMs: now,
+          });
+        }
+        shell.updateStatusChrome();
+        if (turnState.isMutatingTurn) context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "playtest_finished" && turnState.isMutatingTurn) {
+        const promotable = Boolean(ev.promotable);
+        const passedCount = Number(ev.passedCount ?? 0);
+        const totalCount = Number(ev.totalCount ?? 0);
+        const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+        const runningPt = [...turnState.liveTimeline]
+          .reverse()
+          .find((s) => s.kind === "playtest" && s.status === "running");
+        const summary = `断言 ${passedCount}/${totalCount}${promotable ? " 全部通过" : " 未通过"}`;
+        if (runningPt) {
+          runningPt.status = promotable ? "done" : "error";
+          if (durationMs !== undefined) runningPt.durationMs = durationMs;
+          runningPt.summary = summary;
+        } else {
+          turnState.liveTimeline.push({
+            id: `playtest-fin-${now}`,
+            kind: "playtest",
+            label: "双视口自动试玩验收",
+            status: promotable ? "done" : "error",
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            summary,
+            startedAtMs: now,
+          });
+        }
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "turn_committed" || type === "turn_sync_pending") {
+        const label = type === "turn_committed" ? "保存版本" : "同步工作区";
+        turnState.activeTurnPhase = label;
+        if (turnState.isMutatingTurn) {
+          finalizeRunningTimelineSteps("done");
+          turnState.liveStreamSteps.push(label);
+          turnState.liveTimeline.push({
+            id: `phase-${now}-${turnState.liveTimeline.length}`,
+            kind: "phase",
+            label,
+            status: "done",
+            startedAtMs: now,
+          });
+        }
+        shell.updateStatusChrome();
+        if (turnState.isMutatingTurn) context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "assistant_delta" && typeof ev.text === "string" && turnState.isMutatingTurn) {
+        turnState.liveStreamText += ev.text;
+        context.stream.renderLiveStream("text");
+        return;
+      }
+
+      if (type === "thinking_pulse" && typeof ev.thinkingChars === "number" && turnState.isMutatingTurn) {
+        localState.liveThinkingChars = ev.thinkingChars;
+        const snippet = typeof ev.thinkingSnippet === "string" ? ev.thinkingSnippet.trim() : "";
+        const activeThinking = [...turnState.liveTimeline]
+          .reverse()
+          .find((s) => s.kind === "thinking" && s.status === "running");
+        const thinkLabel = `深度思考（已推演 ${formatCompactTokens(ev.thinkingChars)} 字）`;
+        if (activeThinking) {
+          activeThinking.label = thinkLabel;
+          if (snippet) activeThinking.snippet = snippet;
+        } else {
+          turnState.liveTimeline.push({
+            id: `think-${now}-${turnState.liveTimeline.length}`,
+            kind: "thinking",
+            label: thinkLabel,
+            ...(snippet ? { snippet } : {}),
+            status: "running",
+            startedAtMs: now,
+          });
+        }
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "tool_started" && typeof ev.toolName === "string" && turnState.isMutatingTurn) {
+        // Complete any running thinking/initial-phase step when a tool begins
+        for (const s of turnState.liveTimeline) {
+          if ((s.kind === "thinking" || s.kind === "phase") && s.status === "running") {
+            s.status = "done";
+            s.durationMs = Math.max(0, now - s.startedAtMs);
+          }
+        }
+        const target = typeof ev.target === "string" && ev.target.trim() ? ev.target.trim() : undefined;
+        const callId = typeof ev.callId === "string" && ev.callId.trim() ? ev.callId.trim() : undefined;
+        const label = localizeToolLabel(ev.toolName);
+        const stepText = target ? `${label} ${target}` : label;
+        if (turnState.liveStreamSteps[turnState.liveStreamSteps.length - 1] !== stepText) {
+          turnState.liveStreamSteps.push(stepText);
+        }
+        turnState.liveTimeline.push({
+          id: callId ? `tool-${callId}` : `tool-${now}-${turnState.liveTimeline.length}`,
+          kind: "tool",
+          label,
+          ...(target ? { target } : {}),
+          ...(callId ? { callId } : {}),
+          status: "running",
+          startedAtMs: now,
+        });
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "tool_finished" && typeof ev.toolName === "string" && turnState.isMutatingTurn) {
+        const ok = Boolean(ev.ok);
+        const callId = typeof ev.callId === "string" && ev.callId.trim() ? ev.callId.trim() : undefined;
+        const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
+        const summary =
+          typeof ev.summary === "string" && ev.summary.trim()
+            ? ev.summary.trim()
+            : typeof ev.errorMessage === "string" && ev.errorMessage.trim()
+              ? ev.errorMessage.trim()
+              : undefined;
+        const matched =
+          (callId ? [...turnState.liveTimeline].reverse().find((s) => s.callId === callId) : undefined) ??
+          [...turnState.liveTimeline]
+            .reverse()
+            .find((s) => s.kind === "tool" && s.status === "running");
+        if (matched) {
+          matched.status = ok ? "done" : "error";
+          if (durationMs !== undefined) matched.durationMs = durationMs;
+          else matched.durationMs = Math.max(0, now - matched.startedAtMs);
+          if (summary) matched.summary = summary;
+        } else {
+          turnState.liveTimeline.push({
+            id: callId ? `tool-${callId}` : `tool-fin-${now}-${turnState.liveTimeline.length}`,
+            kind: "tool",
+            label: localizeToolLabel(ev.toolName),
+            ...(callId ? { callId } : {}),
+            status: ok ? "done" : "error",
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(summary ? { summary } : {}),
+            startedAtMs: now,
+          });
+        }
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "asset_generated" && turnState.isMutatingTurn) {
+        const mediaType = typeof ev.mediaType === "string" ? ev.mediaType : "";
+        const filename = typeof ev.filename === "string" ? ev.filename : undefined;
+        const source = typeof ev.source === "string" ? ev.source : undefined;
+        const isAudio = mediaType.startsWith("audio/");
+        turnState.liveTimeline.push({
+          id: `asset-${now}-${turnState.liveTimeline.length}`,
+          kind: "asset",
+          label: isAudio ? "已生成音频素材" : "已生成图像素材",
+          ...(filename ? { target: filename } : {}),
+          ...(source ? { summary: `来源：${source}` } : {}),
+          status: "done",
+          startedAtMs: now,
+        });
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if ((type === "plan_proposed" || type === "questionnaire_requested") && turnState.isMutatingTurn) {
+        const label = type === "plan_proposed" ? "已生成执行方案" : "已生成澄清问题";
+        finalizeRunningTimelineSteps("done");
+        turnState.liveStreamSteps.push(label);
+        turnState.liveTimeline.push({
+          id: `plan-${now}-${turnState.liveTimeline.length}`,
+          kind: "phase",
+          label,
+          status: "done",
+          startedAtMs: now,
+        });
+        context.stream.renderLiveStream("timeline");
+        return;
+      }
+
+      if (type === "ai_repair_started" && turnState.isMutatingTurn) {
+        const round = Number(ev.repairAttempt ?? 1);
+        const reason = typeof ev.reason === "string" ? ev.reason : undefined;
+        turnState.activeTurnPhase = `自动修复（第 ${round} 次）`;
+        finalizeRunningTimelineSteps("done");
+        turnState.liveStreamSteps.push(`检测到问题，自动修复第 ${round} 次`);
+        turnState.liveTimeline.push({
+          id: `repair-${now}-${round}`,
+          kind: "repair",
+          label: `自动定向修复（第 ${round} 轮）`,
+          ...(reason ? { summary: reason } : {}),
+          status: "running",
+          startedAtMs: now,
+        });
+        shell.updateStatusChrome();
+        context.stream.renderLiveStream("timeline");
+      }
+    });
+  }
+
+  function resetComposerAttachments(): void {
+    localState.composerAttachments = [];
+    renderComposerAttachments();
+  }
+
+  return {
+    resetComposerAttachments,
+    beginTurnTimeline,
+    bindEvents,
+    getTurnReadyProject,
+    handleCompactChatSession,
+    handleComposerSubmit,
+    runAiAgentTurn,
+    runAiPlanTurn,
+    setComposerMode,
+  };
+}

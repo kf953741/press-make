@@ -33,6 +33,7 @@ import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { verifyM4Workbench } from "./m4-smoke.js";
 import { createElectronSecretStore } from "./secrets.js";
+import { watchWorkbenchDevReload } from "./workbench-dev-reload.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
 
 const APP_USER_MODEL_ID = "com.pressmake.desktop";
@@ -2215,6 +2216,24 @@ async function bootstrapDesktopApp(): Promise<void> {
   });
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+
+  if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
+    try {
+      const stopDevReload = watchWorkbenchDevReload({
+        isPackaged: app.isPackaged,
+        envFlag: process.env.PRESSMAKE_DEV_UI_WATCH,
+        rendererDir: paths.rendererDir,
+        onReload: () => {
+          if (!cleaningUpClose && !win.isDestroyed() && isTrustedWorkbenchUrl(win.webContents.getURL())) {
+            win.webContents.reloadIgnoringCache();
+          }
+        },
+      });
+      if (stopDevReload) win.once("closed", stopDevReload);
+    } catch (error) {
+      console.warn("[workbench] could not start renderer reload watch:", error);
+    }
+  }
 
   if (IS_GPU_PROBE_SMOKE) {
     await runGpuPathProbeSmoke({ win, worker });

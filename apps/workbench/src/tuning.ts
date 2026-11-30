@@ -1,0 +1,602 @@
+import type { LockedRule } from "@pressmake/protocol";
+import type { WorkbenchAppContext } from "./app-context.js";
+import { rebaseTuningDraft } from "./creator-flow.js";
+import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
+import { formatSpecValue, makeTurnToken } from "./state.js";
+import type { TurnExecutionResult } from "./types.js";
+
+type TuningPanelContext = Pick<WorkbenchAppContext,
+  "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "shell" | "stage"
+  | "state" | "stream"
+>;
+
+export function createTuningPanel(context: TuningPanelContext) {
+  const { dom, desktop, stage, shell, state } = context;
+
+  const {
+    project: projectState,
+    tuning: tuningState,
+    turn: turnState,
+    stage: stageState,
+    shell: shellState,
+    settings: settingsState,
+  } = state;
+
+  function syncDraftFromSnapshot(draft: Record<string, number | boolean> = {}): Record<string, number | boolean> {
+    const cfg = projectState.snapshot?.config;
+    tuningState.draftValues = cfg ? { ...cfg.values } : {};
+    tuningState.dirtyKeys.clear();
+    const { compatible, unapplied } = rebaseTuningDraft(draft, cfg?.specs ?? []);
+    for (const [key, value] of Object.entries(compatible)) setDraftParam(key, value);
+    return unapplied;
+  }
+
+  function setDraftParam(key: string, value: number | boolean): void {
+    tuningState.draftValues[key] = value;
+    if (projectState.snapshot?.config?.values[key] === value) tuningState.dirtyKeys.delete(key);
+    else tuningState.dirtyKeys.add(key);
+  }
+
+  function getEffectiveValue(key: string, fallback: number | boolean): number | boolean {
+    const ab = stage.getAbState();
+    if (ab?.active && ab.displayedConfigValues && key in ab.displayedConfigValues) {
+      return ab.displayedConfigValues[key]!;
+    }
+    if (key in tuningState.draftValues) return tuningState.draftValues[key]!;
+    if (projectState.snapshot?.config && key in projectState.snapshot.config.values) {
+      return projectState.snapshot.config.values[key]!;
+    }
+    return fallback;
+  }
+
+  function getDirtyPatch(): Record<string, number | boolean> {
+    const patch: Record<string, number | boolean> = {};
+    for (const key of tuningState.dirtyKeys) {
+      if (key in tuningState.draftValues) {
+        patch[key] = tuningState.draftValues[key]!;
+      }
+    }
+    return patch;
+  }
+
+  interface QuickSliderDescriptor {
+    key: string;
+    label: string;
+    min: number;
+    max: number;
+    step: number;
+    defaultValue: number;
+    unit?: string;
+  }
+
+  const FALLBACK_QUICK_SPECS: readonly QuickSliderDescriptor[] = [
+    { key: "turnRate", label: "舵向灵敏度", min: 1.8, max: 4.8, step: 0.1, defaultValue: 3.1, unit: "rad/s" },
+    { key: "boostMultiplier", label: "冲刺倍率", min: 1.25, max: 2.2, step: 0.05, defaultValue: 1.65, unit: "x" },
+  ];
+
+  function getQuickSliderSpecs(): QuickSliderDescriptor[] {
+    if (!projectState.snapshot) return [...FALLBACK_QUICK_SPECS];
+    const specs = projectState.snapshot.config?.specs ?? [];
+    const numeric = specs
+      .filter((s): s is Extract<typeof s, { type: "number" }> => s.type === "number")
+      .slice(0, 3)
+      .map((s) => ({
+        key: s.key,
+        label: s.label,
+        min: s.min,
+        max: s.max,
+        step: s.step,
+        defaultValue: s.defaultValue,
+        ...(s.unit ? { unit: s.unit } : {}),
+      }));
+    if (numeric.length > 0) return numeric;
+    return projectState.snapshot.config ? [] : [...FALLBACK_QUICK_SPECS];
+  }
+
+  function renderQuickSliders(disabled: boolean): void {
+    const descriptors = getQuickSliderSpecs();
+    if (descriptors.length === 0) {
+      if (dom.quickSliders.dataset.sig !== "__empty__") {
+        dom.quickSliders.dataset.sig = "__empty__";
+        dom.quickSliders.innerHTML = "";
+        const empty = document.createElement("span");
+        empty.className = "quick-sliders-empty";
+        empty.textContent = "暂无可调参数 · 对话生成或修改玩法后，这里会自动出现实时手感滑条";
+        dom.quickSliders.appendChild(empty);
+      }
+      return;
+    }
+    const signature = descriptors.map((d) => `${d.key}:${d.min}:${d.max}:${d.step}`).join("|");
+    if (dom.quickSliders.dataset.sig !== signature) {
+      dom.quickSliders.dataset.sig = signature;
+      dom.quickSliders.innerHTML = "";
+      for (const d of descriptors) {
+        const item = document.createElement("div");
+        item.className = "quick-slider-item";
+        const label = document.createElement("label");
+        label.htmlFor = `quick-${d.key}`;
+        label.textContent = d.label;
+        const input = document.createElement("input");
+        input.id = `quick-${d.key}`;
+        input.type = "range";
+        input.min = String(d.min);
+        input.max = String(d.max);
+        input.step = String(d.step);
+        input.dataset.quickKey = d.key;
+        const valSpan = document.createElement("span");
+        valSpan.className = "val";
+        valSpan.id = `quick-${d.key}-val`;
+        input.addEventListener("input", () => {
+          const nextVal = Number(input.value);
+          valSpan.textContent = formatSpecValue(nextVal, d.unit);
+          void handleLiveParamChange(d.key, nextVal);
+        });
+        item.append(label, input, valSpan);
+        dom.quickSliders.appendChild(item);
+      }
+    }
+
+    for (const d of descriptors) {
+      const input = document.getElementById(`quick-${d.key}`) as HTMLInputElement | null;
+      const valSpan = document.getElementById(`quick-${d.key}-val`);
+      const curVal = Number(getEffectiveValue(d.key, d.defaultValue));
+      if (input) {
+        input.disabled = disabled;
+        input.value = String(curVal);
+      }
+      if (valSpan) {
+        valSpan.textContent = formatSpecValue(curVal, d.unit);
+      }
+    }
+  }
+
+  function renderGuardrailsSection(): void {
+    dom.guardrailsList.innerHTML = "";
+    const snap = projectState.snapshot;
+    const rules = snap?.constraints?.lockedRules ?? [];
+    const canSaveInstructions = Boolean(
+      snap?.constraints && !snap.needsRepair && !snap.busyByOtherProcess && !projectState.projectSwitching &&
+        !shell.isAnyWriteRunning() &&
+        !stage.getAbState()?.active &&
+        !shell.isSyncPendingSnapshot(snap),
+    );
+    const canMutate = canSaveInstructions && snap?.pointers.previewRev !== null;
+    dom.btnAddGuardrail.disabled = !canMutate;
+    dom.guardrailNewInput.disabled = !canMutate;
+    dom.inpProjectCustomInstructions.disabled = !canSaveInstructions;
+    dom.btnSaveProjectInstructions.disabled = !canSaveInstructions;
+    if (document.activeElement !== dom.inpProjectCustomInstructions) {
+      dom.inpProjectCustomInstructions.value = projectState.snapshot?.constraints?.customInstructions ?? "";
+    }
+    dom.projectInstructionsCount.textContent = `${dom.inpProjectCustomInstructions.value.length} / 4000`;
+
+    if (rules.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "agent-muted";
+      empty.textContent = "当前没有钉选护栏，AI 可自由改写玩法与画面。";
+      dom.guardrailsList.appendChild(empty);
+      return;
+    }
+
+    for (const rule of rules) {
+      const row = document.createElement("div");
+      row.className = "guardrail-item";
+      const text = document.createElement("span");
+      text.textContent = `${rule.statement}`;
+      const unpinBtn = document.createElement("button");
+      unpinBtn.className = "text-link";
+      unpinBtn.textContent = "解除";
+      unpinBtn.disabled = !canMutate;
+      unpinBtn.addEventListener("click", () => {
+        const remaining = rules.filter((r) => r.id !== rule.id);
+        void handleUpdateLockedRules(remaining);
+      });
+      row.append(text, unpinBtn);
+      dom.guardrailsList.appendChild(row);
+    }
+  }
+
+  function renderTuningPanel(): void {
+    dom.fullTuneList.innerHTML = "";
+    const specs = projectState.snapshot?.config?.specs ?? [];
+    if (specs.length === 0) {
+      const p = document.createElement("p");
+      p.className = "agent-muted";
+      p.textContent = "打开或创建项目后即可热调全部手感与关卡参数。";
+      dom.fullTuneList.appendChild(p);
+      renderGuardrailsSection();
+      return;
+    }
+
+    const inAb = Boolean(stage.getAbState()?.active);
+    const syncPending = shell.isSyncPendingSnapshot(projectState.snapshot);
+    const disabled = inAb || turnState.isMutatingTurn || stageState.aiPreviewPending || syncPending || Boolean(projectState.snapshot?.needsRepair);
+
+    for (const spec of specs) {
+      const item = document.createElement("div");
+      item.className = "tune-item";
+      item.dataset.tuningRow = spec.key;
+      item.classList.toggle("creator-target-focus", stageState.creatorTarget?.tab === "tuning" && stageState.creatorTarget.keys.includes(spec.key));
+      const row = document.createElement("div");
+      row.className = "tune-row";
+
+      const label = document.createElement("span");
+      label.textContent = spec.label;
+      const valSpan = document.createElement("span");
+      const curVal = getEffectiveValue(spec.key, spec.defaultValue);
+      valSpan.textContent = formatSpecValue(curVal, spec.type === "number" ? spec.unit : undefined);
+
+      row.append(label, valSpan);
+      item.appendChild(row);
+
+      if (spec.type === "boolean") {
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.checked = Boolean(curVal);
+        check.disabled = disabled;
+        check.addEventListener("change", () => {
+          valSpan.textContent = formatSpecValue(check.checked);
+          void handleLiveParamChange(spec.key, check.checked);
+        });
+        item.appendChild(check);
+      } else {
+        const slider = document.createElement("input");
+        slider.className = "tune-slider";
+        slider.type = "range";
+        slider.min = String(spec.min ?? 0);
+        slider.max = String(spec.max ?? 100);
+        slider.step = String(spec.step ?? 0.1);
+        slider.value = String(curVal);
+        slider.disabled = disabled;
+        slider.dataset.tuneKey = spec.key;
+        slider.addEventListener("input", () => {
+          const nextNum = Number(slider.value);
+          valSpan.textContent = formatSpecValue(nextNum, spec.unit);
+          void handleLiveParamChange(spec.key, nextNum);
+        });
+        item.appendChild(slider);
+      }
+
+      dom.fullTuneList.appendChild(item);
+    }
+    renderGuardrailsSection();
+  }
+
+  async function handleLiveParamChange(key: string, value: number | boolean): Promise<void> {
+    // P0-3: Strictly forbid mutating parameters during read-only A/B comparison or sync pending!
+    if (stage.getAbState()?.active || turnState.isMutatingTurn || stageState.aiPreviewPending || shell.isSyncPendingSnapshot(projectState.snapshot)) {
+      shell.updateStatusChrome();
+      renderTuningPanel();
+      return;
+    }
+
+    setDraftParam(key, value);
+
+    const panelSlider = dom.fullTuneList.querySelector<HTMLInputElement>(
+      `input[data-tune-key="${CSS.escape(key)}"]`,
+    );
+    if (panelSlider && panelSlider.value !== String(value)) {
+      panelSlider.value = String(value);
+      const valNode = panelSlider.parentElement?.querySelector(".tune-row span:last-child");
+      const spec = projectState.snapshot?.config?.specs.find((s) => s.key === key);
+      if (valNode) {
+        valNode.textContent = formatSpecValue(
+          value,
+          spec && spec.type === "number" ? spec.unit : undefined,
+        );
+      }
+    }
+
+    shell.updateStatusChrome();
+
+    // Hot-patch over MessageChannel with ZERO iframe reload!
+    const snap = projectState.snapshot;
+    const preview = stage.getCurrentPreview();
+    if (snap && stage.getBridgeMode() === "connected") {
+      const res = await stage.bridge.tune({ [key]: value });
+      if (res?.tuning && res.appliedKeys.includes(key) && tuningState.draftValues[key] === value &&
+          shell.isCurrentWorkspaceRevision(snap) && stage.getCurrentPreview() === preview) {
+        // Align local draft value with step-quantized value applied by preview bridge!
+        setDraftParam(key, res.tuning[key]!);
+        shell.updateStatusChrome();
+      }
+    }
+  }
+
+  async function handleResetDraft(): Promise<void> {
+    if (stage.getAbState()?.active || turnState.isMutatingTurn || stageState.aiPreviewPending) return;
+    syncDraftFromSnapshot();
+    renderTuningPanel();
+    shell.updateStatusChrome();
+    if (stage.getBridgeMode() === "connected" && projectState.snapshot?.config) {
+      await stage.bridge.tune(projectState.snapshot.config.values);
+    }
+    shell.showToast("已还原至最近保存的已验证参数");
+  }
+
+  async function handleSaveTuning(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (
+      !snap ||
+      snap.pointers.previewRev === null ||
+      shell.isAnyWriteRunning() ||
+      stageState.aiPreviewPending ||
+      stage.getAbState()?.active ||
+      shell.isSyncPendingSnapshot(snap)
+    ) {
+      return;
+    }
+    const patch = getDirtyPatch();
+    if (Object.keys(patch).length === 0) return;
+
+    const token = makeTurnToken("tune");
+    try {
+      turnState.isMutatingTurn = true;
+      turnState.activeTurnToken = token;
+      turnState.activeTurnPhase = "构建与试玩验证";
+      shell.updateStatusChrome();
+
+      const res: TurnExecutionResult = await desktop.submitTuningSave({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        expectedRevision: snap.pointers.previewRev,
+        expectedCasVersion: snap.pointers.casVersion,
+        tuningPatch: patch,
+        turnToken: token,
+      });
+
+      const latestSnap = await context.projects.refreshSnapshot();
+      turnState.isMutatingTurn = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+
+      if (res.committed && res.revision) {
+        if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latestSnap)) {
+          projectState.workspaceSyncPending = true;
+          context.stream.addNote(
+            "agent",
+            `v${res.revision.revision} 已写入账本，但工作区同步失败（待恢复）。`,
+            {
+              subtext: "请点击下方按钮重新打开项目自动恢复工作区一致性。",
+              actionLabel: "重新打开恢复工作区",
+              onAction: () => {
+                if (latestSnap) void context.projects.openProjectByPath(latestSnap.workspaceDir);
+              },
+            },
+          );
+          shell.showToast(`v${res.revision.revision} 已提交但工作区同步待恢复`, 4200);
+        } else {
+          syncDraftFromSnapshot();
+          stage.setAbState(null);
+          shell.setActiveTab("game");
+          await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+          shell.showToast(`已保存并通过试玩验收：v${res.revision.revision}`);
+        }
+      } else if (res.errorCode === "TURN_CANCELLED") {
+        shell.showToast("本次验证已取消，主舞台未受影响");
+      } else if (!res.workspaceConflict) {
+        context.stream.addNote("agent", `尝试修改被试玩门禁拦截（未覆盖主舞台）：${res.errorMessage ?? "断言未通过"}`);
+        shell.showToast(`验收未通过，已保持原版本：${res.errorMessage ?? ""}`, 4000);
+      }
+
+      renderTuningPanel();
+      context.assets.renderAssetsPanel();
+      context.revisions.renderVersionPopover();
+      context.stream.renderStream();
+      shell.updateStatusChrome();
+      if (shellState.activeTab === "diff") void context.revisions.refreshDiffPanel();
+    } catch (err) {
+      turnState.isMutatingTurn = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      shell.showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  }
+
+  async function handleRollback(targetRevision: number, draftToKeep?: Record<string, number | boolean>): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || projectState.projectSwitching || snap.pointers.previewRev === null || shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap)) {
+      return;
+    }
+
+    const token = makeTurnToken("rb");
+    const origSessionId = snap.projectSessionId;
+    const isCurrent = () => turnState.activeTurnToken === token &&
+      !projectState.projectSwitching && projectState.snapshot?.projectSessionId === origSessionId;
+    try {
+      turnState.isMutatingTurn = true;
+      turnState.activeTurnToken = token;
+      turnState.activeTurnPhase = `回退至 v${targetRevision}`;
+      shell.updateStatusChrome();
+      context.assets.renderArtBibleCard();
+
+      const res = await desktop.submitRollback({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        targetRevision,
+        expectedRevision: snap.pointers.previewRev,
+        expectedCasVersion: snap.pointers.casVersion,
+        turnToken: token,
+      });
+
+      if (!isCurrent()) return;
+      if (res.committed) context.assets.holdArtBibleForSnapshot(snap, null);
+      const latestSnap = await context.projects.refreshSnapshot(origSessionId);
+      if (!isCurrent()) return;
+
+      if (res.committed && res.revision) {
+        const revision = res.revision.revision;
+        if (!latestSnap || revision !== targetRevision || latestSnap.pointers.previewRev !== revision ||
+            latestSnap.pointers.casVersion !== snap.pointers.casVersion + 1) return;
+        context.stream.retainFailureNotesAfterRollback();
+        context.revisions.closeRevisionDiffs();
+        await context.stream.refreshChatHistory(latestSnap);
+        if (!isCurrent() || !shell.isCurrentWorkspaceRevision(latestSnap)) return;
+
+        // P0-4: NEVER report rollback success or sync stale workspace sliders if workspaceSyncPending is true!
+        const syncPending = Boolean(res.workspaceSyncPending || shell.isSyncPendingSnapshot(latestSnap));
+        if (syncPending) {
+          projectState.workspaceSyncPending = true;
+          context.stream.addNote(
+            "agent",
+            `账本指针已切回 v${targetRevision}，但本地工作区同步失败（工作区与产物暂不一致）。`,
+            {
+              subtext: "请点击下方按钮重新打开项目以自动完成工作区恢复，恢复前已暂停进一步写入。",
+              actionLabel: "重新打开恢复工作区",
+              onAction: () => {
+                void context.projects.openProjectByPath(latestSnap.workspaceDir);
+              },
+            },
+          );
+          shell.showToast(`账本已切回 v${targetRevision}，但工作区同步待恢复`, 4500);
+        } else {
+          syncDraftFromSnapshot(draftToKeep);
+          stage.setAbState(null);
+          tuningState.savedPreAbDraft = null;
+          shell.setActiveTab("game");
+          const firstInteractiveMs = await measureFirstInteractiveMs(
+            () => context.preview.mountPreviewRevision({ projectSessionId: origSessionId, revision, captureFreeze: true }),
+            (preview) => context.preview.hasUsableStageBox() && stage.getCurrentPreview() === preview &&
+                stage.getBridgeMode() === "connected"
+              ? stage.getLastProjection()
+              : undefined,
+          );
+          if (!isCurrent() || !shell.isCurrentWorkspaceRevision(latestSnap)) return;
+          const timing = res.rollbackTimingMs && formatRollbackTiming(res.rollbackTimingMs, firstInteractiveMs);
+          context.revisions.setRollbackBadge(timing ?? "");
+          shell.showToast(`已回退至 v${targetRevision}${timing ? `（${timing}）` : ""}`);
+        }
+      } else if (res.errorCode === "TURN_CANCELLED") {
+        shell.showToast("回退已取消");
+      } else if (!res.workspaceConflict) {
+        shell.showToast(`回退失败：${res.errorMessage ?? "未知错误"}`, 4000);
+      }
+
+    } catch (err) {
+      if (isCurrent()) shell.showToast(`回退异常：${err instanceof Error ? err.message : String(err)}`, 4000);
+    } finally {
+      if (turnState.activeTurnToken === token) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+      }
+      if (projectState.snapshot?.projectSessionId === origSessionId) {
+        renderTuningPanel();
+        context.assets.renderAssetsPanel();
+        context.revisions.renderVersionPopover();
+        context.stream.renderStream();
+        if (shellState.activeTab === "diff") void context.revisions.refreshDiffPanel();
+      }
+    }
+  }
+
+  async function handleUpdateLockedRules(
+    lockedRules: LockedRule[],
+    customInstructions?: string,
+  ): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap?.constraints || projectState.projectSwitching || shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap) ||
+        (snap.pointers.previewRev === null && customInstructions === undefined)) return;
+    const turnToken = makeTurnToken("rules");
+    turnState.isMutatingTurn = true;
+    turnState.activeTurnToken = turnToken;
+    turnState.activeTurnPhase =
+      customInstructions !== undefined ? "保存项目级 AI 指令" : "更新创作护栏";
+    shell.updateStatusChrome();
+    renderTuningPanel();
+    try {
+      const res = await desktop.updateLockedRules({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        lockedRules,
+        ...(customInstructions !== undefined ? { customInstructions } : {}),
+        expectedRevision: snap.pointers.previewRev ?? 0,
+        expectedCasVersion: snap.pointers.casVersion,
+        turnToken,
+      });
+      await context.projects.refreshSnapshot(snap.projectSessionId);
+      renderTuningPanel();
+      context.revisions.renderVersionPopover();
+      if (res.workspaceSyncPending) {
+        shell.showToast("已保存项目设置，重新打开项目可恢复本地工作区同步。", 4200);
+      } else if (res.committed) {
+        shell.showToast(
+          customInstructions !== undefined
+            ? "已保存项目级 AI 指令"
+            : `已更新创作护栏（当前共 ${lockedRules.length} 条）`,
+        );
+      } else {
+        shell.showToast(`更新护栏失败：${res.errorMessage ?? "未知错误"}`);
+      }
+    } catch (err) {
+      shell.showToast(`更新护栏失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      turnState.isMutatingTurn = false;
+      turnState.activeTurnToken = null;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      renderTuningPanel();
+    }
+  }
+
+  function bindEvents(): void {
+    dom.btnQuickReset.addEventListener("click", () => void handleResetDraft());
+    dom.btnFullReset.addEventListener("click", () => void handleResetDraft());
+    dom.btnQuickSave.addEventListener("click", () => void handleSaveTuning());
+    dom.btnFullSave.addEventListener("click", () => void handleSaveTuning());
+    dom.btnAddGuardrail.addEventListener("click", () => {
+      const stmt = dom.guardrailNewInput.value.trim();
+      if (!stmt || !projectState.snapshot || projectState.snapshot.pointers.previewRev === null) return;
+      dom.guardrailNewInput.value = "";
+      const cur = projectState.snapshot.constraints?.lockedRules ?? [];
+      const next: LockedRule[] = [
+        ...cur,
+        {
+          id: `pin-${Date.now().toString(36)}`,
+          statement: stmt,
+          lockedAtRevision: projectState.snapshot.pointers.previewRev,
+          category: "rule",
+        },
+      ];
+      void handleUpdateLockedRules(next);
+    });
+    dom.inpProjectCustomInstructions.addEventListener("input", () => {
+      dom.projectInstructionsCount.textContent = `${dom.inpProjectCustomInstructions.value.length} / 4000`;
+    });
+    dom.btnSaveProjectInstructions.addEventListener("click", () => {
+      if (!projectState.snapshot) return;
+      const rules = projectState.snapshot.constraints?.lockedRules ?? [];
+      void handleUpdateLockedRules(rules, dom.inpProjectCustomInstructions.value.trim());
+    });
+    dom.inpGlobalCustomInstructions.addEventListener("input", () => {
+      dom.globalInstructionsCount.textContent = `${dom.inpGlobalCustomInstructions.value.length} / 4000`;
+    });
+    dom.btnSaveGlobalInstructions.addEventListener("click", async () => {
+      dom.btnSaveGlobalInstructions.disabled = true;
+      try {
+        const trimmed = dom.inpGlobalCustomInstructions.value.trim();
+        settingsState.aiSettings = await desktop.saveAiSettings({ customInstructions: trimmed });
+        dom.inpGlobalCustomInstructions.value = settingsState.aiSettings.customInstructions ?? "";
+        dom.globalInstructionsCount.textContent = `${dom.inpGlobalCustomInstructions.value.length} / 4000`;
+        shell.showToast(trimmed ? "已保存全局创作指令（立即对新对话生效）" : "已清空全局创作指令");
+      } catch (err) {
+        shell.showToast(`保存全局指令失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      } finally {
+        dom.btnSaveGlobalInstructions.disabled = false;
+      }
+    });
+  }
+
+  return {
+    bindEvents,
+    getDirtyPatch,
+    handleRollback,
+    renderGuardrailsSection,
+    renderQuickSliders,
+    renderTuningPanel,
+    setDraftParam,
+    syncDraftFromSnapshot,
+  };
+}

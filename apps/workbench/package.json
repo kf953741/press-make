@@ -6,6 +6,7 @@
   "description": "Press Make Quiet Workbench UI renderer (zero-framework TypeScript + esbuild)",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "dev:watch": "node scripts/build.mjs --watch --sourcemap",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
   },

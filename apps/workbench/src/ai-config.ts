@@ -1,0 +1,850 @@
+import {
+  DEFAULT_CLAUDE_CODE_SETTINGS,
+  GEMINI_TTS_VOICES,
+  OPENAI_SPEECH_VOICES,
+  type AiSettings,
+  type ByokApiProtocol,
+  type ByokPresetId,
+  type ByokProviderProfile,
+  type ByokThinkingLevel,
+  type CapabilityModelOption,
+  type CapabilityVoiceOption,
+  type ClaudeCodeDiscoveryStatus,
+  type CodexDiscoveryStatus,
+  type CustomProviderConfig,
+  type ImageAdapterProtocol,
+  type MediaCapabilitiesStatus,
+  type MediaDefaults,
+  type MediaModelRef,
+  type ProviderCapability,
+  type ProviderCatalogEntry,
+  type SpeechAdapterProtocol,
+} from "@pressmake/protocol";
+import type { ByokPresetDefinition } from "./types.js";
+
+export type ProviderCapabilityFilter = "all" | "llm" | "image" | "video" | "model3d" | "audio";
+
+export type MediaDefaultCapabilityKey = "image" | "video" | "model3d" | "speech" | "sfx" | "music";
+
+export function resolveByokProfileForPreset(
+  settings: AiSettings,
+  presets: readonly ByokPresetDefinition[],
+  presetId: ByokPresetId,
+  drafts?: Readonly<Record<string, ByokProviderProfile>>,
+): {
+  modelId: string;
+  baseUrl: string;
+  apiProtocol: ByokApiProtocol | "";
+  thinkingLevel: ByokThinkingLevel | "";
+} {
+  const preset = presets.find((p) => p.id === presetId);
+  const draft = drafts && Object.hasOwn(drafts, presetId) ? drafts[presetId] : undefined;
+  const savedProfile =
+    settings.byok.providerProfiles && Object.hasOwn(settings.byok.providerProfiles, presetId)
+      ? settings.byok.providerProfiles[presetId]
+      : undefined;
+  const isCurrentActive =
+    settings.byok.presetId === presetId &&
+    (!settings.byok.providerId || settings.byok.providerId === (preset?.providerId ?? presetId));
+
+  const modelId =
+    draft?.modelId ||
+    savedProfile?.modelId ||
+    (isCurrentActive ? settings.byok.modelId : "") ||
+    preset?.defaultModelId ||
+    "gpt-4.1";
+
+  const baseUrl =
+    draft?.baseUrl ??
+    savedProfile?.baseUrl ??
+    (isCurrentActive ? settings.byok.baseUrl ?? "" : "");
+
+  const apiProtocol =
+    draft?.apiProtocol ??
+    savedProfile?.apiProtocol ??
+    (isCurrentActive ? settings.byok.apiProtocol ?? "" : "");
+
+  const thinkingLevel =
+    draft?.thinkingLevel ??
+    savedProfile?.thinkingLevel ??
+    (isCurrentActive ? settings.byok.thinkingLevel ?? "" : "");
+
+  return { modelId, baseUrl, apiProtocol, thinkingLevel };
+}
+
+export function resolveByokProfileStorageKey(byok: AiSettings["byok"]): string {
+  return byok.providerId || byok.presetId;
+}
+
+export function isAiReadyForSettings(
+  settings: AiSettings,
+  configuredProviders: readonly string[],
+): boolean {
+  if (settings.activeEngine === "codex-cli") {
+    return Boolean(settings.codex.enabled);
+  }
+  if (settings.activeEngine === "claude-code") {
+    return Boolean(settings.claudeCode?.enabled);
+  }
+  const activeProviderId = settings.byok.providerId;
+  const custom = (settings.customProviders ?? []).find((c) => c.id === activeProviderId);
+  if (custom) {
+    return (
+      custom.enabled !== false &&
+      custom.capabilities.includes("llm") &&
+      (configuredProviders.includes(custom.id) || isLoopbackBaseUrl(custom.baseUrl))
+    );
+  }
+  if (settings.providers?.[activeProviderId]?.enabled === false) {
+    return false;
+  }
+  return configuredProviders.includes(activeProviderId);
+}
+
+export const BUILTIN_PROVIDER_IDS: readonly string[] = [
+  "openai",
+  "google",
+  "anthropic",
+  "deepseek",
+  "openrouter",
+  "custom-openai",
+  "codex-cli",
+  "claude-code",
+  "pressmake-procedural",
+] as const;
+
+export const PROVIDER_CAPABILITY_LABELS: Record<ProviderCapability, string> = {
+  llm: "语言",
+  image: "图片",
+  video: "视频",
+  model3d: "3D",
+  speech: "配音",
+  sfx: "音效",
+  music: "音乐",
+};
+
+const AUDIO_CAPABILITIES = new Set<ProviderCapability>(["speech", "sfx", "music"]);
+
+const CUSTOM_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
+
+export function isLoopbackBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function slugifyProviderId(displayName: string): string {
+  const normalized = displayName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-");
+  let slug = normalized.replace(/^[^a-z0-9]+/, "").slice(0, 48);
+  if (slug.length < 2) {
+    slug = slug.length === 1 ? `${slug}-api` : "custom-provider";
+  }
+  return slug;
+}
+
+export function parseModelIdList(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[\n,，;；]+/)) {
+    const item = part.trim().slice(0, 160);
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+    if (result.length >= 32) break;
+  }
+  return result;
+}
+
+export interface CustomProviderFormDraft {
+  id: string;
+  displayName: string;
+  description?: string;
+  enabled?: boolean;
+  baseUrl: string;
+  capabilities: readonly ProviderCapability[];
+  llmProtocol?: ByokApiProtocol;
+  imageProtocol?: ImageAdapterProtocol;
+  speechProtocol?: SpeechAdapterProtocol;
+  llmModelsRaw?: string;
+  imageModelsRaw?: string;
+  speechModelsRaw?: string;
+  defaultSpeechVoice?: string;
+}
+
+export function validateCustomProviderDraft(
+  draft: CustomProviderFormDraft,
+  existingProviderIds: readonly string[],
+  editingId?: string,
+): { ok: true; config: CustomProviderConfig } | { ok: false; error: string } {
+  const displayName = draft.displayName.trim();
+  if (!displayName || displayName.length > 80) {
+    return { ok: false, error: "请填写 1~80 字的服务商名称" };
+  }
+  const id = (draft.id.trim() || slugifyProviderId(displayName)).toLowerCase();
+  if (!CUSTOM_PROVIDER_ID_RE.test(id)) {
+    return { ok: false, error: "服务商 ID 需为 2~48 位小写字母、数字或 ._-，且以字母或数字开头" };
+  }
+  const normalizedEditing = editingId?.toLowerCase();
+  if (id !== normalizedEditing) {
+    if (BUILTIN_PROVIDER_IDS.includes(id)) {
+      return { ok: false, error: `服务商 ID「${id}」与内置服务商重名，请更换其他 ID` };
+    }
+    if (existingProviderIds.some((existing) => existing.toLowerCase() === id)) {
+      return { ok: false, error: `服务商 ID「${id}」已存在，请使用唯一 ID` };
+    }
+  }
+  const baseUrl = draft.baseUrl.trim();
+  if (!/^https?:\/\/\S+/i.test(baseUrl) || baseUrl.length > 512) {
+    return { ok: false, error: "Base URL 必须以 http:// 或 https:// 开头" };
+  }
+  try {
+    new URL(baseUrl);
+  } catch {
+    return { ok: false, error: "Base URL 格式无效，请填写完整地址（例如 https://api.example.com/v1）" };
+  }
+  const capabilities = Array.from(new Set(draft.capabilities));
+  if (capabilities.length === 0) {
+    return { ok: false, error: "请至少选择一项支持的能力（语言 / 图片 / 配音）" };
+  }
+  const llmModels = parseModelIdList(draft.llmModelsRaw ?? "");
+  const imageModels = parseModelIdList(draft.imageModelsRaw ?? "");
+  const speechModels = parseModelIdList(draft.speechModelsRaw ?? "");
+  const defaultSpeechVoice = draft.defaultSpeechVoice?.trim().slice(0, 64) || undefined;
+  const description = draft.description?.trim().slice(0, 200) || undefined;
+
+  const config: CustomProviderConfig = {
+    id,
+    displayName,
+    ...(description ? { description } : {}),
+    enabled: draft.enabled ?? true,
+    baseUrl: baseUrl.replace(/\/+$/, ""),
+    capabilities,
+    llmProtocol: draft.llmProtocol ?? "openai-completions",
+    ...(capabilities.includes("image")
+      ? { imageProtocol: draft.imageProtocol ?? "openai-images" }
+      : {}),
+    ...(capabilities.includes("speech")
+      ? { speechProtocol: draft.speechProtocol ?? "openai-speech" }
+      : {}),
+    llmModels: capabilities.includes("llm") ? llmModels : [],
+    imageModels: capabilities.includes("image") ? imageModels : [],
+    speechModels: capabilities.includes("speech") ? speechModels : [],
+    ...(capabilities.includes("speech") && defaultSpeechVoice ? { defaultSpeechVoice } : {}),
+  };
+  return { ok: true, config };
+}
+
+export function matchesProviderCapabilityFilter(
+  provider: ProviderCatalogEntry,
+  filter: ProviderCapabilityFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "audio") {
+    return provider.capabilities.some((cap) => AUDIO_CAPABILITIES.has(cap));
+  }
+  return provider.capabilities.includes(filter);
+}
+
+export function filterProvidersCatalog(
+  providers: readonly ProviderCatalogEntry[],
+  opts: { filter: ProviderCapabilityFilter; query?: string },
+): { connected: ProviderCatalogEntry[]; available: ProviderCatalogEntry[] } {
+  const q = (opts.query ?? "").trim().toLowerCase();
+  const connected: ProviderCatalogEntry[] = [];
+  const available: ProviderCatalogEntry[] = [];
+  for (const p of providers) {
+    if (!matchesProviderCapabilityFilter(p, opts.filter)) continue;
+    if (q) {
+      const capText = p.capabilities.map((c) => PROVIDER_CAPABILITY_LABELS[c] ?? c).join(" ");
+      const haystack = [
+        p.id,
+        p.displayName,
+        p.description,
+        p.statusHint ?? "",
+        capText,
+        ...p.llmModels,
+        ...p.imageModels,
+        ...p.speechModels,
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(q)) continue;
+    }
+    if (p.connected) connected.push(p);
+    else available.push(p);
+  }
+  return { connected, available };
+}
+
+export function encodeMediaModelRef(ref: MediaModelRef | null | undefined): string {
+  if (!ref?.providerId || !ref?.modelId) return "";
+  return `${ref.providerId}::${ref.modelId}`;
+}
+
+export function decodeMediaModelRef(raw: string): MediaModelRef | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const idx = trimmed.indexOf("::");
+  if (idx <= 0 || idx >= trimmed.length - 2) return null;
+  const providerId = trimmed.slice(0, idx).trim();
+  const modelId = trimmed.slice(idx + 2).trim();
+  if (!providerId || !modelId) return null;
+  return { providerId, modelId };
+}
+
+export function applyMediaDefaultChange(
+  settings: AiSettings,
+  capability: MediaDefaultCapabilityKey,
+  ref: MediaModelRef | null,
+): AiSettings {
+  const prevDefaults: MediaDefaults = { ...(settings.mediaDefaults ?? {}) };
+  prevDefaults[capability] = ref;
+  return {
+    ...settings,
+    mediaDefaults: prevDefaults,
+  };
+}
+
+export function removeCustomProviderFromSettings(
+  settings: AiSettings,
+  providerId: string,
+): AiSettings {
+  const nextCustom = (settings.customProviders ?? []).filter((c) => c.id !== providerId);
+  const prevDefaults = settings.mediaDefaults;
+  let nextDefaults: MediaDefaults | undefined = prevDefaults ? { ...prevDefaults } : undefined;
+  if (nextDefaults) {
+    const keys: readonly MediaDefaultCapabilityKey[] = [
+      "image",
+      "video",
+      "model3d",
+      "speech",
+      "sfx",
+      "music",
+    ];
+    for (const k of keys) {
+      if (nextDefaults[k]?.providerId === providerId) {
+        nextDefaults[k] = null;
+      }
+    }
+  }
+  let nextByok = settings.byok;
+  if (settings.byok.providerId === providerId) {
+    const nextProfiles = { ...(settings.byok.providerProfiles ?? {}) };
+    delete nextProfiles[providerId];
+    nextByok = {
+      presetId: "openai",
+      providerId: "openai",
+      modelId: nextProfiles.openai?.modelId ?? "gpt-4.1",
+      providerProfiles: nextProfiles,
+    };
+  }
+  return {
+    ...settings,
+    byok: nextByok,
+    customProviders: nextCustom,
+    ...(nextDefaults ? { mediaDefaults: nextDefaults } : {}),
+  };
+}
+
+export function resolveEffectiveImageModel(
+  caps: MediaCapabilitiesStatus | null,
+  overrideValue: string,
+): CapabilityModelOption | null {
+  if (!caps) return null;
+  const list = caps.availableModels.image;
+  const ref = decodeMediaModelRef(overrideValue);
+  if (ref) {
+    const matched = list.find((m) => m.providerId === ref.providerId && m.modelId === ref.modelId);
+    if (matched) return matched;
+  }
+  return caps.resolvedDefaults.image ?? list[0] ?? null;
+}
+
+export function resolveEffectiveSpeechModel(
+  caps: MediaCapabilitiesStatus | null,
+  overrideValue: string,
+): CapabilityModelOption | null {
+  if (!caps) return null;
+  const list = caps.availableModels.speech;
+  const ref = decodeMediaModelRef(overrideValue);
+  if (ref) {
+    const matched = list.find((m) => m.providerId === ref.providerId && m.modelId === ref.modelId);
+    if (matched) return matched;
+  }
+  return caps.resolvedDefaults.speech ?? list[0] ?? null;
+}
+
+export function resolveSpeechVoiceOptions(model: CapabilityModelOption | null): {
+  voices: readonly CapabilityVoiceOption[];
+  supportsFreeform: boolean;
+  defaultVoice: string;
+} {
+  if (!model) {
+    return { voices: [], supportsFreeform: true, defaultVoice: "" };
+  }
+  let voices: readonly CapabilityVoiceOption[] = model.voices ?? [];
+  if (voices.length === 0) {
+    if (model.protocol === "gemini-tts") {
+      voices = GEMINI_TTS_VOICES;
+    } else if (model.protocol === "openai-speech" && model.providerId === "openai") {
+      voices = OPENAI_SPEECH_VOICES;
+    }
+  }
+  const supportsFreeform = Boolean(model.supportsFreeformVoice) || voices.length === 0 || model.protocol === "openai-speech";
+  const defaultVoice =
+    voices[0]?.id ?? (model.protocol === "gemini-tts" ? "Sadaltager" : "coral");
+  return { voices, supportsFreeform, defaultVoice };
+}
+
+export const CUSTOM_SPEECH_VOICE_SENTINEL = "__custom__";
+
+export function resolveTtsVoiceUiSelection(opts: {
+  prevVoice: string;
+  configuredDefaultVoice: string;
+  voiceSpec: {
+    voices: readonly CapabilityVoiceOption[];
+    supportsFreeform: boolean;
+    defaultVoice: string;
+  };
+}): {
+  selectValue: string;
+  useCustomInput: boolean;
+  customInputValue?: string;
+} {
+  const { prevVoice, configuredDefaultVoice, voiceSpec } = opts;
+  const trimmedConfigured = configuredDefaultVoice.trim();
+  if (voiceSpec.voices.length === 0) {
+    return {
+      selectValue: "",
+      useCustomInput: true,
+      ...(trimmedConfigured ? { customInputValue: trimmedConfigured } : {}),
+    };
+  }
+  if (prevVoice === CUSTOM_SPEECH_VOICE_SENTINEL && voiceSpec.supportsFreeform) {
+    return { selectValue: CUSTOM_SPEECH_VOICE_SENTINEL, useCustomInput: true };
+  }
+  if (prevVoice && voiceSpec.voices.some((v) => v.id === prevVoice)) {
+    return { selectValue: prevVoice, useCustomInput: false };
+  }
+  if (trimmedConfigured && voiceSpec.voices.some((v) => v.id === trimmedConfigured)) {
+    return { selectValue: trimmedConfigured, useCustomInput: false };
+  }
+  if (trimmedConfigured && voiceSpec.supportsFreeform) {
+    return {
+      selectValue: CUSTOM_SPEECH_VOICE_SENTINEL,
+      useCustomInput: true,
+      customInputValue: trimmedConfigured,
+    };
+  }
+  return { selectValue: voiceSpec.voices[0]!.id, useCustomInput: false };
+}
+
+function getDefaultCustomImageModels(proto: ImageAdapterProtocol): string[] {
+  if (proto === "gemini-image") return ["gemini-2.5-flash-image"];
+  if (proto === "openai-images") return ["gpt-image-1"];
+  return ["default-image"];
+}
+
+function getDefaultCustomSpeechModels(proto: SpeechAdapterProtocol): string[] {
+  if (proto === "gemini-tts") return ["gemini-3.1-flash-tts-preview"];
+  return ["tts-1"];
+}
+
+interface BuiltinFallbackProviderSpec {
+  id: string;
+  displayName: string;
+  description: string;
+  kind: ProviderCatalogEntry["kind"];
+  requiresSecret: boolean;
+  capabilities: ProviderCapability[];
+  baseUrl?: string;
+  llmProtocol?: ByokApiProtocol;
+  imageProtocol?: ImageAdapterProtocol;
+  speechProtocol?: SpeechAdapterProtocol;
+  llmModels: string[];
+  imageModels: string[];
+  speechModels: string[];
+  defaultSpeechVoice?: string;
+}
+
+const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
+  {
+    id: "openai",
+    displayName: "OpenAI",
+    description: "GPT 对话、GPT Image 生图与 OpenAI 语音合成",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm", "image", "speech"],
+    baseUrl: "https://api.openai.com/v1",
+    llmProtocol: "openai-responses",
+    imageProtocol: "openai-images",
+    speechProtocol: "openai-speech",
+    llmModels: ["gpt-4.1", "gpt-4.1-mini", "o3"],
+    imageModels: ["gpt-image-1", "gpt-image-1-mini", "dall-e-3"],
+    speechModels: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+    defaultSpeechVoice: "coral",
+  },
+  {
+    id: "google",
+    displayName: "Google Gemini",
+    description: "Gemini 对话、原生生图与多音色配音",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm", "image", "speech"],
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    llmProtocol: "google-generative-ai",
+    imageProtocol: "gemini-image",
+    speechProtocol: "gemini-tts",
+    llmModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    imageModels: ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"],
+    speechModels: ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"],
+    defaultSpeechVoice: "Sadaltager",
+  },
+  {
+    id: "anthropic",
+    displayName: "Anthropic (Claude)",
+    description: "Claude 系列编程与游戏创作模型",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm"],
+    baseUrl: "https://api.anthropic.com",
+    llmProtocol: "anthropic-messages",
+    llmModels: ["claude-sonnet-4-6", "claude-opus-4-6"],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "deepseek",
+    displayName: "DeepSeek",
+    description: "高性价比代码与逻辑推理模型",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm"],
+    baseUrl: "https://api.deepseek.com",
+    llmProtocol: "openai-completions",
+    llmModels: ["deepseek-chat", "deepseek-reasoner"],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "openrouter",
+    displayName: "OpenRouter",
+    description: "统一聚合路由，支持多家对话与生图模型",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["llm", "image"],
+    baseUrl: "https://openrouter.ai/api/v1",
+    llmProtocol: "openai-completions",
+    imageProtocol: "openrouter-chat-image",
+    llmModels: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro"],
+    imageModels: ["google/gemini-2.5-flash-image-preview", "openai/gpt-5-image-mini"],
+    speechModels: [],
+  },
+  {
+    id: "codex-cli",
+    displayName: "Codex CLI",
+    description: "复用本机已登录的 Codex CLI，免 API Key",
+    kind: "local-cli",
+    requiresSecret: false,
+    capabilities: ["llm", "image"],
+    imageProtocol: "codex-cli",
+    llmModels: [],
+    imageModels: ["codex-image"],
+    speechModels: [],
+  },
+  {
+    id: "claude-code",
+    displayName: "Claude Code CLI",
+    description: "复用本机已登录的 Claude Code CLI，免 API Key",
+    kind: "local-cli",
+    requiresSecret: false,
+    capabilities: ["llm"],
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "pressmake-procedural",
+    displayName: "内置程序化音频",
+    description: "离线零依赖实时合成游戏音效（SFX）与背景音乐（BGM）",
+    kind: "local-builtin",
+    requiresSecret: false,
+    capabilities: ["sfx", "music"],
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+  },
+];
+
+export function buildFallbackMediaCapabilities(
+  settings: AiSettings,
+  configuredProviders: readonly string[],
+  codexStatus?: CodexDiscoveryStatus | null,
+  claudeStatus?: ClaudeCodeDiscoveryStatus | null,
+): MediaCapabilitiesStatus {
+  const configuredSet = new Set(configuredProviders);
+  const providers: ProviderCatalogEntry[] = [];
+  const availableImage: CapabilityModelOption[] = [];
+  const availableSpeech: CapabilityModelOption[] = [];
+  const availableSfx: CapabilityModelOption[] = [];
+  const availableMusic: CapabilityModelOption[] = [];
+
+  for (const def of FALLBACK_BUILTIN_PROVIDERS) {
+    const override = settings.providers?.[def.id];
+    const hasSecret = configuredSet.has(def.id);
+    let connected = false;
+    let enabled = override?.enabled ?? true;
+    let statusHint: string | undefined;
+
+    if (def.kind === "byok-cloud") {
+      connected = hasSecret;
+      statusHint = hasSecret ? "已存 Key" : "未配置 Key";
+    } else if (def.id === "codex-cli") {
+      const cliReady = Boolean(codexStatus?.found && codexStatus.compatible && codexStatus.signedIn);
+      enabled = Boolean(settings.codex.enabled);
+      connected = enabled || cliReady;
+      statusHint = cliReady
+        ? `本机已就绪${codexStatus?.version ? ` (${codexStatus.version})` : ""}`
+        : enabled
+          ? "已启用"
+          : "本机 CLI 未就绪";
+    } else if (def.id === "claude-code") {
+      const cliReady = Boolean(claudeStatus?.found && claudeStatus.compatible && claudeStatus.signedIn);
+      enabled = Boolean(settings.claudeCode?.enabled);
+      connected = enabled || cliReady;
+      statusHint = cliReady
+        ? `本机已就绪${claudeStatus?.version ? ` (${claudeStatus.version})` : ""}`
+        : enabled
+          ? "已启用"
+          : "本机 CLI 未就绪";
+    } else if (def.kind === "local-builtin") {
+      connected = true;
+      enabled = override?.enabled ?? true;
+      statusHint = "内置离线可用";
+    }
+
+    const imageModels =
+      override?.imageModels && override.imageModels.length > 0 ? override.imageModels : def.imageModels;
+    const speechModels =
+      override?.speechModels && override.speechModels.length > 0 ? override.speechModels : def.speechModels;
+    const baseUrl = override?.baseUrl?.trim() || def.baseUrl;
+    const defaultSpeechVoice = override?.defaultSpeechVoice?.trim() || def.defaultSpeechVoice;
+
+    providers.push({
+      id: def.id,
+      displayName: def.displayName,
+      description: def.description,
+      kind: def.kind,
+      builtIn: true,
+      connected,
+      enabled,
+      hasSecret,
+      requiresSecret: def.requiresSecret,
+      capabilities: [...def.capabilities],
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(def.llmProtocol ? { llmProtocol: def.llmProtocol } : {}),
+      ...(def.imageProtocol ? { imageProtocol: def.imageProtocol } : {}),
+      ...(def.speechProtocol ? { speechProtocol: def.speechProtocol } : {}),
+      llmModels: [...def.llmModels],
+      imageModels: [...imageModels],
+      speechModels: [...speechModels],
+      ...(defaultSpeechVoice ? { defaultSpeechVoice } : {}),
+      ...(statusHint ? { statusHint } : {}),
+    });
+
+    const codexImageAllowed = def.id !== "codex-cli" || Boolean(settings.codex.imageGenerationEnabled);
+    if (connected && enabled && def.imageProtocol && codexImageAllowed) {
+      for (const modelId of imageModels) {
+        availableImage.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId === "codex-image" ? "Codex 原生生图" : modelId,
+          capability: "image",
+          protocol: def.imageProtocol,
+        });
+      }
+    }
+    if (connected && enabled && def.speechProtocol) {
+      const voices =
+        def.speechProtocol === "gemini-tts"
+          ? [...GEMINI_TTS_VOICES]
+          : [...OPENAI_SPEECH_VOICES];
+      for (const modelId of speechModels) {
+        availableSpeech.push({
+          providerId: def.id,
+          providerName: def.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "speech",
+          protocol: def.speechProtocol,
+          voices,
+          supportsFreeformVoice: def.speechProtocol === "openai-speech",
+        });
+      }
+    }
+    if (def.id === "pressmake-procedural" && enabled) {
+      availableSfx.push({
+        providerId: def.id,
+        providerName: def.displayName,
+        modelId: "procedural-sfx",
+        displayName: "内置程序化音效",
+        capability: "sfx",
+        protocol: "procedural-audio",
+      });
+      availableMusic.push({
+        providerId: def.id,
+        providerName: def.displayName,
+        modelId: "procedural-bgm",
+        displayName: "内置程序化音乐",
+        capability: "music",
+        protocol: "procedural-audio",
+      });
+    }
+  }
+
+  for (const custom of settings.customProviders ?? []) {
+    const hasSecret = configuredSet.has(custom.id);
+    const keylessLoopback = isLoopbackBaseUrl(custom.baseUrl);
+    const connected = hasSecret || keylessLoopback;
+    const enabled = custom.enabled !== false;
+    providers.push({
+      id: custom.id,
+      displayName: custom.displayName,
+      description: custom.description?.trim() || custom.baseUrl,
+      kind: "custom",
+      builtIn: false,
+      connected,
+      enabled,
+      hasSecret,
+      requiresSecret: !keylessLoopback,
+      capabilities: [...custom.capabilities],
+      baseUrl: custom.baseUrl,
+      llmProtocol: custom.llmProtocol,
+      ...(custom.imageProtocol ? { imageProtocol: custom.imageProtocol } : {}),
+      ...(custom.speechProtocol ? { speechProtocol: custom.speechProtocol } : {}),
+      llmModels: [...(custom.llmModels ?? [])],
+      imageModels: [...(custom.imageModels ?? [])],
+      speechModels: [...(custom.speechModels ?? [])],
+      ...(custom.defaultSpeechVoice ? { defaultSpeechVoice: custom.defaultSpeechVoice } : {}),
+      statusHint: hasSecret ? "已存 Key" : keylessLoopback ? "本机免 Key" : "未配置 Key",
+    });
+
+    if (connected && enabled && custom.capabilities.includes("image")) {
+      const proto = custom.imageProtocol ?? "openai-images";
+      const imgs =
+        custom.imageModels.length > 0
+          ? custom.imageModels
+          : getDefaultCustomImageModels(proto);
+      for (const modelId of imgs) {
+        availableImage.push({
+          providerId: custom.id,
+          providerName: custom.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "image",
+          protocol: proto,
+        });
+      }
+    }
+    if (connected && enabled && custom.capabilities.includes("speech")) {
+      const proto = custom.speechProtocol ?? "openai-speech";
+      const speeches =
+        custom.speechModels.length > 0
+          ? custom.speechModels
+          : getDefaultCustomSpeechModels(proto);
+      const voices = proto === "gemini-tts" ? [...GEMINI_TTS_VOICES] : [...OPENAI_SPEECH_VOICES];
+      for (const modelId of speeches) {
+        availableSpeech.push({
+          providerId: custom.id,
+          providerName: custom.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "speech",
+          protocol: proto,
+          voices,
+          supportsFreeformVoice: true,
+        });
+      }
+    }
+  }
+
+  const pickDefault = (
+    list: readonly CapabilityModelOption[],
+    configured: MediaModelRef | null | undefined,
+  ): CapabilityModelOption | null => {
+    if (configured) {
+      const found = list.find(
+        (m) => m.providerId === configured.providerId && m.modelId === configured.modelId,
+      );
+      if (found) return found;
+    }
+    return list[0] ?? null;
+  };
+
+  const defaults = settings.mediaDefaults ?? {};
+  const resolvedImage = pickDefault(availableImage, defaults.image);
+  const resolvedSpeech = pickDefault(availableSpeech, defaults.speech);
+  const resolvedSfx = pickDefault(availableSfx, defaults.sfx);
+  const resolvedMusic = pickDefault(availableMusic, defaults.music);
+
+  return {
+    providers,
+    availableModels: {
+      image: availableImage,
+      video: [],
+      model3d: [],
+      speech: availableSpeech,
+      sfx: availableSfx,
+      music: availableMusic,
+    },
+    resolvedDefaults: {
+      image: resolvedImage,
+      video: null,
+      model3d: null,
+      speech: resolvedSpeech,
+      sfx: resolvedSfx,
+      music: resolvedMusic,
+    },
+    configuredDefaults: defaults,
+    imageAvailable: availableImage.length > 0,
+    speechAvailable: availableSpeech.length > 0,
+    sfxAvailable: availableSfx.length > 0,
+    musicAvailable: availableMusic.length > 0,
+    videoAvailable: false,
+    model3dAvailable: false,
+  };
+}
+
+export const DEFAULT_AI_SETTINGS: AiSettings = {
+  activeEngine: "pi-byok",
+  byok: {
+    presetId: "openai",
+    providerId: "openai",
+    modelId: "gpt-4.1",
+    providerProfiles: {},
+  },
+  codex: {
+    enabled: false,
+    imageGenerationEnabled: true,
+    webSearchMode: "cached",
+    projectPermissions: {},
+  },
+  claudeCode: {
+    ...DEFAULT_CLAUDE_CODE_SETTINGS,
+  },
+  providers: {},
+  customProviders: [],
+  mediaDefaults: {},
+};

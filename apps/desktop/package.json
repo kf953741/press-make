@@ -7,10 +7,11 @@
   "main": "./dist/main/index.js",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-preload.mjs",
+    "dev:ui": "pnpm -r --filter @pressmake/desktop... --filter @pressmake/cli --filter \"!@pressmake/workbench\" --if-present build && node scripts/dev-ui.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "stage": "node scripts/stage-app.mjs",
-    "pack:dir": "pnpm build && node scripts/run-builder.mjs --dir",
-    "pack:dist": "pnpm build && node scripts/run-builder.mjs",
+    "pack:dir": "pnpm --filter @pressmake/workbench build && pnpm build && node scripts/run-builder.mjs --dir",
+    "pack:dist": "pnpm --filter @pressmake/workbench build && pnpm build && node scripts/run-builder.mjs",
     "smoke:dev": "node scripts/run-smoke.mjs --mode dev",
     "smoke:packaged": "node scripts/run-smoke.mjs --mode packaged",
     "start": "electron .",
