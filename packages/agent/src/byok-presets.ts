@@ -5,7 +5,7 @@ import {
   type Model,
 } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { ByokApiProtocol, ByokPresetId } from "@pressmake/protocol";
+import { isDeployCredentialId, type ByokApiProtocol, type ByokPresetId } from "@pressmake/protocol";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { redactSecrets } from "./redact.js";
 
@@ -223,6 +223,7 @@ export function resolveByokEndpointConfig(params: {
   allowBaseUrlOverride?: boolean;
 }): ResolvedByokEndpoint {
   const rawProviderId = params.providerId?.trim();
+  if (rawProviderId && isDeployCredentialId(rawProviderId)) throw new Error("Deployment credentials are reserved");
   const presetId: ByokPresetId =
     params.presetId ??
     (rawProviderId && !BUILTIN_BYOK_PRESET_IDS.has(rawProviderId) ? "custom-openai" : "openai");
@@ -256,6 +257,7 @@ export function resolveByokEndpointConfig(params: {
 export async function createConfiguredModelRuntime(
   params: CreateConfiguredRuntimeParams,
 ): Promise<{ runtime: ModelRuntime; model: Model<Api> }> {
+  if (isDeployCredentialId(params.providerId)) throw new Error("Deployment credentials are reserved");
   // Strictly isolate from user ambient ~/.pi/agent/models.json and ~/.pi/agent/auth.json
   // so local Pi config files can NEVER hijack official BYOK preset endpoints!
   const runtime = await ModelRuntime.create({

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire, isBuiltin } from "node:module";
 import { build } from "esbuild";
+import { runDesktopReleaseCheck } from "../dist/main/release-check.js";
 import { buildWindowsDriveHelper } from "../../../packages/core/scripts/build-win-drive-helper.mjs";
 import { buildWindowsGodotSandbox } from "../../../packages/engines/godot-4/scripts/build-win-godot-sandbox.mjs";
 
@@ -45,7 +46,7 @@ await mkdir(workerStageDir, { recursive: true });
 
 // 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
 //    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
-const [mainBuild, preloadBuild, workerBuild] = await Promise.all([
+const [mainBuild, preloadBuild, workerBuild, mcpBuild] = await Promise.all([
   build({
     entryPoints: [path.join(desktopDir, "src", "main", "index.ts")],
     outfile: path.join(stageDir, "dist", "main.mjs"),
@@ -72,6 +73,19 @@ const [mainBuild, preloadBuild, workerBuild] = await Promise.all([
   build({
     entryPoints: [path.join(desktopDir, "src", "worker", "studio-worker.ts")],
     outfile: path.join(workerStageDir, "studio-worker.mjs"),
+    bundle: true,
+    metafile: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    external: ["esbuild"],
+    banner: {
+      js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
+    },
+  }),
+  build({
+    entryPoints: [path.join(repoRoot, "cli", "src", "mcp-entry.ts")],
+    outfile: path.join(workerStageDir, "pressmake-mcp.mjs"),
     bundle: true,
     metafile: true,
     platform: "node",
@@ -122,6 +136,7 @@ assertAllowedMetafileBundle(
 );
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
 assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"]));
+assertAllowedMetafileBundle("pressmake-mcp.mjs", mcpBuild, new Set(["esbuild"]));
 
 if (targetPlatform === "win32") {
   const helper = buildWindowsDriveHelper(targetArch);
@@ -224,6 +239,26 @@ await cp(threeRealDir, path.join(extraRuntimeDir, "engine-libs", "three"), {
   recursive: true,
   dereference: true,
 });
+const gameSdkDir = path.join(repoRoot, "packages", "game-sdk");
+const gameSdkDistDir = path.join(gameSdkDir, "dist");
+const gameSdkEntry = path.join(gameSdkDistDir, "index.js");
+if (!existsSync(gameSdkEntry)) {
+  throw new Error(
+    `Missing built @pressmake/game-sdk dist/index.js at ${gameSdkEntry}; run pnpm --filter @pressmake/game-sdk build first`,
+  );
+}
+const gameSdkStageDir = path.join(extraRuntimeDir, "engine-libs", "@pressmake", "game-sdk");
+await mkdir(gameSdkStageDir, { recursive: true });
+await cp(path.join(gameSdkDir, "package.json"), path.join(gameSdkStageDir, "package.json"), {
+  dereference: true,
+});
+await cp(path.join(gameSdkDir, "AGENT_GUIDE.md"), path.join(gameSdkStageDir, "AGENT_GUIDE.md"), {
+  dereference: true,
+});
+await cp(gameSdkDistDir, path.join(gameSdkStageDir, "dist"), {
+  recursive: true,
+  dereference: true,
+});
 
 // 4. Write clean self-contained package.json + copy electron-builder.yml into `build-stage/`
 //    so `electron-builder` runs with `cwd: build-stage` and NEVER pulls workspace dev deps / playwright-core!
@@ -267,6 +302,17 @@ await cp(
   path.join(desktopDir, "scripts", "notarize-mac.mjs"),
   path.join(stageDir, "scripts", "notarize-mac.mjs"),
 );
+
+const releaseCheck = await runDesktopReleaseCheck({
+  appVersion: stagedPkg.version,
+  desktopDir,
+  stageDir,
+  platform: targetPlatform,
+});
+if (!releaseCheck.ok) {
+  throw new Error(`Desktop release check failed:\n${releaseCheck.errors.join("\n")}`);
+}
+for (const warning of releaseCheck.warnings) console.warn(warning);
 
 console.log(
   `Staged self-contained Press Make Desktop app in ${stageDir} (target=${targetPlatform}/${targetArch}, esbuild=${subPkgName})`,

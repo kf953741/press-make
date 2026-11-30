@@ -70,6 +70,23 @@ const api = {
   exportSingleFileHtml: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.exportSingleFileHtml, req),
   exportSourceZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportSourceZip, req),
+  listExportTargetProfiles: () => ipcRenderer.invoke(IPC_CHANNELS.listExportTargetProfiles),
+  exportTargetPackage: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.exportTargetPackage, req),
+  publishProjectToCloud: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.publishProjectToCloud, req),
+  checkGodotDesktopTemplates: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.checkGodotDesktopTemplates, req),
+  exportGodotDesktop: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.exportGodotDesktop, req),
+  getGameServicesConfig: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getGameServicesConfig, req),
+  setGameServicesOptIn: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.setGameServicesOptIn, req),
+  listInstalledPlugins: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listInstalledPlugins, req),
+  checkForAppUpdates: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.checkForAppUpdates, req),
   saveProjectCover: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveProjectCover, req),
   saveStageClip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveStageClip, req),
   exportDiagnosticsZip: (req: unknown) =>
@@ -113,6 +130,9 @@ const api = {
   openExternalUrl: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openExternalUrl, req),
   notifyTurnFinished: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.notifyTurnFinished, req),
   listConfiguredProviders: () => ipcRenderer.invoke(IPC_CHANNELS.listConfiguredProviders),
+  listDeploySecrets: () => ipcRenderer.invoke(IPC_CHANNELS.listDeploySecrets),
+  setDeploySecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setDeploySecret, req),
+  deleteDeploySecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteDeploySecret, req),
   setProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setProviderSecret, req),
   deleteProviderSecret: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProviderSecret, req),
   getAiSettings: () => ipcRenderer.invoke(IPC_CHANNELS.getAiSettings),

@@ -55,6 +55,13 @@ export function resolveDesktopRuntimePaths(opts?: {
     // Studio UtilityProcess worker lives in unpacked `pressmake-runtime/worker/` alongside its
     // platform `esbuild` binary so child_process.spawn never sees an `app.asar` path on macOS/Windows!
     const workerEntryPath = path.join(runtimeRoot, "worker", "studio-worker.mjs");
+    const packagedMcpPath = path.join(runtimeRoot, "worker", "pressmake-mcp.mjs");
+    let hasPackagedMcp = false;
+    try {
+      hasPackagedMcp = statSync(packagedMcpPath, { throwIfNoEntry: false })?.isFile() ?? false;
+    } catch {
+      // Packaged builds still boot cleanly even when the optional standalone MCP bundle is absent.
+    }
     return {
       isPackaged: true,
       appRootDir,
@@ -65,6 +72,7 @@ export function resolveDesktopRuntimePaths(opts?: {
         driveHelperPath: path.join(runtimeRoot, "bin", "pressmake-drive-type.exe"),
       } : {}),
       studioSkillsDir: path.join(runtimeRoot, "studio-skills"),
+      ...(hasPackagedMcp ? { mcpCliPath: packagedMcpPath } : {}),
       engineOptions: {
         templatesDir: path.join(runtimeRoot, "templates"),
         skillsDir: path.join(runtimeRoot, "skills"),

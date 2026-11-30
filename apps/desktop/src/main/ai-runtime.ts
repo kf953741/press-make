@@ -47,6 +47,7 @@ import {
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
 import {
   AiSettingsSchema,
+  isDeployCredentialId,
   CodexProjectPermissionsSchema,
   DEFAULT_CLAUDE_CODE_SETTINGS,
   DEFAULT_MEDIA_GENERATION_SETTINGS,
@@ -405,12 +406,22 @@ export class DesktopAiRuntime {
     }
   }
 
+  private async getAiSecret(providerId: string): Promise<string | null> {
+    if (isDeployCredentialId(providerId)) throw new Error("Deployment credentials are reserved");
+    return this.secretStore.getSecret(providerId);
+  }
+
+  private async listAiCredentialIds(): Promise<string[]> {
+    return (await this.secretStore.listConfiguredProviders()).filter((id) => !isDeployCredentialId(id));
+  }
+
   private findCustomProvider(
     settings: AiSettings,
     providerId?: string,
   ): CustomProviderConfig | undefined {
     const trimmed = providerId?.trim();
     if (!trimmed) return undefined;
+    if (isDeployCredentialId(trimmed)) throw new Error("Deployment credentials are reserved");
     return settings.customProviders?.find((p) => p.id === trimmed);
   }
 
@@ -552,7 +563,7 @@ export class DesktopAiRuntime {
     const settings = await this.getSettings();
     const effective = this.resolveLlmEndpoint(settings, overrides);
 
-    const apiKey = (await this.secretStore.getSecret(effective.providerId)) ?? "";
+    const apiKey = (await this.getAiSecret(effective.providerId)) ?? "";
     const cacheKey = `${effective.providerId}:${effective.presetId}:${effective.baseUrl ?? ""}:${effective.apiProtocol}:${apiKey ? "key" : "nokey"}`;
     const cached = this.byokModelsCache.get(cacheKey);
     if (!overrides?.forceRefresh && cached && Date.now() < cached.expiresAt) {
@@ -867,9 +878,9 @@ export class DesktopAiRuntime {
     const out: string[] = [];
     if (extra) out.push(extra);
     try {
-      const providers = await this.secretStore.listConfiguredProviders();
+      const providers = await this.listAiCredentialIds();
       for (const p of providers) {
-        const s = await this.secretStore.getSecret(p).catch(() => null);
+        const s = await this.getAiSecret(p).catch(() => null);
         if (s) out.push(s);
       }
     } catch {
@@ -899,7 +910,7 @@ export class DesktopAiRuntime {
     const settings = await this.getSettings();
     const effective = this.resolveLlmEndpoint(settings, overrides);
 
-    const apiKey = (await this.secretStore.getSecret(effective.providerId))?.trim() || "";
+    const apiKey = (await this.getAiSecret(effective.providerId))?.trim() || "";
     const keylessAllowed = Boolean(effective.baseUrl && isLoopbackBaseUrl(effective.baseUrl));
     if (!apiKey && !keylessAllowed) {
       return {
@@ -960,7 +971,7 @@ export class DesktopAiRuntime {
       if (isDisabledCustom || isDisabledBuiltin) {
         throw new Error("服务商已停用，请在「设置 → 服务商」中启用后再使用。");
       }
-      byokApiKey = (await this.secretStore.getSecret(byokEffective.providerId))?.trim() || "";
+      byokApiKey = (await this.getAiSecret(byokEffective.providerId))?.trim() || "";
       const keylessAllowed = Boolean(byokEffective.baseUrl && isLoopbackBaseUrl(byokEffective.baseUrl));
       if (!byokApiKey && !keylessAllowed) {
         throw new Error(
@@ -997,7 +1008,7 @@ export class DesktopAiRuntime {
     };
 
     try {
-      const configuredProviders = await this.secretStore.listConfiguredProviders();
+      const configuredProviders = await this.listAiCredentialIds();
       const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
 
       const hostToolCallbacks: UnifiedHostToolCallbacks = {
@@ -1257,7 +1268,7 @@ export class DesktopAiRuntime {
 
   async getMediaCapabilities(): Promise<MediaCapabilitiesStatus> {
     const settings = await this.getSettings();
-    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    const configuredProviders = await this.listAiCredentialIds();
     return resolveMediaCapabilitiesStatus({ settings, configuredProviders });
   }
 
@@ -1409,7 +1420,7 @@ export class DesktopAiRuntime {
     params: MainImageGenRequest,
     signal: AbortSignal,
   ): Promise<MainImageGenResult> {
-    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    const configuredProviders = await this.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
     const { provider, modelId } = this.resolveTargetImageProvider(
       settings,
@@ -1418,7 +1429,7 @@ export class DesktopAiRuntime {
       params.modelId,
     );
     const protocol = provider.imageProtocol!;
-    const apiKey = (await this.secretStore.getSecret(provider.id))?.trim() || "";
+    const apiKey = (await this.getAiSecret(provider.id))?.trim() || "";
     const keylessAllowed =
       !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
     if (!apiKey && !keylessAllowed) {
@@ -1474,7 +1485,7 @@ export class DesktopAiRuntime {
     params: MainTtsGenRequest,
     signal: AbortSignal,
   ): Promise<MainTtsGenResult> {
-    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    const configuredProviders = await this.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
     const { provider, modelId } = this.resolveTargetSpeechProvider(
       caps,
@@ -1482,7 +1493,7 @@ export class DesktopAiRuntime {
       params.model,
     );
     const protocol = provider.speechProtocol!;
-    const apiKey = (await this.secretStore.getSecret(provider.id))?.trim() || "";
+    const apiKey = (await this.getAiSecret(provider.id))?.trim() || "";
     const keylessAllowed =
       !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
     if (!apiKey && !keylessAllowed) {
@@ -1641,7 +1652,7 @@ export class DesktopAiRuntime {
     const { projectId, ...rawRequest } = params;
     const operationId = MediaOperationIdSchema.parse(rawRequest.idempotencyKey);
     const request = kind === "sfx" ? SfxGenerationRequestSchema.parse(rawRequest) : MusicGenerationRequestSchema.parse(rawRequest);
-    const configuredProviders = await this.secretStore.listConfiguredProviders();
+    const configuredProviders = await this.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
     const { provider, modelId } = kind === "sfx"
       ? this.resolveTargetSfxProvider(caps, request.providerId, request.model)
@@ -1649,7 +1660,7 @@ export class DesktopAiRuntime {
     const sfxProtocol = provider.sfxProtocol;
     const musicProtocol = provider.musicProtocol;
     const protocol = kind === "sfx" ? sfxProtocol : musicProtocol;
-    const apiKey = (await this.secretStore.getSecret(provider.id))?.trim() || "";
+    const apiKey = (await this.getAiSecret(provider.id))?.trim() || "";
     const allSecrets = await this.collectAllStoredSecrets(apiKey);
     const safeText = (text: string) => redactMediaProviderText(text, allSecrets);
     const journal = this.getOrOpenMediaJobJournal();
@@ -1721,7 +1732,7 @@ export class DesktopAiRuntime {
 
   private async model3dProviderConfig(provider: ProviderCatalogEntry, model: string): Promise<Model3dProviderConfig | undefined> {
     if (!provider.model3dProtocol) return undefined;
-    const apiKey = (await this.secretStore.getSecret(provider.id))?.trim() || "";
+    const apiKey = (await this.getAiSecret(provider.id))?.trim() || "";
     if (!apiKey && provider.requiresSecret && !isLoopbackBaseUrl(provider.baseUrl)) return undefined;
     return {
       protocol: provider.model3dProtocol,
@@ -1748,7 +1759,7 @@ export class DesktopAiRuntime {
     signal: AbortSignal,
   ): Promise<Model3dGenerationOutcome> {
     return this.withSafeMediaDiagnostics(async (secrets) => {
-      const configuredProviders = await this.secretStore.listConfiguredProviders();
+      const configuredProviders = await this.listAiCredentialIds();
       const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
       const { provider, modelId } = this.resolveTargetModel3dProvider(caps, params.providerId, params.modelId);
       const config = await this.model3dProviderConfig(provider, modelId);
@@ -1800,7 +1811,7 @@ export class DesktopAiRuntime {
       let config: Model3dProviderConfig | undefined;
       if (!job.localPath && job.providerJobId) {
         const settings = await this.getSettings();
-        const configuredProviders = await this.secretStore.listConfiguredProviders();
+        const configuredProviders = await this.listAiCredentialIds();
         const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
         const provider = caps.providers.find((item) => item.id === job.providerAccountId && item.enabled);
         if (provider) config = await this.model3dProviderConfig(provider, job.model);

@@ -95,13 +95,13 @@
         <section class="chat-pane">
           <div class="pane-header">
             <span class="pane-header-left">
-              <span>创作流</span>
+              <span data-i18n="stream.title">创作流</span>
             </span>
             <div class="pane-header-actions">
-              <button class="quiet-btn pane-header-btn" id="btn-chat-compact" type="button" title="整理并压缩早期对话记忆，让 AI 更聚焦且省额度" disabled>
+              <button class="quiet-btn pane-header-btn" id="btn-chat-compact" type="button" title="整理并压缩早期对话记忆，让 AI 更聚焦且省额度" data-i18n="stream.compact" disabled>
                 整理记忆
               </button>
-              <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本和成果会完整保留）" disabled>
+              <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本和成果会完整保留）" data-i18n="stream.newChat" disabled>
                 新对话
               </button>
             </div>
@@ -110,9 +110,9 @@
           <div class="turn-progress-banner" id="turn-progress-banner">
             <div class="turn-progress-text">
               <span class="status-dot pulse"></span>
-              <span id="turn-progress-label">正在准备更新，当前版本仍可继续试玩…</span>
+              <span id="turn-progress-label" data-i18n="stream.turnRunning">正在准备更新，当前版本仍可继续试玩…</span>
             </div>
-            <button class="outline-btn" id="btn-cancel-turn" style="height:21px;padding:0 7px;font-size:10px;">
+            <button class="outline-btn" id="btn-cancel-turn" data-i18n="stream.cancel" style="height:21px;padding:0 7px;font-size:10px;">
               取消
             </button>
           </div>
@@ -156,9 +156,22 @@
               <div class="skill-mention-list" id="skill-mention-list"></div>
             </div>
 
+            <!-- Wave 4: Retry-After Countdown & Prompt Queue -->
+            <div class="composer-retry-banner hidden" id="composer-retry-banner" role="status" aria-live="polite">
+              <span class="composer-retry-text" id="composer-retry-text"></span>
+              <button class="outline-btn composer-retry-cancel-btn" id="btn-cancel-auto-retry" type="button" data-i18n="composer.retryCancel">取消自动重试</button>
+            </div>
+            <div class="composer-queue-bar hidden" id="composer-queue-bar" aria-label="待发送提示队列" data-i18n-aria-label="composer.queueAria">
+              <div class="composer-queue-head">
+                <span class="composer-queue-title" id="composer-queue-title">待发送队列 (0)</span>
+                <button class="text-link" id="btn-clear-prompt-queue" type="button" data-i18n="composer.queueClear">清空队列</button>
+              </div>
+              <div class="composer-queue-list" id="composer-queue-list"></div>
+            </div>
+
             <div class="composer" id="composer-box">
               <div class="composer-plan-banner hidden" id="composer-plan-banner" role="status">
-                <span>📋 规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏</span>
+                <span data-i18n="composer.planBanner">📋 规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏</span>
               </div>
               <div class="composer-selection-chip" id="composer-selection-chip">
                 <span id="composer-selection-label">已选对象</span>
@@ -170,6 +183,7 @@
                 class="composer-input"
                 rows="2"
                 placeholder="说说你想怎么改游戏，例如「让角色跑更快、加一个双段跳」…（支持贴图或点选右侧画面元素）"
+                data-i18n-placeholder="composer.placeholderExecute"
               ></textarea>
               <div class="composer-foot">
                 <div class="composer-foot-left">
@@ -215,8 +229,8 @@
                   </div>
                   <div class="composer-tools-group">
                     <div class="composer-mode-seg" id="composer-mode-seg" role="group" aria-label="创作模式">
-                      <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收">执行</button>
-                      <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动">规划</button>
+                      <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收" data-i18n="composer.modeExecute">执行</button>
+                      <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动" data-i18n="composer.modePlan">规划</button>
                     </div>
                     <button class="send-circle" id="btn-composer-send" title="发送">
                       <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1257,6 +1271,16 @@
               aria-label="MRAID 试玩广告 CTA 跳转链接"
             />
           </div>
+          <div class="export-w4-group">
+            <button class="export-menu-item" id="btn-open-export-factory" type="button">
+              <strong data-i18n="export.menuTitle">多渠道导出工坊（15 平台 &amp; Godot 桌面）…</strong>
+              <span data-i18n="export.menuDetail">9 大试玩广告网络 · 小游戏 · 双击启动包 · Godot 原生桌面</span>
+            </button>
+            <button class="export-menu-item" id="btn-open-cloud-publish" type="button">
+              <strong data-i18n="cloud.menuTitle">一键云端发布（Cloudflare / S3-R2 / GitHub）…</strong>
+              <span data-i18n="cloud.menuDetail">直传静态托管或打包 BYO ZIP，并自动验证线上可玩状态</span>
+            </button>
+          </div>
         </details>
       </div>
 
@@ -1459,6 +1483,13 @@
                     <span class="settings-nav-badge" id="nav-badge-diagnostics">v0.1.0</span>
                   </div>
                   <span class="settings-nav-sub">运行信息 · 脱敏诊断包</span>
+                </button>
+                <button class="modal-tab settings-nav-item" id="ai-tab-studio" data-settings-tab="studio" type="button">
+                  <div class="settings-nav-top">
+                    <span class="settings-nav-title" data-i18n="studio.nav">工坊设置 / 扩展</span>
+                    <span class="settings-nav-badge" id="nav-badge-studio">zh-CN</span>
+                  </div>
+                  <span class="settings-nav-sub" data-i18n="studio.navDetail">语言 · 联机服务 · 插件 · 更新</span>
                 </button>
               </div>
             </aside>
@@ -2017,6 +2048,73 @@
                   </div>
                 </section>
               </div>
+
+              <!-- Panel 6: Studio Productization (i18n, Game Services Opt-In, Plugins, Updates) -->
+              <div class="modal-panel" id="ai-panel-studio">
+                <div class="settings-pane-head">
+                  <h4 data-i18n="studio.panelTitle">工坊设置与扩展</h4>
+                  <p data-i18n="studio.panelDetail">管理界面语言、按项目开启的本地联机与云存档测试服务、声明式插件扩展以及应用版本更新检查。</p>
+                </div>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title" data-i18n="settings.language">界面语言</span>
+                    <span class="secret-badge" id="studio-locale-badge">zh-CN</span>
+                  </div>
+                  <label class="field-label">
+                    <span data-i18n="studio.localeHint">选择工作台显示语言（默认简体中文，即时切换并记忆到本地偏好）</span>
+                    <select id="sel-studio-locale" class="text-field">
+                      <option value="zh-CN" data-i18n="settings.languageZh">简体中文 (zh-CN)</option>
+                      <option value="en-US" data-i18n="settings.languageEn">English (en-US)</option>
+                    </select>
+                  </label>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title" data-i18n="studio.gameTitle">联机与云存档本地服务（默认关闭）</span>
+                    <span class="secret-badge" id="game-services-status-badge" data-i18n="studio.gameOff">默认关闭</span>
+                  </div>
+                  <p class="agent-muted" data-i18n="studio.gameHelp">
+                    开启后仅为当前项目开放本机回环（127.0.0.1）联机房间与云存档测试代理，不访问任何公网服务；切换或关闭项目后自动撤销授权。
+                  </p>
+                  <label class="toggle-row studio-optin-row">
+                    <input type="checkbox" id="chk-game-services-optin" />
+                    <span data-i18n="studio.gameToggle">为当前项目启用本地联机与云存档服务</span>
+                  </label>
+                  <div class="studio-service-detail" id="game-services-detail"></div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title" data-i18n="settings.plugins">插件扩展</span>
+                    <span class="secret-badge" id="plugins-count-badge">0 个已加载</span>
+                  </div>
+                  <p class="agent-muted" data-i18n="studio.pluginsHelp">
+                    扫描项目 .pressmake/plugins 与用户插件目录，展示声明式插件的权限与校验结果。
+                  </p>
+                  <div class="test-conn-row">
+                    <button class="outline-btn" id="btn-refresh-plugins" type="button" data-i18n="studio.pluginsRefresh">刷新插件列表</button>
+                    <span class="agent-muted" id="plugins-status-hint"></span>
+                  </div>
+                  <div class="plugins-installed-list" id="plugins-installed-list"></div>
+                </section>
+
+                <section class="settings-section-card">
+                  <div class="settings-section-head">
+                    <span class="settings-section-title" data-i18n="settings.updates">版本更新</span>
+                    <span class="secret-badge" id="app-update-version-badge">v0.1.0</span>
+                  </div>
+                  <p class="agent-muted" data-i18n="studio.updateHelp">
+                    仅在手动触发或允许检查时以只读方式查询官方发布版本元数据，不自动下载或静默覆盖可执行文件。
+                  </p>
+                  <div class="test-conn-row">
+                    <button class="primary-btn" id="btn-check-app-updates" type="button" data-i18n="studio.updateCheck">检查新版本</button>
+                    <span class="agent-muted" id="app-update-status"></span>
+                  </div>
+                  <div class="app-update-result hidden" id="app-update-result"></div>
+                </section>
+              </div>
             </div>
           </div>
 
@@ -2165,6 +2263,265 @@
             <div style="display:flex;gap:8px;">
               <button class="outline-btn" id="btn-clip-export-trimmed" type="button" disabled>导出裁剪片段</button>
               <button class="primary-btn" id="btn-clip-export-trailer" type="button" disabled>合成宣传预告片</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Wave 4: Multi-Target Export Factory & Godot Desktop Modal -->
+      <div class="modal-backdrop" id="export-factory-modal" aria-hidden="true">
+        <div class="modal-card modal-card-wide export-factory-card" role="dialog" aria-modal="true" aria-labelledby="export-factory-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="export-factory-title" data-i18n="export.title">多渠道导出工坊（15 平台 &amp; Godot 桌面）</h3>
+              <p class="modal-sub" id="export-factory-target-meta" data-i18n="export.intro">选择投放渠道或小游戏平台，自动执行体积与合规检查并输出可交付包</p>
+            </div>
+            <button class="icon-btn" id="btn-close-export-factory" type="button" title="关闭" data-i18n-title="export.close">×</button>
+          </div>
+          <div class="modal-body export-factory-body">
+            <section class="settings-section-card">
+              <div class="settings-section-head">
+                <span class="settings-section-title" data-i18n="export.packaging">网页 / 试玩广告 / 小游戏多渠道打包</span>
+                <span class="secret-badge" id="export-factory-format-badge">HTML / ZIP</span>
+              </div>
+              <label class="field-label">
+                <span data-i18n="export.target">目标导出渠道（15 套内置规范）</span>
+                <select id="sel-export-factory-target" class="text-field">
+                  <optgroup label="试玩广告网络 (Ad Networks)" data-i18n-label="export.adGroup">
+                    <option value="mraid" data-i18n="export.option.mraid">MRAID 3.0 试玩广告 (.html · ≤5 MB)</option>
+                    <option value="applovin" data-i18n="export.option.applovin">AppLovin 试玩广告 (.html · ≤5 MB)</option>
+                    <option value="unity-ads" data-i18n="export.option.unity">Unity Ads 试玩广告 (.html · ≤5 MB)</option>
+                    <option value="google-ads">Google App Campaigns ExitApi (.zip · ≤5 MB)</option>
+                    <option value="meta">Meta Playable Ad (.html · ≤2 MB)</option>
+                    <option value="tiktok-pangle" data-i18n="export.option.pangle">TikTok / Pangle 试玩广告 (.zip · ≤5 MB)</option>
+                    <option value="mintegral" data-i18n="export.option.mintegral">Mintegral 试玩广告 (.html · ≤5 MB)</option>
+                    <option value="moloco" data-i18n="export.option.moloco">Moloco 严格无 XHR 试玩广告 (.html · ≤5 MB)</option>
+                    <option value="liftoff" data-i18n="export.option.liftoff">Liftoff / Vungle 试玩广告 (.html · ≤5 MB)</option>
+                  </optgroup>
+                  <optgroup label="小游戏、网页门户与桌面分发 (Mini-Games &amp; Web)" data-i18n-label="export.webGroup">
+                    <option value="itch-zip" data-i18n="export.option.itch">itch.io / 独立站 HTML5 ZIP (.zip)</option>
+                    <option value="wechat-minigame" data-i18n="export.option.wechat">微信小游戏脚手架 (.zip · ≤20 MB)</option>
+                    <option value="douyin-minigame" data-i18n="export.option.douyin">抖音小游戏脚手架 (.zip · ≤20 MB)</option>
+                    <option value="telegram-miniapp" data-i18n="export.option.telegram">Telegram Mini App 脚手架 (.zip · ≤50 MB)</option>
+                    <option value="discord-activity" data-i18n="export.option.discord">Discord Activity 脚手架 (.zip · ≤50 MB)</option>
+                    <option value="desktop-launcher-zip" data-i18n="export.option.launcher">桌面双击离线启动包 (.zip · macOS/Win/Linux)</option>
+                  </optgroup>
+                </select>
+              </label>
+              <p class="agent-muted" id="export-factory-profile-meta"></p>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span data-i18n="export.orientation">画面方向（Orientation）</span>
+                  <select id="sel-export-factory-orientation" class="text-field">
+                    <option value="landscape" data-i18n="export.landscape">横屏 (landscape)</option>
+                    <option value="portrait" data-i18n="export.portrait">竖屏 (portrait)</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span data-i18n="export.appid">应用 ID（App ID，小游戏 / Discord / Telegram 可选）</span>
+                  <input id="inp-export-factory-appid" class="text-field" type="text" maxlength="128" placeholder="例如：wx1234567890abcdef 或 Discord App ID" data-i18n-placeholder="export.appidHint" />
+                </label>
+              </div>
+              <label class="field-label">
+                <span data-i18n="export.cta">商店跳转链接（CTA URL，试玩广告可选）</span>
+                <input id="inp-export-factory-cta" class="text-field" type="url" maxlength="512" placeholder="https://apps.apple.com/... 或 https://play.google.com/..." data-i18n-placeholder="export.ctaHint" />
+              </label>
+              <div class="test-conn-row">
+                <button class="primary-btn" id="btn-export-factory-run" type="button" data-i18n="export.run">打包导出</button>
+                <span class="agent-muted" id="export-factory-status"></span>
+              </div>
+              <div class="export-checks-box" id="export-factory-checks"></div>
+            </section>
+
+            <section class="settings-section-card" id="export-factory-godot-section">
+              <div class="settings-section-head">
+                <span class="settings-section-title" data-i18n="export.godotTitle">Godot 4 原生桌面导出</span>
+                <span class="secret-badge" id="godot-desktop-avail-badge" data-i18n="export.godotOnly">仅 Godot 4 项目</span>
+              </div>
+              <p class="agent-muted" id="godot-desktop-hint">
+                针对 Godot 4 项目导出 macOS、Windows Desktop 或 Linux 原生桌面分发包，导出前可一键检测本机对应平台模板状态。
+              </p>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span data-i18n="export.godotPlatform">目标桌面平台</span>
+                  <select id="sel-godot-desktop-platform" class="text-field">
+                    <option value="macOS">macOS (.app ZIP)</option>
+                    <option value="Windows Desktop">Windows Desktop (.exe ZIP)</option>
+                    <option value="Linux">Linux (x86_64/arm64 ZIP)</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span data-i18n="export.godotArchitecture">CPU 架构</span>
+                  <select id="sel-godot-desktop-arch" class="text-field">
+                    <option value="universal">universal (Apple Silicon + Intel)</option>
+                    <option value="arm64">arm64</option>
+                    <option value="x86_64">x86_64</option>
+                    <option value="x86_32">x86_32</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span data-i18n="export.godotAppName">应用显示名称（可选）</span>
+                  <input id="inp-godot-desktop-appname" class="text-field" type="text" maxlength="80" placeholder="默认使用当前项目名" data-i18n-placeholder="export.godotAppNameHint" />
+                </label>
+                <label class="field-label">
+                  <span data-i18n="export.godotBundle">Bundle Identifier（macOS 可选）</span>
+                  <input id="inp-godot-desktop-bundleid" class="text-field" type="text" maxlength="120" placeholder="com.pressmake.game" />
+                </label>
+              </div>
+              <div class="test-conn-row">
+                <button class="outline-btn" id="btn-check-godot-desktop-tpl" type="button" data-i18n="export.godotCheck">检查桌面模板状态</button>
+                <button class="primary-btn" id="btn-export-godot-desktop" type="button" data-i18n="export.godotExport">打包导出 Godot 桌面包</button>
+              </div>
+              <div class="export-checks-box" id="godot-desktop-tpl-status"></div>
+            </section>
+          </div>
+          <div class="modal-foot">
+            <span class="agent-muted" data-i18n="export.foot">所有导出均基于已验收的不可变构建快照，自动校验路径与合规项</span>
+            <button class="outline-btn" id="btn-export-factory-done" type="button" data-i18n="export.close">关闭</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Wave 4: One-Click Cloud Publish Modal -->
+      <div class="modal-backdrop" id="cloud-publish-modal" aria-hidden="true">
+        <div class="modal-card modal-card-wide cloud-publish-card" role="dialog" aria-modal="true" aria-labelledby="cloud-publish-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="cloud-publish-title" data-i18n="cloud.title">一键云端发布</h3>
+              <p class="modal-sub" id="cloud-publish-target-meta" data-i18n="cloud.intro">将当前已验收版本发布到 Cloudflare Pages、S3 / R2、GitHub Pages 或导出 BYO 托管包</p>
+            </div>
+            <button class="icon-btn" id="btn-close-cloud-publish" type="button" title="关闭" data-i18n-title="export.close">×</button>
+          </div>
+          <div class="modal-body cloud-publish-body">
+            <section class="settings-section-card">
+              <label class="field-label">
+                <span data-i18n="cloud.provider">发布目标服务商</span>
+                <select id="sel-cloud-provider" class="text-field">
+                  <option value="cloudflare-pages" data-i18n="cloud.cf">Cloudflare Pages（Direct Upload）</option>
+                  <option value="s3-r2" data-i18n="cloud.s3">Amazon S3 / Cloudflare R2（SigV4 静态托管）</option>
+                  <option value="github-pages" data-i18n="cloud.github">GitHub Pages（Git Data API）</option>
+                  <option value="byo-zip" data-i18n="cloud.byo">离线发布包 ZIP（BYO 自带托管）</option>
+                </select>
+              </label>
+
+              <div class="cloud-provider-fields" id="cloud-fields-cloudflare">
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span>Cloudflare Account ID</span>
+                    <input id="inp-cf-account-id" class="text-field" type="text" maxlength="64" placeholder="32 位 Account ID" data-i18n-placeholder="cloud.accountHint" />
+                  </label>
+                  <label class="field-label">
+                    <span>Pages Project Name</span>
+                    <input id="inp-cf-project-name" class="text-field" type="text" maxlength="64" placeholder="小写字母/数字/短横线，如 sunlit-cove" data-i18n-placeholder="cloud.projectNameHint" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span data-i18n="cloud.deployBranch">部署分支（可选）</span>
+                    <input id="inp-cf-branch" class="text-field" type="text" maxlength="128" placeholder="main" />
+                  </label>
+                  <label class="field-label">
+                    <span data-i18n="cloud.customUrl">自定义域名 URL（可选）</span>
+                    <input id="inp-cf-custom-url" class="text-field" type="url" maxlength="512" placeholder="https://play.example.com" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="cloud-provider-fields hidden" id="cloud-fields-s3">
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span data-i18n="cloud.bucket">Bucket 名称</span>
+                    <input id="inp-s3-bucket" class="text-field" type="text" maxlength="64" placeholder="my-games-bucket" />
+                  </label>
+                  <label class="field-label">
+                    <span data-i18n="cloud.region">Region（Cloudflare R2 填 auto）</span>
+                    <input id="inp-s3-region" class="text-field" type="text" maxlength="64" value="auto" placeholder="auto 或 us-east-1" data-i18n-placeholder="cloud.regionHint" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span>S3 / R2 HTTPS Endpoint</span>
+                    <input id="inp-s3-endpoint" class="text-field" type="url" maxlength="512" placeholder="https://<account>.r2.cloudflarestorage.com" />
+                  </label>
+                  <label class="field-label">
+                    <span data-i18n="cloud.prefix">对象目录前缀 Prefix（可选）</span>
+                    <input id="inp-s3-prefix" class="text-field" type="text" maxlength="160" placeholder="例如：games/sunlit-cove" data-i18n-placeholder="cloud.prefixHint" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span data-i18n="cloud.publicUrl">公开访问基址 Public Base URL</span>
+                    <input id="inp-s3-public-url" class="text-field" type="url" maxlength="512" placeholder="https://cdn.example.com" />
+                  </label>
+                  <label class="field-label">
+                    <span>Access Key ID</span>
+                    <input id="inp-s3-access-key-id" class="text-field" type="text" maxlength="128" placeholder="AKIA... 或 R2 Access Key ID" data-i18n-placeholder="cloud.accessKeyHint" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="cloud-provider-fields hidden" id="cloud-fields-github">
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span data-i18n="cloud.owner">GitHub Owner（用户名或组织）</span>
+                    <input id="inp-gh-owner" class="text-field" type="text" maxlength="64" placeholder="your-handle" />
+                  </label>
+                  <label class="field-label">
+                    <span data-i18n="cloud.repo">Repository 仓库名</span>
+                    <input id="inp-gh-repo" class="text-field" type="text" maxlength="100" placeholder="my-web-game" />
+                  </label>
+                </div>
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span data-i18n="cloud.branch">发布分支 Branch</span>
+                    <input id="inp-gh-branch" class="text-field" type="text" maxlength="128" value="gh-pages" placeholder="gh-pages" />
+                  </label>
+                  <label class="field-label">
+                    <span data-i18n="cloud.cname">自定义域名 CNAME（可选，仅域名）</span>
+                    <input id="inp-gh-cname" class="text-field" type="text" maxlength="160" placeholder="play.example.com" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="cloud-provider-fields hidden" id="cloud-fields-byo">
+                <label class="toggle-row">
+                  <input type="checkbox" id="chk-byo-launchers" checked />
+                  <span data-i18n="cloud.launchers">附带双击离线启动脚本（Launch-macOS / Windows / Linux）</span>
+                </label>
+                <label class="field-label">
+                  <span data-i18n="cloud.plannedUrl">计划托管 HTTPS 域名（可选，用于生成分享二维码）</span>
+                  <input id="inp-byo-planned-url" class="text-field" type="url" maxlength="512" placeholder="https://games.example.com/my-game/" />
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-section-card" id="cloud-secret-section">
+              <div class="settings-section-head">
+                <span class="settings-section-title" id="cloud-secret-label">API Token / 密钥（加密存入本机系统保险箱）</span>
+                <span class="secret-badge" id="cloud-secret-badge" data-i18n="cloud.notConfigured">未配置</span>
+              </div>
+              <div class="secret-row">
+                <input id="inp-cloud-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 Token / Secret Access Key 后点击保存" />
+                <button class="outline-btn" id="btn-cloud-save-secret" type="button" data-i18n="cloud.save">保存到保险箱</button>
+                <button class="outline-btn" id="btn-cloud-delete-secret" type="button" data-i18n="cloud.delete">清除</button>
+              </div>
+              <p class="agent-muted" id="cloud-secret-hint">密钥仅保存在 Electron SafeStorage 系统保险箱，绝不写入项目源码或导出产物。</p>
+            </section>
+
+            <label class="toggle-row" id="cloud-verify-live-row">
+              <input type="checkbox" id="chk-cloud-verify-live" checked />
+              <span data-i18n="cloud.verify">发布后验证线上入口页、关键资源及版本标记</span>
+            </label>
+
+            <div class="cloud-publish-result hidden" id="cloud-publish-result"></div>
+          </div>
+          <div class="modal-foot">
+            <span class="agent-muted" id="cloud-publish-status">准备就绪</span>
+            <div style="display:flex;gap:8px;">
+              <button class="outline-btn" id="btn-cloud-publish-cancel" type="button" data-i18n="export.close">关闭</button>
+              <button class="primary-btn" id="btn-cloud-publish-run" type="button" data-i18n="cloud.publishVerify">发布并验证线上可玩</button>
             </div>
           </div>
         </div>

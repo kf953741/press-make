@@ -33,6 +33,8 @@ export interface SealedArtifactServerOptions {
   frameAncestorsOrigin?: string;
   /** Per-mount random nonce served strictly on same-origin `/__pm_bridge_nonce` in `desktop-preview` mode only. */
   bridgeNonce?: string;
+  /** Trusted Main-owned, project-scoped endpoint. Only desktop entry documents use it. */
+  getGameServicesOrigin?: () => string | null;
   /** Optional deterministic preferred TCP port (falls back to ephemeral port 0 if unavailable). */
   preferredPort?: number;
   /** Optional unguessable session path token (`/s/<token>/...`) required on all requests (used for LAN preview). */
@@ -90,6 +92,16 @@ export async function startSealedArtifactServer(
       : BASE_CSP_NO_FRAME_ANCESTORS;
   const STRICT_OFFLINE_CSP = `${baseCsp}; frame-ancestors 'none'`;
   let entryDocumentCsp = STRICT_OFFLINE_CSP;
+  function getPreviewGameServices() {
+    if (mode !== "desktop-preview" || options?.bindHost === "0.0.0.0") return null;
+    const origin = options?.getGameServicesOrigin?.();
+    const parsed = origin ? URL.parse(origin) : null;
+    if (!parsed || parsed.origin !== origin || parsed.protocol !== "http:" ||
+        parsed.hostname !== "127.0.0.1" || !parsed.port) return null;
+    const wsOrigin = `ws://127.0.0.1:${parsed.port}`;
+    return { httpUrl: parsed.origin, wsUrl: `${wsOrigin}/ws`, wsOrigin };
+  }
+
   let bridgeMetaBody: Buffer | null = null;
   let safeDesktopParentOrigin: string | null = null;
   if (mode === "desktop-preview") {
@@ -393,15 +405,26 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
       }
 
       if (pathname === "/__pm_preview_guard.js" && mode === "desktop-preview") {
+        const services = getPreviewGameServices();
+        const guardBody = services
+          ? Buffer.concat([PREVIEW_RUNTIME_GUARD_JS, Buffer.from(
+            `
+Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object.freeze(${JSON.stringify({
+              httpUrl: services.httpUrl,
+              wsUrl: services.wsUrl,
+            })}), writable: false, configurable: false });
+`,
+          )])
+          : PREVIEW_RUNTIME_GUARD_JS;
         const headers: Record<string, string> = {
           ...profileHeaders,
           "content-type": "text/javascript; charset=utf-8",
-          "content-length": String(PREVIEW_RUNTIME_GUARD_JS.byteLength),
+          "content-length": String(guardBody.byteLength),
           "cache-control": "no-store",
           "content-security-policy": STRICT_OFFLINE_CSP,
         };
         res.writeHead(200, headers);
-        res.end(method === "HEAD" ? undefined : PREVIEW_RUNTIME_GUARD_JS);
+        res.end(method === "HEAD" ? undefined : guardBody);
         return;
       }
 
@@ -441,12 +464,16 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
       // In `desktop-preview` mode, ONLY the entry HTML document receives `frame-ancestors <workbenchOrigin>`;
       // every JS/CSS/asset/error response remains locked to `frame-ancestors 'none'`.
       const isEntryDocument = pathname === "/" || pathname === entryRoute;
+      const services = isEntryDocument ? getPreviewGameServices() : null;
+      const documentCsp = services
+        ? entryDocumentCsp.replace("connect-src 'self' data: blob:;", `connect-src 'self' data: blob: ${services.httpUrl} ${services.wsOrigin};`)
+        : entryDocumentCsp;
       const headers: Record<string, string> = {
         ...profileHeaders,
         "content-type": target.contentType,
         "content-length": String(target.bytes),
         "cache-control": "no-store",
-        "content-security-policy": isEntryDocument ? entryDocumentCsp : STRICT_OFFLINE_CSP,
+        "content-security-policy": isEntryDocument ? documentCsp : STRICT_OFFLINE_CSP,
         ...(mode === "desktop-preview" ? { "permissions-policy": PREVIEW_PERMISSIONS_POLICY } : {}),
       };
 

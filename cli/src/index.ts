@@ -5,6 +5,7 @@ import { runCliCommand } from "./workspace.js";
 
 export * from "./workspace.js";
 export * from "./mcp-server.js";
+export { parseMcpEntryArgs, runStandaloneMcpEntry } from "./mcp-entry.js";
 
 function isDirectEntrypoint(): boolean {
   if (!process.argv[1]) return false;

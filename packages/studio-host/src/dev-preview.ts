@@ -39,6 +39,7 @@ export interface BuildDraftPreviewParams {
   canPublish?: () => boolean;
   onPublish?: () => void;
   frameAncestorsOrigin: string;
+  getGameServicesOrigin?: () => string | null;
   seed?: number;
   sceneId?: string;
   preferredPort?: number;
@@ -347,6 +348,7 @@ export class DraftPreviewManager {
         const server = await startSealedArtifactServer(sealedDraftArtifact, {
           mode: "desktop-preview",
           frameAncestorsOrigin: params.frameAncestorsOrigin,
+          ...(params.getGameServicesOrigin ? { getGameServicesOrigin: params.getGameServicesOrigin } : {}),
           bridgeNonce,
           ...(params.preferredPort !== undefined ? { preferredPort: params.preferredPort } : {}),
           signal: buildController.signal,

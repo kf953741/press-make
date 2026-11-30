@@ -31,6 +31,7 @@ import {
 import { resolveDesktopRuntimePaths } from "../shared/runtime-paths.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 import { ElectronPlaytestRunner } from "./electron-playtest.js";
+import { GameServicesBroker } from "./game-services.js";
 import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { verifyM4Workbench } from "./m4-smoke.js";
@@ -143,23 +144,117 @@ const WORKBENCH_CSP = [
 let mainWindow: BrowserWindow | null = null;
 let workerBridge: StudioWorkerBridge | null = null;
 let ipcController: DesktopIpcController | null = null;
+let gameServicesBroker: GameServicesBroker | null = null;
+let gameServicesBrokerStartPromise: Promise<GameServicesBroker> | null = null;
+
+async function getOrStartGameServicesBroker(): Promise<GameServicesBroker> {
+  if (gameServicesBroker?.address) return gameServicesBroker;
+  if (!gameServicesBrokerStartPromise) {
+    gameServicesBrokerStartPromise = (async () => {
+      const storageDir = path.join(app.getPath("userData"), "game-services");
+      const broker = new GameServicesBroker({ storageDir });
+      try {
+        await broker.start();
+      } catch (err) {
+        await broker.stop().catch(() => {});
+        throw err;
+      }
+      gameServicesBroker = broker;
+      return broker;
+    })().catch((err) => {
+      gameServicesBrokerStartPromise = null;
+      throw err;
+    });
+  }
+  return gameServicesBrokerStartPromise;
+}
+
+async function stopGameServicesBroker(): Promise<void> {
+  const pending = gameServicesBrokerStartPromise;
+  gameServicesBrokerStartPromise = null;
+  let startedBroker: GameServicesBroker | null = null;
+  if (pending) {
+    startedBroker = await pending.catch(() => null);
+  }
+  const broker = gameServicesBroker ?? startedBroker;
+  gameServicesBroker = null;
+  if (broker) {
+    await broker.stop().catch(() => {});
+  }
+}
+
+function isAllowedGameServicesRequestUrl(
+  requestUrl: string,
+  allowedOrigin: string | null,
+): boolean {
+  if (!allowedOrigin) return false;
+  const allowed = URL.parse(allowedOrigin);
+  if (
+    !allowed ||
+    (allowed.protocol !== "http:" && allowed.protocol !== "ws:") ||
+    allowed.hostname !== "127.0.0.1" ||
+    !allowed.port ||
+    allowed.username !== "" ||
+    allowed.password !== ""
+  ) {
+    return false;
+  }
+  const candidate = URL.parse(requestUrl);
+  if (
+    !candidate ||
+    (candidate.protocol !== "http:" && candidate.protocol !== "ws:") ||
+    candidate.hostname !== "127.0.0.1" ||
+    candidate.port !== allowed.port ||
+    candidate.username !== "" ||
+    candidate.password !== ""
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function lockWorkbenchSession(
   workbench: Session,
   getActivePreviewOrigin: () => string | null,
   onBlocked?: (url: string) => void,
+  getGameServicesGrant?: DesktopIpcController["getPreviewGameServicesGrant"],
 ): void {
   workbench.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   workbench.setPermissionCheckHandler(() => false);
-  workbench.webRequest.onBeforeRequest(({ url }, callback) => {
+  const getScopedToken = (details: {
+    url: string;
+    initiatorOrigin?: string;
+    resourceType: string;
+    webContentsId?: number;
+  }): string | null => {
+    if (!mainWindow || mainWindow.isDestroyed() || details.webContentsId !== mainWindow.webContents.id) return null;
+    if (details.resourceType !== "xhr" && details.resourceType !== "webSocket") return null;
+    const grant = getGameServicesGrant?.(details.initiatorOrigin);
+    return grant && isAllowedGameServicesRequestUrl(details.url, grant.baseUrl) ? grant.token : null;
+  };
+  workbench.webRequest.onBeforeRequest((details, callback) => {
+    const { url } = details;
     let allowed = isTrustedWorkbenchUrl(url) ||
       url.startsWith("devtools://") || url.startsWith("data:") || url.startsWith("blob:");
     if (!allowed) {
       const previewOrigin = getActivePreviewOrigin();
       allowed = previewOrigin !== null && URL.parse(url)?.origin === previewOrigin;
     }
+    if (!allowed) allowed = getScopedToken(details) !== null;
     if (!allowed) onBlocked?.(url);
     callback({ cancel: !allowed });
+  });
+  workbench.webRequest.onBeforeSendHeaders((details, callback) => {
+    const token = getScopedToken(details);
+    if (!token || details.method === "OPTIONS") {
+      callback({});
+      return;
+    }
+    const requestHeaders = Object.fromEntries(
+      Object.entries(details.requestHeaders).filter(([name]) => name.toLowerCase() !== "authorization"),
+    );
+    requestHeaders.Authorization = `Bearer ${token}`;
+    callback({ requestHeaders });
   });
 }
 
@@ -318,6 +413,60 @@ async function checkRealServiceWorkerRegistration(artifact: BuiltArtifact): Prom
   } finally {
     if (win && !win.isDestroyed()) win.destroy();
     await server.close();
+  }
+}
+
+async function probeDesktopGameServices(
+  win: BrowserWindow,
+  preview: PreviewSessionInfo,
+  scope: { projectId: string; projectSessionId: string },
+): Promise<boolean> {
+  const request = JSON.stringify(scope);
+  const status = await win.webContents.executeJavaScript(`window.pressmakeDesktop.getGameServicesConfig(${request})`);
+  if (status.enabled || gameServicesBroker?.address || "token" in status) return false;
+  const probePage = `${preview.baseUrl}/?seed=${preview.seed}&scene=${encodeURIComponent(preview.sceneId)}&local-services-smoke=1`;
+  const set = (enabled: boolean) => win.webContents.executeJavaScript(
+    `window.pressmakeDesktop.setGameServicesOptIn({ ...${request}, enabled: ${enabled} })`,
+  );
+  let enabled: { httpUrl: string; wsUrl: string; enabled: boolean } | undefined;
+  try {
+    enabled = await set(true);
+    if (!enabled?.enabled || "token" in enabled) return false;
+    const csp = (await fetch(probePage)).headers.get("content-security-policy") ?? "";
+    if (!csp.includes(enabled.httpUrl) || !csp.includes(new URL(enabled.wsUrl).origin)) return false;
+    await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
+      const iframe = document.getElementById("stage-frame");
+      const timer = setTimeout(() => reject(new Error("Game Services preview load timeout")), 10000);
+      iframe.addEventListener("load", () => { clearTimeout(timer); resolve(true); }, { once: true });
+      iframe.src = ${JSON.stringify(probePage)};
+    })`);
+    const iframe = win.webContents.mainFrame.frames.find((f) => f.url === probePage);
+    if (!iframe) return false;
+    const result = await iframe.executeJavaScript(`(async () => {
+      const config = globalThis.__PRESSMAKE_GAME_SERVICES__;
+      if (!config || !Object.isFrozen(config) || "token" in config) return { configured: false };
+      const accepted = await fetch(config.httpUrl + "/v1/saves", { signal: AbortSignal.timeout(3000) })
+        .then((response) => response.ok, () => false);
+      const socket = await new Promise((resolve) => {
+        const ws = new WebSocket(config.wsUrl);
+        const timer = setTimeout(() => { ws.close(); resolve(false); }, 3000);
+        ws.onopen = () => { clearTimeout(timer); ws.close(); resolve(true); };
+        ws.onerror = () => { clearTimeout(timer); resolve(false); };
+      });
+      return { configured: true, accepted, socket };
+    })()`) as { configured: boolean; accepted?: boolean; socket?: boolean };
+    if (!result.configured || !result.accepted || !result.socket) {
+      throw new Error(`Game Services preview did not connect: ${JSON.stringify(result)}`);
+    }
+    await set(false);
+    const revoked = await iframe.executeJavaScript(`fetch(globalThis.__PRESSMAKE_GAME_SERVICES__.httpUrl + "/v1/saves", {
+      signal: AbortSignal.timeout(3000)
+    }).then(() => false, () => true)`);
+    const locked = (await fetch(probePage)).headers.get("content-security-policy") ?? "";
+    return Boolean(revoked && !locked.includes(enabled.httpUrl));
+  } finally {
+    if (enabled) await set(false).catch(() => {});
+    await win.webContents.executeJavaScript('document.getElementById("stage-frame").src = "about:blank"');
   }
 }
 
@@ -781,12 +930,15 @@ async function runPackagedSmokeVerification(params: {
     });
     const htmlCsp = htmlResp.headers.get("content-security-policy") ?? "";
     const jsCsp = jsResp.headers.get("content-security-policy") ?? "";
+    const gameServicesScoped = await probeDesktopGameServices(params.win, preview, {
+      projectId: createdSnap.project.projectId, projectSessionId: createdSnap.projectSessionId,
+    });
     record(
       "desktop_preview_csp",
       htmlCsp.includes(`frame-ancestors ${WORKBENCH_ORIGIN}`) &&
         jsCsp.includes("frame-ancestors 'none'") &&
-        swScriptResp.status === 403,
-      `htmlCsp=${htmlCsp.slice(0, 90)} | jsCsp=${jsCsp.slice(0, 90)} | swFetchStatus=${swScriptResp.status}`,
+        swScriptResp.status === 403 && gameServicesScoped,
+      `htmlCsp=${htmlCsp.slice(0, 90)} | jsCsp=${jsCsp.slice(0, 90)} | swFetchStatus=${swScriptResp.status} | gameServicesScoped=${gameServicesScoped}`,
     );
 
     await params.win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
@@ -2124,6 +2276,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     workbench,
     () => ipcController?.getActivePreviewOrigin() ?? null,
     IS_SMOKE_TEST ? (url) => { blockedWorkbenchRequests.add(url); } : undefined,
+    (origin) => ipcController?.getPreviewGameServicesGrant(origin) ?? null,
   );
   registerWorkbenchProtocol(workbench, paths.rendererDir);
 
@@ -2253,8 +2406,10 @@ async function bootstrapDesktopApp(): Promise<void> {
         if (response !== 1) return;
       }
       cleaningUpClose = true;
+      ipcController?.dispose();
       godotService.dispose();
       await worker.call("closeProject").catch(() => {});
+      await stopGameServicesBroker();
       if (!win.isDestroyed()) win.destroy();
     })();
   });
@@ -2269,6 +2424,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     isPackaged: paths.isPackaged,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
     ...(paths.mcpCliPath ? { mcpCliPath: paths.mcpCliPath } : {}),
+    getGameServicesBroker: getOrStartGameServicesBroker,
   });
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
@@ -2293,6 +2449,7 @@ async function bootstrapDesktopApp(): Promise<void> {
 
   if (IS_GPU_PROBE_SMOKE) {
     await runGpuPathProbeSmoke({ win, worker });
+    await stopGameServicesBroker();
     await worker.stop();
     app.exit(process.exitCode ? 1 : 0);
     return;
@@ -2312,6 +2469,7 @@ async function bootstrapDesktopApp(): Promise<void> {
       managedProjectsRoot,
       blockedWorkbenchRequests,
     });
+    await stopGameServicesBroker();
     await worker.stop();
     app.exit(process.exitCode ? 1 : 0);
   }
@@ -2328,6 +2486,7 @@ let quittingAppConfirmed = false;
 app.on("before-quit", (ev) => {
   if (quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
     ipcController?.dispose();
+    void stopGameServicesBroker();
     void workerBridge?.stop().catch(() => {});
     return;
   }
@@ -2347,6 +2506,7 @@ app.on("before-quit", (ev) => {
       quittingAppConfirmed = true;
       ipcController?.dispose();
       await workerBridge?.call("closeProject").catch(() => {});
+      await stopGameServicesBroker();
       await workerBridge?.stop().catch(() => {});
       app.quit();
     })();
@@ -2354,10 +2514,12 @@ app.on("before-quit", (ev) => {
   }
   quittingAppConfirmed = true;
   ipcController?.dispose();
+  void stopGameServicesBroker();
   void workerBridge?.stop().catch(() => {});
 });
 
 app.on("window-all-closed", () => {
+  void stopGameServicesBroker();
   if (process.platform !== "darwin") {
     app.quit();
   } else {

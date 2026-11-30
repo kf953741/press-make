@@ -25,6 +25,14 @@ import {
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
+import {
+  DEFAULT_WORKBENCH_LOCALE,
+  createWorkbenchI18n,
+  type I18nKey,
+  type I18nParams,
+  type WorkbenchLocale,
+  setLocalizedText,
+} from "./i18n.js";
 import { createProvidersPanel } from "./providers-panel.js";
 import { engineDisplayName, formatBytes, formatCompactTokens, isBlankUninitializedProject } from "./state.js";
 import type {
@@ -36,12 +44,12 @@ import type {
 } from "./types.js";
 import { buildMcpSetupSnippets } from "./workshop-helpers.js";
 
-export type SettingsModalTab = "agent" | "providers" | "godot-4" | "mcp" | "diagnostics";
+export type SettingsModalTab = "agent" | "providers" | "godot-4" | "mcp" | "diagnostics" | "studio";
 
 export type LegacySettingsModalTarget = SettingsModalTab | AiEngineMode;
 
 type SettingsModalContext = Pick<WorkbenchAppContext,
-  "assets" | "desktop" | "dom" | "projects" | "shell" | "stage" | "state"
+  "assets" | "desktop" | "dom" | "preview" | "projects" | "shell" | "stage" | "state" | "turns"
 >;
 
 export function createSettingsModal(context: SettingsModalContext) {
@@ -77,7 +85,370 @@ export function createSettingsModal(context: SettingsModalContext) {
     codexModelEdited: false,
     godotInstall: { state: "idle", receivedBytes: 0, totalBytes: 0 } as GodotTemplateInstallStatus,
     diagnosticsExportBusy: false,
+    gameServicesBusy: false,
+    pluginsBusy: false,
+    updateCheckBusy: false,
   };
+
+  const STUDIO_LOCALE_STORAGE_KEY = "pressmake.locale";
+  const i18n = createWorkbenchI18n({
+    storageKey: STUDIO_LOCALE_STORAGE_KEY,
+    useNavigatorFallback: false,
+  });
+
+  const studioText = (node: HTMLElement, key?: I18nKey, params?: I18nParams) => setLocalizedText(node, i18n.t, key, params);
+
+  function syncStudioLocaleUi(): void {
+    const loc = i18n.getLocale();
+    dom.selStudioLocale.value = loc;
+    dom.studioLocaleBadge.textContent = loc;
+    dom.navBadgeStudio.textContent = loc;
+  }
+
+  function applySavedLocale(): void {
+    syncStudioLocaleUi();
+    // Default zh-CN leaves DOM 100% untouched so protected E2E elements stay verbatim.
+    if (i18n.getLocale() !== DEFAULT_WORKBENCH_LOCALE) {
+      i18n.applyToDom(document);
+    }
+  }
+
+  function setLocale(next: WorkbenchLocale): WorkbenchLocale {
+    const applied = i18n.setLocale(next, document);
+    syncStudioLocaleUi();
+    context.turns.renderPromptLocale();
+    return applied;
+  }
+
+  function createStudioKvRow(label: I18nKey, value: string, copy = false): HTMLDivElement {
+    const row = document.createElement("div");
+    row.className = "studio-kv-row";
+    const textWrap = document.createElement("span");
+    textWrap.className = "export-check-msg";
+    const name = document.createElement("span");
+    studioText(name, label);
+    textWrap.append(name, ` · ${value}`);
+    row.appendChild(textWrap);
+    if (copy) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "outline-btn";
+      studioText(btn, "studio.copy");
+      btn.addEventListener("click", () => void shell.copyTextWithToast(value, i18n.t(label)));
+      row.appendChild(btn);
+    }
+    return row;
+  }
+
+  const studioSequences = { gameServices: 0, plugins: 0 };
+  function studioPanelOpen(): boolean {
+    return dom.aiSettingsModal.classList.contains("open") && localState.aiModalTab === "studio";
+  }
+
+  function beginStudioRequest(section: keyof typeof studioSequences): () => boolean {
+    const seq = ++studioSequences[section];
+    const sessionId = projectState.snapshot?.projectSessionId;
+    return () => seq === studioSequences[section] &&
+      sessionId === projectState.snapshot?.projectSessionId && studioPanelOpen();
+  }
+
+  function invalidateStudioRequests(): void {
+    studioSequences.gameServices++;
+    studioSequences.plugins++;
+    localState.gameServicesBusy = false;
+    localState.pluginsBusy = false;
+    dom.btnRefreshPlugins.disabled = false;
+  }
+
+  function refreshStudioForProject(): void {
+    invalidateStudioRequests();
+    renderGameServicesReadout(null);
+    dom.pluginsInstalledList.replaceChildren();
+    studioText(dom.pluginsCountBadge, "studio.pluginsLoaded", { count: 0 });
+    dom.pluginsCountBadge.classList.remove("is-ready");
+    studioText(dom.pluginsStatusHint);
+    if (studioPanelOpen()) {
+      void refreshGameServicesUi();
+      void refreshInstalledPluginsUi();
+    }
+  }
+
+  function renderGameServicesReadout(
+    cfg: { enabled: boolean; origin: string | null; wsUrl: string | null; httpUrl: string | null } | null,
+    note?: { key: I18nKey; params?: I18nParams },
+  ): void {
+    const hasProject = Boolean(projectState.snapshot);
+    dom.chkGameServicesOptIn.disabled = !hasProject || localState.gameServicesBusy;
+    if (!hasProject) {
+      dom.chkGameServicesOptIn.checked = false;
+      studioText(dom.gameServicesStatusBadge, "studio.noProject");
+      dom.gameServicesStatusBadge.classList.remove("is-ready");
+      const msg = document.createElement("p");
+      msg.className = "agent-muted";
+      studioText(msg, note?.key ?? "studio.openProject", note?.params);
+      dom.gameServicesDetail.replaceChildren(msg);
+      return;
+    }
+    const enabled = Boolean(cfg?.enabled);
+    dom.chkGameServicesOptIn.checked = enabled;
+    studioText(dom.gameServicesStatusBadge, enabled ? "studio.gameOn" : "studio.gameOff");
+    dom.gameServicesStatusBadge.classList.toggle("is-ready", enabled);
+    if (!enabled) {
+      const msg = document.createElement("p");
+      msg.className = "agent-muted";
+      studioText(msg, note?.key ?? "studio.gameOffHint", note?.params);
+      dom.gameServicesDetail.replaceChildren(msg);
+      return;
+    }
+    const rows: HTMLElement[] = [];
+    if (cfg?.httpUrl) rows.push(createStudioKvRow("studio.gameHttp", cfg.httpUrl, true));
+    if (cfg?.wsUrl) rows.push(createStudioKvRow("studio.gameWs", cfg.wsUrl, true));
+    if (cfg?.origin && cfg.origin !== cfg.httpUrl) {
+      rows.push(createStudioKvRow("studio.gameOrigin", cfg.origin));
+    }
+    if (rows.length === 0) {
+      const msg = document.createElement("p");
+      msg.className = "agent-muted";
+      studioText(msg, "studio.gameReady");
+      rows.push(msg);
+    }
+    dom.gameServicesDetail.replaceChildren(...rows);
+  }
+
+  async function refreshGameServicesUi(): Promise<void> {
+    if (localState.gameServicesBusy) return;
+    const current = beginStudioRequest("gameServices");
+    const snap = projectState.snapshot;
+    if (!snap) {
+      renderGameServicesReadout(null);
+      return;
+    }
+    if (typeof desktop.getGameServicesConfig !== "function") {
+      renderGameServicesReadout(null, { key: "studio.gameUnavailable" });
+      dom.chkGameServicesOptIn.disabled = true;
+      return;
+    }
+    const sessionId = snap.projectSessionId;
+    try {
+      const cfg = await desktop.getGameServicesConfig({
+        projectId: snap.project.projectId,
+        projectSessionId: sessionId,
+      });
+      if (!current()) return;
+      renderGameServicesReadout(cfg);
+    } catch (err) {
+      if (!current()) return;
+      renderGameServicesReadout(null, { key: "studio.gameReadError", params: { error: String(err) } });
+    }
+  }
+
+  async function handleToggleGameServicesOptIn(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || localState.gameServicesBusy) return;
+    if (typeof desktop.setGameServicesOptIn !== "function") {
+      dom.chkGameServicesOptIn.checked = false;
+      shell.showToast(i18n.t("studio.gameUnavailable"));
+      return;
+    }
+    const current = beginStudioRequest("gameServices");
+    const targetEnabled = dom.chkGameServicesOptIn.checked;
+    const sessionId = snap.projectSessionId;
+    localState.gameServicesBusy = true;
+    dom.chkGameServicesOptIn.disabled = true;
+    try {
+      const res = await desktop.setGameServicesOptIn({
+        projectId: snap.project.projectId,
+        projectSessionId: sessionId,
+        enabled: targetEnabled,
+      });
+      if (!current()) return;
+      localState.gameServicesBusy = false;
+      renderGameServicesReadout(res);
+      void context.preview.reloadActivePreview(sessionId).catch(() => {
+        if (current()) shell.showToast(i18n.t("studio.gameReloadFailed"));
+      });
+      shell.showToast(i18n.t(res.enabled ? "studio.gameEnableToast" : "studio.gameDisableToast"));
+    } catch (err) {
+      if (!current()) return;
+      dom.chkGameServicesOptIn.checked = !targetEnabled;
+      const msg = err instanceof Error ? err.message : String(err);
+      renderGameServicesReadout(null, { key: "studio.gameToggleError", params: { error: msg } });
+      shell.showToast(i18n.t("studio.gameToggleError", { error: msg }), 4000);
+    } finally {
+      if (current()) {
+        localState.gameServicesBusy = false;
+        dom.chkGameServicesOptIn.disabled = !projectState.snapshot;
+      }
+    }
+  }
+
+  async function refreshInstalledPluginsUi(): Promise<void> {
+    if (!studioPanelOpen()) return;
+    const current = beginStudioRequest("plugins");
+    if (typeof desktop.listInstalledPlugins !== "function") {
+      studioText(dom.pluginsStatusHint, "studio.pluginsUnavailable");
+      dom.pluginsInstalledList.replaceChildren();
+      return;
+    }
+    localState.pluginsBusy = true;
+    dom.btnRefreshPlugins.disabled = true;
+    studioText(dom.pluginsStatusHint, "studio.pluginsScanning");
+    try {
+      const snap = projectState.snapshot;
+      const res = await desktop.listInstalledPlugins(
+        snap ? { projectId: snap.project.projectId, projectSessionId: snap.projectSessionId } : undefined,
+      );
+      if (!current()) return;
+      studioText(dom.pluginsCountBadge, "studio.pluginsLoaded", { count: res.plugins.length });
+      dom.pluginsCountBadge.classList.toggle("is-ready", res.plugins.length > 0);
+      studioText(dom.pluginsStatusHint, res.issues.length ? "studio.pluginsIssues" : "studio.pluginsFound",
+        { count: res.plugins.length, issues: res.issues.length });
+      const nodes: HTMLElement[] = [];
+      for (const plugin of res.plugins) {
+        const card = document.createElement("div");
+        card.className = "plugin-card-item";
+        const head = document.createElement("div");
+        head.className = "plugin-card-head";
+        const title = document.createElement("strong");
+        title.textContent = `${plugin.manifest.name} (v${plugin.manifest.version})`;
+        const idBadge = document.createElement("span");
+        idBadge.className = "secret-badge";
+        idBadge.textContent = plugin.manifest.id;
+        head.append(title, idBadge);
+        card.appendChild(head);
+
+        if (plugin.manifest.description) {
+          const desc = document.createElement("span");
+          desc.className = "agent-muted";
+          desc.textContent = plugin.manifest.description;
+          card.appendChild(desc);
+        }
+
+        const permsRow = document.createElement("div");
+        permsRow.className = "plugin-perm-row";
+        const perms = plugin.manifest.permissions.length > 0 ? plugin.manifest.permissions : ["read-only"];
+        for (const perm of perms) {
+          const pill = document.createElement("span");
+          pill.className = "plugin-perm-pill";
+          if (perm === "read-only") studioText(pill, "studio.pluginReadonly");
+          else pill.textContent = perm;
+          permsRow.appendChild(pill);
+        }
+        card.appendChild(permsRow);
+
+        const dirEl = document.createElement("span");
+        dirEl.className = "agent-muted";
+        dirEl.textContent = plugin.pluginDir;
+        card.appendChild(dirEl);
+        nodes.push(card);
+      }
+
+      for (const issue of res.issues) {
+        const row = document.createElement("div");
+        row.className = "export-check-row";
+        const badge = document.createElement("span");
+        badge.className = "export-check-badge is-warn";
+        badge.textContent = issue.code;
+        const msg = document.createElement("span");
+        msg.className = "export-check-msg";
+        msg.textContent = `${issue.message}（${issue.pluginDir ?? issue.rootDir}）`;
+        row.append(badge, msg);
+        nodes.push(row);
+      }
+
+      if (nodes.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "agent-muted";
+        studioText(empty, "studio.pluginsNone");
+        nodes.push(empty);
+      }
+      dom.pluginsInstalledList.replaceChildren(...nodes);
+    } catch (err) {
+      if (!current()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      studioText(dom.pluginsStatusHint, "studio.pluginsError", { error: msg });
+      const errRow = document.createElement("p");
+      errRow.className = "agent-muted";
+      errRow.textContent = msg;
+      dom.pluginsInstalledList.replaceChildren(errRow);
+    } finally {
+      if (current()) {
+        localState.pluginsBusy = false;
+        dom.btnRefreshPlugins.disabled = false;
+      }
+    }
+  }
+
+  async function handleCheckForAppUpdates(): Promise<void> {
+    if (localState.updateCheckBusy) return;
+    if (typeof desktop.checkForAppUpdates !== "function") {
+      studioText(dom.appUpdateStatus, "studio.updatesUnavailable");
+      return;
+    }
+    localState.updateCheckBusy = true;
+    dom.btnCheckAppUpdates.disabled = true;
+    studioText(dom.appUpdateStatus, "studio.updatesChecking");
+    try {
+      const res = await desktop.checkForAppUpdates({ forceRefresh: true });
+      dom.appUpdateVersionBadge.textContent = `v${res.currentVersion}`;
+      const headline = `studio.${res.status}` as const;
+      const version = { version: res.latestVersion ?? "" };
+      studioText(dom.appUpdateStatus, headline, version);
+
+      const box = document.createElement("div");
+      box.className = "export-summary-banner";
+      const strong = document.createElement("strong");
+      studioText(strong, headline, version);
+      const verLine = document.createElement("span");
+      verLine.className = "agent-muted";
+      studioText(verLine, res.latestVersion ? "studio.updateVersions" : "studio.updateCurrent",
+        { current: res.currentVersion, latest: res.latestVersion ?? "" });
+      box.append(strong, verLine);
+      if (res.message) {
+        const noteLine = document.createElement("span");
+        noteLine.className = "agent-muted";
+        noteLine.textContent = res.message;
+        box.appendChild(noteLine);
+      }
+      if (res.checkedAt) {
+        const tsLine = document.createElement("span");
+        tsLine.className = "agent-muted";
+        studioText(tsLine, "studio.updateTime", { timestamp: res.checkedAt });
+        box.appendChild(tsLine);
+      }
+      if (res.releaseUrl && /^https:\/\//i.test(res.releaseUrl)) {
+        const url = res.releaseUrl;
+        const actions = document.createElement("div");
+        actions.className = "export-summary-actions";
+        const btnOpen = document.createElement("button");
+        btnOpen.type = "button";
+        btnOpen.className = "outline-btn";
+        studioText(btnOpen, "studio.updateRelease");
+        btnOpen.addEventListener("click", () => {
+          if (typeof desktop.openExternalUrl === "function") {
+            void desktop.openExternalUrl({ url });
+          } else {
+            void shell.copyTextWithToast(url, i18n.t("studio.updateRelease"));
+          }
+        });
+        actions.appendChild(btnOpen);
+        box.appendChild(actions);
+      }
+      dom.appUpdateResult.classList.remove("hidden");
+      dom.appUpdateResult.replaceChildren(box);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      studioText(dom.appUpdateStatus, "studio.updateError", { error: msg });
+      const errBox = document.createElement("p");
+      errBox.className = "agent-muted";
+      errBox.textContent = msg;
+      dom.appUpdateResult.classList.remove("hidden");
+      dom.appUpdateResult.replaceChildren(errBox);
+    } finally {
+      localState.updateCheckBusy = false;
+      dom.btnCheckAppUpdates.disabled = false;
+    }
+  }
 
   const providersPanel = createProvidersPanel(context, localState, {
     getActiveConversationModelSummary,
@@ -558,6 +929,14 @@ export function createSettingsModal(context: SettingsModalContext) {
 
   function updateSettingsFooterButton(): void {
     const tab = localState.aiModalTab;
+    if (tab === "studio") {
+      dom.btnAiCancel.classList.add("hidden");
+      studioText(dom.btnAiSaveApply, "studio.done");
+      studioText(dom.aiModalFootHint, "studio.footer");
+      return;
+    }
+    studioText(dom.btnAiSaveApply);
+    studioText(dom.aiModalFootHint);
     if (tab === "godot-4") {
       dom.btnAiCancel.classList.remove("hidden");
       dom.btnAiSaveApply.textContent = "保存 Godot 路径";
@@ -666,7 +1045,10 @@ export function createSettingsModal(context: SettingsModalContext) {
       setNavBadge(dom.navBadgeGodot, "未安装", "default");
     }
     setNavBadge(dom.navBadgeMcp, "13 工具", "ready");
-    setNavBadge(dom.navBadgeDiagnostics, `v${shellState.desktopInfo?.appVersion ?? "0.1.0"}`, "default");
+    const appVer = `v${shellState.desktopInfo?.appVersion ?? "0.1.0"}`;
+    setNavBadge(dom.navBadgeDiagnostics, appVer, "default");
+    dom.appUpdateVersionBadge.textContent = appVer;
+    setNavBadge(dom.navBadgeStudio, i18n.getLocale(), "default");
   }
 
   function setAgentEngineTab(engine: AiEngineMode): void {
@@ -689,6 +1071,7 @@ export function createSettingsModal(context: SettingsModalContext) {
   }
 
   function setAiModalTab(tab: SettingsModalTab): void {
+    if (localState.aiModalTab === "studio" && tab !== "studio") invalidateStudioRequests();
     localState.aiModalTab = tab;
     for (const btn of dom.aiModalTabs.querySelectorAll<HTMLButtonElement>(".modal-tab")) {
       btn.classList.toggle("active", btn.dataset.settingsTab === tab);
@@ -698,6 +1081,7 @@ export function createSettingsModal(context: SettingsModalContext) {
     dom.aiPanelGodot.classList.toggle("active", tab === "godot-4");
     dom.aiPanelMcp.classList.toggle("active", tab === "mcp");
     dom.aiPanelDiagnostics.classList.toggle("active", tab === "diagnostics");
+    dom.aiPanelStudio.classList.toggle("active", tab === "studio");
     updateSettingsFooterButton();
     updateSettingsNavBadges();
     if (tab === "godot-4") {
@@ -708,6 +1092,9 @@ export function createSettingsModal(context: SettingsModalContext) {
       renderMcpSettingsPanel();
     } else if (tab === "diagnostics") {
       renderDiagnosticsSettingsPanel();
+    } else if (tab === "studio") {
+      syncStudioLocaleUi();
+      refreshStudioForProject();
     } else if (tab === "agent") {
       setAgentEngineTab(localState.agentEngineTab);
     }
@@ -2122,6 +2509,7 @@ export function createSettingsModal(context: SettingsModalContext) {
   }
 
   function closeAiSettingsModal(): void {
+    invalidateStudioRequests();
     aiSettingsOpenSequence++;
     localState.codexProbeSequence++;
     localState.claudeProbeSequence++;
@@ -2360,7 +2748,12 @@ export function createSettingsModal(context: SettingsModalContext) {
       });
     }
     dom.btnAiSaveApply.addEventListener("click", async () => {
-      if (localState.aiModalTab === "providers" || localState.aiModalTab === "mcp" || localState.aiModalTab === "diagnostics") {
+      if (
+        localState.aiModalTab === "providers" ||
+        localState.aiModalTab === "mcp" ||
+        localState.aiModalTab === "diagnostics" ||
+        localState.aiModalTab === "studio"
+      ) {
         closeAiSettingsModal();
         return;
       }
@@ -2488,19 +2881,34 @@ export function createSettingsModal(context: SettingsModalContext) {
       void shell.copyTextWithToast(dom.mcpJsonPre.textContent ?? "", "mcp.json 配置"),
     );
     dom.btnExportDiagnosticsZip.addEventListener("click", () => void handleExportDiagnosticsZip());
+    dom.selStudioLocale.addEventListener("change", () => {
+      const next = dom.selStudioLocale.value === "en-US" ? "en-US" : "zh-CN";
+      setLocale(next);
+      shell.showToast(i18n.t("studio.localeChanged"));
+    });
+    dom.chkGameServicesOptIn.addEventListener("change", () => void handleToggleGameServicesOptIn());
+    dom.btnRefreshPlugins.addEventListener("click", () => void refreshInstalledPluginsUi());
+    dom.btnCheckAppUpdates.addEventListener("click", () => void handleCheckForAppUpdates());
   }
 
   return {
+    applySavedLocale,
     bindEvents,
     bindSettingsEntryEvents,
     closeAiSettingsModal,
     getEffectiveMediaCapabilities,
+    getLocale: () => i18n.getLocale(),
     isAiReady,
     openAiSettingsModal,
     refreshAiConfiguration,
+    refreshGameServicesUi,
+    refreshStudioForProject,
     refreshGodotStatus,
+    refreshInstalledPluginsUi,
     renderGodotUi,
+    setLocale,
     stopGodotInstallPolling,
+    t: (key: I18nKey, params?: I18nParams) => i18n.t(key, params),
     updateAiFooterChrome,
   };
 }

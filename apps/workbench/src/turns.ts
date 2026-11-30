@@ -14,6 +14,13 @@ import {
 } from "./composer-attachments.js";
 import { parseZeroKeyTuning } from "./creator-flow.js";
 import {
+  PromptQueueController,
+  RetryAfterController,
+  parseRetryAfterMs,
+  type QueuedPromptItem,
+  type RetryAfterState,
+} from "./prompt-queue.js";
+import {
   formatCompactTokens,
   formatSpecValue,
   isBlankUninitializedProject,
@@ -44,6 +51,247 @@ export function createTurnController(context: TurnControllerContext) {
     composerMode: "execute" as "execute" | "plan",
   };
 
+  const MAX_AUTO_RETRY_ATTEMPTS = 3;
+  const DEFAULT_RATE_LIMIT_RETRY_MS = 15_000;
+
+  const promptQueue = new PromptQueueController({
+    onChange: () => renderPromptQueueBar(),
+  });
+
+  const retryAfter = new RetryAfterController({
+    maxAttempts: MAX_AUTO_RETRY_ATTEMPTS,
+    onTick: (retryState) => {
+      renderRetryAfterBanner(retryState);
+      if (retryState.status === "idle" || retryState.status === "cancelled") scheduleDrainNextQueuedPrompt();
+    },
+  });
+
+  function toStableSelectedObject(selectedObj: typeof stageState.selectedObject): StableObjectRef | undefined {
+    if (!selectedObj) return undefined;
+    return {
+      sceneId: selectedObj.sceneId ?? stage.getCurrentPreview()?.sceneId ?? "cove-main",
+      objectId: selectedObj.objectId,
+      label: selectedObj.label,
+      kind:
+        selectedObj.kind === "player" ||
+        selectedObj.kind === "enemy" ||
+        selectedObj.kind === "npc" ||
+        selectedObj.kind === "prop" ||
+        selectedObj.kind === "ui" ||
+        selectedObj.kind === "fx" ||
+        selectedObj.kind === "platform" ||
+        selectedObj.kind === "pickup"
+          ? selectedObj.kind
+          : "prop",
+    };
+  }
+
+  function resolveRateLimitRetryDelayMs(errSource: unknown, aiDiagCategory?: string): number | null {
+    const direct = parseRetryAfterMs(errSource as Parameters<typeof parseRetryAfterMs>[0]);
+    if (direct !== null) return direct;
+    if (errSource instanceof Error) {
+      const fromMsg = parseRetryAfterMs(errSource.message);
+      if (fromMsg !== null) return fromMsg;
+    }
+    const rawText = errSource instanceof Error ? errSource.message : typeof errSource === "string" ? errSource : "";
+    if (aiDiagCategory === "rate_limit" || /\b429\b|rate[\s_-]*limit|too many requests/i.test(rawText)) {
+      return DEFAULT_RATE_LIMIT_RETRY_MS;
+    }
+    return null;
+  }
+
+  let dispatchingQueuedPrompt: QueuedPromptItem | null = null;
+
+  type ScheduledRetry = { delayMs: number; attempt: number; reason: string; onReady: () => void };
+  function prepareTurnRetry(
+    sessionId: string,
+    reason: string,
+    delayMs: number | null,
+    attempt: number,
+    rerun: (attempt: number) => void,
+  ): { scheduled: ScheduledRetry | null; retryAction: () => void } {
+    let dispatched = false;
+    const dispatch = (nextAttempt: number) => {
+      if (dispatched || projectState.snapshot?.projectSessionId !== sessionId ||
+          projectState.projectSwitching || shell.isAnyWriteRunning()) return;
+      dispatched = true;
+      rerun(nextAttempt);
+    };
+    return {
+      scheduled: delayMs !== null && attempt <= MAX_AUTO_RETRY_ATTEMPTS
+        ? { delayMs, attempt, reason, onReady: () => dispatch(attempt) }
+        : null,
+      retryAction: () => {
+        if (projectState.snapshot?.projectSessionId !== sessionId) return;
+        retryAfter.cancel("manual_retry");
+        dispatch(0);
+      },
+    };
+  }
+
+  function scheduleTurnRetry(sessionId: string, pending: ScheduledRetry | null, cancelled: boolean): void {
+    if (pending && !cancelled && !projectState.projectSwitching &&
+        projectState.snapshot?.projectSessionId === sessionId && !shell.isAnyWriteRunning()) {
+      retryAfter.schedule({
+        projectSessionId: sessionId,
+        ...pending,
+        isTurnLeaseHeld: () => shell.isAnyWriteRunning(),
+      });
+    } else {
+      scheduleDrainNextQueuedPrompt();
+    }
+  }
+
+  function renderPromptQueueBar(): void {
+    const sessionId = projectState.snapshot?.projectSessionId;
+    const items = sessionId ? promptQueue.list(sessionId) : [];
+    dom.composerQueueBar.classList.toggle("hidden", items.length === 0);
+    const t = context.settings.t;
+    dom.composerQueueTitle.textContent = t("composer.queueCount", { count: items.length });
+    if (items.length === 0) {
+      dom.composerQueueList.replaceChildren();
+      return;
+    }
+    const rows: HTMLElement[] = [];
+    items.forEach((item, index) => {
+      const row = document.createElement("div");
+      row.className = "composer-queue-item";
+      row.dataset.queueId = item.id;
+
+      const modeBadge = document.createElement("span");
+      modeBadge.className = "composer-queue-mode";
+      modeBadge.textContent = t(item.mode === "plan" ? "composer.modePlan" : "composer.modeExecute");
+
+      const textEl = document.createElement("span");
+      textEl.className = "composer-queue-text";
+      textEl.textContent = item.prompt;
+      textEl.title = item.prompt;
+
+      row.append(modeBadge, textEl);
+
+      if (item.attachments.length > 0 || item.selectedObject) {
+        const metaEl = document.createElement("span");
+        metaEl.className = "composer-queue-meta";
+        const parts: string[] = [];
+        if (item.selectedObject) parts.push(item.selectedObject.label);
+        if (item.attachments.length > 0) parts.push(t("composer.queueImages", { count: item.attachments.length }));
+        metaEl.textContent = parts.join(" · ");
+        row.appendChild(metaEl);
+      }
+
+      const btnUp = document.createElement("button");
+      btnUp.type = "button";
+      btnUp.className = "composer-queue-item-btn";
+      btnUp.textContent = "↑";
+      btnUp.title = t("composer.queueMove");
+      btnUp.disabled = index === 0 || items[index - 1]?.id === dispatchingQueuedPrompt?.id;
+      btnUp.addEventListener("click", () => {
+        promptQueue.moveUp(item.id);
+      });
+
+      const btnCancel = document.createElement("button");
+      btnCancel.type = "button";
+      btnCancel.className = "composer-queue-item-btn";
+      btnCancel.textContent = "×";
+      btnCancel.title = t("composer.queueRemove");
+      btnCancel.disabled = item.id === dispatchingQueuedPrompt?.id;
+      btnCancel.addEventListener("click", () => {
+        promptQueue.remove(item.id);
+      });
+
+      row.append(btnUp, btnCancel);
+      rows.push(row);
+    });
+    dom.composerQueueList.replaceChildren(...rows);
+  }
+
+  function renderRetryAfterBanner(retryState: RetryAfterState): void {
+    const activeSessionId = projectState.snapshot?.projectSessionId ?? null;
+    const visible =
+      retryState.status === "waiting" &&
+      retryState.projectSessionId !== null &&
+      retryState.projectSessionId === activeSessionId;
+    dom.composerRetryBanner.classList.toggle("hidden", !visible);
+    if (!visible) {
+      dom.composerRetryText.textContent = "";
+      return;
+    }
+    const seconds = Math.max(1, Math.ceil(retryState.remainingMs / 1000));
+    dom.composerRetryText.textContent = context.settings.t("composer.retryDetail", {
+      seconds, attempt: retryState.attempt, max: retryState.maxAttempts,
+    });
+  }
+
+  let drainScheduled = false;
+  function scheduleDrainNextQueuedPrompt(): void {
+    if (drainScheduled) return;
+    drainScheduled = true;
+    queueMicrotask(() => {
+      drainScheduled = false;
+      void drainNextQueuedPrompt();
+    });
+  }
+
+  async function drainNextQueuedPrompt(): Promise<void> {
+    const snap = projectState.snapshot;
+    retryAfter.cancelIfSessionMismatch(snap?.projectSessionId);
+    if (!snap || dispatchingQueuedPrompt || projectState.projectSwitching || shell.isAnyWriteRunning() ||
+        retryAfter.isWaiting() || retryAfter.getState().status === "firing") {
+      return;
+    }
+    if (
+      snap.busyByOtherProcess ||
+      snap.activeTurn ||
+      stage.getAbState()?.active ||
+      shell.isSyncPendingSnapshot(snap) ||
+      snap.needsRepair ||
+      (snap.pointers.previewRev === null && snap.project.skeletonId !== "blank")
+    ) {
+      return;
+    }
+    const next = promptQueue.peek(snap.projectSessionId);
+    if (!next || !context.settings.isAiReady()) return;
+    dispatchingQueuedPrompt = next;
+    renderPromptQueueBar();
+    try {
+      await dispatchQueuedPrompt(next);
+    } finally {
+      if (dispatchingQueuedPrompt === next) {
+        dispatchingQueuedPrompt = null;
+        renderPromptQueueBar();
+        if (promptQueue.peek(snap.projectSessionId)?.id !== next.id) scheduleDrainNextQueuedPrompt();
+      }
+    }
+  }
+
+  async function dispatchQueuedPrompt(item: QueuedPromptItem): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || snap.projectSessionId !== item.projectSessionId || projectState.projectSwitching) {
+      return;
+    }
+    let accepted = false;
+    const attachments = [...item.attachments];
+    const onStarted = () => {
+      if (accepted || projectState.snapshot?.projectSessionId !== item.projectSessionId) return;
+      accepted = true;
+      promptQueue.remove(item.id);
+      const ctxPrefix = item.selectedObject ? `[${item.selectedObject.label}] ` : "";
+      context.stream.addNote("user", `${ctxPrefix}${item.prompt}`, {
+        ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
+      });
+    };
+    const turnOpts = {
+      ...(item.selectedObject ? { selectedObject: item.selectedObject } : {}),
+      ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
+      onStarted,
+    };
+    if (item.mode === "plan") {
+      await runAiPlanTurn(item.prompt, turnOpts);
+    } else {
+      await runAiAgentTurn(item.prompt, turnOpts);
+    }
+  }
+
   function setComposerMode(mode: "execute" | "plan"): void {
     localState.composerMode = mode;
     dom.btnModeExecute.classList.toggle("active", mode === "execute");
@@ -51,8 +299,8 @@ export function createTurnController(context: TurnControllerContext) {
     dom.composerPlanBanner.classList.toggle("hidden", mode !== "plan");
     dom.composerInput.placeholder =
       mode === "plan"
-        ? "规划模式：说出你想加的玩法或改法，AI 会先出方案并向你确认，不会直接改动当前游戏…"
-        : "说说你想怎么改游戏，例如「让角色跑更快、加一个双段跳」…（支持贴图或点选右侧画面元素）";
+        ? context.settings.t("composer.placeholderPlan")
+        : context.settings.t("composer.placeholderExecute");
   }
 
   function showPlanConnectionPrompt(): void {
@@ -291,6 +539,7 @@ export function createTurnController(context: TurnControllerContext) {
         turnState.activeTurnPhase = null;
         shell.updateStatusChrome();
         context.stream.renderStream();
+        scheduleDrainNextQueuedPrompt();
       }
     }
   }
@@ -384,8 +633,10 @@ export function createTurnController(context: TurnControllerContext) {
       questionnaireAnswers?: Record<string, string | string[]>;
       questionnaireQuestions?: Record<string, string>;
       onStarted?: () => void;
+      retryAttempt?: number;
     },
   ): Promise<boolean> {
+    if (opts?.retryAttempt === undefined) retryAfter.cancel("manual_dispatch");
     const snap = getTurnReadyProject();
     if (!snap) return false;
     if (!context.settings.isAiReady()) {
@@ -399,6 +650,8 @@ export function createTurnController(context: TurnControllerContext) {
 
     const turnToken = makeTurnToken("plan");
     const origSessionId = snap.projectSessionId;
+    let turnCancelled = false;
+    let pendingRetry: ScheduledRetry | null = null;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
     turnState.activeTurnCancelledLocally = false;
@@ -442,15 +695,22 @@ export function createTurnController(context: TurnControllerContext) {
       if (res.ok) settleComposerTurnStart(turnToken, true);
 
       if (res.cancelled) {
+        turnCancelled = true;
         context.stream.addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
         return false;
       }
       if (!res.ok) {
-        const diag = classifyAiRequestError(res.errorMessage ?? "未知错误", context.stream.getCurrentAiErrorContext());
+        const errText = res.errorMessage ?? "未知错误";
+        const diag = classifyAiRequestError(errText, context.stream.getCurrentAiErrorContext());
+        const retryDelayMs = resolveRateLimitRetryDelayMs(errText, diag.category);
+        const nextAttempt = (opts?.retryAttempt ?? 0) + 1;
+        const retry = prepareTurnRetry(origSessionId, errText, retryDelayMs, nextAttempt,
+          (retryAttempt) => void runAiPlanTurn(prompt, { ...opts, retryAttempt }));
+        pendingRetry = retry.scheduled;
         context.stream.addNote("agent", diag.titleZh, {
           ...captureTimelineSnapshot("error"),
           aiErrorDiagnosis: diag,
-          retryAction: () => void runAiPlanTurn(prompt, opts),
+          retryAction: retry.retryAction,
         });
         return false;
       }
@@ -495,15 +755,21 @@ export function createTurnController(context: TurnControllerContext) {
       if (projectState.snapshot?.projectSessionId !== origSessionId) return false;
       const msg = err instanceof Error ? err.message : String(err);
       if (turnState.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
+        turnCancelled = true;
         context.stream.addNote("agent", "已取消本轮规划。", captureTimelineSnapshot("cancelled"));
       } else if (msg.includes("PLAN_STALE")) {
         await showStalePlan(prompt, origSessionId, opts);
       } else {
         const diag = classifyAiRequestError(msg, context.stream.getCurrentAiErrorContext());
+        const retryDelayMs = resolveRateLimitRetryDelayMs(err, diag.category);
+        const nextAttempt = (opts?.retryAttempt ?? 0) + 1;
+        const retry = prepareTurnRetry(origSessionId, msg, retryDelayMs, nextAttempt,
+          (retryAttempt) => void runAiPlanTurn(prompt, { ...opts, retryAttempt }));
+        pendingRetry = retry.scheduled;
         context.stream.addNote("agent", diag.titleZh, {
           ...captureTimelineSnapshot("error"),
           aiErrorDiagnosis: diag,
-          retryAction: () => void runAiPlanTurn(prompt, opts),
+          retryAction: retry.retryAction,
         });
       }
       return false;
@@ -527,6 +793,7 @@ export function createTurnController(context: TurnControllerContext) {
       }
       shell.updateStatusChrome();
       context.stream.renderStream();
+      scheduleTurnRetry(origSessionId, pendingRetry, turnCancelled);
     }
   }
 
@@ -547,8 +814,10 @@ export function createTurnController(context: TurnControllerContext) {
       authorizedRuleChangeIds?: string[];
       approvedPlanId?: string;
       onStarted?: () => void;
+      retryAttempt?: number;
     },
   ): Promise<void> {
+    if (opts?.retryAttempt === undefined) retryAfter.cancel("manual_dispatch");
     const snap = getTurnReadyProject();
     if (!snap) return;
     if (!context.settings.isAiReady()) {
@@ -563,6 +832,8 @@ export function createTurnController(context: TurnControllerContext) {
 
     const turnToken = makeTurnToken("ai");
     const origSessionId = snap.projectSessionId;
+    let turnCancelled = false;
+    let pendingRetry: ScheduledRetry | null = null;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
     turnState.activeTurnCancelledLocally = false;
@@ -716,6 +987,7 @@ export function createTurnController(context: TurnControllerContext) {
           },
         });
       } else if (res.errorCode === "CANCELLED" || res.errorCode === "TURN_CANCELLED") {
+        turnCancelled = true;
         context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
       } else {
         const settledTimeline = captureTimelineSnapshot("error");
@@ -760,10 +1032,15 @@ export function createTurnController(context: TurnControllerContext) {
           });
         } else {
           const aiDiag = classifyAiRequestError(errText, context.stream.getCurrentAiErrorContext());
+          const retryDelayMs = resolveRateLimitRetryDelayMs(errText, aiDiag.category);
+          const nextAttempt = (opts?.retryAttempt ?? 0) + 1;
+          const retry = prepareTurnRetry(origSessionId, errText, retryDelayMs, nextAttempt,
+            (retryAttempt) => void runAiAgentTurn(prompt, { ...opts, retryAttempt }));
+          pendingRetry = retry.scheduled;
           context.stream.addNote("agent", aiDiag.titleZh, {
             ...settledTimeline,
             aiErrorDiagnosis: aiDiag,
-            retryAction: () => void runAiAgentTurn(prompt, opts),
+            retryAction: retry.retryAction,
           });
         }
         void desktop.notifyTurnFinished?.({
@@ -779,12 +1056,20 @@ export function createTurnController(context: TurnControllerContext) {
         await showStalePlan(prompt, origSessionId, opts);
       } else if (msg.includes("STALE_FAILURE_CANDIDATE")) {
         await showStaleFailureCandidate(origSessionId, opts?.resumeCandidateBaseline);
+      } else if (turnState.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
+        turnCancelled = true;
+        context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
       } else {
         const aiDiag = classifyAiRequestError(msg, context.stream.getCurrentAiErrorContext());
+        const retryDelayMs = resolveRateLimitRetryDelayMs(err, aiDiag.category);
+        const nextAttempt = (opts?.retryAttempt ?? 0) + 1;
+        const retry = prepareTurnRetry(origSessionId, msg, retryDelayMs, nextAttempt,
+          (retryAttempt) => void runAiAgentTurn(prompt, { ...opts, retryAttempt }));
+        pendingRetry = retry.scheduled;
         context.stream.addNote("agent", aiDiag.titleZh, {
           ...captureTimelineSnapshot("error"),
           aiErrorDiagnosis: aiDiag,
-          retryAction: () => void runAiAgentTurn(prompt, opts),
+          retryAction: retry.retryAction,
         });
       }
     } finally {
@@ -809,6 +1094,7 @@ export function createTurnController(context: TurnControllerContext) {
       context.tuning.renderTuningPanel();
       context.assets.renderAssetsPanel();
       context.stream.renderStream();
+      scheduleTurnRetry(origSessionId, pendingRetry, turnCancelled);
     }
   }
 
@@ -819,6 +1105,45 @@ export function createTurnController(context: TurnControllerContext) {
     const rawInput = draft.trim();
     const attachments = [...localState.composerAttachments];
     if (!rawInput && attachments.length === 0) return;
+    retryAfter.cancel("user_submit");
+
+    // If a write/turn is currently running for the active project, enqueue into PromptQueueController
+    // instead of dropping or blocking the creator's follow-up instruction.
+    const activeSnap = projectState.snapshot;
+    if (
+      activeSnap &&
+      !projectState.projectSwitching &&
+      shell.isAnyWriteRunning() &&
+      !stage.getAbState()?.active &&
+      !shell.isSyncPendingSnapshot(activeSnap) &&
+      !activeSnap.needsRepair
+    ) {
+      const rawQueued = rawInput || "请参考我附上的参考图片来调整当前游戏。";
+      const selectedObj = stageState.selectedObject;
+      const selectedRef = toStableSelectedObject(selectedObj);
+      try {
+        promptQueue.enqueue({
+          projectSessionId: activeSnap.projectSessionId,
+          prompt: rawQueued,
+          mode: localState.composerMode,
+          attachments,
+          ...(selectedRef ? { selectedObject: selectedRef } : {}),
+        });
+      } catch (err) {
+        shell.showToast(err instanceof Error ? err.message : String(err), 3600);
+        return;
+      }
+      if (dom.composerInput.value === draft) {
+        dom.composerInput.value = "";
+        context.skills.closeSkillMentionPopover();
+      }
+      localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
+      renderComposerAttachments();
+      if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
+      shell.showToast(context.settings.t("composer.queueAdded", { count: promptQueue.size(activeSnap.projectSessionId) }));
+      return;
+    }
+
     const snap = getTurnReadyProject();
     if (!snap) return;
     if (localTuningPending) {
@@ -846,24 +1171,7 @@ export function createTurnController(context: TurnControllerContext) {
 
     // If a real AI engine (BYOK API Key, Codex CLI, or Claude Code CLI) is configured, run a full verified AI turn!
     if (context.settings.isAiReady()) {
-      const selectedRef: StableObjectRef | undefined = selectedObj
-        ? {
-            sceneId: selectedObj.sceneId ?? stage.getCurrentPreview()?.sceneId ?? "cove-main",
-            objectId: selectedObj.objectId,
-            label: selectedObj.label,
-            kind:
-              selectedObj.kind === "player" ||
-              selectedObj.kind === "enemy" ||
-              selectedObj.kind === "npc" ||
-              selectedObj.kind === "prop" ||
-              selectedObj.kind === "ui" ||
-              selectedObj.kind === "fx" ||
-              selectedObj.kind === "platform" ||
-              selectedObj.kind === "pickup"
-                ? selectedObj.kind
-                : "prop",
-          }
-        : undefined;
+      const selectedRef = toStableSelectedObject(selectedObj);
       const turnOpts = {
         ...(selectedRef ? { selectedObject: selectedRef } : {}),
         ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
@@ -1010,6 +1318,15 @@ export function createTurnController(context: TurnControllerContext) {
     dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
     dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
     dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
+    dom.btnClearPromptQueue.addEventListener("click", () => {
+      const sessionId = projectState.snapshot?.projectSessionId;
+      const items = sessionId ? promptQueue.list(sessionId) : [];
+      const removed = items.filter((item) => item.id !== dispatchingQueuedPrompt?.id && promptQueue.remove(item.id)).length;
+      if (removed > 0) {
+        shell.showToast(context.settings.t("composer.queueCleared", { count: removed }));
+      }
+    });
+    dom.btnCancelAutoRetry.addEventListener("click", () => cancelVisibleRetry());
     const localizeToolLabel = (toolName: string): string => {
       switch (toolName) {
         case "pressmake_generate_image":
@@ -1388,8 +1705,47 @@ export function createTurnController(context: TurnControllerContext) {
     renderComposerAttachments();
   }
 
+  function clearPromptQueueAndRetry(reason = "workspace_reset"): void {
+    dispatchingQueuedPrompt = null;
+    pendingComposerTurn = null;
+    retryAfter.cancel(reason);
+    promptQueue.clear();
+    renderRetryAfterBanner(retryAfter.getState());
+    renderPromptQueueBar();
+  }
+
+  function disposePromptQueueAndRetry(): void {
+    retryAfter.dispose();
+    promptQueue.clear();
+    dom.composerRetryBanner.classList.add("hidden");
+    dom.composerQueueBar.classList.add("hidden");
+    dom.composerQueueList.replaceChildren();
+  }
+
+  function cancelVisibleRetry(): boolean {
+    if (dom.composerRetryBanner.classList.contains("hidden") || !retryAfter.cancel("user_cancelled")) return false;
+    shell.showToast(context.settings.t("composer.retryCancelled"));
+    scheduleDrainNextQueuedPrompt();
+    return true;
+  }
+
+  function renderPromptLocale(): void {
+    renderPromptQueueBar();
+    renderRetryAfterBanner(retryAfter.getState());
+    setComposerMode(localState.composerMode);
+  }
+
+  function drainPromptQueueIfIdle(): void {
+    scheduleDrainNextQueuedPrompt();
+  }
+
   return {
     addComposerDataUrlAttachment,
+    cancelVisibleRetry,
+    renderPromptLocale,
+    clearPromptQueueAndRetry,
+    disposePromptQueueAndRetry,
+    drainPromptQueueIfIdle,
     resetComposerAttachments,
     setComposerPromptText,
     beginTurnTimeline,

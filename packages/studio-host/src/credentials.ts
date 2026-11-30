@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { DEPLOY_CREDENTIAL_PROVIDER_IDS } from "@pressmake/protocol";
 
 const WINDOWS_RETRYABLE_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
@@ -47,9 +48,13 @@ export interface SecretStore {
 
 const VALID_PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
+function isValidCredentialId(id: string): boolean {
+  return VALID_PROVIDER_ID_RE.test(id) || DEPLOY_CREDENTIAL_PROVIDER_IDS.some((provider) => id === `deploy:${provider}`);
+}
+
 function assertValidProviderId(providerId: string): string {
   const trimmed = providerId.trim().toLowerCase();
-  if (!VALID_PROVIDER_ID_RE.test(trimmed)) {
+  if (!isValidCredentialId(trimmed)) {
     throw new Error(`Invalid credential providerId: ${JSON.stringify(providerId)}`);
   }
   return trimmed;
@@ -126,9 +131,9 @@ export class EncryptedFileSecretStore implements SecretStore {
       if (parsed.schemaVersion !== 1 || !parsed.entries || typeof parsed.entries !== "object") {
         return { schemaVersion: 1, entries: {} };
       }
-      const clean: Record<string, string> = {};
+      const clean: Record<string, string> = Object.create(null);
       for (const [k, v] of Object.entries(parsed.entries)) {
-        if (VALID_PROVIDER_ID_RE.test(k) && typeof v === "string") {
+        if (isValidCredentialId(k) && typeof v === "string") {
           clean[k] = v;
         }
       }

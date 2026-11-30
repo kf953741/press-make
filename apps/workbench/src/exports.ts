@@ -1,31 +1,87 @@
 import type { PlayableAdMode } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
+import { setLocalizedText, type I18nKey, type I18nParams } from "./i18n.js";
+import { engineDisplayName, formatBytes } from "./state.js";
+import { isPortraitSkeleton } from "./template-catalog.js";
 import { formatPlayableAdBudgetBadge, validatePlayableCtaUrlInput } from "./workshop-helpers.js";
 
 type ExportPopoverContext = Pick<WorkbenchAppContext,
-  "desktop" | "dom" | "preview" | "shell" | "stage" | "state" | "stream"
+  "desktop" | "dom" | "preview" | "projects" | "settings" | "shell" | "stage" | "state" | "stream"
 >;
+
+interface ExportTargetProfileMeta {
+  id: string;
+  label: string;
+  category: string;
+  format: "html" | "zip";
+  maxBytes: number;
+  description?: string;
+  outputKind?: "scaffold";
+}
+
+const MB = 1024 * 1024;
+
+const FALLBACK_EXPORT_PROFILES: ReadonlyArray<ExportTargetProfileMeta> = [
+  { id: "mraid", label: "MRAID 3.0 Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
+  { id: "applovin", label: "AppLovin Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
+  { id: "unity-ads", label: "Unity Ads Playable", category: "playable-ad", format: "html", maxBytes: 5 * MB },
+  { id: "google-ads", label: "Google App Campaigns (ExitApi)", category: "playable-ad", format: "zip", maxBytes: 5 * MB },
+  { id: "meta", label: "Meta Playable Ad (2 MB HTML)", category: "playable-ad", format: "html", maxBytes: 2 * MB },
+  { id: "tiktok-pangle", label: "TikTok / Pangle Playable ZIP", category: "playable-ad", format: "zip", maxBytes: 5 * MB },
+  { id: "mintegral", label: "Mintegral Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
+  { id: "moloco", label: "Moloco Playable (Strict No-XHR)", category: "playable-ad", format: "html", maxBytes: 5 * MB },
+  { id: "liftoff", label: "Liftoff / Vungle Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
+  { id: "itch-zip", label: "itch.io / Web Portal HTML5 ZIP", category: "platform", format: "zip", maxBytes: 500 * MB },
+  { id: "wechat-minigame", label: "WeChat Mini Game Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 20 * MB },
+  { id: "douyin-minigame", label: "Douyin Mini Game Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 20 * MB },
+  { id: "telegram-miniapp", label: "Telegram Mini App Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 50 * MB },
+  { id: "discord-activity", label: "Discord Activity Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 50 * MB },
+  { id: "desktop-launcher-zip", label: "Desktop Double-Click Launcher ZIP", category: "desktop", format: "zip", maxBytes: 500 * MB },
+];
+
+type CloudProviderId = "cloudflare-pages" | "s3-r2" | "github-pages" | "byo-zip";
+type GodotDesktopPlatform = "macOS" | "Windows Desktop" | "Linux";
+type GodotDesktopArch = "x86_64" | "arm64" | "universal" | "x86_32";
 
 export function createExportPopover(context: ExportPopoverContext) {
   const { dom, desktop, stage, shell, state } = context;
 
   const { project: projectState } = state;
 
+  const t = (key: I18nKey, params?: I18nParams) => context.settings.t(key, params);
+  const localizedText = (node: HTMLElement, key?: I18nKey, params?: I18nParams) => setLocalizedText(node, t, key, params);
+
+  const requests = { factory: 0, cloud: 0, quick: 0 };
+  function beginExportRequest(kind: keyof typeof requests): () => boolean {
+    const seq = ++requests[kind];
+    const sessionId = projectState.snapshot?.projectSessionId;
+    return () => sessionId === projectState.snapshot?.projectSessionId && requests[kind] === seq &&
+      !projectState.projectSwitching;
+  }
+
+  function invalidateProjectOperations(): void {
+    requests.quick++;
+    closeExportFactoryModal();
+    closeCloudPublishModal();
+  }
+
   async function handleExportSourceZip(): Promise<void> {
     const target = getExportTarget();
     if (!target) return;
     const { scope, slug, revision, casVersion } = target;
     const revLabel = revision > 0 ? `-v${revision}` : "";
-    const picked = await desktop.pickExportZipPath(`${slug}${revLabel}-source.zip`);
-    if (picked.canceled) return;
+    const current = beginExportRequest("quick");
     try {
+      const picked = await desktop.pickExportZipPath(`${slug}${revLabel}-source.zip`);
+      if (!current() || picked.canceled) return;
       const res = await desktop.exportSourceZip({
         ...scope,
         revision,
         ...(revision === 0 ? { expectedCasVersion: casVersion } : {}),
         outZipPath: picked.path,
       });
+      if (!current()) return;
       context.stream.addNote(
         "agent",
         `已导出纯净独立源码 ZIP（${target.label}，${res.fileCount} 个源码与资源文件，${Math.round(res.zipBytes / 1024)} KB）。`,
@@ -33,6 +89,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       );
       shell.showToast(`纯净源码 ZIP 导出成功（${res.fileCount} 个文件）`, 3600);
     } catch (err) {
+      if (!current()) return;
       shell.showToast(`导出源码 ZIP 失败：${err instanceof Error ? err.message : String(err)}`, 4200);
     }
   }
@@ -61,15 +118,16 @@ export function createExportPopover(context: ExportPopoverContext) {
     const target = getExportTarget();
     if (!target?.revision) return;
     const { scope, revision, slug } = target;
-    const picked = await desktop.pickExportZipPath(`${slug}-v${revision}-itch.zip`);
-    if (picked.canceled) return;
-
+    const current = beginExportRequest("quick");
     try {
+      const picked = await desktop.pickExportZipPath(`${slug}-v${revision}-itch.zip`);
+      if (!current() || picked.canceled) return;
       const res = await desktop.exportRevisionZip({
         ...scope,
         revision,
         outZipPath: picked.path,
       });
+      if (!current()) return;
       context.stream.addNote(
         "agent",
         `已导出 itch.io HTML5 ZIP（v${revision}，${res.fileCount} 个文件，${Math.round(res.zipBytes / 1024)} KB），并通过相对路径与离线完整性校验。`,
@@ -77,6 +135,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       );
       shell.showToast(`导出成功并通过 itch.io 校验（${res.fileCount} 个文件）`, 3600);
     } catch (err) {
+      if (!current()) return;
       shell.showToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 4200);
     }
   }
@@ -98,6 +157,681 @@ export function createExportPopover(context: ExportPopoverContext) {
       ? "Godot 4 项目暂不支持单文件 MRAID 导出"
       : "内置试玩 CTA · 显示原始 HTML 体积与 2/5 MiB gzip 估算档位";
     dom.btnExportMenuSourceZip.disabled = !target;
+    dom.btnOpenExportFactory.disabled = !canExportBuilt;
+    dom.btnOpenCloudPublish.disabled = !canExportBuilt;
+  }
+
+  const exportProfiles = new Map<string, ExportTargetProfileMeta>(
+    FALLBACK_EXPORT_PROFILES.map((profile) => [profile.id, profile]),
+  );
+  let configuredDeployProviders = new Set<string>();
+  let exportFactoryBusy = false;
+  let cloudPublishBusy = false;
+
+  function createCheckRow(
+    status: "pass" | "warn" | "fail",
+    label: string,
+    message: string,
+    translation?: { key: I18nKey; params?: I18nParams },
+  ): HTMLDivElement {
+    const row = document.createElement("div");
+    row.className = "export-check-row";
+    const badge = document.createElement("span");
+    badge.className = `export-check-badge is-${status}`;
+    badge.textContent = label;
+    const msg = document.createElement("span");
+    msg.className = "export-check-msg";
+    if (translation) localizedText(msg, translation.key, translation.params);
+    else msg.textContent = message;
+    row.append(badge, msg);
+    return row;
+  }
+
+  function renderExportFactoryProfileMeta(): void {
+    dom.selExportFactoryTarget.disabled = exportFactoryBusy;
+    const targetId = dom.selExportFactoryTarget.value || "mraid";
+    const profile = exportProfiles.get(targetId) ?? FALLBACK_EXPORT_PROFILES[0]!;
+    const target = getExportTarget();
+    const isGodot = target?.engineId === "godot-4";
+    const godotOnlyWebTargets = new Set([
+      "itch-zip",
+      "telegram-miniapp",
+      "discord-activity",
+      "desktop-launcher-zip",
+    ]);
+    const incompatibleGodot = isGodot && !godotOnlyWebTargets.has(targetId);
+
+    dom.exportFactoryFormatBadge.textContent = `${profile.format.toUpperCase()} · ≤ ${formatBytes(profile.maxBytes)}`;
+    const description = document.createElement("span");
+    if (FALLBACK_EXPORT_PROFILES.some(({ id }) => id === targetId)) {
+      localizedText(description, `export.profile.${targetId}` as I18nKey);
+    } else {
+      description.textContent = profile.description ?? profile.label;
+    }
+    dom.exportFactoryProfileMeta.replaceChildren(description);
+    if (incompatibleGodot) {
+      const hint = document.createElement("span");
+      localizedText(hint, "export.godotIncompatible");
+      dom.exportFactoryProfileMeta.appendChild(hint);
+    }
+    dom.btnExportFactoryRun.disabled = exportFactoryBusy || !target?.revision || incompatibleGodot;
+  }
+
+  function renderGodotDesktopSection(): void {
+    const target = getExportTarget();
+    const isGodot = target?.engineId === "godot-4";
+    const enabled = isGodot && Boolean(target?.revision) && !exportFactoryBusy;
+    localizedText(dom.godotDesktopAvailBadge, isGodot ? "export.godotReady" : "export.godotOnly");
+    localizedText(dom.godotDesktopHint, isGodot ? "export.godotHint" : "export.godotOtherHint");
+    dom.selGodotDesktopPlatform.disabled = !isGodot || exportFactoryBusy;
+    dom.selGodotDesktopArch.disabled = !isGodot || exportFactoryBusy;
+    dom.inpGodotDesktopAppName.disabled = !isGodot || exportFactoryBusy;
+    dom.inpGodotDesktopBundleId.disabled = !isGodot || exportFactoryBusy;
+    dom.btnCheckGodotDesktopTpl.disabled = !isGodot || exportFactoryBusy;
+    dom.btnExportGodotDesktop.disabled = !enabled;
+  }
+
+  async function refreshExportTargetProfiles(): Promise<void> {
+    if (typeof desktop.listExportTargetProfiles !== "function") return;
+    const current = beginExportRequest("factory");
+    try {
+      const raw = (await desktop.listExportTargetProfiles()) as unknown;
+      if (!current()) return;
+      const list = Array.isArray(raw)
+        ? raw
+        : raw && typeof raw === "object"
+          ? Object.values(raw as Record<string, unknown>)
+          : [];
+      for (const entry of list) {
+        if (!entry || typeof entry !== "object") continue;
+        const item = entry as Partial<ExportTargetProfileMeta>;
+        if (!item.id || !item.label || (item.format !== "html" && item.format !== "zip")) continue;
+        const existing = exportProfiles.get(item.id);
+        exportProfiles.set(item.id, {
+          id: item.id,
+          label: item.label,
+          category: item.category ?? existing?.category ?? "platform",
+          format: item.format,
+          maxBytes: typeof item.maxBytes === "number" ? item.maxBytes : existing?.maxBytes ?? 5 * MB,
+          ...(item.description ? { description: item.description } : {}),
+          ...((item.outputKind ?? existing?.outputKind) === "scaffold" ? { outputKind: "scaffold" } : {}),
+        });
+      }
+      renderExportFactoryProfileMeta();
+    } catch {
+      // Keep fallback metadata if desktop bridge fails
+    }
+  }
+
+  function openExportFactoryModal(): void {
+    dom.exportPopover.classList.remove("open");
+    const target = getExportTarget();
+    const snap = projectState.snapshot;
+    localizedText(dom.exportFactoryTargetMeta, target ? "export.targetLabel" : "export.noRevision",
+      target ? { target: target.label, engine: engineDisplayName(target.engineId) } : undefined);
+    if (snap) {
+      dom.selExportFactoryOrientation.value = isPortraitSkeleton(projectState.engineCatalog, snap.project.skeletonId) ? "portrait" : "landscape";
+      if (!dom.inpGodotDesktopAppName.value.trim()) {
+        dom.inpGodotDesktopAppName.value = snap.project.name;
+      }
+      if (snap.project.engineId === "godot-4") {
+        const current = dom.selExportFactoryTarget.value;
+        if (!["itch-zip", "telegram-miniapp", "discord-activity", "desktop-launcher-zip"].includes(current)) {
+          dom.selExportFactoryTarget.value = "desktop-launcher-zip";
+        }
+      }
+    }
+    localizedText(dom.exportFactoryStatus);
+    dom.exportFactoryChecks.replaceChildren();
+    dom.godotDesktopTplStatus.replaceChildren();
+    renderExportFactoryProfileMeta();
+    renderGodotDesktopSection();
+    dom.exportFactoryModal.classList.add("open");
+    dom.exportFactoryModal.setAttribute("aria-hidden", "false");
+    void refreshExportTargetProfiles();
+  }
+
+  function closeExportFactoryModal(): void {
+    requests.factory++;
+    exportFactoryBusy = false;
+    dom.exportFactoryModal.classList.remove("open");
+    dom.exportFactoryModal.setAttribute("aria-hidden", "true");
+  }
+
+  async function handleExportFactoryRun(): Promise<void> {
+    if (exportFactoryBusy) return;
+    const target = getExportTarget();
+    if (!target?.revision) {
+      shell.showToast(t("export.noRevision"));
+      return;
+    }
+    if (typeof desktop.exportTargetPackage !== "function") {
+      shell.showToast(t("export.unavailable"), 3600);
+      return;
+    }
+    const targetId = dom.selExportFactoryTarget.value || "mraid";
+    const profile = exportProfiles.get(targetId) ?? FALLBACK_EXPORT_PROFILES[0]!;
+    const ctaCheck = validatePlayableCtaUrlInput(dom.inpExportFactoryCta.value);
+    if (!ctaCheck.ok) {
+      shell.showToast(t("export.invalidCta"), 3600);
+      return;
+    }
+    const ext = profile.format === "html" ? "html" : "zip";
+    const defaultName = `${target.slug}-v${target.revision}-${targetId}.${ext}`;
+    const current = beginExportRequest("factory");
+    const orientation = dom.selExportFactoryOrientation.value === "portrait" ? "portrait" : "landscape";
+    const appId = dom.inpExportFactoryAppId.value.trim();
+    const snap = projectState.snapshot;
+    exportFactoryBusy = true;
+    localizedText(dom.exportFactoryStatus, "export.packagingNow");
+    renderExportFactoryProfileMeta();
+    renderGodotDesktopSection();
+    try {
+      const picked =
+        profile.format === "html"
+          ? typeof desktop.pickExportHtmlPath === "function"
+            ? await desktop.pickExportHtmlPath(defaultName)
+            : { canceled: true as const }
+          : await desktop.pickExportZipPath(defaultName);
+      if (!current()) return;
+      if (picked.canceled) {
+        localizedText(dom.exportFactoryStatus);
+        return;
+      }
+      const res = await desktop.exportTargetPackage({
+        ...target.scope,
+        revision: target.revision,
+        targetId,
+        outPath: picked.path,
+        ...(snap?.project.name ? { title: snap.project.name } : {}),
+        ...(ctaCheck.url ? { ctaUrl: ctaCheck.url } : {}),
+        orientation,
+        ...(appId ? { appId } : {}),
+      });
+      if (!current()) return;
+      const nodes: HTMLElement[] = [];
+      const banner = document.createElement("div");
+      banner.className = "export-summary-banner";
+      const headline = document.createElement("strong");
+      const label = document.createElement("strong");
+      localizedText(label, profile.outputKind ? "export.scaffold" : res.compliant ? "export.pass" : "export.warn");
+      headline.append(label, ` · ${profile.label} (${res.format.toUpperCase()})`);
+      const stats = document.createElement("span");
+      stats.className = "agent-muted";
+      localizedText(stats, "export.stats", {
+        bytes: formatBytes(res.bytes), compressed: formatBytes(res.gzipBytes),
+        count: res.files.length, digest: res.sha256Hex.slice(0, 12),
+      });
+      const pathLine = document.createElement("span");
+      pathLine.className = "agent-muted";
+      localizedText(pathLine, "export.output", { path: res.outPath });
+      banner.append(headline, stats, pathLine);
+      nodes.push(banner);
+      for (const chk of res.checks) {
+        const badgeText = chk.status === "pass" ? "PASS" : chk.status === "warn" ? "WARN" : "FAIL";
+        nodes.push(createCheckRow(chk.status, badgeText, chk.message,
+          chk.id === "platform_scaffold" ? { key: "export.scaffoldCheck" } : undefined));
+      }
+      dom.exportFactoryChecks.replaceChildren(...nodes);
+      localizedText(dom.exportFactoryStatus, res.checks.some((check) => check.status !== "pass") ? "export.completedWarn" : "export.completed");
+      if (projectState.snapshot?.projectSessionId === target.scope.projectSessionId) {
+        context.stream.addNote(
+          "agent",
+          `已通过多渠道导出工坊输出「${profile.label}」（v${target.revision}，${formatBytes(res.bytes)}，gzip ${formatBytes(res.gzipBytes)}）。`,
+          { subtext: res.outPath },
+        );
+      }
+      shell.showToast(t("export.done", { profile: profile.label }), 3600);
+    } catch (err) {
+      if (!current()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      localizedText(dom.exportFactoryStatus, "export.error", { error: msg });
+      dom.exportFactoryChecks.replaceChildren(createCheckRow("fail", "ERROR", msg));
+      shell.showToast(t("export.error", { error: msg }), 4200);
+    } finally {
+      if (current()) {
+        exportFactoryBusy = false;
+        renderExportFactoryProfileMeta();
+        renderGodotDesktopSection();
+      }
+    }
+  }
+
+  async function handleCheckGodotDesktopTemplates(): Promise<void> {
+    if (exportFactoryBusy) return;
+    if (typeof desktop.checkGodotDesktopTemplates !== "function") {
+      shell.showToast(t("export.godotUnsupportedCheck"), 3600);
+      return;
+    }
+    const target = getExportTarget();
+    if (!target?.revision || target.engineId !== "godot-4") return;
+    const current = beginExportRequest("factory");
+    const platform = dom.selGodotDesktopPlatform.value as GodotDesktopPlatform;
+    const arch = dom.selGodotDesktopArch.value as GodotDesktopArch;
+    dom.godotDesktopTplStatus.replaceChildren(createCheckRow("warn", "CHECK", "", { key: "export.godotChecking", params: { platform, arch } }));
+    try {
+      const res = await desktop.checkGodotDesktopTemplates({ ...target.scope, platform, arch });
+      if (!current()) return;
+      const rows: HTMLElement[] = [
+        createCheckRow(
+          res.ok ? "pass" : "fail",
+          res.ok ? "READY" : "MISSING",
+          "",
+          {
+            key: res.ok ? "export.godotTemplatesReady" : "export.godotTemplatesMissing",
+            params: { platform: res.platform, arch: res.arch, detail: res.guidance ? ` · ${res.guidance}` : "" },
+          },
+        ),
+      ];
+      if (res.missingFiles?.length) {
+        rows.push(createCheckRow("warn", "FILES", "", { key: "export.godotMissingFiles", params: { files: res.missingFiles.join(", ") } }));
+      }
+      if (res.downloadUrl && /^https:\/\//i.test(res.downloadUrl)) {
+        const dlUrl = res.downloadUrl;
+        const actWrap = document.createElement("div");
+        actWrap.className = "export-summary-actions";
+        const btnOpen = document.createElement("button");
+        btnOpen.type = "button";
+        btnOpen.className = "outline-btn";
+        localizedText(btnOpen, "export.godotDownload");
+        btnOpen.addEventListener("click", () => {
+          if (typeof desktop.openExternalUrl === "function") {
+            void desktop.openExternalUrl({ url: dlUrl });
+          } else {
+            void shell.copyTextWithToast(dlUrl, t("export.godotDownload"));
+          }
+        });
+        actWrap.appendChild(btnOpen);
+        rows.push(actWrap);
+      }
+      dom.godotDesktopTplStatus.replaceChildren(...rows);
+    } catch (err) {
+      if (!current()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      dom.godotDesktopTplStatus.replaceChildren(createCheckRow("fail", "ERROR", msg));
+    }
+  }
+
+  async function handleExportGodotDesktop(): Promise<void> {
+    if (exportFactoryBusy) return;
+    const target = getExportTarget();
+    if (!target?.revision || target.engineId !== "godot-4") {
+      shell.showToast(t("export.godotBuiltOnly"));
+      return;
+    }
+    if (typeof desktop.exportGodotDesktop !== "function") {
+      shell.showToast(t("export.godotUnsupportedExport"), 3600);
+      return;
+    }
+    const platform = dom.selGodotDesktopPlatform.value as GodotDesktopPlatform;
+    const arch = dom.selGodotDesktopArch.value as GodotDesktopArch;
+    const platformSlug = platform.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const current = beginExportRequest("factory");
+    const appName = dom.inpGodotDesktopAppName.value.trim();
+    const bundleIdentifier = dom.inpGodotDesktopBundleId.value.trim();
+    exportFactoryBusy = true;
+    renderExportFactoryProfileMeta();
+    renderGodotDesktopSection();
+    dom.godotDesktopTplStatus.replaceChildren(createCheckRow("warn", "EXPORT", "", { key: "export.godotExporting", params: { platform, arch } }));
+    try {
+      const picked = await desktop.pickExportZipPath(`${target.slug}-v${target.revision}-${platformSlug}-${arch}.zip`);
+      if (!current()) return;
+      if (picked.canceled) {
+        dom.godotDesktopTplStatus.replaceChildren();
+        return;
+      }
+      const res = await desktop.exportGodotDesktop({
+        ...target.scope,
+        revision: target.revision,
+        platform,
+        arch,
+        outPath: picked.path,
+        ...(appName ? { appName } : {}),
+        ...(bundleIdentifier ? { bundleIdentifier } : {}),
+      });
+      if (!current()) return;
+      dom.godotDesktopTplStatus.replaceChildren(
+        createCheckRow(
+          "pass",
+          "DONE",
+          "",
+          { key: "export.godotDone", params: {
+            platform: res.platform, arch: res.arch, bytes: formatBytes(res.bytes),
+            seconds: (res.durationMs / 1000).toFixed(1), path: res.outPath,
+          } },
+        ),
+      );
+      if (projectState.snapshot?.projectSessionId === target.scope.projectSessionId) {
+        context.stream.addNote(
+          "agent",
+          `已导出 Godot 4 原生桌面包（${res.platform} / ${res.arch}，v${target.revision}，${formatBytes(res.bytes)}）。`,
+          { subtext: res.outPath },
+        );
+      }
+      shell.showToast(t("export.godotToast", { platform: res.platform }), 3600);
+    } catch (err) {
+      if (!current()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      dom.godotDesktopTplStatus.replaceChildren(createCheckRow("fail", "FAIL", msg));
+      shell.showToast(t("export.godotError", { error: msg }), 4200);
+    } finally {
+      if (current()) {
+        exportFactoryBusy = false;
+        renderExportFactoryProfileMeta();
+        renderGodotDesktopSection();
+      }
+    }
+  }
+
+  function renderCloudPublishForm(): void {
+    const providerId = (dom.selCloudProvider.value || "cloudflare-pages") as CloudProviderId;
+    dom.cloudFieldsCloudflare.classList.toggle("hidden", providerId !== "cloudflare-pages");
+    dom.cloudFieldsS3.classList.toggle("hidden", providerId !== "s3-r2");
+    dom.cloudFieldsGithub.classList.toggle("hidden", providerId !== "github-pages");
+    dom.cloudFieldsByo.classList.toggle("hidden", providerId !== "byo-zip");
+
+    const needsSecret = providerId !== "byo-zip";
+    dom.cloudSecretSection.classList.toggle("hidden", !needsSecret);
+    dom.cloudVerifyLiveRow.classList.toggle("hidden", !needsSecret);
+
+    if (providerId !== "byo-zip") {
+      const key = providerId === "cloudflare-pages" ? "cf" : providerId === "s3-r2" ? "s3" : "github";
+      localizedText(dom.cloudSecretLabel, `cloud.${key}SecretLabel`);
+      localizedText(dom.cloudSecretHint, `cloud.${key}SecretHint`);
+      dom.inpCloudSecret.setAttribute("data-i18n-placeholder", `cloud.${key}SecretPlaceholder`);
+      dom.inpCloudSecret.placeholder = t(`cloud.${key}SecretPlaceholder`);
+    }
+
+    const configured = configuredDeployProviders.has(providerId);
+    localizedText(dom.cloudSecretBadge, configured ? "cloud.credentialSaved" : "cloud.notConfigured");
+    dom.cloudSecretBadge.classList.toggle("is-ready", configured);
+    dom.selCloudProvider.disabled = cloudPublishBusy;
+    dom.btnCloudDeleteSecret.disabled = !configured || cloudPublishBusy;
+    dom.btnCloudSaveSecret.disabled = cloudPublishBusy;
+    dom.btnCloudPublishRun.disabled = cloudPublishBusy || !getExportTarget()?.revision;
+    localizedText(dom.btnCloudPublishRun, providerId === "byo-zip" ? "cloud.package" :
+      dom.chkCloudVerifyLive.checked ? "cloud.publishVerify" : "cloud.publish");
+  }
+
+  async function refreshCloudConfiguredProviders(): Promise<void> {
+    const current = beginExportRequest("cloud");
+    try {
+      const list = await desktop.listDeploySecrets();
+      if (!current()) return;
+      configuredDeployProviders = new Set(list);
+      renderCloudPublishForm();
+    } catch {
+      // ignore
+    }
+  }
+
+  function openCloudPublishModal(): void {
+    dom.exportPopover.classList.remove("open");
+    const target = getExportTarget();
+    localizedText(dom.cloudPublishTargetMeta, target ? "cloud.targetLabel" : "cloud.noRevision",
+      target ? { target: target.label, engine: engineDisplayName(target.engineId) } : undefined);
+    if (target && !dom.inpCfProjectName.value.trim()) {
+      dom.inpCfProjectName.value = target.slug.slice(0, 56);
+    }
+    dom.inpCloudSecret.value = "";
+    localizedText(dom.cloudPublishStatus, "app.ready");
+    dom.cloudPublishResult.classList.add("hidden");
+    dom.cloudPublishResult.replaceChildren();
+    renderCloudPublishForm();
+    dom.cloudPublishModal.classList.add("open");
+    dom.cloudPublishModal.setAttribute("aria-hidden", "false");
+    void refreshCloudConfiguredProviders();
+  }
+
+  function closeCloudPublishModal(): void {
+    requests.cloud++;
+    cloudPublishBusy = false;
+    dom.cloudPublishModal.classList.remove("open");
+    dom.cloudPublishModal.setAttribute("aria-hidden", "true");
+    dom.inpCloudSecret.value = "";
+  }
+
+  async function saveCloudProviderSecretIfEntered(
+    providerId: Exclude<CloudProviderId, "byo-zip">,
+    current: () => boolean,
+  ): Promise<boolean> {
+    const secret = dom.inpCloudSecret.value.trim();
+    if (!secret || !current()) return false;
+    const req = providerId === "s3-r2" ? {
+      providerId,
+      secret,
+      endpoint: dom.inpS3Endpoint.value.trim(),
+      accessKeyId: dom.inpS3AccessKeyId.value.trim(),
+    } : { providerId, secret };
+    if (req.providerId === "s3-r2" && (!req.endpoint || !req.accessKeyId)) {
+      throw new Error(context.settings.t("cloud.s3CredentialFields"));
+    }
+    dom.inpCloudSecret.value = "";
+    const res = await desktop.setDeploySecret(req);
+    if (!current()) return false;
+    configuredDeployProviders = new Set(res.configuredProviders);
+    renderCloudPublishForm();
+    return true;
+  }
+
+  async function handleSaveCloudSecret(): Promise<void> {
+    const providerId = dom.selCloudProvider.value as CloudProviderId;
+    if (providerId === "byo-zip" || cloudPublishBusy) return;
+    if (!dom.inpCloudSecret.value.trim()) {
+      shell.showToast(context.settings.t("cloud.enterSecret"));
+      dom.inpCloudSecret.focus();
+      return;
+    }
+    const current = beginExportRequest("cloud");
+    cloudPublishBusy = true;
+    renderCloudPublishForm();
+    try {
+      if (await saveCloudProviderSecretIfEntered(providerId, current)) {
+        shell.showToast(context.settings.t("cloud.savedSecret", { provider: providerId }));
+      }
+    } catch (err) {
+      if (current()) shell.showToast(context.settings.t("cloud.saveError", { error: String(err) }), 4200);
+    } finally {
+      if (current()) finishCloudOperation();
+    }
+  }
+
+  async function handleDeleteCloudSecret(): Promise<void> {
+    const providerId = dom.selCloudProvider.value as CloudProviderId;
+    if (providerId === "byo-zip" || cloudPublishBusy) return;
+    const current = beginExportRequest("cloud");
+    cloudPublishBusy = true;
+    renderCloudPublishForm();
+    try {
+      const res = await desktop.deleteDeploySecret({ providerId });
+      if (!current()) return;
+      configuredDeployProviders = new Set(res.configuredProviders);
+      dom.inpCloudSecret.value = "";
+      shell.showToast(context.settings.t("cloud.deletedSecret", { provider: providerId }));
+    } catch (err) {
+      if (current()) shell.showToast(context.settings.t("cloud.deleteError", { error: String(err) }), 4200);
+    } finally {
+      if (current()) finishCloudOperation();
+    }
+  }
+
+  function finishCloudOperation(): void {
+    cloudPublishBusy = false;
+    renderCloudPublishForm();
+  }
+
+  async function handleCloudPublishRun(): Promise<void> {
+    if (cloudPublishBusy) return;
+    const target = getExportTarget();
+    if (!target?.revision) {
+      shell.showToast(t("cloud.noRevision"));
+      return;
+    }
+    if (typeof desktop.publishProjectToCloud !== "function") {
+      shell.showToast(t("cloud.notSupported"), 3600);
+      return;
+    }
+    const providerId = (dom.selCloudProvider.value || "cloudflare-pages") as CloudProviderId;
+    const config: Record<string, unknown> = {};
+    let outZipPath: string | undefined;
+
+    if (providerId === "cloudflare-pages") {
+      const accountId = dom.inpCfAccountId.value.trim();
+      const projectName = dom.inpCfProjectName.value.trim();
+      if (!accountId || !projectName) {
+        shell.showToast(t("cloud.cfFields"));
+        return;
+      }
+      config.accountId = accountId;
+      config.projectName = projectName;
+      if (dom.inpCfBranch.value.trim()) config.branch = dom.inpCfBranch.value.trim();
+      if (dom.inpCfCustomUrl.value.trim()) config.customLiveUrl = dom.inpCfCustomUrl.value.trim();
+    } else if (providerId === "s3-r2") {
+      const bucket = dom.inpS3Bucket.value.trim();
+      const region = dom.inpS3Region.value.trim() || "auto";
+      const endpoint = dom.inpS3Endpoint.value.trim();
+      const publicBaseUrl = dom.inpS3PublicUrl.value.trim();
+      if (!bucket || !endpoint || !publicBaseUrl) {
+        shell.showToast(t("cloud.s3Fields"));
+        return;
+      }
+      config.bucket = bucket;
+      config.region = region;
+      config.endpoint = endpoint;
+      config.publicBaseUrl = publicBaseUrl;
+      if (dom.inpS3Prefix.value.trim()) config.keyPrefix = dom.inpS3Prefix.value.trim();
+    } else if (providerId === "github-pages") {
+      const owner = dom.inpGhOwner.value.trim();
+      const repo = dom.inpGhRepo.value.trim();
+      if (!owner || !repo) {
+        shell.showToast(t("cloud.githubFields"));
+        return;
+      }
+      config.owner = owner;
+      config.repo = repo;
+      if (dom.inpGhBranch.value.trim()) config.branch = dom.inpGhBranch.value.trim();
+      if (dom.inpGhCname.value.trim()) config.cname = dom.inpGhCname.value.trim();
+    } else {
+      config.includeDoubleClickLaunchers = dom.chkByoLaunchers.checked;
+      if (dom.inpByoPlannedUrl.value.trim()) config.plannedLiveUrl = dom.inpByoPlannedUrl.value.trim();
+    }
+
+    const current = beginExportRequest("cloud");
+    const verifyLive = providerId !== "byo-zip" && dom.chkCloudVerifyLive.checked;
+    cloudPublishBusy = true;
+    localizedText(dom.cloudPublishStatus, providerId === "byo-zip" ? "cloud.packageNow" : verifyLive ? "cloud.verifyNow" : "cloud.uploadNow");
+    renderCloudPublishForm();
+    try {
+      if (providerId === "byo-zip") {
+        const picked = await desktop.pickExportZipPath(`${target.slug}-v${target.revision}-deploy.zip`);
+        if (!current()) return;
+        if (picked.canceled) {
+          localizedText(dom.cloudPublishStatus, "app.ready");
+          return;
+        }
+        outZipPath = picked.path;
+      } else {
+        await saveCloudProviderSecretIfEntered(providerId, current);
+        if (!current()) return;
+      }
+      const res = await desktop.publishProjectToCloud({
+        ...target.scope,
+        revision: target.revision,
+        providerId,
+        config,
+        ...(outZipPath ? { outZipPath } : {}),
+        verifyLive,
+      });
+      if (!current()) return;
+      const nodes: HTMLElement[] = [];
+      const summary = document.createElement("div");
+      summary.className = "export-summary-banner";
+      const titleEl = document.createElement("strong");
+      const resultTitle = res.verifiedLive ? "cloud.verifiedTitle" : res.ok ? "cloud.packagedTitle" : "cloud.pendingTitle";
+      localizedText(titleEl, resultTitle, { provider: res.providerId });
+      const detailEl = document.createElement("span");
+      detailEl.className = "agent-muted";
+      localizedText(detailEl, "cloud.fileStats", { count: res.uploadedFiles, bytes: formatBytes(res.totalBytes) });
+      summary.append(titleEl, detailEl);
+      if (res.deploymentId) {
+        const deployment = document.createElement("span");
+        deployment.className = "agent-muted";
+        localizedText(deployment, "cloud.deployment", { id: res.deploymentId });
+        summary.appendChild(deployment);
+      }
+
+      if (res.url) {
+        const urlEl = document.createElement("span");
+        urlEl.className = "agent-muted";
+        localizedText(urlEl, "cloud.liveUrl", { url: res.url });
+        summary.appendChild(urlEl);
+
+        const actions = document.createElement("div");
+        actions.className = "export-summary-actions";
+        const btnCopy = document.createElement("button");
+        btnCopy.type = "button";
+        btnCopy.className = "outline-btn";
+        localizedText(btnCopy, "cloud.copyLink");
+        btnCopy.addEventListener("click", () => void shell.copyTextWithToast(res.url!, t("cloud.link")));
+        actions.appendChild(btnCopy);
+        if (/^https:\/\//i.test(res.url)) {
+          const liveUrl = res.url;
+          const btnOpen = document.createElement("button");
+          btnOpen.type = "button";
+          btnOpen.className = "primary-btn";
+          localizedText(btnOpen, "cloud.openGame");
+          btnOpen.addEventListener("click", () => {
+            if (typeof desktop.openExternalUrl === "function") {
+              void desktop.openExternalUrl({ url: liveUrl });
+            } else {
+              void shell.copyTextWithToast(liveUrl, t("cloud.link"));
+            }
+          });
+          actions.appendChild(btnOpen);
+        }
+        summary.appendChild(actions);
+      }
+      if (res.outZipPath) {
+        const zipEl = document.createElement("span");
+        zipEl.className = "agent-muted";
+        localizedText(zipEl, "cloud.zipPath", { path: res.outZipPath });
+        summary.appendChild(zipEl);
+      }
+      nodes.push(summary);
+      nodes.push(
+        createCheckRow(
+          res.verifiedLive || (providerId === "byo-zip" && res.ok) ? "pass" : "warn",
+          res.verifiedLive ? "LIVE" : res.ok ? "OK" : "VERIFY",
+          "",
+          { key: res.verifiedLive ? "cloud.verifiedDetail" : res.ok ? "cloud.zipDetail" : "cloud.pendingDetail" },
+        ),
+      );
+      for (const warn of res.warnings) {
+        nodes.push(createCheckRow("warn", "WARN", warn));
+      }
+      dom.cloudPublishResult.classList.remove("hidden");
+      dom.cloudPublishResult.replaceChildren(...nodes);
+      localizedText(dom.cloudPublishStatus, res.verifiedLive ? "cloud.verified" : res.ok ? "cloud.packagedTitle" : "cloud.pending");
+      if (projectState.snapshot?.projectSessionId === target.scope.projectSessionId) {
+        const noteSubtext = res.url || res.outZipPath;
+        context.stream.addNote(
+          "agent",
+          t(resultTitle, { provider: res.providerId }),
+          noteSubtext ? { subtext: noteSubtext } : undefined,
+        );
+        void context.projects.refreshSnapshot(target.scope.projectSessionId);
+      }
+      shell.showToast(t(res.verifiedLive ? "cloud.verified" : res.ok ? "cloud.packagedTitle" : "cloud.pending"), 4000);
+    } catch (err) {
+      if (!current()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      localizedText(dom.cloudPublishStatus, "cloud.error", { error: msg });
+      dom.cloudPublishResult.classList.remove("hidden");
+      dom.cloudPublishResult.replaceChildren(createCheckRow("fail", "FAIL", msg));
+      shell.showToast(t("cloud.error", { error: msg }), 4200);
+    } finally {
+      if (current()) finishCloudOperation();
+    }
   }
 
   async function handleExportSingleHtml(playableAdMode: PlayableAdMode = "standard"): Promise<void> {
@@ -127,10 +861,10 @@ export function createExportPopover(context: ExportPopoverContext) {
     }
     const { scope, revision, slug } = target;
     const defaultName = isMraid ? `${slug}-v${revision}-mraid.html` : `${slug}-v${revision}.html`;
-    const picked = await desktop.pickExportHtmlPath(defaultName);
-    if (picked.canceled) return;
-
+    const current = beginExportRequest("quick");
     try {
+      const picked = await desktop.pickExportHtmlPath(defaultName);
+      if (!current() || picked.canceled) return;
       const res = await desktop.exportSingleFileHtml({
         ...scope,
         revision,
@@ -138,6 +872,7 @@ export function createExportPopover(context: ExportPopoverContext) {
         playableAdMode,
         ...(ctaUrl ? { ctaUrl } : {}),
       });
+      if (!current()) return;
       const budget = formatPlayableAdBudgetBadge(res.htmlBytes, res.gzipBytes, res.budgetTier);
       const modeLabel = res.playableAdMode === "mraid" ? "MRAID 试玩广告单文件 HTML" : "单文件离线 HTML";
       if (projectState.snapshot?.projectSessionId === scope.projectSessionId) {
@@ -149,6 +884,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       }
       shell.showToast(`已导出${modeLabel}（${budget.detailZh}）`, 4200);
     } catch (err) {
+      if (!current()) return;
       shell.showToast(`单文件 HTML 导出失败：${err instanceof Error ? err.message : String(err)}`, 4200);
     }
   }
@@ -175,11 +911,64 @@ export function createExportPopover(context: ExportPopoverContext) {
       void handleExportSourceZip();
     });
     dom.btnExportSourceZip.addEventListener("click", () => void handleExportSourceZip());
+    dom.btnOpenExportFactory.addEventListener("click", () => openExportFactoryModal());
+    dom.btnOpenCloudPublish.addEventListener("click", () => openCloudPublishModal());
+
+    // Export Factory Modal events
+    dom.btnCloseExportFactory.addEventListener("click", () => closeExportFactoryModal());
+    dom.btnExportFactoryDone.addEventListener("click", () => closeExportFactoryModal());
+    dom.exportFactoryModal.addEventListener("click", (e) => {
+      if (e.target === dom.exportFactoryModal) closeExportFactoryModal();
+    });
+    dom.selExportFactoryTarget.addEventListener("change", () => {
+      requests.factory++;
+      dom.exportFactoryChecks.replaceChildren();
+      localizedText(dom.exportFactoryStatus);
+      renderExportFactoryProfileMeta();
+    });
+    dom.btnExportFactoryRun.addEventListener("click", () => void handleExportFactoryRun());
+    dom.selGodotDesktopPlatform.addEventListener("change", () => {
+      const platform = dom.selGodotDesktopPlatform.value as GodotDesktopPlatform;
+      dom.selGodotDesktopArch.value = platform === "macOS" ? "universal" : "x86_64";
+      requests.factory++;
+      dom.godotDesktopTplStatus.replaceChildren();
+    });
+    dom.selGodotDesktopArch.addEventListener("change", () => {
+      requests.factory++;
+      dom.godotDesktopTplStatus.replaceChildren();
+    });
+    dom.btnCheckGodotDesktopTpl.addEventListener("click", () => void handleCheckGodotDesktopTemplates());
+    dom.btnExportGodotDesktop.addEventListener("click", () => void handleExportGodotDesktop());
+
+    // Cloud Publish Modal events
+    dom.btnCloseCloudPublish.addEventListener("click", () => closeCloudPublishModal());
+    dom.btnCloudPublishCancel.addEventListener("click", () => closeCloudPublishModal());
+    dom.cloudPublishModal.addEventListener("click", (e) => {
+      if (e.target === dom.cloudPublishModal) closeCloudPublishModal();
+    });
+    dom.selCloudProvider.addEventListener("change", () => {
+      requests.cloud++;
+      dom.inpCloudSecret.value = "";
+      dom.cloudPublishResult.classList.add("hidden");
+      dom.cloudPublishResult.replaceChildren();
+      localizedText(dom.cloudPublishStatus, "app.ready");
+      renderCloudPublishForm();
+      void refreshCloudConfiguredProviders();
+    });
+    dom.chkCloudVerifyLive.addEventListener("change", renderCloudPublishForm);
+    dom.btnCloudSaveSecret.addEventListener("click", () => void handleSaveCloudSecret());
+    dom.btnCloudDeleteSecret.addEventListener("click", () => void handleDeleteCloudSecret());
+    dom.btnCloudPublishRun.addEventListener("click", () => void handleCloudPublishRun());
   }
 
   return {
     bindEvents,
+    closeCloudPublishModal,
+    closeExportFactoryModal,
     getExportTarget,
+    invalidateProjectOperations,
+    openCloudPublishModal,
+    openExportFactoryModal,
     renderExportPopover,
   };
 }

@@ -15,7 +15,7 @@ import {
 import type { CasStorageUsage, StudioEngineCatalogItem, StudioProjectSnapshot } from "./types.js";
 
 type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
-  "assets" | "desktop" | "dom" | "preview" | "revisions" | "settings" | "shell" | "skills"
+  "assets" | "desktop" | "dom" | "exporter" | "preview" | "revisions" | "settings" | "shell" | "skills"
   | "stage" | "state" | "stream" | "tuning" | "turns"
 >;
 
@@ -797,6 +797,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   function resetWorkspacePanels(): void {
+    context.turns.clearPromptQueueAndRetry("workspace_reset");
+    context.exporter.closeExportFactoryModal();
+    context.exporter.closeCloudPublishModal();
     context.skills.resetProjectSkillContext();
     context.preview.cancelStageRecording();
     context.preview.resetWave3Tools();
@@ -822,6 +825,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const syncChanged = wasSyncPending !== projectState.workspaceSyncPending;
     context.assets.syncArtBibleSnapshot(snap, syncChanged);
     if (sessionChanged) {
+      context.exporter.invalidateProjectOperations();
+      context.settings.refreshStudioForProject();
       stageState.aiPreviewPending = false;
       stageState.aiRevisionDraft = null;
       stageState.creatorTarget = null;
@@ -837,6 +842,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       context.revisions.renderCodeFileTree();
     }
     context.revisions.updateCodeEditorChrome();
+    context.turns.drainPromptQueueIfIdle();
     if (snap && !projectState.projectSwitching && !projectState.workspaceSyncPending &&
         (sessionChanged || revisionChanged || syncChanged)) {
       if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
@@ -966,6 +972,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       context.settings.renderGodotUi();
       void refreshStorageUsage();
       void refreshManagedProjects();
+      context.turns.drainPromptQueueIfIdle();
     } catch (err) {
       turnState.isBootstrapping = false;
       turnState.activeTurnToken = null;
@@ -1060,6 +1067,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     projectState.projectSwitching = true;
+    context.turns.clearPromptQueueAndRetry("project_switch");
+    context.exporter.closeExportFactoryModal();
+    context.exporter.closeCloudPublishModal();
     context.preview.closeClipStudioModal();
     context.skills.resetProjectSkillContext();
     try {
@@ -1112,6 +1122,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
     closeNewProjectModal();
     projectState.projectSwitching = true;
+    context.turns.clearPromptQueueAndRetry("project_switch");
+    context.exporter.closeExportFactoryModal();
+    context.exporter.closeCloudPublishModal();
     context.preview.closeClipStudioModal();
     context.skills.resetProjectSkillContext();
     try {

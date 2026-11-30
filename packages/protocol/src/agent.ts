@@ -230,6 +230,13 @@ export type ExecutionPlanProposal = z.infer<typeof ExecutionPlanProposalSchema>;
 export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli", "claude-code"]);
 export type AiEngineMode = z.infer<typeof AiEngineModeSchema>;
 
+export const DEPLOY_CREDENTIAL_PROVIDER_IDS = ["cloudflare-pages", "s3-r2", "github-pages"] as const;
+
+export function isDeployCredentialId(providerId: string): boolean {
+  const id = providerId.trim().toLowerCase();
+  return id.startsWith("deploy:") || DEPLOY_CREDENTIAL_PROVIDER_IDS.some((provider) => provider === id);
+}
+
 export const ByokPresetIdSchema = z.enum([
   "openai",
   "anthropic",

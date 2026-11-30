@@ -1,0 +1,231 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  checkForAppUpdates,
+  compareSemver,
+  runDesktopReleaseCheck,
+} from "./release-check.js";
+
+const dirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pm-release-check-"));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  for (const d of dirs.splice(0)) {
+    await rm(d, { recursive: true, force: true });
+  }
+});
+
+describe("compareSemver", () => {
+  it("compares standard and prerelease SemVer 2.0 versions accurately", () => {
+    expect(compareSemver("1.0.0", "1.0.0")).toBe(0);
+    expect(compareSemver("v1.2.3", "1.2.3+build.9")).toBe(0);
+    expect(compareSemver("1.2.3", "1.2.4")).toBe(-1);
+    expect(compareSemver("2.0.0", "1.9.9")).toBe(1);
+    expect(compareSemver("1.0.0-alpha.1", "1.0.0-alpha.2")).toBe(-1);
+    expect(compareSemver("1.0.0-alpha.2", "1.0.0-beta.1")).toBe(-1);
+    expect(compareSemver("1.0.0-beta.1", "1.0.0")).toBe(-1);
+    expect(() => compareSemver("not-a-version", "1.0.0")).toThrow(/Invalid SemVer/);
+  });
+});
+
+describe("checkForAppUpdates", () => {
+  it("stays strictly disabled during smoke tests and opt-out with zero network calls", async () => {
+    const dir = await makeTempDir();
+    const fetchImpl = vi.fn();
+
+    const smoke = await checkForAppUpdates({
+      currentVersion: "0.1.0",
+      cacheFilePath: path.join(dir, "cache.json"),
+      isSmokeTest: true,
+      fetchImpl,
+    });
+    expect(smoke.status).toBe("disabled");
+    expect(smoke.reason).toBe("smoke_test");
+
+    const optedOut = await checkForAppUpdates({
+      currentVersion: "0.1.0",
+      cacheFilePath: path.join(dir, "cache.json"),
+      optOut: true,
+      fetchImpl,
+    });
+    expect(optedOut.status).toBe("disabled");
+    expect(optedOut.reason).toBe("opt_out");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("fetches GitHub latest release with redirect:manual, caches for TTL, and refreshes after TTL", async () => {
+    const dir = await makeTempDir();
+    const cacheFilePath = path.join(dir, "update-cache.json");
+    const calls: Array<{ url: string; redirect: string | undefined }> = [];
+
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, redirect: init?.redirect });
+      return new Response(
+        JSON.stringify({
+          tag_name: "v0.4.0",
+          html_url: "https://github.com/whitetowerai/pressmake/releases/tag/v0.4.0",
+          published_at: "2026-11-30T10:00:00Z",
+          body: "Multiplayer SDK & Export Factory",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const t0 = 1_700_000_000_000;
+    const first = await checkForAppUpdates({
+      currentVersion: "0.1.0",
+      repoSlug: "whitetowerai/pressmake",
+      cacheFilePath,
+      fetchImpl,
+      nowMs: t0,
+      ttlMs: 6 * 60 * 60 * 1000,
+    });
+
+    expect(first.status).toBe("update_available");
+    expect(first.updateAvailable).toBe(true);
+    expect(first.latestVersion).toBe("0.4.0");
+    expect(first.fromCache).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.github.com/repos/whitetowerai/pressmake/releases/latest");
+    expect(calls[0]!.redirect).toBe("manual");
+
+    // Within 6h TTL -> served from cache with 0 network calls
+    const cached = await checkForAppUpdates({
+      currentVersion: "0.1.0",
+      repoSlug: "whitetowerai/pressmake",
+      cacheFilePath,
+      fetchImpl,
+      nowMs: t0 + 60_000,
+      ttlMs: 6 * 60 * 60 * 1000,
+    });
+    expect(cached.fromCache).toBe(true);
+    expect(cached.status).toBe("update_available");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // After TTL -> re-fetches; if currentVersion is already 0.4.0 -> up_to_date
+    const refreshed = await checkForAppUpdates({
+      currentVersion: "0.4.0",
+      repoSlug: "whitetowerai/pressmake",
+      cacheFilePath,
+      fetchImpl,
+      nowMs: t0 + 7 * 60 * 60 * 1000,
+      ttlMs: 6 * 60 * 60 * 1000,
+    });
+    expect(refreshed.fromCache).toBe(false);
+    expect(refreshed.status).toBe("up_to_date");
+    expect(refreshed.updateAvailable).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts a stalled response body after the headers arrive", async () => {
+    const dir = await makeTempDir();
+    const body = new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"tag_name":')); },
+    });
+    let signal: AbortSignal | null | undefined;
+    const result = await checkForAppUpdates({
+      currentVersion: "0.1.0", cacheFilePath: path.join(dir, "updates.json"), timeoutMs: 20,
+      fetchImpl: async (_url, init) => {
+        signal = init?.signal;
+        return new Response(body, { status: 200 });
+      },
+    });
+    expect(result).toMatchObject({ status: "error", error: expect.stringMatching(/timed out/i) });
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("blocks 3xx redirects and handles offline/network errors gracefully without throwing", async () => {
+    const dir = await makeTempDir();
+
+    const redirectRes = await checkForAppUpdates({
+      currentVersion: "0.1.0",
+      cacheFilePath: path.join(dir, "c1.json"),
+      fetchImpl: async () => new Response(null, { status: 302, headers: { Location: "http://evil.invalid" } }),
+    });
+    expect(redirectRes.status).toBe("error");
+    expect(redirectRes.error).toMatch(/redirect/i);
+
+    const offlineRes = await checkForAppUpdates({
+      currentVersion: "0.1.0",
+      cacheFilePath: path.join(dir, "c2.json"),
+      fetchImpl: async () => {
+        throw new Error("ENOTFOUND api.github.com");
+      },
+    });
+    expect(offlineRes.status).toBe("error");
+    expect(offlineRes.updateAvailable).toBe(false);
+    expect(offlineRes.error).toContain("ENOTFOUND");
+
+    const fetchSpy = vi.fn();
+    for (const badSlug of ["./repo", "../repo", "owner/.", "owner/..", "owner/foo..bar", "a..b/repo"]) {
+      const res = await checkForAppUpdates({
+        currentVersion: "0.1.0",
+        repoSlug: badSlug,
+        cacheFilePath: path.join(dir, "c-bad.json"),
+        fetchImpl: fetchSpy,
+      });
+      expect(res.status).toBe("error");
+      expect(res.error).toMatch(/Invalid GitHub repository slug/i);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("runDesktopReleaseCheck", () => {
+  it("audits version parity, required build & staged artifacts, smoke flag hygiene, and signing readiness", async () => {
+    const root = await makeTempDir();
+    const desktopDir = path.join(root, "desktop");
+    const stageDir = path.join(root, "stage");
+
+    await mkdir(path.join(desktopDir, "dist", "main"), { recursive: true });
+    await mkdir(path.join(desktopDir, "dist", "preload"), { recursive: true });
+    await mkdir(path.join(stageDir, "renderer"), { recursive: true });
+    await mkdir(path.join(stageDir, "dist"), { recursive: true });
+    const sdkDir = path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist");
+    await mkdir(sdkDir, { recursive: true });
+    await writeFile(path.join(sdkDir, "index.js"), "// SDK");
+    await writeFile(path.join(stageDir, "dist", "main.mjs"), "// staged main");
+    await writeFile(path.join(stageDir, "dist", "preload.cjs"), "// staged preload");
+    await mkdir(path.join(stageDir, "extra-runtime", "worker"), { recursive: true });
+
+    await writeFile(path.join(desktopDir, "package.json"), JSON.stringify({ version: "1.0.0" }));
+    await writeFile(path.join(desktopDir, "dist", "main", "index.js"), "// main");
+    await writeFile(path.join(desktopDir, "dist", "preload", "index.cjs"), "// preload");
+    await writeFile(path.join(stageDir, "renderer", "index.html"), "<!doctype html>");
+    await writeFile(path.join(stageDir, "renderer", "app.js"), "// app");
+    await writeFile(path.join(stageDir, "renderer", "glb-webgl.js"), "// webgl");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "pressmake-mcp.mjs"), "// mcp");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "studio-worker.mjs"), "// studio worker");
+
+    const okReport = await runDesktopReleaseCheck({
+      appVersion: "1.0.0",
+      desktopDir,
+      stageDir,
+      platform: "darwin",
+      env: {},
+    });
+    expect(okReport.ok).toBe(true);
+    expect(okReport.errors).toEqual([]);
+    expect(okReport.warnings.length).toBeGreaterThan(0); // missing signing creds advisory
+
+    const badReport = await runDesktopReleaseCheck({
+      appVersion: "2.0.0",
+      desktopDir,
+      stageDir,
+      platform: "darwin",
+      env: { PRESSMAKE_SMOKE_TEST: "1" },
+      requireSigning: true,
+    });
+    expect(badReport.ok).toBe(false);
+    expect(badReport.errors.some((e) => e.includes("does not match"))).toBe(true);
+    expect(badReport.errors.some((e) => e.includes("Smoke test"))).toBe(true);
+    expect(badReport.errors.some((e) => e.includes("Code signing"))).toBe(true);
+  });
+});

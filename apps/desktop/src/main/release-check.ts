@@ -1,0 +1,570 @@
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+export const DEFAULT_GITHUB_REPO_SLUG = "whitetowerai/pressmake";
+export const DEFAULT_UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const DEFAULT_UPDATE_TIMEOUT_MS = 8_000;
+
+const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,38}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
+
+function isValidRepoSlug(slug: string): boolean {
+  if (!REPO_SLUG_RE.test(slug) || slug.includes("..")) return false;
+  const [owner, repo] = slug.split("/");
+  if (!owner || !repo) return false;
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") return false;
+  return true;
+}
+const SEMVER_PARSE_RE =
+  /^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: readonly string[];
+  build?: string;
+  normalized: string;
+}
+
+export function parseSemver(version: string): ParsedSemver {
+  const m = SEMVER_PARSE_RE.exec(version.trim());
+  if (!m) {
+    throw new Error(`Invalid SemVer string: "${version}"`);
+  }
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  const patch = Number.parseInt(m[3]!, 10);
+  const prerelease = m[4] ? m[4].split(".") : [];
+  const build = m[5];
+  const normalized =
+    `${major}.${minor}.${patch}` + (prerelease.length > 0 ? `-${prerelease.join(".")}` : "");
+  return {
+    major,
+    minor,
+    patch,
+    prerelease,
+    ...(build !== undefined ? { build } : {}),
+    normalized,
+  };
+}
+
+export function isValidSemver(version: string): boolean {
+  try {
+    parseSemver(version);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Compares two SemVer 2.0 versions (strips optional leading "v", handles prerelease precedence).
+ * Returns -1 if a < b, 0 if equal, 1 if a > b.
+ */
+export function compareSemver(a: string, b: string): -1 | 0 | 1 {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number.parseInt(ai, 10) - Number.parseInt(bi, 10);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+    } else if (aNum !== bNum) {
+      // Numeric identifiers always have lower precedence than non-numeric identifiers (SemVer §11.4.3).
+      return aNum ? -1 : 1;
+    } else {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export type UpdateFetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface CheckForAppUpdatesOptions {
+  currentVersion: string;
+  repoSlug?: string;
+  cacheFilePath: string;
+  optOut?: boolean;
+  isSmokeTest?: boolean;
+  fetchImpl?: UpdateFetchLike;
+  nowMs?: number;
+  ttlMs?: number;
+  timeoutMs?: number;
+  forceRefresh?: boolean;
+}
+
+export interface AppUpdateCheckResult {
+  status: "disabled" | "up_to_date" | "update_available" | "error";
+  reason?: "smoke_test" | "opt_out";
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  notes?: string;
+  updateAvailable: boolean;
+  fromCache: boolean;
+  checkedAtMs: number;
+  error?: string;
+}
+
+interface UpdateCacheRecord {
+  schemaVersion: 1;
+  repoSlug: string;
+  latestVersion: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  notes?: string;
+  checkedAtMs: number;
+}
+
+function sanitizeReleaseUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:") return undefined;
+    if (parsed.hostname !== "github.com" && !parsed.hostname.endsWith(".github.com")) {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+async function readCacheFileSafe(
+  cacheFilePath: string,
+  expectedRepoSlug: string,
+): Promise<UpdateCacheRecord | null> {
+  try {
+    const st = await lstat(cacheFilePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024) return null;
+    const raw = await readFile(cacheFilePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Partial<UpdateCacheRecord>;
+    if (
+      rec.schemaVersion !== 1 ||
+      rec.repoSlug !== expectedRepoSlug ||
+      typeof rec.latestVersion !== "string" ||
+      !isValidSemver(rec.latestVersion) ||
+      typeof rec.checkedAtMs !== "number" ||
+      !Number.isFinite(rec.checkedAtMs)
+    ) {
+      return null;
+    }
+    const releaseUrl = sanitizeReleaseUrl(rec.releaseUrl);
+    return {
+      schemaVersion: 1,
+      repoSlug: rec.repoSlug,
+      latestVersion: rec.latestVersion,
+      checkedAtMs: rec.checkedAtMs,
+      ...(releaseUrl !== undefined ? { releaseUrl } : {}),
+      ...(typeof rec.publishedAt === "string" ? { publishedAt: rec.publishedAt } : {}),
+      ...(typeof rec.notes === "string" ? { notes: rec.notes.slice(0, 1500) } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeCacheFileAtomic(cacheFilePath: string, record: UpdateCacheRecord): Promise<void> {
+  try {
+    const dir = path.dirname(cacheFilePath);
+    await mkdir(dir, { recursive: true });
+    try {
+      const existing = await lstat(cacheFilePath);
+      if (existing.isSymbolicLink()) return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+    }
+    const tmp = path.join(dir, `.pm-update-${randomUUID()}.tmp`);
+    await writeFile(tmp, JSON.stringify(record, null, 2) + "\n", "utf8");
+    try {
+      await rename(tmp, cacheFilePath);
+    } catch {
+      await unlink(tmp).catch(() => {});
+    }
+  } catch {
+    // Cache persistence failures must never fail an update check.
+  }
+}
+
+/**
+ * Non-blocking, cached GitHub Releases update check.
+ * Strictly disabled under smoke tests or user opt-out, HTTPS-only with redirect: "manual".
+ */
+export async function checkForAppUpdates(
+  options: CheckForAppUpdatesOptions,
+): Promise<AppUpdateCheckResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const currentVersion = options.currentVersion.trim();
+
+  if (options.isSmokeTest === true) {
+    return {
+      status: "disabled",
+      reason: "smoke_test",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+    };
+  }
+
+  if (options.optOut === true) {
+    return {
+      status: "disabled",
+      reason: "opt_out",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+    };
+  }
+
+  if (!isValidSemver(currentVersion)) {
+    return {
+      status: "error",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+      error: `Invalid currentVersion "${currentVersion}"`,
+    };
+  }
+
+  const repoSlug = (options.repoSlug ?? DEFAULT_GITHUB_REPO_SLUG).trim();
+  if (!isValidRepoSlug(repoSlug)) {
+    return {
+      status: "error",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+      error: `Invalid GitHub repository slug "${repoSlug}"`,
+    };
+  }
+
+  const ttlMs = options.ttlMs ?? DEFAULT_UPDATE_CACHE_TTL_MS;
+  if (!options.forceRefresh) {
+    const cached = await readCacheFileSafe(options.cacheFilePath, repoSlug);
+    if (cached && nowMs - cached.checkedAtMs >= 0 && nowMs - cached.checkedAtMs < ttlMs) {
+      const updateAvailable = compareSemver(cached.latestVersion, currentVersion) > 0;
+      return {
+        status: updateAvailable ? "update_available" : "up_to_date",
+        currentVersion,
+        latestVersion: cached.latestVersion,
+        ...(cached.releaseUrl !== undefined ? { releaseUrl: cached.releaseUrl } : {}),
+        ...(cached.publishedAt !== undefined ? { publishedAt: cached.publishedAt } : {}),
+        ...(cached.notes !== undefined ? { notes: cached.notes } : {}),
+        updateAvailable,
+        fromCache: true,
+        checkedAtMs: cached.checkedAtMs,
+      };
+    }
+  }
+
+  const endpoint = new URL(`https://api.github.com/repos/${repoSlug}/releases/latest`);
+  if (endpoint.protocol !== "https:" || endpoint.hostname !== "api.github.com") {
+    return {
+      status: "error",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+      error: "Update endpoint must be https://api.github.com",
+    };
+  }
+
+  const fetchFn: UpdateFetchLike =
+    options.fetchImpl ??
+    ((input, init) => {
+      return globalThis.fetch(input, init);
+    });
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new Error("Timed out checking GitHub Releases");
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort(timeoutError);
+      reject(timeoutError);
+    }, options.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS);
+  });
+  const failure = (error: string): AppUpdateCheckResult => ({
+    status: "error", currentVersion, updateAvailable: false, fromCache: false, checkedAtMs: nowMs, error,
+  });
+  let body: unknown;
+  try {
+    const response = await Promise.race([fetchFn(endpoint.toString(), {
+      method: "GET",
+      redirect: "manual",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": `PressMake/${currentVersion}`,
+      },
+    }), timeout]);
+    if (response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => {});
+      return failure(`Blocked redirect response (${response.status}) from update endpoint`);
+    }
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      return failure(`GitHub Releases API returned HTTP ${response.status}`);
+    }
+    try {
+      body = await Promise.race([response.json(), timeout]);
+    } catch {
+      return failure(controller.signal.aborted ? timeoutError.message : "Invalid JSON payload from GitHub Releases API");
+    }
+  } catch (err) {
+    return failure(err instanceof Error ? err.message : "Network error while checking updates");
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return {
+      status: "error",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+      error: "Unexpected release response format",
+    };
+  }
+
+  const release = body as {
+    tag_name?: unknown;
+    html_url?: unknown;
+    published_at?: unknown;
+    body?: unknown;
+    draft?: unknown;
+  };
+
+  if (release.draft === true || typeof release.tag_name !== "string" || !isValidSemver(release.tag_name)) {
+    return {
+      status: "error",
+      currentVersion,
+      updateAvailable: false,
+      fromCache: false,
+      checkedAtMs: nowMs,
+      error: `Release tag_name is missing or not valid SemVer: "${String(release.tag_name)}"`,
+    };
+  }
+
+  const latestVersion = parseSemver(release.tag_name).normalized;
+  const releaseUrl = sanitizeReleaseUrl(release.html_url);
+  const publishedAt = typeof release.published_at === "string" ? release.published_at : undefined;
+  const notes = typeof release.body === "string" ? release.body.trim().slice(0, 1500) : undefined;
+
+  const cacheRecord: UpdateCacheRecord = {
+    schemaVersion: 1,
+    repoSlug,
+    latestVersion,
+    checkedAtMs: nowMs,
+    ...(releaseUrl !== undefined ? { releaseUrl } : {}),
+    ...(publishedAt !== undefined ? { publishedAt } : {}),
+    ...(notes !== undefined && notes.length > 0 ? { notes } : {}),
+  };
+  await writeCacheFileAtomic(options.cacheFilePath, cacheRecord);
+
+  const updateAvailable = compareSemver(latestVersion, currentVersion) > 0;
+  return {
+    status: updateAvailable ? "update_available" : "up_to_date",
+    currentVersion,
+    latestVersion,
+    ...(releaseUrl !== undefined ? { releaseUrl } : {}),
+    ...(publishedAt !== undefined ? { publishedAt } : {}),
+    ...(notes !== undefined && notes.length > 0 ? { notes } : {}),
+    updateAvailable,
+    fromCache: false,
+    checkedAtMs: nowMs,
+  };
+}
+
+export interface ReleaseReadinessCheck {
+  id: string;
+  status: "pass" | "warn" | "fail";
+  message: string;
+}
+
+export interface DesktopReleaseCheckOptions {
+  appVersion: string;
+  desktopDir: string;
+  stageDir?: string;
+  requiredFiles?: readonly string[];
+  platform?: NodeJS.Platform;
+  env?: Readonly<Record<string, string | undefined>>;
+  requireSigning?: boolean;
+}
+
+export interface DesktopReleaseCheckReport {
+  ok: boolean;
+  appVersion: string;
+  checks: ReleaseReadinessCheck[];
+  errors: string[];
+  warnings: string[];
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    return (await lstat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Runs a pure-Node desktop release readiness audit (version parity, required staged/built artifacts,
+ * smoke-flag hygiene, and signing env readiness).
+ */
+export async function runDesktopReleaseCheck(
+  options: DesktopReleaseCheckOptions,
+): Promise<DesktopReleaseCheckReport> {
+  const checks: ReleaseReadinessCheck[] = [];
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+
+  if (isValidSemver(options.appVersion)) {
+    checks.push({
+      id: "semver",
+      status: "pass",
+      message: `Release version ${options.appVersion} is valid SemVer 2.0`,
+    });
+  } else {
+    checks.push({
+      id: "semver",
+      status: "fail",
+      message: `Invalid release SemVer: "${options.appVersion}"`,
+    });
+  }
+
+  // Verify desktop package.json version alignment
+  const pkgPath = path.join(options.desktopDir, "package.json");
+  try {
+    const pkg = JSON.parse(await readFile(pkgPath, "utf8")) as { version?: unknown };
+    if (typeof pkg.version === "string" && pkg.version === options.appVersion) {
+      checks.push({
+        id: "desktop_package_version",
+        status: "pass",
+        message: `desktop package.json version matches (${pkg.version})`,
+      });
+    } else {
+      checks.push({
+        id: "desktop_package_version",
+        status: "fail",
+        message: `desktop package.json version ("${String(pkg.version)}") does not match appVersion ("${options.appVersion}")`,
+      });
+    }
+  } catch (err) {
+    checks.push({
+      id: "desktop_package_version",
+      status: "fail",
+      message: `Unable to read ${pkgPath}: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+
+  // Ensure smoke test mode is NOT left enabled for a release build
+  if (env.PRESSMAKE_SMOKE_TEST === "1" || env.IS_SMOKE_TEST === "1") {
+    checks.push({
+      id: "smoke_flag_clean",
+      status: "fail",
+      message: "Smoke test environment flag is enabled during release check",
+    });
+  } else {
+    checks.push({
+      id: "smoke_flag_clean",
+      status: "pass",
+      message: "Smoke test flags are clear",
+    });
+  }
+
+  // Required built files inside desktopDir
+  const required = options.requiredFiles ?? ["dist/main/index.js", "dist/preload/index.cjs"];
+  for (const rel of required) {
+    const abs = path.join(options.desktopDir, rel);
+    const present = await fileExists(abs);
+    checks.push({
+      id: `artifact:${rel}`,
+      status: present ? "pass" : "fail",
+      message: present ? `Found required artifact ${rel}` : `Missing required artifact: ${rel}`,
+    });
+  }
+
+  // Optional staged app verification
+  if (options.stageDir) {
+    const stagedRequired = [
+      "dist/main.mjs",
+      "dist/preload.cjs",
+      "renderer/index.html",
+      "renderer/app.js",
+      "renderer/glb-webgl.js",
+      "extra-runtime/worker/studio-worker.mjs",
+      "extra-runtime/worker/pressmake-mcp.mjs",
+      "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
+    ];
+    for (const rel of stagedRequired) {
+      const abs = path.join(options.stageDir, rel);
+      const present = await fileExists(abs);
+      checks.push({
+        id: `staged:${rel}`,
+        status: present ? "pass" : "fail",
+        message: present ? `Found staged file ${rel}` : `Missing staged file: ${rel}`,
+      });
+    }
+  }
+
+  // Code signing readiness advisory
+  const hasSigning =
+    platform === "darwin"
+      ? Boolean(env.CSC_LINK || env.CSC_NAME || env.APPLE_ID)
+      : platform === "win32"
+        ? Boolean(env.WIN_CSC_LINK || env.CSC_LINK)
+        : true;
+  if (hasSigning) {
+    checks.push({
+      id: "code_signing",
+      status: "pass",
+      message: `Signing credentials configured for ${platform}`,
+    });
+  } else {
+    checks.push({
+      id: "code_signing",
+      status: options.requireSigning ? "fail" : "warn",
+      message: `Code signing credentials not configured for ${platform}`,
+    });
+  }
+
+  const errors = checks.filter((c) => c.status === "fail").map((c) => c.message);
+  const warnings = checks.filter((c) => c.status === "warn").map((c) => c.message);
+
+  return {
+    ok: errors.length === 0,
+    appVersion: options.appVersion,
+    checks,
+    errors,
+    warnings,
+  };
+}

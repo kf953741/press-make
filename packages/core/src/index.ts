@@ -15,3 +15,4 @@ export * from "./skills.js";
 
 export * from "./blender-tools.js";
 export { assertBlendHasNoLinkedLibraries } from "./blend-preflight.js";
+export * from "./plugin-manifest.js";

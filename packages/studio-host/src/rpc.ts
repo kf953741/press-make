@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
   ArtDirectionSchema,
+  DEPLOY_CREDENTIAL_PROVIDER_IDS,
+  isDeployCredentialId,
   AudioPresetIdSchema,
   FailedCandidateBaselineSchema,
   LockedRuleSchema,
@@ -15,7 +17,13 @@ import {
   TtsPreviewCandidateIdSchema,
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
+  type EngineId,
 } from "@pressmake/protocol";
+import type {
+  ExportComplianceCheck,
+  ExportTargetFormat,
+  ExportTargetId,
+} from "./export-targets/index.js";
 
 const TuningValueSchema = z.union([z.number().finite(), z.boolean()]);
 const ProjectSessionFields = {
@@ -210,9 +218,36 @@ export const ExportSingleFileHtmlRequestSchema = z
   .strict();
 export type ExportSingleFileHtmlRequest = z.infer<typeof ExportSingleFileHtmlRequestSchema>;
 
+export { DEPLOY_CREDENTIAL_PROVIDER_IDS };
+export type DeployCredentialProviderId = (typeof DEPLOY_CREDENTIAL_PROVIDER_IDS)[number];
+
+const AiCredentialProviderIdSchema = z.string().trim().min(1).max(64)
+  .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i, "Invalid providerId")
+  .refine((id) => !isDeployCredentialId(id), "Deployment credentials are reserved");
+
+export const SetDeploySecretRequestSchema = z.discriminatedUnion("providerId", [
+  z.object({
+    providerId: z.literal("cloudflare-pages"),
+    secret: z.string().trim().min(1).max(4096),
+  }).strict(),
+  z.object({
+    providerId: z.literal("github-pages"),
+    secret: z.string().trim().min(1).max(4096),
+  }).strict(),
+  z.object({
+    providerId: z.literal("s3-r2"),
+    endpoint: z.string().trim().min(1).max(2048),
+    accessKeyId: z.string().trim().min(1).max(256),
+    secret: z.string().trim().min(1).max(4096),
+  }).strict(),
+]);
+export const DeleteDeploySecretRequestSchema = z.object({
+  providerId: z.enum(DEPLOY_CREDENTIAL_PROVIDER_IDS),
+}).strict();
+
 export const SetProviderSecretRequestSchema = z
   .object({
-    providerId: z.string().min(1).max(64),
+    providerId: AiCredentialProviderIdSchema,
     secret: z.string().min(1).max(4096),
   })
   .strict();
@@ -220,7 +255,7 @@ export type SetProviderSecretRequest = z.infer<typeof SetProviderSecretRequestSc
 
 export const DeleteProviderSecretRequestSchema = z
   .object({
-    providerId: z.string().min(1).max(64),
+    providerId: AiCredentialProviderIdSchema,
   })
   .strict();
 export type DeleteProviderSecretRequest = z.infer<typeof DeleteProviderSecretRequestSchema>;
@@ -636,3 +671,139 @@ export const UseAssetFromLibraryRequestSchema = z.object({
   writeCredits: z.literal(true).optional(),
 }).strict();
 export type UseAssetFromLibraryRequest = z.input<typeof UseAssetFromLibraryRequestSchema>;
+
+// Wave 4: Multi-Target Export Factory, Godot Desktop Export, Cloud Publish Bridge & Declarative Plugins
+export const ExportTargetIdSchema = z.enum([
+  "mraid",
+  "applovin",
+  "unity-ads",
+  "google-ads",
+  "meta",
+  "tiktok-pangle",
+  "mintegral",
+  "moloco",
+  "liftoff",
+  "itch-zip",
+  "wechat-minigame",
+  "douyin-minigame",
+  "telegram-miniapp",
+  "discord-activity",
+  "desktop-launcher-zip",
+]);
+
+export const ExportTargetPackageRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+    targetId: ExportTargetIdSchema,
+    outPath: z.string().min(1).max(1024),
+    title: z.string().trim().max(120).optional(),
+    ctaUrl: z.string().trim().max(512).optional(),
+    orientation: z.enum(["portrait", "landscape"]).optional(),
+    languages: z.array(z.string().trim().min(2).max(16)).max(16).optional(),
+    appId: z.string().trim().max(128).optional(),
+    portHint: z.number().int().min(1024).max(65535).optional(),
+  })
+  .strict();
+export type ExportTargetPackageRequest = z.infer<typeof ExportTargetPackageRequestSchema>;
+
+export interface ExportTargetPackageResult {
+  targetId: ExportTargetId;
+  format: ExportTargetFormat;
+  outPath: string;
+  bytes: number;
+  gzipBytes: number;
+  sha256Hex: string;
+  files: string[];
+  checks: ExportComplianceCheck[];
+  compliant: boolean;
+}
+
+export const GodotDesktopPlatformSchema = z.enum(["macOS", "Windows Desktop", "Linux"]);
+export const GodotDesktopArchSchema = z.enum(["x86_64", "arm64", "universal", "x86_32"]);
+
+export const CheckGodotDesktopTemplatesRequestSchema = z
+  .object({
+    platform: GodotDesktopPlatformSchema,
+    arch: GodotDesktopArchSchema.optional(),
+  })
+  .strict();
+export type CheckGodotDesktopTemplatesRequest = z.infer<typeof CheckGodotDesktopTemplatesRequestSchema>;
+
+export const ExportGodotDesktopRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+    platform: GodotDesktopPlatformSchema,
+    arch: GodotDesktopArchSchema.optional(),
+    outPath: z.string().min(1).max(1024),
+    appName: z.string().trim().min(1).max(120).optional(),
+    bundleIdentifier: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
+export type ExportGodotDesktopRequest = z.infer<typeof ExportGodotDesktopRequestSchema>;
+
+export interface ExportGodotDesktopRpcResult {
+  platform: z.infer<typeof GodotDesktopPlatformSchema>;
+  arch: z.infer<typeof GodotDesktopArchSchema>;
+  outPath: string;
+  outDir?: string;
+  entryFile: string;
+  bytes: number;
+  sha256Hex: string;
+  durationMs: number;
+  builtFromSourceRev: string;
+  godotVersion: string;
+}
+
+export const MAX_SEALED_ARTIFACT_ENTRY_FILES = 1024;
+export const MAX_SEALED_ARTIFACT_ENTRY_TOTAL_BYTES = 100 * 1024 * 1024;
+
+export const ReadSealedArtifactEntriesRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+  })
+  .strict();
+export type ReadSealedArtifactEntriesRequest = z.infer<typeof ReadSealedArtifactEntriesRequestSchema>;
+
+export interface SealedArtifactEntryPayload {
+  relPath: string;
+  bytesBase64: string;
+}
+
+export interface ReadSealedArtifactEntriesResult {
+  revision: number;
+  engineId: EngineId;
+  projectName: string;
+  sourceRev: string;
+  entry: string;
+  artifactDigestHex: string;
+  artifactDigestLabel: string;
+  totalBytes: number;
+  files: SealedArtifactEntryPayload[];
+}
+
+export const MarkRevisionPublishedRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+    expectedDigestHex: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .refine(isValidSha256Hex, "expectedDigestHex must be a valid 64-character SHA-256 hex digest")
+      .optional(),
+  })
+  .strict();
+export type MarkRevisionPublishedRequest = z.infer<typeof MarkRevisionPublishedRequestSchema>;
+
+export const ListInstalledPluginsRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128).optional(),
+    projectSessionId: z.string().uuid().optional(),
+    userPluginRoots: z.array(z.string().trim().min(1).max(1024)).max(16).optional(),
+  })
+  .strict()
+  .optional();
+export type ListInstalledPluginsRequest = z.infer<typeof ListInstalledPluginsRequestSchema>;

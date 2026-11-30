@@ -7076,3 +7076,253 @@ select:focus-visible {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
+
+/* Wave 4: Prompt Queue, Retry-After Banner, Export Factory, Cloud Publish & Studio Settings */
+.composer-retry-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--pm-text);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.composer-retry-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.composer-retry-cancel-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+.composer-queue-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-surface);
+}
+
+.composer-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--pm-text-2);
+}
+
+.composer-queue-title {
+  font-weight: 600;
+  color: var(--pm-text);
+}
+
+.composer-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.composer-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--pm-bubble);
+  border: 1px solid var(--pm-line);
+  font-size: 11px;
+}
+
+.composer-queue-mode {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--pm-accent-soft);
+  color: var(--pm-text);
+  flex-shrink: 0;
+}
+
+.composer-queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pm-text);
+}
+
+.composer-queue-meta {
+  font-size: 10px;
+  color: var(--pm-text-3);
+  flex-shrink: 0;
+}
+
+.composer-queue-item-btn {
+  border: 1px solid var(--pm-line);
+  background: transparent;
+  color: var(--pm-text-2);
+  border-radius: 5px;
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.composer-queue-item-btn:hover:not(:disabled) {
+  background: var(--pm-hover);
+  color: var(--pm-text);
+}
+
+.composer-queue-item-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.export-w4-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+}
+
+.export-factory-body,
+.cloud-publish-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 68vh;
+  overflow-y: auto;
+}
+
+.cloud-provider-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.export-checks-box,
+.cloud-publish-result,
+.plugins-installed-list,
+.app-update-result,
+.studio-service-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.export-check-row,
+.plugin-card-item,
+.studio-kv-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-bubble);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.export-check-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.export-check-badge.is-pass {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+
+.export-check-badge.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
+.export-check-badge.is-fail {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fb7185;
+}
+
+.export-check-msg {
+  flex: 1;
+  min-width: 0;
+  color: var(--pm-text-2);
+  word-break: break-word;
+}
+
+.export-summary-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.export-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.plugin-card-item {
+  flex-direction: column;
+}
+
+.plugin-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.plugin-perm-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.plugin-perm-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line-strong);
+  background: var(--pm-surface);
+  color: var(--pm-text-2);
+}
+
+.studio-optin-row {
+  margin-top: 4px;
+}

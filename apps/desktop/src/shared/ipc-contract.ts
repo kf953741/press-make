@@ -93,6 +93,15 @@ export const IPC_CHANNELS = {
   exportRevisionZip: "pressmake:exportRevisionZip",
   exportSingleFileHtml: "pressmake:exportSingleFileHtml",
   exportSourceZip: "pressmake:exportSourceZip",
+  listExportTargetProfiles: "pressmake:listExportTargetProfiles",
+  exportTargetPackage: "pressmake:exportTargetPackage",
+  publishProjectToCloud: "pressmake:publishProjectToCloud",
+  checkGodotDesktopTemplates: "pressmake:checkGodotDesktopTemplates",
+  exportGodotDesktop: "pressmake:exportGodotDesktop",
+  getGameServicesConfig: "pressmake:getGameServicesConfig",
+  setGameServicesOptIn: "pressmake:setGameServicesOptIn",
+  listInstalledPlugins: "pressmake:listInstalledPlugins",
+  checkForAppUpdates: "pressmake:checkForAppUpdates",
   saveProjectCover: "pressmake:saveProjectCover",
   saveStageClip: "pressmake:saveStageClip",
   exportDiagnosticsZip: "pressmake:exportDiagnosticsZip",
@@ -125,6 +134,9 @@ export const IPC_CHANNELS = {
   openExternalUrl: "pressmake:openExternalUrl",
   notifyTurnFinished: "pressmake:notifyTurnFinished",
   listConfiguredProviders: "pressmake:listConfiguredProviders",
+  listDeploySecrets: "pressmake:listDeploySecrets",
+  setDeploySecret: "pressmake:setDeploySecret",
+  deleteDeploySecret: "pressmake:deleteDeploySecret",
   setProviderSecret: "pressmake:setProviderSecret",
   deleteProviderSecret: "pressmake:deleteProviderSecret",
   getAiSettings: "pressmake:getAiSettings",
@@ -250,6 +262,88 @@ export const ExportDiagnosticsZipRequestSchema = z
   .strict();
 export type ExportDiagnosticsZipRequest = z.infer<typeof ExportDiagnosticsZipRequestSchema>;
 
+export const ExportTargetPackageIpcRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    revision: z.number().int().positive(),
+    targetId: z.string().min(1).max(64),
+    outPath: z.string().min(1).max(1024),
+    title: z.string().trim().max(120).optional(),
+    ctaUrl: z.string().trim().max(512).optional(),
+    orientation: z.enum(["portrait", "landscape"]).optional(),
+    languages: z.array(z.string().trim().min(2).max(16)).max(16).optional(),
+    appId: z.string().trim().max(128).optional(),
+    portHint: z.number().int().min(1024).max(65535).optional(),
+  })
+  .strict();
+export type ExportTargetPackageIpcRequest = z.infer<typeof ExportTargetPackageIpcRequestSchema>;
+
+export const PublishProjectToCloudRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    revision: z.number().int().positive(),
+    providerId: z.enum(["cloudflare-pages", "s3-r2", "github-pages", "byo-zip"]),
+    config: z.record(z.string(), z.unknown()).default({}),
+    outZipPath: z.string().min(1).max(1024).optional(),
+    verifyLive: z.boolean().optional(),
+  })
+  .strict();
+export type PublishProjectToCloudRequest = z.infer<typeof PublishProjectToCloudRequestSchema>;
+
+export const CheckGodotDesktopTemplatesIpcRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid(),
+    platform: z.enum(["macOS", "Windows Desktop", "Linux"]),
+    arch: z.enum(["x86_64", "arm64", "universal", "x86_32"]).optional(),
+  })
+  .strict();
+
+export const ExportGodotDesktopIpcRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    revision: z.number().int().positive(),
+    platform: z.enum(["macOS", "Windows Desktop", "Linux"]),
+    arch: z.enum(["x86_64", "arm64", "universal", "x86_32"]).optional(),
+    outPath: z.string().min(1).max(1024),
+    appName: z.string().trim().min(1).max(120).optional(),
+    bundleIdentifier: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
+
+export const GetGameServicesConfigRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+  })
+  .strict();
+
+export const SetGameServicesOptInRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    enabled: z.boolean(),
+  })
+  .strict();
+
+export const ListInstalledPluginsIpcRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128).optional(),
+    projectSessionId: z.string().uuid().optional(),
+  })
+  .strict()
+  .optional();
+
+export const CheckForAppUpdatesIpcRequestSchema = z
+  .object({
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
+
 export interface ManagedProjectSummary {
   projectId: string;
   name: string;
@@ -364,6 +458,7 @@ export interface MainToWorkerRpcRequest {
     | "ensureV1Bootstrapped"
     | "getProjectState"
     | "startPreview"
+    | "setPreviewGameServicesOrigin"
     | "stopPreview"
     | "startDraftPreview"
     | "stopDraftPreview"
@@ -399,6 +494,12 @@ export interface MainToWorkerRpcRequest {
     | "exportRevisionZip"
     | "exportSingleFileHtml"
     | "exportSourceZip"
+    | "exportTargetPackage"
+    | "checkGodotDesktopTemplates"
+    | "exportGodotDesktop"
+    | "readSealedArtifactEntries"
+    | "markRevisionPublished"
+    | "listInstalledPlugins"
     | "duplicateProject"
     | "listWorkspaceFiles"
     | "readWorkspaceFile"

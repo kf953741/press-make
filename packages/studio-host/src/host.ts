@@ -1,5 +1,5 @@
 import { existsSync, renameSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import {
   TtsGenerationResultSchema,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
+  isDeployCredentialId,
   evaluatePromotionGate,
   buildSlotImagePrompt,
   formatArtDirectionImagePrompt,
@@ -71,6 +72,7 @@ import {
   createRestrictedWorkspaceOps,
   createVisibleChatTurn,
   deleteProjectCustomSkill,
+  discoverPluginManifests,
   ensureSealedArtifactForRevision,
   extractChatHistoryFromSnapshot,
   extractEvidenceRetentionTopDir,
@@ -97,6 +99,7 @@ import {
   useAssetFromLibrary,
   upsertCreditsMarkdown,
   type ConvertBlendToGlbResult,
+  type DiscoverPluginManifestsResult,
   type UseAssetFromLibraryResult,
   withExclusiveWorkspaceLock,
   type AssetGenerationInput,
@@ -109,7 +112,13 @@ import {
   type TurnExecutionResult,
   type VerifiedSourceSnapshot,
 } from "@pressmake/core";
-import { decodeUtf8, listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
+import { decodeUtf8, listTrackedSourceFiles, sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
+import {
+  checkGodotDesktopTemplates,
+  exportGodotDesktop,
+  type GodotDesktopTemplateCheck,
+  type GodotExecutablePin,
+} from "@pressmake/engine-godot-4";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   startSealedArtifactServer,
@@ -134,6 +143,7 @@ import {
 import {
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
+  CheckGodotDesktopTemplatesRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   ConvertBlendToGlbRequestSchema,
@@ -143,9 +153,11 @@ import {
   DeleteProviderSecretRequestSchema,
   DuplicateProjectRequestSchema,
   EnsureV1BootstrappedRequestSchema,
+  ExportGodotDesktopRequestSchema,
   ExportRevisionZipRequestSchema,
   ExportSingleFileHtmlRequestSchema,
   ExportSourceZipRequestSchema,
+  ExportTargetPackageRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
@@ -154,12 +166,17 @@ import {
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
+  ListInstalledPluginsRequestSchema,
   ListProjectSkillsRequestSchema,
   ListWorkspaceFilesRequestSchema,
   MAX_MANUAL_EDIT_BYTES,
+  MAX_SEALED_ARTIFACT_ENTRY_FILES,
+  MAX_SEALED_ARTIFACT_ENTRY_TOTAL_BYTES,
+  MarkRevisionPublishedRequestSchema,
   OpenProjectRequestSchema,
   ProcessWorkspaceImageRequestSchema,
   PruneProjectCacheRequestSchema,
+  ReadSealedArtifactEntriesRequestSchema,
   ReadWorkspaceFileRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
@@ -180,6 +197,7 @@ import {
   UpdateLockedRulesRequestSchema,
   type AdoptInlineGeneratedImageRequest,
   type CancelActiveTurnRequest,
+  type CheckGodotDesktopTemplatesRequest,
   type CheckWorkspacePixelArtRequest,
   type CompactChatSessionRequest,
   type ConvertBlendToGlbRequest,
@@ -190,9 +208,13 @@ import {
   type DeleteProviderSecretRequest,
   type DuplicateProjectRequest,
   type EnsureV1BootstrappedRequest,
+  type ExportGodotDesktopRequest,
+  type ExportGodotDesktopRpcResult,
   type ExportRevisionZipRequest,
   type ExportSingleFileHtmlRequest,
   type ExportSourceZipRequest,
+  type ExportTargetPackageRequest,
+  type ExportTargetPackageResult,
   type GenerateAndAdoptAssetRequest,
   type GenerateProcedural3DPropRequest,
   type GenerateTtsAssetRequest,
@@ -202,13 +224,18 @@ import {
   type GetRevisionSummaryRequest,
   type ImportLocalAssetRequest,
   type LanPreviewSessionInfo,
+  type ListInstalledPluginsRequest,
   type ListProjectSkillsRequest,
   type ListWorkspaceFilesRequest,
+  type MarkRevisionPublishedRequest,
   type OpenProjectRequest,
   type ProcessWorkspaceImageRequest,
   type PruneProjectCacheRequest,
+  type ReadSealedArtifactEntriesRequest,
+  type ReadSealedArtifactEntriesResult,
   type ReadWorkspaceFileRequest,
   type ReadWorkspaceMediaAssetRequest,
+  type SealedArtifactEntryPayload,
   type RenameProjectRequest,
   type ResetChatSessionRequest,
   type ResumeFailureContext,
@@ -232,11 +259,14 @@ import {
   buildDeterministicZip,
   exportSealedArtifactToZip,
   type ExportArtifactZipResult,
+  type ZipFileInput,
 } from "./zip-export.js";
 import {
   exportSealedArtifactToSingleHtml,
   type ExportSingleFileHtmlResult,
 } from "./single-file-export.js";
+import { writeAtomicExportFile } from "./export-destination.js";
+import { buildExportTargetPackage } from "./export-targets/index.js";
 
 export type BootstrapState = "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
 
@@ -959,7 +989,7 @@ export class StudioHost {
       activeWorkspaceDir: this.activeProject?.canonicalWorkspaceDir ?? null,
       playtestSuiteVersion: this.playtest.suiteVersion,
       encryptionAvailable: await this.secretStore.isEncryptionAvailable(),
-      configuredProviders: await this.secretStore.listConfiguredProviders(),
+      configuredProviders: await this.listConfiguredProviders(),
     };
   }
 
@@ -1467,6 +1497,28 @@ export class StudioHost {
     return { targetRevNum: null, artifact: ctx.draftPreview.artifact, isPrebuiltSample: true };
   }
 
+  private previewGameServices: { projectSessionId: string; origin: string | null; sequence: number } | null = null;
+
+  setPreviewGameServicesOrigin(req: {
+    projectId: string;
+    projectSessionId: string;
+    origin: string | null;
+    sequence: number;
+  }): void {
+    const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (this.previewGameServices?.projectSessionId !== req.projectSessionId ||
+        this.previewGameServices.sequence < req.sequence) {
+      this.previewGameServices = req;
+    }
+  }
+
+  private gameServicesOriginFor(ctx: OpenProjectSession): string | null {
+    return this.activeProject === ctx && this.previewGameServices?.projectSessionId === ctx.projectSessionId
+      ? this.previewGameServices.origin
+      : null;
+  }
+
   async startPreview(rawReq: StartPreviewRequest): Promise<PreviewSessionInfo> {
     const req = StartPreviewRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
@@ -1492,6 +1544,7 @@ export class StudioHost {
       const server = await startSealedArtifactServer(artifact, {
         mode: "desktop-preview",
         frameAncestorsOrigin: req.frameAncestorsOrigin,
+        getGameServicesOrigin: () => this.gameServicesOriginFor(ctx),
         bridgeNonce,
         preferredPort: deriveProjectPreviewPort(ctx.project.projectId),
       });
@@ -1561,6 +1614,7 @@ export class StudioHost {
       engine: ctx.engine,
       profile,
       frameAncestorsOrigin: req.frameAncestorsOrigin,
+      getGameServicesOrigin: () => this.gameServicesOriginFor(ctx),
       canPublish: () => myGen === this.previewGeneration && this.activeProject === ctx && !this.closingProjects.has(ctx) &&
         ctx.ledger.getProjectSyncState(ctx.project.projectId)?.casVersion === casVersion,
       onPublish: () => { void this.closeActivePreview(); },
@@ -2233,6 +2287,400 @@ export class StudioHost {
     });
   }
 
+  private stripMatchingAuthorizedExportRoot<T>(rawReq: T, authorizedRoot?: string): unknown {
+    if (rawReq && typeof rawReq === "object" && !Array.isArray(rawReq)) {
+      const rec = rawReq as Record<string, unknown>;
+      if (Object.hasOwn(rec, "authorizedExportRoot") && rec.authorizedExportRoot === authorizedRoot) {
+        const { authorizedExportRoot: _omit, ...rest } = rec;
+        return rest;
+      }
+    }
+    return rawReq;
+  }
+
+  async exportTargetPackage(
+    rawReq: ExportTargetPackageRequest,
+    authorizedRoot?: string,
+  ): Promise<ExportTargetPackageResult> {
+    const req = ExportTargetPackageRequestSchema.parse(
+      this.stripMatchingAuthorizedExportRoot(rawReq, authorizedRoot),
+    );
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev, {
+          alreadyHoldingMaintenanceLease: true,
+          signal: ac.signal,
+        });
+        this.assertNotClosing(ctx);
+        const verified = await verifyBuiltArtifactOnDisk(artifact);
+        const entries = new Map<string, Buffer>();
+        const MAX_TARGET_EXPORT_RAW_BYTES = 512 * 1024 * 1024;
+        let totalRaw = 0;
+        for (const file of verified.canonicalManifest.files) {
+          ac.signal.throwIfAborted();
+          totalRaw += file.bytes;
+          if (totalRaw > MAX_TARGET_EXPORT_RAW_BYTES) {
+            throw new Error("Sealed artifact exceeds 512 MiB target export limit");
+          }
+          const absPath = path.join(verified.canonicalOutDir, file.path);
+          await assertNoSymlinkPath(absPath, { leaf: "file" });
+          const data = await readFile(absPath);
+          if (data.byteLength !== file.bytes || sha256Hex(data) !== file.sha256Hex) {
+            throw new Error(`Artifact byte verification failed while packaging ${file.path}`);
+          }
+          entries.set(file.path, data);
+        }
+        const built = await buildExportTargetPackage({
+          targetId: req.targetId,
+          entries,
+          engineId: ctx.project.engineId,
+          title: req.title?.trim() || ctx.project.name,
+          ...(req.ctaUrl !== undefined ? { ctaUrl: req.ctaUrl } : {}),
+          ...(req.orientation !== undefined ? { orientation: req.orientation } : {}),
+          ...(req.languages !== undefined ? { languages: req.languages } : {}),
+          ...(req.appId !== undefined ? { appId: req.appId } : {}),
+          ...(req.portHint !== undefined ? { portHint: req.portHint } : {}),
+          outPath: req.outPath,
+          destinationOptions: {
+            ...(authorizedRoot ? { authorizedRoot } : {}),
+            ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+            signal: ac.signal,
+          },
+        });
+        return {
+          targetId: built.targetId,
+          format: built.format,
+          outPath: built.outPath ?? req.outPath,
+          bytes: built.bytes,
+          gzipBytes: built.gzipBytes,
+          sha256Hex: built.sha256Hex,
+          files: built.files,
+          checks: built.checks,
+          compliant: built.compliant,
+        };
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
+  }
+
+  async checkGodotDesktopTemplates(
+    rawReq: CheckGodotDesktopTemplatesRequest,
+    executablePin: GodotExecutablePin | null = null,
+  ): Promise<GodotDesktopTemplateCheck> {
+    const req = CheckGodotDesktopTemplatesRequestSchema.parse(rawReq);
+    return checkGodotDesktopTemplates({
+      platform: req.platform,
+      ...(req.arch ? { arch: req.arch } : {}),
+      executablePin,
+    });
+  }
+
+  async exportGodotDesktop(
+    rawReq: ExportGodotDesktopRequest,
+    authorizedRoot?: string,
+    executablePin: GodotExecutablePin | null = null,
+  ): Promise<ExportGodotDesktopRpcResult> {
+    const req = ExportGodotDesktopRequestSchema.parse(
+      this.stripMatchingAuthorizedExportRoot(rawReq, authorizedRoot),
+    );
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.project.engineId !== "godot-4") {
+      throw new Error(
+        `Godot desktop export is only supported for godot-4 projects (current engine: ${ctx.project.engineId})`,
+      );
+    }
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+
+    const assertInsideRoot = (root: string, target: string): void => {
+      const rel = path.relative(root, target);
+      if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error("Export path must stay inside the authorized export directory");
+      }
+    };
+
+    const collectRegularFiles = async (
+      rootDir: string,
+      signal: AbortSignal,
+    ): Promise<ZipFileInput[]> => {
+      const collected: ZipFileInput[] = [];
+      const walk = async (curDir: string, relPrefix: string): Promise<void> => {
+        signal.throwIfAborted();
+        const entries = await readdir(curDir, { withFileTypes: true });
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          signal.throwIfAborted();
+          const fullPath = path.join(curDir, entry.name);
+          const st = await lstat(fullPath);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Godot desktop export produced disallowed symlink: ${entry.name}`);
+          }
+          const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (st.isDirectory()) {
+            await walk(fullPath, relPosix);
+          } else if (st.isFile()) {
+            assertSafeRelativePosixPath(relPosix);
+            collected.push({
+              path: relPosix,
+              data: await readFile(fullPath),
+              ...(st.mode & 0o111 ? { mode: 0o100644 | (st.mode & 0o111) } : {}),
+            });
+          }
+        }
+      };
+      await walk(rootDir, "");
+      return collected;
+    };
+
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      let stagingCleanup: (() => Promise<void>) | null = null;
+      let tempExportParent: string | null = null;
+      try {
+        await ctx.store.verifySealedSource(rev.sourceRev);
+        const isZipOutput = req.outPath.trim().toLowerCase().endsWith(".zip");
+        const driveOpts = this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : undefined;
+        const requestedOut = await assertLocalNonNetworkRootAsync(req.outPath, driveOpts);
+        const resolvedAuthRoot = authorizedRoot ? path.resolve(authorizedRoot) : null;
+        if (resolvedAuthRoot) {
+          assertInsideRoot(resolvedAuthRoot, requestedOut);
+        }
+        await assertNoSymlinkPath(requestedOut, {
+          leaf: isZipOutput ? "file" : "directory",
+          allowMissing: true,
+        });
+        if (resolvedAuthRoot && !isZipOutput) {
+          const parentDir = path.dirname(requestedOut);
+          await mkdir(parentDir, { recursive: true });
+          const canonicalParent = await realpath(parentDir);
+          const canonicalDest = path.join(canonicalParent, path.basename(requestedOut));
+          const canonicalRoot = await realpath(resolvedAuthRoot);
+          assertInsideRoot(canonicalRoot, canonicalDest);
+        }
+
+        const staging = await ctx.store.createIsolatedStagingFromSourceRev(
+          rev.sourceRev,
+          this.externalStagingBaseDir ? { externalBaseDir: this.externalStagingBaseDir } : undefined,
+        );
+        stagingCleanup = staging.cleanup;
+        this.assertNotClosing(ctx);
+
+        let targetOutDir = requestedOut;
+        if (isZipOutput) {
+          tempExportParent = await mkdtemp(path.join(os.tmpdir(), "pm-godot-zip-out-"));
+          targetOutDir = path.join(tempExportParent, "export");
+        }
+
+        const res = await exportGodotDesktop({
+          sourceDir: staging.stagingWorkspace,
+          outDir: targetOutDir,
+          platform: req.platform,
+          appName: req.appName ?? ctx.project.name,
+          ...(req.arch ? { arch: req.arch } : {}),
+          ...(req.bundleIdentifier ? { bundleIdentifier: req.bundleIdentifier } : {}),
+          executablePin,
+          expectedSourceRev: rev.sourceRev,
+          signal: ac.signal,
+        });
+
+        this.assertNotClosing(ctx);
+        if (isZipOutput) {
+          const producedFiles = await collectRegularFiles(res.outDir, ac.signal);
+          const linuxEntry = res.platform === "Linux" ? producedFiles.find((file) => file.path === res.entryFile) : undefined;
+          if (linuxEntry && !linuxEntry.mode) linuxEntry.mode = 0o100755;
+          let finalBuf: Buffer;
+          if (
+            producedFiles.length === 1 &&
+            producedFiles[0]!.path === res.entryFile &&
+            res.entryFile.toLowerCase().endsWith(".zip")
+          ) {
+            finalBuf = producedFiles[0]!.data;
+          } else {
+            finalBuf = buildDeterministicZip(producedFiles);
+          }
+          const writtenPath = await writeAtomicExportFile(req.outPath, finalBuf, {
+            ...(authorizedRoot ? { authorizedRoot } : {}),
+            ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
+            signal: ac.signal,
+          });
+          return {
+            platform: res.platform,
+            arch: res.arch,
+            outPath: writtenPath,
+            entryFile: res.entryFile,
+            bytes: finalBuf.byteLength,
+            sha256Hex: sha256Hex(finalBuf),
+            durationMs: res.durationMs,
+            builtFromSourceRev: res.builtFromSourceRev,
+            godotVersion: res.godotVersion,
+          };
+        }
+
+        return {
+          platform: res.platform,
+          arch: res.arch,
+          outPath: res.artifactPath,
+          outDir: res.outDir,
+          entryFile: res.entryFile,
+          bytes: res.artifactBytes,
+          sha256Hex: res.sha256,
+          durationMs: res.durationMs,
+          builtFromSourceRev: res.builtFromSourceRev,
+          godotVersion: res.godotVersion,
+        };
+      } finally {
+        if (tempExportParent) await rm(tempExportParent, { recursive: true, force: true }).catch(() => {});
+        if (stagingCleanup) await stagingCleanup().catch(() => {});
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
+  }
+
+  async readSealedArtifactEntries(
+    rawReq: ReadSealedArtifactEntriesRequest,
+  ): Promise<ReadSealedArtifactEntriesResult> {
+    const req = ReadSealedArtifactEntriesRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        await this.loadVerifiedBuiltArtifact(ctx, rev, {
+          alreadyHoldingMaintenanceLease: true,
+          signal: ac.signal,
+        });
+        const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+        if (verified.manifest.files.length > MAX_SEALED_ARTIFACT_ENTRY_FILES) {
+          throw new Error(
+            `Sealed artifact file count (${verified.manifest.files.length}) exceeds limit (${MAX_SEALED_ARTIFACT_ENTRY_FILES})`,
+          );
+        }
+        if (verified.manifest.totalBytes > MAX_SEALED_ARTIFACT_ENTRY_TOTAL_BYTES) {
+          throw new Error(
+            `Sealed artifact total size (${verified.manifest.totalBytes} bytes) exceeds limit (${MAX_SEALED_ARTIFACT_ENTRY_TOTAL_BYTES} bytes)`,
+          );
+        }
+        const files: SealedArtifactEntryPayload[] = [];
+        let totalBytes = 0;
+        for (const file of verified.manifest.files) {
+          ac.signal.throwIfAborted();
+          const relPath = assertSafeRelativePosixPath(file.path);
+          const absPath = path.join(verified.filesDir, relPath);
+          await assertNoSymlinkPath(absPath, { leaf: "file" });
+          const data = await readFile(absPath);
+          totalBytes += data.byteLength;
+          if (totalBytes > MAX_SEALED_ARTIFACT_ENTRY_TOTAL_BYTES) {
+            throw new Error(
+              `Sealed artifact bytes read exceeded limit (${MAX_SEALED_ARTIFACT_ENTRY_TOTAL_BYTES} bytes)`,
+            );
+          }
+          if (data.byteLength !== file.bytes || sha256Hex(data) !== file.sha256Hex) {
+            throw new Error(`Artifact byte verification failed while reading ${relPath}`);
+          }
+          files.push({ relPath, bytesBase64: data.toString("base64") });
+        }
+        this.assertNotClosing(ctx);
+        return {
+          revision: rev.revision,
+          engineId: ctx.project.engineId,
+          projectName: ctx.project.name,
+          sourceRev: rev.sourceRev,
+          entry: verified.manifest.entry,
+          artifactDigestHex: rev.artifactDigestHex,
+          artifactDigestLabel: rev.artifactDigestLabel,
+          totalBytes,
+          files,
+        };
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
+  }
+
+  async markRevisionPublished(
+    rawReq: MarkRevisionPublishedRequest,
+  ): Promise<StudioProjectSnapshot> {
+    const req = MarkRevisionPublishedRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+    if (!rev) {
+      throw new Error(`Revision v${req.revision} not found`);
+    }
+    if (req.expectedDigestHex && rev.artifactDigestHex.toLowerCase() !== req.expectedDigestHex.toLowerCase()) {
+      throw new Error(
+        `Revision v${req.revision} digest mismatch: expected ${req.expectedDigestHex}, actual ${rev.artifactDigestHex}`,
+      );
+    }
+    return this.trackMaintenanceOp(ctx, async (ac) => {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        ac.signal.throwIfAborted();
+        await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+        this.assertNotClosing(ctx);
+        const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+        this.assertNotClosing(ctx);
+        ctx.ledger.publishVerifiedRevision(ctx.project.projectId, req.revision);
+        const committed = this.buildProjectSnapshot(ctx, meta);
+        return {
+          ...committed,
+          syncState: { ...committed.syncState, activeAttemptId: null, activeOwnerPid: null },
+        };
+      } finally {
+        this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      }
+    });
+  }
+
+  async listInstalledPlugins(
+    rawReq?: ListInstalledPluginsRequest,
+  ): Promise<DiscoverPluginManifestsResult> {
+    const req = ListInstalledPluginsRequestSchema.parse(rawReq);
+    const roots: string[] = [];
+    const seenRoots = new Set<string>();
+    const addRoot = (dir: string): void => {
+      const resolved = path.resolve(dir);
+      if (!seenRoots.has(resolved)) {
+        seenRoots.add(resolved);
+        roots.push(resolved);
+      }
+    };
+    const ctx = this.activeProject;
+    if (ctx && !this.closingProjects.has(ctx)) {
+      if (req?.projectId !== undefined || req?.projectSessionId !== undefined) {
+        this.assertMatchingProjectId(
+          ctx,
+          req.projectId ?? ctx.project.projectId,
+          req.projectSessionId,
+        );
+      }
+      addRoot(path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, "plugins"));
+    }
+    for (const root of req?.userPluginRoots ?? []) {
+      addRoot(root);
+    }
+    return discoverPluginManifests(roots);
+  }
+
   /**
    * M4.2: Export a clean, standalone engine source ZIP directly from an immutable verified CAS snapshot
    * (zero `.pressmake/` metadata, zero symlinks, deterministic POSIX paths & timestamps).
@@ -2628,13 +3076,14 @@ export class StudioHost {
   }
 
   async listConfiguredProviders(): Promise<string[]> {
-    return this.secretStore.listConfiguredProviders();
+    const providers = await this.secretStore.listConfiguredProviders();
+    return providers.filter((id) => !isDeployCredentialId(id));
   }
 
   async setProviderSecret(rawReq: SetProviderSecretRequest): Promise<{ configuredProviders: string[] }> {
     const req = SetProviderSecretRequestSchema.parse(rawReq);
     await this.secretStore.setSecret(req.providerId, req.secret);
-    return { configuredProviders: await this.secretStore.listConfiguredProviders() };
+    return { configuredProviders: await this.listConfiguredProviders() };
   }
 
   async deleteProviderSecret(
@@ -2642,7 +3091,7 @@ export class StudioHost {
   ): Promise<{ configuredProviders: string[] }> {
     const req = DeleteProviderSecretRequestSchema.parse(rawReq);
     await this.secretStore.deleteSecret(req.providerId);
-    return { configuredProviders: await this.secretStore.listConfiguredProviders() };
+    return { configuredProviders: await this.listConfiguredProviders() };
   }
 
   private listSkillsForProject(ctx: OpenProjectSession): Promise<LoadedSkillEntry[]> {
@@ -2722,10 +3171,12 @@ export class StudioHost {
     };
   }
 
-  async simulateCandidateWorkspace(params: SimulateGameRequest): Promise<MultiSeedSimulationReport> {
+  async simulateCandidateWorkspace(
+    params: SimulateGameRequest & { simulateGameOverride?: StudioHostOptions["simulateGame"] },
+  ): Promise<MultiSeedSimulationReport> {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
-    const simulator = this.simulateGame;
+    const simulator = params.simulateGameOverride ?? this.simulateGame;
     if (!simulator) throw new Error("Game simulation is not enabled for this host");
     const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
     if (!policy) throw new Error("Project has no trusted playtest policy");
@@ -2761,6 +3212,7 @@ export class StudioHost {
     viewports?: Array<"desktop" | "mobile">;
     turnToken?: string;
     signal?: AbortSignal;
+    playtestOverride?: PlaytestExecutor;
   }): Promise<StudioCandidatePlaytestResult> {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
@@ -2797,7 +3249,8 @@ export class StudioHost {
       };
       const usedSeed = params.seed ?? profile.defaultSeed;
       const usedSceneId = params.sceneId ?? profile.defaultSceneId;
-      const evidence = await this.playtest.run({
+      const runner = params.playtestOverride ?? this.playtest;
+      const evidence = await runner.run({
         artifact: built,
         profile,
         seed: usedSeed,
@@ -2810,7 +3263,7 @@ export class StudioHost {
 
       const gate = evaluatePromotionGate(evidence, profile, {
         artifactDigestHex: built.artifactDigestHex,
-        testSuiteVersion: this.playtest.suiteVersion,
+        testSuiteVersion: runner.suiteVersion,
         seed: usedSeed,
         startSceneId: usedSceneId,
       });

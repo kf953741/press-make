@@ -15,6 +15,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@pressmake/game-sdk": "workspace:*",
     "@pressmake/protocol": "workspace:*",
     "esbuild": "^0.25.2",
     "three": "^0.174.0",

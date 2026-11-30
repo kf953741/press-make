@@ -7,7 +7,7 @@ import type { TurnExecutionResult } from "./types.js";
 
 type TuningPanelContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "shell" | "stage"
-  | "state" | "stream"
+  | "state" | "stream" | "turns"
 >;
 
 export function createTuningPanel(context: TuningPanelContext) {
@@ -345,10 +345,8 @@ export function createTuningPanel(context: TuningPanelContext) {
         turnToken: token,
       });
 
-      const latestSnap = await context.projects.refreshSnapshot();
-      turnState.isMutatingTurn = false;
-      turnState.activeTurnToken = null;
-      turnState.activeTurnPhase = null;
+      const latestSnap = await context.projects.refreshSnapshot(snap.projectSessionId);
+      if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) return;
 
       if (res.committed && res.revision) {
         if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latestSnap)) {
@@ -378,19 +376,25 @@ export function createTuningPanel(context: TuningPanelContext) {
         context.stream.addNote("agent", `尝试修改被试玩门禁拦截（未覆盖主舞台）：${res.errorMessage ?? "断言未通过"}`);
         shell.showToast(`验收未通过，已保持原版本：${res.errorMessage ?? ""}`, 4000);
       }
-
-      renderTuningPanel();
-      context.assets.renderAssetsPanel();
-      context.revisions.renderVersionPopover();
-      context.stream.renderStream();
-      shell.updateStatusChrome();
-      if (shellState.activeTab === "diff") void context.revisions.refreshDiffPanel();
     } catch (err) {
-      turnState.isMutatingTurn = false;
-      turnState.activeTurnToken = null;
-      turnState.activeTurnPhase = null;
-      shell.updateStatusChrome();
-      shell.showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+      if (projectState.snapshot?.projectSessionId === snap.projectSessionId) {
+        shell.showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+      }
+    } finally {
+      if (turnState.activeTurnToken === token) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+        context.turns.drainPromptQueueIfIdle();
+      }
+      if (projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching) {
+        renderTuningPanel();
+        context.assets.renderAssetsPanel();
+        context.revisions.renderVersionPopover();
+        context.stream.renderStream();
+        if (shellState.activeTab === "diff") void context.revisions.refreshDiffPanel();
+      }
     }
   }
 

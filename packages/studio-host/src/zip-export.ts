@@ -30,6 +30,8 @@ export interface ZipFileInput {
   /** Strictly validated relative POSIX path (e.g. `index.html`, `assets/main.js`). */
   path: string;
   data: Buffer;
+  /** POSIX permissions for a regular file (defaults to 0644). */
+  mode?: number;
 }
 
 /**
@@ -76,7 +78,7 @@ export function buildDeterministicZip(entries: readonly ZipFileInput[]): Buffer 
 
     const centralHeader = Buffer.alloc(46);
     centralHeader.writeUInt32LE(0x02014b50, 0); // Central directory signature
-    centralHeader.writeUInt16LE(0x0314, 4); // Version made by (UNIX 2.0)
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4); // Version made by (UNIX 2.0)
     centralHeader.writeUInt16LE(20, 6); // Version needed
     centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
     centralHeader.writeUInt16LE(method, 10);
@@ -90,7 +92,8 @@ export function buildDeterministicZip(entries: readonly ZipFileInput[]): Buffer 
     centralHeader.writeUInt16LE(0, 32); // Comment length
     centralHeader.writeUInt16LE(0, 34); // Disk number
     centralHeader.writeUInt16LE(0, 36); // Internal attrs
-    centralHeader.writeUInt32LE((0o100644 << 16) >>> 0, 38); // External attrs (regular 0644 file)
+    const unixMode = 0o100000 | ((entry.mode ?? 0o644) & 0o777);
+    centralHeader.writeUInt32LE((unixMode << 16) >>> 0, 38); // Unix external file attributes
     centralHeader.writeUInt32LE(offset, 42);
 
     centralParts.push(centralHeader, nameBytes);

@@ -1135,6 +1135,19 @@ export interface PressMakeDesktopBridge {
   }): Promise<{ updated: boolean }>;
   onStageFrame?(callback: (frame: StageFramePushPayload) => void): () => void;
   listConfiguredProviders(): Promise<string[]>;
+  listDeploySecrets(): Promise<string[]>;
+  setDeploySecret(req: {
+    providerId: "cloudflare-pages" | "github-pages";
+    secret: string;
+  } | {
+    providerId: "s3-r2";
+    secret: string;
+    accessKeyId: string;
+    endpoint: string;
+  }): Promise<{ configuredProviders: string[] }>;
+  deleteDeploySecret(req: {
+    providerId: "cloudflare-pages" | "s3-r2" | "github-pages";
+  }): Promise<{ configuredProviders: string[] }>;
   setProviderSecret(req: {
     providerId: string;
     secret: string;
@@ -1182,6 +1195,134 @@ export interface PressMakeDesktopBridge {
   pickExportDiagnosticsPath?(
     defaultFileName?: string,
   ): Promise<{ canceled: true } | { canceled: false; path: string }>;
+  listExportTargetProfiles?(): Promise<
+    Array<{
+      id: string;
+      label: string;
+      category: string;
+      format: "html" | "zip";
+      maxBytes: number;
+      description: string;
+    }>
+  >;
+  exportTargetPackage?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision: number;
+    targetId: string;
+    outPath: string;
+    title?: string;
+    ctaUrl?: string;
+    orientation?: "portrait" | "landscape";
+    languages?: string[];
+    appId?: string;
+    portHint?: number;
+  }): Promise<{
+    targetId: string;
+    format: "html" | "zip";
+    outPath: string;
+    bytes: number;
+    gzipBytes: number;
+    sha256Hex: string;
+    files: string[];
+    checks: Array<{ id: string; status: "pass" | "warn" | "fail"; message: string }>;
+    compliant: boolean;
+  }>;
+  publishProjectToCloud?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision: number;
+    providerId: "cloudflare-pages" | "s3-r2" | "github-pages" | "byo-zip";
+    config: Record<string, unknown>;
+    outZipPath?: string;
+    verifyLive?: boolean;
+  }): Promise<{
+    ok: boolean;
+    providerId: string;
+    url?: string;
+    deploymentId?: string;
+    verifiedLive: boolean;
+    uploadedFiles: number;
+    totalBytes: number;
+    outZipPath?: string;
+    qrSvg?: string;
+    warnings: string[];
+  }>;
+  checkGodotDesktopTemplates?(req: {
+    projectId: string;
+    projectSessionId: string;
+    platform: "macOS" | "Windows Desktop" | "Linux";
+    arch?: "x86_64" | "arm64" | "universal" | "x86_32";
+  }): Promise<{
+    ok: boolean;
+    platform: string;
+    arch: string;
+    guidance?: string;
+    missingFiles?: string[];
+    downloadUrl?: string | null;
+  }>;
+  exportGodotDesktop?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision: number;
+    platform: "macOS" | "Windows Desktop" | "Linux";
+    arch?: "x86_64" | "arm64" | "universal" | "x86_32";
+    outPath: string;
+    appName?: string;
+    bundleIdentifier?: string;
+  }): Promise<{
+    platform: string;
+    arch: string;
+    outPath: string;
+    bytes: number;
+    sha256Hex: string;
+    durationMs: number;
+  }>;
+  getGameServicesConfig?(req: {
+    projectId: string;
+    projectSessionId?: string;
+  }): Promise<{
+    enabled: boolean;
+    origin: string | null;
+    wsUrl: string | null;
+    httpUrl: string | null;
+  }>;
+  setGameServicesOptIn?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    enabled: boolean;
+  }): Promise<{
+    enabled: boolean;
+    origin: string | null;
+    wsUrl: string | null;
+    httpUrl: string | null;
+  }>;
+  listInstalledPlugins?(req?: {
+    projectId?: string;
+    projectSessionId?: string;
+  }): Promise<{
+    plugins: Array<{
+      manifest: {
+        id: string;
+        name: string;
+        version: string;
+        description?: string;
+        permissions: string[];
+      };
+      pluginDir: string;
+    }>;
+    issues: Array<{ rootDir: string; pluginDir?: string; code: string; message: string }>;
+  }>;
+  checkForAppUpdates?(req?: {
+    forceRefresh?: boolean;
+  }): Promise<{
+    status: "up_to_date" | "update_available" | "disabled" | "error";
+    currentVersion: string;
+    latestVersion?: string;
+    releaseUrl?: string;
+    message?: string;
+    checkedAt?: string;
+  }>;
   onStudioEvent(callback: (ev: SequencedStudioEvent) => void): () => void;
 }
 

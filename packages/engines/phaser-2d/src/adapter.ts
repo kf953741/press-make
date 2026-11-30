@@ -50,7 +50,8 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "gate-rush": "gate-highway",
   "cozy-garden": "garden-glade",
 };
-const ALLOWED_ENGINE_PACKAGES = new Set(["phaser"]);
+const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
+const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
 /**
@@ -90,6 +91,7 @@ function createConstrainedResolverPlugin(
   canonicalSourceRoot: string,
   canonicalPhaserRoot: string,
   engineNodeModulesDir: string,
+  canonicalSdkRoot: string | null,
   resolveBaseDir: string,
   immutableSourceFiles?: ReadonlyMap<string, BuildSourceEntry>,
 ): esbuild.Plugin {
@@ -110,6 +112,14 @@ function createConstrainedResolverPlugin(
             return { path: resolved, namespace: "pressmake-immutable-src" };
           }
           return { path: resolved };
+        }
+
+        if (canonicalSdkRoot && args.resolveDir && isInsideDir(args.resolveDir, canonicalSdkRoot)) {
+          if (!args.path.startsWith("./") && !args.path.startsWith("../")) {
+            return { errors: [{ text: `Disallowed Game SDK dependency: ${args.path}` }] };
+          }
+          const candidate = path.resolve(args.resolveDir, args.path);
+          return { path: await resolveExistingModulePath(candidate, canonicalSdkRoot, false) };
         }
 
         // Allow Phaser's own internal relative imports strictly within canonicalPhaserRoot
@@ -168,12 +178,14 @@ function createConstrainedResolverPlugin(
         }
 
         // Bare package import: ONLY allow explicit engine package whitelist (`phaser`)
-        const pkgName = args.path.split("/")[0]!;
-        if (!ALLOWED_ENGINE_PACKAGES.has(pkgName)) {
+        const allowedRoot = GAME_SDK_IMPORTS.has(args.path)
+          ? canonicalSdkRoot
+          : args.path.split("/")[0] === "phaser" ? canonicalPhaserRoot : null;
+        if (!allowedRoot) {
           return {
             errors: [
               {
-                text: `Disallowed package import "${args.path}" (allowed engine packages: ${[...ALLOWED_ENGINE_PACKAGES].join(", ")})`,
+                text: `Disallowed package import "${args.path}" (allowed engine packages: phaser, ${[...GAME_SDK_IMPORTS].join(", ")})`,
               },
             ],
           };
@@ -187,7 +199,7 @@ function createConstrainedResolverPlugin(
         });
         if (result.errors.length > 0) return { errors: result.errors };
         const realTarget = await realpath(result.path);
-        if (!isInsideDir(realTarget, canonicalPhaserRoot)) {
+        if (!isInsideDir(realTarget, allowedRoot)) {
           return {
             errors: [{ text: `Whitelisted package resolved outside engine runtime: ${args.path}` }],
           };
@@ -353,6 +365,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     try {
       const canonicalRoot = await realpath(workspaceDir);
       const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
+      const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
       await runEsbuildCancellable(
         {
           absWorkingDir: canonicalRoot,
@@ -368,6 +381,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
               canonicalRoot,
               canonicalPhaser,
               this.engineNodeModules,
+              canonicalSdkRoot,
               this.resolveBaseDir,
             ),
           ],
@@ -412,6 +426,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
 
     const canonicalStaging = await realpath(stagingDir);
     const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
+    const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
 
     const { entries: immutableSourceFiles, sourceRev: builtFromSourceRev } =
       await captureBuildSource(canonicalStaging, (relative) => {
@@ -448,6 +463,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
             canonicalStaging,
             canonicalPhaser,
             this.engineNodeModules,
+            canonicalSdkRoot,
             this.resolveBaseDir,
             immutableSourceFiles,
           ),
@@ -462,7 +478,8 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
         if (inputKey.startsWith("pressmake-immutable-src:")) continue;
         // Resolve strictly against fixed `absWorkingDir` (`canonicalStaging`), NEVER ambient `process.cwd()`!
         const realInput = await realpath(path.resolve(canonicalStaging, inputKey));
-        if (!isInsideDir(realInput, canonicalStaging) && !isInsideDir(realInput, canonicalPhaser)) {
+        if (!isInsideDir(realInput, canonicalStaging) && !isInsideDir(realInput, canonicalPhaser) &&
+            (!canonicalSdkRoot || !isInsideDir(realInput, canonicalSdkRoot))) {
           throw new Error(`esbuild read unauthorized input outside sealed root: ${inputKey}`);
         }
       }

@@ -221,6 +221,9 @@ importers:
 
   packages/engines/phaser-2d:
     dependencies:
+      '@pressmake/game-sdk':
+        specifier: workspace:*
+        version: link:../../game-sdk
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../../protocol
@@ -236,6 +239,9 @@ importers:
 
   packages/engines/three-3d:
     dependencies:
+      '@pressmake/game-sdk':
+        specifier: workspace:*
+        version: link:../../game-sdk
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../../protocol
@@ -252,6 +258,8 @@ importers:
       '@types/three':
         specifier: ^0.174.0
         version: 0.174.0
+
+  packages/game-sdk: {}
 
   packages/playtest:
     dependencies:
@@ -288,6 +296,9 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../protocol
+      esbuild:
+        specifier: ^0.25.12
+        version: 0.25.12
       parse5:
         specifier: ^7.3.0
         version: 7.3.0

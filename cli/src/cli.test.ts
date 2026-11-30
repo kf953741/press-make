@@ -3,7 +3,18 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
+import { PlaytestEvidenceSchema } from "@pressmake/protocol";
+import { PUBLISH_RELEASE_MARKER_PATH, StudioHost, extractZipEntries } from "@pressmake/studio-host";
+import {
+  PLAYTEST_RUNNER_UNAVAILABLE_CODE,
+  SIMULATE_RUNNER_UNAVAILABLE_CODE,
+  createMcpStudioSession as createPlaywrightFreeMcpSession,
+  servePressMakeMcpStdio,
+} from "./mcp-core.js";
+import { parseMcpEntryArgs } from "./mcp-entry.js";
 import { initLocalProject, openLocalProject, runCliCommand } from "./workspace.js";
 
 describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guard, invalid-domain publish & symlink bin", () => {
@@ -171,4 +182,340 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       expect(symRun.stdout).toContain("Press Make CLI");
     }
   }, 300_000);
+
+  it("Wave 4: supports real deploy targets (byo-zip, mocked s3-r2 --no-verify-live, fail-closed env guards) and Playwright-free mcp-core/mcp-entry", async () => {
+    const png1x1 = encodePngRgba({ width: 1, height: 1, rgba: new Uint8Array([34, 211, 238, 255]) });
+    const mockPlaytest: PlaytestExecutor = {
+      suiteVersion: "1.0.0",
+      async run(params) {
+        const frameDir = path.join(params.evidenceOutputDir, "frames");
+        await mkdir(frameDir, { recursive: true });
+        const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
+        await Promise.all(params.profile.viewports.map((vp) => writeFile(frameFor(vp.id), png1x1)));
+        return PlaytestEvidenceSchema.parse({
+          evidenceId: `ev-cli-w4-${Math.random().toString(36).slice(2)}`,
+          artifactDigestHex: params.artifact.artifactDigestHex,
+          testSuiteVersion: "1.0.0",
+          seed: params.seed,
+          startSceneId: params.startSceneId,
+          gameplayMode: params.profile.gameplayMode ?? "action",
+          hookDetected: true,
+          smokePromotionAuthorized: false,
+          verificationLevel: "gameplay_verified",
+          promotable: true,
+          environments: params.profile.viewports.map((vp) => ({
+            browserName: "chromium",
+            browserVersion: "136.0.0.0",
+            gpuBackend: "angle-metal",
+            renderMode: "hardware",
+            webgl2Available: true,
+            viewportId: vp.id,
+            viewportWidth: vp.width,
+            viewportHeight: vp.height,
+          })),
+          assertions: params.profile.viewports.flatMap((vp) =>
+            params.profile.mandatoryAssertions.map((id) => ({
+              id,
+              viewportId: vp.id,
+              name: id,
+              mandatory: true,
+              passed: true,
+              screenshotPath: frameFor(vp.id),
+            })),
+          ),
+          contactSheetPaths: params.profile.viewports.map((vp) => frameFor(vp.id)),
+          consoleErrors: [],
+          waivedConsoleErrors: [],
+          pageErrors: [],
+          durationMs: 10,
+          createdAt: new Date().toISOString(),
+        });
+      },
+    };
+
+    // 1. Verify mcp-core.ts and mcp-entry.ts have ZERO Playwright imports
+    const mcpCoreSrc = await readFile(fileURLToPath(new URL("./mcp-core.ts", import.meta.url)), "utf8");
+    const mcpEntrySrc = await readFile(fileURLToPath(new URL("./mcp-entry.ts", import.meta.url)), "utf8");
+    expect(mcpCoreSrc).not.toMatch(/@pressmake\/playtest|playwright-core/); // zero Playwright imports
+    expect(mcpEntrySrc).not.toMatch(/@pressmake\/playtest|playwright-core/);
+    expect(parseMcpEntryArgs(["--workspace", "/tmp/demo"])).toEqual({ help: false, workspaceDir: "/tmp/demo" });
+    expect(parseMcpEntryArgs(["--workspace=/tmp/demo2"])).toEqual({ help: false, workspaceDir: "/tmp/demo2" });
+    expect(parseMcpEntryArgs(["/tmp/positional"])).toEqual({ help: false, workspaceDir: "/tmp/positional" });
+
+    // 2. Bootstrap a verified v1 project via StudioHost (fast deterministic mock playtest)
+    const projDir = path.join(tmpDir, "cloud-cove");
+    const setupHost = new StudioHost({ playtest: mockPlaytest });
+    const created = await setupHost.createProject({
+      targetDir: projDir,
+      name: "Cloud Cove",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    const v1 = await setupHost.ensureV1Bootstrapped({ projectId: created.project.projectId });
+    expect(v1?.committed).toBe(true);
+    await setupHost.closeProject();
+
+    // 3. Missing credentials MUST fail publish WITHOUT mutating publishedRev
+    const missingCf = await runCliCommand(
+      ["publish", projDir, "--target", "cloudflare-pages", "--account-id", "1234567890", "--project-name", "cloud-cove"],
+      { env: {} },
+    );
+    expect(missingCf.exitCode).toBe(1);
+    expect(missingCf.stderr).toContain("CLOUDFLARE_API_TOKEN");
+
+    const missingGh = await runCliCommand(
+      ["publish", projDir, "--target", "github-pages", "--repo", "octocat/cloud-cove"],
+      { env: {} },
+    );
+    expect(missingGh.exitCode).toBe(1);
+    expect(missingGh.stderr).toContain("GITHUB_TOKEN");
+
+    // Failed remote upload MUST redact secrets and MUST NOT mutate publishedRev
+    const failingFetch: typeof fetch = async () =>
+      new Response("Unauthorized using secret-aws-value-9999", { status: 403 });
+    const failedS3 = await runCliCommand(
+      [
+        "publish",
+        projDir,
+        "--target",
+        "s3-r2",
+        "--bucket",
+        "my-games",
+        "--endpoint",
+        "https://acct.r2.cloudflarestorage.com",
+        "--custom-domain",
+        "https://play.example.com",
+      ],
+      {
+        env: { AWS_ACCESS_KEY_ID: "AKIA_TEST", AWS_SECRET_ACCESS_KEY: "secret-aws-value-9999" },
+        fetchImpl: failingFetch,
+      },
+    );
+    expect(failedS3.exitCode).toBe(1);
+    expect(failedS3.stderr).not.toContain("secret-aws-value-9999");
+    const ctxUnpublished = await openLocalProject(projDir);
+    expect(ctxUnpublished.ledger.getProject(ctxUnpublished.project.projectId)?.pointers.publishedRev).toBeNull();
+    ctxUnpublished.ledger.close();
+
+    // 4. Real offline `pressmake publish --target byo-zip --out <zip>` succeeds without creating a live publication
+    const outZip = path.join(tmpDir, "release", "cloud-cove-byo.zip");
+    const byoRes = await runCliCommand([
+      "publish",
+      projDir,
+      "--target",
+      "byo-zip",
+      "--out",
+      outZip,
+      "--include-launchers",
+    ]);
+    expect(byoRes.exitCode, byoRes.stderr).toBe(0);
+    expect(byoRes.stdout).toContain("Exported v1 as an offline deployment ZIP");
+    expect(byoRes.stdout).toContain("cloud-cove-byo.zip");
+
+    const zipEntries = extractZipEntries(await readFile(outZip));
+    expect(zipEntries.has("index.html")).toBe(true);
+    expect(zipEntries.has(PUBLISH_RELEASE_MARKER_PATH)).toBe(true);
+    expect(zipEntries.has("Launch-macOS.command")).toBe(true);
+    const marker = JSON.parse(zipEntries.get(PUBLISH_RELEASE_MARKER_PATH)!.toString("utf8")) as {
+      provider: string;
+      artifactDigestHex: string;
+    };
+    expect(marker.provider).toBe("byo-zip");
+    expect(marker.artifactDigestHex).toBe(v1!.revision!.artifactDigestHex);
+
+    const ctxPublished = await openLocalProject(projDir);
+    expect(ctxPublished.ledger.getProject(ctxPublished.project.projectId)?.pointers.publishedRev).toBeNull();
+    ctxPublished.ledger.close();
+
+    // 5. Mocked S3/R2 deploy with --no-verify-live uploads PUTs without calling live verification URL
+    const uploadedUrls: string[] = [];
+    const uploaded = new Map<string, string>();
+    const liveRequests: string[] = [];
+    const okS3Fetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if ((init?.method ?? "GET").toUpperCase() === "PUT") {
+        uploadedUrls.push(url);
+        uploaded.set(new URL(url).pathname.replace("/my-games/releases/v1/", "/"), Buffer.from(init?.body as Uint8Array).toString("utf8"));
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`Unexpected live verify fetch when --no-verify-live is set: ${url}`);
+    };
+    const s3Res = await runCliCommand(
+      [
+        "publish",
+        projDir,
+        "1",
+        "--target",
+        "s3-r2",
+        "--bucket",
+        "my-games",
+        "--endpoint",
+        "https://acct.r2.cloudflarestorage.com",
+        "--prefix",
+        "releases/v1",
+        "--custom-domain",
+        "play.example.com",
+        "--no-verify-live",
+      ],
+      {
+        env: { AWS_ACCESS_KEY_ID: "AKIA_TEST", AWS_SECRET_ACCESS_KEY: "secret-s3-key" },
+        fetchImpl: okS3Fetch,
+      },
+    );
+    expect(s3Res.exitCode, s3Res.stderr).toBe(0);
+    expect(s3Res.stdout).toContain("live verification pending");
+    expect(s3Res.stdout).toContain("https://play.example.com/");
+    expect(s3Res.stdout).toContain("Verified:     no");
+    expect(uploadedUrls.some((u) => u.includes("releases/v1/index.html"))).toBe(true);
+
+    const afterSkip = await openLocalProject(projDir);
+    expect(afterSkip.ledger.getProject(afterSkip.project.projectId)?.pointers.publishedRev).toBeNull();
+    afterSkip.ledger.close();
+
+    const verified = await runCliCommand([
+      "publish", projDir, "1", "--target", "s3-r2", "--bucket", "my-games",
+      "--endpoint", "https://acct.r2.cloudflarestorage.com",
+      "--prefix", "releases/v1", "--custom-domain", "play.example.com",
+    ], {
+      env: { AWS_ACCESS_KEY_ID: "AKIA_TEST", AWS_SECRET_ACCESS_KEY: "secret-s3-key" },
+      fetchImpl: async (input, init) => {
+        if (init?.method === "PUT") return okS3Fetch(input, init);
+        const rel = new URL(String(input)).pathname;
+        liveRequests.push(rel);
+        return new Response(uploaded.get(rel === "/" ? "/index.html" : rel) ?? "", { status: 200 });
+      },
+    });
+    expect(verified.exitCode, verified.stderr).toBe(0);
+    expect(verified.stdout).toContain("Published verified v1 via s3-r2");
+    expect(liveRequests).toEqual(expect.arrayContaining(["/", "/assets/main.js", "/assets/style.css", `/${PUBLISH_RELEASE_MARKER_PATH}`]));
+    const afterVerification = await openLocalProject(projDir);
+    expect(afterVerification.ledger.getProject(afterVerification.project.projectId)?.pointers.publishedRev).toBe(1);
+    afterVerification.ledger.close();
+
+    // 6. --local backward-compatibility flag
+    const localRes = await runCliCommand(["publish", projDir, "1", "--local"]);
+    expect(localRes.exitCode, localRes.stderr).toBe(0);
+    expect(localRes.stdout).toContain("Prepared v1 (local). Live verification pending.");
+
+    // 7. Playwright-free MCP session over stdio: offline tools work, playtest/simulate return structured non-crashing errors
+    const session = await createPlaywrightFreeMcpSession(projDir);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
+    let buf = "";
+    output.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const id = msg.id as number;
+        const w = waiters.get(id);
+        if (w) {
+          waiters.delete(id);
+          w(msg);
+        }
+      }
+    });
+    const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        waiters.set(id, resolve);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`);
+      });
+
+    const server = servePressMakeMcpStdio({ session, input, output });
+    try {
+      const info = await rpc(1, "tools/call", { name: "pressmake_project_info", arguments: {} });
+      expect((info.result as { isError: boolean }).isError).toBe(false);
+
+      const list = await rpc(2, "tools/call", { name: "pressmake_list_files", arguments: {} });
+      expect((list.result as { isError: boolean }).isError).toBe(false);
+
+      const skills = await rpc(3, "tools/call", { name: "pressmake_list_skills", arguments: {} });
+      expect((skills.result as { isError: boolean }).isError).toBe(false);
+
+      const exp = await rpc(4, "tools/call", {
+        name: "pressmake_export_zip",
+        arguments: { outPath: ".pressmake/exports/offline-mcp.zip" },
+      });
+      expect((exp.result as { isError: boolean }).isError).toBe(false);
+
+      const ptErr = await rpc(5, "tools/call", { name: "pressmake_playtest", arguments: {} });
+      expect((ptErr.result as { isError: boolean }).isError).toBe(true);
+      const ptPayload = JSON.parse((ptErr.result as { content: Array<{ text: string }> }).content[0]!.text);
+      expect(ptPayload.errorCode).toBe(PLAYTEST_RUNNER_UNAVAILABLE_CODE);
+
+      const simErr = await rpc(6, "tools/call", {
+        name: "pressmake_simulate_game",
+        arguments: { seeds: [1] },
+      });
+      expect((simErr.result as { isError: boolean }).isError).toBe(true);
+      const simPayload = JSON.parse((simErr.result as { content: Array<{ text: string }> }).content[0]!.text);
+      expect(simPayload.errorCode).toBe(SIMULATE_RUNNER_UNAVAILABLE_CODE);
+    } finally {
+      await server.close();
+      await server.done;
+    }
+
+    // 8. Injecting playtestRunner + simulateRunner on mcp-core enables playtest & simulate cleanly
+    const simulateRunner = vi.fn(async () => ({
+      ok: true,
+      seedsRun: 1,
+      bootPassRate: 1,
+      startPassRate: 1,
+      inputDivergenceRate: 1,
+      meanScore: 10,
+      minScore: 10,
+      maxScore: 10,
+      meanTicks: 20,
+      perSeed: [],
+      summary: "injected-sim-ok",
+      durationMs: 12,
+    }));
+    const injectedSession = await createPlaywrightFreeMcpSession(projDir, {
+      playtestRunner: mockPlaytest,
+      simulateRunner,
+    });
+    const in2 = new PassThrough();
+    const out2 = new PassThrough();
+    const waiters2 = new Map<number, (msg: Record<string, unknown>) => void>();
+    let buf2 = "";
+    out2.on("data", (chunk: Buffer) => {
+      buf2 += chunk.toString("utf8");
+      let nl: number;
+      while ((nl = buf2.indexOf("\n")) >= 0) {
+        const line = buf2.slice(0, nl).trim();
+        buf2 = buf2.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const w = waiters2.get(msg.id as number);
+        if (w) {
+          waiters2.delete(msg.id as number);
+          w(msg);
+        }
+      }
+    });
+    const rpc2 = (id: number, method: string, params?: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        waiters2.set(id, resolve);
+        in2.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`);
+      });
+    const server2 = servePressMakeMcpStdio({ session: injectedSession, input: in2, output: out2 });
+    try {
+      const ptOk = await rpc2(1, "tools/call", { name: "pressmake_playtest", arguments: { seed: 7 } });
+      expect((ptOk.result as { isError: boolean }).isError).toBe(false);
+      const simOk = await rpc2(2, "tools/call", {
+        name: "pressmake_simulate_game",
+        arguments: { seeds: [7] },
+      });
+      expect((simOk.result as { isError: boolean }).isError).toBe(false);
+      expect(simulateRunner).toHaveBeenCalledTimes(1);
+    } finally {
+      await server2.close();
+      await server2.done;
+    }
+  }, 120_000);
 });

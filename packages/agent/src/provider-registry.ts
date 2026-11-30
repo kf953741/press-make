@@ -4,6 +4,7 @@ import {
   GEMINI_TTS_VOICES,
   MediaCapabilitiesStatusSchema,
   OPENAI_SPEECH_VOICES,
+  isDeployCredentialId,
   type AiSettings,
   type ByokApiProtocol,
   type CapabilityModelOption,
@@ -275,6 +276,7 @@ export function validateCustomProviders(
   const seen = new Set<string>();
   for (const item of customProviders) {
     const id = item.id.trim().toLowerCase();
+    if (isDeployCredentialId(id)) throw new Error("Deployment credentials are reserved");
     if (BUILTIN_PROVIDER_IDS.has(id)) {
       throw new Error(`自定义服务商 ID "${item.id}" 与内置服务商冲突，请更换其他 ID。`);
     }
@@ -533,7 +535,7 @@ export function resolveMediaCapabilitiesStatus(params: {
 
   // Merge user-added CustomProviderConfig entries
   for (const custom of settings.customProviders ?? []) {
-    if (providersById.has(custom.id)) continue;
+    if (isDeployCredentialId(custom.id) || providersById.has(custom.id)) continue;
     const baseUrl = custom.baseUrl.trim();
     const hasSecret = configuredSet.has(custom.id);
     const loopback = isLoopbackBaseUrl(baseUrl);

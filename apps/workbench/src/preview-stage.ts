@@ -1161,6 +1161,13 @@ export function createPreviewStage(context: PreviewStageContext) {
     });
   }
 
+  async function reloadActivePreview(projectSessionId: string): Promise<void> {
+    const preview = stage.getCurrentPreview();
+    if (!preview || preview.projectSessionId !== projectSessionId ||
+        projectState.snapshot?.projectSessionId !== projectSessionId || mountingStage) return;
+    await mountPreviewRevision({ preview, projectSessionId, captureFreeze: true });
+  }
+
   function renderDraftPreviewBar(): void {
     const sessionId = projectState.snapshot?.projectSessionId;
     const pending = Boolean(localState.draftRequest && isCurrentMount(localState.draftRequest));
@@ -2081,6 +2088,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     handlePickAtNormalized,
     hasUsableStageBox,
     mountPreviewRevision,
+    reloadActivePreview,
     startDraftPreview,
     stopDraftPreview,
     playLatestAiRevision,

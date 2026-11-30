@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Notification, app, clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
+import { findGodotExecutable, pinGodotExecutable } from "@pressmake/engine-godot-4";
 import {
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
@@ -23,6 +25,10 @@ import {
   CreateProjectRequestSchema,
   DeleteProjectSkillRequestSchema,
   DeleteProviderSecretRequestSchema,
+  DeleteDeploySecretRequestSchema,
+  DEPLOY_CREDENTIAL_PROVIDER_IDS,
+  DEFAULT_CLOUDFLARE_API_BASE,
+  DEFAULT_GITHUB_API_BASE,
   EnsureV1BootstrappedRequestSchema,
   ExportRevisionZipRequestSchema,
   ExportSingleFileHtmlRequestSchema,
@@ -47,6 +53,7 @@ import {
   STUDIO_ENGINE_CATALOG,
   SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
+  SetDeploySecretRequestSchema,
   StartDraftPreviewRequestSchema,
   StartLanPreviewRequestSchema,
   StopDraftPreviewRequestSchema,
@@ -58,9 +65,21 @@ import {
   SynthesizeProceduralAudioRequestSchema,
   UpdateArtDirectionRequestSchema,
   UpdateLockedRulesRequestSchema,
+  ByoZipDeployAdapter,
+  CloudflarePagesDeployAdapter,
+  EXPORT_TARGET_PROFILES,
+  GitHubPagesDeployAdapter,
+  S3R2DeployAdapter,
+  assertStrictHttpsUrl,
+  criticalPublishAssetPaths,
   defaultSkeletonForEngine,
+  getExportTargetProfile,
   inferEngineIdForSkeleton,
   type BuildDraftPreviewResult,
+  type DeployReceipt,
+  type DeployCredentialProviderId,
+  type ReadSealedArtifactEntriesResult,
+  type ExportTargetId,
   type PreviewSessionInfo,
   type CompactChatSessionResult,
   type SecretStore,
@@ -80,27 +99,37 @@ import {
   MediaOperationKindSchema,
   MusicGenerationRequestSchema,
   SfxGenerationRequestSchema,
+  assertSafeRelativePosixPath,
   assertTrackedSourcePath,
+  isDeployCredentialId,
   type Model3dGenerationOutcome,
   type ChatHistoryItem,
 } from "@pressmake/protocol";
 import {
   AckStageFrameCaptureRequestSchema,
   CaptureStageFrameRequestSchema,
+  CheckForAppUpdatesIpcRequestSchema,
+  CheckGodotDesktopTemplatesIpcRequestSchema,
   CopyTextToClipboardRequestSchema,
   CreateManagedProjectRequestSchema,
   DeleteProjectRequestSchema,
   DuplicateManagedProjectRequestSchema,
   ExportDiagnosticsZipRequestSchema,
+  ExportGodotDesktopIpcRequestSchema,
+  ExportTargetPackageIpcRequestSchema,
+  GetGameServicesConfigRequestSchema,
   IPC_CHANNELS,
+  ListInstalledPluginsIpcRequestSchema,
   NotifyTurnFinishedRequestSchema,
   OpenExternalUrlRequestSchema,
   OpenProjectInGodotRequestSchema,
   ProbeGodotRequestSchema,
+  PublishProjectToCloudRequestSchema,
   RevealProjectInFolderRequestSchema,
   SaveGodotPathRequestSchema,
   SaveProjectCoverRequestSchema,
   SaveStageClipRequestSchema,
+  SetGameServicesOptInRequestSchema,
   SetWindowThemeRequestSchema,
   StartDesktopPreviewRequestSchema,
   StartStageFrameCaptureRequestSchema,
@@ -113,6 +142,8 @@ import {
 } from "../shared/ipc-contract.js";
 import { StageFrameCaptureSession, type FrameSubscriptionWebContents } from "./stage-capture.js";
 import { redactStructuredStrings, type DesktopAiRuntime } from "./ai-runtime.js";
+import type { GameServicesBroker, GameServicesProjectGrant } from "./game-services.js";
+import { checkForAppUpdates } from "./release-check.js";
 import {
   buildRedactedDiagnosticsZip,
   processProjectCoverPng,
@@ -164,6 +195,7 @@ const ProbeClaudeCodeRequestSchema = z
 
 export interface DesktopIpcController {
   getActivePreviewOrigin(): string | null;
+  getPreviewGameServicesGrant(initiatorOrigin: string | undefined): GameServicesProjectGrant | null;
   hasActiveMutatingTurn(): boolean;
   authorizeProjectDir(dirPath: string): Promise<void>;
   authorizeImportFile(filePath: string): Promise<void>;
@@ -298,6 +330,8 @@ export function registerDesktopIpc(params: {
   driveHelperPath?: string;
   mcpCliPath?: string;
   onPreviewOriginChanged?: (origin: string | null) => void;
+  getGameServicesBroker?: () => Promise<GameServicesBroker>;
+  onGameServicesOriginChanged?: (origin: string | null) => void;
 }): DesktopIpcController {
   type ExportGrantKind = "zip" | "html" | "clip" | "any";
   const authorizedProjectDirs = new Set<string>();
@@ -345,6 +379,26 @@ export function registerDesktopIpc(params: {
     projectSessionId: string;
     session: StageFrameCaptureSession;
   } | null = null;
+  let gameServicesOptInSeq = 0;
+  let activeGameServicesGrant: {
+    broker: GameServicesBroker;
+    grant: GameServicesProjectGrant;
+  } | null = null;
+
+  const revokeActiveGameServices = (): Promise<unknown> | undefined => {
+    const sequence = ++gameServicesOptInSeq;
+    if (!activeGameServicesGrant) return;
+    const { broker, grant } = activeGameServicesGrant;
+    activeGameServicesGrant = null;
+    broker.revokeProjectAccess(grant.projectSessionId);
+    params.onGameServicesOriginChanged?.(null);
+    return params.worker.call("setPreviewGameServicesOrigin", {
+      projectId: grant.projectId,
+      projectSessionId: grant.projectSessionId,
+      sequence,
+      origin: null,
+    }).catch(() => {});
+  };
 
   const stopActiveStageCapture = (expectedCaptureId?: string) => {
     if (!activeStageCapture) return null;
@@ -421,12 +475,16 @@ export function registerDesktopIpc(params: {
     if (origin !== activePreviewOrigin || isDraft !== activePreviewIsDraft) stopActiveStageCapture();
     activePreviewOrigin = origin;
     activePreviewIsDraft = isDraft;
+    if (activeGameServicesGrant) {
+      activeGameServicesGrant.broker.setPreviewOrigin(activeGameServicesGrant.grant.projectSessionId, origin);
+    }
     params.onPreviewOriginChanged?.(origin);
   };
 
   const clearPreview = () => {
     previewStopGeneration++;
     stopActiveStageCapture();
+    void revokeActiveGameServices();
     setPreviewOrigin(null);
   };
 
@@ -570,7 +628,7 @@ export function registerDesktopIpc(params: {
     return {
       ...workerStatus,
       encryptionAvailable: await params.secretStore.isEncryptionAvailable(),
-      configuredProviders: await params.secretStore.listConfiguredProviders(),
+      configuredProviders: await listAiCredentialIds(),
     };
   });
 
@@ -784,8 +842,45 @@ export function registerDesktopIpc(params: {
     return res;
   });
 
+  const listAiCredentialIds = async () =>
+    (await params.secretStore.listConfiguredProviders()).filter((id) => !isDeployCredentialId(id));
+
+  const listDeployCredentialIds = async () => {
+    const ids = new Set(await params.secretStore.listConfiguredProviders());
+    return DEPLOY_CREDENTIAL_PROVIDER_IDS.filter((provider) => ids.has(`deploy:${provider}`));
+  };
+
+  function deployEndpoint(provider: DeployCredentialProviderId, s3Endpoint?: string): string {
+    if (provider === "cloudflare-pages") return DEFAULT_CLOUDFLARE_API_BASE;
+    if (provider === "github-pages") return DEFAULT_GITHUB_API_BASE;
+    const endpoint = assertStrictHttpsUrl(s3Endpoint ?? "", "S3/R2 endpoint");
+    if (endpoint.search || endpoint.hash) throw new Error("S3/R2 endpoint must omit query strings and fragments");
+    return endpoint.toString().replace(/\/+$/, "");
+  }
+
+  const deploySecretSchema = z.object({
+    endpoint: z.string(),
+    secret: z.string().min(1),
+    accessKeyId: z.string().min(1).optional(),
+  }).strict();
+
+  async function getDeploySecret(provider: DeployCredentialProviderId, endpoint: string) {
+    const raw = await params.secretStore.getSecret(`deploy:${provider}`);
+    if (!raw) throw new Error("Save credentials for this deploy provider before publishing");
+    let stored: z.infer<typeof deploySecretSchema>;
+    try {
+      stored = deploySecretSchema.parse(JSON.parse(raw));
+    } catch {
+      throw new Error("Saved deployment credential is invalid. Save it again before publishing.");
+    }
+    if (stored.endpoint !== endpoint) {
+      throw new Error("Saved deploy credentials are bound to a different endpoint. Save credentials for this endpoint first.");
+    }
+    return stored;
+  }
+
   const readChatSecrets = async (): Promise<string[]> => {
-    const providers = await params.secretStore.listConfiguredProviders();
+    const providers = await listAiCredentialIds();
     const secrets = await Promise.all(providers.map((provider) => params.secretStore.getSecret(provider)));
     return secrets.map((secret) => {
       if (secret === null) throw new Error("Could not load stored credentials for chat redaction");
@@ -1142,6 +1237,272 @@ export function registerDesktopIpc(params: {
     return params.worker.call("exportSourceZip", { ...req, outZipPath: realPath, projectSessionId }, 180_000);
   });
 
+  handle(IPC_CHANNELS.listExportTargetProfiles, () => EXPORT_TARGET_PROFILES);
+
+  handle(IPC_CHANNELS.exportTargetPackage, async (_ev, rawReq) => {
+    const req = ExportTargetPackageIpcRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const profile = getExportTargetProfile(req.targetId as ExportTargetId);
+    const realPath = await consumeExportPath(req.outPath, profile.format);
+    currentSessionFor({ ...req, projectSessionId });
+    return params.worker.call(
+      "exportTargetPackage",
+      { ...req, outPath: realPath, projectSessionId },
+      180_000,
+    );
+  });
+
+  async function resolveApprovedGodotExecutable() {
+    if (!params.godotService) throw new Error("Godot service is unavailable");
+    const saved = await params.godotService.getSavedGodotPath();
+    const executable = await findGodotExecutable(saved || undefined);
+    return executable ? pinGodotExecutable(executable) : null;
+  }
+
+  handle(IPC_CHANNELS.checkGodotDesktopTemplates, async (_ev, rawReq) => {
+    const { projectId, projectSessionId, ...req } = CheckGodotDesktopTemplatesIpcRequestSchema.parse(rawReq);
+    currentSessionFor({ projectId, projectSessionId });
+    const executablePin = await resolveApprovedGodotExecutable();
+    currentSessionFor({ projectId, projectSessionId });
+    return params.worker.call("checkGodotDesktopTemplates", { ...req, executablePin }, 60_000);
+  });
+
+  handle(IPC_CHANNELS.exportGodotDesktop, async (_ev, rawReq) => {
+    const req = ExportGodotDesktopIpcRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const realPath = await consumeExportPath(req.outPath, "zip");
+    const executablePin = await resolveApprovedGodotExecutable();
+    currentSessionFor({ ...req, projectSessionId });
+    return params.worker.call(
+      "exportGodotDesktop",
+      { ...req, outPath: realPath, projectSessionId, executablePin },
+      300_000,
+    );
+  });
+
+  handle(IPC_CHANNELS.publishProjectToCloud, async (_ev, rawReq) => {
+    const req = PublishProjectToCloudRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const authorizedZipPath =
+      req.providerId === "byo-zip"
+        ? await consumeExportPath(
+            req.outZipPath || String(req.config.outZipPath ?? ""),
+            "zip",
+          )
+        : undefined;
+    currentSessionFor({ ...req, projectSessionId });
+
+    const sealed = await params.worker.call<ReadSealedArtifactEntriesResult>("readSealedArtifactEntries", {
+      projectId: req.projectId,
+      projectSessionId,
+      revision: req.revision,
+    });
+    currentSessionFor({ ...req, projectSessionId });
+
+    const stagingDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-deploy-"));
+    const secretsToRedact: string[] = [];
+    try {
+      for (const entry of sealed.files) {
+        const safeRel = assertSafeRelativePosixPath(entry.relPath);
+        const dest = path.join(stagingDir, safeRel);
+        await mkdir(path.dirname(dest), { recursive: true });
+        await writeFile(dest, Buffer.from(entry.bytesBase64, "base64"));
+      }
+
+      const deployInput = {
+        artifactDir: stagingDir,
+        artifactDigestHex: sealed.artifactDigestHex,
+        sourceDigestHex: sealed.sourceRev,
+        projectTitle: sealed.projectName,
+        entry: sealed.entry,
+        criticalPaths: criticalPublishAssetPaths(sealed.files.map((file) => file.relPath)),
+        verifyLive: req.verifyLive !== false,
+      };
+      const cfg = req.config;
+      let receipt: DeployReceipt;
+
+      if (req.providerId === "byo-zip") {
+        const adapter = new ByoZipDeployAdapter();
+        receipt = await adapter.deploy(deployInput, {
+          outZipPath: authorizedZipPath!,
+          includeDoubleClickLaunchers: Boolean(cfg.includeDoubleClickLaunchers),
+          ...(typeof cfg.plannedLiveUrl === "string" && cfg.plannedLiveUrl.trim()
+            ? { plannedLiveUrl: cfg.plannedLiveUrl.trim() }
+            : {}),
+          ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+        });
+      } else if (req.providerId === "cloudflare-pages") {
+        const apiBaseUrl = deployEndpoint(req.providerId);
+        const { secret: apiToken } = await getDeploySecret(req.providerId, apiBaseUrl);
+        secretsToRedact.push(apiToken);
+        const adapter = new CloudflarePagesDeployAdapter();
+        receipt = await adapter.deploy(deployInput, {
+          accountId: String(cfg.accountId ?? "").trim(),
+          projectName: String(cfg.projectName ?? "").trim(),
+          apiToken,
+          apiBaseUrl,
+          ...(typeof cfg.branch === "string" && cfg.branch.trim() ? { branch: cfg.branch.trim() } : {}),
+          ...(typeof cfg.customLiveUrl === "string" && cfg.customLiveUrl.trim()
+            ? { customLiveUrl: cfg.customLiveUrl.trim() }
+            : {}),
+        });
+      } else if (req.providerId === "s3-r2") {
+        const endpoint = deployEndpoint(req.providerId, String(cfg.endpoint ?? ""));
+        const { accessKeyId, secret: secretAccessKey } = await getDeploySecret(req.providerId, endpoint);
+        if (!accessKeyId) throw new Error("Saved S3/R2 credential is missing its Access Key ID");
+        secretsToRedact.push(accessKeyId, secretAccessKey);
+        const adapter = new S3R2DeployAdapter();
+        receipt = await adapter.deploy(deployInput, {
+          endpoint,
+          bucket: String(cfg.bucket ?? "").trim(),
+          region: String(cfg.region ?? "auto").trim(),
+          accessKeyId,
+          secretAccessKey,
+          ...(typeof cfg.keyPrefix === "string" && cfg.keyPrefix.trim()
+            ? { keyPrefix: cfg.keyPrefix.trim() }
+            : {}),
+          publicBaseUrl: String(cfg.publicBaseUrl ?? "").trim(),
+        });
+      } else {
+        const apiBaseUrl = deployEndpoint(req.providerId);
+        const { secret: token } = await getDeploySecret(req.providerId, apiBaseUrl);
+        secretsToRedact.push(token);
+        const adapter = new GitHubPagesDeployAdapter();
+        receipt = await adapter.deploy(deployInput, {
+          owner: String(cfg.owner ?? "").trim(),
+          repo: String(cfg.repo ?? "").trim(),
+          token,
+          apiBaseUrl,
+          ...(typeof cfg.branch === "string" && cfg.branch.trim() ? { branch: cfg.branch.trim() } : {}),
+          ...(typeof cfg.cname === "string" && cfg.cname.trim() ? { cname: cfg.cname.trim() } : {}),
+          ...(typeof cfg.liveUrl === "string" && cfg.liveUrl.trim() ? { liveUrl: cfg.liveUrl.trim() } : {}),
+        });
+      }
+
+      if (receipt.verifiedLive === true) {
+        if (activeProject?.projectSessionId === projectSessionId) {
+          const updated = await params.worker.call<StudioProjectSnapshot>("markRevisionPublished", {
+            projectId: req.projectId,
+            projectSessionId,
+            revision: req.revision,
+            expectedDigestHex: sealed.artifactDigestHex,
+          });
+          if (activeProject?.projectSessionId === updated.projectSessionId) {
+            activeProject = updated;
+          }
+        }
+      }
+
+      return {
+        ok: receipt.verifiedLive || req.providerId === "byo-zip",
+        providerId: receipt.provider,
+        url: receipt.liveUrl,
+        deploymentId: receipt.deploymentId,
+        verifiedLive: receipt.verifiedLive,
+        uploadedFiles: receipt.uploadedFileCount,
+        totalBytes: receipt.totalBytes,
+        ...(receipt.localOutputPath ? { outZipPath: receipt.localOutputPath } : {}),
+        ...(receipt.qrSvg ? { qrSvg: receipt.qrSvg } : {}),
+        warnings: receipt.warnings,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(redactSecrets(msg, secretsToRedact));
+    } finally {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  const gameServicesStatus = (projectSessionId: string) => {
+    const grant = activeGameServicesGrant?.grant;
+    if (grant?.projectSessionId === projectSessionId) {
+      return { enabled: true, origin: grant.baseUrl, wsUrl: grant.wsUrl, httpUrl: grant.baseUrl };
+    }
+    return { enabled: false, origin: null, wsUrl: null, httpUrl: null };
+  };
+
+  handle(IPC_CHANNELS.getGameServicesConfig, (_ev, rawReq) => {
+    const req = GetGameServicesConfigRequestSchema.parse(rawReq);
+    return gameServicesStatus(currentSessionFor(req));
+  });
+
+  handle(IPC_CHANNELS.setGameServicesOptIn, async (_ev, rawReq) => {
+    const req = SetGameServicesOptInRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const workspaceDir = activeProject!.workspaceDir;
+    const revoked = revokeActiveGameServices();
+    const sequence = gameServicesOptInSeq;
+    if (!req.enabled) {
+      await revoked;
+      return gameServicesStatus(projectSessionId);
+    }
+    if (!params.getGameServicesBroker) {
+      throw new Error("当前运行环境未启用本地联机与云存档服务代理");
+    }
+    const [broker, canonicalWorkspace] = await Promise.all([
+      params.getGameServicesBroker(),
+      canonicalizeRealFs(workspaceDir),
+    ]);
+    if (sequence !== gameServicesOptInSeq) return gameServicesStatus(projectSessionId);
+    currentSessionFor({ ...req, projectSessionId });
+    const projectScope = createHash("sha256")
+      .update(JSON.stringify([normalizePathKey(canonicalWorkspace), req.projectId]))
+      .digest("hex");
+    const grant = broker.grantProjectAccess(req.projectId, projectSessionId, { projectScope });
+    broker.setPreviewOrigin(projectSessionId, activePreviewOrigin);
+    activeGameServicesGrant = { broker, grant };
+    params.onGameServicesOriginChanged?.(grant.baseUrl);
+    try {
+      await params.worker.call("setPreviewGameServicesOrigin", {
+        projectId: req.projectId,
+        projectSessionId,
+        sequence,
+        origin: grant.baseUrl,
+      });
+    } catch (err) {
+      if (sequence === gameServicesOptInSeq) {
+        await revokeActiveGameServices();
+        throw err;
+      }
+    }
+    return gameServicesStatus(projectSessionId);
+  });
+
+  handle(IPC_CHANNELS.listInstalledPlugins, async (_ev, rawReq) => {
+    const req = ListInstalledPluginsIpcRequestSchema.parse(rawReq);
+    const userDataDir =
+      typeof app.getPath === "function" ? app.getPath("userData") : path.dirname(params.managedProjectsRoot);
+    const userPluginRoots = [path.join(userDataDir, "plugins")];
+    const projectSessionId = req?.projectId
+      ? currentSessionFor({ projectId: req.projectId, projectSessionId: req.projectSessionId })
+      : undefined;
+    return params.worker.call("listInstalledPlugins", {
+      ...(req?.projectId && projectSessionId ? { projectId: req.projectId, projectSessionId } : {}),
+      userPluginRoots,
+    });
+  });
+
+  handle(IPC_CHANNELS.checkForAppUpdates, async (_ev, rawReq) => {
+    const req = CheckForAppUpdatesIpcRequestSchema.parse(rawReq);
+    const userDataDir =
+      typeof app.getPath === "function" ? app.getPath("userData") : path.dirname(params.managedProjectsRoot);
+    const currentVersion = typeof app.getVersion === "function" ? app.getVersion() : "0.1.0";
+    const result = await checkForAppUpdates({
+      currentVersion,
+      cacheFilePath: path.join(userDataDir, "update-check-cache.json"),
+      isSmokeTest: process.env.PRESSMAKE_SMOKE_TEST === "1",
+      ...(req?.forceRefresh !== undefined ? { forceRefresh: req.forceRefresh } : {}),
+    });
+    return {
+      status: result.status,
+      currentVersion: result.currentVersion,
+      ...(result.latestVersion ? { latestVersion: result.latestVersion } : {}),
+      ...(result.releaseUrl ? { releaseUrl: result.releaseUrl } : {}),
+      ...(result.error ? { message: result.error } : result.notes ? { message: result.notes } : {}),
+      checkedAt: new Date(result.checkedAtMs).toISOString(),
+    };
+  });
+
   handle(IPC_CHANNELS.saveProjectCover, async (_ev, rawReq) => {
     const req = SaveProjectCoverRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
@@ -1179,7 +1540,7 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.exportDiagnosticsZip, async (_ev, rawReq) => {
     const req = ExportDiagnosticsZipRequestSchema.parse(rawReq);
     const realPath = await consumeDiagnosticsExportPath(req.outZipPath);
-    const configuredProviders = await params.secretStore.listConfiguredProviders().catch(() => []);
+    const configuredProviders = await listAiCredentialIds().catch(() => []);
     const knownSecrets: string[] = [];
     for (const providerId of configuredProviders) {
       const secret = await params.secretStore.getSecret(providerId).catch(() => null);
@@ -1736,20 +2097,39 @@ export function registerDesktopIpc(params: {
     return { updated: true };
   });
 
-  handle(IPC_CHANNELS.listConfiguredProviders, () => params.secretStore.listConfiguredProviders());
+  handle(IPC_CHANNELS.listDeploySecrets, listDeployCredentialIds);
+
+  handle(IPC_CHANNELS.setDeploySecret, async (_ev, rawReq) => {
+    const req = SetDeploySecretRequestSchema.parse(rawReq);
+    const endpoint = deployEndpoint(req.providerId, req.providerId === "s3-r2" ? req.endpoint : undefined);
+    await params.secretStore.setSecret(`deploy:${req.providerId}`, JSON.stringify({
+      endpoint,
+      secret: req.secret,
+      ...(req.providerId === "s3-r2" ? { accessKeyId: req.accessKeyId } : {}),
+    }));
+    return { configuredProviders: await listDeployCredentialIds() };
+  });
+
+  handle(IPC_CHANNELS.deleteDeploySecret, async (_ev, rawReq) => {
+    const req = DeleteDeploySecretRequestSchema.parse(rawReq);
+    await params.secretStore.deleteSecret(`deploy:${req.providerId}`);
+    return { configuredProviders: await listDeployCredentialIds() };
+  });
+
+  handle(IPC_CHANNELS.listConfiguredProviders, listAiCredentialIds);
 
   handle(IPC_CHANNELS.setProviderSecret, async (_ev, rawReq) => {
     const req = SetProviderSecretRequestSchema.parse(rawReq);
     await params.secretStore.setSecret(req.providerId, req.secret);
     params.aiRuntime?.invalidateByokModelCache(req.providerId);
-    return { configuredProviders: await params.secretStore.listConfiguredProviders() };
+    return { configuredProviders: await listAiCredentialIds() };
   });
 
   handle(IPC_CHANNELS.deleteProviderSecret, async (_ev, rawReq) => {
     const req = DeleteProviderSecretRequestSchema.parse(rawReq);
     await params.secretStore.deleteSecret(req.providerId);
     params.aiRuntime?.invalidateByokModelCache(req.providerId);
-    return { configuredProviders: await params.secretStore.listConfiguredProviders() };
+    return { configuredProviders: await listAiCredentialIds() };
   });
 
   handle(IPC_CHANNELS.getAiSettings, () => {
@@ -1770,6 +2150,7 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.listByokModels, (_ev, rawReq) => {
     if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
     const parsed = ListByokModelsRequestSchema.parse(rawReq);
+    if (parsed?.providerId && isDeployCredentialId(parsed.providerId)) throw new Error("Deployment credentials are reserved");
     const opts = parsed
       ? {
           ...(parsed.presetId !== undefined ? { presetId: parsed.presetId } : {}),
@@ -1785,6 +2166,7 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.testByokConnection, (_ev, rawReq) => {
     if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
     const parsed = TestByokRequestSchema.parse(rawReq);
+    if (parsed?.providerId && isDeployCredentialId(parsed.providerId)) throw new Error("Deployment credentials are reserved");
     const opts = parsed
       ? {
           ...(parsed.presetId !== undefined ? { presetId: parsed.presetId } : {}),
@@ -2009,6 +2391,11 @@ export function registerDesktopIpc(params: {
 
   return {
     getActivePreviewOrigin: () => activePreviewOrigin,
+    getPreviewGameServicesGrant: (initiatorOrigin) =>
+      activePreviewOrigin !== null && initiatorOrigin === activePreviewOrigin &&
+      activeGameServicesGrant?.grant.projectSessionId === activeProject?.projectSessionId
+        ? activeGameServicesGrant?.grant ?? null
+        : null,
     hasActiveMutatingTurn: () => inFlightMutatingTurns.size > 0,
     authorizeProjectDir: async (dirPath) => {
       authorizedProjectDirs.add(await canonicalize(dirPath));
@@ -2021,6 +2408,7 @@ export function registerDesktopIpc(params: {
     },
     dispose: () => {
       stopActiveStageCapture();
+      void revokeActiveGameServices();
       if (typeof (params.mainWindow as unknown as { removeListener?: unknown }).removeListener === "function") {
         params.mainWindow.removeListener("closed", onMainWindowClosed);
       }

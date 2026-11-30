@@ -218,7 +218,13 @@ function startWorkbench(): void {
     return turnState.isBootstrapping || turnState.isMutatingTurn;
   }
 
+  let promptDispatchWasBusy = false;
   function updateStatusChrome(): void {
+    const promptDispatchBusy = isAnyWriteRunning() || projectState.projectSwitching ||
+      Boolean(projectState.snapshot?.activeTurn || projectState.snapshot?.busyByOtherProcess) ||
+      isSyncPendingSnapshot(projectState.snapshot);
+    if (promptDispatchWasBusy && !promptDispatchBusy) turns.drainPromptQueueIfIdle();
+    promptDispatchWasBusy = promptDispatchBusy;
     revisions.updateCodeEditorChrome();
     preview.renderDiagnosticsDrawer();
     preview.renderStageConsoleDrawer();
@@ -453,6 +459,12 @@ function startWorkbench(): void {
       closeAiSettings: () => settings.closeAiSettingsModal(),
       openProjectsHub: () => projects.openProjectsHub(),
       closeProjectsHub: () => projects.closeProjectsHub(),
+      getLocale: () => settings.getLocale(),
+      setLocale: (locale: "zh-CN" | "en-US") => settings.setLocale(locale),
+      openExportFactory: () => exporter.openExportFactoryModal(),
+      closeExportFactory: () => exporter.closeExportFactoryModal(),
+      openCloudPublish: () => exporter.openCloudPublishModal(),
+      closeCloudPublish: () => exporter.closeCloudPublishModal(),
       openNewProjectModal: (
         engine?: "phaser-2d" | "three-3d" | "godot-4",
         mode?: "blank" | "template",
@@ -520,6 +532,7 @@ function startWorkbench(): void {
     revisions.initializeEditor();
     assets.initializeViewers();
       wireEvents();
+      settings.applySavedLocale();
       projects.updateWelcomeTemplateCount();
       exposeTestHook();
 
@@ -627,13 +640,20 @@ function startWorkbench(): void {
     });
     // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
     window.addEventListener("beforeunload", () => {
+      turns.disposePromptQueueAndRetry();
       settings.stopGodotInstallPolling();
       preview.cancelStageRecording();
       preview.disposeWave3Tools();
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
+        if (turns.cancelVisibleRetry()) {
+          ev.preventDefault();
+          return;
+        }
         const dismiss = [
+          [dom.cloudPublishModal, () => exporter.closeCloudPublishModal()],
+          [dom.exportFactoryModal, () => exporter.closeExportFactoryModal()],
           [dom.clipStudioModal, () => preview.closeClipStudioModal()],
           [dom.skillsStudioModal, () => skills.closeSkillsStudioModal()],
           [dom.lanPreviewModal, () => preview.closeLanPreviewModal()],

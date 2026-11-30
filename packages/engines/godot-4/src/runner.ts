@@ -3,10 +3,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { GameConfigSchema, isIgnoredSourceEntry } from "@pressmake/protocol";
 import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 export class GodotSandboxUnavailableError extends Error {
   constructor(message: string) {
@@ -17,7 +18,7 @@ export class GodotSandboxUnavailableError extends Error {
 
 const MAX_GODOT_OUTPUT_CHARS = 40_000;
 const MAX_GODOT_ERRORS = 50;
-const GODOT_ERROR_LINE = /^\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\b/;
+const GODOT_ERROR_LINE = /^(?:\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\b)|(?:couldn['’]?t save project\.binary|can['’]?t open file from path .*tmpproject\.binary|(?:no|missing) (?:valid )?export (?:preset|template)|export (?:preset|template).*?(?:not found|missing|invalid)|failed to (?:export|pack)|(?:packing|exporting).*\bfailed\b)/i;
 const WEB_PRESET_NAME = "Web";
 const WEB_INCLUDE_FILTER = "*.json, *.png, *.svg, *.webp, *.ogg, *.wav";
 const WEB_EXCLUDE_FILTER = ".pressmake/*, .godot/*";
@@ -88,7 +89,7 @@ export async function scanGodotScriptsForUnsafeApis(
 }
 
 export function extractGodotErrors(output: string): string[] {
-  return output
+  return stripVTControlCharacters(output)
     .split(/\r?\n/)
     .filter((line) => GODOT_ERROR_LINE.test(line))
     .slice(0, MAX_GODOT_ERRORS)
@@ -306,6 +307,21 @@ function killProcessTree(pid: number | undefined, signal: NodeJS.Signals = "SIGK
   }
 }
 
+export interface GodotExecutablePin {
+  path: string;
+  identity: string;
+}
+
+export async function pinGodotExecutable(executable: string): Promise<GodotExecutablePin> {
+  const canonicalPath = await realpath(executable);
+  const file = await stat(canonicalPath, { bigint: true });
+  if (!file.isFile()) throw new Error("Godot executable is not a regular file");
+  return {
+    path: canonicalPath,
+    identity: [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":"),
+  };
+}
+
 export async function runGodotProcess(
   executable: string,
   args: string[],
@@ -316,6 +332,7 @@ export async function runGodotProcess(
     onProgress?: (line: string) => void;
     sandbox?: GodotSandboxPolicy;
     keepUserAppData?: boolean;
+    executablePin?: GodotExecutablePin;
     /** Defaults to true when `sandbox` is provided: refuses unsandboxed execution if OS sandbox is unavailable! */
     requireOsSandbox?: boolean;
   } = {},
@@ -386,7 +403,7 @@ export async function runGodotProcess(
             writableRegexes,
           });
           spawnBin = "/usr/bin/sandbox-exec";
-          spawnArgs = ["-p", profile, executable, ...args];
+          spawnArgs = ["-p", profile, realExe, ...args];
         }
       } else if (process.platform === "win32") {
         const winHelper = findWindowsGodotSandboxHelper();
@@ -448,6 +465,12 @@ export async function runGodotProcess(
       keepUserAppData: Boolean(opts.keepUserAppData),
     });
 
+    if (opts.executablePin) {
+      const current = await pinGodotExecutable(executable);
+      if (current.path !== opts.executablePin.path || current.identity !== opts.executablePin.identity) {
+        throw new Error("The approved Godot executable changed before launch");
+      }
+    }
     return await new Promise<GodotProcessResult>((resolve, reject) => {
       if (opts.signal?.aborted) {
         const err = new Error("Godot command cancelled before start");
@@ -467,8 +490,10 @@ export async function runGodotProcess(
       const errors: string[] = [];
       let timedOut = false;
       const rememberError = (line: string) => {
-        if (errors.length < MAX_GODOT_ERRORS && GODOT_ERROR_LINE.test(line)) {
-          errors.push(line.trim().slice(0, MAX_GODOT_OUTPUT_CHARS));
+        if (errors.length >= MAX_GODOT_ERRORS) return;
+        const diagnostic = stripVTControlCharacters(line).trim();
+        if (GODOT_ERROR_LINE.test(diagnostic)) {
+          errors.push(diagnostic.slice(0, MAX_GODOT_OUTPUT_CHARS));
         }
       };
       const captureStream = (stream: typeof child.stdout) => {
@@ -560,7 +585,7 @@ async function assertNoSymlinkSegments(projectDir: string, relPath: string): Pro
   }
 }
 
-async function copyWorkspaceNoSymlinks(src: string, dest: string, signal?: AbortSignal): Promise<void> {
+export async function copyWorkspaceNoSymlinks(src: string, dest: string, signal?: AbortSignal): Promise<void> {
   async function walk(curSrc: string, curDest: string, depth: number): Promise<void> {
     await mkdir(curDest, { recursive: true });
     const entries = await readdir(curSrc, { withFileTypes: true });
@@ -731,12 +756,13 @@ async function configureWebExportPreset(projectDir: string, forExport: boolean):
  * fresh PNG/resource imports succeed cleanly without mutating the source staging directory,
  * and import failures are NEVER silently ignored!
  */
-async function runIsolatedGodotImport(
+export async function runIsolatedGodotImport(
   executable: string,
   ephemeralWorkDir: string,
   opts: {
     writableDirs: string[];
     templatesFolder?: string;
+    executablePin?: GodotExecutablePin;
     signal?: AbortSignal;
     timeoutMs: number;
     onProgress?: (line: string) => void;
@@ -752,6 +778,7 @@ async function runIsolatedGodotImport(
       writableDirs: opts.writableDirs,
       ...(opts.templatesFolder ? { templatesFolder: opts.templatesFolder } : {}),
     },
+    ...(opts.executablePin ? { executablePin: opts.executablePin } : {}),
     keepUserAppData: false,
     requireOsSandbox: true,
   });

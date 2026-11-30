@@ -420,6 +420,8 @@ export function attachStudioHost(
         return host.getProjectState();
       case "startPreview":
         return host.startPreview(req.params as Parameters<StudioHost["startPreview"]>[0]);
+      case "setPreviewGameServicesOrigin":
+        return host.setPreviewGameServicesOrigin(req.params as Parameters<StudioHost["setPreviewGameServicesOrigin"]>[0]);
       case "stopPreview":
         await host.stopPreview();
         return { ok: true };
@@ -559,6 +561,44 @@ export function attachStudioHost(
         );
       case "exportSourceZip":
         return host.exportSourceZip(req.params as Parameters<StudioHost["exportSourceZip"]>[0]);
+      case "exportTargetPackage": {
+        const raw = req.params as Record<string, unknown> | undefined;
+        if (raw && typeof raw.authorizedExportRoot === "string") {
+          const { authorizedExportRoot, ...rest } = raw;
+          return host.exportTargetPackage(
+            rest as Parameters<StudioHost["exportTargetPackage"]>[0],
+            authorizedExportRoot,
+          );
+        }
+        return host.exportTargetPackage(
+          req.params as Parameters<StudioHost["exportTargetPackage"]>[0],
+        );
+      }
+      case "checkGodotDesktopTemplates": {
+        const { executablePin, ...rest } = req.params as Parameters<StudioHost["checkGodotDesktopTemplates"]>[0] & {
+          executablePin: Parameters<StudioHost["checkGodotDesktopTemplates"]>[1];
+        };
+        return host.checkGodotDesktopTemplates(rest, executablePin);
+      }
+      case "exportGodotDesktop": {
+        const { executablePin, authorizedExportRoot, ...rest } = req.params as Parameters<StudioHost["exportGodotDesktop"]>[0] & {
+          executablePin: Parameters<StudioHost["exportGodotDesktop"]>[2];
+          authorizedExportRoot?: string;
+        };
+        return host.exportGodotDesktop(rest, authorizedExportRoot, executablePin);
+      }
+      case "readSealedArtifactEntries":
+        return host.readSealedArtifactEntries(
+          req.params as Parameters<StudioHost["readSealedArtifactEntries"]>[0],
+        );
+      case "markRevisionPublished":
+        return host.markRevisionPublished(
+          req.params as Parameters<StudioHost["markRevisionPublished"]>[0],
+        );
+      case "listInstalledPlugins":
+        return host.listInstalledPlugins(
+          req.params as Parameters<StudioHost["listInstalledPlugins"]>[0],
+        );
       case "duplicateProject":
         return host.duplicateProject(req.params as Parameters<StudioHost["duplicateProject"]>[0]);
       case "listWorkspaceFiles":

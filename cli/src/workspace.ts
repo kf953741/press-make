@@ -18,9 +18,20 @@ import {
   assertNoSymlinkPath,
 } from "@pressmake/core";
 import {
+  ByoZipDeployAdapter,
+  CloudflarePagesDeployAdapter,
+  DEPLOY_PROVIDER_IDS,
+  GitHubPagesDeployAdapter,
+  S3R2DeployAdapter,
+  assertStrictHttpsUrl,
+  criticalPublishAssetPaths,
   createStudioEngineAdapter,
   findStudioTemplate,
   inferEngineIdForSkeleton,
+  redactSecrets,
+  type DeployProviderId,
+  type DeployReceipt,
+  type DeployTargetInput,
 } from "@pressmake/studio-host";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
 import { createMcpStudioSession, servePressMakeMcpStdio } from "./mcp-server.js";
@@ -311,11 +322,26 @@ export function createPreservingCliSession(existingSnapshot?: SessionSnapshot): 
   };
 }
 
-export async function runCliCommand(argv: readonly string[]): Promise<{
+export interface RunCliCommandOptions {
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+}
+
+export async function runCliCommand(
+  argv: readonly string[],
+  opts?: RunCliCommandOptions,
+): Promise<{
   exitCode: number;
   stdout: string;
   stderr: string;
 }> {
+  const env = opts?.env ?? process.env;
+  const activeSecrets = [
+    env.CLOUDFLARE_API_TOKEN,
+    env.AWS_SECRET_ACCESS_KEY,
+    env.AWS_SESSION_TOKEN,
+    env.GITHUB_TOKEN,
+  ];
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === "--help" || cmd === "-h") {
     return {
@@ -331,7 +357,11 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
         "  pressmake commit [dir] [--message <summary>]",
         "  pressmake tune [dir] <key=value>...",
         "  pressmake rollback [dir] <targetRevision>",
-        "  pressmake publish [dir] [revision] [--domain pmplay.gg]",
+        "  pressmake publish [dir] [revision] [--domain pmplay.gg | --local | --target cloudflare-pages|s3-r2|github-pages|byo-zip ...]",
+        "    --target byo-zip --out <zipPath> [--include-launchers] [--custom-domain <url>]",
+        "    --target cloudflare-pages --account-id <id> --project-name <name> [--branch <bname>] [--custom-domain <url>] [--no-verify-live]",
+        "    --target s3-r2 --bucket <name> --endpoint <httpsUrl> [--region auto] [--prefix <path>] --custom-domain <httpsUrl> [--no-verify-live]",
+        "    --target github-pages --repo <owner/repo> [--branch gh-pages] [--custom-domain <host>] [--no-verify-live]",
         "  pressmake mcp [--workspace <dir>]",
       ].join("\n"),
       stderr: "",
@@ -698,13 +728,18 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
     }
 
     if (cmd === "publish") {
-      const dir = rest[0] && !rest[0].startsWith("--") && !/^\d+$/.test(rest[0]) ? rest[0] : ".";
-      const domain = readFlag(rest, "--domain") ?? "pmplay.gg";
-      const explicitRevArg = rest.find((a) => /^\d+$/.test(a));
-      const ctx = await openLocalProject(dir);
+      const parsed = parsePublishArgs(rest);
+      if (parsed.local && parsed.target) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Cannot combine --local with --target",
+        };
+      }
+      const ctx = await openLocalProject(parsed.dir);
       try {
         const proj = ctx.ledger.getProject(ctx.project.projectId)!;
-        const revNum = explicitRevArg ? Number.parseInt(explicitRevArg, 10) : proj.pointers.previewRev;
+        const revNum = parsed.revision ?? proj.pointers.previewRev;
         if (!revNum) {
           return { exitCode: 1, stdout: "", stderr: "No committed revision available to publish" };
         }
@@ -713,14 +748,148 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
           return { exitCode: 1, stdout: "", stderr: `Revision v${revNum} not found` };
         }
 
-        // P1-5: Validate origin URL & verify sealed artifact BEFORE mutating published_rev!
-        const url = buildPlayOriginUrl(domain, rev.artifactDigestLabel);
-        await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+        if (!parsed.target) {
+          const domain = parsed.domain ?? "pmplay.gg";
+          const url = buildPlayOriginUrl(domain, rev.artifactDigestLabel);
+          await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
 
-        ctx.ledger.publishVerifiedRevision(ctx.project.projectId, revNum);
+          return {
+            exitCode: 0,
+            stdout: [
+              `Prepared v${revNum}${parsed.local ? " (local)" : ""}. Live verification pending.`,
+              `  Origin URL: ${url}`,
+              `  Digest:     ${rev.artifactDigestHex}`,
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+
+        if (!DEPLOY_PROVIDER_IDS.includes(parsed.target as DeployProviderId)) {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: `Unsupported publish --target "${parsed.target}". Expected one of: ${DEPLOY_PROVIDER_IDS.join(", ")}`,
+          };
+        }
+        const target = parsed.target as DeployProviderId;
+        const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+        const entry = verified.manifest.entry;
+        const deployInput: DeployTargetInput = {
+          artifactDir: verified.filesDir,
+          artifactDigestHex: rev.artifactDigestHex,
+          sourceDigestHex: rev.sourceRev,
+          projectTitle: proj.name,
+          entry,
+          criticalPaths: criticalPublishAssetPaths(verified.manifest.files.map((file) => file.path)),
+          verifyLive: !parsed.noVerifyLive,
+          ...(opts?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+        };
+
+        let receipt: DeployReceipt;
+        if (target === "byo-zip") {
+          const outZipPath = parsed.out?.trim();
+          if (!outZipPath) {
+            throw new Error("--out <zipPath> is required for --target byo-zip");
+          }
+          const plannedLiveUrl = parsed.customDomain
+            ? normalizeCustomHttpsUrl(parsed.customDomain, "BYO ZIP custom domain")
+            : undefined;
+          receipt = await new ByoZipDeployAdapter().deploy(deployInput, {
+            outZipPath,
+            ...(parsed.includeLaunchers ? { includeDoubleClickLaunchers: true } : {}),
+            ...(plannedLiveUrl ? { plannedLiveUrl } : {}),
+          });
+        } else if (target === "cloudflare-pages") {
+          const apiToken = env.CLOUDFLARE_API_TOKEN?.trim();
+          if (!apiToken) {
+            throw new Error("CLOUDFLARE_API_TOKEN environment variable is required for --target cloudflare-pages");
+          }
+          const accountId = (parsed.accountId ?? env.CLOUDFLARE_ACCOUNT_ID)?.trim();
+          const projectName = parsed.projectName?.trim();
+          if (!accountId) {
+            throw new Error("--account-id (or CLOUDFLARE_ACCOUNT_ID) is required for --target cloudflare-pages");
+          }
+          if (!projectName) {
+            throw new Error("--project-name is required for --target cloudflare-pages");
+          }
+          const customLiveUrl = parsed.customDomain
+            ? normalizeCustomHttpsUrl(parsed.customDomain, "Cloudflare custom domain")
+            : undefined;
+          receipt = await new CloudflarePagesDeployAdapter().deploy(deployInput, {
+            accountId,
+            projectName,
+            apiToken,
+            ...(parsed.branch ? { branch: parsed.branch } : {}),
+            ...(customLiveUrl ? { customLiveUrl } : {}),
+          });
+        } else if (target === "s3-r2") {
+          const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+          const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+          const sessionToken = env.AWS_SESSION_TOKEN?.trim();
+          if (!accessKeyId || !secretAccessKey) {
+            throw new Error("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY environment variables are required for --target s3-r2");
+          }
+          const bucket = parsed.bucket?.trim();
+          const endpoint = (parsed.endpoint ?? env.AWS_ENDPOINT_URL)?.trim();
+          const region = (parsed.region ?? env.AWS_REGION ?? "auto").trim();
+          const rawPublicUrl = (parsed.publicBaseUrl ?? parsed.customDomain)?.trim();
+          if (!bucket) {
+            throw new Error("--bucket is required for --target s3-r2");
+          }
+          if (!endpoint) {
+            throw new Error("--endpoint is required for --target s3-r2");
+          }
+          if (!rawPublicUrl) {
+            throw new Error("--custom-domain (or --public-base-url) is required for --target s3-r2");
+          }
+          const publicBaseUrl = normalizeCustomHttpsUrl(rawPublicUrl, "S3/R2 public base URL");
+          receipt = await new S3R2DeployAdapter().deploy(deployInput, {
+            endpoint,
+            bucket,
+            region,
+            accessKeyId,
+            secretAccessKey,
+            ...(sessionToken ? { sessionToken } : {}),
+            ...(parsed.prefix ? { keyPrefix: parsed.prefix } : {}),
+            publicBaseUrl,
+          });
+        } else {
+          const token = env.GITHUB_TOKEN?.trim();
+          if (!token) {
+            throw new Error("GITHUB_TOKEN environment variable is required for --target github-pages");
+          }
+          const { owner, repo } = parseGitHubOwnerRepo(parsed.owner, parsed.repo);
+          const cname = parsed.customDomain ? normalizeGitHubCname(parsed.customDomain) : undefined;
+          receipt = await new GitHubPagesDeployAdapter().deploy(deployInput, {
+            owner,
+            repo,
+            token,
+            ...(parsed.branch ? { branch: parsed.branch } : {}),
+            ...(cname ? { cname } : {}),
+          });
+        }
+
+        if (receipt.verifiedLive === true) {
+          ctx.ledger.publishVerifiedRevision(ctx.project.projectId, revNum);
+        }
+
+        const lines = [
+          receipt.verifiedLive === true
+            ? `Published verified v${revNum} via ${receipt.provider}`
+            : target === "byo-zip"
+              ? `Exported v${revNum} as an offline deployment ZIP`
+              : `Uploaded v${revNum} via ${receipt.provider} (live verification pending)`,
+          ...(receipt.liveUrl ? [`  Live URL:     ${receipt.liveUrl}`] : []),
+          ...(receipt.localOutputPath ? [`  Output ZIP:   ${receipt.localOutputPath}`] : []),
+          `  Deployment:   ${receipt.deploymentId}`,
+          `  Files:        ${receipt.uploadedFileCount} uploaded, ${receipt.skippedFileCount} skipped (${receipt.totalBytes} bytes)`,
+          `  Verified:     ${receipt.verifiedLive ? "yes" : "no"}`,
+          `  Digest:       ${rev.artifactDigestHex}`,
+          ...receipt.warnings.map((w) => `  Warning:      ${w}`),
+        ];
         return {
           exitCode: 0,
-          stdout: `Published verified v${revNum}\n  Origin URL: ${url}\n  Digest:     ${rev.artifactDigestHex}`,
+          stdout: lines.join("\n"),
           stderr: "",
         };
       } finally {
@@ -739,10 +908,11 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
 
     return { exitCode: 1, stdout: "", stderr: `Unknown command: ${cmd}` };
   } catch (err) {
+    const rawMessage = err instanceof Error ? err.message : String(err);
     return {
       exitCode: 1,
       stdout: "",
-      stderr: err instanceof Error ? err.message : String(err),
+      stderr: redactSecrets(rawMessage, activeSecrets),
     };
   }
 }
@@ -753,6 +923,171 @@ function readFlag(args: readonly string[], flag: string): string | undefined {
     return args[idx + 1];
   }
   return undefined;
+}
+
+interface ParsedPublishArgs {
+  dir: string;
+  revision?: number;
+  domain?: string;
+  local: boolean;
+  target?: string;
+  out?: string;
+  accountId?: string;
+  projectName?: string;
+  bucket?: string;
+  region?: string;
+  endpoint?: string;
+  prefix?: string;
+  publicBaseUrl?: string;
+  owner?: string;
+  repo?: string;
+  branch?: string;
+  customDomain?: string;
+  noVerifyLive: boolean;
+  includeLaunchers: boolean;
+}
+
+const PUBLISH_VALUE_FLAGS = new Set([
+  "--domain",
+  "--target",
+  "--out",
+  "--account-id",
+  "--project-name",
+  "--bucket",
+  "--region",
+  "--endpoint",
+  "--prefix",
+  "--public-base-url",
+  "--owner",
+  "--repo",
+  "--branch",
+  "--custom-domain",
+]);
+
+function parsePublishArgs(args: readonly string[]): ParsedPublishArgs {
+  const positionals: string[] = [];
+  const values = new Map<string, string>();
+  let local = false;
+  let noVerifyLive = false;
+  let includeLaunchers = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--local") {
+      local = true;
+      continue;
+    }
+    if (token === "--no-verify-live") {
+      noVerifyLive = true;
+      continue;
+    }
+    if (token === "--include-launchers") {
+      includeLaunchers = true;
+      continue;
+    }
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0 && PUBLISH_VALUE_FLAGS.has(token.slice(0, eqIdx))) {
+      const flag = token.slice(0, eqIdx);
+      const val = token.slice(eqIdx + 1);
+      if (!val.trim()) throw new Error(`${flag} requires a non-empty value`);
+      values.set(flag, val);
+      continue;
+    }
+    if (PUBLISH_VALUE_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error(`${token} requires a value`);
+      }
+      values.set(token, next);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      throw new Error(`Unknown publish flag: ${token}`);
+    }
+    positionals.push(token);
+  }
+
+  let dir = ".";
+  let revision: number | undefined;
+  if (positionals.length === 1) {
+    if (/^\d+$/.test(positionals[0]!)) {
+      revision = Number.parseInt(positionals[0]!, 10);
+    } else {
+      dir = positionals[0]!;
+    }
+  } else if (positionals.length >= 2) {
+    dir = positionals[0]!;
+    if (!/^\d+$/.test(positionals[1]!)) {
+      throw new Error(`Invalid revision number: ${positionals[1]}`);
+    }
+    revision = Number.parseInt(positionals[1]!, 10);
+  }
+
+  return {
+    dir,
+    ...(revision !== undefined ? { revision } : {}),
+    ...(values.has("--domain") ? { domain: values.get("--domain")! } : {}),
+    local,
+    ...(values.has("--target") ? { target: values.get("--target")!.trim() } : {}),
+    ...(values.has("--out") ? { out: values.get("--out")! } : {}),
+    ...(values.has("--account-id") ? { accountId: values.get("--account-id")! } : {}),
+    ...(values.has("--project-name") ? { projectName: values.get("--project-name")! } : {}),
+    ...(values.has("--bucket") ? { bucket: values.get("--bucket")! } : {}),
+    ...(values.has("--region") ? { region: values.get("--region")! } : {}),
+    ...(values.has("--endpoint") ? { endpoint: values.get("--endpoint")! } : {}),
+    ...(values.has("--prefix") ? { prefix: values.get("--prefix")! } : {}),
+    ...(values.has("--public-base-url") ? { publicBaseUrl: values.get("--public-base-url")! } : {}),
+    ...(values.has("--owner") ? { owner: values.get("--owner")! } : {}),
+    ...(values.has("--repo") ? { repo: values.get("--repo")! } : {}),
+    ...(values.has("--branch") ? { branch: values.get("--branch")! } : {}),
+    ...(values.has("--custom-domain") ? { customDomain: values.get("--custom-domain")! } : {}),
+    noVerifyLive,
+    includeLaunchers,
+  };
+}
+
+function normalizeCustomHttpsUrl(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  const candidate = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+  return assertStrictHttpsUrl(candidate, label).toString();
+}
+
+function normalizeGitHubCname(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes("://")) {
+    const parsed = assertStrictHttpsUrl(trimmed, "GitHub Pages custom domain");
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.port) {
+      throw new Error("GitHub Pages --custom-domain must be a bare hostname without path, port, or query");
+    }
+    return parsed.hostname;
+  }
+  return trimmed;
+}
+
+function parseGitHubOwnerRepo(
+  ownerFlag: string | undefined,
+  repoFlag: string | undefined,
+): { owner: string; repo: string } {
+  const rawRepo = repoFlag?.trim() ?? "";
+  if (!rawRepo) {
+    throw new Error("--repo <owner/repo> is required for --target github-pages");
+  }
+  if (rawRepo.includes("/")) {
+    const parts = rawRepo.split("/").filter(Boolean);
+    if (parts.length !== 2) {
+      throw new Error("--repo must be formatted as <owner>/<repo>");
+    }
+    if (ownerFlag?.trim() && ownerFlag.trim() !== parts[0]) {
+      throw new Error(`Conflicting --owner (${ownerFlag.trim()}) and --repo (${rawRepo})`);
+    }
+    return { owner: parts[0]!, repo: parts[1]! };
+  }
+  const owner = ownerFlag?.trim();
+  if (!owner) {
+    throw new Error("--repo must be formatted as <owner>/<repo> (or pass --owner <owner> --repo <repo>)");
+  }
+  return { owner, repo: rawRepo };
 }
 
 function makeIdleSnapshot(): SessionSnapshot {

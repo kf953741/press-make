@@ -6,4 +6,6 @@ export * from "./rpc.js";
 export * from "./project-lifecycle.js";
 export * from "./revision-diff.js";
 export * from "./dev-preview.js";
+export * from "./deploy/index.js";
+export * from "./export-targets/index.js";
 export * from "./host.js";
