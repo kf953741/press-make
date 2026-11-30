@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "hero-trooper",
+      "kind": "sprite",
+      "label": "蓝色军团士兵",
+      "adoptedHash": "60d62e18308f65cdde0d92cf58991d65d76984eaa23603341a0da235ef9f336c",
+      "adoptedPath": "assets/hero-trooper.png",
+      "expectedWidth": 64,
+      "expectedHeight": 64,
+      "maxAspectDelta": 0.15,
+      "hitbox": { "unit": "world", "width": 24, "height": 24, "offsetX": 0, "offsetY": 0 },
+      "anchor": { "origin": "center", "x": 0.5, "y": 0.5 },
+      "provenance": { "source": "procedural", "license": "MIT" }
+    },
+    {
+      "slotId": "title-backdrop",
+      "kind": "poster",
+      "label": "9:16 竖屏算术门海报",
+      "adoptedHash": "574d76af6c6e14000a38e602bb63c2a19d629681641d596f58a9cd004c93f42d",
+      "adoptedPath": "assets/title-backdrop.png",
+      "expectedWidth": 90,
+      "expectedHeight": 160,
+      "maxAspectDelta": 0.25,
+      "provenance": { "source": "procedural", "license": "MIT" }
+    }
+  ]
+}

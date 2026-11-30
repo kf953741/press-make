@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "hero-drone",
+      "kind": "sprite",
+      "label": "主角霓虹战机",
+      "adoptedHash": "bb16769a2199f934901e30bed3bfd330d5401ef584ce7ea8d6dd1f28d45b487c",
+      "adoptedPath": "assets/hero-drone.png",
+      "expectedWidth": 64,
+      "expectedHeight": 64,
+      "maxAspectDelta": 0.15,
+      "hitbox": { "unit": "world", "width": 26, "height": 26, "offsetX": 0, "offsetY": 0 },
+      "anchor": { "origin": "center", "x": 0.5, "y": 0.5 },
+      "provenance": { "source": "procedural", "license": "MIT" }
+    },
+    {
+      "slotId": "title-backdrop",
+      "kind": "poster",
+      "label": "开局霓虹矩阵海报",
+      "adoptedHash": "e48a20becd2a6976bb6bfab4579c08cb6ca04ef403c65da6d705b90cd6e32a41",
+      "adoptedPath": "assets/title-backdrop.png",
+      "expectedWidth": 160,
+      "expectedHeight": 90,
+      "maxAspectDelta": 0.25,
+      "provenance": { "source": "procedural", "license": "MIT" }
+    }
+  ]
+}

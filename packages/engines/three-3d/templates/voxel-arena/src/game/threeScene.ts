@@ -1,0 +1,597 @@
+import * as THREE from "three";
+import { ARENA_HALF_EXTENT, type SimEvent, type SimInput, type VoxelArenaSim } from "./sim.js";
+
+export interface ProjectedObject {
+  sceneId: string;
+  objectId: string;
+  label: string;
+  kind: "player" | "goal" | "hazard" | "collectible" | "prop";
+  screenBounds: ScreenBounds;
+}
+
+interface ScreenBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface PickableEntry {
+  objectId: string;
+  label: string;
+  kind: ProjectedObject["kind"];
+  object3d: THREE.Object3D;
+}
+
+function boxCorners(box: THREE.Box3): THREE.Vector3[] {
+  const corners: THREE.Vector3[] = [];
+  for (const x of [box.min.x, box.max.x]) {
+    for (const y of [box.min.y, box.max.y]) {
+      for (const z of [box.min.z, box.max.z]) {
+        corners.push(new THREE.Vector3(x, y, z));
+      }
+    }
+  }
+  return corners;
+}
+
+// Include the deck thickness, elevated crystal tips, and the mech at every reachable edge.
+const FRAME_EXTENT = ARENA_HALF_EXTENT + 1.4;
+const ARENA_FRAME_CORNERS = boxCorners(new THREE.Box3(
+  new THREE.Vector3(-FRAME_EXTENT, -1.2, -FRAME_EXTENT),
+  new THREE.Vector3(FRAME_EXTENT, 6, FRAME_EXTENT),
+));
+
+export class VoxelArenaThreeScene {
+  private readonly container: HTMLElement;
+  private readonly sim: VoxelArenaSim;
+  private readonly readInput: () => SimInput;
+  private readonly onEvents: (events: SimEvent[]) => void;
+
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.2, 260);
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly staticPickables: PickableEntry[] = [];
+
+  private renderer: THREE.WebGLRenderer | null = null;
+  private fallbackCanvas: HTMLCanvasElement | null = null;
+  private fallbackCtx: CanvasRenderingContext2D | null = null;
+  private usingWebGL = false;
+
+  private mechGroup!: THREE.Group;
+  private coreGroup!: THREE.Group;
+  private pulseRing!: THREE.Mesh;
+  private selectionRing!: THREE.Mesh;
+  private readonly droneMeshes = new Map<string, THREE.Mesh>();
+  private readonly boltMeshes = new Map<string, THREE.Mesh>();
+  private readonly droneGeo = new THREE.OctahedronGeometry(0.85, 0);
+  private readonly droneMat = new THREE.MeshStandardMaterial({
+    color: 0xfb7185,
+    emissive: 0x5c1122,
+    roughness: 0.35,
+  });
+  private readonly boltGeo = new THREE.SphereGeometry(0.24, 6, 6);
+  private readonly boltMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+
+  private selectedObjectId: string | null = null;
+  private heroTextureLoaded = false;
+  private ready = false;
+  private accumSec = 0;
+  private lastTs = 0;
+  private rafId = 0;
+
+  constructor(
+    container: HTMLElement,
+    sim: VoxelArenaSim,
+    readInput: () => SimInput,
+    onEvents: (events: SimEvent[]) => void,
+    heroAssetUrl?: string,
+  ) {
+    this.container = container;
+    this.sim = sim;
+    this.readInput = readInput;
+    this.onEvents = onEvents;
+
+    this.initRenderer();
+    this.buildScene(heroAssetUrl);
+    this.handleResize();
+    window.addEventListener("resize", () => this.handleResize());
+    this.ready = true;
+    this.lastTs = performance.now();
+    this.renderFrame();
+    this.rafId = window.requestAnimationFrame((t) => this.loop(t));
+  }
+
+  private initRenderer(): void {
+    const webglCanvas = document.createElement("canvas");
+    webglCanvas.setAttribute("aria-label", "Voxel Arena 3D canvas");
+    this.container.innerHTML = "";
+    this.container.appendChild(webglCanvas);
+
+    try {
+      const gl2 = webglCanvas.getContext("webgl2", { antialias: true, alpha: false });
+      if (gl2) {
+        this.renderer = new THREE.WebGLRenderer({
+          canvas: webglCanvas,
+          context: gl2,
+          antialias: true,
+          powerPreference: "high-performance",
+        });
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        this.renderer.setClearColor(0x0b1220, 1);
+        this.usingWebGL = true;
+        return;
+      }
+    } catch {
+      // Fall back to fresh Canvas2D
+    }
+
+    const fallbackCanvas = document.createElement("canvas");
+    fallbackCanvas.setAttribute("aria-label", "Voxel Arena 3D canvas");
+    this.container.innerHTML = "";
+    this.container.appendChild(fallbackCanvas);
+    this.fallbackCanvas = fallbackCanvas;
+    this.fallbackCtx = fallbackCanvas.getContext("2d");
+    this.usingWebGL = false;
+  }
+
+  private buildScene(heroAssetUrl?: string): void {
+    this.scene.background = new THREE.Color(0x0b1220);
+    this.scene.fog = new THREE.Fog(0x0b1220, 38, 120);
+
+    const hemi = new THREE.HemisphereLight(0xbae6fd, 0x1e293b, 1.1);
+    this.scene.add(hemi);
+    const keyLight = new THREE.DirectionalLight(0xfef3c7, 1.25);
+    keyLight.position.set(16, 28, 18);
+    this.scene.add(keyLight);
+
+    // Floating voxel bastion deck
+    const deck = new THREE.Mesh(
+      new THREE.BoxGeometry(ARENA_HALF_EXTENT * 2, 1.2, ARENA_HALF_EXTENT * 2),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.78, metalness: 0.15 }),
+    );
+    deck.position.y = -0.6;
+    this.scene.add(deck);
+
+    const grid = new THREE.GridHelper(ARENA_HALF_EXTENT * 2, 14, 0x38bdf8, 0x334155);
+    grid.position.y = 0.02;
+    this.scene.add(grid);
+
+    // Corner crystal pylons
+    const pylonMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.6 });
+    const crystalMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0c4a6e, roughness: 0.25 });
+    for (const p of this.sim.pylons) {
+      const g = new THREE.Group();
+      const base = new THREE.Mesh(new THREE.BoxGeometry(1.8, p.height, 1.8), pylonMat);
+      base.position.y = p.height * 0.5;
+      const tip = new THREE.Mesh(new THREE.OctahedronGeometry(0.9, 0), crystalMat);
+      tip.position.y = p.height + 0.9;
+      g.add(base, tip);
+      g.position.set(p.x, 0, p.z);
+      this.scene.add(g);
+      this.staticPickables.push({
+        objectId: p.id,
+        label: `晶体塔 #${p.id.replace("pylon-", "").toUpperCase()}`,
+        kind: "prop",
+        object3d: g,
+      });
+    }
+
+    // Central Star Core
+    this.coreGroup = new THREE.Group();
+    const pedestal = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.7, 2.1, 0.9, 6),
+      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5 }),
+    );
+    pedestal.position.y = 0.45;
+    const coreGem = new THREE.Mesh(
+      new THREE.OctahedronGeometry(1.45, 0),
+      new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, roughness: 0.2 }),
+    );
+    coreGem.position.y = 2.4;
+    this.coreGroup.add(pedestal, coreGem);
+    this.scene.add(this.coreGroup);
+    this.staticPickables.push({
+      objectId: "star-core",
+      label: "中央星核",
+      kind: "goal",
+      object3d: this.coreGroup,
+    });
+
+    // Hero voxel mech
+    this.mechGroup = new THREE.Group();
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(1.4, 1.35, 1.25),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3, metalness: 0.2 }),
+    );
+    body.position.y = 0.7;
+    const visor = new THREE.Mesh(
+      new THREE.BoxGeometry(1.0, 0.35, 0.25),
+      new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x92400e }),
+    );
+    visor.position.set(0, 0.95, 0.62);
+    const leftArm = new THREE.Mesh(
+      new THREE.BoxGeometry(0.4, 0.85, 0.55),
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.4 }),
+    );
+    leftArm.position.set(-0.95, 0.65, 0.15);
+    const rightArm = leftArm.clone();
+    rightArm.position.x = 0.95;
+    this.mechGroup.add(body, visor, leftArm, rightArm);
+    this.scene.add(this.mechGroup);
+    this.staticPickables.push({
+      objectId: "hero-mech",
+      label: "方格机甲",
+      kind: "player",
+      object3d: this.mechGroup,
+    });
+
+    if (heroAssetUrl) {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        this.heroTextureLoaded = true;
+        if (this.usingWebGL) {
+          const tex = new THREE.Texture(img);
+          tex.needsUpdate = true;
+          tex.colorSpace = THREE.SRGBColorSpace;
+          const crest = new THREE.Mesh(
+            new THREE.PlaneGeometry(1.1, 1.1),
+            new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }),
+          );
+          crest.rotation.x = -Math.PI / 2;
+          crest.position.set(0, 1.42, 0);
+          this.mechGroup.add(crest);
+        }
+      };
+      img.src = heroAssetUrl;
+    }
+
+    this.pulseRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.9, 1.15, 32),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.75, side: THREE.DoubleSide }),
+    );
+    this.pulseRing.rotation.x = -Math.PI / 2;
+    this.pulseRing.position.y = 0.12;
+    this.pulseRing.visible = false;
+    this.scene.add(this.pulseRing);
+
+    this.selectionRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.5, 1.85, 24),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24, side: THREE.DoubleSide }),
+    );
+    this.selectionRing.rotation.x = -Math.PI / 2;
+    this.selectionRing.position.y = 0.08;
+    this.selectionRing.visible = false;
+    this.scene.add(this.selectionRing);
+  }
+
+  private handleResize(): void {
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth || 1280);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight || 720);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    if (this.renderer) {
+      this.renderer.setSize(w, h, false);
+    } else if (this.fallbackCanvas) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this.fallbackCanvas.width = Math.round(w * dpr);
+      this.fallbackCanvas.height = Math.round(h * dpr);
+    }
+  }
+
+  private loop(now: number): void {
+    const dt = Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
+    this.lastTs = now;
+    if (this.sim.state.phase === "playing") {
+      this.accumSec += dt;
+      while (this.accumSec >= 1 / 60) {
+        this.accumSec -= 1 / 60;
+        const evs = this.sim.step(this.readInput());
+        if (evs.length > 0) this.onEvents(evs);
+      }
+    }
+    this.renderFrame();
+    this.rafId = window.requestAnimationFrame((t) => this.loop(t));
+  }
+
+  private syncTransforms(): void {
+    const s = this.sim.state;
+    this.mechGroup.position.set(s.player.x, 0, s.player.z);
+    this.mechGroup.rotation.y = s.player.facing;
+    this.coreGroup.rotation.y = s.tick * 0.02;
+
+    const follow = this.sim.tuning.reducedMotion || this.camera.aspect < 1 ? 0 : 0.25;
+    this.camera.position.set(s.player.x * follow, 21.5, 22.5 + s.player.z * follow);
+    this.camera.lookAt(s.player.x * follow * 0.6, 0, s.player.z * follow * 0.6);
+    this.camera.updateMatrixWorld(true);
+    this.fitArenaInCamera();
+
+    if (s.pulseFxTicks > 0) {
+      const progress = 1 - s.pulseFxTicks / 18;
+      const scale = 1 + progress * this.sim.tuning.pulseRadius;
+      this.pulseRing.visible = true;
+      this.pulseRing.position.set(s.player.x, 0.14, s.player.z);
+      this.pulseRing.scale.set(scale, scale, 1);
+    } else {
+      this.pulseRing.visible = false;
+    }
+
+    // Sync drone meshes
+    const activeDroneIds = new Set<string>();
+    for (const e of s.enemies) {
+      activeDroneIds.add(e.id);
+      let mesh = this.droneMeshes.get(e.id);
+      if (!mesh) {
+        mesh = new THREE.Mesh(this.droneGeo, this.droneMat);
+        this.scene.add(mesh);
+        this.droneMeshes.set(e.id, mesh);
+      }
+      mesh.position.set(e.x, 1.05, e.z);
+      mesh.rotation.y = s.tick * 0.05;
+    }
+    for (const [id, mesh] of this.droneMeshes) {
+      if (!activeDroneIds.has(id)) {
+        this.scene.remove(mesh);
+        this.droneMeshes.delete(id);
+      }
+    }
+
+    // Sync laser bolts
+    const activeBoltIds = new Set<string>();
+    for (const b of s.bolts) {
+      activeBoltIds.add(b.id);
+      let mesh = this.boltMeshes.get(b.id);
+      if (!mesh) {
+        mesh = new THREE.Mesh(this.boltGeo, this.boltMat);
+        this.scene.add(mesh);
+        this.boltMeshes.set(b.id, mesh);
+      }
+      mesh.position.set(b.x, 1.0, b.z);
+    }
+    for (const [id, mesh] of this.boltMeshes) {
+      if (!activeBoltIds.has(id)) {
+        this.scene.remove(mesh);
+        this.boltMeshes.delete(id);
+      }
+    }
+
+    const selected = this.allPickables().find((p) => p.objectId === this.selectedObjectId);
+    if (selected) {
+      this.selectionRing.visible = true;
+      this.selectionRing.position.set(selected.object3d.position.x, 0.08, selected.object3d.position.z);
+    } else {
+      this.selectionRing.visible = false;
+    }
+    this.scene.updateMatrixWorld(true);
+  }
+
+  private fitArenaInCamera(): void {
+    const halfFovTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const cameraSpace = new THREE.Vector3();
+    let zoom = 1;
+    for (const corner of ARENA_FRAME_CORNERS) {
+      cameraSpace.copy(corner).applyMatrix4(this.camera.matrixWorldInverse);
+      const halfHeight = -cameraSpace.z * halfFovTan * 0.94;
+      const projectedExtent = Math.max(Math.abs(cameraSpace.x) / this.camera.aspect, Math.abs(cameraSpace.y));
+      zoom = Math.min(zoom, halfHeight / projectedExtent);
+    }
+    if (zoom !== this.camera.zoom) {
+      this.camera.zoom = zoom;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private allPickables(): PickableEntry[] {
+    const out = [...this.staticPickables];
+    for (const e of this.sim.state.enemies) {
+      const mesh = this.droneMeshes.get(e.id);
+      if (mesh) {
+        out.push({
+          objectId: e.id,
+          label: `红晶无人机 #${e.id.replace("drone-", "")}`,
+          kind: "hazard",
+          object3d: mesh,
+        });
+      }
+    }
+    return out;
+  }
+
+  private renderFrame(): void {
+    this.syncTransforms();
+    if (this.renderer) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    this.renderSoftware3DFallback();
+  }
+
+  private projectPoint(pos: THREE.Vector3): { x: number; y: number; visible: boolean } {
+    const v = pos.clone().applyMatrix4(this.camera.matrixWorldInverse);
+    const inFront = v.z < -this.camera.near;
+    v.applyMatrix4(this.camera.projectionMatrix);
+    return {
+      x: (v.x + 1) * 0.5,
+      y: (1 - v.y) * 0.5,
+      visible: inFront && v.z >= -1 && v.z <= 1,
+    };
+  }
+
+  private visiblePickables(): Array<{ entry: PickableEntry; bounds: ScreenBounds; object: ProjectedObject }> {
+    const visible = [];
+    for (const entry of this.allPickables()) {
+      const points = boxCorners(new THREE.Box3().setFromObject(entry.object3d))
+        .map((corner) => this.projectPoint(corner));
+      if (points.some((point) => !point.visible)) continue;
+      const left = Math.min(...points.map((point) => point.x));
+      const top = Math.min(...points.map((point) => point.y));
+      const right = Math.max(...points.map((point) => point.x));
+      const bottom = Math.max(...points.map((point) => point.y));
+      const x = Math.max(0, left);
+      const y = Math.max(0, top);
+      const w = Math.min(1, right) - x;
+      const h = Math.min(1, bottom) - y;
+      if (w <= 0 || h <= 0) continue;
+      visible.push({
+        entry,
+        bounds: { x: left, y: top, w: right - left, h: bottom - top },
+        object: {
+          sceneId: this.sim.sceneId,
+          objectId: entry.objectId,
+          label: entry.label,
+          kind: entry.kind,
+          screenBounds: { x, y, w, h },
+        },
+      });
+    }
+    return visible;
+  }
+
+  private renderSoftware3DFallback(): void {
+    const canvas = this.fallbackCanvas;
+    const ctx = this.fallbackCtx;
+    if (!canvas || !ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    const s = this.sim.state;
+
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, "#0b1220");
+    grad.addColorStop(1, "#1e293b");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Arena floor quad
+    const corners = [
+      this.projectPoint(new THREE.Vector3(-ARENA_HALF_EXTENT, 0, -ARENA_HALF_EXTENT)),
+      this.projectPoint(new THREE.Vector3(ARENA_HALF_EXTENT, 0, -ARENA_HALF_EXTENT)),
+      this.projectPoint(new THREE.Vector3(ARENA_HALF_EXTENT, 0, ARENA_HALF_EXTENT)),
+      this.projectPoint(new THREE.Vector3(-ARENA_HALF_EXTENT, 0, ARENA_HALF_EXTENT)),
+    ];
+    ctx.fillStyle = "#162033";
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    corners.forEach((c, idx) => {
+      if (idx === 0) ctx.moveTo(c.x * w, c.y * h);
+      else ctx.lineTo(c.x * w, c.y * h);
+    });
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    for (const b of s.bolts) {
+      const p = this.projectPoint(new THREE.Vector3(b.x, 1.0, b.z));
+      if (!p.visible) continue;
+      ctx.fillStyle = "#7dd3fc";
+      ctx.beginPath();
+      ctx.arc(p.x * w, p.y * h, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (s.pulseFxTicks > 0) {
+      const pulse = this.projectPoint(new THREE.Vector3(s.player.x, 0.14, s.player.z));
+      const edge = this.projectPoint(new THREE.Vector3(s.player.x + this.pulseRing.scale.x, 0.14, s.player.z));
+      if (pulse.visible && edge.visible) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(pulse.x * w, pulse.y * h, Math.abs(edge.x - pulse.x) * w, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    const pickables = this.visiblePickables();
+    for (const { entry, bounds } of pickables) {
+      const x = bounds.x * w;
+      const y = bounds.y * h;
+      const bw = bounds.w * w;
+      const bh = bounds.h * h;
+      if (entry.kind === "goal") {
+        ctx.fillStyle = "#fbbf24";
+        ctx.beginPath();
+        ctx.ellipse(x + bw / 2, y + bh / 2, bw / 2, bh / 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (entry.kind === "prop") {
+        ctx.fillStyle = "#475569";
+        ctx.fillRect(x, y, bw, bh);
+        ctx.fillStyle = "#38bdf8";
+        ctx.fillRect(x, y, bw, bh * 0.32);
+      } else {
+        ctx.fillStyle = entry.kind === "player" ? "#38bdf8" : "#fb7185";
+        ctx.fillRect(x, y, bw, bh);
+        if (entry.kind === "player") {
+          ctx.fillStyle = "#fbbf24";
+          ctx.fillRect(x + bw * 0.2, y + bh * 0.25, bw * 0.6, bh * 0.2);
+        }
+      }
+    }
+
+    const selection = pickables.find(({ entry }) => entry.objectId === this.selectedObjectId);
+    if (selection) {
+      const b = selection.bounds;
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse((b.x + b.w / 2) * w, (b.y + b.h / 2) * h, b.w * w / 2 + 5, b.h * h / 2 + 5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  projectObjects(): ProjectedObject[] {
+    this.syncTransforms();
+    return this.visiblePickables().map(({ object }) => object);
+  }
+
+  pickAtNormalized(normX: number, normY: number): ProjectedObject | null {
+    if (!(normX >= 0 && normX <= 1 && normY >= 0 && normY <= 1)) return null;
+    this.syncTransforms();
+    const active = this.visiblePickables();
+    if (!this.renderer) {
+      for (let i = active.length - 1; i >= 0; i--) {
+        const { bounds: b, entry, object } = active[i]!;
+        const x = (normX - b.x) / b.w;
+        const y = (normY - b.y) / b.h;
+        const hit = entry.kind === "goal"
+          ? (x - 0.5) ** 2 + (y - 0.5) ** 2 <= 0.25
+          : x >= 0 && x <= 1 && y >= 0 && y <= 1;
+        if (hit) return object;
+      }
+      return null;
+    }
+    const ndc = new THREE.Vector2(normX * 2 - 1, -(normY * 2 - 1));
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hits = this.raycaster.intersectObjects(active.map(({ entry }) => entry.object3d), true);
+    if (hits.length > 0) {
+      let cur: THREE.Object3D | null = hits[0]!.object;
+      while (cur) {
+        const matched = active.find(({ entry }) => entry.object3d === cur);
+        if (matched) return matched.object;
+        cur = cur.parent;
+      }
+    }
+    return null;
+  }
+
+  setSelectedObjectId(objectId: string | null): void {
+    this.selectedObjectId = objectId;
+  }
+
+  isSceneReady(): boolean {
+    return this.ready;
+  }
+
+  isHeroTextureLoaded(): boolean {
+    return this.heroTextureLoaded;
+  }
+
+  getRendererType(): "webgl" | "canvas" {
+    return this.usingWebGL ? "webgl" : "canvas";
+  }
+
+  dispose(): void {
+    window.cancelAnimationFrame(this.rafId);
+    this.renderer?.dispose();
+  }
+}

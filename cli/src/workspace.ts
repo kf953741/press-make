@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
   buildPlayOriginUrl,
   type CodingSession,
+  type EngineAdapter,
   type ProjectMeta,
   type SessionSnapshot,
 } from "@pressmake/protocol";
@@ -16,7 +17,11 @@ import {
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
 } from "@pressmake/core";
-import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
+import {
+  createStudioEngineAdapter,
+  findStudioTemplate,
+  inferEngineIdForSkeleton,
+} from "@pressmake/studio-host";
 import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
 import { createMcpStudioSession, servePressMakeMcpStdio } from "./mcp-server.js";
 
@@ -26,7 +31,7 @@ export interface LocalProjectContext {
   project: ProjectMeta;
   ledger: LocalLedger;
   store: LocalCasStore;
-  engine: Phaser2DEngineAdapter;
+  engine: EngineAdapter;
   playtest: PlaywrightPlaytestRunner;
 }
 
@@ -38,6 +43,14 @@ export async function initLocalProject(params: {
   name: string;
   skeletonId?: string;
 }): Promise<{ project: ProjectMeta; workspaceDir: string }> {
+  const resolvedSkeletonId = params.skeletonId?.trim() ?? "sunlit-cove";
+  if (!resolvedSkeletonId) throw new Error("--skeleton requires a non-empty template ID");
+  if (resolvedSkeletonId !== "blank" && !findStudioTemplate(resolvedSkeletonId)) {
+    throw new Error(`Unknown skeleton "${resolvedSkeletonId}". Run pressmake --help for available templates.`);
+  }
+  const engine = createStudioEngineAdapter(inferEngineIdForSkeleton(resolvedSkeletonId));
+  const playtest = new PlaywrightPlaytestRunner();
+
   const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir);
   await assertNoSymlinkPath(workspaceDir, { leaf: "directory", allowMissing: true });
   const metaDir = path.join(workspaceDir, META_DIR_NAME);
@@ -82,9 +95,6 @@ export async function initLocalProject(params: {
     }
     throw err;
   }
-
-  const engine = new Phaser2DEngineAdapter();
-  const playtest = new PlaywrightPlaytestRunner();
 
   const createdFiles: string[] = [];
   const createdDirs: string[] = [];
@@ -132,7 +142,7 @@ export async function initLocalProject(params: {
     // P0-2: Scaffold into private staging inside `.pressmake/.scaffold-tmp` FIRST, then promote every
     // directory via atomic `mkdir(recursive:false)` and every file via atomic `O_CREAT | O_EXCL`!
     await mkdir(scaffoldTmp, { recursive: false });
-    await engine.scaffold(scaffoldTmp, params.skeletonId ?? "sunlit-cove", params.name);
+    await engine.scaffold(scaffoldTmp, resolvedSkeletonId, params.name);
 
     const prePromoteEntries = (await readdir(workspaceDir)).filter(
       (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
@@ -150,7 +160,7 @@ export async function initLocalProject(params: {
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,
       engineId: engine.id,
-      skeletonId: params.skeletonId ?? "sunlit-cove",
+      skeletonId: resolvedSkeletonId,
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };
@@ -223,7 +233,7 @@ export async function openLocalProject(
     const store = new LocalCasStore(path.join(metaDir, "cas"));
     await store.init();
 
-    const engine = new Phaser2DEngineAdapter();
+    const engine = createStudioEngineAdapter(project.engineId);
     const playtest = new PlaywrightPlaytestRunner();
 
     // P1-1: Unified crash recovery on cold CLI process open (fences dead worker & reconciles pending sync!)
@@ -314,7 +324,7 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
         "Press Make CLI (Stage 1 — Local-First Zero-Cloud-Compute Game Studio)",
         "",
         "Commands:",
-        "  pressmake init <dir> [--name <title>] [--skeleton sunlit-cove]",
+        "  pressmake init <dir> [--name <title>] [--skeleton sunlit-cove|neon-survivor|pixel-dash|gate-rush|skyward-drift|voxel-arena|lantern-hopper|blank]",
         "  pressmake status [dir]",
         "  pressmake build [dir]",
         "  pressmake playtest [dir] [--seed 42]",
@@ -331,9 +341,17 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
   try {
     if (cmd === "init") {
       const targetDir = rest[0] ?? ".";
-      const name = readFlag(rest, "--name") ?? "Sunlit Cove";
-      const skeletonId = readFlag(rest, "--skeleton") ?? "sunlit-cove";
-      const { project, workspaceDir } = await initLocalProject({ targetDir, name, skeletonId });
+      const skeletonId = readFlag(rest, "--skeleton")?.trim();
+      if (rest.includes("--skeleton") && (!skeletonId || skeletonId.startsWith("--"))) {
+        throw new Error("--skeleton requires a non-empty template ID");
+      }
+      const templateMeta = findStudioTemplate(skeletonId);
+      const name = readFlag(rest, "--name") ?? templateMeta?.name ?? "Sunlit Cove";
+      const { project, workspaceDir } = await initLocalProject({
+        targetDir,
+        name,
+        ...(skeletonId !== undefined ? { skeletonId } : {}),
+      });
       return {
         exitCode: 0,
         stdout: `Initialized Press Make project "${project.name}" (${project.projectId}) at ${workspaceDir}\nEngine: ${project.engineId} | Skeleton: ${project.skeletonId}`,

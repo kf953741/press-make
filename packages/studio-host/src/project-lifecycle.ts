@@ -52,18 +52,24 @@ import { Phaser2DEngineAdapter, type Phaser2DEngineOptions } from "@pressmake/en
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
 import {
   STUDIO_ENGINE_CATALOG,
+  STUDIO_TEMPLATE_CATALOG,
   defaultSkeletonForEngine,
+  findStudioTemplate,
   inferEngineIdForSkeleton,
   type StudioEngineCatalogItem,
   type StudioEnginesOptions,
+  type StudioTemplateCatalogItem,
 } from "./engine-catalog.js";
 
 export {
   STUDIO_ENGINE_CATALOG,
+  STUDIO_TEMPLATE_CATALOG,
   defaultSkeletonForEngine,
+  findStudioTemplate,
   inferEngineIdForSkeleton,
   type StudioEngineCatalogItem,
   type StudioEnginesOptions,
+  type StudioTemplateCatalogItem,
 };
 
 export const META_DIR_NAME = ".pressmake";

@@ -25,15 +25,18 @@ import {
   MAX_COMPOSER_ATTACHMENTS,
   appendComposerAttachment,
   applyMediaDefaultChange,
+  applyStarterPrompt,
   buildFailureDiagnosisRepairPayload,
   buildFallbackMediaCapabilities,
   buildRuntimeConsoleRepairPrompt,
   decodeMediaModelRef,
   encodeMediaModelRef,
   filterProvidersCatalog,
+  findCatalogTemplateBySkeleton,
   formatQrSvgDataUrl,
   isAiReadyForSettings,
   isLoopbackBaseUrl,
+  isPortraitSkeleton,
   matchesProviderCapabilityFilter,
   parseModelIdList,
   removeCustomProviderFromSettings,
@@ -42,6 +45,8 @@ import {
   resolveEffectiveImageModel,
   resolveEffectiveSpeechModel,
   resolveSpeechVoiceOptions,
+  resolveStarterPromptRecipes,
+  resolveTemplatesForEngine,
   resolveTtsVoiceUiSelection,
   slugifyProviderId,
   validateComposerAttachment,
@@ -1331,5 +1336,37 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       expect(command).toContain(String.raw`'C:\Games\My $Money Game''s Folder'`);
     }
     expect(JSON.parse(win.mcpJson).mcpServers["pressmake-studio"].args).toEqual(win.args);
+  });
+
+  it("M9: resolves multi-genre template gallery, 9:16 portrait aspect detection, and starter remix recipes", () => {
+    const phaserTemplates = resolveTemplatesForEngine([], "phaser-2d");
+    expect(phaserTemplates.map((t) => t.skeletonId)).toEqual([
+      "sunlit-cove",
+      "neon-survivor",
+      "pixel-dash",
+      "gate-rush",
+    ]);
+    const threeTemplates = resolveTemplatesForEngine([], "three-3d");
+    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena"]);
+
+    expect(isPortraitSkeleton([], "gate-rush")).toBe(true);
+    expect(isPortraitSkeleton([], "neon-survivor")).toBe(false);
+    expect(isPortraitSkeleton([], "voxel-arena")).toBe(false);
+    expect(isPortraitSkeleton([], "blank")).toBe(false);
+
+    expect(findCatalogTemplateBySkeleton([], "voxel-arena")?.defaultSceneId).toBe("voxel-bastion");
+    expect(resolveStarterPromptRecipes([], "pixel-dash").length).toBeGreaterThanOrEqual(3);
+    expect(resolveStarterPromptRecipes([], "blank").length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("fills or switches starter recipes while preserving an unsent custom draft", () => {
+    const recipes = ["Add a rooftop shortcut", "Add a timer"];
+    const [first, second] = recipes as [string, string];
+    expect(applyStarterPrompt("  ", first, recipes)).toBe(first);
+    expect(applyStarterPrompt(first, second, recipes)).toBe(second);
+    expect(applyStarterPrompt("My draft  ", first, recipes)).toBe(`My draft  \n${first}`);
+    const combined = `First line\nSecond line\n${first}`;
+    expect(applyStarterPrompt("First line\nSecond line\n", first, recipes)).toBe(combined);
+    expect(applyStarterPrompt(combined, first, recipes)).toBe(combined);
   });
 });

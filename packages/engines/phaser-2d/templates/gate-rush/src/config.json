@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "forwardSpeed",
+      "label": "行军推进速度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 140,
+      "max": 340,
+      "step": 10,
+      "defaultValue": 210,
+      "category": "feel"
+    },
+    {
+      "key": "strafeSpeed",
+      "label": "左右变道灵敏度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 180,
+      "max": 480,
+      "step": 10,
+      "defaultValue": 300,
+      "category": "feel"
+    },
+    {
+      "key": "startSquad",
+      "label": "初始军团人数",
+      "type": "number",
+      "min": 2,
+      "max": 20,
+      "step": 1,
+      "defaultValue": 6,
+      "category": "difficulty"
+    },
+    {
+      "key": "fireRate",
+      "label": "齐射火力倍率",
+      "type": "number",
+      "unit": "x",
+      "min": 0.6,
+      "max": 2.4,
+      "step": 0.1,
+      "defaultValue": 1.0,
+      "category": "feel"
+    },
+    {
+      "key": "bossHp",
+      "label": "终点要塞血量",
+      "type": "number",
+      "min": 40,
+      "max": 200,
+      "step": 10,
+      "defaultValue": 90,
+      "category": "difficulty"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头震动与闪动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "forwardSpeed": 210,
+    "strafeSpeed": 300,
+    "startSquad": 6,
+    "fireRate": 1.0,
+    "bossHp": 90,
+    "reducedMotion": false
+  }
+}

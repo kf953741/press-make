@@ -41,7 +41,12 @@ export interface Three3DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift"]);
+const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift", "voxel-arena"]);
+const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
+  blank: "main",
+  "skyward-drift": "sky-archipelago",
+  "voxel-arena": "voxel-bastion",
+};
 const ALLOWED_ENGINE_PACKAGES = new Set(["three"]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -484,7 +489,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       defaultSeed: 42,
-      defaultSceneId: project.skeletonId === "blank" ? "main" : "sky-archipelago",
+      defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "sky-archipelago",
     };
   }
 }

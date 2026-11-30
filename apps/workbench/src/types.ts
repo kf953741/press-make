@@ -208,6 +208,20 @@ export interface CasPruneResult {
   usageAfter: CasStorageUsage;
 }
 
+export interface StudioTemplateCatalogItem {
+  skeletonId: string;
+  engineId: "phaser-2d" | "three-3d" | "godot-4";
+  name: string;
+  nameZh: string;
+  genre: string;
+  aspect: "16:9" | "9:16";
+  tagline: string;
+  defaultSceneId: string;
+  palette: readonly [string, string, string];
+  highlights: readonly string[];
+  starterPromptRecipes: readonly string[];
+}
+
 export interface StudioEngineCatalogItem {
   engineId: "phaser-2d" | "three-3d" | "godot-4";
   displayName: string;
@@ -218,6 +232,7 @@ export interface StudioEngineCatalogItem {
   blankProjectName?: string;
   blankTagline?: string;
   requiresLocalRuntime: boolean;
+  templates?: readonly StudioTemplateCatalogItem[];
 }
 
 export interface GodotEnvironmentStatus {

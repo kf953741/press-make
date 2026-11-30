@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Neon Survivor · 霓虹幸存者</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./assets/style.css" />
+</head>
+<body>
+  <main id="game-shell" class="game-shell" data-phase="menu">
+    <div id="phaser-root" class="phaser-root" aria-label="Neon Survivor game canvas"></div>
+
+    <section id="overlay-menu" class="overlay overlay-menu" aria-label="Start Menu">
+      <div class="title-card">
+        <div class="eyebrow">NEON SURVIVOR · BULLET HEAVEN</div>
+        <h1 class="game-title">霓虹幸存者</h1>
+        <p class="game-lead">在赛博网格中走位闪避蜂群，自动锁敌发射等离子光束，吸取经验晶石触发三选一肉鸽强化！</p>
+        <button id="btn-start" type="button" class="btn-primary">开始突围</button>
+        <div class="controls-hint">
+          <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> 走位</span>
+          <span><kbd>Space</kbd> 超频闪避</span>
+          <span><kbd>R</kbd> 重开</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="hud" class="hud" aria-label="Gameplay HUD" hidden>
+      <div class="hud-left">
+        <div class="hud-pill"><span class="ring-dot"></span><span id="hud-wave">波次 1 · Lv.1</span></div>
+        <div class="hud-pill"><span id="hud-score">0</span><small>分</small></div>
+        <div class="hud-pill hull" id="hud-hull" aria-label="护盾">♥♥♥♥</div>
+      </div>
+      <div class="hud-right">
+        <div class="hud-pill boost-meter">
+          <span>闪避</span>
+          <div class="bar"><div id="hud-boost-fill" class="bar-fill"></div></div>
+        </div>
+        <button id="btn-hud-restart" type="button" class="hud-icon-btn" title="重开 (R)" aria-label="重开">↻</button>
+      </div>
+      <div id="hud-toast" class="hud-toast" hidden></div>
+    </section>
+
+    <section id="overlay-upgrade" class="overlay overlay-center" aria-label="Choose Upgrade" hidden>
+      <div class="modal-card">
+        <div class="eyebrow">等级提升 · 选择一项模块强化</div>
+        <h2>核心过载升级</h2>
+        <div id="upgrade-list" class="upgrade-grid"></div>
+      </div>
+    </section>
+
+    <section id="overlay-end" class="overlay overlay-center" aria-label="Run Summary" hidden>
+      <div class="modal-card">
+        <div id="end-eyebrow" class="eyebrow">RUN COMPLETE</div>
+        <h2 id="end-title">成功守住霓虹矩阵</h2>
+        <p id="end-stats" class="end-stats"></p>
+        <button id="btn-restart" type="button" class="btn-primary">再来一局</button>
+      </div>
+    </section>
+
+    <div id="touch-controls" class="touch-controls" hidden>
+      <div class="touch-dpad">
+        <button id="touch-up" type="button" class="touch-btn" aria-label="上移">▲</button>
+        <button id="touch-left" type="button" class="touch-btn" aria-label="左移">◀</button>
+        <button id="touch-down" type="button" class="touch-btn" aria-label="下移">▼</button>
+        <button id="touch-right" type="button" class="touch-btn" aria-label="右移">▶</button>
+      </div>
+      <button id="touch-boost" type="button" class="touch-btn touch-boost" aria-label="闪避">闪避</button>
+    </div>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>

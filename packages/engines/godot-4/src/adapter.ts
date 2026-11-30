@@ -194,16 +194,16 @@ export class Godot4EngineAdapter implements EngineAdapter {
 
     await copyRecursiveNoSymlinks(templateRoot, resolvedTarget);
 
-    if (projectName.trim()) {
-      const safeName = projectName.trim().replace(/["\r\n]/g, "");
+    const title = projectName.trim();
+    if (title) {
       const dcPath = path.join(resolvedTarget, "design-constraints.json");
       const dc = DesignConstraintsSchema.parse(JSON.parse(await readFile(dcPath, "utf8")));
-      dc.gameTitle = safeName;
+      dc.gameTitle = title;
       await writeFile(dcPath, `${JSON.stringify(dc, null, 2)}\n`, "utf8");
 
       const pgPath = path.join(resolvedTarget, "project.godot");
       const pg = await readFile(pgPath, "utf8");
-      const updated = pg.replace(/^config\/name=".*"$/m, `config/name="${safeName}"`);
+      const updated = pg.replace(/^config\/name=".*"$/m, () => `config/name=${JSON.stringify(title)}`);
       await writeFile(pgPath, updated, "utf8");
     }
   }

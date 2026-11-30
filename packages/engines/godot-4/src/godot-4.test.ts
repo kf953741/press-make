@@ -84,6 +84,18 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     await rm(root, { recursive: true, force: true });
   });
 
+  it("preserves replacement tokens, quotes, and backslashes in scaffolded project titles", async () => {
+    const adapter = new Godot4EngineAdapter();
+    const project = path.join(root, "escaped-title");
+    const title = 'Sky $& $$ $1 "Lantern" \\ Path';
+    await adapter.scaffold(project, "lantern-hopper", title);
+    const pg = await readFile(path.join(project, "project.godot"), "utf8");
+    const titleLines = pg.split("\n").filter((line) => line.startsWith("config/name="));
+    expect(titleLines).toEqual([`config/name=${JSON.stringify(title)}`]);
+    const constraints = JSON.parse(await readFile(path.join(project, "design-constraints.json"), "utf8"));
+    expect(constraints.gameTitle).toBe(title);
+  });
+
   async function makeExe(...parts: string[]): Promise<string> {
     const p = path.join(root, ...parts);
     await mkdir(path.dirname(p), { recursive: true });

@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { openLocalProject, runCliCommand } from "./workspace.js";
+import { initLocalProject, openLocalProject, runCliCommand } from "./workspace.js";
 
 describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guard, invalid-domain publish & symlink bin", () => {
   let tmpDir: string;
@@ -17,6 +17,25 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }, 30_000);
 
+  it("rejects empty, missing, and unknown skeleton IDs before claiming the workspace", async () => {
+    const dir = path.join(tmpDir, "unclaimed");
+    for (const flagArgs of [[], [""], ["  \t"], ["--name", "Example"], ["unknown-template"]]) {
+      const result = await runCliCommand(["init", dir, "--skeleton", ...flagArgs]);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toMatch(/skeleton/i);
+      expect(await readdir(tmpDir)).toEqual([]);
+    }
+    await mkdir(dir);
+    await expect(initLocalProject({ targetDir: dir, name: "Example", skeletonId: " " }))
+      .rejects.toThrow(/non-empty template ID/);
+    await expect(initLocalProject({ targetDir: dir, name: "Example", skeletonId: "unknown-template" }))
+      .rejects.toThrow(/Unknown skeleton/);
+    expect(await readdir(dir)).toEqual([]);
+    expect((await runCliCommand(["--help"])).stdout).toContain("lantern-hopper");
+    const valid = await runCliCommand(["init", dir, "--skeleton", "lantern-hopper"]);
+    expect(valid.exitCode, valid.stderr).toBe(0);
+    expect(valid.stdout).toContain('project "Lantern Hopper"');
+  });
   it("rejects a linked project metadata directory before reading project.json", async () => {
     const workspace = path.join(tmpDir, "project");
     const externalMetadata = path.join(tmpDir, "metadata");

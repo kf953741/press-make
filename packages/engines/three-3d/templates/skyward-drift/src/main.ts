@@ -143,6 +143,7 @@ document.getElementById("btn-restart")!.addEventListener("click", doRestart);
 document.getElementById("btn-hud-restart")!.addEventListener("click", doRestart);
 
 window.addEventListener("keydown", (e) => {
+  audio.unlock();
   if (e.code === "ArrowLeft" || e.code === "KeyA") {
     e.preventDefault();
     input.left = true;
@@ -155,7 +156,6 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     input.boost = true;
     if (sim.state.phase === "menu") {
-      audio.unlock();
       handleEvents(sim.start());
     }
   }

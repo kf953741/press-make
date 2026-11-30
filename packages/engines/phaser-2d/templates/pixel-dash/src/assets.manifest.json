@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "hero-fox",
+      "kind": "sprite",
+      "label": "像素红围巾小狐狸",
+      "adoptedHash": "f4e65b34b0e0b4f33afac546f12f14492c04036759ea6a3ff33bc4d08e049983",
+      "adoptedPath": "assets/hero-fox.png",
+      "expectedWidth": 64,
+      "expectedHeight": 64,
+      "maxAspectDelta": 0.15,
+      "hitbox": { "unit": "world", "width": 26, "height": 34, "offsetX": 0, "offsetY": 0 },
+      "anchor": { "origin": "center", "x": 0.5, "y": 0.5 },
+      "provenance": { "source": "procedural", "license": "MIT" }
+    },
+    {
+      "slotId": "title-backdrop",
+      "kind": "poster",
+      "label": "月夜飞檐主视觉海报",
+      "adoptedHash": "86a93215ef72317c1a9598f55e0cd60a5eee2c0c81fe0f9af8a77f08d93b4209",
+      "adoptedPath": "assets/title-backdrop.png",
+      "expectedWidth": 160,
+      "expectedHeight": 90,
+      "maxAspectDelta": 0.25,
+      "provenance": { "source": "procedural", "license": "MIT" }
+    }
+  ]
+}

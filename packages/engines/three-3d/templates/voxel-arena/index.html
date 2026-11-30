@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Voxel Arena · 方块防御 3D</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./assets/style.css" />
+</head>
+<body>
+  <main id="game-shell" class="game-shell" data-phase="menu">
+    <div id="three-root" class="three-root" aria-label="Voxel Arena 3D game canvas"></div>
+
+    <section id="overlay-menu" class="overlay overlay-menu" aria-label="Start Menu">
+      <div class="title-card">
+        <div class="eyebrow">VOXEL ARENA · THREE.JS 3D</div>
+        <h1 class="game-title">方块防御</h1>
+        <p class="game-lead">驾驶方格机甲巡防浮空要塞，自动激光清扫红晶无人机波次，释放脉冲震荡守护中央星核！</p>
+        <button id="btn-start" type="button" class="btn-primary">启动防线</button>
+        <div class="controls-hint">
+          <span><kbd>WASD</kbd> / <kbd>←→↑↓</kbd> 机甲移动</span>
+          <span><kbd>Space</kbd> 等离子脉冲</span>
+          <span><kbd>R</kbd> 重开</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="hud" class="hud" aria-label="Gameplay HUD" hidden>
+      <div class="hud-left">
+        <div class="hud-pill"><span class="wave-dot"></span><span id="hud-wave">波次 1 / 3</span></div>
+        <div class="hud-pill"><span id="hud-score">0</span><small>分</small></div>
+        <div class="hud-pill core-hp" id="hud-core" aria-label="星核耐久">♥♥♥</div>
+      </div>
+      <div class="hud-right">
+        <div class="hud-pill pulse-meter">
+          <span>脉冲</span>
+          <div class="bar"><div id="hud-boost-fill" class="bar-fill"></div></div>
+        </div>
+        <button id="btn-hud-restart" type="button" class="hud-icon-btn" title="重开 (R)" aria-label="重开">↻</button>
+      </div>
+      <div id="hud-toast" class="hud-toast" hidden></div>
+    </section>
+
+    <section id="overlay-upgrade" class="overlay overlay-center" aria-label="Choose Upgrade" hidden>
+      <div class="modal-card">
+        <div class="eyebrow">星核补给 · 选择一项机甲模组</div>
+        <h2>强化防线迎战下一波</h2>
+        <div id="upgrade-list" class="upgrade-grid"></div>
+      </div>
+    </section>
+
+    <section id="overlay-end" class="overlay overlay-center" aria-label="Run Summary" hidden>
+      <div class="modal-card">
+        <div id="end-eyebrow" class="eyebrow">BASTION SECURED</div>
+        <h2 id="end-title">防线守卫成功</h2>
+        <p id="end-stats" class="end-stats"></p>
+        <button id="btn-restart" type="button" class="btn-primary">再守一局</button>
+      </div>
+    </section>
+
+    <div id="touch-controls" class="touch-controls" hidden>
+      <div class="touch-dpad">
+        <button id="touch-up" type="button" class="touch-btn" aria-label="上移">▲</button>
+        <button id="touch-left" type="button" class="touch-btn" aria-label="左移">◀</button>
+        <button id="touch-down" type="button" class="touch-btn" aria-label="下移">▼</button>
+        <button id="touch-right" type="button" class="touch-btn" aria-label="右移">▶</button>
+      </div>
+      <button id="touch-boost" type="button" class="touch-btn touch-boost" aria-label="脉冲">脉冲</button>
+    </div>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>

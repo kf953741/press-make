@@ -31,6 +31,7 @@ var lanterns: Array[Vector2] = [
 var collected: Array[bool] = [false, false, false, false]
 var floor_y := 560.0
 var _web_bridge = null
+var selected_object_id := ""
 
 func _ready() -> void:
 	_load_config_json()
@@ -64,14 +65,16 @@ func _reset_run(next_seed: int, auto_play: bool) -> void:
 	hull = max_hull
 	boost_charge = 1.0
 	boost_timer = 0.0
+	selected_object_id = ""
 	player_pos = Vector2(240.0, 420.0)
 	player_vel = Vector2.ZERO
 	collected = [false, false, false, false]
 	recent_events = ["game_restart"] if auto_play else []
 
-func _poll_web_bridge() -> void:
+func _poll_web_bridge() -> bool:
 	if _web_bridge == null:
-		return
+		return false
+	selected_object_id = str(_web_bridge.getSelectedObjectId())
 	var raw_patch = _web_bridge.consumePendingPatch()
 	if typeof(raw_patch) == TYPE_STRING and raw_patch.length() > 2:
 		var parsed = JSON.parse_string(raw_patch)
@@ -85,10 +88,13 @@ func _poll_web_bridge() -> void:
 			if phase == "menu":
 				phase = "playing"
 				recent_events.append("game_start")
-		elif cmd_str.begins_with("restart:"):
-			var seed_part: String = cmd_str.substr(8)
+		elif cmd_str.begins_with("restart:") or cmd_str.begins_with("reset:"):
+			var auto_play := cmd_str.begins_with("restart:")
+			var seed_part: String = cmd_str.get_slice(":", 1)
 			var next_seed: int = int(seed_part) if seed_part.is_valid_int() else run_seed
-			_reset_run(next_seed, true)
+			_reset_run(next_seed, auto_play)
+			return true
+	return false
 
 func _publish_web_snapshot() -> void:
 	if _web_bridge == null:
@@ -108,6 +114,7 @@ func _publish_web_snapshot() -> void:
 			"hull": hull,
 			"maxHull": max_hull,
 			"ringsPassed": passed_count,
+			"totalRings": lanterns.size(),
 			"playerX": snappedf(player_pos.x, 0.1),
 			"playerY": snappedf(player_pos.y, 0.1),
 			"boostCharge": snappedf(boost_charge, 0.01),
@@ -132,7 +139,10 @@ func _publish_web_snapshot() -> void:
 	_web_bridge.publishSnapshot(JSON.stringify(snap))
 
 func _physics_process(delta: float) -> void:
-	_poll_web_bridge()
+	if _poll_web_bridge():
+		_publish_web_snapshot()
+		queue_redraw()
+		return
 
 	if phase == "menu":
 		if Input.is_action_just_pressed("ui_accept") or Input.is_key_pressed(KEY_SPACE):
@@ -207,3 +217,5 @@ func _draw() -> void:
 	# Hero lantern sprite silhouette
 	draw_circle(player_pos, 22.0, Color(0.95, 0.42, 0.34))
 	draw_circle(player_pos + Vector2(0, -4), 10.0, Color(1.0, 0.92, 0.65))
+	if selected_object_id == "hero-lantern":
+		draw_arc(player_pos, 28.0, 0.0, TAU, 32, Color(1.0, 0.83, 0.28), 3.0, true)

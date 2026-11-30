@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "runSpeed",
+      "label": "屋檐奔跑速度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 180,
+      "max": 420,
+      "step": 10,
+      "defaultValue": 270,
+      "category": "feel"
+    },
+    {
+      "key": "jumpVelocity",
+      "label": "起跳初速度",
+      "type": "number",
+      "unit": "px/s",
+      "min": 360,
+      "max": 680,
+      "step": 10,
+      "defaultValue": 520,
+      "category": "feel"
+    },
+    {
+      "key": "gravity",
+      "label": "重力加速度",
+      "type": "number",
+      "unit": "px/s²",
+      "min": 800,
+      "max": 2000,
+      "step": 50,
+      "defaultValue": 1350,
+      "category": "feel"
+    },
+    {
+      "key": "coyoteMs",
+      "label": "土狼时间窗口",
+      "type": "number",
+      "unit": "ms",
+      "min": 40,
+      "max": 220,
+      "step": 10,
+      "defaultValue": 120,
+      "category": "feel"
+    },
+    {
+      "key": "doubleJump",
+      "label": "启用空中二段跳",
+      "type": "boolean",
+      "defaultValue": true,
+      "category": "feel"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头震动与闪动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "runSpeed": 270,
+    "jumpVelocity": 520,
+    "gravity": 1350,
+    "coyoteMs": 120,
+    "doubleJump": true,
+    "reducedMotion": false
+  }
+}

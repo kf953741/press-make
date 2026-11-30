@@ -111,25 +111,46 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
   let activePort: MessagePort | null = null;
   let projTimer: number | null = null;
   let meta: BridgeHandshakeMeta | null = null;
+  let selectedObjectId: string | null = null;
 
-  const stopProjectionLoop = () => {
+  const stopPort = () => {
     if (projTimer !== null) {
       window.clearInterval(projTimer);
       projTimer = null;
     }
+    if (activePort) {
+      activePort.onmessage = null;
+      activePort.close();
+      activePort = null;
+    }
+  };
+
+  const cleanup = () => {
+    disposed = true;
+    window.removeEventListener("message", onWindowMessage);
+    deps.setSelectedObjectId(null);
+    stopPort();
   };
 
   const pushProjection = () => {
     if (!activePort || disposed) return;
     if (deps.isReady && !deps.isReady()) return;
+    const s = deps.sim.state;
     activePort.postMessage({
       type: "pm:bridge:projection",
       protocolVersion: 1,
-      phase: deps.sim.state.phase,
-      tick: deps.sim.state.tick,
-      seed: deps.sim.state.seed,
-      sceneId: deps.sim.state.sceneId,
-      tuningValues: { ...deps.sim.tuning },
+      phase: s.phase,
+      tick: s.tick,
+      seed: s.seed,
+      sceneId: s.sceneId,
+      score: s.score,
+      ringsPassed: s.passedRingIds.length,
+      totalRings: deps.sim.rings.length,
+      hull: s.hull,
+      maxHull: s.maxHull,
+      boostCharge: s.boostCharge,
+      selectedObjectId,
+      viewport: { cssWidth: window.innerWidth, cssHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 },
       objects: deps.projectObjects(),
     });
   };
@@ -137,19 +158,20 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
   const handlePortMessage = (ev: MessageEvent) => {
     if (disposed || !activePort) return;
     const msg = ev.data as Record<string, unknown> | null;
-    if (!msg || typeof msg !== "object" || msg.protocolVersion !== 1) return;
+    if (!msg || typeof msg !== "object") return;
+    const reqId = typeof msg.reqId === "string" ? msg.reqId : undefined;
 
     if (msg.type === "pm:bridge:tune") {
       const sanitized = sanitizeWhitelistedTuningPatch(msg.patch, deps.specs);
-      if (Object.keys(sanitized).length > 0) {
+      const appliedKeys = Object.keys(sanitized);
+      if (appliedKeys.length > 0) {
         deps.sim.applyTuningPatch(sanitized);
       }
       activePort.postMessage({
-        type: "pm:bridge:tune_ack",
-        protocolVersion: 1,
-        requestId: typeof msg.requestId === "string" ? msg.requestId : undefined,
-        applied: sanitized,
-        values: { ...deps.sim.tuning },
+        type: "pm:bridge:tuned",
+        reqId,
+        appliedKeys,
+        tuning: { ...deps.sim.tuning },
       });
       pushProjection();
     } else if (msg.type === "pm:bridge:pick") {
@@ -157,37 +179,51 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
       const normY = typeof msg.normY === "number" ? msg.normY : Number.NaN;
       const objects = deps.projectObjects();
       const hit = deps.pickAtNormalized?.(normX, normY) ?? hitTestProjectedObjects(objects, normX, normY);
-      deps.setSelectedObjectId(hit?.objectId ?? null);
+      selectedObjectId = hit?.objectId ?? null;
+      deps.setSelectedObjectId(selectedObjectId);
       activePort.postMessage({
-        type: "pm:bridge:pick_result",
-        protocolVersion: 1,
-        requestId: typeof msg.requestId === "string" ? msg.requestId : undefined,
-        selected: hit,
+        type: "pm:bridge:picked",
+        reqId,
+        normX,
+        normY,
+        object: hit,
       });
       pushProjection();
     } else if (msg.type === "pm:bridge:select") {
-      const objectId = typeof msg.objectId === "string" && msg.objectId.trim() ? msg.objectId.trim() : null;
-      deps.setSelectedObjectId(objectId);
+      selectedObjectId = typeof msg.objectId === "string" ? msg.objectId : null;
+      deps.setSelectedObjectId(selectedObjectId);
+      activePort.postMessage({ type: "pm:bridge:selected", reqId, selectedObjectId });
       pushProjection();
     } else if (msg.type === "pm:bridge:restart") {
       deps.clearInputs();
+      deps.suspendAudio();
+      selectedObjectId = null;
+      deps.setSelectedObjectId(null);
       const seed = typeof msg.seed === "number" && Number.isSafeInteger(msg.seed) ? msg.seed : undefined;
       const autoPlay = typeof msg.autoPlay === "boolean" ? msg.autoPlay : true;
       deps.restartRun(seed, autoPlay);
+      const s = deps.sim.state;
+      activePort.postMessage({
+        type: "pm:bridge:restarted",
+        reqId,
+        seed: s.seed,
+        sceneId: s.sceneId,
+        phase: s.phase,
+        tick: s.tick,
+      });
+      pushProjection();
+    } else if (msg.type === "pm:bridge:request_projection") {
       pushProjection();
     } else if (msg.type === "pm:bridge:teardown") {
       deps.clearInputs();
       deps.suspendAudio();
-      deps.setSelectedObjectId(null);
-      stopProjectionLoop();
-      activePort.postMessage({ type: "pm:bridge:teardown_ack", protocolVersion: 1 });
-      activePort.close();
-      activePort = null;
+      activePort.postMessage({ type: "pm:bridge:torn_down", reqId });
+      cleanup();
     }
   };
 
   const onWindowMessage = (ev: MessageEvent) => {
-    if (disposed || !meta || activePort) return;
+    if (disposed || !meta) return;
     const payload = ev.data as Record<string, unknown> | null;
     if (
       ev.source !== window.parent ||
@@ -201,6 +237,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
     ) {
       return;
     }
+    stopPort();
     const port = ev.ports[0]!;
     activePort = port;
     port.onmessage = handlePortMessage;
@@ -208,12 +245,13 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
     port.postMessage({
       type: "pm:bridge:ready",
       protocolVersion: 1,
+      nonce: meta.nonce,
       sceneId: deps.sim.state.sceneId,
       seed: deps.sim.state.seed,
       phase: deps.sim.state.phase,
+      tuning: { ...deps.sim.tuning },
     });
     pushProjection();
-    stopProjectionLoop();
     projTimer = window.setInterval(pushProjection, PROJECTION_INTERVAL_MS);
   };
 
@@ -221,7 +259,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
 
   void (async () => {
     try {
-      const res = await fetch("/__pm_bridge_nonce", { credentials: "omit", cache: "no-store" });
+      const res = await fetch("./__pm_bridge_nonce", { credentials: "omit", cache: "no-store" });
       if (!res.ok || disposed) return;
       const body = (await res.json()) as Partial<BridgeHandshakeMeta>;
       if (
@@ -232,6 +270,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
       ) {
         return;
       }
+      if (disposed) return;
       meta = { protocolVersion: 1, nonce: body.nonce, parentOrigin: body.parentOrigin };
       window.parent.postMessage({ type: "pm:bridge:available", protocolVersion: 1 }, meta.parentOrigin);
     } catch {
@@ -239,13 +278,5 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
     }
   })();
 
-  return () => {
-    disposed = true;
-    stopProjectionLoop();
-    window.removeEventListener("message", onWindowMessage);
-    if (activePort) {
-      activePort.close();
-      activePort = null;
-    }
-  };
+  return cleanup;
 }

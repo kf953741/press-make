@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Gate Rush",
+  "engineId": "phaser-2d",
+  "coreFantasy": "Steer a glowing blue pixel squad down a 9:16 neon highway, multiplying troops through +10 / x2 arithmetic gates and blasting enemy waves before storming the Boss Fortress.",
+  "coreLoop": "Steer left/right through paired math gates -> grow squad firepower -> gun down oncoming enemy wave blocks -> breach the final Boss Fortress",
+  "keyChoices": [
+    "Instant mental math between paired left/right gates (e.g. +8 vs x2 or avoiding -5 red gates)",
+    "Timing Volley Boost surge to melt red enemy barricades before losing squad count"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-gate-rush-portrait",
+      "statement": "Maintain instant single-thumb 9:16 readability with clear green/blue buff gates and red hazard gates.",
+      "lockedAtRevision": 1,
+      "category": "visual"
+    },
+    {
+      "id": "lock-gate-rush-clean-restart",
+      "statement": "Restart must cleanly reset squad size, road distance, gates, enemy blocks, score, and PRNG seed.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#102042", "#38BDF8", "#2ED573", "#FF6374", "#FFE066"],
+    "camera": "9:16 vertical highway chase camera centered on the advancing squad",
+    "readabilityHierarchy": [
+      "Blue squad cluster & bold squad count badge",
+      "High-contrast green (+ / x) vs red (-) arithmetic gates",
+      "Red enemy barricades & final Boss Fortress HP bar",
+      "Dark slate neon-bordered vertical highway"
+    ],
+    "uiSafeZones": "Keep vertical lane clear; compact top HUD; touch buttons pinned to bottom corners.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Upbeat arcade chime on green gate multiply, rapid blaster pops, celebratory fanfare on boss breach",
+    "eventCues": ["objective_hit", "boost", "hazard_hit", "run_clear", "run_fail"]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

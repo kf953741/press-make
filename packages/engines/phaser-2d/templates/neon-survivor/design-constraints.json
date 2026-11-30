@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Neon Survivor",
+  "engineId": "phaser-2d",
+  "coreFantasy": "Weave a sleek neon interceptor through escalating cyber swarms, auto-firing plasma bolts and snapping up glowing XP gems for roguelike level-up builds.",
+  "coreLoop": "Move & dash through enemy waves -> auto-target nearest threat -> collect magnetized XP gems -> pick 1 of 3 roguelike upgrades -> survive 3 escalating waves",
+  "keyChoices": [
+    "Positioning between aggressive XP gem pickup and safe kiting corridors",
+    "Level-up 3-choice build synergy: Twin Plasma vs Rapid Overclock vs Magnet Shield"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-neon-auto-fire",
+      "statement": "Maintain responsive 8-way movement with reliable auto-aim plasma fire and crisp dash burst.",
+      "lockedAtRevision": 1,
+      "category": "feel"
+    },
+    {
+      "id": "lock-neon-clean-restart",
+      "statement": "Restart must cleanly reset wave, level, XP, score, hull, enemies, bullets, and PRNG seed.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#0B0E1E", "#38F2FF", "#FF4FD8", "#FFD43B", "#8B5CF6"],
+    "camera": "Top-down centered follow camera over infinite neon cyber grid with punchy hitstop/shake",
+    "readabilityHierarchy": [
+      "Cyan hero drone & dash afterimage",
+      "Magenta & amber enemy drones with HP flash",
+      "Golden plasma bolts & emerald XP crystals",
+      "Subtle deep-indigo cyber grid backdrop"
+    ],
+    "uiSafeZones": "Keep center 75% arena unobstructed; top-corner compact HUD; lower-corner mobile touch buttons.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Punchy synth laser blips, bright pentatonic XP chimes, electric level-up chord",
+    "eventCues": ["objective_hit", "boost", "upgrade_selected", "hazard_hit", "run_clear", "run_fail"]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

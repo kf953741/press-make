@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { isIgnoredSourceEntry } from "@pressmake/protocol";
+import { GameConfigSchema, isIgnoredSourceEntry } from "@pressmake/protocol";
 import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -832,16 +832,28 @@ export async function runGodotHeadless(
  * - Exposes `window.__PRESSMAKE__` ONLY once GDScript publishes a real snapshot (empty `<canvas>` fails Playtest!).
  * - Provides lightweight Start / Restart controls so real user/Playtest clicks drive GDScript cleanly.
  */
+const GODOT_BRIDGE_CONFIG = "/*__PRESSMAKE_GODOT_CONFIG__*/null";
+
 export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
-(function(){
+(function(config){
   if (typeof window === "undefined") return;
   var host = window.location.hostname;
   var q = new URLSearchParams(window.location.search);
   var isLocal = host === "127.0.0.1" || host === "[::1]" || host === "localhost";
-  var pendingPatch = {};
+  var tuning = Object.assign(Object.create(null), config && config.values);
+  var specs = new Map(config ? config.specs.map(function(spec){ return [spec.key, spec]; }) : []);
+  var pendingPatch = Object.create(null);
   var pendingCommand = "";
   var latestSnapshot = null;
   var touchMask = 0;
+  var selectedObjectId = null;
+  var pendingTunes = [];
+  var consumedTunes = [];
+  var restartQueue = [];
+  var consumedRestart = null;
+  var onSnapshot = null;
+
+  window.addEventListener("blur", function(){ touchMask = 0; });
 
   function focusGameCanvas(){
     var c = document.getElementById("canvas") || document.querySelector("canvas");
@@ -947,12 +959,16 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
     getTouchMask: function(){
       return touchMask;
     },
+    getSelectedObjectId: function(){
+      return selectedObjectId || "";
+    },
     publishSnapshot: function(jsonStr){
       try {
         var parsed = typeof jsonStr === "string" ? JSON.parse(jsonStr) : jsonStr;
         if (parsed && typeof parsed === "object") {
           latestSnapshot = parsed;
           syncOverlayButtons();
+          if (onSnapshot) onSnapshot();
         }
       } catch(_) {}
     },
@@ -960,10 +976,18 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
       var keys = Object.keys(pendingPatch);
       if (keys.length === 0) return "";
       var out = JSON.stringify(pendingPatch);
-      pendingPatch = {};
+      Object.assign(tuning, pendingPatch);
+      pendingPatch = Object.create(null);
+      consumedTunes = pendingTunes;
+      pendingTunes = [];
       return out;
     },
     consumePendingCommand: function(){
+      if (restartQueue.length > 0) {
+        consumedRestart = restartQueue.shift();
+        touchMask = 0;
+        return (consumedRestart.autoPlay ? "restart:" : "reset:") + String(consumedRestart.seed);
+      }
       var cmd = pendingCommand;
       pendingCommand = "";
       return cmd;
@@ -989,57 +1013,173 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
 
   if (!window.parent || window.parent === window || !isLocal || q.get("pm_bridge") !== "1") return;
   var TRUSTED = "pressmake://workbench";
-  var port = null, meta = null, timer = null;
+  var port = null, meta = null, timer = null, ready = false;
+
+  function metric(snap, key){
+    var value = snap.metrics && snap.metrics[key];
+    return Number.isFinite(value) ? value : 0;
+  }
+
   function pushProj(){
-    if (!port) return;
+    if (!port || !ready) return;
     var snap = latestSnapshot;
     port.postMessage({
       type: "pm:bridge:projection",
       protocolVersion: 1,
-      phase: (snap && snap.phase) || "menu",
-      tick: (snap && snap.tick) || 0,
-      seed: (snap && snap.seed) || 42,
-      sceneId: (snap && snap.sceneId) || "lantern-main",
-      tuningValues: Object.assign({}, pendingPatch),
-      objects: (snap && snap.objects) || []
+      phase: snap.phase,
+      tick: snap.tick,
+      seed: snap.seed,
+      sceneId: snap.sceneId,
+      score: metric(snap, "score"),
+      ringsPassed: metric(snap, "ringsPassed"),
+      totalRings: metric(snap, "totalRings"),
+      hull: metric(snap, "hull"),
+      maxHull: metric(snap, "maxHull"),
+      boostCharge: metric(snap, "boostCharge"),
+      selectedObjectId: selectedObjectId,
+      viewport: { cssWidth: window.innerWidth, cssHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+      objects: Array.isArray(snap.objects) ? snap.objects : []
     });
   }
+
+  function stopPort(){
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+    ready = false;
+    pendingTunes = [];
+    consumedTunes = [];
+    restartQueue = [];
+    consumedRestart = null;
+    if (port) {
+      pendingPatch = Object.create(null);
+      port.onmessage = null;
+      port.close();
+      port = null;
+    }
+  }
+
+  function announceReady(){
+    if (!port || ready || !latestSnapshot) return;
+    ready = true;
+    port.postMessage({
+      type: "pm:bridge:ready",
+      protocolVersion: 1,
+      nonce: meta.nonce,
+      sceneId: latestSnapshot.sceneId,
+      seed: latestSnapshot.seed,
+      phase: latestSnapshot.phase,
+      tuning: Object.assign({}, tuning)
+    });
+    pushProj();
+    timer = setInterval(pushProj, 160);
+  }
+
+  function patchForSpecs(patch){
+    var clean = Object.create(null);
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) return clean;
+    Object.keys(patch).forEach(function(key){
+      var spec = specs.get(key);
+      var value = patch[key];
+      if (!spec || key === "__proto__" || key === "constructor" || key === "prototype") return;
+      if (spec.type === "boolean" && typeof value === "boolean") {
+        clean[key] = value;
+      } else if (spec.type === "number" && Number.isFinite(value)) {
+        var clamped = Math.min(spec.max, Math.max(spec.min, value));
+        var steps = Math.round((clamped - spec.min) / spec.step);
+        var snapped = Number((spec.min + steps * spec.step).toFixed(6));
+        clean[key] = Math.min(spec.max, Math.max(spec.min, snapped));
+      }
+    });
+    return clean;
+  }
+
+  function pickAt(normX, normY){
+    if (!(normX >= 0 && normX <= 1 && normY >= 0 && normY <= 1)) return null;
+    var objects = latestSnapshot.objects;
+    if (!Array.isArray(objects)) return null;
+    return objects.find(function(object){
+      var b = object && object.screenBounds;
+      return b && b.w > 0 && b.h > 0 && normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h;
+    }) || null;
+  }
+
+  onSnapshot = function(){
+    if (!port) return;
+    announceReady();
+    var snap = latestSnapshot;
+    if (consumedRestart) {
+      var restart = consumedRestart;
+      consumedRestart = null;
+      if (snap.seed === restart.seed && snap.phase === (restart.autoPlay ? "playing" : "menu") && snap.tick <= 1) {
+        port.postMessage({ type: "pm:bridge:restarted", reqId: restart.reqId, sceneId: snap.sceneId, seed: snap.seed, phase: snap.phase, tick: snap.tick });
+        pushProj();
+      }
+    }
+    for (var reply of consumedTunes) {
+      port.postMessage({ type: "pm:bridge:tuned", reqId: reply.reqId, appliedKeys: reply.appliedKeys, tuning: Object.assign({}, tuning) });
+    }
+    consumedTunes = [];
+  };
+
   window.addEventListener("message", function(ev){
-    if (!meta || port) return;
+    if (!meta) return;
     var d = ev.data;
     if (ev.source !== window.parent || ev.origin !== TRUSTED || !ev.ports || ev.ports.length !== 1) return;
     if (!d || d.type !== "pm:bridge:connect" || d.protocolVersion !== 1 || d.nonce !== meta.nonce) return;
-    port = ev.ports[0];
-    port.onmessage = function(me){
+    stopPort();
+    var active = ev.ports[0];
+    port = active;
+    active.onmessage = function(me){
       var msg = me.data;
-      if (!msg || msg.protocolVersion !== 1) return;
-      if (msg.type === "pm:bridge:tune" && msg.patch && typeof msg.patch === "object") {
-        Object.assign(pendingPatch, msg.patch);
-        port.postMessage({ type: "pm:bridge:tune_ack", protocolVersion: 1, requestId: msg.requestId, applied: msg.patch, values: Object.assign({}, pendingPatch) });
+      if (port !== active || !ready || !msg || typeof msg !== "object") return;
+      var reqId = typeof msg.reqId === "string" ? msg.reqId : undefined;
+      if (msg.type === "pm:bridge:tune") {
+        var clean = patchForSpecs(msg.patch);
+        var appliedKeys = Object.keys(clean);
+        if (appliedKeys.length > 0) {
+          Object.assign(pendingPatch, clean);
+          pendingTunes.push({ reqId: reqId, appliedKeys: appliedKeys });
+        } else {
+          port.postMessage({ type: "pm:bridge:tuned", reqId: reqId, appliedKeys: appliedKeys, tuning: Object.assign({}, tuning) });
+        }
+      } else if (msg.type === "pm:bridge:pick") {
+        var hit = pickAt(msg.normX, msg.normY);
+        selectedObjectId = hit ? hit.objectId : null;
+        port.postMessage({ type: "pm:bridge:picked", reqId: reqId, normX: msg.normX, normY: msg.normY, object: hit });
+        pushProj();
+      } else if (msg.type === "pm:bridge:select") {
+        selectedObjectId = typeof msg.objectId === "string" ? msg.objectId : null;
+        port.postMessage({ type: "pm:bridge:selected", reqId: reqId, selectedObjectId: selectedObjectId });
         pushProj();
       } else if (msg.type === "pm:bridge:restart") {
-        window.__PRESSMAKE__.reset(msg.seed);
+        touchMask = 0;
+        pendingCommand = "";
+        selectedObjectId = null;
+        restartQueue.push({
+          reqId: reqId,
+          seed: Number.isSafeInteger(msg.seed) ? msg.seed : latestSnapshot.seed,
+          autoPlay: msg.autoPlay !== false
+        });
+      } else if (msg.type === "pm:bridge:request_projection") {
         pushProj();
       } else if (msg.type === "pm:bridge:teardown") {
-        if (timer) clearInterval(timer);
-        port.postMessage({ type: "pm:bridge:teardown_ack", protocolVersion: 1 });
-        port.close();
-        port = null;
+        touchMask = 0;
+        selectedObjectId = null;
+        port.postMessage({ type: "pm:bridge:torn_down", reqId: reqId });
+        stopPort();
       }
     };
-    port.start();
-    port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, sceneId: "lantern-main", seed: 42, phase: (latestSnapshot && latestSnapshot.phase) || "menu" });
-    pushProj();
-    timer = setInterval(pushProj, 160);
+    active.start();
+    announceReady();
   });
-  fetch("/__pm_bridge_nonce", { credentials: "omit", cache: "no-store" })
+  fetch("./__pm_bridge_nonce", { credentials: "omit", cache: "no-store" })
     .then(function(r){ return r.ok ? r.json() : null; })
     .then(function(b){
-      if (!b || b.protocolVersion !== 1 || typeof b.nonce !== "string" || b.parentOrigin !== TRUSTED) return;
+      if (!b || b.protocolVersion !== 1 || typeof b.nonce !== "string" || b.nonce.length < 16 || b.parentOrigin !== TRUSTED) return;
       meta = b;
       window.parent.postMessage({ type: "pm:bridge:available", protocolVersion: 1 }, TRUSTED);
     }).catch(function(){});
-})();
+})(${GODOT_BRIDGE_CONFIG});
 `.trim();
 
 const exportQueues = new Map<string, Promise<unknown>>();
@@ -1124,7 +1264,13 @@ export async function exportGodotWeb(
         }
 
         // Inject zero-eval dormant Press Make bridge script next to Godot's exported index.html
-        await writeFile(path.join(outDir, "pm-godot-bridge.js"), `${PRESSMAKE_GODOT_WEB_BRIDGE_JS}\n`, "utf8");
+        const configJson = await readFile(path.join(buildWorkDir, "src", "config.json"), "utf8").catch((err) => {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+          throw err;
+        });
+        const config = configJson === null ? null : GameConfigSchema.parse(JSON.parse(configJson));
+        const bridgeScript = PRESSMAKE_GODOT_WEB_BRIDGE_JS.replace(GODOT_BRIDGE_CONFIG, () => JSON.stringify(config));
+        await writeFile(path.join(outDir, "pm-godot-bridge.js"), `${bridgeScript}\n`, "utf8");
         const html = await readFile(outHtml, "utf8");
         if (!html.includes("pm-godot-bridge.js")) {
           const injected = html.includes("</head>")

@@ -792,9 +792,9 @@
         </div>
       </div>
 
-      <!-- New Project Modal (Multi-Engine + Location Picker) -->
+      <!-- New Project Modal (Multi-Engine + Template Gallery + Location Picker) -->
       <div class="modal-backdrop" id="new-project-modal" aria-hidden="true">
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-proj-modal-title">
+        <div class="modal-card modal-card-new-proj" role="dialog" aria-modal="true" aria-labelledby="new-proj-modal-title">
           <div class="modal-head">
             <div>
               <h3 id="new-proj-modal-title">新建游戏项目</h3>
@@ -832,6 +832,14 @@
             <div class="field-label">
               <span>选择游戏引擎</span>
               <div class="engine-card-grid" id="new-proj-engine-grid"></div>
+            </div>
+
+            <div class="field-label hidden" id="new-proj-template-section">
+              <div class="template-section-head">
+                <span>选择可玩演示模板</span>
+                <span class="agent-muted" id="new-proj-template-count">开箱即玩 · 支持实时调参与 AI 二创</span>
+              </div>
+              <div class="template-gallery-grid" id="new-proj-template-grid"></div>
             </div>
 
             <div class="field-label">

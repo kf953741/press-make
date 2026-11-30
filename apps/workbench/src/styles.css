@@ -2284,6 +2284,164 @@ body {
   color: var(--pm-text-3);
 }
 
+.modal-card-new-proj {
+  width: min(640px, 94vw);
+  max-height: 88vh;
+}
+
+.template-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.template-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.template-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-bg);
+  color: var(--pm-text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 120ms ease, background 120ms ease, transform 100ms ease;
+}
+
+.template-card:hover {
+  border-color: var(--pm-line-strong);
+  transform: translateY(-1px);
+}
+
+.template-card.selected {
+  border-color: var(--pm-accent, #f0ac00);
+  background: var(--pm-bubble);
+}
+
+.template-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.template-card-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--pm-text);
+}
+
+.template-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.template-genre-pill,
+.template-aspect-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line);
+  color: var(--pm-text-2);
+  background: var(--pm-surface-2);
+}
+
+.template-aspect-pill.portrait {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #38bdf8;
+}
+
+.template-card-desc {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--pm-text-3);
+}
+
+.template-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.template-palette-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.template-palette-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.template-highlight-text {
+  font-size: 10px;
+  color: var(--pm-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.starter-recipes-card {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.starter-recipes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pm-text-2);
+}
+
+.starter-recipes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.starter-recipe-chip {
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-bg);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.starter-recipe-chip:hover {
+  border-color: var(--pm-accent, #f0ac00);
+  color: var(--pm-text);
+  background: var(--pm-bubble);
+}
+
 .location-choice {
   display: flex;
   gap: 16px;
