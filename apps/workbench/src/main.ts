@@ -1287,6 +1287,7 @@ const state = {
   prop3dRequestSeq: 0,
   prop3dRequest: null as { projectSessionId: string; seq: number } | null,
   prop3dLastPreview: null as { title: string; meta: string; glbDataUrl: string } | null,
+  assetsCategory: "all" as "all" | "visual" | "audio" | "model3d",
   engineCatalog: [] as StudioEngineCatalogItem[],
   storageUsage: null as CasStorageUsage | null,
   godotStatus: null as GodotEnvironmentStatus | null,
@@ -1403,6 +1404,7 @@ function bindWorkbenchDom() {
     btnCancelTurn: el<HTMLButtonElement>("btn-cancel-turn"),
     chatScroll: el<HTMLDivElement>("chat-scroll"),
     composerBox: el<HTMLDivElement>("composer-box"),
+    composerPlanBanner: el<HTMLDivElement>("composer-plan-banner"),
     composerSelectionChip: el<HTMLDivElement>("composer-selection-chip"),
     composerSelectionLabel: el<HTMLSpanElement>("composer-selection-label"),
     btnClearComposerSelection: el<HTMLButtonElement>("btn-clear-composer-selection"),
@@ -1424,6 +1426,7 @@ function bindWorkbenchDom() {
     btnModeExecute: el<HTMLButtonElement>("btn-mode-execute"),
     btnModePlan: el<HTMLButtonElement>("btn-mode-plan"),
     btnComposerSend: el<HTMLButtonElement>("btn-composer-send"),
+    stagePane: el<HTMLElement>("stage-pane"),
     stageTabs: el<HTMLDivElement>("stage-tabs"),
     btnOpenInGodot: el<HTMLButtonElement>("btn-open-in-godot"),
     btnGodotSetup: el<HTMLButtonElement>("btn-godot-setup"),
@@ -1489,7 +1492,12 @@ function bindWorkbenchDom() {
     btnBlankStartAi: el<HTMLButtonElement>("btn-blank-start-ai"),
     btnBlankStartPlan: el<HTMLButtonElement>("btn-blank-start-plan"),
     btnBlankOpenCode: el<HTMLButtonElement>("btn-blank-open-code"),
+    blankIdeaChips: el<HTMLDivElement>("blank-idea-chips"),
     welcomeOverlay: el<HTMLDivElement>("welcome-overlay"),
+    btnWelcomeAiPill: el<HTMLButtonElement>("btn-welcome-ai-pill"),
+    welcomeAiDot: el<HTMLSpanElement>("welcome-ai-dot"),
+    welcomeAiText: el<HTMLSpanElement>("welcome-ai-text"),
+    welcomeQuickTemplates: el<HTMLDivElement>("welcome-quick-templates"),
     btnWelcomeStart: el<HTMLButtonElement>("btn-welcome-start"),
     btnWelcomeNew: el<HTMLButtonElement>("btn-welcome-new"),
     btnWelcomeHub: el<HTMLButtonElement>("btn-welcome-hub"),
@@ -1498,6 +1506,7 @@ function bindWorkbenchDom() {
     welcomeRecents: el<HTMLDivElement>("welcome-recents"),
     welcomeRecentsList: el<HTMLDivElement>("welcome-recents-list"),
     btnWelcomeSeeAll: el<HTMLButtonElement>("btn-welcome-see-all"),
+    quickTuneStrip: el<HTMLDivElement>("quick-tune-strip"),
     quickSliders: el<HTMLDivElement>("quick-sliders"),
     btnQuickReset: el<HTMLButtonElement>("btn-quick-reset"),
     btnQuickSave: el<HTMLButtonElement>("btn-quick-save"),
@@ -1511,6 +1520,13 @@ function bindWorkbenchDom() {
     tuningFootHint: el<HTMLSpanElement>("tuning-foot-hint"),
     btnFullReset: el<HTMLButtonElement>("btn-full-reset"),
     btnFullSave: el<HTMLButtonElement>("btn-full-save"),
+    assetsCatPills: el<HTMLDivElement>("assets-cat-pills"),
+    assetsVisualSection: el<HTMLDivElement>("assets-visual-section"),
+    assetsArtBibleSection: el<HTMLElement>("assets-art-bible-section"),
+    assetsTtsSection: el<HTMLDivElement>("assets-tts-section"),
+    assetsSfxSection: el<HTMLDivElement>("assets-sfx-section"),
+    assets3dSection: el<HTMLDivElement>("assets-3d-section"),
+    workspaceMediaSection: el<HTMLDivElement>("workspace-media-section"),
     assetsImgCapBadge: el<HTMLButtonElement>("assets-img-cap-badge"),
     assetsImgUnconfiguredBanner: el<HTMLDivElement>("assets-img-unconfigured-banner"),
     btnAssetsOpenImageProviders: el<HTMLButtonElement>("btn-assets-open-image-providers"),
@@ -1764,6 +1780,7 @@ function bindWorkbenchDom() {
     newProjEngineGrid: el<HTMLDivElement>("new-proj-engine-grid"),
     newProjTemplateSection: el<HTMLDivElement>("new-proj-template-section"),
     newProjTemplateGrid: el<HTMLDivElement>("new-proj-template-grid"),
+    newProjLocSummary: el<HTMLSpanElement>("new-proj-loc-summary"),
     radLocManaged: el<HTMLInputElement>("rad-loc-managed"),
     radLocCustom: el<HTMLInputElement>("rad-loc-custom"),
     inpNewProjDir: el<HTMLInputElement>("inp-new-proj-dir"),
@@ -1918,6 +1935,7 @@ function hasUsableStageBox(): boolean {
 
 function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
   state.activeTab = tab;
+  dom.stagePane.dataset.activeTab = tab;
   if (tab !== "game") {
     cancelStageRecording();
   }
@@ -2122,6 +2140,10 @@ function updateAiFooterChrome(): void {
   dom.composerAiDot.className = ready ? "status-dot" : "status-dot amber";
   dom.composerAiCaret.classList.toggle("hidden", !canOpenSwitcher);
   dom.composerModeLabel.textContent = getActiveConversationModelSummary();
+  dom.welcomeAiDot.className = ready ? "status-dot" : "status-dot amber";
+  dom.welcomeAiText.textContent = ready
+    ? `AI 已就绪 · ${getActiveConversationModelSummary()}`
+    : "暂未连接 AI · 点此 10 秒接入";
 
   const cost = state.snapshot?.costSummary;
   if (!cost || (cost.totalInputTokens === 0 && cost.totalOutputTokens === 0 && cost.imageGenerations === 0)) {
@@ -2195,7 +2217,7 @@ function renderQuickSliders(disabled: boolean): void {
       dom.quickSliders.innerHTML = "";
       const empty = document.createElement("span");
       empty.className = "quick-sliders-empty";
-      empty.textContent = "暂无可调参数 · 生成游戏或在 src/config.json 定义参数后将自动显示实时滑条";
+      empty.textContent = "暂无可调参数 · 对话生成或修改玩法后，这里会自动出现实时手感滑条";
       dom.quickSliders.appendChild(empty);
     }
     return;
@@ -2269,6 +2291,8 @@ function updateStatusChrome(): void {
       !snap.needsRepair,
   );
 
+  dom.stagePane.dataset.hasProject = String(hasProject);
+  dom.quickTuneStrip.classList.toggle("hidden", !hasProject);
   dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
   dom.topProjectEngine.textContent = snap ? engineDisplayName(snap.project.engineId) : "多引擎";
   const isGodot = snap?.project.engineId === "godot-4";
@@ -2280,7 +2304,11 @@ function updateStatusChrome(): void {
   dom.btnChatCompact.disabled = chatOpsDisabled;
   dom.btnChatNew.disabled = chatOpsDisabled;
   dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
-  dom.verBtnLabel.textContent = mountedRev !== null ? `v${mountedRev}` : isBlankPreV1 ? "空白" : "草稿";
+  dom.verBtnLabel.textContent = !hasProject ? "历史" : mountedRev !== null ? `v${mountedRev}` : isBlankPreV1 ? "空白" : "草稿";
+  const quickDisabled = state.projectSwitching || state.isBootstrapping;
+  for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
+    card.disabled = quickDisabled;
+  }
   dom.btnTopRestart.disabled = !currentPreview;
   dom.btnStageRestart.disabled = !currentPreview;
   dom.btnStageFullscreen.disabled = !currentPreview;
@@ -2482,12 +2510,12 @@ function renderStoragePopoverSection(): void {
   if (!snap) return;
   if (!usage) {
     dom.bridgeCasSize.textContent = "统计中…";
-    dom.bridgeCasDetail.textContent = "CAS 文件级去重已开启";
+    dom.bridgeCasDetail.textContent = "已自动节省重复文件空间（历史版本随时可回退）";
     dom.btnBridgePruneCache.disabled = true;
     return;
   }
   dom.bridgeCasSize.textContent = formatBytes(usage.totalBytes);
-  dom.bridgeCasDetail.textContent = `去重对象 ${usage.blobCount} 个 · 历史快照 ${usage.sourceSnapshotCount} 个 · 构建缓存 ${usage.artifactCount} 份 · 可释放约 ${formatBytes(usage.reclaimableBytes)}`;
+  dom.bridgeCasDetail.textContent = `历史快照 ${usage.sourceSnapshotCount} 个 · 构建缓存 ${usage.artifactCount} 份 · 可清理释放约 ${formatBytes(usage.reclaimableBytes)}`;
   dom.btnBridgePruneCache.disabled = isAnyWriteRunning();
 }
 
@@ -3153,6 +3181,9 @@ function renderNewProjectEngineCards(): void {
       card.type = "button";
       card.dataset.skeletonId = tpl.skeletonId;
       card.className = `template-card${state.newProjSkeletonId === tpl.skeletonId ? " selected" : ""}`;
+      if (tpl.palette[0]) {
+        card.style.setProperty("--tpl-accent", tpl.palette[0]);
+      }
 
       const top = document.createElement("div");
       top.className = "template-card-top";
@@ -3164,10 +3195,13 @@ function renderNewProjectEngineCards(): void {
       const genrePill = document.createElement("span");
       genrePill.className = "template-genre-pill";
       genrePill.textContent = tpl.genre;
-      const aspectPill = document.createElement("span");
-      aspectPill.className = `template-aspect-pill${tpl.aspect === "9:16" ? " portrait" : ""}`;
-      aspectPill.textContent = tpl.aspect;
-      badges.append(genrePill, aspectPill);
+      badges.appendChild(genrePill);
+      if (!tpl.genre.includes(tpl.aspect)) {
+        const aspectPill = document.createElement("span");
+        aspectPill.className = `template-aspect-pill${tpl.aspect === "9:16" ? " portrait" : ""}`;
+        aspectPill.textContent = tpl.aspect;
+        badges.appendChild(aspectPill);
+      }
       top.append(title, badges);
 
       const desc = document.createElement("span");
@@ -3184,10 +3218,7 @@ function renderNewProjectEngineCards(): void {
         dot.style.background = hex;
         dots.appendChild(dot);
       }
-      const hl = document.createElement("span");
-      hl.className = "template-highlight-text";
-      hl.textContent = tpl.highlights.slice(0, 2).join(" · ");
-      meta.append(dots, hl);
+      meta.appendChild(dots);
 
       card.append(top, desc, meta);
       card.addEventListener("click", () => {
@@ -3220,8 +3251,12 @@ function updateNewProjectLocationUi(): void {
   if (state.newProjUseCustomDir) {
     dom.inpNewProjDir.value = state.newProjCustomDir;
     dom.inpNewProjDir.placeholder = "点击右侧选择一个空文件夹（可在系统弹窗内新建目录）";
+    dom.newProjLocSummary.textContent = state.newProjCustomDir
+      ? `自定义目录：${state.newProjCustomDir}`
+      : "自定义目录（待选择）";
   } else {
     dom.inpNewProjDir.value = state.desktopInfo?.managedProjectsRoot ?? "Documents/PressMakeProjects";
+    dom.newProjLocSummary.textContent = "默认项目目录（点击可修改）";
   }
 }
 
@@ -5212,7 +5247,26 @@ async function handleDeleteProjectSkillFromModal(): Promise<void> {
   }
 }
 
+function applyAssetsCategoryFilter(): void {
+  const cat = state.assetsCategory;
+  for (const btn of dom.assetsCatPills.querySelectorAll<HTMLButtonElement>("[data-assets-cat]")) {
+    const active = btn.dataset.assetsCat === cat;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+  const showVisual = cat === "all" || cat === "visual";
+  const showAudio = cat === "all" || cat === "audio";
+  const showModel3d = cat === "all" || cat === "model3d";
+  dom.assetsVisualSection.classList.toggle("hidden", !showVisual);
+  dom.assetsArtBibleSection.classList.toggle("hidden", !showVisual);
+  dom.assetsSfxSection.classList.toggle("hidden", !showAudio);
+  dom.assetsTtsSection.classList.toggle("hidden", !showAudio);
+  dom.assets3dSection.classList.toggle("hidden", !showModel3d);
+  dom.workspaceMediaSection.classList.toggle("hidden", !(cat === "all" || cat === "audio" || cat === "model3d"));
+}
+
 function renderAssetsPanel(): void {
+  applyAssetsCategoryFilter();
   renderArtBibleCard();
   renderMediaCapabilitiesUi();
   renderProceduralSfxStudio();
@@ -5251,9 +5305,10 @@ function renderAssetsPanel(): void {
     emptyCard.appendChild(left);
 
     if (snap) {
+      const imgReady = getEffectiveMediaCapabilities().imageAvailable && isAiReady();
       const genBackdropBtn = document.createElement("button");
       genBackdropBtn.type = "button";
-      genBackdropBtn.className = "primary-btn";
+      genBackdropBtn.className = imgReady ? "primary-btn" : "outline-btn";
       genBackdropBtn.textContent = "让 AI 生成开始界面海报";
       genBackdropBtn.disabled = isAnyWriteRunning() || inAb || syncPending || snap.needsRepair;
       genBackdropBtn.addEventListener("click", () => {
@@ -6492,7 +6547,7 @@ async function refreshDiffPanel(): Promise<void> {
   dom.diffHeading.textContent = compareToRev
     ? `v${compareToRev} → v${revNum} 代码与参数变更`
     : `v${revNum} 变更明细`;
-  dom.diffBody.textContent = "正在计算 CAS 快照文件级差异…";
+  dom.diffBody.textContent = "正在对比两个版本的画面、参数与代码变化…";
   try {
     const summary = await fetchRevisionSummaryCached(revNum, compareToRev);
     // Guard against stale async responses after project switch or newer revision mount!
@@ -7258,7 +7313,7 @@ function renderStream(): void {
   if (!snap) {
     const intro = document.createElement("div");
     intro.className = "msg-agent";
-    intro.innerHTML = `<div class="agent-prose">欢迎来到 <strong>Press Make</strong>。点右侧「立即开玩（免 Key）」就能直接上手，或点左下角连接 <strong>本机 Codex / API Key</strong> 开始用自然语言做游戏。</div>`;
+    intro.innerHTML = `<div class="agent-prose">欢迎来到 <strong>Press Make</strong> 👋<br/>在右侧点任意精选模板即可免配置直接开玩，或点「新建空白项目」用中文让 AI 从零做出你的游戏。</div>`;
     dom.chatScroll.appendChild(intro);
     return;
   }
@@ -7807,13 +7862,58 @@ function renderStream(): void {
   const hasUserInteraction =
     state.restoredChatHistory.length > 0 || state.streamNotes.some((n) => n.role === "user");
   if (!hasUserInteraction && !state.isMutatingTurn) {
+    const guide = document.createElement("div");
+    guide.className = "chat-guide-card";
+    const guideTitle = document.createElement("div");
+    guideTitle.className = "chat-guide-title";
+    guideTitle.textContent = "怎么修改这个游戏？";
+    const guideList = document.createElement("div");
+    guideList.className = "chat-guide-list";
+    for (const tip of [
+      "右侧直接试玩，拖动底部滑条实时调手感",
+      "点舞台上方「选元素」可直接圈选画面角色",
+      "在下方用中文提需求，AI 自动改好并试玩验收",
+    ]) {
+      const row = document.createElement("div");
+      row.className = "chat-guide-row";
+      const dot = document.createElement("span");
+      dot.className = "chat-guide-dot";
+      const txt = document.createElement("span");
+      txt.textContent = tip;
+      row.append(dot, txt);
+      guideList.appendChild(row);
+    }
+    guide.append(guideTitle, guideList);
+    if (!isAiReady()) {
+      const nudge = document.createElement("div");
+      nudge.className = "chat-ai-nudge";
+      const nudgeText = document.createElement("span");
+      nudgeText.textContent = "还没连接 AI？接入后即可用中文改游戏";
+      const nudgeBtn = document.createElement("button");
+      nudgeBtn.type = "button";
+      nudgeBtn.className = "primary-btn";
+      nudgeBtn.style.height = "24px";
+      nudgeBtn.style.fontSize = "11px";
+      nudgeBtn.textContent = "去连接";
+      nudgeBtn.addEventListener("click", () => void openAiSettingsModal());
+      nudge.append(nudgeText, nudgeBtn);
+      guide.appendChild(nudge);
+    }
+    dom.chatScroll.appendChild(guide);
+
     const recipes = resolveStarterPromptRecipes(state.engineCatalog, snap.project.skeletonId);
     if (recipes.length > 0) {
       const box = document.createElement("div");
       box.className = "starter-recipes-card";
       const head = document.createElement("div");
       head.className = "starter-recipes-head";
-      head.textContent = "一键填入二创灵感";
+      const star = document.createElement("span");
+      star.className = "starter-recipes-star";
+      star.setAttribute("aria-hidden", "true");
+      star.textContent = "✦";
+      const headText = document.createElement("span");
+      headText.textContent = "点一下填入改造灵感";
+      head.append(star, headText);
       const list = document.createElement("div");
       list.className = "starter-recipes-list";
       for (const prompt of recipes) {
@@ -7979,6 +8079,8 @@ function resetWorkspacePanels(): void {
   dom.sfxPreviewMeta.textContent = "";
   state.prop3dRequest = null;
   state.prop3dLastPreview = null;
+  state.assetsCategory = "all";
+  applyAssetsCategoryFilter();
   dom.prop3dPreviewBox.classList.add("hidden");
   dom.prop3dPreviewMeta.textContent = "";
   ++state.diffRequestSeq;
@@ -8244,19 +8346,23 @@ async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<
   await runBackgroundV1Bootstrap(snap);
 }
 
-async function startZeroKeyQuickStart(): Promise<void> {
+async function startZeroKeyQuickStart(opts?: {
+  name?: string;
+  engineId?: "phaser-2d" | "three-3d" | "godot-4";
+  skeletonId?: string;
+}): Promise<void> {
   if (isAnyWriteRunning() || state.projectSwitching) return;
   state.projectSwitching = true;
   resetProjectSkillContext();
   try {
     state.isBootstrapping = true;
-    state.activeTurnPhase = "初始化草稿";
+    state.activeTurnPhase = "准备试玩舞台";
     updateStatusChrome();
 
     const snap = await desktop.createManagedProject({
-      name: "Sunlit Cove",
-      engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      name: opts?.name ?? "Sunlit Cove",
+      engineId: opts?.engineId ?? "phaser-2d",
+      skeletonId: opts?.skeletonId ?? "sunlit-cove",
       autoBootstrapV1: false,
     });
     state.projectSwitching = false;
@@ -8557,6 +8663,7 @@ async function handleRollback(targetRevision: number): Promise<void> {
     state.activeTurnToken = token;
     state.activeTurnPhase = `回退至 v${targetRevision}`;
     updateStatusChrome();
+    renderArtBibleCard();
 
     const res = await desktop.submitRollback({
       projectId: snap.project.projectId,
@@ -9306,10 +9413,11 @@ function setComposerMode(mode: "execute" | "plan"): void {
   state.composerMode = mode;
   dom.btnModeExecute.classList.toggle("active", mode === "execute");
   dom.btnModePlan.classList.toggle("active", mode === "plan");
+  dom.composerPlanBanner.classList.toggle("hidden", mode !== "plan");
   dom.composerInput.placeholder =
     mode === "plan"
-      ? "规划模式（只读，不改动代码）：描述你想新增的玩法或重构，AI 将先澄清细节并给出执行方案…"
-      : "说说你想怎么改这个游戏（点右侧画面可选中具体对象），例如“把小船改灵巧并加上浪花拖尾”…";
+      ? "规划模式：说出你想加的玩法或改法，AI 会先出方案并向你确认，不会直接改动当前游戏…"
+      : "说说你想怎么改游戏，例如「让角色跑更快、加一个双段跳」…（支持贴图或点选右侧画面元素）";
 }
 
 function showPlanConnectionPrompt(): void {
@@ -13070,7 +13178,38 @@ function wireEvents(): void {
   dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal());
   dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
   dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
-  dom.btnWelcomeAi.addEventListener("click", () => void openAiSettingsModal("providers"));
+  dom.btnWelcomeAi.addEventListener("click", () => void openAiSettingsModal());
+  dom.btnWelcomeAiPill.addEventListener("click", () => void openAiSettingsModal());
+  for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
+    card.addEventListener("click", () => {
+      const engineId = (card.dataset.quickEngine as "phaser-2d" | "three-3d" | "godot-4" | undefined) ?? "phaser-2d";
+      const skeletonId = card.dataset.quickSkeleton ?? "sunlit-cove";
+      const name = card.dataset.quickName ?? "Sunlit Cove";
+      void startZeroKeyQuickStart({ engineId, skeletonId, name });
+    });
+  }
+  for (const btn of dom.assetsCatPills.querySelectorAll<HTMLButtonElement>("[data-assets-cat]")) {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.assetsCat as "all" | "visual" | "audio" | "model3d" | undefined;
+      if (!next) return;
+      state.assetsCategory = next;
+      applyAssetsCategoryFilter();
+    });
+  }
+  for (const chip of dom.blankIdeaChips.querySelectorAll<HTMLButtonElement>("[data-blank-idea]")) {
+    chip.addEventListener("click", () => {
+      const idea = chip.dataset.blankIdea?.trim();
+      if (!idea) return;
+      dom.composerInput.value = idea;
+      dom.composerInput.focus();
+      dom.composerInput.setSelectionRange(idea.length, idea.length);
+      if (!isAiReady()) {
+        showToast("已填入想法！请先点左下角连接 AI 引擎即可发送生成", 3400);
+      } else {
+        showToast("已填入想法，按回车即可让 AI 开始制作！", 2600);
+      }
+    });
+  }
   dom.btnRailHub.addEventListener("click", () => openProjectsHub());
   dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
   dom.btnRailAiSettings.addEventListener("click", () => void openAiSettingsModal());

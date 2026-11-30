@@ -97,11 +97,11 @@
               <span>创作流</span>
             </span>
             <div class="pane-header-actions">
-              <button class="quiet-btn pane-header-btn" id="btn-chat-compact" type="button" title="压缩早期对话上下文，节省 Token" disabled>
-                压缩上下文
+              <button class="quiet-btn pane-header-btn" id="btn-chat-compact" type="button" title="整理并压缩早期对话记忆，让 AI 更聚焦且省额度" disabled>
+                整理记忆
               </button>
-              <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本完整保留）" disabled>
-                新开对话
+              <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本和成果会完整保留）" disabled>
+                新对话
               </button>
               <button class="icon-btn" id="historyShortcut" title="版本历史与一键撤销">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
@@ -156,6 +156,9 @@
             </div>
 
             <div class="composer" id="composer-box">
+              <div class="composer-plan-banner hidden" id="composer-plan-banner" role="status">
+                <span>📋 规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏</span>
+              </div>
               <div class="composer-selection-chip" id="composer-selection-chip">
                 <span id="composer-selection-label">已选对象</span>
                 <button class="text-link" id="btn-clear-composer-selection" type="button">清除</button>
@@ -165,7 +168,7 @@
                 id="composer-input"
                 class="composer-input"
                 rows="2"
-                placeholder="说说你想怎么改这个游戏（支持粘贴/拖入参考图，点右侧画面可选中对象）…"
+                placeholder="说说你想怎么改游戏，例如「让角色跑更快、加一个双段跳」…（支持贴图或点选右侧画面元素）"
               ></textarea>
               <div class="composer-foot">
                 <div class="composer-foot-left">
@@ -177,42 +180,49 @@
                   <span class="composer-cost" id="composer-cost-label"></span>
                 </div>
                 <div class="composer-foot-right">
-                  <button
-                    class="quiet-btn composer-skills-btn"
-                    id="btn-composer-skills"
-                    type="button"
-                    title="浏览、调用 ($skill) 或创建项目专属游戏制作技能"
-                  >
-                    $技能
-                  </button>
-                  <input
-                    id="inp-composer-file"
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    multiple
-                    class="hidden"
-                  />
-                  <button
-                    class="icon-btn composer-attach-btn"
-                    id="btn-composer-attach"
-                    type="button"
-                    title="添加参考图片 / 截图（最多 4 张，也支持 Ctrl/Cmd+V 粘贴或拖拽）"
-                  >
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-                      <rect x="2" y="3" width="12" height="10" rx="1.6" />
-                      <circle cx="5.6" cy="6.4" r="1.1" />
-                      <path d="M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6" />
-                    </svg>
-                  </button>
-                  <div class="composer-mode-seg" id="composer-mode-seg" role="group" aria-label="创作模式">
-                    <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收">执行</button>
-                    <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动">规划</button>
+                  <div class="composer-tools-group">
+                    <button
+                      class="quiet-btn composer-skills-btn"
+                      id="btn-composer-skills"
+                      type="button"
+                      title="插入专业游戏制作技能（输入框键入 $技能名 也可快速唤起）"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M8 2l1.4 3.4L13 6.8l-3.6 1.4L8 11.6 6.6 8.2 3 6.8l3.6-1.4L8 2z" />
+                      </svg>
+                      <span>技能</span>
+                    </button>
+                    <input
+                      id="inp-composer-file"
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      multiple
+                      class="hidden"
+                    />
+                    <button
+                      class="icon-btn composer-attach-btn"
+                      id="btn-composer-attach"
+                      type="button"
+                      title="添加参考图片 / 截图（最多 4 张，也支持 Ctrl/Cmd+V 粘贴或拖拽）"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="2" y="3" width="12" height="10" rx="1.6" />
+                        <circle cx="5.6" cy="6.4" r="1.1" />
+                        <path d="M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6" />
+                      </svg>
+                    </button>
                   </div>
-                  <button class="send-circle" id="btn-composer-send" title="发送">
-                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8" />
-                    </svg>
-                  </button>
+                  <div class="composer-tools-group">
+                    <div class="composer-mode-seg" id="composer-mode-seg" role="group" aria-label="创作模式">
+                      <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收">执行</button>
+                      <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动">规划</button>
+                    </div>
+                    <button class="send-circle" id="btn-composer-send" title="发送">
+                      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -220,7 +230,7 @@
         </section>
 
         <!-- 3. Right Hero Stage -->
-        <main class="stage-pane">
+        <main class="stage-pane" id="stage-pane" data-active-tab="game" data-has-project="false">
           <div class="stage-tabs-bar">
             <div class="tabs" id="stage-tabs">
               <button class="tab active" data-tab="game">试玩</button>
@@ -237,45 +247,48 @@
               <button class="quiet-btn hidden" id="btn-godot-setup" title="查看本机 Godot 4 状态与 17MB Web 模板">
                 Godot 环境
               </button>
-              <button class="quiet-btn" id="btn-lan-preview" type="button" title="生成局域网二维码，手机扫码即玩" disabled>
-                手机扫码
-              </button>
-              <button class="quiet-btn" id="btn-capture-cover" type="button" title="截取当前舞台画面作为项目封面" disabled>
-                抓拍封面
-              </button>
-              <button class="quiet-btn" id="btn-record-clip" type="button" title="录制实机试玩短片（最长 30 秒 WebM）" disabled>
-                录制
-              </button>
-              <button class="quiet-btn console-toggle-btn" id="btn-console-toggle" type="button" title="展开/收起实时控制台与 JS 报错">
-                <span>控制台</span>
-                <span class="console-badge err hidden" id="console-err-badge">0</span>
-                <span class="console-badge warn hidden" id="console-warn-badge">0</span>
-              </button>
-              <button class="quiet-btn" id="btn-diagnostics-toggle" title="展开/收起实时舞台遥测诊断">诊断</button>
-              <button class="quiet-btn" id="btn-ab-toggle" title="同起点对比两个版本" disabled>对比</button>
-              <button class="icon-btn" id="btn-aspect-toggle" title="切换桌面 16:9 / 手机 9:16 视口">
+              <button class="icon-btn" id="btn-aspect-toggle" title="切换电脑横屏 16:9 / 手机竖屏 9:16">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
                   <rect x="2" y="3" width="12" height="8.5" rx="1.2" />
                   <path d="M6 13.5h4" />
                 </svg>
               </button>
-              <button class="icon-btn" id="btn-stage-fullscreen" type="button" title="全屏试玩 (Esc 退出)" disabled>
+              <button class="quiet-btn" id="btn-pick-mode" title="点选画面中的角色/元素带入对话" disabled>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                  <circle cx="8" cy="8" r="4.6" />
+                  <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6" />
+                </svg>
+                <span>选元素</span>
+              </button>
+              <button class="icon-btn" id="btn-stage-fullscreen" type="button" title="全屏沉浸试玩 (按 Esc 退出)" disabled>
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
                 </svg>
               </button>
-              <button class="icon-btn" id="btn-pick-mode" title="在画面中点选对象带入对话" disabled>
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-                  <circle cx="8" cy="8" r="4.8" />
-                  <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6" />
-                </svg>
-              </button>
-              <button class="icon-btn" id="btn-stage-restart" title="重开游戏" disabled>
+              <button class="icon-btn" id="btn-stage-restart" title="重开当前试玩关卡" disabled>
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
                   <path d="M12.5 8a4.5 4.5 0 1 1-1.2-3.1" />
                   <path d="M12.8 2.8v2.5h-2.5" />
                 </svg>
               </button>
+              <span class="stage-tool-sep" aria-hidden="true"></span>
+              <button class="quiet-btn" id="btn-lan-preview" type="button" title="生成局域网二维码，手机扫码直接试玩" disabled>
+                手机扫码
+              </button>
+              <button class="quiet-btn" id="btn-capture-cover" type="button" title="把当前舞台画面保存为项目封面" disabled>
+                抓拍封面
+              </button>
+              <button class="quiet-btn" id="btn-record-clip" type="button" title="录制实机试玩短视频（最长 30 秒）" disabled>
+                录制
+              </button>
+              <button class="quiet-btn" id="btn-ab-toggle" title="用相同开局对比两个版本的手感与画面" disabled>对比</button>
+              <span class="stage-tool-sep" aria-hidden="true"></span>
+              <button class="quiet-btn console-toggle-btn" id="btn-console-toggle" type="button" title="查看游戏运行日志或把报错一键发给 AI 修复">
+                <span>控制台</span>
+                <span class="console-badge err hidden" id="console-err-badge">0</span>
+                <span class="console-badge warn hidden" id="console-warn-badge">0</span>
+              </button>
+              <button class="quiet-btn" id="btn-diagnostics-toggle" title="查看帧数、分数与场景状态等技术参数">诊断</button>
             </div>
           </div>
 
@@ -340,37 +353,136 @@
               <div class="godot-stage-banner hidden" id="blank-stage-banner">
                 <div class="godot-stage-card">
                   <div class="godot-stage-head">
-                    <strong id="blank-stage-title">空白项目已就绪</strong>
+                    <strong id="blank-stage-title">空白画布已准备好，今天想做什么游戏？</strong>
                     <span class="secret-badge" id="blank-stage-badge">Phaser 2D · 空白</span>
                   </div>
                   <p id="blank-stage-desc" class="agent-muted">
-                    这是一个纯净的空白项目，没有预设游戏玩法或锁定规则。在左侧直接告诉 AI 你想做什么游戏（推荐先用 Plan 模式规划方案），或切到「代码」页开始编写；首版构建并通过双视口自动试玩后将自动保存为 v1 并呈现在此舞台。
+                    在左下角直接用大白话描述你的游戏想法（点下方灵感可直接填入），AI 会自动帮你写好并完成电脑与手机双端试玩验收，验收通过后立刻呈现在这里！
                   </p>
+                  <div class="blank-idea-chips" id="blank-idea-chips">
+                    <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个躲避陨石、收集能量水晶的太空街机小游戏，支持键盘和触屏，有连击得分和清脆音效">
+                      <span>🚀 躲陨石接水晶 · 太空街机小游戏</span>
+                      <span class="blank-idea-go">填入想法 →</span>
+                    </button>
+                    <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个俯视角像素割草生存小游戏，角色自动发射魔法弹，升级可三选一强化技能">
+                      <span>⚡ 俯视角像素割草 · 自动射击肉鸽</span>
+                      <span class="blank-idea-go">填入想法 →</span>
+                    </button>
+                    <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个轻松治愈的接水果小游戏，支持手机竖屏单指拖动，接到金苹果触发狂热加倍时间">
+                      <span>🍎 治愈接水果 · 手机竖屏单指休闲</span>
+                      <span class="blank-idea-go">填入想法 →</span>
+                    </button>
+                  </div>
                   <div class="welcome-actions">
                     <button class="primary-btn" id="btn-blank-start-ai" type="button">用 AI 从零生成游戏</button>
-                    <button class="outline-btn" id="btn-blank-start-plan" type="button">Plan 模式先规划</button>
-                    <button class="outline-btn" id="btn-blank-open-code" type="button">打开「代码」查看初始文件</button>
+                    <button class="outline-btn" id="btn-blank-start-plan" type="button">先让 AI 出规划方案</button>
+                    <button class="outline-btn" id="btn-blank-open-code" type="button">查看初始代码</button>
                   </div>
                 </div>
               </div>
 
               <div class="welcome-overlay" id="welcome-overlay">
                 <div class="welcome-card">
-                  <h2>Press Make · 开始你的游戏</h2>
-                  <p>
-                    本地优先、零云端算力的多引擎 AI 游戏工作室：支持 Phaser 2D、Three.js 3D 与 Godot 4。
-                    可从纯净空白项目零门槛起手，也可先用内置演示模板免 Key 体验调参、自动试玩门禁与一键回退。
-                  </p>
+                  <div class="welcome-hero-head">
+                    <div class="welcome-hero-brand">
+                      <svg class="welcome-brand-mark" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="pm-w-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#FFE047" />
+                            <stop offset="55%" stop-color="#FFD026" />
+                            <stop offset="100%" stop-color="#F0AC00" />
+                          </linearGradient>
+                        </defs>
+                        <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-w-sh)" />
+                        <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
+                        <g transform="rotate(-14 64 64)">
+                          <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
+                          <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
+                          <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
+                          <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
+                        </g>
+                      </svg>
+                      <div>
+                        <h2>说一句话，做出能玩的游戏</h2>
+                        <p>挑一款模板立刻开玩，或从空白开始用中文让 AI 帮你做游戏；每次修改都会自动试玩验好，绝不改坏，随时一键撤回。</p>
+                      </div>
+                    </div>
+                    <button class="welcome-ai-pill" id="btn-welcome-ai-pill" type="button" title="查看或连接 AI 引擎">
+                      <span class="status-dot amber" id="welcome-ai-dot"></span>
+                      <span id="welcome-ai-text">暂未连接 AI · 点此接入</span>
+                    </button>
+                  </div>
+
+                  <div class="welcome-steps-strip" aria-label="三步上手流程">
+                    <div class="welcome-step-item">
+                      <span class="welcome-step-num">1</span>
+                      <div class="welcome-step-copy">
+                        <strong>选模板或空白起手</strong>
+                        <span>7 套内置 2D/3D 免 Key 试玩</span>
+                      </div>
+                    </div>
+                    <div class="welcome-step-item">
+                      <span class="welcome-step-num">2</span>
+                      <div class="welcome-step-copy">
+                        <strong>聊天 / 拖滑条改游</strong>
+                        <span>点画面选角色，中文说出想法</span>
+                      </div>
+                    </div>
+                    <div class="welcome-step-item">
+                      <span class="welcome-step-num">3</span>
+                      <div class="welcome-step-copy">
+                        <strong>验好后一键发布</strong>
+                        <span>手机扫码试玩，或导出单文件</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="welcome-quick-section">
+                    <div class="welcome-section-label">
+                      <span>一键即玩精选模板（免配置 AI 也能先体验调手感与换素材）</span>
+                    </div>
+                    <div class="welcome-quick-grid" id="welcome-quick-templates">
+                      <button class="welcome-quick-card" type="button" style="--quick-accent:#38BDF8" data-quick-engine="phaser-2d" data-quick-skeleton="sunlit-cove" data-quick-name="Sunlit Cove">
+                        <div class="welcome-quick-card-top">
+                          <strong>阳光海湾</strong>
+                          <span class="welcome-quick-tag">2D · 航海</span>
+                        </div>
+                        <span class="welcome-quick-desc">驾驶小帆船冲浪过环、收集星光，手感丝滑解压</span>
+                        <span class="welcome-quick-play-cta">立即开玩 →</span>
+                      </button>
+                      <button class="welcome-quick-card" type="button" style="--quick-accent:#A855F7" data-quick-engine="phaser-2d" data-quick-skeleton="neon-survivor" data-quick-name="Neon Survivor">
+                        <div class="welcome-quick-card-top">
+                          <strong>霓虹幸存者</strong>
+                          <span class="welcome-quick-tag">2D · 肉鸽</span>
+                        </div>
+                        <span class="welcome-quick-desc">自动射击割草弹幕，清屏脉冲与多波次升级</span>
+                        <span class="welcome-quick-play-cta">立即开玩 →</span>
+                      </button>
+                      <button class="welcome-quick-card" type="button" style="--quick-accent:#34D399" data-quick-engine="three-3d" data-quick-skeleton="voxel-arena" data-quick-name="Voxel Arena">
+                        <div class="welcome-quick-card-top">
+                          <strong>方块竞技场</strong>
+                          <span class="welcome-quick-tag">3D · 动作</span>
+                        </div>
+                        <span class="welcome-quick-desc">立体 3D 机甲双摇杆防御战，支持 3D 道具工坊</span>
+                        <span class="welcome-quick-play-cta">立即开玩 →</span>
+                      </button>
+                    </div>
+                  </div>
+
                   <div class="welcome-actions">
-                    <button class="primary-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
-                    <button class="outline-btn" id="btn-welcome-start" type="button">体验演示模板（免 Key）</button>
-                    <button class="outline-btn" id="btn-welcome-hub" type="button">全部项目</button>
-                    <button class="outline-btn" id="btn-welcome-ai" type="button">连接 AI 服务商</button>
-                    <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
+                    <div class="welcome-actions-primary">
+                      <button class="primary-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
+                      <button class="outline-btn" id="btn-welcome-start" type="button">浏览全部 7 套模板</button>
+                      <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
+                    </div>
+                    <div class="welcome-actions-secondary">
+                      <button class="text-link" id="btn-welcome-ai" type="button">连接 AI 引擎</button>
+                      <button class="text-link" id="btn-welcome-hub" type="button">全部项目</button>
+                    </div>
                   </div>
                   <div class="welcome-recents hidden" id="welcome-recents">
                     <div class="welcome-recents-head">
-                      <span>最近项目</span>
+                      <span>继续上次的项目</span>
                       <button class="text-link" id="btn-welcome-see-all" type="button">管理全部项目 →</button>
                     </div>
                     <div class="welcome-recents-list" id="welcome-recents-list"></div>
@@ -420,7 +532,7 @@
             </div>
 
             <!-- Dynamic Stage-Adjacent Live Tuning Strip -->
-            <div class="quick-tune-strip" id="quick-tune-strip">
+            <div class="quick-tune-strip hidden" id="quick-tune-strip">
               <div class="quick-sliders" id="quick-sliders">
                 <div class="quick-slider-item">
                   <label for="quick-turnRate">舵向灵敏度</label>
@@ -491,32 +603,54 @@
           <!-- TAB 3: ASSETS -->
           <div class="stage-view" id="view-assets">
             <div class="clean-panel">
-              <div class="panel-head">
-                <div class="panel-head-title-row">
-                  <h3>视觉素材（海报 / 贴图 / 精灵）</h3>
-                  <button class="secret-badge media-cap-badge" id="assets-img-cap-badge" type="button" title="查看或配置 AI 生图服务商">
-                    检测中…
+              <div class="assets-subnav">
+                <div class="assets-cat-pills" id="assets-cat-pills" role="tablist" aria-label="按素材类型筛选">
+                  <button class="assets-cat-pill active" data-assets-cat="all" type="button" role="tab" aria-selected="true">全部素材</button>
+                  <button class="assets-cat-pill" data-assets-cat="visual" type="button" role="tab" aria-selected="false">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6" /><circle cx="5.5" cy="6.5" r="1" /><path d="M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6" /></svg>
+                    <span>图片与画风</span>
+                  </button>
+                  <button class="assets-cat-pill" data-assets-cat="audio" type="button" role="tab" aria-selected="false">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3 6.2h2.4L9 3.4v9.2L5.4 9.8H3V6.2z" /><path d="M11.4 5.6a3.4 3.4 0 0 1 0 4.8" /></svg>
+                    <span>音效与配音</span>
+                  </button>
+                  <button class="assets-cat-pill" data-assets-cat="model3d" type="button" role="tab" aria-selected="false">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L13.2 5v6L8 13.8 2.8 11V5L8 2.2z" /><path d="M8 8v5.8M8 8L2.8 5M8 8l5.2-3" /></svg>
+                    <span>3D 低模</span>
                   </button>
                 </div>
-                <span>点击缩略图可放大预览，支持任意已连接生图模型生成或导入本地图片</span>
+                <button class="secret-badge media-cap-badge" id="assets-img-cap-badge" type="button" title="查看或配置 AI 生图服务商">
+                  检测中…
+                </button>
               </div>
-              <div class="tts-unconfigured-banner hidden" id="assets-img-unconfigured-banner">
-                <span class="agent-muted">先连接一个支持图片生成的服务商</span>
-                <button class="outline-btn" id="btn-assets-open-image-providers" type="button">去设置连接服务商</button>
+
+              <div id="assets-visual-section">
+                <div class="panel-head">
+                  <div class="panel-head-title-row">
+                    <h3>游戏图片与贴图（点击缩略图可放大或预览动画）</h3>
+                  </div>
+                  <span>支持直接替换本地图片、AI 生图，或一键去背景 / 像素画修复 / 切帧</span>
+                </div>
+                <div class="tts-unconfigured-banner hidden" id="assets-img-unconfigured-banner">
+                  <span class="agent-muted">连接支持图片生成的 AI 服务商后，可直接在这里一键重绘角色和背景</span>
+                  <button class="primary-btn" id="btn-assets-open-image-providers" type="button">去连接 AI 生图</button>
+                </div>
+
+                <div class="slot-grid" id="asset-slot-grid"></div>
               </div>
 
               <!-- M10: Project Art Style Bible (Injected into Coding Agent & Image Generation) -->
-              <section class="art-bible-card" id="assets-art-bible-section">
+              <section class="art-bible-card" id="assets-art-bible-section" style="margin-top:14px;">
                 <div class="art-bible-head">
                   <div class="panel-head-title-row">
-                    <h4>画风圣经（Art Style Bible）</h4>
+                    <h4>统一画风设定</h4>
                     <span class="secret-badge" id="art-bible-status-badge">未设定</span>
                   </div>
-                  <span class="agent-muted">自动同步注入到 AI 改游与全平台生图，防止 10 轮迭代后画风漂移</span>
+                  <span class="agent-muted">选好一套画风后，后续 AI 改游戏与生图都会自动保持风格一致</span>
                 </div>
                 <div class="art-preset-chips" id="art-bible-preset-chips" role="group" aria-label="画风预设"></div>
                 <label class="field-label">
-                  <span>画风视觉描述（Style Prompt）</span>
+                  <span>画风描述</span>
                   <textarea
                     id="art-bible-style-input"
                     class="text-field"
@@ -527,7 +661,7 @@
                 </label>
                 <div class="art-bible-grid">
                   <label class="field-label">
-                    <span>主色板（#RRGGBB，逗号或空格分隔，最多 8 色）</span>
+                    <span>主色板（十六进制颜色，逗号或空格分隔，最多 8 色）</span>
                     <div class="art-palette-input-row">
                       <input
                         id="art-bible-palette-input"
@@ -539,7 +673,7 @@
                     </div>
                   </label>
                   <label class="field-label">
-                    <span>光照与材质（Lighting）</span>
+                    <span>光照与材质</span>
                     <input
                       id="art-bible-lighting-input"
                       class="text-field"
@@ -549,17 +683,17 @@
                     />
                   </label>
                   <label class="field-label">
-                    <span>镜头构图风格（Camera / Framing）</span>
+                    <span>镜头与构图</span>
                     <input
                       id="art-bible-camera-input"
                       class="text-field"
                       type="text"
                       maxlength="240"
-                      placeholder="例如：俯视角 2D 整数像素缩放 / 等距 3D 低多边形"
+                      placeholder="例如：俯视角 2D 像素 / 等距 3D 低多边形"
                     />
                   </label>
                   <label class="field-label">
-                    <span>禁忌元素（Avoid List，逗号分隔）</span>
+                    <span>避免出现的元素（逗号分隔）</span>
                     <input
                       id="art-bible-avoid-input"
                       class="text-field"
@@ -572,12 +706,20 @@
                   <span class="agent-muted" id="art-bible-foot-hint">保存后将随版本快照持久化，并对所有生图与对话引擎自动生效</span>
                   <div class="tts-btn-group">
                     <button class="outline-btn" id="btn-art-bible-clear" type="button">清除画风</button>
-                    <button class="primary-btn" id="btn-art-bible-save" type="button">保存画风圣经</button>
+                    <button class="primary-btn" id="btn-art-bible-save" type="button">保存画风设定</button>
                   </div>
                 </div>
               </section>
 
-              <div class="slot-grid" id="asset-slot-grid"></div>
+              <div class="workspace-media-section" id="workspace-media-section">
+                <div class="panel-head" style="margin-top:14px;">
+                  <h4>项目里的音效、音乐与 3D 模型</h4>
+                  <button class="outline-btn" id="btn-refresh-media-assets" type="button" style="height:24px;font-size:11px;">刷新扫描</button>
+                </div>
+                <div class="workspace-media-list" id="workspace-media-list">
+                  <span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>
+                </div>
+              </div>
 
               <!-- Vendor-Agnostic AI Voiceover Studio -->
               <div class="tts-studio-section" id="assets-tts-section">
@@ -593,7 +735,7 @@
 
                 <div class="tts-unconfigured-banner hidden" id="tts-unconfigured-banner">
                   <span class="agent-muted">先连接一个支持配音的服务商</span>
-                  <button class="outline-btn" id="btn-tts-open-speech-settings" type="button">去设置连接服务商</button>
+                  <button class="primary-btn" id="btn-tts-open-speech-settings" type="button">去设置连接服务商</button>
                 </div>
 
                 <div class="tts-controls-card" id="tts-controls-box">
@@ -750,16 +892,6 @@
                   </div>
                 </div>
               </div>
-
-              <div class="workspace-media-section" id="workspace-media-section">
-                <div class="panel-head" style="margin-top:14px;">
-                  <h4>音效、音乐与 3D 模型（WAV / OGG / MP3 / GLB）</h4>
-                  <button class="outline-btn" id="btn-refresh-media-assets" type="button" style="height:22px;font-size:10.5px;">刷新扫描</button>
-                </div>
-                <div class="workspace-media-list" id="workspace-media-list">
-                  <span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>
-                </div>
-              </div>
             </div>
           </div>
 
@@ -893,30 +1025,30 @@
       <!-- Floating Export Formats Popover -->
       <div class="popover export-popover" id="exportPopover" role="menu" aria-label="导出格式">
         <button class="export-menu-item" id="btn-export-itch-zip" type="button" role="menuitem">
-          <strong>导出 itch.io HTML5 ZIP</strong>
-          <span>标准相对路径离线包，可直接上传 itch.io / CrazyGames</span>
+          <strong>🌐 网页游戏发布包（itch.io / 网站 ZIP）</strong>
+          <span>可直接上传到 itch.io、CrazyGames 或自己的网站上线</span>
         </button>
         <button class="export-menu-item" id="btn-export-single-html" type="button" role="menuitem">
-          <strong>导出单文件离线 HTML</strong>
-          <span id="export-single-html-sub">双击离线可玩单文件 .html（Phaser / Three.js）</span>
+          <strong>📄 单文件离线 HTML（发朋友双击即玩）</strong>
+          <span id="export-single-html-sub">打包为单个 .html 文件，发给朋友无需联网双击浏览器就能玩</span>
         </button>
         <div class="export-mraid-group">
           <button class="export-menu-item" id="btn-export-mraid-html" type="button" role="menuitem">
-            <strong>导出 MRAID 试玩广告单文件 HTML</strong>
-            <span id="export-mraid-html-sub">内置试玩 CTA · 显示原始 HTML 体积与 2/5 MiB gzip 估算档位</span>
+            <strong>📣 试玩广告单文件 HTML（MRAID 渠道）</strong>
+            <span id="export-mraid-html-sub">内置试玩 CTA · 自动计算原始体积与 2/5 MiB gzip 估算档位</span>
           </button>
           <input
             id="export-mraid-cta-input"
             class="text-field export-mraid-cta-input"
             type="url"
-            placeholder="可选商店 CTA URL（https://...）"
+            placeholder="可选：商店下载跳转链接（https://...）"
             maxlength="512"
             aria-label="MRAID 试玩广告 CTA 跳转链接"
           />
         </div>
         <button class="export-menu-item" id="btn-export-menu-source-zip" type="button" role="menuitem">
-          <strong>导出纯净引擎源码 ZIP</strong>
-          <span>不含 .pressmake 元数据，可随时脱离工具独立二次开发</span>
+          <strong>📦 纯净项目源码包（继续二次开发）</strong>
+          <span>不含工具缓存，可随时交给其他代码编辑器独立开发</span>
         </button>
       </div>
 
@@ -929,7 +1061,7 @@
             <span>项目缓存与快照</span>
             <span id="bridge-cas-size">--</span>
           </div>
-          <p class="agent-muted" id="bridge-cas-detail">CAS 文件级去重已开启</p>
+          <p class="agent-muted" id="bridge-cas-detail">已自动节省重复文件空间（历史版本随时可回退）</p>
           <button class="outline-btn" id="btn-bridge-prune-cache" type="button" style="width:100%;">
             清理历史构建缓存（保留所有版本可回退）
           </button>
@@ -1022,23 +1154,28 @@
               <div class="template-gallery-grid" id="new-proj-template-grid"></div>
             </div>
 
-            <div class="field-label">
-              <span>保存位置</span>
-              <div class="location-choice">
-                <label class="toggle-row">
-                  <input type="radio" name="new-proj-loc" id="rad-loc-managed" value="managed" checked />
-                  <span>默认项目目录</span>
-                </label>
-                <label class="toggle-row">
-                  <input type="radio" name="new-proj-loc" id="rad-loc-custom" value="custom" />
-                  <span>自定义空文件夹</span>
-                </label>
+            <details class="advanced-loc-details" id="new-proj-loc-details">
+              <summary>
+                <span>保存位置</span>
+                <span class="agent-muted" id="new-proj-loc-summary">默认项目目录（点击可修改）</span>
+              </summary>
+              <div class="field-label">
+                <div class="location-choice">
+                  <label class="toggle-row">
+                    <input type="radio" name="new-proj-loc" id="rad-loc-managed" value="managed" checked />
+                    <span>默认项目目录</span>
+                  </label>
+                  <label class="toggle-row">
+                    <input type="radio" name="new-proj-loc" id="rad-loc-custom" value="custom" />
+                    <span>自定义空文件夹</span>
+                  </label>
+                </div>
+                <div class="secret-row" id="new-proj-custom-dir-row">
+                  <input id="inp-new-proj-dir" class="text-field" type="text" readonly placeholder="将保存在 PressMakeProjects 托管目录" />
+                  <button class="outline-btn hidden" id="btn-pick-new-proj-dir" type="button">选择文件夹…</button>
+                </div>
               </div>
-              <div class="secret-row" id="new-proj-custom-dir-row">
-                <input id="inp-new-proj-dir" class="text-field" type="text" readonly placeholder="将保存在 PressMakeProjects 托管目录" />
-                <button class="outline-btn hidden" id="btn-pick-new-proj-dir" type="button">选择文件夹…</button>
-              </div>
-            </div>
+            </details>
           </div>
 
           <div class="modal-foot">

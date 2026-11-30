@@ -221,6 +221,16 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
     await page.locator("#btn-close-skills-modal").click();
 
     await page.locator('[data-tab="assets"]').click();
+    expect(await page.locator("#assets-cat-pills [data-assets-cat='all']").getAttribute("aria-selected")).toBe("true");
+    await page.locator("#assets-cat-pills [data-assets-cat='audio']").click();
+    expect(await page.locator("#assets-art-bible-section").isVisible()).toBe(false);
+    expect(await page.locator("#assets-sfx-section").isVisible()).toBe(true);
+    await page.locator("#assets-cat-pills [data-assets-cat='all']").click();
+    expect(await page.locator("#assets-art-bible-section").isVisible()).toBe(true);
+    await page.locator("#btn-mode-plan").click();
+    expect(await page.locator("#composer-plan-banner").isVisible()).toBe(true);
+    await page.locator("#btn-mode-execute").click();
+    expect(await page.locator("#composer-plan-banner").isVisible()).toBe(false);
     const style = page.locator("#art-bible-style-input");
     const saveArt = page.locator("#btn-art-bible-save");
     const palette = page.locator("#art-bible-palette-input");
@@ -243,6 +253,9 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
     await page.locator("#ver-list .pop-row").filter({ hasText: "v1 ·" }).getByRole("button", { name: "回退" }).click();
     await expect.poll(() => style.inputValue()).toBe("v1 ink");
     await page.locator('[data-tab="assets"]').click();
+    // Wait for Chromium's compositor frame commit so the hidden cross-origin preview OOPIF releases hit-testing.
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect.poll(() => saveArt.isDisabled()).toBe(false);
     await saveArt.click();
     await expect.poll(() => page.evaluate(() => (window as unknown as M10Window).fixture.artSaves.length)).toBe(2);
     expect(await page.evaluate(() => (window as unknown as M10Window).fixture.artSaves[1])).toMatchObject({
