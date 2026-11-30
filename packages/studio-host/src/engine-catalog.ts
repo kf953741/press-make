@@ -105,6 +105,23 @@ export const STUDIO_TEMPLATE_CATALOG: readonly StudioTemplateCatalogItem[] = [
     ],
   },
   {
+    skeletonId: "cozy-garden",
+    engineId: "phaser-2d",
+    name: "Cozy Garden",
+    nameZh: "疗愈庭院",
+    genre: "沙盒建造",
+    aspect: "16:9",
+    tagline: "点击或拖拽涂绘弧形石墙、鹅卵石小径、红瓦小屋与随风摇曳的野花，实时调节暖阳与微风",
+    defaultSceneId: "garden-glade",
+    palette: ["#2D4A36", "#E8B86D", "#D97757"],
+    highlights: ["自由点击/拖拽造景", "石墙跨径自动成拱", "暖阳与微风实时滑条"],
+    starterPromptRecipes: [
+      "加入池塘睡莲、木质小桥与夜间萤火虫灯光开关，让庭院支持日夜氛围切换",
+      "新增可点击逗弄的庭院小羊与飞鸟，在玩家筑墙种花时跑过来围观互动",
+      "增加石塔尖顶与藤蔓爬墙装饰笔刷，并支持一键拍照导出高清庭院明信片",
+    ],
+  },
+  {
     skeletonId: "skyward-drift",
     engineId: "three-3d",
     name: "Skyward Drift",
@@ -155,6 +172,23 @@ export const STUDIO_TEMPLATE_CATALOG: readonly StudioTemplateCatalogItem[] = [
       "加入夜空渐变背景与收集灯笼时的清脆风铃音阶递增",
     ],
   },
+  {
+    skeletonId: "puzzle-room-3d",
+    engineId: "godot-4",
+    name: "Puzzle Room 3D",
+    nameZh: "符文密室 3D",
+    genre: "Godot 4 3D解谜",
+    aspect: "16:9",
+    tagline: "Godot 4.3+ Compatibility 等距 3D 推箱解谜，点击拖拽或键盘推石激活符文压力板唤醒水晶",
+    defaultSceneId: "puzzle-room-main",
+    palette: ["#182236", "#38BDF8", "#FBBF24"],
+    highlights: ["GL Compatibility 3D 渲染", "免虚拟摇杆直触拖拽", "镜头缩放与符文辉光调参"],
+    starterPromptRecipes: [
+      "新增第 2 间双层升降机关密室与激光折射棱镜，并加入通关步数星级评价",
+      "给推动符文石箱加上石屑扬尘粒子、压板激光连线与清脆水晶共振音效",
+      "加入撤销上一步（Z 键）按钮与 3D 视角旋转微调，让解谜观察更顺手",
+    ],
+  },
 ] as const;
 
 export function findStudioTemplate(skeletonId?: string): StudioTemplateCatalogItem | undefined {
@@ -166,7 +200,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "phaser-2d",
     displayName: "Phaser 2D",
-    tagline: "内置 4 款可玩 2D 模板（航海/割草/横版跑酷/9:16 试玩），免 Key 试玩调参",
+    tagline: "内置 5 款可玩 2D 模板（航海/割草/横版跑酷/9:16 试玩/沙盒庭院），免 Key 试玩调参",
     defaultSkeletonId: "sunlit-cove",
     defaultProjectName: "Sunlit Cove",
     blankSkeletonId: "blank",
@@ -190,7 +224,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "godot-4",
     displayName: "Godot 4",
-    tagline: "内置 Lantern Hopper 示例（需本机 Godot 4.3+ 与 17 MB Web 模板）",
+    tagline: "内置 2 款 Godot 4 模板（灯笼跳跃 2D / 符文密室 3D，需本机 Godot 4.3+ 与 17 MB Web 模板）",
     defaultSkeletonId: "lantern-hopper",
     defaultProjectName: "Lantern Hopper",
     blankSkeletonId: "blank",
@@ -205,7 +239,7 @@ export function inferEngineIdForSkeleton(skeletonId?: string): "phaser-2d" | "th
   const matched = findStudioTemplate(skeletonId);
   if (matched) return matched.engineId;
   if (skeletonId === "skyward-drift" || skeletonId === "voxel-arena") return "three-3d";
-  if (skeletonId === "lantern-hopper") return "godot-4";
+  if (skeletonId === "lantern-hopper" || skeletonId === "puzzle-room-3d") return "godot-4";
   return "phaser-2d";
 }
 

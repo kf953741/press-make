@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Cozy Garden",
+  "engineId": "phaser-2d",
+  "coreFantasy": "Paint cozy stone walls, curving cobblestone paths, warm cottages, and swaying wildflowers across a sunlit meadow glade with zero stress.",
+  "coreLoop": "Click or drag across the meadow -> choose Wall, Path, Cottage, or Flower brush -> watch stone archways and wildflower clusters sprout organically -> tune brush radius, wind sway, and golden-hour warmth live",
+  "keyChoices": [
+    "Brush selection: curved Stone Walls (with automatic archways over paths), Cobblestone Paths, Cozy Cottages, or Wildflower Clusters",
+    "Atmosphere tuning: real-time Brush Radius, Flower Density, Wind Strength, and Golden-Hour Sun Warmth sliders"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-effortless-painting",
+      "statement": "Preserve immediate single-click and drag placement on both mouse and touch canvases without intrusive popups or blocking modals.",
+      "lockedAtRevision": 1,
+      "category": "feel"
+    },
+    {
+      "id": "lock-pastoral-palette",
+      "statement": "Maintain warm sunlit moss greens, hand-laid stone creams, terracotta roofs, and golden-hour light contrast for relaxing readability.",
+      "lockedAtRevision": 1,
+      "category": "visual"
+    },
+    {
+      "id": "lock-clean-restart",
+      "statement": "Restarting via #btn-restart or R must clear all placed structures and flowers cleanly back to the deterministic seeded meadow baseline.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#2D4A36", "#5B8A5E", "#E8B86D", "#D97757", "#EFE7D6"],
+    "camera": "Full-glade overhead diorama view with gentle golden-hour lighting and live translucent brush ring",
+    "readabilityHierarchy": [
+      "Hand-laid curved stone walls & cozy terracotta cottages",
+      "Warm cobblestone footpaths & wooden archways",
+      "Swaying pastel wildflowers & drifting butterflies",
+      "Textured mossy meadow glade & dappled sunlight"
+    ],
+    "uiSafeZones": "Keep center 75% meadow unobstructed for freeform painting; compact counters at top corners and slim brush dock along bottom edge.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Warm pastoral harp plucks, soft cobblestone taps, and cozy cottage chimes",
+    "eventCues": [
+      "game_start",
+      "placed_structure",
+      "tool_changed",
+      "game_restart"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

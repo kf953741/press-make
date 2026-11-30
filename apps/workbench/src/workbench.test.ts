@@ -8,9 +8,13 @@ import {
 } from "@pressmake/protocol";
 import {
   PreviewBridgeClient,
+  classifyStageProfilerHealth,
   clientPointToNormalizedStageCoords,
+  computeStageProfilerSample,
+  parseStageProjectionSnapshot,
   shouldSubmitComposerKeydown,
 } from "./bridge-client.js";
+import { STAGE_VIEWPORT_PRESETS, isStageViewportPreset } from "./preview-stage.js";
 import {
   CodeEditorController,
   detectCodeLanguage,
@@ -1425,9 +1429,12 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "neon-survivor",
       "pixel-dash",
       "gate-rush",
+      "cozy-garden",
     ]);
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
     expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena"]);
+    const godotTemplates = resolveTemplatesForEngine([], "godot-4");
+    expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d"]);
 
     expect(isPortraitSkeleton([], "gate-rush")).toBe(true);
     expect(isPortraitSkeleton([], "neon-survivor")).toBe(false);
@@ -1601,5 +1608,161 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(validatePlayableCtaUrlInput("javascript:alert(1)").ok).toBe(false);
     expect(validatePlayableCtaUrlInput("https:example.com").ok).toBe(false);
     expect(validatePlayableCtaUrlInput("not-a-url").ok).toBe(false);
+  });
+
+  it("parses StageProjectionSnapshot with and without optional perf telemetry under strict positive bounds", () => {
+    const baseRaw = {
+      type: "pm:bridge:projection",
+      protocolVersion: 1,
+      sceneId: "cove-main",
+      seed: 42,
+      phase: "playing",
+      tick: 120,
+      score: 300,
+      ringsPassed: 2,
+      totalRings: 5,
+      hull: 3,
+      maxHull: 3,
+      boostCharge: 0.75,
+      selectedObjectId: null,
+      viewport: { cssWidth: 960, cssHeight: 540, dpr: 2 },
+      objects: [],
+    };
+
+    // Backwards-compatible when `perf` is omitted
+    const withoutPerf = parseStageProjectionSnapshot(baseRaw);
+    expect(withoutPerf).not.toBeNull();
+    expect(withoutPerf?.perf).toBeUndefined();
+    expect("perf" in (withoutPerf ?? {})).toBe(false);
+
+    // Full valid `perf` payload
+    const withPerf = parseStageProjectionSnapshot({
+      ...baseRaw,
+      perf: { fps: 59.8, frameTimeMs: 16.7, heapUsedMb: 44.2 },
+    });
+    expect(withPerf?.perf).toEqual({ fps: 59.8, frameTimeMs: 16.7, heapUsedMb: 44.2 });
+
+    // Mixed valid and invalid fields: invalid/non-positive/out-of-bounds fields dropped cleanly
+    const mixedPerf = parseStageProjectionSnapshot({
+      ...baseRaw,
+      perf: { fps: 55, frameTimeMs: -1, heapUsedMb: Number.POSITIVE_INFINITY },
+    });
+    expect(mixedPerf?.perf).toEqual({ fps: 55 });
+
+    // All invalid or non-object `perf`: snapshot still parses cleanly without `perf`
+    expect(
+      parseStageProjectionSnapshot({
+        ...baseRaw,
+        perf: { fps: 0, frameTimeMs: Number.NaN, heapUsedMb: 999_999 },
+      })?.perf,
+    ).toBeUndefined();
+    expect(
+      parseStageProjectionSnapshot({ ...baseRaw, perf: [60, 16.7] })?.perf,
+    ).toBeUndefined();
+    expect(
+      parseStageProjectionSnapshot({ ...baseRaw, perf: null })?.perf,
+    ).toBeUndefined();
+  });
+
+  it("computes rolling stage profiler samples preferring game-reported perf and falling back to tick-rate estimation", () => {
+    const makeSnap = (
+      tick: number,
+      overrides: Partial<StageProjectionSnapshot> = {},
+    ): StageProjectionSnapshot => ({
+      sceneId: "cove-main",
+      seed: 42,
+      phase: "playing",
+      tick,
+      score: 0,
+      ringsPassed: 0,
+      totalRings: 5,
+      hull: 3,
+      maxHull: 3,
+      boostCharge: 1,
+      selectedObjectId: null,
+      viewport: { cssWidth: 960, cssHeight: 540, dpr: 2 },
+      objects: [],
+      ...overrides,
+    });
+
+    // Game-reported perf wins immediately (even on first sample)
+    const reported = computeStageProfilerSample(
+      null,
+      makeSnap(10, { perf: { fps: 60, frameTimeMs: 16.7, heapUsedMb: 38.4 } }),
+      1000,
+    );
+    expect(reported).toMatchObject({
+      fps: 60,
+      frameTimeMs: 16.7,
+      heapUsedMb: 38.4,
+      source: "perf",
+      health: "good",
+    });
+
+    // Derives missing frameTimeMs or fps when only one is provided
+    expect(
+      computeStageProfilerSample(null, makeSnap(11, { perf: { fps: 40 } }), 1100),
+    ).toMatchObject({ fps: 40, frameTimeMs: 25, heapUsedMb: null, source: "perf", health: "warn" });
+    expect(
+      computeStageProfilerSample(null, makeSnap(12, { perf: { frameTimeMs: 40 } }), 1200),
+    ).toMatchObject({ fps: 25, frameTimeMs: 40, heapUsedMb: null, source: "perf", health: "bad" });
+
+    // Estimation fallback when game omits `perf`
+    const s0 = computeStageProfilerSample(null, makeSnap(0), 2000);
+    expect(s0).toMatchObject({ fps: null, frameTimeMs: null, heapUsedMb: null, source: "none", health: "unknown" });
+
+    // 6 ticks over 100ms -> 60 FPS, 16.7ms
+    const s1 = computeStageProfilerSample(s0, makeSnap(6), 2100);
+    expect(s1).toMatchObject({ fps: 60, frameTimeMs: 16.7, source: "estimated", health: "good" });
+
+    // Slowdown to 2 ticks over 100ms (20 FPS) blends smoothly via rolling EMA
+    const s2 = computeStageProfilerSample(s1, makeSnap(8), 2200);
+    expect(s2.source).toBe("estimated");
+    expect(s2.fps).toBe(46);
+    expect(s2.frameTimeMs).toBeCloseTo(21.7, 1);
+    expect(s2.health).toBe("warn");
+
+    // Preserves heapUsedMb when perf only reports memory, while still estimating FPS from ticks
+    const s3 = computeStageProfilerSample(s2, makeSnap(14, { perf: { heapUsedMb: 51.2 } }), 2300);
+    expect(s3.source).toBe("estimated");
+    expect(s3.heapUsedMb).toBe(51.2);
+    expect(s3.fps).toBe(50.9);
+    expect(s3.health).toBe("good");
+
+    // Brief zero-tick interval holds previous sample; long stall or restart resets cleanly
+    const held = computeStageProfilerSample(s1, makeSnap(6), 2500);
+    expect(held.fps).toBe(60);
+    const stalled = computeStageProfilerSample(s1, makeSnap(6), 4000);
+    expect(stalled).toMatchObject({ fps: null, frameTimeMs: null, source: "none", health: "unknown" });
+    const heldAgain = computeStageProfilerSample(held, makeSnap(6), 3300);
+    expect(heldAgain.timestampMs).toBe(2100);
+    expect(computeStageProfilerSample(heldAgain, makeSnap(6), 3650)).toMatchObject({
+      timestampMs: 2100, fps: null, source: "none",
+    });
+    const sameReportedTick = makeSnap(10, { perf: { fps: 60, frameTimeMs: 16.7, heapUsedMb: 38.4 } });
+    const heldReport = computeStageProfilerSample(reported, sameReportedTick, 1800);
+    expect(computeStageProfilerSample(heldReport, sameReportedTick, 2600)).toMatchObject({
+      timestampMs: 1000, fps: null, frameTimeMs: null, heapUsedMb: null,
+    });
+    const restarted = computeStageProfilerSample(s1, makeSnap(0), 2200);
+    expect(restarted).toMatchObject({ fps: null, frameTimeMs: null, source: "none", health: "unknown" });
+    const newScene = computeStageProfilerSample(s1, makeSnap(10, { sceneId: "cove-night" }), 2200);
+    expect(newScene).toMatchObject({ fps: null, frameTimeMs: null, source: "none", health: "unknown" });
+
+    // Health thresholds & viewport presets
+    expect(classifyStageProfilerHealth(50)).toBe("good");
+    expect(classifyStageProfilerHealth(49.9)).toBe("warn");
+    expect(classifyStageProfilerHealth(30)).toBe("warn");
+    expect(classifyStageProfilerHealth(29.9)).toBe("bad");
+    expect(classifyStageProfilerHealth(null)).toBe("unknown");
+
+    expect(STAGE_VIEWPORT_PRESETS.map((p) => p.id)).toEqual([
+      "desktop-16x9",
+      "mobile-9x16",
+      "mobile-landscape",
+      "square-1x1",
+    ]);
+    expect(isStageViewportPreset("mobile-landscape")).toBe(true);
+    expect(isStageViewportPreset("invalid")).toBe(false);
   });
 });

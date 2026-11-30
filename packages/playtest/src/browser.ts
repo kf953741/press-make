@@ -140,3 +140,13 @@ export async function resolveChromiumBinary(
     "No local Chromium executable found. Install Playwright Chromium (`npx playwright install chromium`) or set PRESSMAKE_CHROMIUM_PATH.",
   );
 }
+
+
+export function chromiumRenderingArgs(requiresWebGL: boolean): string[] {
+  if (requiresWebGL) {
+    return process.env.CI === "true" || process.platform === "win32" ? ["--enable-unsafe-swiftshader"] : [];
+  }
+  return process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1"
+    ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
+    : [];
+}

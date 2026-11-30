@@ -991,9 +991,11 @@ export class DesktopAiRuntime {
           ...(claudeCfg.modelId ? { modelId: claudeCfg.modelId } : {}),
           ...(claudeCfg.effort ? { effort: claudeCfg.effort } : {}),
           permissionMode: claudeCfg.permissionMode,
+          engineId: params.project.engineId,
+          hostToolCallbacks,
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
-        result = await session.run(effectiveRequest, safeOnEvent);
+        result = await session.run(effectiveRequest, safeOnEvent, hostToolCallbacks);
       } else {
         const cachedMeta = this.findCachedByokModelMetadata(
           byokEffective!.presetId,

@@ -481,7 +481,9 @@ export async function runCliCommand(argv: readonly string[]): Promise<{
         } finally {
           await staging.cleanup();
         }
-        const profile = ctx.engine.playtestProfile(ctx.project);
+        const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+        if (!policy) throw new Error("Project has no trusted playtest policy");
+        const profile = policy.profile;
         const evDir = path.join(ctx.store.evidenceDir, `cli-${Date.now()}`);
         const evidence = await ctx.playtest.run({
           artifact: sealed,

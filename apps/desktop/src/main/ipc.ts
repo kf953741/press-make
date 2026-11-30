@@ -41,7 +41,9 @@ import {
   STUDIO_ENGINE_CATALOG,
   SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
+  StartDraftPreviewRequestSchema,
   StartLanPreviewRequestSchema,
+  StopDraftPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
   SubmitManualFileEditRequestSchema,
   SubmitPlanTurnRequestSchema,
@@ -52,6 +54,7 @@ import {
   UpdateLockedRulesRequestSchema,
   defaultSkeletonForEngine,
   inferEngineIdForSkeleton,
+  type BuildDraftPreviewResult,
   type PreviewSessionInfo,
   type CompactChatSessionResult,
   type SecretStore,
@@ -98,6 +101,8 @@ import {
 import type { DesktopGodotService } from "./godot-service.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
+
+const StartDesktopDraftPreviewRequestSchema = StartDraftPreviewRequestSchema.omit({ frameAncestorsOrigin: true });
 
 const OptionalFileNameSchema = z.string().trim().min(1).max(120).optional();
 const TestByokRequestSchema = z
@@ -291,6 +296,7 @@ export function registerDesktopIpc(params: {
       ),
   );
   let activePreviewOrigin: string | null = null;
+  let activePreviewIsDraft = false;
   const inFlightMutatingTurns = new Set<symbol>();
   const trackMutatingTurn = <T>(run: () => Promise<T>): Promise<T> => {
     const id = Symbol("turn");
@@ -302,9 +308,14 @@ export function registerDesktopIpc(params: {
       });
   };
   let activeProject: StudioProjectSnapshot | null = null;
+  let closingProjectSessionId: string | undefined;
   let projectRequestSequence = 0;
   let lifecycleGeneration = 0;
   let previewStopGeneration = 0;
+  let draftStopGeneration = 0;
+  let draftStartsInFlight = 0;
+  let previewRequestSequence = 0;
+  let latestPreviewPublished = 0;
   let godotConfigGeneration = 0;
   let godotStatusGeneration = 0;
 
@@ -364,8 +375,9 @@ export function registerDesktopIpc(params: {
   const getCanonicalManagedRoot = async (): Promise<string> =>
     normalizePathKey(await getCanonicalManagedRootFs());
 
-  const setPreviewOrigin = (origin: string | null) => {
+  const setPreviewOrigin = (origin: string | null, isDraft = false) => {
     activePreviewOrigin = origin;
+    activePreviewIsDraft = isDraft;
     params.onPreviewOriginChanged?.(origin);
   };
 
@@ -393,6 +405,7 @@ export function registerDesktopIpc(params: {
 
   const switchProject = async (load: () => Promise<StudioProjectSnapshot>) => {
     const prevOrigin = activePreviewOrigin;
+    const prevWasDraft = activePreviewIsDraft;
     const previous = activeProject;
     activeProject = null;
     authorizedExportPaths.clear();
@@ -422,7 +435,10 @@ export function registerDesktopIpc(params: {
       const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
       if (stillOpen) {
         activeProject = stillOpen;
-        setPreviewOrigin(stillOpen.preview?.origin ?? prevOrigin);
+        setPreviewOrigin(
+          stillOpen.preview?.origin ?? (stillOpen.projectSessionId === previous?.projectSessionId ? prevOrigin : null),
+          !stillOpen.preview && prevWasDraft && stillOpen.projectSessionId === previous?.projectSessionId,
+        );
       } else {
         activeProject = null;
         clearPreview();
@@ -436,6 +452,7 @@ export function registerDesktopIpc(params: {
       throw new Error(`Project handle mismatch: "${req.projectId}" is not the active project`);
     }
     const sessionId = activeProject.projectSessionId;
+    if (closingProjectSessionId === sessionId) throw new Error("The active project is closing");
     if (!req.projectSessionId) {
       throw new Error(`Missing required projectSessionId for "${req.projectId}"`);
     }
@@ -556,17 +573,25 @@ export function registerDesktopIpc(params: {
     runLifecycleSerialized(async () => {
       const closingDir = activeProject?.workspaceDir;
       const closingProjectId = activeProject?.project.projectId;
-      if (closingDir && params.godotService) {
-        const editorDir = await canonicalizeRealFs(closingDir).catch(() => closingDir);
-        await params.godotService.stopEditorsForProject(editorDir);
-      }
-      if (closingProjectId && closingDir && params.aiRuntime) {
-        await params.aiRuntime.invalidateCodexProject(closingProjectId, closingDir).catch(() => {});
-      }
-      activeProject = null;
-      authorizedExportPaths.clear();
+      closingProjectSessionId = activeProject?.projectSessionId;
+      const draftWasActive = activePreviewIsDraft || draftStartsInFlight > 0;
       clearPreview();
-      return params.worker.call("closeProject");
+      const previewStopped = draftWasActive ? params.worker.call("stopPreview").catch(() => {}) : undefined;
+      try {
+        if (closingDir && params.godotService) {
+          const editorDir = await canonicalizeRealFs(closingDir).catch(() => closingDir);
+          await params.godotService.stopEditorsForProject(editorDir);
+        }
+        if (closingProjectId && closingDir && params.aiRuntime) {
+          await params.aiRuntime.invalidateCodexProject(closingProjectId, closingDir).catch(() => {});
+        }
+        activeProject = null;
+        authorizedExportPaths.clear();
+        await previewStopped;
+        return await params.worker.call("closeProject");
+      } finally {
+        closingProjectSessionId = undefined;
+      }
     }),
   );
 
@@ -580,14 +605,17 @@ export function registerDesktopIpc(params: {
     const req = StartDesktopPreviewRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     const stopGeneration = previewStopGeneration;
+    const requestSequence = ++previewRequestSequence;
     const info = await params.worker.call<PreviewSessionInfo>("startPreview", {
       ...req,
       projectSessionId,
       frameAncestorsOrigin: WORKBENCH_ORIGIN,
     });
-    if (stopGeneration !== previewStopGeneration || info.projectSessionId !== activeProject?.projectSessionId) {
+    if (stopGeneration !== previewStopGeneration || info.projectSessionId !== activeProject?.projectSessionId ||
+        requestSequence < latestPreviewPublished) {
       throw new Error("Preview session was superseded");
     }
+    latestPreviewPublished = requestSequence;
     setPreviewOrigin(info.origin);
     return info;
   });
@@ -595,6 +623,43 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.stopPreview, async () => {
     clearPreview();
     return params.worker.call("stopPreview");
+  });
+
+  handle(IPC_CHANNELS.startDraftPreview, async (_ev, rawReq) => {
+    const req = StartDesktopDraftPreviewRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const stopGeneration = previewStopGeneration;
+    const draftGeneration = draftStopGeneration;
+    const requestSequence = ++previewRequestSequence;
+    ++draftStartsInFlight;
+    const info = await params.worker.call<BuildDraftPreviewResult>("startDraftPreview", {
+      ...req,
+      projectSessionId,
+      frameAncestorsOrigin: WORKBENCH_ORIGIN,
+    }).finally(() => { --draftStartsInFlight; });
+    if (stopGeneration !== previewStopGeneration || draftGeneration !== draftStopGeneration ||
+        activeProject?.projectSessionId !== projectSessionId || requestSequence < latestPreviewPublished) {
+      throw new Error("Draft preview session was superseded");
+    }
+    if (info.superseded) return info;
+    const parsed = new URL(info.baseUrl);
+    if (info.isDraft !== true || info.projectId !== req.projectId || info.projectSessionId !== projectSessionId ||
+        info.frameAncestorsOrigin !== WORKBENCH_ORIGIN ||
+        parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" || !parsed.port ||
+        info.baseUrl !== parsed.origin || info.origin !== parsed.origin) {
+      throw new Error("Rejected draft preview origin or project session");
+    }
+    latestPreviewPublished = requestSequence;
+    setPreviewOrigin(info.origin, true);
+    return info;
+  });
+
+  handle(IPC_CHANNELS.stopDraftPreview, (_ev, rawReq) => {
+    const req = StopDraftPreviewRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    ++draftStopGeneration;
+    if (activePreviewIsDraft) setPreviewOrigin(null);
+    return params.worker.call("stopDraftPreview", { ...req, projectSessionId });
   });
 
   handle(IPC_CHANNELS.startLanPreview, (_ev, rawReq) => {

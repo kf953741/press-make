@@ -61,7 +61,12 @@ export interface GodotEnvironmentStatus extends EngineEnvironmentStatus {
   selfContained: boolean;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "lantern-hopper"]);
+const ALLOWED_SKELETONS = new Set(["blank", "lantern-hopper", "puzzle-room-3d"]);
+const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
+  blank: "main",
+  "lantern-hopper": "lantern-main",
+  "puzzle-room-3d": "puzzle-room-main",
+};
 const REQUIRED_FILES = [
   "project.godot",
   "src/config.json",
@@ -368,8 +373,9 @@ export class Godot4EngineAdapter implements EngineAdapter {
         "restart_resets_state_cleanly",
         "no_horizontal_overflow",
       ],
+      ...(project.skeletonId === "puzzle-room-3d" ? { gameplayMode: "sandbox-pointer" as const } : {}),
       defaultSeed: 42,
-      defaultSceneId: project.skeletonId === "blank" ? "main" : "lantern-main",
+      defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "lantern-main",
     };
   }
 

@@ -457,11 +457,8 @@ function startWorkbench(): void {
       closeNewProjectModal: () => projects.closeNewProjectModal(),
       refreshManagedProjects: () => projects.refreshManagedProjects(),
       getManagedProjects: () => projectState.managedProjects,
-      setMobileAspect: (enabled: boolean) => {
-        stageState.mobileAspect = enabled;
-        dom.stageFrameBox.classList.toggle("mobile-aspect", enabled);
-        dom.btnAspectToggle.classList.toggle("active", enabled);
-      },
+      setMobileAspect: (enabled: boolean) =>
+        preview.applyStageViewportPreset(enabled ? "mobile-9x16" : "desktop-16x9"),
       setPickMode: (active: boolean) => preview.setPickMode(active),
       clearSelection: () => preview.clearSelectionUi(),
       mountPreview: async (preview: PreviewSessionInfo, enableBridge = true) => {
@@ -520,6 +517,7 @@ function startWorkbench(): void {
     revisions.initializeEditor();
     assets.initializeViewers();
       wireEvents();
+      projects.updateWelcomeTemplateCount();
       exposeTestHook();
 
       const savedTheme: WorkbenchTheme = (() => {
@@ -545,6 +543,7 @@ function startWorkbench(): void {
 
       await settings.refreshAiConfiguration();
       projectState.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
+      projects.updateWelcomeTemplateCount();
       await projects.refreshManagedProjects();
       const existing = await projects.refreshSnapshot();
       if (existing) {

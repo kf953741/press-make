@@ -18,6 +18,60 @@ export type RenderMode = z.infer<typeof RenderModeSchema>;
 export const ViewportIdSchema = z.enum(["desktop", "mobile"]);
 export type ViewportId = z.infer<typeof ViewportIdSchema>;
 
+export const GameplayModeSchema = z.enum([
+  "action",
+  "sandbox-pointer",
+  "generic-interactive",
+]);
+export type GameplayMode = z.infer<typeof GameplayModeSchema>;
+
+export const SimulationSeedsSchema = z.array(z.number().int().refine(Number.isSafeInteger, "Seed must be a safe integer"))
+  .min(1)
+  .max(10)
+  .refine(seeds => new Set(seeds).size === seeds.length, "Simulation seeds must be unique");
+
+export const SimulationScenarioSchema = z.object({
+  seeds: SimulationSeedsSchema.optional(),
+  sceneId: z.string().trim().min(1).max(128).optional(),
+  durationMsPerSeed: z.number().int().min(200).max(15_000).optional(),
+}).strict();
+export type SimulationScenario = z.infer<typeof SimulationScenarioSchema>;
+
+export interface SeedSimulationResult {
+  seed: number;
+  sceneId: string;
+  bootOk: boolean;
+  startOk: boolean;
+  hookDetected: boolean;
+  scenarioErrors: string[];
+  inputDiverged: boolean;
+  divergenceReason?: string;
+  finalTick: number;
+  finalPhase: string;
+  idleFinalTick: number;
+  idleFinalPhase: string;
+  numericMetrics: Record<string, number>;
+  score: number | null;
+  pageErrors: string[];
+  consoleErrors: string[];
+  durationMs: number;
+}
+
+export interface MultiSeedSimulationReport {
+  ok: boolean;
+  seedsRun: number;
+  bootPassRate: number;
+  startPassRate: number;
+  inputDivergenceRate: number;
+  meanScore: number | null;
+  minScore: number | null;
+  maxScore: number | null;
+  meanTicks: number;
+  perSeed: SeedSimulationResult[];
+  summary: string;
+  durationMs: number;
+}
+
 export const RuntimeEnvironmentInfoSchema = z.object({
   browserName: z.string().min(1),
   browserVersion: z.string().min(1),
@@ -81,6 +135,7 @@ export const PlaytestEvidenceSchema = z
     testSuiteVersion: z.string().min(1),
     seed: z.number().int().refine(Number.isSafeInteger),
     startSceneId: z.string().min(1),
+    gameplayMode: GameplayModeSchema.optional(),
     hookDetected: z.boolean(),
     smokePromotionAuthorized: z.boolean().default(false),
     verificationLevel: VerificationLevelSchema,
@@ -190,6 +245,7 @@ export function evaluatePromotionGate(
     testSuiteVersion: string;
     seed: number;
     startSceneId: string;
+    gameplayMode?: GameplayMode;
   },
 ): PromotionGateDecision {
   const reasons: string[] = [];
@@ -226,6 +282,23 @@ export function evaluatePromotionGate(
   if (ev.startSceneId !== expected.startSceneId) {
     reasons.push(
       `Start scene mismatch: evidence=${ev.startSceneId}, expected=${expected.startSceneId}`,
+    );
+  }
+  if (
+    profile.gameplayMode !== undefined &&
+    expected.gameplayMode !== undefined &&
+    profile.gameplayMode !== expected.gameplayMode
+  ) {
+    reasons.push(
+      `Expected gameplayMode (${expected.gameplayMode}) conflicts with PlaytestProfile (${profile.gameplayMode})`,
+    );
+  }
+  const expectedGameplayMode = profile.gameplayMode ?? expected.gameplayMode;
+  if (ev.gameplayMode === undefined) {
+    if (expectedGameplayMode !== undefined) reasons.push("Evidence does not identify the gameplay mode executed");
+  } else if (ev.gameplayMode !== (expectedGameplayMode ?? "action")) {
+    reasons.push(
+      `Gameplay mode mismatch: evidence=${ev.gameplayMode}, expected=${expectedGameplayMode ?? "action"}`,
     );
   }
 

@@ -431,7 +431,7 @@ export async function ensureParentDirsNoSymlink(
 
 export interface RestrictedWorkspaceOps {
   readBytes(relPath: string, options?: { maxFileBytes: number; signal?: AbortSignal }): Promise<Buffer>;
-  writeBytes(relPath: string, bytes: Uint8Array, options?: { maxFileBytes: number }): Promise<{ bytes: number }>;
+  writeBytes(relPath: string, bytes: Uint8Array, options?: { maxFileBytes: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
   statFile(relPath: string): Promise<{ bytes: number; identity: string }>;
   readText(relPath: string): Promise<string>;
   writeText(relPath: string, content: string): Promise<{ bytes: number }>;
@@ -481,6 +481,7 @@ export function createRestrictedWorkspaceOps(
 
   async function writeBytesUnlocked(
     relPath: string, bytes: Uint8Array, maxBytes = defaultMaxBytes,
+    signal?: AbortSignal,
   ): Promise<{ bytes: number }> {
     if (bytes.byteLength > maxBytes) {
       throw new SandboxViolationError(`Write exceeds size limit (${maxBytes} bytes): ${relPath}`);
@@ -488,6 +489,7 @@ export function createRestrictedWorkspaceOps(
     const { segments } = assertCleanNormalizedPath(relPath);
     const abs = await resolveWorkspacePath(workspaceRoot, relPath, { allowMissingLeaf: true });
     const canonicalRoot = await realpath(workspaceRoot);
+    signal?.throwIfAborted();
     const parentDir = await ensureParentDirsNoSymlink(canonicalRoot, segments);
 
     // Ensure target itself is not a symlink or directory before atomic replacement
@@ -504,12 +506,13 @@ export function createRestrictedWorkspaceOps(
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
 
+    signal?.throwIfAborted();
     const tmpPath = path.join(parentDir, `.pm-tmp-${randomUUID()}`);
     const flags =
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW;
     const fh = await open(tmpPath, flags, 0o644);
     try {
-      await fh.writeFile(bytes);
+      await fh.writeFile(bytes, { signal });
       await fh.sync();
     } catch (err) {
       await fh.close().catch(() => {});
@@ -525,7 +528,7 @@ export function createRestrictedWorkspaceOps(
       if (isOutsideRoot(relParent)) {
         throw new SandboxViolationError(`Parent directory escaped workspace root: ${relPath}`);
       }
-      await renameWithWindowsRetry(tmpPath, abs);
+      await renameWithWindowsRetry(tmpPath, abs, signal);
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       throw err;
@@ -547,7 +550,7 @@ export function createRestrictedWorkspaceOps(
 
     async writeBytes(relPath, bytes, opts) {
       const key = await lockKeyFor(relPath);
-      return withFileLock(key, () => writeBytesUnlocked(relPath, bytes, opts?.maxFileBytes));
+      return withFileLock(key, () => writeBytesUnlocked(relPath, bytes, opts?.maxFileBytes, opts?.signal));
     },
 
     async statFile(relPath) {

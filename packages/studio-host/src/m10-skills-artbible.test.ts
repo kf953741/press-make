@@ -52,6 +52,7 @@ function makePassingPlaytest(): PlaytestExecutor {
         testSuiteVersion: "1.0.0",
         seed: params.seed,
         startSceneId: params.startSceneId,
+        gameplayMode: params.profile.gameplayMode ?? "action",
         hookDetected: true,
         smokePromotionAuthorized: false,
         verificationLevel: "gameplay_verified",
@@ -462,6 +463,27 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       build.mockRestore();
       run.mockRestore();
     }
+  });
+
+  it("reruns action playtest before promoting metadata when historical evidence omits its mode", async () => {
+    const playtest = makePassingPlaytest();
+    const { host, snap } = await createTestProject({ playtest });
+    const before = snap.revisions[0]!;
+    const db = new DatabaseSync(path.join(snap.workspaceDir, ".pressmake", "ledger.sqlite"));
+    try {
+      db.prepare("UPDATE playtest_evidence SET evidence_json = json_remove(evidence_json, '$.gameplayMode') WHERE evidence_id = ?")
+        .run(before.evidenceId);
+    } finally {
+      db.close();
+    }
+    const run = vi.spyOn(playtest, "run");
+    const result = await host.updateArtDirection({ ...expectedBaseline(snap), artDirection: art("stippled paper") });
+    expect(result.committed).toBe(true);
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      profile: expect.objectContaining({ gameplayMode: "action" }),
+    }));
+    expect(result.evidence?.gameplayMode).toBe("action");
+    expect(result.revision?.evidenceId).not.toBe(before.evidenceId);
   });
 
   it("rechecks workspace integrity at Art Style Bible promotion and preserves late external edits", async () => {

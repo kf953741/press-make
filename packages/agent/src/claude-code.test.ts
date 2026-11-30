@@ -1,22 +1,34 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   ExternalCliSnapshotSchema,
   RuntimeEventSchema,
+  type ExecutionPlanProposal,
   type RuntimeEvent,
   type TurnCommand,
+  type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import {
   CLAUDE_CODE_CURATED_MODELS,
   ClaudeCodeCodingSession,
+  ClaudeHostMcpBridge,
   buildClaudeCodeChildEnv,
   encodePngRgba,
   extractClaudePlanAndQuestionnaire,
   probeClaudeCodeStatus,
   type ClaudeExecFileFn,
+  type UnifiedHostToolCallbacks,
 } from "./index.js";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 function makeCmd(commandId: string, prompt: string, expectedRevision = 1): TurnCommand {
   const base = {
@@ -446,4 +458,733 @@ setInterval(() => {}, 1000);
     expect(res.cancelled).toBe(true);
     expect(res.settled).toBe(false);
   });
+
+  it("ClaudeHostMcpBridge enforces auth/method/Host/size security, serves MCP tools/list & tools/call, filters Plan Mode, and cleans up", async () => {
+    await mkdir(path.join(workspaceDir, "src"), { recursive: true });
+    const initialConfig = {
+      schemaVersion: 1,
+      specs: [
+        { key: "gravity", label: "Gravity", type: "number", min: 100, max: 2000, step: 50 },
+      ],
+      values: { gravity: 900 },
+    };
+    await writeFile(
+      path.join(workspaceDir, "src", "config.json"),
+      JSON.stringify(initialConfig, null, 2),
+      "utf8",
+    );
+
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const pngDataUrl = makeTinyPngDataUrl();
+    const playtestMock = vi.fn(async () => ({
+      ok: true,
+      promotable: true,
+      passedCount: 4,
+      totalCount: 4,
+      failedAssertions: [],
+      consoleErrors: [],
+      summary: "All 4 assertions passed",
+      screenshotDataUrls: [pngDataUrl],
+    }));
+    const callbacks: UnifiedHostToolCallbacks = {
+      playtestCandidate: playtestMock,
+    };
+
+    const execBridge = await ClaudeHostMcpBridge.start({
+      workspaceDir,
+      ops,
+      mode: "execute",
+      engineId: "phaser-2d",
+      callbacks,
+      tempDir: privateTmpDir,
+    });
+
+    const execConfigPath = execBridge.configPath;
+    try {
+      // Verify 0o600 temp config file structure & 256-bit Bearer token
+      const cfgStat = await stat(execConfigPath);
+      if (process.platform !== "win32") {
+        expect(cfgStat.mode & 0o777).toBe(0o600);
+      }
+      const cfgJson = JSON.parse(await readFile(execConfigPath, "utf8")) as {
+        mcpServers: {
+          pressmake: {
+            type: string;
+            url: string;
+            headers: { Authorization: string };
+          };
+        };
+      };
+      expect(cfgJson.mcpServers.pressmake.type).toBe("http");
+      expect(cfgJson.mcpServers.pressmake.url).toBe(execBridge.url);
+      expect(cfgJson.mcpServers.pressmake.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+      expect(cfgJson.mcpServers.pressmake.headers.Authorization).toBe(`Bearer ${execBridge.authToken}`);
+      expect(execBridge.authToken).toMatch(/^[0-9a-f]{64}$/);
+
+      const authHeader = { Authorization: `Bearer ${execBridge.authToken}` };
+      const rpc = async (body: unknown, headers: Record<string, string> = authHeader) =>
+        fetch(execBridge.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: JSON.stringify(body),
+        });
+
+      const endpointOrigin = new URL(execBridge.url).origin;
+      const ping = { jsonrpc: "2.0", id: "headers", method: "ping" };
+      expect((await rpc(ping, { ...authHeader, Origin: endpointOrigin, "MCP-Protocol-Version": "2025-03-26" })).status).toBe(200);
+      expect((await rpc(ping, { ...authHeader, Origin: endpointOrigin + "/path" })).status).toBe(403);
+      expect((await rpc(ping, { ...authHeader, Origin: endpointOrigin.replace("127.0.0.1", "localhost") })).status).toBe(403);
+      expect((await rpc(ping, { ...authHeader, "MCP-Protocol-Version": "unsupported" })).status).toBe(400);
+      const unknown = await rpc({
+        jsonrpc: "2.0", id: "unknown", method: "tools/call",
+        params: { name: " pressmake_playtest_candidate " },
+      });
+      expect(await unknown.json()).toMatchObject({ result: { isError: true } });
+      expect(playtestMock).not.toHaveBeenCalled();
+
+      // 405 on non-POST
+      const getRes = await fetch(execBridge.url, { method: "GET", headers: authHeader });
+      expect(getRes.status).toBe(405);
+      expect(getRes.headers.get("allow")).toBe("POST");
+
+      // 401 without Bearer token & with wrong Bearer token
+      const noAuthRes = await rpc({ jsonrpc: "2.0", id: 1, method: "ping" }, {});
+      expect(noAuthRes.status).toBe(401);
+      const wrongAuthRes = await rpc(
+        { jsonrpc: "2.0", id: 1, method: "ping" },
+        { Authorization: "Bearer deadbeef" },
+      );
+      expect(wrongAuthRes.status).toBe(401);
+
+      // 403 on non-loopback Host header
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: execBridge.port,
+            path: "/mcp",
+            method: "POST",
+            headers: {
+              Host: "evil.example.com",
+              Authorization: `Bearer ${execBridge.authToken}`,
+              "Content-Type": "application/json",
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+      });
+      expect(badHostStatus).toBe(403);
+
+      // 413 when declared Content-Length exceeds 8 MiB
+      const tooLargeStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: execBridge.port,
+            path: "/mcp",
+            method: "POST",
+            headers: {
+              Host: `127.0.0.1:${execBridge.port}`,
+              Authorization: `Bearer ${execBridge.authToken}`,
+              "Content-Type": "application/json",
+              "Content-Length": String(9 * 1024 * 1024),
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", (err) => {
+          // Server may close socket immediately after sending 413
+          if ((err as NodeJS.ErrnoException).code === "EPIPE") return;
+          reject(err);
+        });
+        req.end();
+      });
+      expect(tooLargeStatus).toBe(413);
+
+      // initialize + notifications/initialized + ping
+      const initRes = await rpc({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", clientInfo: { name: "test", version: "1.0" } },
+      });
+      expect(initRes.status).toBe(200);
+      const initPayload = (await initRes.json()) as {
+        result: {
+          protocolVersion: string;
+          capabilities: { tools: Record<string, unknown> };
+          serverInfo: { name: string; version: string };
+        };
+      };
+      expect(initPayload.result.protocolVersion).toBe("2025-03-26");
+      expect(initPayload.result.capabilities).toEqual({ tools: {} });
+      expect(initPayload.result.serverInfo).toEqual({ name: "pressmake-host", version: "0.1.0" });
+
+      const notifRes = await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
+      expect([202, 204]).toContain(notifRes.status);
+
+      const pingRes = await rpc({ jsonrpc: "2.0", id: 2, method: "ping" });
+      expect(pingRes.status).toBe(200);
+      expect(await pingRes.json()).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+
+      // tools/list in execute mode exposes read + write + playtest tools, NOT plan tools
+      const listRes = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+      const listPayload = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+      const execToolNames = listPayload.result.tools.map((t) => t.name);
+      expect(execToolNames).toContain("pressmake_get_stage_context");
+      expect(execToolNames).toContain("pressmake_update_tuning_config");
+      expect(execToolNames).toContain("pressmake_playtest_candidate");
+      expect(execToolNames).not.toContain("pressmake_submit_plan");
+      expect(execToolNames).not.toContain("pressmake_ask_questionnaire");
+
+      // tools/call: pressmake_get_stage_context
+      const ctxRes = await rpc({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "pressmake_get_stage_context", arguments: {} },
+      });
+      const ctxPayload = (await ctxRes.json()) as {
+        result: { isError: boolean; content: Array<{ type: string; text?: string }> };
+      };
+      expect(ctxPayload.result.isError).toBe(false);
+      const parsedStage = JSON.parse(ctxPayload.result.content[0]!.text!) as {
+        config: { values: { gravity: number } };
+        engineId: string;
+        mode: string;
+      };
+      expect(parsedStage.config.values.gravity).toBe(900);
+      expect(parsedStage.engineId).toBe("phaser-2d");
+      expect(parsedStage.mode).toBe("execute");
+
+      // tools/call: pressmake_playtest_candidate returns BOTH text & MCP image content blocks
+      const ptRes = await rpc({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "pressmake_playtest_candidate", arguments: { seed: 42 } },
+      });
+      const ptPayload = (await ptRes.json()) as {
+        result: {
+          isError: boolean;
+          content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        };
+      };
+      expect(ptPayload.result.isError).toBe(false);
+      expect(ptPayload.result.content[0]?.type).toBe("text");
+      expect(ptPayload.result.content[0]?.text).toContain("All 4 assertions passed");
+      expect(ptPayload.result.content[1]?.type).toBe("image");
+      expect(ptPayload.result.content[1]?.mimeType).toBe("image/png");
+      expect((ptPayload.result.content[1]?.data ?? "").length).toBeGreaterThan(20);
+      expect(playtestMock).toHaveBeenCalledWith(expect.objectContaining({ candidateWorkspaceDir: workspaceDir, seed: 42 }));
+    } finally {
+      await execBridge.close();
+    }
+    await expect(stat(execConfigPath)).rejects.toThrow();
+
+    // Plan Mode bridge: strictly read-only + pressmake_submit_plan + pressmake_ask_questionnaire
+    let capturedPlan: ExecutionPlanProposal | undefined;
+    let capturedQuestion: TurnQuestionnaire | undefined;
+    const planBridge = await ClaudeHostMcpBridge.start({
+      workspaceDir,
+      ops,
+      mode: "plan",
+      engineId: "phaser-2d",
+      baseSourceRev: "rev-plan-777",
+      baseRevision: 5,
+      userPrompt: "Design level 2",
+      callbacks: {
+        playtestCandidate: playtestMock,
+        onPlanProposed: (p) => {
+          capturedPlan = p;
+        },
+        onQuestionnaire: (q) => {
+          capturedQuestion = q;
+        },
+      },
+      tempDir: privateTmpDir,
+    });
+    const planConfigPath = planBridge.configPath;
+    try {
+      const planRpc = (body: unknown) =>
+        fetch(planBridge.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${planBridge.authToken}`,
+          },
+          body: JSON.stringify(body),
+        });
+
+      const listRes = await planRpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const listPayload = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+      const planToolNames = listPayload.result.tools.map((t) => t.name);
+      expect(planToolNames).toContain("pressmake_get_stage_context");
+      expect(planToolNames).toContain("pressmake_submit_plan");
+      expect(planToolNames).toContain("pressmake_ask_questionnaire");
+      expect(planToolNames).not.toContain("pressmake_update_tuning_config");
+      expect(planToolNames).not.toContain("pressmake_playtest_candidate");
+      expect(planToolNames).not.toContain("pressmake_generate_audio");
+
+      // Attempting write tool in Plan Mode is blocked cleanly
+      const blockedRes = await planRpc({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "pressmake_update_tuning_config", arguments: { patch: { gravity: 1200 } } },
+      });
+      const blockedPayload = (await blockedRes.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(blockedPayload.result.isError).toBe(true);
+      expect(blockedPayload.result.content[0]?.text).toMatch(/blocked in Plan Mode/i);
+      const cfgAfterBlocked = JSON.parse(
+        await readFile(path.join(workspaceDir, "src", "config.json"), "utf8"),
+      ) as { values: { gravity: number } };
+      expect(cfgAfterBlocked.values.gravity).toBe(900);
+
+      // Submitting plan via MCP captures plan and invokes callback
+      const submitRes = await planRpc({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "pressmake_submit_plan",
+          arguments: {
+            title: "Level 2 Overhaul",
+            summary: "Add moving platforms and checkpoint lantern.",
+            steps: [
+              { id: "s1", title: "Add Platforms", detail: "Implement sine-wave platform movement in src/level2.ts." },
+            ],
+          },
+        },
+      });
+      const submitPayload = (await submitRes.json()) as { result: { isError: boolean } };
+      expect(submitPayload.result.isError).toBe(false);
+      expect(planBridge.plan?.title).toBe("Level 2 Overhaul");
+      expect(planBridge.plan?.baseSourceRev).toBe("rev-plan-777");
+      expect(planBridge.plan?.baseRevision).toBe(5);
+      expect(capturedPlan?.planId).toBe(planBridge.plan?.planId);
+
+      // Asking questionnaire via MCP captures questionnaire and invokes callback
+      const qRes = await planRpc({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "pressmake_ask_questionnaire",
+          arguments: {
+            title: "Difficulty",
+            questions: [
+              { id: "q1", question: "Target difficulty?", options: ["Casual", "Hardcore"], multiSelect: false },
+            ],
+          },
+        },
+      });
+      expect(((await qRes.json()) as { result: { isError: boolean } }).result.isError).toBe(false);
+      expect(planBridge.questionnaire?.title).toBe("Difficulty");
+      expect(capturedQuestion?.questionnaireId).toBe(planBridge.questionnaire?.questionnaireId);
+    } finally {
+      await planBridge.close();
+    }
+    await expect(stat(planConfigPath)).rejects.toThrow();
+  });
+
+  it("ClaudeCodeCodingSession wires --mcp-config (0o600), invokes MCP host tools in plan & execute modes, and cleans up temp config", async () => {
+    const planCaptureFile = path.join(tempRoot, "mcp-plan-capture.json");
+    const execCaptureFile = path.join(tempRoot, "mcp-exec-capture.json");
+    const fakeMcpCli = path.join(tempRoot, "fake-claude-mcp.mjs");
+    await writeFile(
+      fakeMcpCli,
+      `
+import fs from "node:fs";
+const argv = process.argv.slice(2);
+const mcpIdx = argv.indexOf("--mcp-config");
+if (mcpIdx === -1 || !argv[mcpIdx + 1]) throw new Error("missing --mcp-config");
+const cfgPath = argv[mcpIdx + 1];
+const cfgMode = fs.statSync(cfgPath).mode & 0o777;
+const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+const srv = cfg.mcpServers.pressmake;
+const headers = { "Content-Type": "application/json", ...srv.headers };
+const rpc = async (body) => {
+  const r = await fetch(srv.url, { method: "POST", headers, body: JSON.stringify(body) });
+  const text = await r.text();
+  return { status: r.status, json: text ? JSON.parse(text) : null };
+};
+const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
+const list = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+const toolNames = list.json.result.tools.map((t) => t.name);
+const permIdx = argv.indexOf("--permission-mode");
+const isPlan = permIdx !== -1 && argv[permIdx + 1] === "plan";
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+if (isPlan) {
+  write({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "toolu_plan_1", name: "mcp__pressmake__pressmake_submit_plan", input: { title: "MCP Boss Plan" } },
+      ],
+    },
+  });
+  const callRes = await rpc({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "pressmake_submit_plan",
+      arguments: {
+        title: "MCP Boss Plan",
+        summary: "Submitted directly over loopback MCP bridge.",
+        steps: [
+          { id: "s1", title: "Spawn Boss", detail: "Add boss arena wave logic." },
+          { id: "s2", title: "Playtest", detail: "Verify victory condition." },
+        ],
+      },
+    },
+  });
+  write({
+    type: "user",
+    message: {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "toolu_plan_1", content: callRes.json.result.content[0].text, is_error: false },
+      ],
+    },
+  });
+  fs.writeFileSync(${JSON.stringify(planCaptureFile)}, JSON.stringify({ argv, cfgPath, cfgMode, initStatus: init.status, toolNames, callRes: callRes.json }));
+  // Also include a different XML plan tag to verify MCP capture takes precedence!
+  write({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{
+        type: "text",
+        text: "Plan submitted via MCP.\\n<pressmake_plan>" + JSON.stringify({ title: "Fallback XML Plan", summary: "Should not win", steps: [{ id: "x1", title: "XML", detail: "XML" }] }) + "</pressmake_plan>",
+      }],
+    },
+  });
+  write({ type: "result", subtype: "success", is_error: false, session_id: "mcp-plan-sess", result: "Plan submitted via MCP." });
+} else {
+  write({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "toolu_pt_1", name: "mcp__pressmake__pressmake_playtest_candidate", input: { seed: 99, sceneId: "arena" } },
+      ],
+    },
+  });
+  const callRes = await rpc({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "pressmake_playtest_candidate",
+      arguments: { seed: 99, sceneId: "arena" },
+    },
+  });
+  write({
+    type: "user",
+    message: {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "toolu_pt_1", content: callRes.json.result.content[0].text, is_error: false },
+      ],
+    },
+  });
+  fs.writeFileSync(${JSON.stringify(execCaptureFile)}, JSON.stringify({ argv, cfgPath, cfgMode, initStatus: init.status, toolNames, callRes: callRes.json }));
+  write({
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "Playtest passed via MCP." }],
+    },
+  });
+  write({ type: "result", subtype: "success", is_error: false, session_id: "mcp-exec-sess", result: "Playtest passed via MCP." });
+}
+`,
+      "utf8",
+    );
+
+    const pngDataUrl = makeTinyPngDataUrl();
+    const playtestCandidate = vi.fn(async () => ({
+      ok: true,
+      promotable: true,
+      passedCount: 6,
+      totalCount: 6,
+      failedAssertions: [],
+      consoleErrors: [],
+      summary: "6/6 arena assertions passed",
+      screenshotDataUrls: [pngDataUrl],
+    }));
+    const onPlanProposed = vi.fn();
+
+    // 1. Plan Mode with hostToolCallbacks passed on options
+    const planSession = new ClaudeCodeCodingSession({
+      modelId: "sonnet",
+      engineId: "phaser-2d",
+      hostToolCallbacks: { playtestCandidate, onPlanProposed },
+      spawnSpec: { command: process.execPath, argsPrefix: [fakeMcpCli] },
+    });
+    const planEvents: RuntimeEvent[] = [];
+    const planRes = await planSession.run(
+      {
+        attemptId: "att-mcp-plan",
+        command: makeCmd("cmd-mcp-plan", "Plan boss fight", 4),
+        workspaceDir,
+        mode: "plan",
+        baseRevision: 4,
+        baseSourceRev: "rev-mcp-plan-4",
+        systemPrompt: "Plan with MCP tools.",
+        userPrompt: "Plan boss fight",
+      },
+      (ev) => {
+        RuntimeEventSchema.parse(ev);
+        planEvents.push(ev);
+      },
+    );
+
+    expect(planRes.settled).toBe(true);
+    expect(planRes.plan?.title).toBe("MCP Boss Plan");
+    expect(planRes.plan?.steps).toHaveLength(2);
+    expect(planRes.plan?.baseSourceRev).toBe("rev-mcp-plan-4");
+    expect(onPlanProposed).toHaveBeenCalledTimes(1);
+    expect(planEvents.filter((e) => e.type === "plan_proposed")).toHaveLength(1);
+    // Verify clean single tool_started & tool_finished with normalized pressmake tool name (no duplicate)
+    const planToolStarts = planEvents.filter((e) => e.type === "tool_started");
+    const planToolEnds = planEvents.filter((e) => e.type === "tool_finished");
+    expect(planToolStarts).toHaveLength(1);
+    expect(planToolStarts[0]?.type === "tool_started" && planToolStarts[0].toolName).toBe("pressmake_submit_plan");
+    expect(planToolEnds).toHaveLength(1);
+    expect(planToolEnds[0]?.type === "tool_finished" && planToolEnds[0].toolName).toBe("pressmake_submit_plan");
+    expect(planToolEnds[0]?.type === "tool_finished" && planToolEnds[0].ok).toBe(true);
+
+    const planCaptured = JSON.parse(await readFile(planCaptureFile, "utf8")) as {
+      argv: string[];
+      cfgPath: string;
+      cfgMode: number;
+      initStatus: number;
+      toolNames: string[];
+    };
+    expect(planCaptured.initStatus).toBe(200);
+    expect(planCaptured.argv).toContain("--permission-mode");
+    expect(planCaptured.argv[planCaptured.argv.indexOf("--permission-mode") + 1]).toBe("plan");
+    expect(planCaptured.argv).toContain("--tools");
+    expect(planCaptured.argv[planCaptured.argv.indexOf("--tools") + 1]).toBe("Read,Glob,Grep");
+    expect(planCaptured.argv).toContain("--mcp-config");
+    expect(planCaptured.argv).toContain("--allowedTools");
+    expect(planCaptured.argv[planCaptured.argv.indexOf("--allowedTools") + 1]).toBe("mcp__pressmake__*");
+    if (process.platform !== "win32") {
+      expect(planCaptured.cfgMode).toBe(0o600);
+    }
+    expect(planCaptured.toolNames).toContain("pressmake_submit_plan");
+    expect(planCaptured.toolNames).not.toContain("pressmake_playtest_candidate");
+    // Temp MCP config file MUST be deleted on completion
+    await expect(stat(planCaptured.cfgPath)).rejects.toThrow();
+
+    // 2. Execute Mode with callbacksOverride on run()
+    const execSession = new ClaudeCodeCodingSession({
+      modelId: "sonnet",
+      engineId: "phaser-2d",
+      spawnSpec: { command: process.execPath, argsPrefix: [fakeMcpCli] },
+    });
+    const execEvents: RuntimeEvent[] = [];
+    const execRes = await execSession.run(
+      {
+        attemptId: "att-mcp-exec",
+        command: makeCmd("cmd-mcp-exec", "Implement boss fight", 4),
+        workspaceDir,
+        mode: "execute",
+        baseRevision: 4,
+        nextRevision: 5,
+        systemPrompt: "Build with MCP tools.",
+        userPrompt: "Implement boss fight",
+      },
+      (ev) => {
+        RuntimeEventSchema.parse(ev);
+        execEvents.push(ev);
+      },
+      { playtestCandidate },
+    );
+
+    expect(execRes.settled).toBe(true);
+    expect(execRes.finalText).toContain("Playtest passed via MCP");
+    expect(playtestCandidate).toHaveBeenCalledTimes(1);
+    expect(playtestCandidate).toHaveBeenCalledWith(
+      expect.objectContaining({ candidateWorkspaceDir: workspaceDir, seed: 99, sceneId: "arena" }),
+    );
+    const execToolStarts = execEvents.filter((e) => e.type === "tool_started");
+    const execToolEnds = execEvents.filter((e) => e.type === "tool_finished");
+    expect(execToolStarts).toHaveLength(1);
+    expect(execToolStarts[0]?.type === "tool_started" && execToolStarts[0].toolName).toBe("pressmake_playtest_candidate");
+    expect(execToolStarts[0]?.type === "tool_started" && execToolStarts[0].target).toBe("arena");
+    expect(execToolEnds).toHaveLength(1);
+    expect(execToolEnds[0]?.type === "tool_finished" && execToolEnds[0].toolName).toBe("pressmake_playtest_candidate");
+    expect(execToolEnds[0]?.type === "tool_finished" && execToolEnds[0].ok).toBe(true);
+
+    const execCaptured = JSON.parse(await readFile(execCaptureFile, "utf8")) as {
+      argv: string[];
+      cfgPath: string;
+      cfgMode: number;
+      toolNames: string[];
+      callRes: {
+        result: {
+          isError: boolean;
+          content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        };
+      };
+    };
+    if (process.platform !== "win32") {
+      expect(execCaptured.cfgMode).toBe(0o600);
+    }
+    expect(execCaptured.argv).toContain("--mcp-config");
+    expect(execCaptured.argv[execCaptured.argv.indexOf("--allowedTools") + 1]).toBe("mcp__pressmake__*");
+    expect(execCaptured.toolNames).toContain("pressmake_playtest_candidate");
+    expect(execCaptured.callRes.result.isError).toBe(false);
+    expect(execCaptured.callRes.result.content[0]?.type).toBe("text");
+    expect(execCaptured.callRes.result.content[1]?.type).toBe("image");
+    expect(execCaptured.callRes.result.content[1]?.mimeType).toBe("image/png");
+    // Temp MCP config file MUST be deleted on completion
+    await expect(stat(execCaptured.cfgPath)).rejects.toThrow();
+  });
+  it("stops a parsed MCP batch and drains an in-flight media call before releasing its private dir", async () => {
+    const started = deferred<AbortSignal>();
+    const release = deferred<void>();
+    const abandoned = path.join(privateTmpDir, "pressmake-claude-mcp-2147483647-retired");
+    await mkdir(abandoned, { mode: 0o700 });
+    await writeFile(path.join(abandoned, "mcp.json"), "expired");
+    const playtestCandidate = vi.fn();
+    const bridge = await ClaudeHostMcpBridge.start({
+      workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute", tempDir: privateTmpDir,
+      callbacks: {
+        playtestCandidate,
+        generateImage: async ({ signal }) => {
+          started.resolve(signal!);
+          await release.promise;
+          return {
+            bytesBase64: makeTinyPngDataUrl().split(",")[1]!, mediaType: "image/png",
+            provider: "fixture", model: "fixture",
+          };
+        },
+      },
+    });
+    await expect(stat(abandoned)).rejects.toThrow();
+    if (process.platform !== "win32") expect((await stat(path.dirname(bridge.configPath))).mode & 0o777).toBe(0o700);
+    const queued = fetch(bridge.url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.authToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "pressmake_generate_image", arguments: { prompt: "A square", outputPath: "assets/late.png" } } },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "pressmake_playtest_candidate" } },
+      ]),
+    }).then(response => response.text(), () => "");
+    try {
+      const signal = await started.promise;
+      const closed = vi.fn();
+      const closing = bridge.close().then(closed);
+      expect(signal.aborted).toBe(true);
+      await queued;
+      expect(closed).not.toHaveBeenCalled();
+      release.resolve();
+      await closing;
+      expect(playtestCandidate).not.toHaveBeenCalled();
+      await expect(stat(path.join(workspaceDir, "assets", "late.png"))).rejects.toThrow();
+    } finally {
+      release.resolve();
+      await bridge.close();
+    }
+  });
+
+  it("aborts host work on a Claude watchdog timeout and waits for it to drain", async () => {
+    const script = path.join(tempRoot, "wait-on-host.mjs");
+    await writeFile(script, `
+      import { readFileSync } from "node:fs";
+      const config = JSON.parse(readFileSync(process.argv[process.argv.indexOf("--mcp-config") + 1], "utf8")).mcpServers.pressmake;
+      await fetch(config.url, {
+        method: "POST", headers: { ...config.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pressmake_playtest_candidate" } }),
+      });
+    `);
+    const observedAbort = deferred<void>();
+    const release = deferred<void>();
+    const session = new ClaudeCodeCodingSession({
+      spawnSpec: { command: process.execPath, argsPrefix: [script] },
+      maxTurnTimeoutMs: 2000,
+      hostToolCallbacks: {
+        playtestCandidate: async (opts) => {
+          if (opts?.signal?.aborted) observedAbort.resolve();
+          else opts?.signal?.addEventListener("abort", () => observedAbort.resolve(), { once: true });
+          await release.promise;
+          return { ok: false, promotable: false, passedCount: 0, totalCount: 0, failedAssertions: [],
+            consoleErrors: [], summary: "aborted", screenshotDataUrls: [] };
+        },
+      },
+    });
+    const finished = vi.fn();
+    const run = session.run({
+      attemptId: "watchdog", command: makeCmd("watchdog", "Playtest"), workspaceDir, privateTmpDir,
+      systemPrompt: "", userPrompt: "Playtest",
+    });
+    void run.then(finished);
+    try {
+      await observedAbort.promise;
+      expect(finished).not.toHaveBeenCalled();
+      release.resolve();
+      await expect(run).resolves.toMatchObject({ disposition: "failed", errorMessage: expect.stringContaining("maximum turn") });
+    } finally {
+      release.resolve();
+      await run;
+    }
+  });
+
+  it.each(["stdout", "stderr"])("redacts split bridge credentials in Claude %s and preserves inherited proxy bypass entries", async stream => {
+    const script = path.join(tempRoot, `echo-credential-${stream}.mjs`);
+    await writeFile(script, `
+      import { readFileSync } from "node:fs";
+      const config = JSON.parse(readFileSync(process.argv[process.argv.indexOf("--mcp-config") + 1], "utf8")).mcpServers.pressmake;
+      const token = config.headers.Authorization.slice(7);
+      const bypass = (process.env.NO_PROXY ?? "").split(",");
+      if (!["internal.test", "alt.test", "db.test", "127.0.0.1", "localhost", "::1"].every(host => bypass.includes(host))) {
+        throw new Error("missing proxy bypass entry");
+      }
+      if (${stream === "stdout"}) {
+        for (const part of [token.slice(0, 25), token.slice(25)]) {
+          console.log(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: part } } }));
+        }
+        console.log(JSON.stringify({ type: "result", subtype: "success", result: token }));
+      } else {
+        process.stderr.write(token.slice(0, 25));
+        await new Promise(resolve => setTimeout(resolve, 15));
+        process.stderr.write(token.slice(25));
+        process.exitCode = 1;
+      }
+    `);
+    const session = new ClaudeCodeCodingSession({
+      env: { ...buildClaudeCodeChildEnv(), NO_PROXY: "internal.test;alt.test", no_proxy: "db.test,localhost" },
+      spawnSpec: { command: process.execPath, argsPrefix: [script] },
+      hostToolCallbacks: {},
+    });
+    const events: RuntimeEvent[] = [];
+    const result = await session.run({
+      attemptId: "redaction", command: makeCmd("redaction", "Inspect"), workspaceDir, privateTmpDir,
+      systemPrompt: "", userPrompt: "Inspect",
+    }, event => events.push(event));
+    expect(result.settled).toBe(stream === "stdout");
+    const visible = JSON.stringify({ result, events });
+    expect(visible).toContain("[REDACTED_SECRET]");
+    expect(/[a-f0-9]{64}/.test(visible)).toBe(false);
+  });
+
 });

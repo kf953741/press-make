@@ -137,6 +137,7 @@ export async function searchAssetLibrary(
 export async function useAssetFromLibrary(
   ops: RestrictedWorkspaceOps,
   opts: { assetId: string; targetPath: string; libraryRoots?: readonly string[] },
+  signal?: AbortSignal,
 ): Promise<{ assetId: string; targetPath: string; bytes: number }> {
   let bytes: Buffer;
   if (opts.assetId.startsWith("ws:")) {
@@ -166,6 +167,7 @@ export async function useAssetFromLibrary(
       await handle.close();
     }
   }
-  const written = await ops.writeBytes(opts.targetPath, bytes, MEDIA_FILE_LIMIT);
+  signal?.throwIfAborted();
+  const written = await ops.writeBytes(opts.targetPath, bytes, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
   return { assetId: opts.assetId, targetPath: opts.targetPath, bytes: written.bytes };
 }

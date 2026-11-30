@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import {
   DesignConstraintsSchema,
   GameConfigSchema,
+  GameplayModeSchema,
   TurnCommandSchema,
   evaluatePromotionGate,
   formatPlaytestFailureDiagnosisZh,
@@ -33,7 +34,7 @@ import {
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
 import { createVisibleChatTurn } from "./chat-history.js";
-import { LedgerConflictError, LocalLedger } from "./ledger.js";
+import { LedgerConflictError, LocalLedger, PromotionGateError } from "./ledger.js";
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
 import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
 import { LocalCasStore } from "./store.js";
@@ -795,7 +796,7 @@ export class TurnOrchestrator {
         let evidence!: PlaytestEvidence;
         let reuseParentEvidence = false;
         const policy = this.deps.ledger.getProjectPolicy(command.projectId)!;
-        const profile = policy.profile;
+        const profile: PlaytestProfile = { ...policy.profile, gameplayMode: policy.profile.gameplayMode ?? "action" };
         const seed = command.abScenario?.seed ?? profile.defaultSeed;
         const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
         const bindCandidate = () => this.deps.ledger.recordAttemptBuildCandidate({
@@ -1020,9 +1021,38 @@ export class TurnOrchestrator {
             }
           }
 
+          const candidatePlaytestMode = await readPlaytestModeFromSourceRev(this.deps.store, sourceRev);
+          if (candidatePlaytestMode !== undefined && candidatePlaytestMode !== profile.gameplayMode) {
+            const modeErr = `Unauthorized playtestMode change in src/config.json: candidate requested "${candidatePlaytestMode}", but project policy requires "${profile.gameplayMode}"`;
+            if (round < maxAiRepairRounds && !options?.signal?.aborted) {
+              repairAttempts = round + 1;
+              repairFeedback = {
+                round: repairAttempts,
+                stage: "validation",
+                summary: modeErr,
+                details: [modeErr],
+              };
+              safeEmit({
+                type: "ai_repair_started",
+                attemptId,
+                repairAttempt: repairAttempts,
+                stage: "validation",
+                reason: modeErr,
+                timestamp: new Date().toISOString(),
+              });
+              continue;
+            }
+            if (!options?.signal?.aborted) {
+              failedDiagnosis = formatPlaytestFailureDiagnosisZh({
+                stage: "validation",
+                reasons: [modeErr],
+                candidateSourceRev: sourceRev,
+              });
+            }
+            throw new PromotionGateError(modeErr);
+          }
           const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
           let buildStageFailure: { stage: "validation" | "build"; message: string; details: string[] } | null = null;
-          let candidatePlaytestMode: "action" | "sandbox-pointer" | undefined;
           try {
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
             const buildStart = Date.now();
@@ -1086,15 +1116,6 @@ export class TurnOrchestrator {
                 }
                 await verifyBuiltArtifactOnDisk(sealedArtifact);
                 options?.verifyCandidateArtifact?.(sealedArtifact);
-                try {
-                  const rawCfg = await readFile(path.join(buildStaging.stagingWorkspace, "src", "config.json"), "utf8");
-                  const parsedCfg = GameConfigSchema.safeParse(JSON.parse(rawCfg));
-                  if (parsedCfg.success && parsedCfg.data.playtestMode) {
-                    candidatePlaytestMode = parsedCfg.data.playtestMode;
-                  }
-                } catch {
-                  // optional config.json playtestMode
-                }
               } catch (buildErr) {
                 assertNotAborted(options?.signal, "during build");
                 const errText = buildErr instanceof Error ? buildErr.message : String(buildErr);
@@ -1174,12 +1195,9 @@ export class TurnOrchestrator {
             round === 0 ? attemptId : `${attemptId}-r${round}`,
           );
 
-          const effectiveProfile = candidatePlaytestMode
-            ? { ...profile, gameplayMode: candidatePlaytestMode }
-            : profile;
           evidence = await this.deps.playtest.run({
             artifact: sealedArtifact,
-            profile: effectiveProfile,
+            profile,
             seed,
             startSceneId,
             evidenceOutputDir: evidenceOutDir,
@@ -1187,7 +1205,7 @@ export class TurnOrchestrator {
             ...(options?.signal ? { signal: options.signal } : {}),
           });
 
-          const gate = evaluatePromotionGate(evidence, effectiveProfile, {
+          const gate = evaluatePromotionGate(evidence, profile, {
             artifactDigestHex: sealedArtifact.artifactDigestHex,
             testSuiteVersion: policy.expectedSuiteVersion,
             seed,
@@ -1489,6 +1507,20 @@ async function applyTuningPatch(
       values: { ...config.values, ...patch },
     });
   });
+}
+
+async function readPlaytestModeFromSourceRev(store: LocalCasStore, sourceRev: string) {
+  const source = await store.openSourceSnapshot(sourceRev);
+  const raw = await source.readFile("src/config.json", 1024 * 1024);
+  if (raw === null) return undefined;
+  let config: { playtestMode?: unknown } | null;
+  try {
+    config = JSON.parse(raw.toString("utf8"));
+  } catch {
+    // The engine reports malformed config during validation.
+    return undefined;
+  }
+  return GameplayModeSchema.safeParse(config?.playtestMode).data;
 }
 
 export async function readDesignConstraintsFromSourceRev(

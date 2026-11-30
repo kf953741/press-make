@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { access, lstat, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -108,12 +109,60 @@ export function augmentPosixCodexPath(
   return parts.join(path.delimiter);
 }
 
-/**
- * Builds a strict allowlist environment for Codex CLI child processes.
- * Intentionally omits OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, PRESSMAKE_*,
- * and ambient tokens so Codex uses its own saved subscription sign-in and never sees
- * Press Make's BYOK Keychain/DPAPI secrets!
- */
+function probeWritableTempDir(raw: string | undefined): string | undefined {
+  const dir = raw?.trim();
+  if (!dir || !path.isAbsolute(dir)) return undefined;
+  const probe = path.join(dir, `.pressmake-tmp-test-${randomUUID()}`);
+  try {
+    if (!statSync(dir).isDirectory()) return undefined;
+    const fd = openSync(probe, "wx", 0o600);
+    try {
+      closeSync(fd);
+    } finally {
+      unlinkSync(probe);
+    }
+    return dir;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Try inherited temp directories in priority order, then verified OS and private fallbacks. */
+export function resolveHealthyTempDir(
+  env: NodeJS.ProcessEnv = process.env,
+  opts?: { privateFallbackDir?: string },
+): string {
+  for (const raw of new Set([env.TMPDIR, env.TEMP, env.TMP, os.tmpdir()])) {
+    const healthy = probeWritableTempDir(raw);
+    if (healthy) return healthy;
+  }
+  if (process.platform === "darwin") {
+    try {
+      const darwinTmp = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
+        encoding: "utf8",
+        timeout: 2_000,
+      });
+      const healthy = probeWritableTempDir(darwinTmp);
+      if (healthy) return healthy;
+    } catch {
+      // Try the platform fallback below.
+    }
+  }
+  const platformFallback = process.platform === "win32"
+    ? path.join(os.homedir(), "AppData", "Local", "Temp")
+    : "/tmp";
+  const healthyFallback = probeWritableTempDir(platformFallback);
+  if (healthyFallback) return healthyFallback;
+
+  const privateDir = opts?.privateFallbackDir?.trim() || path.join(os.homedir(), ".pressmake-tmp");
+  if (path.isAbsolute(privateDir)) {
+    mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+    const healthyPrivate = probeWritableTempDir(privateDir);
+    if (healthyPrivate) return healthyPrivate;
+  }
+  throw new Error("No writable Press Make temporary directory is available");
+}
+
 export function buildCodexChildEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
   opts?: { extraPathDirs?: string[] },
@@ -140,6 +189,10 @@ export function buildCodexChildEnv(
       ...(opts?.extraPathDirs ? { extraDirs: opts.extraPathDirs } : {}),
     });
   }
+  const healthyTmp = resolveHealthyTempDir(out);
+  out.TMPDIR = healthyTmp;
+  out.TEMP = healthyTmp;
+  out.TMP = healthyTmp;
   return out;
 }
 

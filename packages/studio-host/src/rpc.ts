@@ -86,6 +86,39 @@ export const StartPreviewRequestSchema = z
   .strict();
 export type StartPreviewRequest = z.infer<typeof StartPreviewRequestSchema>;
 
+export const StartDraftPreviewRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    projectSessionId: z.string().uuid(),
+    expectedBaseRevision: z.number().int().nonnegative().optional(),
+    expectedBaseCasVersion: z.number().int().nonnegative().optional(),
+    frameAncestorsOrigin: z.string().min(1).max(256),
+    seed: z.number().int().refine(Number.isSafeInteger).optional(),
+    sceneId: z.string().min(1).max(128).optional(),
+    edits: z
+      .array(
+        z
+          .object({
+            path: z.string().trim().min(1).max(512),
+            content: z.string().max(512 * 1024),
+          })
+          .strict(),
+      )
+      .max(24)
+      .optional(),
+    tuningPatch: z.record(z.string().min(1).max(80), TuningValueSchema).optional(),
+  })
+  .strict();
+export type StartDraftPreviewRequest = z.infer<typeof StartDraftPreviewRequestSchema>;
+
+export const StopDraftPreviewRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    projectSessionId: z.string().uuid(),
+  })
+  .strict();
+export type StopDraftPreviewRequest = z.infer<typeof StopDraftPreviewRequestSchema>;
+
 export const SubmitTuningSaveRequestSchema = z
   .object({
     ...ProjectSessionFields,

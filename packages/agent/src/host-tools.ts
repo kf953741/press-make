@@ -16,6 +16,7 @@ import {
   GameConfigSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   PROP_3D_PRESETS,
+  SimulationScenarioSchema,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
@@ -23,6 +24,8 @@ import {
   enrichImagePrompt,
   type ArtDirection,
   type ExecutionPlanProposal,
+  type MultiSeedSimulationReport,
+  type SimulationScenario,
   type Prop3DPresetId,
   type TtsGenerationResult,
   type TtsSpeakerSpec,
@@ -98,6 +101,10 @@ export interface UnifiedHostToolCallbacks {
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
   }) => Promise<CandidatePlaytestToolOutput>;
+  simulateGame?: (opts: SimulationScenario & {
+    candidateWorkspaceDir: string;
+    signal?: AbortSignal;
+  }) => Promise<MultiSeedSimulationReport>;
   generateImage?: (args: UnifiedHostGenerateImageArgs) => Promise<UnifiedHostGenerateImageOutput>;
   generateTts?: (args: UnifiedHostGenerateTtsArgs) => Promise<TtsGenerationResult>;
   libraryRoots?: readonly string[];
@@ -240,6 +247,29 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
           seed: { type: "number" },
           sceneId: { type: "string" },
           viewports: { type: "array", items: { type: "string", enum: ["desktop", "mobile"] } },
+        },
+      },
+    });
+  }
+
+  if (ctx.mode === "execute" && ctx.callbacks?.simulateGame) {
+    tools.push({
+      type: "function",
+      name: "pressmake_simulate_game",
+      description: "Build the current candidate in isolation and compare idle and active gameplay across seeds. Returns observed scenarios, input divergence, and score summaries.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          seeds: {
+            type: "array",
+            minItems: 1,
+            maxItems: 10,
+            uniqueItems: true,
+            items: { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
+          },
+          sceneId: { type: "string", minLength: 1, maxLength: 128 },
+          durationMsPerSeed: { type: "integer", minimum: 200, maximum: 15_000 },
         },
       },
     });
@@ -568,7 +598,9 @@ export async function executeUnifiedHostTool(
     };
   }
 
+  const abortSignal = ctx.signal;
   try {
+    abortSignal?.throwIfAborted();
     if (toolName === "pressmake_get_stage_context") {
       const readOpt = async (rel: string) => {
         try {
@@ -643,6 +675,18 @@ export async function executeUnifiedHostTool(
       };
     }
 
+    if (toolName === "pressmake_simulate_game") {
+      if (!ctx.callbacks?.simulateGame) throw new Error("Game simulation is not enabled for this session");
+      const scenario = SimulationScenarioSchema.parse(rawArgs);
+      const report = await ctx.callbacks.simulateGame({
+        ...scenario,
+        candidateWorkspaceDir: ctx.workspaceDir,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      ctx.signal?.throwIfAborted();
+      return { ok: report.ok, text: JSON.stringify(report, null, 2), details: { ...report } };
+    }
+
     if (toolName === "pressmake_check_pixel_art") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
@@ -686,7 +730,7 @@ export async function executeUnifiedHostTool(
         assetId,
         targetPath,
         ...(ctx.callbacks?.libraryRoots ? { libraryRoots: ctx.callbacks.libraryRoots } : {}),
-      });
+      }, abortSignal);
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
@@ -701,7 +745,7 @@ export async function executeUnifiedHostTool(
         ...(typeof rawArgs.frequencyHz === "number" ? { frequencyHz: rawArgs.frequencyHz } : {}),
         ...(typeof rawArgs.volume === "number" ? { volume: rawArgs.volume } : {}),
         ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
-      });
+      }, abortSignal);
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
@@ -781,7 +825,11 @@ export async function executeUnifiedHostTool(
       if (finalBuf.byteLength === 0) {
         throw new Error("Image generator returned empty bytes");
       }
-      await ctx.ops.writeBytes(safeOutputPath, finalBuf, { maxFileBytes: 16 * 1024 * 1024 });
+      abortSignal?.throwIfAborted();
+      await ctx.ops.writeBytes(safeOutputPath, finalBuf, {
+        maxFileBytes: 16 * 1024 * 1024,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
 
       if (transparentBackground === true && generated.mediaType === "image/png") {
         await processImageInWorkspace(ctx.ops, {
@@ -870,7 +918,11 @@ export async function executeUnifiedHostTool(
       if (audioBytes.byteLength === 0) {
         throw new Error("TTS generator returned empty audio bytes");
       }
-      await ctx.ops.writeBytes(safeOutputPath, audioBytes, { maxFileBytes: 16 * 1024 * 1024 });
+      abortSignal?.throwIfAborted();
+      await ctx.ops.writeBytes(safeOutputPath, audioBytes, {
+        maxFileBytes: 16 * 1024 * 1024,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
       const summary = {
         outputPath: safeOutputPath,
         mediaType: generated.mediaType,
@@ -923,9 +975,9 @@ export async function executeUnifiedHostTool(
         ...(seed !== undefined ? { seed } : {}),
       });
       const manifestPath = "src/assets.manifest.json";
-      const fileLimit = { maxFileBytes: MAX_MEDIA_FILE_BYTES };
+      const fileLimit = { maxFileBytes: MAX_MEDIA_FILE_BYTES, ...(abortSignal ? { signal: abortSignal } : {}) };
       const writeProp = () => {
-        ctx.signal?.throwIfAborted();
+        abortSignal?.throwIfAborted();
         return ctx.ops.writeBytes(safeOutputPath, prop.glbBuffer, fileLimit);
       };
       let manifestRead = false;

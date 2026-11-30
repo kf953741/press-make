@@ -53,6 +53,8 @@ export const IPC_CHANNELS = {
   ensureV1Bootstrapped: "pressmake:ensureV1Bootstrapped",
   startPreview: "pressmake:startPreview",
   stopPreview: "pressmake:stopPreview",
+  startDraftPreview: "pressmake:startDraftPreview",
+  stopDraftPreview: "pressmake:stopDraftPreview",
   startLanPreview: "pressmake:startLanPreview",
   stopLanPreview: "pressmake:stopLanPreview",
   getLanPreviewStatus: "pressmake:getLanPreviewStatus",
@@ -307,6 +309,8 @@ export interface MainToWorkerRpcRequest {
     | "getProjectState"
     | "startPreview"
     | "stopPreview"
+    | "startDraftPreview"
+    | "stopDraftPreview"
     | "startLanPreview"
     | "stopLanPreview"
     | "getLanPreviewStatus"

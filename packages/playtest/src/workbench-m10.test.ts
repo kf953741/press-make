@@ -187,7 +187,7 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
     await page.evaluate(() => { (window as unknown as M10Window).fixture.skillDigest = "b".repeat(64); });
     await openSkills.click();
     await expect.poll(() => editor.inputValue()).toBe("unsaved A Markdown");
-    await page.locator("#btn-skill-save").click();
+    await page.locator("#btn-skill-save").press("Enter");
     await expect.poll(() => page.locator("#toast").textContent()).toContain("Skill changed on disk");
     expect(await page.evaluate(() => (window as unknown as M10Window).fixture.saves)).toMatchObject([
       { projectSessionId: "session-a", slug: "hud-style", body: "unsaved A Markdown", expectedSha256Hex: "a".repeat(64) },

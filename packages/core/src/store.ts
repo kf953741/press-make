@@ -364,12 +364,13 @@ async function streamVerifiedCopyDurable(
   }
 }
 
-async function collectTrackedFilesStrict(rootDir: string, trackedSource: boolean): Promise<string[]> {
-  if (trackedSource) return listTrackedSourceFiles(rootDir);
+async function collectTrackedFilesStrict(rootDir: string, trackedSource: boolean, signal?: AbortSignal): Promise<string[]> {
+  if (trackedSource) return listTrackedSourceFiles(rootDir, signal);
 
   const results: string[] = [];
   async function walk(dir: string): Promise<void> {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
+      signal?.throwIfAborted();
       const full = path.join(dir, entry.name);
       const st = await lstat(full);
       if (st.isDirectory()) {
@@ -560,13 +561,14 @@ export class LocalCasStore {
     digestHex: string,
     expectedBytes: number,
     label: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     const target = await this.checkStorePath(this.blobPathFor(digestHex), "file");
     const st = await lstat(target);
     if (!st.isFile() || st.isSymbolicLink() || st.size !== expectedBytes) {
       throw new Error(`CAS blob size mismatch for ${label} (${digestHex})`);
     }
-    const actual = await sha256FileStreaming(target);
+    const actual = await sha256FileStreaming(target, signal);
     if (actual.bytes !== expectedBytes || actual.sha256Hex !== digestHex) {
       throw new Error(`CAS blob integrity mismatch for ${label} (${digestHex})`);
     }
@@ -850,18 +852,19 @@ export class LocalCasStore {
   }
 
   /** Verifies every file byte, manifest hash, and exact file set of a sealed source snapshot. */
-  async verifySealedSource(sourceRev: string): Promise<SourceSnapshotManifest> {
+  async verifySealedSource(sourceRev: string, signal?: AbortSignal): Promise<SourceSnapshotManifest> {
+    signal?.throwIfAborted();
     const { manifest, isBlobBacked } = await this.readSourceManifest(sourceRev);
     if (isBlobBacked) {
       for (const entry of manifest.files) {
-        await this.verifyBlobFileStreaming(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`);
+        await this.verifyBlobFileStreaming(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`, signal);
       }
       return manifest;
     }
 
     const treeDir = path.join(this.sourcesDir, sourceRev, "tree");
     const safeTree = await this.checkStorePath(treeDir, "directory");
-    const diskFiles = await collectTrackedFilesStrict(safeTree, false);
+    const diskFiles = await collectTrackedFilesStrict(safeTree, false, signal);
     if (diskFiles.length !== manifest.files.length) {
       throw new Error(
         `Source snapshot file count mismatch for ${sourceRev}: disk=${diskFiles.length}, manifest=${manifest.files.length}`,
@@ -874,7 +877,7 @@ export class LocalCasStore {
         throw new Error(`Source snapshot missing file ${entry.path} in ${sourceRev}`);
       }
       const checked = await this.checkStorePath(path.join(treeDir, entry.path), "file");
-      const actual = await sha256FileStreaming(checked);
+      const actual = await sha256FileStreaming(checked, signal);
       if (actual.bytes !== entry.bytes || actual.sha256Hex !== entry.sha256Hex) {
         throw new Error(`Source snapshot integrity mismatch for ${entry.path} in ${sourceRev}`);
       }
@@ -936,10 +939,12 @@ export class LocalCasStore {
     sourceRev: string,
     manifest: SourceSnapshotManifest,
     target: string,
+    signal?: AbortSignal,
   ): Promise<"cow" | "copy"> {
     const blobBacked = await this.isBlobBackedSource(sourceRev);
     let mode: "cow" | "copy" = "copy";
     for (const entry of manifest.files) {
+      signal?.throwIfAborted();
       const dest = await resolveWorkspacePath(target, entry.path, { allowMissingLeaf: true });
       await ensureParentDirsNoSymlink(target, entry.path.split("/"));
       const src = blobBacked
@@ -947,6 +952,7 @@ export class LocalCasStore {
         : await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "tree", entry.path), "file");
       if (await copyFileCowOrStream(src, dest, entry.bytes) === "cow") mode = "cow";
     }
+    signal?.throwIfAborted();
     return mode;
   }
 
@@ -1046,7 +1052,7 @@ export class LocalCasStore {
    */
   async createIsolatedStagingFromSourceRev(
     sourceRev: string,
-    opts?: { externalBaseDir?: string },
+    opts?: { externalBaseDir?: string; signal?: AbortSignal },
   ): Promise<{
     stagingWorkspace: string;
     stagingOutDir: string;
@@ -1054,13 +1060,17 @@ export class LocalCasStore {
     materializationMode: "cow" | "copy";
     cleanup: () => Promise<void>;
   }> {
-    const manifest = await this.verifySealedSource(sourceRev);
+    const manifest = await this.verifySealedSource(sourceRev, opts?.signal);
     const id = randomUUID();
     let base: string;
     if (opts?.externalBaseDir) {
       const extRoot = path.resolve(opts.externalBaseDir);
       assertLocalNonNetworkRoot(extRoot);
       await assertNoSymlinkPath(extRoot, { leaf: "directory", allowMissing: true });
+      const relativeToStore = path.relative(await realpath(this.storeRoot), extRoot);
+      if (!relativeToStore || !isOutsideRoot(relativeToStore)) {
+        throw new Error("External staging must be outside the CAS store");
+      }
       await mkdir(extRoot, { recursive: true });
       base = path.join(await realpath(extRoot), `run-${process.pid}-${id}`);
     } else {
@@ -1071,11 +1081,12 @@ export class LocalCasStore {
     const privateTmpDir = path.join(base, "tmp");
     let materializationMode: "cow" | "copy";
     try {
+      opts?.signal?.throwIfAborted();
       await mkdir(base, { recursive: true, mode: 0o700 });
       await mkdir(stagingWorkspace);
       await mkdir(stagingOutDir);
       await mkdir(privateTmpDir, { mode: 0o700 });
-      materializationMode = await this.materializeSource(sourceRev, manifest, stagingWorkspace);
+      materializationMode = await this.materializeSource(sourceRev, manifest, stagingWorkspace, opts?.signal);
     } catch (err) {
       await rm(base, { recursive: true, force: true }).catch(() => {});
       throw err;

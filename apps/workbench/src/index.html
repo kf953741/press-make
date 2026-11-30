@@ -316,8 +316,12 @@
               </button>
             </div>
 
+            <div class="draft-preview-bar hidden" id="draft-preview-bar">
+              <span id="draft-preview-status" role="status">草稿预览</span>
+              <button class="outline-btn" id="btn-stop-draft-preview" type="button">退出预览</button>
+            </div>
             <div class="stage-canvas-shell" id="stage-canvas-shell">
-              <div class="stage-frame-box" id="stage-frame-box">
+              <div class="stage-frame-box" id="stage-frame-box" data-stage-preset="desktop-16x9">
                 <iframe
                   id="stage-frame"
                   title="Press Make Preview Stage"
@@ -455,7 +459,7 @@
 
                   <div class="welcome-actions">
                     <div class="welcome-actions-primary">
-                      <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部 7 套可玩模板</button>
+                      <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部可玩模板</button>
                       <button class="outline-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
                       <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
                       <button class="outline-btn hidden" id="btn-welcome-resume" type="button">← 返回当前项目</button>
@@ -489,8 +493,25 @@
                 <span class="diag-kv"><span>Seed</span><strong id="diag-seed">--</strong></span>
                 <span class="diag-kv"><span>得分</span><strong id="diag-score">0</strong></span>
                 <span class="diag-kv"><span>对象</span><strong id="diag-objects">0</strong></span>
+                <span class="diag-kv"><span>帧率 / Tick 速率</span><strong class="diag-perf-val" id="diag-fps">--</strong></span>
+                <span class="diag-kv"><span>帧 / Tick 耗时</span><strong class="diag-perf-val" id="diag-frametime">--</strong></span>
+                <span class="diag-kv"><span>JS 堆</span><strong class="diag-perf-val" id="diag-memory" title="预览页面已使用的 JavaScript 堆内存">--</strong></span>
                 <span class="diag-kv"><span>视口</span><strong id="diag-viewport">--</strong></span>
                 <span class="diag-kv"><span>桥接</span><strong id="diag-bridge">idle</strong></span>
+                <label class="diag-preset-control" for="diag-stage-preset-select">
+                  <span>预设</span>
+                  <select
+                    class="diag-preset-select"
+                    id="diag-stage-preset-select"
+                    aria-label="切换舞台视口预设"
+                    title="切换舞台设备视口预设（A/B 对比期间锁定）"
+                  >
+                    <option value="desktop-16x9">16:9 桌面</option>
+                    <option value="mobile-9x16">9:16 竖屏手机</option>
+                    <option value="mobile-landscape">16:9 横屏手机 (667×375)</option>
+                    <option value="square-1x1">1:1 方形</option>
+                  </select>
+                </label>
               </div>
             </div>
 
@@ -955,6 +976,7 @@
                     <button class="outline-btn" id="btn-code-find" type="button" disabled title="在当前文件中查找与替换 (Cmd/Ctrl+F)">查找</button>
                     <button class="outline-btn" id="btn-export-source-zip" type="button" disabled title="导出不含 .pressmake 缓存的纯净引擎源码 ZIP">导出源码 ZIP</button>
                     <button class="outline-btn" id="btn-code-revert" type="button" disabled>还原</button>
+                    <button class="outline-btn" id="btn-code-preview" type="button" disabled>预览草稿</button>
                     <button class="primary-btn" id="btn-code-save" type="button" disabled>验证并保存版本</button>
                   </div>
                 </div>

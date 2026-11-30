@@ -16,18 +16,22 @@ import {
   type ViewportPreset,
 } from "@pressmake/protocol";
 import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
-import { resolveChromiumBinary } from "./browser.js";
+import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import {
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
+  IN_PAGE_CLEAR_RECORDER_FN,
+  IN_PAGE_DRAIN_RECORDER_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
   classifyRenderMode,
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
+  inPageInstallRecorder,
   missingRequiredMetrics,
   parseDrainedTrajectory,
   type DrainedTrajectory,
+  type GameplayVerificationMode,
   type InputDeliveryBoundary,
 } from "./core-assertions.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
@@ -132,16 +136,7 @@ export class PlaywrightPlaytestRunner {
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             `--proxy-server=http://127.0.0.1:${server.port}`,
             `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-            // On headless Windows runners (especially Windows arm64 Edge / x64 SwiftShader VMs),
-            // `--disable-gpu` alone leaves SwiftShader software WebGL enabled (causing ~10 FPS
-            // CPU starvation and modulo-3 tick skipping). Disabling WebGL when the profile does
-            // not require it lets Phaser.AUTO select crisp 60 FPS Canvas2D with full OS sandbox!
-            ...((process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1") &&
-            !params.profile.requiresWebGL
-              ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
-              : params.profile.requiresWebGL && (process.env.CI === "true" || process.platform === "win32")
-                ? ["--enable-unsafe-swiftshader"]
-                : []),
+            ...chromiumRenderingArgs(params.profile.requiresWebGL),
           ],
         });
       } catch (err) {
@@ -545,7 +540,7 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError && probe.hasHook) {
-        await installPassiveTickRecorder(page);
+        await page.evaluate(inPageInstallRecorder(gameplayMode));
       }
 
       let startInteractionError: string | undefined;
@@ -678,7 +673,7 @@ export class PlaywrightPlaytestRunner {
             )
             .catch(() => {});
           await page.waitForTimeout(160);
-          await installPassiveTickRecorder(page);
+          await page.evaluate(inPageInstallRecorder(gameplayMode));
 
           // Start via the EXACT same `#btn-start` cold path as Phase A!
           await triggerRealStart(inputContext, page, vp, trace);
@@ -774,6 +769,51 @@ export class PlaywrightPlaytestRunner {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
             };
+          } else if (gameplayMode === "generic-interactive") {
+            const startTick = snapInputStart?.tick ?? 1;
+            trace.push({ tick: startTick, action: "key_down", key: "Space" });
+            trace.push({ tick: startTick, action: "key_down", key: "ArrowRight" });
+            trace.push({ tick: startTick, action: "key_down", key: "KeyD" });
+            await page.keyboard.down("Space");
+            await page.keyboard.down("ArrowRight");
+            await page.keyboard.down("KeyD");
+            try {
+              await waitForRecordedTick(page, Math.max(startTick + 12, 16), 1800);
+            } finally {
+              await page.keyboard.up("KeyD").catch(() => {});
+              await page.keyboard.up("ArrowRight").catch(() => {});
+              await page.keyboard.up("Space").catch(() => {});
+            }
+            const midSnapRes = await readSnapshotSafe(page);
+            const midTick = midSnapRes.ok ? midSnapRes.snapshot.tick : Math.max(startTick + 12, 16);
+            trace.push({ tick: midTick, action: "key_up", key: "KeyD" });
+            trace.push({ tick: midTick, action: "key_up", key: "ArrowRight" });
+            trace.push({ tick: midTick, action: "key_up", key: "Space" });
+
+            const canvas = page.locator("canvas").first();
+            const box = (await canvas.count().catch(() => 0)) > 0
+              ? await canvas.boundingBox({ timeout: 3000 }).catch(() => null)
+              : null;
+            const cx = box ? Math.round(box.x + box.width * 0.48) : Math.round(vp.width * 0.48);
+            const cy = box ? Math.round(box.y + box.height * 0.52) : Math.round(vp.height * 0.52);
+            const dx1 = box ? Math.round(box.x + box.width * 0.38) : Math.round(vp.width * 0.38);
+            const dx2 = box ? Math.round(box.x + box.width * 0.62) : Math.round(vp.width * 0.62);
+            trace.push({ tick: midTick, action: "pointer_tap", xRatio: 0.48, yRatio: 0.52 });
+            await page.mouse.click(cx, cy);
+            await page.waitForTimeout(80);
+            await page.mouse.move(dx1, cy);
+            await page.mouse.down();
+            try {
+              await page.mouse.move(dx2, cy + 24, { steps: 8 });
+            } finally {
+              await page.mouse.up().catch(() => {});
+            }
+            await waitForRecordedTick(page, 28, 2500);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
           } else {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "Space" });
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
@@ -840,9 +880,9 @@ export class PlaywrightPlaytestRunner {
       // Phase C: Trigger REAL restart after non-trivial progress & verify clean reset + post-restart determinism!
       if (startOk && hookDetected && !inputInteractionError) {
         try {
-          await clearRecordedTrajectory(page);
+          await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await triggerRealRestart(inputContext, page, vp.hasTouch, trace, snapInputEnd?.tick ?? 26);
-          await clearRecordedTrajectory(page);
+          await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await page.waitForTimeout(80);
           const snapAfterRes = await readSnapshotSafe(page);
           snapAfterRestart = snapAfterRes.ok ? snapAfterRes.snapshot : null;
@@ -852,7 +892,7 @@ export class PlaywrightPlaytestRunner {
           // If restart returns to menu, re-enter playing via the real Start control so post-restart
           // dynamics and seed/scene binding are ALWAYS verified (never skipped!)
           if (snapAfterRestart && snapAfterRestart.phase === "menu") {
-            await clearRecordedTrajectory(page);
+            await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
             await triggerRealStart(inputContext, page, vp, trace);
             await page.waitForTimeout(80);
             const afterMenuStartRes = await readSnapshotSafe(page);
@@ -1194,71 +1234,6 @@ async function triggerRealStart(
   }
 }
 
-async function installPassiveTickRecorder(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const w = window as unknown as {
-      __PRESSMAKE__?: { getSnapshot?: () => unknown };
-      __pmSamples?: unknown[];
-      __pmRecorderErrors?: string[];
-      __pmRecActive?: boolean;
-      __pmSawPlaying?: boolean;
-    };
-    if (w.__pmRecActive) return;
-    w.__pmRecActive = true;
-    w.__pmSamples = [];
-    w.__pmRecorderErrors = [];
-    w.__pmSawPlaying = false;
-    const VALID_PHASES = new Set(["menu", "playing", "paused", "upgrade", "cleared", "failed"]);
-    const tick = () => {
-      try {
-        const s = w.__PRESSMAKE__?.getSnapshot?.() as { phase?: unknown; tick?: unknown } | null;
-        if (!s || typeof s !== "object") {
-          if (w.__pmSawPlaying) {
-            w.__pmRecorderErrors!.push("getSnapshot() returned null or non-object during playing");
-          }
-        } else if (typeof s.phase !== "string" || !VALID_PHASES.has(s.phase)) {
-          if (w.__pmSawPlaying) {
-            w.__pmRecorderErrors!.push(
-              `getSnapshot() returned missing or invalid phase (${String(s.phase)}) during playing`,
-            );
-          }
-        } else if (s.phase === "playing") {
-          w.__pmSawPlaying = true;
-          if (typeof s.tick !== "number" || !Number.isFinite(s.tick)) {
-            w.__pmRecorderErrors!.push("getSnapshot() missing finite numeric tick during playing");
-          } else {
-            const arr = w.__pmSamples!;
-            const prev = arr.length > 0 ? (arr[arr.length - 1] as { tick?: number }) : null;
-            if (!prev || prev.tick !== s.tick) {
-              arr.push(s);
-              if (arr.length > 400) arr.shift();
-            }
-          }
-        }
-      } catch (err) {
-        w.__pmRecorderErrors!.push(
-          `getSnapshot() threw during recording: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      window.requestAnimationFrame(tick);
-    };
-    window.requestAnimationFrame(tick);
-  });
-}
-
-async function clearRecordedTrajectory(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const w = window as unknown as {
-      __pmSamples?: unknown[];
-      __pmRecorderErrors?: string[];
-      __pmSawPlaying?: boolean;
-    };
-    w.__pmSamples = [];
-    w.__pmRecorderErrors = [];
-    w.__pmSawPlaying = false;
-  });
-}
-
 async function waitForRecordedTick(
   page: Page,
   targetTick: number,
@@ -1267,9 +1242,9 @@ async function waitForRecordedTick(
   await page
     .waitForFunction(
       (t: number) => {
-        const w = window as unknown as { __pmSamples?: Array<{ tick?: number }> };
-        const arr = w.__pmSamples;
-        return Boolean(arr && arr.length > 0 && (arr[arr.length - 1]?.tick ?? 0) >= t);
+        const w = window as unknown as { __pmSamples?: Array<{ tick: number; phase: string }> };
+        const last = w.__pmSamples?.at(-1);
+        return Boolean(last && (last.tick >= t || last.phase !== "playing"));
       },
       targetTick,
       { timeout: maxWaitMs, polling: 16 },
@@ -1279,17 +1254,10 @@ async function waitForRecordedTick(
 
 async function drainRecordedTrajectory(
   page: Page,
-  gameplayMode: "action" | "sandbox-pointer" = "action",
+  gameplayMode: GameplayVerificationMode = "action",
 ): Promise<DrainedTrajectory> {
   const drained = await page
-    .evaluate(() => {
-      const w = window as unknown as { __pmSamples?: unknown[]; __pmRecorderErrors?: string[] };
-      const samples = w.__pmSamples ? [...w.__pmSamples] : [];
-      const errors = w.__pmRecorderErrors ? [...w.__pmRecorderErrors] : [];
-      w.__pmSamples = [];
-      w.__pmRecorderErrors = [];
-      return { samples, errors };
-    })
+    .evaluate<{ samples: unknown[]; errors: string[] }>(IN_PAGE_DRAIN_RECORDER_FN)
     .catch(() => ({ samples: [] as unknown[], errors: [] as string[] }));
 
   return parseDrainedTrajectory(drained.samples, drained.errors, gameplayMode);

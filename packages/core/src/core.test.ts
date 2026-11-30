@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  PlaytestEvidenceSchema,
   type BuiltArtifact,
   type CodingRunRequest,
   type CodingRunResult,
@@ -253,6 +254,7 @@ function makeEvidence(
     testSuiteVersion: suiteVersion,
     seed: 42,
     startSceneId: "cove-main",
+    gameplayMode: "action",
     hookDetected: promotable,
     smokePromotionAuthorized: false,
     verificationLevel: promotable ? "gameplay_verified" : "failed",
@@ -1174,7 +1176,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             return {
               evidenceId: "ev-" + ${JSON.stringify(boundary)},
               artifactDigestHex: artifact.artifactDigestHex,
-              testSuiteVersion: "1.0.0", seed: 42, startSceneId: "cove-main",
+              testSuiteVersion: "1.0.0", seed: 42, startSceneId: "cove-main", gameplayMode: "action",
               hookDetected: true, smokePromotionAuthorized: false, verificationLevel: "gameplay_verified", promotable: true,
               environments: [{ browserName: "chromium", browserVersion: "136", gpuBackend: "metal", renderMode: "hardware", webgl2Available: true, viewportId: "desktop", viewportWidth: 1280, viewportHeight: 720 }],
               assertions: [
@@ -2627,13 +2629,13 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         }
         expect(() => upgrade(strictProfile, snap1.sourceRev, "2.0.0")).toThrow(PromotionGateError);
         expect(() => upgrade(strictProfile)).toThrow(LedgerConflictError);
-        expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile).toEqual(legacyProfile);
+        expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile).toEqual({ ...legacyProfile, gameplayMode: "action" });
         expect(legacyDb.getProjectSyncState(legacyMeta.projectId)?.baselineSourceRev).toBe(snap1.sourceRev);
 
         await writeFile(path.join(ws, "src", "main.ts"), "export const migrated = true;");
         const migrated = await store.snapshotSource(ws);
         upgrade(strictProfile, migrated.sourceRev);
-        expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile).toEqual(strictProfile);
+        expect(legacyDb.getProjectPolicy(legacyMeta.projectId)?.profile).toEqual({ ...strictProfile, gameplayMode: "action" });
         expect(legacyDb.getProjectSyncState(legacyMeta.projectId)?.baselineSourceRev).toBe(migrated.sourceRev);
         expect(() => upgrade(legacyProfile, snap1.sourceRev)).toThrow(PromotionGateError);
       } finally {
@@ -3665,6 +3667,452 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         expect(ledger.getLatestInterruptedTurn(projectId)).toBeNull();
       } finally {
         ledger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces trusted playtest gameplayMode policy binding against src/config.json downgrades while allowing authorized sandbox-pointer projects", async () => {
+    const root = await makeTempDir();
+    try {
+      const makeConfig = (playtestMode?: "action" | "sandbox-pointer" | "generic-interactive") =>
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            specs: [
+              {
+                key: "speed",
+                label: "Speed",
+                type: "number",
+                min: 100,
+                max: 400,
+                step: 10,
+                defaultValue: 200,
+                category: "feel",
+              },
+            ],
+            values: { speed: 200 },
+            ...(playtestMode ? { playtestMode } : {}),
+          },
+          null,
+          2,
+        );
+
+      const emptySnapshot = (): SessionSnapshot => ({
+        formatVersion: 1,
+        adapterKind: "mock",
+        provider: "mock",
+        modelId: "mock-v1",
+        headerJson: "{}",
+        entriesJson: "[]",
+        activeLeafId: null,
+        savedAt: new Date().toISOString(),
+      });
+
+      const createSession = (onWorkspaceEdit: (workspaceDir: string) => Promise<void>): CodingSession => ({
+        adapterKind: "mock",
+        async run(req) {
+          await onWorkspaceEdit(req.workspaceDir);
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "Edited candidate",
+            inputTokens: 10,
+            outputTokens: 10,
+            costUsd: 0.001,
+            provider: "mock",
+            modelId: "mock-v1",
+            snapshot: emptySnapshot(),
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return emptySnapshot();
+        },
+        async restore() {},
+      });
+
+      // Part 1: Action project rejects rogue src/config.json downgrade to sandbox-pointer / generic-interactive
+      const actionDir = path.join(root, "action-proj");
+      await mkdir(actionDir, { recursive: true });
+      const actionEngine = makeFakeEngine();
+      await actionEngine.scaffold(actionDir, "sunlit-cove", "Action Game");
+      await writeFile(path.join(actionDir, "src", "config.json"), makeConfig(), "utf8");
+
+      const actionStore = new LocalCasStore(path.join(actionDir, ".pressmake", "cas"));
+      await actionStore.init();
+      const actionLedger = new LocalLedger(path.join(actionDir, ".pressmake", "ledger.sqlite"));
+      const actionMeta: ProjectMeta = {
+        projectId: "proj-action-policy",
+        name: "Action Game",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: new Date().toISOString(),
+      };
+      actionLedger.createProject(actionMeta);
+
+      const observedActionModes: Array<PlaytestProfile["gameplayMode"]> = [];
+      const actionPlaytest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          observedActionModes.push(params.profile.gameplayMode);
+          return makeEvidence(params.artifact.artifactDigestHex, true, "1.0.0");
+        },
+      };
+
+      let nextActionEdit: (dir: string) => Promise<void> = async (dir) => {
+        await writeFile(path.join(dir, "src", "main.ts"), "export const version = 1;\n", "utf8");
+      };
+      const actionOrch = new TurnOrchestrator({
+        project: actionMeta,
+        workspaceDir: actionDir,
+        store: actionStore,
+        ledger: actionLedger,
+        engine: actionEngine,
+        playtest: actionPlaytest,
+        session: createSession((dir) => nextActionEdit(dir)),
+      });
+
+      try {
+        const epoch = actionLedger.bumpWorkerEpoch(actionMeta.projectId);
+        const v1 = await actionOrch.execute({
+          commandId: "cmd-action-v1",
+          projectId: actionMeta.projectId,
+          kind: "create",
+          prompt: "Initial action game",
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:00:00.000Z",
+        });
+        expect(v1.committed).toBe(true);
+        expect(v1.revision?.revision).toBe(1);
+        expect(v1.evidence?.gameplayMode).toBe("action");
+        expect(observedActionModes).toEqual(["action"]);
+        expect(actionLedger.getEvidence(v1.revision!.evidenceId)?.gameplayMode).toBe("action");
+
+        // Rogue candidate edit attempts to downgrade playtestMode to sandbox-pointer in src/config.json
+        nextActionEdit = async (dir) => {
+          await writeFile(path.join(dir, "src", "main.ts"), "export const version = 2;\n", "utf8");
+          await writeFile(path.join(dir, "src", "config.json"), makeConfig("sandbox-pointer"), "utf8");
+        };
+        const ptrAfterV1 = actionLedger.getProject(actionMeta.projectId)!.pointers;
+        const rogueSandbox = await actionOrch.execute({
+          commandId: "cmd-action-rogue-sandbox",
+          projectId: actionMeta.projectId,
+          kind: "edit",
+          prompt: "Downgrade playtestMode to bypass action assertions",
+          expectedRevision: ptrAfterV1.previewRev!,
+          expectedCasVersion: ptrAfterV1.casVersion,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:01:00.000Z",
+        });
+        expect(rogueSandbox.committed).toBe(false);
+        expect(rogueSandbox.errorCode).toBe("PROMOTION_GATE_FAILED");
+        expect(rogueSandbox.errorMessage).toMatch(/Unauthorized playtestMode change/i);
+        expect(observedActionModes).toEqual(["action"]);
+        expect(actionLedger.getProject(actionMeta.projectId)!.pointers.previewRev).toBe(1);
+        expect(await readFile(path.join(actionDir, "src", "config.json"), "utf8")).not.toContain("sandbox-pointer");
+
+        // Rogue candidate edit attempting generic-interactive is also blocked
+        nextActionEdit = async (dir) => {
+          await writeFile(path.join(dir, "src", "config.json"), makeConfig("generic-interactive"), "utf8");
+        };
+        const rogueGeneric = await actionOrch.execute({
+          commandId: "cmd-action-rogue-generic",
+          projectId: actionMeta.projectId,
+          kind: "edit",
+          prompt: "Downgrade playtestMode to generic-interactive",
+          expectedRevision: ptrAfterV1.previewRev!,
+          expectedCasVersion: ptrAfterV1.casVersion,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:02:00.000Z",
+        });
+        expect(rogueGeneric.committed).toBe(false);
+        expect(rogueGeneric.errorCode).toBe("PROMOTION_GATE_FAILED");
+        expect(observedActionModes).toEqual(["action"]);
+
+        // Direct ledger.commitVerifiedRevision with unauthorized non-action evidence MUST throw PromotionGateError
+        // Recreate the legacy DB shape with no explicit mode.
+        const conn = new DatabaseSync(path.join(actionDir, ".pressmake", "ledger.sqlite"));
+        try {
+          conn.prepare("UPDATE projects SET playtest_profile_json = json_remove(playtest_profile_json, '$.gameplayMode') WHERE project_id = ?")
+            .run(actionMeta.projectId);
+        } finally {
+          conn.close();
+        }
+        const directBegin = actionLedger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-direct-unauth-mode",
+            projectId: actionMeta.projectId,
+            kind: "edit",
+            prompt: "Direct ledger bypass",
+            expectedRevision: ptrAfterV1.previewRev!,
+            expectedCasVersion: ptrAfterV1.casVersion,
+            workerEpoch: epoch,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: "2026-12-01T00:03:00.000Z",
+          },
+          "att-direct-unauth-mode",
+        );
+        const v1Rev = actionLedger.getRevision(actionMeta.projectId, 1)!;
+        actionLedger.recordAttemptBuildCandidate({
+          projectId: actionMeta.projectId,
+          attemptId: directBegin.attempt.attemptId,
+          expectedWorkerEpoch: epoch,
+          sourceRev: v1Rev.sourceRev,
+          artifactDigestHex: v1Rev.artifactDigestHex,
+          seed: 42,
+          startSceneId: "cove-main",
+        });
+        const forgedSandboxEv: PlaytestEvidence = {
+          ...makeEvidence(v1Rev.artifactDigestHex, true, "1.0.0"),
+          gameplayMode: "sandbox-pointer",
+        };
+        const callerOverride = { authorizedGameplayMode: "sandbox-pointer" };
+        expect(() =>
+          actionLedger.commitVerifiedRevision({
+            ...callerOverride,
+            projectId: actionMeta.projectId,
+            attemptId: directBegin.attempt.attemptId,
+            commandId: directBegin.attempt.commandId,
+            expectedRevision: ptrAfterV1.previewRev!,
+            expectedCasVersion: ptrAfterV1.casVersion,
+            expectedWorkerEpoch: epoch,
+            sourceRev: v1Rev.sourceRev,
+            artifactDigestHex: v1Rev.artifactDigestHex,
+            artifactDigestLabel: v1Rev.artifactDigestLabel,
+            evidence: forgedSandboxEv,
+            sessionSnapshot: emptySnapshot(),
+            summary: "Forged sandbox evidence",
+            expectedTestSuiteVersion: "1.0.0",
+          }),
+        ).toThrow(PromotionGateError);
+        actionLedger.finishAttemptUnsuccessful({
+          projectId: actionMeta.projectId,
+          attemptId: directBegin.attempt.attemptId,
+          commandId: directBegin.attempt.commandId,
+          expectedRevision: ptrAfterV1.previewRev!,
+          expectedCasVersion: ptrAfterV1.casVersion,
+          expectedWorkerEpoch: epoch,
+          status: "rejected",
+          errorCode: "PROMOTION_GATE_FAILED",
+          errorMessage: "Rejected forged mode",
+        });
+      } finally {
+        actionLedger.close();
+      }
+
+      // Part 2: An explicit action policy rejects non-action and ambiguous evidence.
+      const pinnedLedger = new LocalLedger(path.join(root, "pinned.sqlite"));
+      try {
+        const pinnedMeta: ProjectMeta = {
+          projectId: "proj-pinned-action",
+          name: "Pinned Action",
+          engineId: "phaser-2d",
+          skeletonId: "sunlit-cove",
+          servingProfile: "standard-static",
+          createdAt: new Date().toISOString(),
+        };
+        pinnedLedger.createProject(pinnedMeta);
+        pinnedLedger.registerProjectPolicy(
+          pinnedMeta.projectId,
+          { ...actionEngine.playtestProfile(pinnedMeta), gameplayMode: "action" },
+          "1.0.0",
+        );
+        const pinnedEpoch = pinnedLedger.bumpWorkerEpoch(pinnedMeta.projectId);
+        const pinnedBegin = pinnedLedger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-pinned-bypass",
+            projectId: pinnedMeta.projectId,
+            kind: "create",
+            prompt: "Pinned bypass",
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: pinnedEpoch,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: "2026-12-01T00:04:00.000Z",
+          },
+          "att-pinned-bypass",
+        );
+        const digest = sha256Hex("pinned-artifact");
+        const srcRev = sha256Hex("pinned-source");
+        pinnedLedger.recordAttemptBuildCandidate({
+          projectId: pinnedMeta.projectId,
+          attemptId: pinnedBegin.attempt.attemptId,
+          expectedWorkerEpoch: pinnedEpoch,
+          sourceRev: srcRev,
+          artifactDigestHex: digest,
+          seed: 42,
+          startSceneId: "cove-main",
+        });
+        expect(() =>
+          pinnedLedger.commitVerifiedRevision({
+            projectId: pinnedMeta.projectId,
+            attemptId: pinnedBegin.attempt.attemptId,
+            commandId: pinnedBegin.attempt.commandId,
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            expectedWorkerEpoch: pinnedEpoch,
+            sourceRev: srcRev,
+            artifactDigestHex: digest,
+            artifactDigestLabel: sha256Base32("pinned-artifact"),
+            evidence: { ...makeEvidence(digest, true, "1.0.0"), gameplayMode: "sandbox-pointer" },
+            sessionSnapshot: emptySnapshot(),
+            summary: "Pinned bypass attempt",
+            expectedTestSuiteVersion: "1.0.0",
+          }),
+        ).toThrow(PromotionGateError);
+
+        // Historical evidence remains readable but cannot authorize a new promotion.
+        const { gameplayMode: _mode, ...withoutMode } = makeEvidence(digest, true, "1.0.0");
+        const legacyEvidence = PlaytestEvidenceSchema.parse(withoutMode);
+        expect(legacyEvidence.gameplayMode).toBeUndefined();
+        const commit = {
+          projectId: pinnedMeta.projectId,
+          attemptId: pinnedBegin.attempt.attemptId,
+          commandId: pinnedBegin.attempt.commandId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          expectedWorkerEpoch: pinnedEpoch,
+          sourceRev: srcRev,
+          artifactDigestHex: digest,
+          artifactDigestLabel: sha256Base32("pinned-artifact"),
+          evidence: legacyEvidence,
+          sessionSnapshot: emptySnapshot(),
+          summary: "Revalidated action evidence",
+          expectedTestSuiteVersion: "1.0.0",
+        };
+        expect(() => pinnedLedger.commitVerifiedRevision(commit)).toThrow(/does not identify the gameplay mode/);
+        const revalidated = pinnedLedger.commitVerifiedRevision({
+          ...commit,
+          evidence: { ...legacyEvidence, gameplayMode: "action" },
+        });
+        expect(revalidated.revision.revision).toBe(1);
+      } finally {
+        pinnedLedger.close();
+      }
+
+      // Part 3: Authorized sandbox-pointer template commits cleanly with evidence.gameplayMode === "sandbox-pointer"
+      const sandboxDir = path.join(root, "sandbox-proj");
+      await mkdir(sandboxDir, { recursive: true });
+      const baseEngine = makeFakeEngine();
+      const sandboxEngine: EngineAdapter = {
+        ...baseEngine,
+        playtestProfile: project => ({ ...baseEngine.playtestProfile(project), gameplayMode: "sandbox-pointer" }),
+      };
+      await sandboxEngine.scaffold(sandboxDir, "cozy-garden", "Cozy Garden");
+      await writeFile(path.join(sandboxDir, "src", "config.json"), makeConfig("sandbox-pointer"), "utf8");
+
+      const sandboxStore = new LocalCasStore(path.join(sandboxDir, ".pressmake", "cas"));
+      await sandboxStore.init();
+      const sandboxLedger = new LocalLedger(path.join(sandboxDir, ".pressmake", "ledger.sqlite"));
+      const sandboxMeta: ProjectMeta = {
+        projectId: "proj-sandbox-authorized",
+        name: "Cozy Garden",
+        engineId: "phaser-2d",
+        skeletonId: "cozy-garden",
+        servingProfile: "standard-static",
+        createdAt: new Date().toISOString(),
+      };
+      sandboxLedger.createProject(sandboxMeta);
+
+      const observedSandboxModes: Array<PlaytestProfile["gameplayMode"]> = [];
+      const sandboxPlaytest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          observedSandboxModes.push(params.profile.gameplayMode);
+          const readOnly = new DatabaseSync(path.join(sandboxDir, ".pressmake", "ledger.sqlite"), { readOnly: true });
+          try {
+            expect(readOnly.prepare("SELECT expected_gameplay_mode FROM attempts WHERE status = 'playtesting'").get())
+              .toMatchObject({ expected_gameplay_mode: "sandbox-pointer" });
+          } finally {
+            readOnly.close();
+          }
+          return { ...makeEvidence(params.artifact.artifactDigestHex, true, "1.0.0"), gameplayMode: "sandbox-pointer" };
+        },
+      };
+
+      let nextSandboxEdit: (dir: string) => Promise<void> = async (dir) => {
+        await writeFile(path.join(dir, "src", "main.ts"), "export const garden = 1;\n", "utf8");
+      };
+      const sandboxOrch = new TurnOrchestrator({
+        project: sandboxMeta,
+        workspaceDir: sandboxDir,
+        store: sandboxStore,
+        ledger: sandboxLedger,
+        engine: sandboxEngine,
+        playtest: sandboxPlaytest,
+        session: createSession((dir) => nextSandboxEdit(dir)),
+      });
+
+      try {
+        const epoch = sandboxLedger.bumpWorkerEpoch(sandboxMeta.projectId);
+        const v1 = await sandboxOrch.execute({
+          commandId: "cmd-sandbox-v1",
+          projectId: sandboxMeta.projectId,
+          kind: "create",
+          prompt: "Build cozy garden",
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:05:00.000Z",
+        });
+        expect(v1.committed).toBe(true);
+        expect(v1.revision?.revision).toBe(1);
+        expect(v1.evidence?.gameplayMode).toBe("sandbox-pointer");
+        expect(observedSandboxModes).toEqual(["sandbox-pointer"]);
+        expect(sandboxLedger.getEvidence(v1.revision!.evidenceId)?.gameplayMode).toBe("sandbox-pointer");
+
+        const ptrV1 = sandboxLedger.getProject(sandboxMeta.projectId)!.pointers;
+        nextSandboxEdit = async (dir) => {
+          await writeFile(path.join(dir, "src", "main.ts"), "export const garden = 2;\n", "utf8");
+        };
+        const v2 = await sandboxOrch.execute({
+          commandId: "cmd-sandbox-v2",
+          projectId: sandboxMeta.projectId,
+          kind: "edit",
+          prompt: "Add flowers",
+          expectedRevision: ptrV1.previewRev!,
+          expectedCasVersion: ptrV1.casVersion,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:06:00.000Z",
+        });
+        expect(v2.committed).toBe(true);
+        expect(v2.revision?.revision).toBe(2);
+        expect(v2.evidence?.gameplayMode).toBe("sandbox-pointer");
+        expect(observedSandboxModes).toEqual(["sandbox-pointer", "sandbox-pointer"]);
+
+        // Switching from authorized sandbox-pointer to unauthorized generic-interactive is blocked
+        const ptrV2 = sandboxLedger.getProject(sandboxMeta.projectId)!.pointers;
+        nextSandboxEdit = async (dir) => {
+          await writeFile(path.join(dir, "src", "config.json"), makeConfig("generic-interactive"), "utf8");
+        };
+        const unauthorizedSwitch = await sandboxOrch.execute({
+          commandId: "cmd-sandbox-rogue-switch",
+          projectId: sandboxMeta.projectId,
+          kind: "edit",
+          prompt: "Switch mode to generic-interactive",
+          expectedRevision: ptrV2.previewRev!,
+          expectedCasVersion: ptrV2.casVersion,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-01T00:07:00.000Z",
+        });
+        expect(unauthorizedSwitch.committed).toBe(false);
+        expect(unauthorizedSwitch.errorCode).toBe("PROMOTION_GATE_FAILED");
+      } finally {
+        sandboxLedger.close();
       }
     } finally {
       await rm(root, { recursive: true, force: true });

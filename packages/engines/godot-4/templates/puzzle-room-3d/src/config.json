@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "playtestMode": "sandbox-pointer",
+  "touchControls": "none",
+  "defaultSeed": 42,
+  "specs": [
+    {
+      "key": "cameraZoom",
+      "label": "等距镜头缩放",
+      "type": "number",
+      "unit": "x",
+      "min": 0.75,
+      "max": 1.35,
+      "step": 0.05,
+      "defaultValue": 1,
+      "category": "presentation"
+    },
+    {
+      "key": "cratePushSpeed",
+      "label": "推箱响应速度",
+      "type": "number",
+      "unit": "m/s",
+      "min": 4,
+      "max": 16,
+      "step": 1,
+      "defaultValue": 9,
+      "category": "feel"
+    },
+    {
+      "key": "roomGlow",
+      "label": "密室符文辉光",
+      "type": "number",
+      "unit": "x",
+      "min": 0.4,
+      "max": 1.8,
+      "step": 0.1,
+      "defaultValue": 1.1,
+      "category": "presentation"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱晶体浮动与闪烁",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "cameraZoom": 1,
+    "cratePushSpeed": 9,
+    "roomGlow": 1.1,
+    "reducedMotion": false
+  }
+}

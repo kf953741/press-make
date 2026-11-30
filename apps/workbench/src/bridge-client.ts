@@ -1,5 +1,11 @@
 import { isOnTuningStepGrid, type TuningParamSpec } from "@pressmake/protocol";
-import type { ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
+import type {
+  ProjectedStageObject,
+  StageProfilerHealth,
+  StageProfilerSample,
+  StageProjectionPerf,
+  StageProjectionSnapshot,
+} from "./types.js";
 import { isComposerImeActive } from "./workshop-helpers.js";
 
 export type BridgeMode = "disconnected" | "connecting" | "connected" | "legacy";
@@ -171,6 +177,7 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     const parsed = parseProjectedStageObject(item);
     if (parsed) objects.push(parsed);
   }
+  const perf = parseStageProjectionPerf(m.perf);
   return {
     sceneId: m.sceneId,
     seed: m.seed,
@@ -185,6 +192,127 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     selectedObjectId: typeof m.selectedObjectId === "string" ? m.selectedObjectId : null,
     viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr },
     objects,
+    ...(perf ? { perf } : {}),
+  };
+}
+
+const MAX_PERF_FPS = 1000;
+const MAX_PERF_FRAME_TIME_MS = 10_000;
+const MAX_PERF_HEAP_USED_MB = 65_536;
+const MAX_ESTIMATE_DT_MS = 10_000;
+const MAX_EMA_DT_MS = 2000;
+const MAX_STALL_HOLD_MS = 1500;
+
+function parsePositiveBoundedNumber(raw: unknown, max: number): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw > max) return undefined;
+  return raw;
+}
+
+function parseStageProjectionPerf(raw: unknown): StageProjectionPerf | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const p = raw as Record<string, unknown>;
+  const fps = parsePositiveBoundedNumber(p.fps, MAX_PERF_FPS);
+  const frameTimeMs = parsePositiveBoundedNumber(p.frameTimeMs, MAX_PERF_FRAME_TIME_MS);
+  const heapUsedMb = parsePositiveBoundedNumber(p.heapUsedMb, MAX_PERF_HEAP_USED_MB);
+  if (fps === undefined && frameTimeMs === undefined && heapUsedMb === undefined) return undefined;
+  return {
+    ...(fps !== undefined ? { fps } : {}),
+    ...(frameTimeMs !== undefined ? { frameTimeMs } : {}),
+    ...(heapUsedMb !== undefined ? { heapUsedMb } : {}),
+  };
+}
+
+function roundOneDecimal(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function classifyStageProfilerHealth(fps: number | null): StageProfilerHealth {
+  if (fps === null || !Number.isFinite(fps) || fps <= 0) return "unknown";
+  if (fps >= 50) return "good";
+  if (fps >= 30) return "warn";
+  return "bad";
+}
+
+/**
+ * Pure rolling stage profiler helper.
+ * Prefers game-reported `perf.fps` / `perf.frameTimeMs` / `perf.heapUsedMb` when present,
+ * and falls back to smoothed tick-rate estimation for games that omit `perf`.
+ */
+export function computeStageProfilerSample(
+  prev: StageProfilerSample | null,
+  next: StageProjectionSnapshot,
+  nowMs: number,
+): StageProfilerSample {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : (prev?.timestampMs ?? 0);
+  const perf = next.perf;
+  const reportedFps = parsePositiveBoundedNumber(perf?.fps, MAX_PERF_FPS);
+  const reportedFrameTimeMs = parsePositiveBoundedNumber(perf?.frameTimeMs, MAX_PERF_FRAME_TIME_MS);
+  const heapUsedMb =
+    parsePositiveBoundedNumber(perf?.heapUsedMb, MAX_PERF_HEAP_USED_MB) !== undefined
+      ? roundOneDecimal(perf!.heapUsedMb!)
+      : null;
+
+  const sameScenario = prev && prev.sceneId === next.sceneId && prev.seed === next.seed;
+  if (sameScenario && next.tick === prev.tick) {
+    const ageMs = safeNow - prev.timestampMs;
+    return ageMs >= MAX_STALL_HOLD_MS
+      ? { ...prev, fps: null, frameTimeMs: null, heapUsedMb: null, source: "none", health: "unknown" }
+      : prev;
+  }
+
+  if (reportedFps !== undefined || reportedFrameTimeMs !== undefined) {
+    const fps = roundOneDecimal(
+      reportedFps !== undefined ? reportedFps : Math.min(MAX_PERF_FPS, 1000 / reportedFrameTimeMs!),
+    );
+    const frameTimeMs = roundOneDecimal(
+      reportedFrameTimeMs !== undefined ? reportedFrameTimeMs : Math.min(MAX_PERF_FRAME_TIME_MS, 1000 / fps),
+    );
+    return {
+      timestampMs: safeNow,
+      tick: next.tick,
+      sceneId: next.sceneId,
+      seed: next.seed,
+      fps,
+      frameTimeMs,
+      heapUsedMb,
+      source: "perf",
+      health: classifyStageProfilerHealth(fps),
+    };
+  }
+
+  let fps: number | null = null;
+  let frameTimeMs: number | null = null;
+  let source: "perf" | "estimated" | "none" = "none";
+
+  if (
+    sameScenario &&
+    Number.isFinite(nowMs) &&
+    Number.isFinite(prev.timestampMs)
+  ) {
+    const dtMs = safeNow - prev.timestampMs;
+    const dtTicks = next.tick - prev.tick;
+    if (dtMs > 0 && dtMs <= MAX_ESTIMATE_DT_MS && dtTicks > 0) {
+      const rawFps = Math.max(0.1, Math.min(240, (dtTicks * 1000) / dtMs));
+      const smoothed =
+        prev.fps !== null && prev.source === "estimated" && dtMs <= MAX_EMA_DT_MS
+          ? prev.fps * 0.65 + rawFps * 0.35
+          : rawFps;
+      fps = roundOneDecimal(smoothed);
+      frameTimeMs = roundOneDecimal(Math.min(MAX_PERF_FRAME_TIME_MS, 1000 / smoothed));
+      source = "estimated";
+    }
+  }
+
+  return {
+    timestampMs: safeNow,
+    tick: next.tick,
+    sceneId: next.sceneId,
+    seed: next.seed,
+    fps,
+    frameTimeMs,
+    heapUsedMb,
+    source,
+    health: classifyStageProfilerHealth(fps),
   };
 }
 

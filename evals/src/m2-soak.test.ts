@@ -292,6 +292,7 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
             testSuiteVersion: "1.0.0",
             seed: params.seed,
             startSceneId: params.startSceneId,
+            gameplayMode: params.profile.gameplayMode ?? "action",
             hookDetected: true,
             smokePromotionAuthorized: false,
             verificationLevel: shouldFail ? "failed" : "gameplay_verified",

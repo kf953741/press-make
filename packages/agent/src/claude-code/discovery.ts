@@ -8,7 +8,7 @@ import {
   type ClaudeCodeDiscoveryStatus,
   type ClaudeCodeModelInfo,
 } from "@pressmake/protocol";
-import { augmentPosixCodexPath } from "../codex/discovery.js";
+import { augmentPosixCodexPath, resolveHealthyTempDir } from "../codex/discovery.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -105,6 +105,10 @@ export function buildClaudeCodeChildEnv(
       ...(opts?.extraPathDirs ? { extraDirs: opts.extraPathDirs } : {}),
     });
   }
+  const healthyTmp = resolveHealthyTempDir(out);
+  out.TMPDIR = healthyTmp;
+  out.TMP = healthyTmp;
+  out.TEMP = healthyTmp;
   return out;
 }
 

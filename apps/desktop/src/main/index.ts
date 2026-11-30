@@ -1,15 +1,17 @@
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { BrowserWindow, app, dialog, protocol, session, type Session } from "electron";
+import { resolveHealthyTempDir } from "@pressmake/agent";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
   extractZipEntries,
   verifyItchHtml5Zip,
+  type BuildDraftPreviewResult,
   type PreviewSessionInfo,
   type SecretStore,
   type StudioProjectSnapshot,
@@ -37,6 +39,16 @@ import { watchWorkbenchDevReload } from "./workbench-dev-reload.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
 
 const APP_USER_MODEL_ID = "com.pressmake.desktop";
+
+// Self-heal stale/unwritable inherited TMPDIR/TMP/TEMP before any worker, probe, or mkdtemp runs.
+(function ensureHealthyProcessTempDir() {
+  const healthy = resolveHealthyTempDir(process.env, {
+    privateFallbackDir: path.join(os.homedir(), ".pressmake-tmp"),
+  });
+  process.env.TMPDIR = healthy;
+  process.env.TEMP = healthy;
+  process.env.TMP = healthy;
+})();
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
 const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
 const FORCE_CANVAS2D = IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && process.env.PRESSMAKE_FORCE_CANVAS2D === "1";
@@ -697,16 +709,43 @@ async function runPackagedSmokeVerification(params: {
     const draftNonceJson = draftNonceResp.ok
       ? ((await draftNonceResp.json()) as { protocolVersion?: number; nonce?: string; parentOrigin?: string })
       : null;
+    const draftScope = { projectId: createdSnap.project.projectId, projectSessionId: createdSnap.projectSessionId };
+    const sourceRecords = path.join(createdSnap.workspaceDir, ".pressmake", "cas", "sources");
+    const sourcesBeforeDraft = (await readdir(sourceRecords)).sort();
+    const isolatedDraft = (await contents.executeJavaScript(
+      `window.pressmakeDesktop.startDraftPreview(${JSON.stringify({
+        ...draftScope, expectedBaseRevision: 0, expectedBaseCasVersion: 0, tuningPatch: { turnRate: 4.1 },
+      })})`,
+    )) as BuildDraftPreviewResult;
+    let isolatedDraftOk = false;
+    if (!isolatedDraft.superseded) {
+      const response = await fetch(`${isolatedDraft.baseUrl}/`);
+      const csp = response.headers.get("content-security-policy") ?? "";
+      await response.arrayBuffer();
+      const stopped = (await contents.executeJavaScript(
+        `window.pressmakeDesktop.stopDraftPreview(${JSON.stringify(draftScope)})`,
+      )) as { stoppedActiveDraft: boolean };
+      const stoppedServing = await fetch(isolatedDraft.baseUrl).then(() => false, () => true);
+      const sourcesAfterDraft = (await readdir(sourceRecords)).sort();
+      isolatedDraftOk = response.ok && csp.includes("connect-src 'self' data: blob:") &&
+        csp.includes(`frame-ancestors ${WORKBENCH_ORIGIN}`) &&
+        isolatedDraft.isDraft && isolatedDraft.baseRevision === null &&
+        isolatedDraft.origin !== draftPreview.origin &&
+        isolatedDraft.artifactDigestHex !== draftPreview.artifactDigestHex &&
+        stopped.stoppedActiveDraft && stoppedServing &&
+        JSON.stringify(sourcesBeforeDraft) === JSON.stringify(sourcesAfterDraft);
+    }
     record(
       "instant_draft_preview_before_v1",
       missingSessionPreviewBlocked &&
+        isolatedDraftOk &&
         draftPreview.revision === null &&
         draftPreview.isPrebuiltSample === true &&
         draftPreview.bridgeNonce.length >= 16 &&
         draftNonceJson?.protocolVersion === 1 &&
         draftNonceJson?.nonce === draftPreview.bridgeNonce &&
         draftNonceJson?.parentOrigin === WORKBENCH_ORIGIN,
-      `missingSessionBlocked=${missingSessionPreviewBlocked}, rev=${String(draftPreview.revision)}, sample=${draftPreview.isPrebuiltSample}, nonceOk=${draftNonceJson?.nonce === draftPreview.bridgeNonce}`,
+      `missingSessionBlocked=${missingSessionPreviewBlocked}, rev=${String(draftPreview.revision)}, sample=${draftPreview.isPrebuiltSample}, nonceOk=${draftNonceJson?.nonce === draftPreview.bridgeNonce}, isolatedDraftOk=${isolatedDraftOk}`,
     );
 
     const projectDb = new DatabaseSync(path.join(createdSnap.workspaceDir, ".pressmake", "ledger.sqlite"), {
@@ -726,7 +765,7 @@ async function runPackagedSmokeVerification(params: {
     )) as StudioProjectSnapshot;
     record(
       "zero_key_v1_electron_playtest",
-      Boolean(v1Res.committed && v1Res.revision?.revision === 1 &&
+      Boolean(v1Res.committed && v1Res.revision?.revision === 1 && v1Res.evidence?.gameplayMode === "action" &&
         stateAfterV1.pointers.previewRev === 1 && projectJournalMode === "wal"),
       `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, projectJournalMode=${projectJournalMode}, err=${v1Res.errorMessage ?? "none"}, assertions=${JSON.stringify(v1Res.evidence?.assertions.filter((a) => !a.passed) ?? [])}`,
     );

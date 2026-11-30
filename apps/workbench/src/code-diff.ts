@@ -72,6 +72,33 @@ export function createCodeDiff(context: CodeDiffContext) {
   }
 
   let codeEditor: CodeEditorController | null = null;
+  let buildingDraftSession: string | null = null;
+
+  function getCodeDraftEdits(snap: StudioProjectSnapshot) {
+    const dirty = [...localState.codeDrafts.entries()].filter(([, draft]) => isDirtyCodeDraft(draft));
+    if (dirty.some(([, draft]) => draft.diskChanged || !isDraftBoundToSnapshot(draft, snap))) return null;
+    return dirty.map(([path, draft]) => ({ path, content: draft.content }));
+  }
+
+  async function handleDraftPreview(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap) return;
+    if (buildingDraftSession === snap.projectSessionId) {
+      await context.preview.stopDraftPreview();
+      return;
+    }
+    if (!canEditCode(snap)) return;
+    const edits = getCodeDraftEdits(snap);
+    if (!edits) return;
+    buildingDraftSession = snap.projectSessionId;
+    updateCodeEditorChrome();
+    try {
+      await context.preview.startDraftPreview(edits);
+    } finally {
+      if (buildingDraftSession === snap.projectSessionId) buildingDraftSession = null;
+      updateCodeEditorChrome();
+    }
+  }
 
   function isDirtyCodeDraft(draft: CodeDraft): boolean {
     return draft.content !== draft.originalContent;
@@ -112,6 +139,10 @@ export function createCodeDiff(context: CodeDiffContext) {
     dom.btnExportSourceZip.disabled = !context.exporter.getExportTarget();
     dom.btnCodeRevert.disabled = !dirty || projectState.projectSwitching || localState.codeLoading || shell.isAnyWriteRunning();
     dom.btnCodeSave.disabled = !dirty || !canEdit || versionConflict || diskConflict;
+    const buildingDraft = Boolean(snap && buildingDraftSession === snap.projectSessionId);
+    dom.btnCodePreview.disabled = !desktop.startDraftPreview || !desktop.stopDraftPreview ||
+      (!buildingDraft && (!canEdit || !snap || getCodeDraftEdits(snap) === null));
+    dom.btnCodePreview.textContent = buildingDraft ? "取消草稿构建" : "预览草稿";
 
     const content = draft?.content.replace(/\r\n?/g, "\n") ?? "";
     if (codeEditor) {
@@ -1019,6 +1050,7 @@ export function createCodeDiff(context: CodeDiffContext) {
       void openCodeFile(selected);
       updateCodeEditorChrome();
     });
+    dom.btnCodePreview.addEventListener("click", () => void handleDraftPreview());
     dom.btnCodeSave.addEventListener("click", () => void handleSaveManualCodeEdit());
   }
 

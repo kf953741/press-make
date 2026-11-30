@@ -7,6 +7,7 @@ import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodingRunResult, RuntimeEvent, TurnCommand } from "@pressmake/protocol";
 import { sha256FileStreaming } from "@pressmake/protocol/node";
+import { resolveHealthyTempDir } from "./codex/discovery.js";
 import * as codexImages from "./codex/images.js";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
@@ -305,11 +306,24 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it("selects the exact trimmed writable temp path in TMPDIR, TEMP, TMP order", async () => {
+    const temp = path.join(tempDir, "temp");
+    const tmp = path.join(tempDir, "tmp");
+    await mkdir(temp);
+    await mkdir(tmp);
+    const invalid = path.join(tempDir, "missing");
+    expect(resolveHealthyTempDir({ TMPDIR: `  ${tmp}  `, TEMP: temp, TMP: invalid })).toBe(tmp);
+    expect(resolveHealthyTempDir({ TMPDIR: invalid, TEMP: `  ${temp}  `, TMP: tmp })).toBe(temp);
+    expect(resolveHealthyTempDir({ TMPDIR: invalid, TEMP: invalid, TMP: `  ${tmp}  ` })).toBe(tmp);
+    expect(await import("node:fs/promises").then(fs => fs.readdir(temp))).toEqual([]);
+  });
+
   it("strips BYOK secrets from Codex env, augments macOS Finder PATH, redacts 401 echoed keys, and binds BYOK presets", async () => {
     const clean = buildCodexChildEnv({
       PATH: ["/usr/bin", "/bin"].join(path.delimiter),
       HOME: "/tmp/home",
       CODEX_HOME: "/tmp/codex-home",
+      TMPDIR: "/nonexistent/pressmake-stale-tmpdir-abc123",
       OPENAI_API_KEY: "sk-canary-must-be-stripped",
       ANTHROPIC_API_KEY: "ant-canary-must-be-stripped",
       PRESSMAKE_SECRET_TOKEN: "pm-canary",
@@ -320,6 +334,8 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
       expect(clean.PATH?.split(path.delimiter)).toContain("/opt/homebrew/bin");
     }
     expect(clean.CODEX_HOME).toBe("/tmp/codex-home");
+    expect(clean.TMPDIR).toBeTruthy();
+    expect(clean.TMPDIR).not.toBe("/nonexistent/pressmake-stale-tmpdir-abc123");
     expect(clean.OPENAI_API_KEY).toBeUndefined();
     expect(clean.ANTHROPIC_API_KEY).toBeUndefined();
     expect(clean.PRESSMAKE_SECRET_TOKEN).toBeUndefined();

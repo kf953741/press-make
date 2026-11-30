@@ -419,6 +419,12 @@ export function attachStudioHost(
       case "stopPreview":
         await host.stopPreview();
         return { ok: true };
+      case "startDraftPreview":
+        return host.startDraftPreview(req.params as Parameters<StudioHost["startDraftPreview"]>[0]);
+      case "stopDraftPreview": {
+        const stoppedActiveDraft = await host.stopDraftPreview(req.params as Parameters<StudioHost["stopDraftPreview"]>[0]);
+        return { ok: true, stoppedActiveDraft };
+      }
       case "startLanPreview":
         return host.startLanPreview(req.params as Parameters<StudioHost["startLanPreview"]>[0]);
       case "stopLanPreview":

@@ -105,6 +105,10 @@ export interface ProjectPlaytestPolicy {
   expectedSuiteVersion: string;
 }
 
+function withExplicitGameplayMode(profile: PlaytestProfile): PlaytestProfile {
+  return { ...profile, gameplayMode: profile.gameplayMode ?? "action" };
+}
+
 export function isMonotonicGodotUpgrade(
   current: ProjectPlaytestPolicy,
   next: ProjectPlaytestPolicy,
@@ -120,7 +124,8 @@ export function isMonotonicGodotUpgrade(
     to.bootTimeoutMs > from.bootTimeoutMs ||
     from.defaultSeed !== to.defaultSeed ||
     (from.defaultSceneId !== to.defaultSceneId &&
-      !(from.defaultSceneId === "main" && to.defaultSceneId === "lantern-main"))
+      !(from.defaultSceneId === "main" && to.defaultSceneId === "lantern-main")) ||
+    (from.gameplayMode ?? "action") !== (to.gameplayMode ?? "action")
   ) return false;
 
   const fromWaivers = new Set(from.waivedConsolePatterns);
@@ -308,6 +313,7 @@ export class LocalLedger {
         candidate_digest_hex TEXT,
         expected_seed INTEGER,
         expected_scene_id TEXT,
+        expected_gameplay_mode TEXT,
         evidence_id TEXT,
         error_code TEXT,
         error_message TEXT,
@@ -451,6 +457,9 @@ export class LocalLedger {
       if (!attemptCols.some((column) => column.name === "prompt")) {
         this.db.exec(`ALTER TABLE attempts ADD COLUMN prompt TEXT`);
       }
+      if (!attemptCols.some((column) => column.name === "expected_gameplay_mode")) {
+        this.db.exec(`ALTER TABLE attempts ADD COLUMN expected_gameplay_mode TEXT`);
+      }
       const opCols = this.db.prepare(`PRAGMA table_info(asset_generation_ops)`).all();
       if (!opCols.some((column) => column.name === "generation_input_json")) {
         this.db.exec(`ALTER TABLE asset_generation_ops ADD COLUMN generation_input_json TEXT`);
@@ -540,7 +549,7 @@ export class LocalLedger {
         meta.engineId,
         meta.skeletonId,
         meta.servingProfile,
-        initialPolicy ? JSON.stringify(initialPolicy.profile) : null,
+        initialPolicy ? JSON.stringify(withExplicitGameplayMode(initialPolicy.profile)) : null,
         initialPolicy ? initialPolicy.expectedSuiteVersion : null,
         now,
         now,
@@ -800,12 +809,13 @@ export class LocalLedger {
     if (!expectedSuiteVersion.trim()) {
       throw new Error("expectedSuiteVersion must be non-empty");
     }
+    const explicitProfile = withExplicitGameplayMode(profile);
     this.runTransaction(() => {
       const existing = this.getProjectPolicy(projectId);
       if (existing) {
         const sameProfile =
-          canonicalJson(stripUndefinedForJson(existing.profile)) ===
-          canonicalJson(stripUndefinedForJson(profile));
+          canonicalJson(stripUndefinedForJson(withExplicitGameplayMode(existing.profile))) ===
+          canonicalJson(stripUndefinedForJson(explicitProfile));
         const sameSuite = existing.expectedSuiteVersion === expectedSuiteVersion;
         if (sameProfile && sameSuite) {
           return;
@@ -821,7 +831,7 @@ export class LocalLedger {
            SET playtest_profile_json = ?, expected_suite_version = ?, updated_at = ?
            WHERE project_id = ? AND playtest_profile_json IS NULL AND expected_suite_version IS NULL`,
         )
-        .run(JSON.stringify(profile), expectedSuiteVersion, now, projectId);
+        .run(JSON.stringify(explicitProfile), expectedSuiteVersion, now, projectId);
       if (res.changes !== 1) {
         throw new Error(`Project not found or policy concurrently set: ${projectId}`);
       }
@@ -852,7 +862,7 @@ export class LocalLedger {
            SET playtest_profile_json = ?, baseline_source_rev = COALESCE(?, baseline_source_rev), updated_at = ?
            WHERE project_id = ?`,
         )
-        .run(JSON.stringify(policy.profile), baselineSourceRev ?? null, new Date().toISOString(), projectId);
+        .run(JSON.stringify(withExplicitGameplayMode(policy.profile)), baselineSourceRev ?? null, new Date().toISOString(), projectId);
     });
   }
 
@@ -1169,6 +1179,7 @@ export class LocalLedger {
         );
       }
 
+      const gameplayMode = this.getProjectPolicy(command.projectId)?.profile.gameplayMode ?? "action";
       const startedAt = new Date().toISOString();
       const attemptPrompt =
         (command.kind === "create" || command.kind === "edit") && typeof command.prompt === "string" && command.prompt.trim()
@@ -1178,8 +1189,9 @@ export class LocalLedger {
         .prepare(
           `INSERT INTO attempts (
             attempt_id, command_id, request_fingerprint, project_id,
-            base_revision, base_cas_version, worker_epoch, kind, status, prompt, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
+            base_revision, base_cas_version, worker_epoch, kind, status, prompt,
+            expected_gameplay_mode, started_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
         )
         .run(
           attemptId,
@@ -1191,6 +1203,7 @@ export class LocalLedger {
           command.workerEpoch,
           command.kind,
           attemptPrompt,
+          gameplayMode,
           startedAt,
         );
 
@@ -1465,7 +1478,7 @@ export class LocalLedger {
   /**
    * Single authoritative SQLite WAL (`synchronous=FULL`) commit entry:
    * - Reads trusted `PlaytestProfile` & `expectedSuiteVersion` strictly from DB (`projects`)
-   * - Reads attempt-bound `(candidate_source_rev, candidate_digest_hex, expected_seed, expected_scene_id)` from `attempts`
+   * - Reads the candidate digest, source, scenario and gameplay mode bound in `attempts`
    * - Runs `evaluatePromotionGate` against DB-trusted policy (caller CANNOT weaken gate!)
    * - Commits revision + evidence + session snapshot while RETAINING `active_attempt_id` & setting
    *   `pending_sync_source_rev = sourceRev` until caller finishes lease-protected `completeWorkspaceSync`!
@@ -1534,7 +1547,7 @@ export class LocalLedger {
       // Verify attempt-bound candidate sourceRev / artifactDigestHex / seed / sceneId from DB!
       const attRow = this.db
         .prepare(
-          `SELECT candidate_source_rev, candidate_digest_hex, expected_seed, expected_scene_id
+          `SELECT candidate_source_rev, candidate_digest_hex, expected_seed, expected_scene_id, expected_gameplay_mode
            FROM attempts
            WHERE attempt_id = ? AND project_id = ? AND command_id = ? AND worker_epoch = ?`,
         )
@@ -1549,6 +1562,7 @@ export class LocalLedger {
             candidate_digest_hex: string | null;
             expected_seed: number | null;
             expected_scene_id: string | null;
+            expected_gameplay_mode: string | null;
           }
         | undefined;
       if (
@@ -1573,11 +1587,17 @@ export class LocalLedger {
         );
       }
 
+      const expectedGameplayMode = policy.profile.gameplayMode ?? "action";
+      if (attRow.expected_gameplay_mode !== expectedGameplayMode) {
+        throw new PromotionGateError("Attempt gameplay mode is missing or conflicts with DB-trusted policy");
+      }
+
       const gate = evaluatePromotionGate(evidence, policy.profile, {
         artifactDigestHex: attRow.candidate_digest_hex,
         testSuiteVersion: policy.expectedSuiteVersion,
         seed: Number(attRow.expected_seed),
         startSceneId: attRow.expected_scene_id,
+        gameplayMode: expectedGameplayMode,
       });
       if (!gate.promotable) {
         throw new PromotionGateError(

@@ -18,7 +18,6 @@ import type { PlaytestExecutor } from "@pressmake/core";
 import {
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
-  IN_PAGE_INSTALL_RECORDER_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
@@ -27,10 +26,12 @@ import {
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
+  inPageInstallRecorder,
   missingRequiredMetrics,
   parseDrainedTrajectory,
   startSealedArtifactServer,
   type DrainedTrajectory,
+  type GameplayVerificationMode,
   type InputDeliveryBoundary,
   type RuntimeProbeResult,
   type SealedArtifactServer,
@@ -69,6 +70,7 @@ const CDP_KEY_MAP: Record<string, { key: string; code: string; vk: number; text?
   ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
   ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
   ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  KeyD: { key: "d", code: "KeyD", vk: 68, text: "d" },
   KeyR: { key: "r", code: "KeyR", vk: 82, text: "r" },
 };
 
@@ -726,7 +728,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError && probe.hasHook) {
-        await evalVoid(ctrlHandle, IN_PAGE_INSTALL_RECORDER_FN, params.signal);
+        await evalVoid(ctrlHandle, inPageInstallRecorder(gameplayMode), params.signal);
       }
 
       let startInteractionError: string | undefined;
@@ -857,7 +859,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           await navigateWithTimeout(inputHandle, url, params.profile.bootTimeoutMs, params.signal);
           await waitForBootReady(inputHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
           await sleep(160, params.signal);
-          await evalVoid(inputHandle, IN_PAGE_INSTALL_RECORDER_FN, params.signal);
+          await evalVoid(inputHandle, inPageInstallRecorder(gameplayMode), params.signal);
 
           await triggerRealStart(inputHandle, vp, trace, params.signal);
           await sleep(60, params.signal);
@@ -986,6 +988,63 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
               points: drained.points,
               violations: [...inputDrained.violations, ...drained.violations],
             };
+          } else if (gameplayMode === "generic-interactive") {
+            const startTick = snapInputStart?.tick ?? 1;
+            trace.push({ tick: startTick, action: "key_down", key: "Space" });
+            trace.push({ tick: startTick, action: "key_down", key: "ArrowRight" });
+            trace.push({ tick: startTick, action: "key_down", key: "KeyD" });
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "Space", params.signal);
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "ArrowRight", params.signal);
+            await cdpKeyEvent(inputHandle, "rawKeyDown", "KeyD", params.signal);
+            try {
+              await waitForRecordedTick(inputHandle, Math.max(startTick + 12, 16), 1800, params.signal);
+            } finally {
+              await cdpKeyEvent(inputHandle, "keyUp", "KeyD", params.signal).catch(() => {});
+              await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight", params.signal).catch(() => {});
+              await cdpKeyEvent(inputHandle, "keyUp", "Space", params.signal).catch(() => {});
+            }
+            const midSnapRes = await readSnapshotSafe(inputHandle, params.signal);
+            const midTick = midSnapRes.ok ? midSnapRes.snapshot.tick : Math.max(startTick + 12, 16);
+            trace.push({ tick: midTick, action: "key_up", key: "KeyD" });
+            trace.push({ tick: midTick, action: "key_up", key: "ArrowRight" });
+            trace.push({ tick: midTick, action: "key_up", key: "Space" });
+
+            const canvasBox = await evalJson<{ x: number; y: number; width: number; height: number } | null>(
+              inputHandle,
+              `(() => {
+                const c = document.querySelector("canvas");
+                if (!c) return null;
+                const r = c.getBoundingClientRect();
+                return r.width > 10 && r.height > 10 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+              })()`,
+              params.signal,
+            ).catch(() => null);
+            const cx = Math.round(canvasBox ? canvasBox.x + canvasBox.width * 0.48 : vp.width * 0.48);
+            const cy = Math.round(canvasBox ? canvasBox.y + canvasBox.height * 0.52 : vp.height * 0.52);
+            const dx1 = Math.round(canvasBox ? canvasBox.x + canvasBox.width * 0.38 : vp.width * 0.38);
+            const dx2 = Math.round(canvasBox ? canvasBox.x + canvasBox.width * 0.62 : vp.width * 0.62);
+            trace.push({ tick: midTick, action: "pointer_tap", xRatio: 0.48, yRatio: 0.52 });
+            await cdpMouseClick(inputHandle, cx, cy, params.signal);
+            await sleep(80, params.signal);
+            await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mouseMoved", x: dx1, y: cy }, 8000, params.signal);
+            await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mousePressed", x: dx1, y: cy, button: "left", clickCount: 1 }, 8000, params.signal);
+            try {
+              for (let step = 1; step <= 6; step++) {
+                const mx = Math.round(dx1 + ((dx2 - dx1) * step) / 6);
+                const my = Math.round(cy + (24 * step) / 6);
+                await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mouseMoved", x: mx, y: my, button: "left", buttons: 1 }, 8000, params.signal);
+                await sleep(20, params.signal);
+              }
+            } finally {
+              await cdpSendWithTimeout(inputHandle, "Input.dispatchMouseEvent", { type: "mouseReleased", x: dx2, y: cy + 24, button: "left", clickCount: 1 }, 8000, params.signal).catch(() => {});
+            }
+            const reachedIn = await waitForRecordedTick(inputHandle, 28, 2500, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
+            tracePt(params.startMs, inputTag, `desktop generic-interactive trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
           } else {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "Space" });
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
@@ -1016,7 +1075,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       snapInputEnd =
         inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
 
-      const reachedAction = inputDelivery !== null && snapInputEnd?.phase === "playing";
+      const reachedAction =
+        inputDelivery !== null &&
+        (snapInputEnd?.phase === "playing" ||
+          (gameplayMode === "generic-interactive" && snapInputEnd !== null));
       inputHandle.resetPaintCache();
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
       const capturedAction = reachedAction && await capturePng(
@@ -1333,20 +1395,19 @@ async function waitForRecordedTick(
   while (Date.now() < deadline) {
     if (signal?.aborted) throw makeAbortError();
     const remaining = Math.max(250, Math.min(2_500, deadline - Date.now()));
-    const maxTick = await evalJson<number>(
+    const last = await evalJson<{ tick: number; phase: string } | null>(
       handle,
-      `(() => {
-        const arr = window.__pmSamples || [];
-        return arr.length ? arr[arr.length - 1].tick : 0;
-      })()`,
+      "window.__pmSamples?.at(-1) ?? null",
       signal,
       remaining,
     ).catch((err) => {
       if ((err as Error).name === "AbortError") throw err;
-      return lastTick;
+      return null;
     });
-    lastTick = maxTick;
-    if (maxTick >= targetTick) return maxTick;
+    if (last) {
+      lastTick = last.tick;
+      if (last.tick >= targetTick || last.phase !== "playing") return lastTick;
+    }
     await sleep(30, signal);
   }
   return lastTick;
@@ -1355,7 +1416,7 @@ async function waitForRecordedTick(
 async function drainRecordedTrajectory(
   handle: ElectronPlaytestPageHandle,
   signal?: AbortSignal,
-  gameplayMode: "action" | "sandbox-pointer" = "action",
+  gameplayMode: GameplayVerificationMode = "action",
 ): Promise<DrainedTrajectory> {
   const raw = await evalJson<{ samples: unknown[]; errors: string[] }>(
     handle,

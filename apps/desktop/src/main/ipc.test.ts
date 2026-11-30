@@ -60,6 +60,67 @@ function godotStatus(executablePath: string) {
   };
 }
 
+it("binds draft preview IPC to the active session and stops late origins from being authorized", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-draft-ipc-"));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const projectSessionId = "11111111-1111-4111-8111-111111111111";
+  const req = { projectId: "proj-draft", projectSessionId };
+  const invoke = (channel: string, args: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+  const loopback = "http://127.0.0.1:39691";
+  const reply = {
+    ...req, isDraft: true, draftId: "draft-1", baseUrl: loopback, origin: loopback,
+    frameAncestorsOrigin: WORKBENCH_ORIGIN,
+  };
+  const response = gate();
+  let startDraft = async () => reply;
+  const call = vi.fn(async (method: string) => {
+    if (method === "openProject") return {
+      project: { projectId: req.projectId, name: "Draft", engineId: "phaser-2d", skeletonId: "cozy-garden", createdAt: "2026-01-01" },
+      projectSessionId, workspaceDir: root,
+    };
+    if (method === "startDraftPreview") return startDraft();
+    if (method === "stopDraftPreview") return { ok: true, stoppedActiveDraft: true };
+    throw new Error(`Unexpected method ${method}`);
+  });
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(), isPackaged: false, managedProjectsRoot: root,
+  });
+  try {
+    await controller.authorizeProjectDir(root);
+    await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+    await expect(invoke(IPC_CHANNELS.startDraftPreview, { ...req, projectSessionId: crypto.randomUUID() }))
+      .rejects.toThrow(/session has changed/i);
+    await expect(handlers.get(IPC_CHANNELS.stopDraftPreview)!({ sender, senderFrame: { ...frame } }, req))
+      .rejects.toThrow(/non-main subframe/i);
+    await expect(invoke(IPC_CHANNELS.startDraftPreview, { ...req, frameAncestorsOrigin: "https://example.com" })).rejects.toThrow();
+    startDraft = async () => ({ ...reply, baseUrl: "http://127.0.0.1:39691/other", origin: loopback });
+    await expect(invoke(IPC_CHANNELS.startDraftPreview, req)).rejects.toThrow(/draft preview origin/);
+    expect(controller.getActivePreviewOrigin()).toBeNull();
+
+    startDraft = async () => reply;
+    await expect(invoke(IPC_CHANNELS.startDraftPreview, req)).resolves.toMatchObject(reply);
+    expect(call).toHaveBeenCalledWith("startDraftPreview", { ...req, frameAncestorsOrigin: WORKBENCH_ORIGIN });
+    expect(controller.getActivePreviewOrigin()).toBe(loopback);
+
+    startDraft = async () => {
+      await response.promise;
+      return reply;
+    };
+    const pending = invoke(IPC_CHANNELS.startDraftPreview, req);
+    await invoke(IPC_CHANNELS.stopDraftPreview, req);
+    expect(controller.getActivePreviewOrigin()).toBeNull();
+    response.release();
+    await expect(pending).rejects.toThrow(/superseded/);
+    expect(controller.getActivePreviewOrigin()).toBeNull();
+  } finally {
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("drains an inactive project's editor before trash, retries failed stops, and serializes editor launches against deletion", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot-delete-"));
   const dirA = path.join(root, "a");

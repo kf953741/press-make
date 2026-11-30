@@ -79,6 +79,32 @@ describe("M5 unified media host tools, userAttachments forwarding & enriched tim
     await rm(tempRoot, { recursive: true, force: true });
   });
 
+  it("exposes simulation only with an execute-mode executor and binds it to the candidate workspace", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pm-sim-tools-"));
+    try {
+      const simulateGame = vi.fn(async () => ({
+        ok: true, seedsRun: 2, bootPassRate: 1, startPassRate: 1, inputDivergenceRate: 1,
+        meanScore: 2, minScore: 1, maxScore: 3, meanTicks: 20, perSeed: [], summary: "passed", durationMs: 1000,
+      }));
+      const execute = {
+        workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute" as const,
+        callbacks: { simulateGame },
+      };
+      const plan = { ...execute, mode: "plan" as const };
+      expect(buildCodexDynamicToolSpecs(execute).map(spec => spec.name)).toContain("pressmake_simulate_game");
+      expect(buildCodexDynamicToolSpecs(plan).map(spec => spec.name)).not.toContain("pressmake_simulate_game");
+      await expect(executeUnifiedHostTool(plan, "pressmake_simulate_game", { seeds: [1, 2] }))
+        .resolves.toMatchObject({ ok: false });
+      await expect(executeUnifiedHostTool(execute, "pressmake_simulate_game", { seeds: [1, 1] }))
+        .resolves.toMatchObject({ ok: false });
+      await expect(executeUnifiedHostTool(execute, "pressmake_simulate_game", { seeds: [1, 2], sceneId: "arena" }))
+        .resolves.toMatchObject({ ok: true, details: { seedsRun: 2 } });
+      expect(simulateGame).toHaveBeenCalledExactlyOnceWith({ candidateWorkspaceDir: workspaceDir, seeds: [1, 2], sceneId: "arena" });
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
   it("exposes pressmake_generate_image & pressmake_generate_tts ONLY in execute mode and NEVER in plan mode", async () => {
     expect(READ_ONLY_TOOLS.has("pressmake_generate_image")).toBe(false);
     expect(READ_ONLY_TOOLS.has("pressmake_generate_tts")).toBe(false);

@@ -44,6 +44,7 @@ function makePassingPlaytest(): PlaytestExecutor {
         testSuiteVersion: "1.0.0",
         seed: params.seed,
         startSceneId: params.startSceneId,
+        gameplayMode: params.profile.gameplayMode ?? "action",
         hookDetected: true,
         smokePromotionAuthorized: false,
         verificationLevel: "gameplay_verified",

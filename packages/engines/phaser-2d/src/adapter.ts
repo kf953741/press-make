@@ -41,13 +41,14 @@ export interface Phaser2DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "sunlit-cove", "neon-survivor", "pixel-dash", "gate-rush"]);
+const ALLOWED_SKELETONS = new Set(["blank", "sunlit-cove", "neon-survivor", "pixel-dash", "gate-rush", "cozy-garden"]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
   "sunlit-cove": "cove-main",
   "neon-survivor": "neon-arena",
   "pixel-dash": "rooftop-run",
   "gate-rush": "gate-highway",
+  "cozy-garden": "garden-glade",
 };
 const ALLOWED_ENGINE_PACKAGES = new Set(["phaser"]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
@@ -522,6 +523,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
         "restart_resets_state_cleanly",
         "no_horizontal_overflow",
       ],
+      ...(project.skeletonId === "cozy-garden" ? { gameplayMode: "sandbox-pointer" as const } : {}),
       defaultSeed: 42,
       defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "cove-main",
     };

@@ -163,9 +163,94 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
   let activePort: MessagePort | null = null;
   let readyTimer: number | undefined;
   let projectionTimer: number | undefined;
+  let rafId: number | undefined;
+  let lastRafAtMs: number | null = null;
+  let avgFrameTimeMs: number | null = null;
+  let lastProjectionAtMs: number | null = null;
+  let lastProjectionTick: number | null = null;
+  let lastPerfEmitAtMs = 0;
   let selectedObjectId: string | null = null;
   let lastSentKey = "";
   let messageListener: ((ev: MessageEvent) => void) | null = null;
+
+  const nowPerfMs = (): number =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+  const stopPerfSampler = () => {
+    if (rafId !== undefined && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+    }
+    rafId = undefined;
+    lastRafAtMs = null;
+    avgFrameTimeMs = null;
+    lastProjectionAtMs = null;
+    lastProjectionTick = null;
+    lastPerfEmitAtMs = 0;
+  };
+
+  const startPerfSampler = () => {
+    stopPerfSampler();
+    if (typeof window.requestAnimationFrame !== "function" || typeof window.cancelAnimationFrame !== "function") {
+      return;
+    }
+    const onFrame = () => {
+      if (disposed || !activePort) {
+        rafId = undefined;
+        return;
+      }
+      const now = nowPerfMs();
+      if (lastRafAtMs !== null) {
+        const dt = now - lastRafAtMs;
+        if (dt > 0.5 && dt <= 500) {
+          avgFrameTimeMs = avgFrameTimeMs === null ? dt : avgFrameTimeMs * 0.8 + dt * 0.2;
+        }
+      }
+      lastRafAtMs = now;
+      rafId = window.requestAnimationFrame(onFrame);
+    };
+    rafId = window.requestAnimationFrame(onFrame);
+  };
+
+  const sampleProjectionPerf = (
+    now: number,
+    tick: number,
+  ): { fps?: number; frameTimeMs?: number; heapUsedMb?: number } | undefined => {
+    let frameTimeMs: number | undefined;
+    let fps: number | undefined;
+    if (avgFrameTimeMs !== null && Number.isFinite(avgFrameTimeMs) && avgFrameTimeMs > 0) {
+      frameTimeMs = Math.round(avgFrameTimeMs * 10) / 10;
+      fps = Math.round(Math.min(1000, 1000 / avgFrameTimeMs) * 10) / 10;
+    } else if (lastProjectionAtMs !== null && lastProjectionTick !== null) {
+      const dtMs = now - lastProjectionAtMs;
+      const dtTicks = tick - lastProjectionTick;
+      if (dtMs > 0 && dtMs <= 5000 && dtTicks > 0) {
+        const estFrameMs = dtMs / dtTicks;
+        if (estFrameMs > 0 && estFrameMs <= 10_000) {
+          frameTimeMs = Math.round(estFrameMs * 10) / 10;
+          fps = Math.round(Math.min(1000, 1000 / estFrameMs) * 10) / 10;
+        }
+      }
+    }
+    const perfMem =
+      typeof performance !== "undefined"
+        ? (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory
+        : undefined;
+    const usedBytes = perfMem?.usedJSHeapSize;
+    const heapUsedMb =
+      typeof usedBytes === "number" && Number.isFinite(usedBytes) && usedBytes > 0
+        ? Math.round((usedBytes / (1024 * 1024)) * 10) / 10
+        : undefined;
+    if (fps === undefined && frameTimeMs === undefined && heapUsedMb === undefined) {
+      return undefined;
+    }
+    return {
+      ...(fps !== undefined ? { fps } : {}),
+      ...(frameTimeMs !== undefined ? { frameTimeMs } : {}),
+      ...(heapUsedMb !== undefined ? { heapUsedMb } : {}),
+    };
+  };
 
   const stopPort = () => {
     if (readyTimer !== undefined) {
@@ -176,6 +261,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
       window.clearInterval(projectionTimer);
       projectionTimer = undefined;
     }
+    stopPerfSampler();
     if (activePort) {
       try {
         activePort.onmessage = null;
@@ -200,6 +286,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
   const emitProjection = (force = false) => {
     if (!activePort || disposed) return;
     const s = deps.sim.state;
+    const now = nowPerfMs();
     const objects = deps.projectObjects();
     const visibleCount = objects.filter((o) => Boolean(o.screenBounds)).length;
     const heroBounds = objects.find((o) => o.objectId === "hero-sailboat")?.screenBounds;
@@ -207,8 +294,13 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
       ? `${Math.round(heroBounds.x * 200)},${Math.round(heroBounds.y * 200)}`
       : "none";
     const key = `${s.phase}:${s.tick}:${s.score}:${s.passedRingIds.length}:${s.hull}:${Math.round(s.boostCharge * 100)}:${selectedObjectId ?? ""}:${visibleCount}:${heroSig}`;
-    if (!force && key === lastSentKey) return;
+    const perf = sampleProjectionPerf(now, s.tick);
+    const shouldRefreshPerf = Boolean(perf && now - lastPerfEmitAtMs >= 500);
+    if (!force && key === lastSentKey && !shouldRefreshPerf) return;
     lastSentKey = key;
+    lastProjectionAtMs = now;
+    lastProjectionTick = s.tick;
+    if (perf) lastPerfEmitAtMs = now;
     activePort.postMessage({
       type: "pm:bridge:projection",
       protocolVersion: 1,
@@ -229,6 +321,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         dpr: window.devicePixelRatio || 1,
       },
       objects,
+      ...(perf ? { perf } : {}),
     });
   };
 
@@ -375,6 +468,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
             phase: deps.sim.state.phase,
             tuning: deps.sim.getTuning(),
           });
+          startPerfSampler();
           emitProjection(true);
           projectionTimer = window.setInterval(() => emitProjection(false), PROJECTION_INTERVAL_MS);
         };

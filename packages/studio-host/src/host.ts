@@ -11,7 +11,6 @@ import {
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   ExternalCliSnapshotSchema,
-  GameConfigSchema,
   PiSessionSnapshotSchema,
   TtsGenerationResultSchema,
   assertSafeRelativePosixPath,
@@ -26,6 +25,8 @@ import {
   type AssetCandidate,
   type AssetsManifest,
   type AudioPresetId,
+  type MultiSeedSimulationReport,
+  type SimulationScenario,
   type BuiltArtifact,
   type ChatHistoryItem,
   type CodingSkill,
@@ -106,8 +107,10 @@ import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   startSealedArtifactServer,
   type SealedArtifactServer,
+  type MultiSeedSimulationParams,
 } from "@pressmake/playtest/kernel";
 import { InMemorySecretStore, type SecretStore } from "./credentials.js";
+import { DraftPreviewManager, type BuildDraftPreviewResult } from "./dev-preview.js";
 import {
   META_DIR_NAME,
   PROJECT_JSON,
@@ -154,6 +157,8 @@ import {
   ResetChatSessionRequestSchema,
   SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
+  StartDraftPreviewRequestSchema,
+  StopDraftPreviewRequestSchema,
   StartLanPreviewRequestSchema,
   StartPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
@@ -198,6 +203,8 @@ import {
   type ResumeFailureContext,
   type SaveProjectSkillRequest,
   type SetProviderSecretRequest,
+  type StartDraftPreviewRequest,
+  type StopDraftPreviewRequest,
   type StartLanPreviewRequest,
   type StartPreviewRequest,
   type SubmitAgentTurnRequest,
@@ -321,13 +328,17 @@ export interface StudioPlanTurnResult {
   errorMessage?: string;
 }
 
+type SimulateGameRequest = SimulationScenario & { candidateWorkspaceDir: string; signal?: AbortSignal };
+
 export interface StudioCodingSessionFactoryParams {
   project: ProjectMeta;
   workspaceDir: string;
   turnToken?: string;
   initialSnapshot?: SessionSnapshot;
+  simulateGame?: (opts: SimulateGameRequest) => Promise<MultiSeedSimulationReport>;
   playtestCandidate?: (opts?: {
     candidateWorkspaceDir?: string;
+    signal?: AbortSignal;
     seed?: number;
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
@@ -390,6 +401,7 @@ export interface StudioProcedural3DPropResult {
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
+  simulateGame?: (params: MultiSeedSimulationParams) => Promise<MultiSeedSimulationReport>;
   /** Pluggable AI CodingSession factory (Main-proxied in Desktop so secrets never enter UtilityProcess!). */
   codingSessionFactory?: (
     params: StudioCodingSessionFactoryParams,
@@ -641,6 +653,7 @@ const MAX_IMAGE_PREVIEW_CANDIDATES = 16;
  */
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
+  private readonly simulateGame?: StudioHostOptions["simulateGame"];
   private readonly codingSessionFactory?: StudioHostOptions["codingSessionFactory"];
   private readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];
   private readonly ttsProviderFactory?: StudioHostOptions["ttsProviderFactory"];
@@ -673,6 +686,7 @@ export class StudioHost {
     server: SealedArtifactServer;
     info: PreviewSessionInfo;
   } | null = null;
+  private readonly draftPreviewManager = new DraftPreviewManager();
   private activeLanPreview: {
     server: SealedArtifactServer;
     info: LanPreviewSessionInfo;
@@ -702,6 +716,7 @@ export class StudioHost {
 
   constructor(options: StudioHostOptions) {
     this.playtest = options.playtest;
+    if (options.simulateGame) this.simulateGame = options.simulateGame;
     if (options.codingSessionFactory) this.codingSessionFactory = options.codingSessionFactory;
     if (options.mediaProviderFactory) this.mediaProviderFactory = options.mediaProviderFactory;
     if (options.ttsProviderFactory) this.ttsProviderFactory = options.ttsProviderFactory;
@@ -1027,6 +1042,7 @@ export class StudioHost {
   }
 
   async closeProject(): Promise<void> {
+    this.draftPreviewManager.cancelPending(this.activeProject?.projectSessionId);
     // An immediately closing project must reject new writes before the first await.
     if (!this.lifecycleChain && this.activeProject) {
       this.closingProjects.add(this.activeProject);
@@ -1036,6 +1052,7 @@ export class StudioHost {
 
   private async closeProjectUnlocked(): Promise<void> {
     const ctx = this.activeProject;
+    const previewStopped = this.stopPreview();
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
@@ -1057,7 +1074,7 @@ export class StudioHost {
     }
 
     try {
-      await Promise.allSettled([this.stopPreview(), this.stopLanPreview()]);
+      await Promise.allSettled([previewStopped, this.stopLanPreview()]);
     } finally {
       if (ctx) {
         if (ctx.draftPreview) {
@@ -1437,6 +1454,9 @@ export class StudioHost {
     this.assertNotClosing(ctx);
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     const myGen = ++this.previewGeneration;
+    this.draftPreviewManager.cancelPending();
+    const canPublish = () =>
+      myGen === this.previewGeneration && this.activeProject === ctx && !this.closingProjects.has(ctx);
     return this.withPreviewLock(async () => {
       this.assertNotClosing(ctx);
       const { targetRevNum, artifact, isPrebuiltSample } = await this.resolvePreviewArtifact(
@@ -1444,9 +1464,10 @@ export class StudioHost {
         req.revision,
       );
 
-      this.assertNotClosing(ctx);
-      await this.stopPreviewUnlocked();
-      this.assertNotClosing(ctx);
+      if (!canPublish()) throw new Error("Preview start was superseded");
+      // Reuse the committed origin so normal preview storage survives revision changes.
+      await this.closeActivePreview();
+      if (!canPublish()) throw new Error("Preview start was superseded");
 
       const bridgeNonce = randomBytes(24).toString("hex");
       const server = await startSealedArtifactServer(artifact, {
@@ -1458,7 +1479,7 @@ export class StudioHost {
 
       // If another startPreview / stopPreview / closeProject superseded us while starting,
       // immediately close the server so zero leaked HTTP sockets ever remain open!
-      if (myGen !== this.previewGeneration || this.activeProject !== ctx || this.closingProjects.has(ctx)) {
+      if (!canPublish()) {
         await server.close().catch(() => {});
         throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
       }
@@ -1477,6 +1498,7 @@ export class StudioHost {
         seed: req.seed ?? profile.defaultSeed,
         sceneId: req.sceneId ?? profile.defaultSceneId,
       };
+      void this.draftPreviewManager.closeActive();
       this.activePreview = { server, info };
       return { ...info };
     });
@@ -1484,14 +1506,58 @@ export class StudioHost {
 
   async stopPreview(): Promise<void> {
     ++this.previewGeneration;
-    return this.withPreviewLock(() => this.stopPreviewUnlocked());
+    const draftStopped = this.draftPreviewManager.stop();
+    await Promise.all([draftStopped, this.withPreviewLock(() => this.closeActivePreview())]);
   }
 
-  private async stopPreviewUnlocked(): Promise<void> {
-    if (!this.activePreview) return;
+  private async closeActivePreview(): Promise<void> {
     const prev = this.activePreview;
     this.activePreview = null;
-    await prev.server.close().catch(() => {});
+    await prev?.server.close().catch(() => {});
+  }
+
+  /**
+   * Builds and serves an isolated draft from the current sealed source plus unsaved edits.
+   * Registration and cancellation are synchronous, independent of the preview server lock.
+   */
+  async startDraftPreview(rawReq: StartDraftPreviewRequest): Promise<BuildDraftPreviewResult> {
+    const req = StartDraftPreviewRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    const { revision, sourceRev, casVersion } = this.resolveCurrentSourceRev(ctx);
+    if ((req.expectedBaseRevision !== undefined && req.expectedBaseRevision !== revision) ||
+        (req.expectedBaseCasVersion !== undefined && req.expectedBaseCasVersion !== casVersion)) {
+      throw new Error("Draft preview base revision has changed");
+    }
+    const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+    const profile = policy?.profile ?? ctx.engine.playtestProfile(ctx.project);
+    const myGen = ++this.previewGeneration;
+    return this.draftPreviewManager.buildAndStartDraftPreview({
+      projectId: ctx.project.projectId,
+      projectSessionId: ctx.projectSessionId,
+      baseRevision: revision === 0 ? null : revision,
+      baseSourceRev: sourceRev,
+      store: ctx.store,
+      engine: ctx.engine,
+      profile,
+      frameAncestorsOrigin: req.frameAncestorsOrigin,
+      canPublish: () => myGen === this.previewGeneration && this.activeProject === ctx && !this.closingProjects.has(ctx) &&
+        ctx.ledger.getProjectSyncState(ctx.project.projectId)?.casVersion === casVersion,
+      onPublish: () => { void this.closeActivePreview(); },
+      ...(req.seed !== undefined ? { seed: req.seed } : {}),
+      ...(req.sceneId ? { sceneId: req.sceneId } : {}),
+      ...(req.edits ? { edits: req.edits } : {}),
+      ...(req.tuningPatch ? { tuningPatch: req.tuningPatch } : {}),
+    });
+  }
+
+  async stopDraftPreview(rawReq: StopDraftPreviewRequest): Promise<boolean> {
+    const req = StopDraftPreviewRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    return this.draftPreviewManager.invalidate(ctx.projectSessionId);
   }
 
   async startLanPreview(rawReq: StartLanPreviewRequest): Promise<LanPreviewSessionInfo> {
@@ -2601,18 +2667,67 @@ export class StudioHost {
     return deleteProjectCustomSkill(ctx.canonicalWorkspaceDir, req.slug);
   }
 
-  private resolveCurrentSourceRev(ctx: OpenProjectSession): { revision: number; sourceRev: string } {
+  private resolveCurrentSourceRev(ctx: OpenProjectSession): { revision: number; sourceRev: string; casVersion: number } {
     const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
     if (!sync) throw new Error("Project sync state missing from ledger");
     if (sync.previewRev !== null) {
       const rev = ctx.ledger.getRevision(ctx.project.projectId, sync.previewRev);
       if (!rev) throw new Error(`Missing revision v${sync.previewRev}`);
-      return { revision: rev.revision, sourceRev: rev.sourceRev };
+      return { revision: rev.revision, sourceRev: rev.sourceRev, casVersion: sync.casVersion };
     }
     if (!sync.baselineSourceRev) {
       throw new Error("Project baseline_source_rev missing");
     }
-    return { revision: 0, sourceRev: sync.baselineSourceRev };
+    return { revision: 0, sourceRev: sync.baselineSourceRev, casVersion: sync.casVersion };
+  }
+
+  private async buildCandidateInspection(
+    ctx: OpenProjectSession,
+    candidateWorkspaceDir: string,
+    tmpBase: string,
+    signal?: AbortSignal,
+  ): Promise<{ artifact: BuiltArtifact } | { errors: string[] }> {
+    const workCopy = path.join(tmpBase, "work");
+    await copyTrackedWorkspace(candidateWorkspaceDir, workCopy, signal);
+    await ctx.engine.prepareCandidateWorkspace?.(workCopy);
+    signal?.throwIfAborted();
+    const limits = signal ? { signal } : {};
+    const validation = await ctx.engine.validate(workCopy, { timeoutMs: 30_000, ...limits });
+    if (!validation.ok) {
+      return {
+        errors: validation.issues.filter(i => i.severity === "error").map(i => `${i.code}: ${i.message}`),
+      };
+    }
+    return {
+      artifact: await ctx.engine.build(workCopy, path.join(tmpBase, "out"), { timeoutMs: 120_000, ...limits }),
+    };
+  }
+
+  async simulateCandidateWorkspace(params: SimulateGameRequest): Promise<MultiSeedSimulationReport> {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    const simulator = this.simulateGame;
+    if (!simulator) throw new Error("Game simulation is not enabled for this host");
+    const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+    if (!policy) throw new Error("Project has no trusted playtest policy");
+    const signal = params.signal;
+    signal?.throwIfAborted();
+    const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-sim-"));
+    try {
+      const built = await this.buildCandidateInspection(ctx, params.candidateWorkspaceDir, tmpBase, signal);
+      if ("errors" in built) throw new Error(`Candidate validation failed: ${built.errors.join("; ")}`);
+      signal?.throwIfAborted();
+      return await simulator({
+        artifact: built.artifact,
+        sceneId: params.sceneId ?? policy.profile.defaultSceneId,
+        gameplayMode: policy.profile.gameplayMode ?? "action",
+        ...(params.seeds ? { seeds: params.seeds } : {}),
+        ...(params.durationMsPerSeed !== undefined ? { durationMsPerSeed: params.durationMsPerSeed } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    } finally {
+      await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   /**
@@ -2631,23 +2746,15 @@ export class StudioHost {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
     params.signal?.throwIfAborted();
+    const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+    if (!policy) throw new Error("Project has no trusted playtest policy");
+    const baseProfile = policy.profile;
     const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-"));
-    const workCopy = path.join(tmpBase, "work");
-    const outDir = path.join(tmpBase, "out");
     const evDir = path.join(tmpBase, "evidence");
     try {
-      await copyTrackedWorkspace(params.candidateWorkspaceDir, workCopy, params.signal);
-      if (ctx.engine.prepareCandidateWorkspace) {
-        await ctx.engine.prepareCandidateWorkspace(workCopy);
-      }
-      const validation = await ctx.engine.validate(workCopy, {
-        timeoutMs: 30_000,
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-      if (!validation.ok) {
-        const errs = validation.issues
-          .filter((i) => i.severity === "error")
-          .map((i) => `${i.code}: ${i.message}`);
+      const candidate = await this.buildCandidateInspection(ctx, params.candidateWorkspaceDir, tmpBase, params.signal);
+      if ("errors" in candidate) {
+        const errs = candidate.errors;
         return {
           ok: false,
           promotable: false,
@@ -2659,28 +2766,14 @@ export class StudioHost {
           screenshotDataUrls: [],
         };
       }
-      const built = await ctx.engine.build(workCopy, outDir, {
-        timeoutMs: 120_000,
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-      const baseProfile = ctx.ledger.getProjectPolicy(ctx.project.projectId)?.profile ?? ctx.engine.playtestProfile(ctx.project);
-      let candidatePlaytestMode: "action" | "sandbox-pointer" | undefined;
-      try {
-        const rawCfg = await readFile(path.join(workCopy, "src", "config.json"), "utf8");
-        const parsedCfg = GameConfigSchema.safeParse(JSON.parse(rawCfg));
-        if (parsedCfg.success && parsedCfg.data.playtestMode) {
-          candidatePlaytestMode = parsedCfg.data.playtestMode;
-        }
-      } catch {
-        // optional config.json playtestMode
-      }
+      const built = candidate.artifact;
       const selectedVps =
         params.viewports && params.viewports.length > 0
           ? baseProfile.viewports.filter((v) => params.viewports!.includes(v.id))
           : baseProfile.viewports;
       const profile = {
         ...baseProfile,
-        ...(candidatePlaytestMode ? { gameplayMode: candidatePlaytestMode } : {}),
+        gameplayMode: baseProfile.gameplayMode ?? "action",
         viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
       };
       const usedSeed = params.seed ?? profile.defaultSeed;
@@ -2977,6 +3070,12 @@ export class StudioHost {
         workspaceDir: ctx.canonicalWorkspaceDir,
         ...(turnToken ? { turnToken } : {}),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+        ...(this.simulateGame ? {
+          simulateGame: (opts: SimulateGameRequest) => this.simulateCandidateWorkspace({
+            ...opts,
+            signal: opts.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+          }),
+        } : {}),
         playtestCandidate: (opts) =>
           this.playtestCandidateWorkspace({
             candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
@@ -2984,7 +3083,7 @@ export class StudioHost {
             ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
             ...(opts?.viewports ? { viewports: opts.viewports } : {}),
             ...(turnToken ? { turnToken } : {}),
-            signal: abortController.signal,
+            signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
           }),
       });
       if (initialApproved) {

@@ -496,6 +496,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return "Sunlit Cove";
   }
 
+  function updateWelcomeTemplateCount(): void {
+    const count = (["phaser-2d", "three-3d", "godot-4"] as const)
+      .reduce((total, id) => total + resolveTemplatesForEngine(projectState.engineCatalog, id).length, 0);
+    dom.btnWelcomeStart.textContent = `浏览全部 ${count} 套可玩模板`;
+  }
+
   function renderNewProjectEngineCards(): void {
     const catalog: StudioEngineCatalogItem[] = projectState.engineCatalog.length
       ? projectState.engineCatalog
@@ -503,7 +509,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           {
             engineId: "phaser-2d",
             displayName: "Phaser 2D",
-            tagline: "内置 4 款可玩 2D 模板（航海/割草/横版跑酷/9:16 试玩），免 Key 试玩调参",
+            tagline: "可玩 2D 模板（航海、割草、跑酷、竖屏试玩、沙盒庭院），免 Key 试玩调参",
             defaultSkeletonId: "sunlit-cove",
             defaultProjectName: "Sunlit Cove",
             blankSkeletonId: "blank",
@@ -527,7 +533,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           {
             engineId: "godot-4",
             displayName: "Godot 4",
-            tagline: "内置 Lantern Hopper 示例（需本机 Godot 4.3+ 与 17 MB Web 模板）",
+            tagline: "灯笼跳跃与符文密室（需本机 Godot 4.3+ 与 17 MB Web 模板）",
             defaultSkeletonId: "lantern-hopper",
             defaultProjectName: "Lantern Hopper",
             blankSkeletonId: "blank",
@@ -741,6 +747,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const catalog = await desktop.listEngineCatalog().catch(() => []);
       if (request !== newProjectModalRequest) return;
       projectState.engineCatalog = catalog;
+      updateWelcomeTemplateCount();
     }
     localState.newProjStarterMode = initialMode;
     localState.newProjEngineId = initialEngine ?? "phaser-2d";
@@ -1367,6 +1374,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     refreshManagedProjects,
     refreshSnapshot,
     refreshStorageUsage,
+    updateWelcomeTemplateCount,
     renderBlankStageBanner,
     renderProjectsHubGrid,
     renderRail,

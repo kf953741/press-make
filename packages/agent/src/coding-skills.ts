@@ -1,11 +1,12 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { SKILL_SLUG_PATTERN, type CodingSkill } from "@pressmake/protocol";
+import { resolveHealthyTempDir } from "./codex/discovery.js";
 
 export async function stageCodingSkills(skills: readonly CodingSkill[]) {
   if (!skills.length) return null;
-  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "pressmake-skills-"));
+  const tempRoot = resolveHealthyTempDir();
+  const root = await mkdtemp(path.join(await realpath(tempRoot).catch(() => tempRoot), "pressmake-skills-"));
   const files = new Map<string, string>();
   const cleanup = () => rm(root, { recursive: true, force: true }).catch(() => {});
   try {

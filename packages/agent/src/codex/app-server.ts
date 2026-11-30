@@ -8,6 +8,7 @@ import {
   buildCodexChildEnv,
   probeCodexLoginStatus,
   resolveCodexBinary,
+  resolveHealthyTempDir,
 } from "./discovery.js";
 
 const DEFAULT_RPC_TIMEOUT_MS = 45_000;
@@ -537,7 +538,7 @@ export async function probeCodexStatus(opts?: {
     ? { status: "signed-in" as const, billing: "subscription" as const }
     : await probeCodexLoginStatus(resolved.path, env);
 
-  const probeDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-codex-probe-"));
+  const probeDir = await mkdtemp(path.join(resolveHealthyTempDir(env), "pressmake-codex-probe-"));
   const executable = process.platform === "darwin" ? resolved.realPath : resolved.path;
   let server: CodexAppServer | null = null;
   try {

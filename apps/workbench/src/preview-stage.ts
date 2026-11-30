@@ -1,12 +1,40 @@
 import type { WorkbenchAppContext } from "./app-context.js";
-import { clientPointToNormalizedStageCoords, type BridgeMode } from "./bridge-client.js";
+import {
+  clientPointToNormalizedStageCoords,
+  computeStageProfilerSample,
+  type BridgeMode,
+} from "./bridge-client.js";
 import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "./creator-flow.js";
 import { el } from "./dom.js";
 import { SingleStageController } from "./stage-controller.js";
 import { StageClipRecorder } from "./stage-recorder.js";
 import { isPortraitSkeleton } from "./template-catalog.js";
 import { buildRuntimeConsoleRepairPrompt } from "./turn-diagnosis.js";
-import type { PreviewSessionInfo, ProjectedStageObject, StudioProjectSnapshot } from "./types.js";
+import type {
+  DraftPreviewRequest,
+  PreviewSessionInfo,
+  ProjectedStageObject,
+  StageProfilerHealth,
+  StageProfilerSample,
+  StageViewportPreset,
+  StudioProjectSnapshot,
+} from "./types.js";
+
+export const STAGE_VIEWPORT_PRESETS = [
+  { id: "desktop-16x9", label: "16:9 桌面" },
+  { id: "mobile-9x16", label: "9:16 竖屏手机" },
+  { id: "mobile-landscape", label: "16:9 横屏手机 (667×375)" },
+  { id: "square-1x1", label: "1:1 方形" },
+] as const;
+
+export function isStageViewportPreset(value: string): value is StageViewportPreset {
+  return (
+    value === "desktop-16x9" ||
+    value === "mobile-9x16" ||
+    value === "mobile-landscape" ||
+    value === "square-1x1"
+  );
+}
 
 export function formatQrSvgDataUrl(qrSvg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
@@ -28,13 +56,13 @@ interface PreviewMountOptions {
   seed?: number;
   sceneId?: string;
   captureFreeze?: boolean;
+  preview?: PreviewSessionInfo;
   abCommit?: DeferredAbCommit;
 }
 
 interface DeferredMountRequest extends PreviewMountOptions {
   requestSeq: number;
   projectSessionId: string;
-  preview?: PreviewSessionInfo;
 }
 
 interface ActiveStageRecording {
@@ -67,9 +95,13 @@ export function createPreviewStage(context: PreviewStageContext) {
     consoleFilter: "all" as "all" | "error" | "warn" | "log",
     mountRequestSeq: 0,
     pendingMount: null as DeferredMountRequest | null,
+    draftRequest: null as DeferredMountRequest | null,
     abRequestSeq: 0,
     diagnosticsOpen: false,
     stageRecordingSec: 0,
+    viewportPreset: "desktop-16x9" as StageViewportPreset,
+    profilerSample: null as StageProfilerSample | null,
+    profilerProjectSessionId: null as string | null,
   };
 
   function renderRecordingControl(currentPreview: PreviewSessionInfo | null): void {
@@ -124,11 +156,19 @@ export function createPreviewStage(context: PreviewStageContext) {
     return rect.width >= 16 && rect.height >= 16 && getComputedStyle(dom.stageFrameBox).visibility === "visible";
   }
 
-  function applyStageAspectForSkeleton(skeletonId?: string): void {
-    const portrait = isPortraitSkeleton(projectState.engineCatalog, skeletonId);
+  function applyStageViewportPreset(preset: StageViewportPreset): void {
+    const portrait = preset === "mobile-9x16";
+    localState.viewportPreset = preset;
     stageState.mobileAspect = portrait;
+    dom.stageFrameBox.dataset.stagePreset = preset;
     dom.stageFrameBox.classList.toggle("mobile-aspect", portrait);
     dom.btnAspectToggle.classList.toggle("active", portrait);
+    dom.diagStagePresetSelect.value = preset;
+  }
+
+  function applyStageAspectForSkeleton(skeletonId?: string): void {
+    const portrait = isPortraitSkeleton(projectState.engineCatalog, skeletonId);
+    applyStageViewportPreset(portrait ? "mobile-9x16" : "desktop-16x9");
   }
 
   function renderStageConsoleDrawer(): void {
@@ -365,13 +405,68 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  function applyProfilerHealthClass(target: HTMLElement, health: StageProfilerHealth): void {
+    target.classList.toggle("good", health === "good");
+    target.classList.toggle("warn", health === "warn");
+    target.classList.toggle("bad", health === "bad");
+  }
+
+  function formatProfilerFps(fps: number): string {
+    const rounded = Math.round(fps * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  }
+
+  function renderProfilerReadouts(sample: StageProfilerSample | null): void {
+    const health: StageProfilerHealth = sample?.health ?? "unknown";
+    const estimated = sample?.source === "estimated";
+    dom.diagFps.textContent = sample && sample.fps !== null
+      ? `${formatProfilerFps(sample.fps)} ${estimated ? "tick/s" : "FPS"}`
+      : "--";
+    dom.diagFps.title =
+      sample?.source === "estimated"
+        ? "每秒模拟 Tick（估算）"
+        : sample?.source === "perf"
+          ? "游戏报告的渲染帧率"
+          : "暂无渲染或模拟速率数据";
+    dom.diagFrametime.textContent =
+      sample && sample.frameTimeMs !== null
+        ? `${sample.frameTimeMs.toFixed(1)} ${estimated ? "ms/tick" : "ms"}`
+        : "--";
+    dom.diagFrametime.title = estimated ? "每个模拟 Tick 的估算耗时" : "每帧渲染耗时";
+    dom.diagMemory.textContent =
+      sample !== null && sample.heapUsedMb !== null ? `${sample.heapUsedMb.toFixed(1)} MB` : "--";
+    applyProfilerHealthClass(dom.diagFps, health);
+    applyProfilerHealthClass(dom.diagFrametime, health);
+  }
+
+  function resetStageProfiler(): void {
+    localState.profilerSample = null;
+    renderProfilerReadouts(null);
+  }
+
   function renderDiagnosticsDrawer(): void {
+    const inAb = Boolean(stage.getAbState()?.active);
+    renderDraftPreviewBar();
+    const sessionId = projectState.snapshot?.projectSessionId ?? null;
+    if (sessionId !== localState.profilerProjectSessionId) {
+      localState.profilerProjectSessionId = sessionId;
+      resetStageProfiler();
+    }
+    if (stageState.mobileAspect && localState.viewportPreset !== "mobile-9x16") {
+      localState.viewportPreset = "mobile-9x16";
+      dom.stageFrameBox.dataset.stagePreset = "mobile-9x16";
+    } else if (!stageState.mobileAspect && localState.viewportPreset === "mobile-9x16") {
+      localState.viewportPreset = "desktop-16x9";
+      dom.stageFrameBox.dataset.stagePreset = "desktop-16x9";
+    }
+    dom.diagStagePresetSelect.value = localState.viewportPreset;
+    dom.diagStagePresetSelect.disabled = inAb;
     dom.stageDiagDrawer.classList.toggle("hidden", !localState.diagnosticsOpen);
     dom.btnDiagnosticsToggle.classList.toggle("active", localState.diagnosticsOpen);
     if (!localState.diagnosticsOpen) return;
     const curPrev = stage.getCurrentPreview();
     const proj = curPrev ? stage.getLastProjection() : null;
-    dom.diagRevision.textContent = curPrev ? (curPrev.revision === null ? "草稿" : `v${curPrev.revision}`) : "--";
+    dom.diagRevision.textContent = curPrev ? (curPrev.isDraft || curPrev.revision === null ? "草稿" : `v${curPrev.revision}`) : "--";
     dom.diagPhase.textContent = proj?.phase ?? "--";
     dom.diagScene.textContent = proj?.sceneId ?? curPrev?.sceneId ?? "--";
     dom.diagTick.textContent = String(proj?.tick ?? 0);
@@ -382,6 +477,14 @@ export function createPreviewStage(context: PreviewStageContext) {
       ? `${proj.viewport.cssWidth}×${proj.viewport.cssHeight} @${proj.viewport.dpr}x`
       : "--";
     dom.diagBridge.textContent = stage.getBridgeMode();
+    if (!curPrev || !proj) {
+      resetStageProfiler();
+    } else {
+      if (!localState.profilerSample) {
+        localState.profilerSample = computeStageProfilerSample(null, proj, performance.now());
+      }
+      renderProfilerReadouts(localState.profilerSample);
+    }
   }
 
   async function captureStageFreezeUrl(): Promise<string | null> {
@@ -430,6 +533,80 @@ export function createPreviewStage(context: PreviewStageContext) {
     });
   }
 
+  function renderDraftPreviewBar(): void {
+    const sessionId = projectState.snapshot?.projectSessionId;
+    const pending = Boolean(localState.draftRequest && isCurrentMount(localState.draftRequest));
+    const mounted = stage.getCurrentPreview();
+    const showingDraft = Boolean(mounted?.isDraft && mounted.projectSessionId === sessionId);
+    dom.draftPreviewBar.classList.toggle("hidden", !pending && !showingDraft);
+    dom.draftPreviewStatus.textContent = pending ? "正在构建草稿…" : "草稿预览 · 未保存";
+    dom.btnStopDraftPreview.textContent = pending ? "取消构建" : "退出预览";
+  }
+
+  async function startDraftPreview(edits: NonNullable<DraftPreviewRequest["edits"]>): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || !desktop.startDraftPreview || !desktop.stopDraftPreview) return;
+    const request: DeferredMountRequest = {
+      requestSeq: ++localState.mountRequestSeq,
+      projectSessionId: snap.projectSessionId,
+      captureFreeze: Boolean(stage.getCurrentPreview()),
+    };
+    localState.draftRequest = request;
+    localState.pendingMount = null;
+    renderDraftPreviewBar();
+    try {
+      const info = await desktop.startDraftPreview({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        expectedBaseRevision: snap.pointers.previewRev ?? 0,
+        expectedBaseCasVersion: snap.pointers.casVersion,
+        edits,
+        tuningPatch: context.tuning.getDirtyPatch(),
+      });
+      if (info.superseded || !isCurrentMount(request)) return;
+      request.preview = { ...info, revision: info.baseRevision, isPrebuiltSample: false };
+      shell.setActiveTab("game");
+      await mountPreviewRequest(request);
+    } catch (err) {
+      if (isCurrentMount(request) && !/superseded/i.test(String(err))) {
+        shell.showToast(`草稿预览失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      }
+    } finally {
+      if (localState.draftRequest === request) localState.draftRequest = null;
+      renderDraftPreviewBar();
+    }
+  }
+
+  async function stopDraftPreview(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || !desktop.stopDraftPreview) return;
+    const restorePreview = Boolean(
+      stage.getCurrentPreview()?.isDraft || localState.draftRequest?.preview || localState.pendingMount?.preview?.isDraft,
+    );
+    const requestSequence = ++localState.mountRequestSeq;
+    localState.draftRequest = null;
+    localState.pendingMount = null;
+    mountingStage?.controller.abort();
+    renderDraftPreviewBar();
+    try {
+      const stopped = await desktop.stopDraftPreview({ projectId: snap.project.projectId, projectSessionId: snap.projectSessionId });
+      if ((restorePreview || stopped.stoppedActiveDraft) &&
+          requestSequence === localState.mountRequestSeq && shell.isCurrentWorkspaceRevision(snap)) {
+        if (snap.pointers.previewRev === null && snap.project.skeletonId === "blank") {
+          await stage.unmount(dom.stageFrame);
+          context.projects.renderBlankStageBanner();
+          shell.updateStatusChrome();
+        } else {
+          await mountPreviewRevision({ projectSessionId: snap.projectSessionId, captureFreeze: true });
+        }
+      }
+    } catch (err) {
+      if (requestSequence === localState.mountRequestSeq && shell.isCurrentWorkspaceRevision(snap)) {
+        shell.showToast(`退出草稿预览失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      }
+    }
+  }
+
   async function playLatestAiRevision(snap: StudioProjectSnapshot): Promise<void> {
     if (!shell.isCurrentWorkspaceRevision(snap) || snap.pointers.previewRev === null || shell.isAnyWriteRunning()) return;
     shell.setActiveTab("game");
@@ -468,7 +645,9 @@ export function createPreviewStage(context: PreviewStageContext) {
 
     dom.welcomeOverlay.classList.add("hidden");
     dom.godotStageBanner.classList.add("hidden");
+    if (preview.isDraft) dom.blankStageBanner.classList.add("hidden");
     clearSelectionUi();
+    resetStageProfiler();
 
     const controller = new AbortController();
     mountingStage = { request, controller };
@@ -510,7 +689,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       }
     }
 
-    if (!ab && stageState.aiPreviewPending && preview.revision === projectState.snapshot?.pointers.previewRev) {
+    if (!ab && !preview.isDraft && stageState.aiPreviewPending && preview.revision === projectState.snapshot?.pointers.previewRev) {
       stageState.aiPreviewPending = false;
       context.stream.renderStream();
     }
@@ -887,7 +1066,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         if (ok) return;
       }
       await mountPreviewRevision({
-        ...(cur.revision !== null ? { revision: cur.revision } : {}),
+        ...(cur.isDraft ? { preview: cur } : cur.revision !== null ? { revision: cur.revision } : {}),
         seed: cur.seed,
         sceneId: cur.sceneId,
         captureFreeze: true,
@@ -897,7 +1076,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       const cur = stage.getCurrentPreview();
       if (!cur) return;
       await mountPreviewRevision({
-        ...(cur.revision !== null ? { revision: cur.revision } : {}),
+        ...(cur.isDraft ? { preview: cur } : cur.revision !== null ? { revision: cur.revision } : {}),
         seed: cur.seed,
         sceneId: cur.sceneId,
         captureFreeze: true,
@@ -905,6 +1084,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     };
     dom.btnStageTitle.addEventListener("click", () => void returnToGameTitleScreen());
     dom.btnStageRestart.addEventListener("click", () => void restartStage());
+    dom.btnStopDraftPreview.addEventListener("click", () => void stopDraftPreview());
     dom.btnStageMore.addEventListener("click", () => setStageMoreOpen(!dom.stageMorePopover.classList.contains("open")));
     dom.stageMorePopover.addEventListener("click", (ev) => {
       if (ev.target instanceof Element && ev.target.closest("button:not(:disabled)")) {
@@ -914,9 +1094,17 @@ export function createPreviewStage(context: PreviewStageContext) {
     }, { capture: true });
     dom.btnAspectToggle.addEventListener("click", () => {
       if (stage.getAbState()?.active) return;
-      stageState.mobileAspect = !stageState.mobileAspect;
-      dom.stageFrameBox.classList.toggle("mobile-aspect", stageState.mobileAspect);
-      dom.btnAspectToggle.classList.toggle("active", stageState.mobileAspect);
+      applyStageViewportPreset(stageState.mobileAspect ? "desktop-16x9" : "mobile-9x16");
+    });
+    dom.diagStagePresetSelect.addEventListener("change", () => {
+      if (stage.getAbState()?.active) {
+        dom.diagStagePresetSelect.value = localState.viewportPreset;
+        return;
+      }
+      const picked = dom.diagStagePresetSelect.value;
+      if (isStageViewportPreset(picked)) {
+        applyStageViewportPreset(picked);
+      }
     });
     dom.btnPickMode.addEventListener("click", () => {
       setPickMode(!localState.pickMode);
@@ -1033,6 +1221,16 @@ export function createPreviewStage(context: PreviewStageContext) {
     });
     dom.btnConsoleSendAi.addEventListener("click", () => void handleSendConsoleErrorsToAi());
     stage.bridge.onProjection((proj) => {
+      const sessionId = projectState.snapshot?.projectSessionId ?? null;
+      if (sessionId !== localState.profilerProjectSessionId) {
+        localState.profilerProjectSessionId = sessionId;
+        localState.profilerSample = null;
+      }
+      localState.profilerSample = computeStageProfilerSample(
+        localState.profilerSample,
+        proj,
+        performance.now(),
+      );
       if (localState.diagnosticsOpen) {
         renderDiagnosticsDrawer();
       }
@@ -1043,7 +1241,10 @@ export function createPreviewStage(context: PreviewStageContext) {
         }
       }
     });
-    stage.bridge.onModeChange((_mode: BridgeMode) => {
+    stage.bridge.onModeChange((mode: BridgeMode) => {
+      if (mode !== "connected") {
+        resetStageProfiler();
+      }
       shell.updateStatusChrome();
       context.tuning.renderTuningPanel();
     });
@@ -1057,6 +1258,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function discardDeferredMount(): void {
     localState.pendingMount = null;
+    resetStageProfiler();
   }
 
   function resetLanPreview(): void {
@@ -1068,6 +1270,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     resetLanPreview,
     discardDeferredMount,
     applyStageAspectForSkeleton,
+    applyStageViewportPreset,
     bindEvents,
     cancelStageRecording,
     captureStageFreezeUrl,
@@ -1078,6 +1281,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     handlePickAtNormalized,
     hasUsableStageBox,
     mountPreviewRevision,
+    startDraftPreview,
+    stopDraftPreview,
     playLatestAiRevision,
     renderDiagnosticsDrawer,
     renderRecordingControl,

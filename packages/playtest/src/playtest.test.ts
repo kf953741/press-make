@@ -17,6 +17,7 @@ import {
   evaluateSameTickDifferential,
   missingRequiredMetrics,
   parseDrainedTrajectory,
+  runMultiSeedSimulation,
   startSealedArtifactServer,
   verifyAdoptedAssetRendered,
 } from "./index.js";
@@ -353,6 +354,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(evidence.assertions.filter((a) => !a.passed)).toEqual([]);
     expect(evidence.promotable).toBe(true);
     expect(evidence.verificationLevel).toBe("gameplay_verified");
+    expect(evidence.gameplayMode).toBe("action");
     expect(evidence.environments).toHaveLength(2);
     expect(evidence.contactSheetPaths.length).toBe(8);
     for (const framePath of evidence.contactSheetPaths) {
@@ -1515,4 +1517,455 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     );
     expect(dirtyCheck.ok).toBe(false);
   });
+
+  it("verifies generic-interactive differential and restart cleanliness without boat/action metrics", () => {
+    const makeGenericSnap = (opts: {
+      tick: number;
+      phase?: "menu" | "playing" | "cleared" | "failed" | "paused" | "upgrade";
+      seed?: number;
+      sceneId?: string;
+      metrics?: Record<string, number | string | boolean>;
+      objectBoundsX?: number;
+      extraObjects?: number;
+      events?: string[];
+    }) => ({
+      schemaVersion: 1 as const,
+      phase: opts.phase ?? "playing",
+      sceneId: opts.sceneId ?? "puzzle-grid",
+      seed: opts.seed ?? 7,
+      tick: opts.tick,
+      metrics: opts.metrics ?? { score: 0, moves: 0, elapsedSec: opts.tick * 0.016 },
+      objects: [
+        {
+          sceneId: opts.sceneId ?? "puzzle-grid",
+          objectId: "cursor-0",
+          label: "Cursor",
+          kind: "cursor",
+          screenBounds: { x: opts.objectBoundsX ?? 0.2, y: 0.2, w: 0.1, h: 0.1 },
+        },
+        ...Array.from({ length: opts.extraObjects ?? 0 }, (_, idx) => ({
+          sceneId: opts.sceneId ?? "puzzle-grid",
+          objectId: `tile-${idx}`,
+          label: `Tile ${idx}`,
+          kind: "tile",
+        })),
+      ],
+      recentEvents: opts.events ?? [],
+    });
+
+    const startSnap = makeGenericSnap({ tick: 1 });
+    expect(missingRequiredMetrics(startSnap, "action").length).toBeGreaterThan(0);
+    expect(missingRequiredMetrics(startSnap, "generic-interactive")).toEqual([]);
+
+    const ctrlDrained = parseDrainedTrajectory(
+      [makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 10 }), makeGenericSnap({ tick: 20 })],
+      [],
+      "generic-interactive",
+    );
+
+    // 1. Metric divergence (score/moves) -> PASS
+    const metricInput = parseDrainedTrajectory(
+      [
+        makeGenericSnap({ tick: 2 }),
+        makeGenericSnap({ tick: 10, metrics: { score: 15, moves: 1, elapsedSec: 10 * 0.016 } }),
+        makeGenericSnap({ tick: 20, metrics: { score: 30, moves: 2, elapsedSec: 20 * 0.016 } }),
+      ],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateSameTickDifferential(
+        ctrlDrained,
+        metricInput,
+        startSnap,
+        startSnap,
+        { tick: 2, recentEvents: [] },
+        "generic-interactive",
+      ),
+    ).toEqual({ ok: true });
+
+    // 2. Object position/bounds divergence -> PASS
+    const boundsInput = parseDrainedTrajectory(
+      [
+        makeGenericSnap({ tick: 2 }),
+        makeGenericSnap({ tick: 10, objectBoundsX: 0.35 }),
+        makeGenericSnap({ tick: 20, objectBoundsX: 0.45 }),
+      ],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateSameTickDifferential(
+        ctrlDrained,
+        boundsInput,
+        startSnap,
+        startSnap,
+        { tick: 2, recentEvents: [] },
+        "generic-interactive",
+      ),
+    ).toEqual({ ok: true });
+
+    // 3. Phase divergence -> PASS
+    const phaseInput = parseDrainedTrajectory(
+      [makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 10, phase: "cleared" })],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateSameTickDifferential(
+        ctrlDrained,
+        phaseInput,
+        startSnap,
+        startSnap,
+        { tick: 2, recentEvents: [] },
+        "generic-interactive",
+      ),
+    ).toEqual({ ok: true });
+
+    // 4. Newly appended event divergence -> PASS
+    const eventInput = parseDrainedTrajectory(
+      [makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 10, events: ["tile_swapped"] })],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateSameTickDifferential(
+        ctrlDrained,
+        eventInput,
+        startSnap,
+        startSnap,
+        { tick: 2, recentEvents: [] },
+        "generic-interactive",
+      ),
+    ).toEqual({ ok: true });
+
+    // 5. Zero divergence (even with ticking elapsedSec) -> FAIL
+    const unchangedInput = parseDrainedTrajectory(
+      [makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 10 }), makeGenericSnap({ tick: 20 })],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateSameTickDifferential(
+        ctrlDrained,
+        unchangedInput,
+        startSnap,
+        startSnap,
+        { tick: 2, recentEvents: [] },
+        "generic-interactive",
+      ).ok,
+    ).toBe(false);
+
+    const checkGeneric = (samples: ReturnType<typeof makeGenericSnap>[]) => evaluateSameTickDifferential(
+      ctrlDrained, parseDrainedTrajectory(samples, [], "generic-interactive"),
+      startSnap, startSnap, { tick: 2, recentEvents: [] }, "generic-interactive",
+    );
+    expect(checkGeneric([makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 11 })]).ok).toBe(false);
+    expect(checkGeneric([
+      makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 10, metrics: { score: 0, moves: 0, elapsedSec: 9 } }),
+    ]).ok).toBe(false);
+    expect(checkGeneric([
+      makeGenericSnap({ tick: 2, objectBoundsX: 0.5 }), makeGenericSnap({ tick: 10, objectBoundsX: 0.5 }),
+    ])).toMatchObject({ ok: false, reason: expect.stringContaining("before input") });
+    for (const phase of ["cleared", "failed", "upgrade"] as const) {
+      expect(checkGeneric([makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 2, phase })])).toEqual({ ok: true });
+    }
+
+    // 6. Clean restart resets tick, score, objects, and custom metrics -> PASS
+    const inEnd = makeGenericSnap({
+      tick: 20,
+      metrics: { score: 30, moves: 2, elapsedSec: 20 * 0.016 },
+      extraObjects: 2,
+      events: ["tile_swapped"],
+    });
+    const cleanPost = parseDrainedTrajectory(
+      [makeGenericSnap({ tick: 2 }), makeGenericSnap({ tick: 10 })],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateRestartCleanliness(
+        startSnap,
+        inEnd,
+        makeGenericSnap({ tick: 1, phase: "playing" }),
+        ctrlDrained.points,
+        cleanPost,
+        7,
+        "puzzle-grid",
+        "generic-interactive",
+      ),
+    ).toEqual({ ok: true });
+
+    // 7. Leaked score after restart -> FAIL
+    expect(
+      evaluateRestartCleanliness(
+        startSnap,
+        inEnd,
+        makeGenericSnap({ tick: 1, metrics: { score: 30, moves: 0, elapsedSec: 0.016 } }),
+        ctrlDrained.points,
+        cleanPost,
+        7,
+        "puzzle-grid",
+        "generic-interactive",
+      ).ok,
+    ).toBe(false);
+
+    // 8. Leaked object count after restart -> FAIL
+    const leakedObjPost = parseDrainedTrajectory(
+      [makeGenericSnap({ tick: 2, extraObjects: 2 }), makeGenericSnap({ tick: 10, extraObjects: 2 })],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateRestartCleanliness(
+        startSnap,
+        inEnd,
+        makeGenericSnap({ tick: 1 }),
+        ctrlDrained.points,
+        leakedObjPost,
+        7,
+        "puzzle-grid",
+        "generic-interactive",
+      ).ok,
+    ).toBe(false);
+
+    const movedObject = makeGenericSnap({ tick: 10, objectBoundsX: 0.45 });
+    for (const objects of [
+      movedObject.objects,
+      movedObject.objects.map(obj => ({ ...obj, objectId: "replacement-cursor" })),
+    ]) {
+      expect(evaluateRestartCleanliness(
+        startSnap, inEnd, startSnap, ctrlDrained.points,
+        parseDrainedTrajectory([{ ...makeGenericSnap({ tick: 10 }), objects }], [], "generic-interactive"),
+        7, "puzzle-grid", "generic-interactive",
+      )).toMatchObject({ ok: false, reason: expect.stringContaining("object identities or state") });
+    }
+
+    // 9. Leaked custom metric (moves) without score change -> FAIL
+    const leakedMovesPost = parseDrainedTrajectory(
+      [
+        makeGenericSnap({ tick: 2, metrics: { score: 0, moves: 2, elapsedSec: 2 * 0.016 } }),
+        makeGenericSnap({ tick: 10, metrics: { score: 0, moves: 2, elapsedSec: 10 * 0.016 } }),
+      ],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateRestartCleanliness(
+        startSnap,
+        inEnd,
+        makeGenericSnap({ tick: 1 }),
+        ctrlDrained.points,
+        leakedMovesPost,
+        7,
+        "puzzle-grid",
+        "generic-interactive",
+      ).ok,
+    ).toBe(false);
+
+    // 10. Tick failed to reset -> FAIL
+    expect(
+      evaluateRestartCleanliness(
+        startSnap,
+        inEnd,
+        makeGenericSnap({ tick: 25 }),
+        ctrlDrained.points,
+        cleanPost,
+        7,
+        "puzzle-grid",
+        "generic-interactive",
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("runs runMultiSeedSimulation over a minimal HTML fixture and reports multi-seed metrics and divergence", async () => {
+    const buildMinimalGenericArtifact = async (opts: {
+      disconnectInput?: boolean;
+      wrongIdleScenario?: boolean;
+      wrongActiveScenario?: boolean;
+      immediateClear?: boolean;
+    }): Promise<{ tmpDir: string; artifact: BuiltArtifact }> => {
+      const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-multiseed-"));
+      const distDir = path.join(tmpDir, "dist");
+      await mkdir(distDir, { recursive: true });
+      const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="icon" href="data:," />
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #102030; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #btn-start { position: fixed; left: 16px; top: 16px; z-index: 10; padding: 10px 16px; }
+  </style>
+</head>
+<body>
+  <canvas id="c" width="640" height="360"></canvas>
+  <button id="btn-start">Start</button>
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    const seed = Number.parseInt(qs.get("seed") ?? "1", 10);
+    const sceneId = qs.get("scene") || "arena";
+    const state = {
+      phase: "menu",
+      tick: 0,
+      seed: ${opts.wrongIdleScenario ? "seed + 1" : "seed"},
+      sceneId: ${opts.wrongIdleScenario ? '"wrong-idle-scene"' : "sceneId"},
+      score: 0,
+      moves: 0,
+      cursorX: 0.25,
+      recentEvents: [],
+    };
+    const btnStart = document.getElementById("btn-start");
+    btnStart.addEventListener("click", () => {
+      state.phase = "playing";
+      state.tick = 1;
+      btnStart.hidden = true;
+    });
+    const disconnected = ${opts.disconnectInput ? "true" : "false"};
+    window.addEventListener("keydown", (e) => {
+      if (disconnected || state.phase !== "playing") return;
+      if (e.code === "Space" || e.code === "ArrowRight" || e.code === "KeyD") {
+        state.moves += 1;
+        state.score += 10 + (state.seed % 5) * 5;
+        state.cursorX = Math.min(0.85, state.cursorX + 0.05);
+        state.recentEvents.push("key_act");
+        if (${Boolean(opts.wrongActiveScenario)}) {
+          state.seed++;
+          state.sceneId = "wrong-active-scene";
+        }
+        if (${Boolean(opts.immediateClear)}) state.phase = "cleared";
+      }
+    });
+    document.getElementById("c").addEventListener("pointerdown", () => {
+      if (disconnected || state.phase !== "playing") return;
+      state.moves += 1;
+      state.score += 5;
+      state.recentEvents.push("ptr_act");
+    });
+    window.__PRESSMAKE__ = {
+      getSnapshot() {
+        return {
+          schemaVersion: 1,
+          phase: state.phase,
+          sceneId: state.sceneId,
+          seed: state.seed,
+          tick: state.tick,
+          metrics: { score: state.score, moves: state.moves },
+          objects: [{
+            sceneId: state.sceneId,
+            objectId: "cursor",
+            label: "Cursor",
+            kind: "actor",
+            screenBounds: { x: state.cursorX, y: 0.4, w: 0.1, h: 0.1 },
+          }],
+          recentEvents: state.recentEvents.slice(-12),
+        };
+      },
+    };
+    function loop() {
+      if (state.phase === "playing") {
+        state.tick += 1;
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>`;
+      const htmlBuf = Buffer.from(html, "utf8");
+      await writeFile(path.join(distDir, "index.html"), htmlBuf);
+      const hashed = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          {
+            path: "index.html",
+            bytes: htmlBuf.byteLength,
+            sha256Hex: sha256Hex(htmlBuf),
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        totalBytes: htmlBuf.byteLength,
+      });
+      return {
+        tmpDir,
+        artifact: {
+          manifest: hashed.canonicalManifest,
+          artifactDigestHex: hashed.artifactDigestHex,
+          artifactDigestLabel: hashed.artifactDigestLabel,
+          outDir: distDir,
+          durationMs: 1,
+          warnings: [],
+        },
+      };
+    };
+
+    const good = await buildMinimalGenericArtifact({});
+    const broken = await buildMinimalGenericArtifact({ disconnectInput: true });
+    const wrongIdle = await buildMinimalGenericArtifact({ wrongIdleScenario: true });
+    const wrongActive = await buildMinimalGenericArtifact({ wrongActiveScenario: true });
+    const immediate = await buildMinimalGenericArtifact({ immediateClear: true });
+    try {
+      for (const seeds of [[1, 1], [1.1], [Number.MAX_SAFE_INTEGER + 1], []]) {
+        await expect(runMultiSeedSimulation({ artifact: good.artifact, seeds })).rejects.toThrow();
+      }
+
+      const report = await runMultiSeedSimulation({
+        artifact: good.artifact,
+        seeds: [1, 7, 42],
+        sceneId: "arena",
+        durationMsPerSeed: 350,
+        gameplayMode: "generic-interactive",
+      });
+      expect(report.ok).toBe(true);
+      expect(report.seedsRun).toBe(3);
+      expect(report.bootPassRate).toBe(1);
+      expect(report.startPassRate).toBe(1);
+      expect(report.inputDivergenceRate).toBe(1);
+      expect(report.meanTicks).toBeGreaterThan(1);
+      expect(report.meanScore).not.toBeNull();
+      expect(report.minScore!).toBeGreaterThan(0);
+      expect(report.maxScore!).toBeGreaterThanOrEqual(report.minScore!);
+      expect(report.perSeed.map((s) => s.seed)).toEqual([1, 7, 42]);
+      expect(report.perSeed.every((s) => s.bootOk && s.startOk && s.inputDiverged)).toBe(true);
+      expect(report.summary).toContain("3 seeds");
+      // Verify strictly JSON-serializable
+      expect(() => JSON.parse(JSON.stringify(report))).not.toThrow();
+
+      // Disconnected input fixture must report 0 divergence rate & ok=false
+      const badReport = await runMultiSeedSimulation({
+        artifact: broken.artifact,
+        seeds: [1, 2],
+        durationMsPerSeed: 300,
+        gameplayMode: "generic-interactive",
+      });
+      expect(badReport.ok).toBe(false);
+      expect(badReport.seedsRun).toBe(2);
+      expect(badReport.bootPassRate).toBe(1);
+      expect(badReport.startPassRate).toBe(1);
+      expect(badReport.inputDivergenceRate).toBe(0);
+      expect(badReport.perSeed.every((s) => !s.inputDiverged)).toBe(true);
+      const immediateReport = await runMultiSeedSimulation({
+        artifact: immediate.artifact, seeds: [1], sceneId: "arena", durationMsPerSeed: 350,
+      });
+      expect(immediateReport.perSeed[0]).toMatchObject({ finalPhase: "cleared", inputDiverged: true, scenarioErrors: [] });
+
+      for (const [artifact, mismatch] of [[wrongIdle.artifact, "Idle pass"], [wrongActive.artifact, "Active pass"]] as const) {
+        const rejected = await runMultiSeedSimulation({ artifact, seeds: [7], sceneId: "arena", durationMsPerSeed: 350 });
+        expect(rejected).toMatchObject({ ok: false, inputDivergenceRate: 0, meanScore: null });
+        expect(rejected.perSeed[0]?.scenarioErrors).toEqual(expect.arrayContaining([
+          expect.stringMatching(new RegExp(`${mismatch} scenario mismatch.*expected seed=7, scene=arena`)),
+        ]));
+      }
+    } finally {
+      await rm(good.tmpDir, { recursive: true, force: true });
+      await rm(broken.tmpDir, { recursive: true, force: true });
+      await rm(wrongIdle.tmpDir, { recursive: true, force: true });
+      await rm(wrongActive.tmpDir, { recursive: true, force: true });
+      await rm(immediate.tmpDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

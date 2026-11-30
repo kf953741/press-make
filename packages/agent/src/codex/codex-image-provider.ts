@@ -7,7 +7,7 @@ import {
   requireCodexPermissionProfile,
   type CodexSpawnSpec,
 } from "./app-server.js";
-import { buildCodexChildEnv, resolveCodexBinary } from "./discovery.js";
+import { buildCodexChildEnv, resolveCodexBinary, resolveHealthyTempDir } from "./discovery.js";
 import {
   MAX_CODEX_IMAGE_BYTES,
   readCodexImage,
@@ -73,7 +73,7 @@ export async function generateImageWithCodex(
     throw new Error("未检测到本机 Codex CLI，无法使用 Codex 生图。");
   }
 
-  const workDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-codex-img-"));
+  const workDir = await mkdtemp(path.join(resolveHealthyTempDir(env), "pressmake-codex-img-"));
   const abort = req.signal
     ? AbortSignal.any([req.signal, AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS)])
     : AbortSignal.timeout(IMAGE_GEN_TIMEOUT_MS);

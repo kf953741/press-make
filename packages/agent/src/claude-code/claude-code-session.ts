@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   ExecutionPlanProposalSchema,
   ExternalCliSnapshotSchema,
@@ -18,13 +18,16 @@ import {
   type SessionSnapshot,
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
+import { resolveHealthyTempDir } from "../codex/discovery.js";
+import type { UnifiedHostToolCallbacks } from "../host-tools.js";
 import { downscalePngDataUrlForAi } from "../media-tools.js";
-import { redactSecrets } from "../redact.js";
+import { StreamingSecretRedactor, redactSecrets } from "../redact.js";
 import {
   buildClaudeCodeChildEnv,
   buildClaudeExecSpec,
   resolveClaudeCodeBinary,
 } from "./discovery.js";
+import { ClaudeHostMcpBridge, createClaudePrivateDir } from "./host-mcp-bridge.js";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_TURN_TIMEOUT_MS = 1_800_000;
@@ -52,6 +55,8 @@ export interface ClaudeCodeCodingSessionOptions {
   modelId?: string;
   effort?: ClaudeCodeEffort;
   permissionMode?: ClaudeCodePermissionMode;
+  engineId?: string;
+  hostToolCallbacks?: UnifiedHostToolCallbacks;
   initialSnapshot?: SessionSnapshot;
   env?: Record<string, string>;
   /** Internal test hook to run a fake NDJSON Claude CLI process. */
@@ -78,6 +83,14 @@ function tailSnippet(raw: string, maxLen = 280): string {
   return `…${collapsed.slice(collapsed.length - (maxLen - 1)).trimStart()}`;
 }
 
+const PRESSMAKE_MCP_PREFIX = "mcp__pressmake__";
+
+function normalizeClaudeToolName(rawName: string): string {
+  return rawName.startsWith(PRESSMAKE_MCP_PREFIX)
+    ? rawName.slice(PRESSMAKE_MCP_PREFIX.length)
+    : rawName;
+}
+
 function extractToolTargetFromInput(input: unknown): string | undefined {
   const rec = asRecord(input);
   if (!rec) return undefined;
@@ -88,11 +101,16 @@ function extractToolTargetFromInput(input: unknown): string | undefined {
     "relPath",
     "outputPath",
     "targetPath",
+    "inputPath",
     "pattern",
     "glob",
     "command",
     "url",
     "query",
+    "prompt",
+    "assetId",
+    "sceneId",
+    "title",
     "description",
   ]) {
     const val = rec[key];
@@ -365,6 +383,13 @@ const CLAUDE_PLAN_MODE_INSTRUCTIONS = [
   `<pressmake_plan>{"title":"计划标题","summary":"简要总结","steps":[{"id":"s1","title":"步骤标题","detail":"具体修改细节"}]}</pressmake_plan>`,
 ].join("\n");
 
+const CLAUDE_PLAN_MODE_MCP_INSTRUCTIONS = [
+  "[Plan Mode — Strictly Read-Only]",
+  "Do NOT modify, create, or delete any files. Inspect the project using Read, Glob, Grep, and read-only Press Make MCP tools (such as pressmake_get_stage_context).",
+  "If critical gameplay, art direction, or scope choices are genuinely ambiguous, call the MCP tool pressmake_ask_questionnaire and stop.",
+  "Otherwise, call the MCP tool pressmake_submit_plan with a clear, structured step-by-step implementation plan (fallback: <pressmake_plan> JSON block).",
+].join("\n");
+
 /**
  * Press Make CodingSession adapter for local Claude Code CLI (`claude -p --output-format stream-json --verbose`).
  */
@@ -392,6 +417,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
   async run(
     request: CodingRunRequest,
     onEvent?: (event: RuntimeEvent) => void,
+    callbacksOverride?: UnifiedHostToolCallbacks,
   ): Promise<CodingRunResult> {
     if (this.activeAttempt) {
       throw new Error(
@@ -406,7 +432,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
 
     const modelId = this.options.modelId?.trim() || "sonnet";
     const mode = request.mode ?? "execute";
-    const env = this.options.env ?? buildClaudeCodeChildEnv();
+    const env = { ...(this.options.env ?? buildClaudeCodeChildEnv()) };
     let childProc: ChildProcess | null = null;
     let killPromise: Promise<void> | null = null;
 
@@ -442,11 +468,18 @@ export class ClaudeCodeCodingSession implements CodingSession {
       return killPromise;
     };
 
+    const attemptAbort = new AbortController();
+    if (request.signal?.aborted) {
+      attemptAbort.abort();
+    }
     const attempt = {
       attemptId: request.attemptId,
       aborted: Boolean(request.signal?.aborted),
       kill: async () => {
         attempt.aborted = true;
+        if (!attemptAbort.signal.aborted) {
+          attemptAbort.abort();
+        }
         await killActiveChild();
       },
     };
@@ -460,7 +493,14 @@ export class ClaudeCodeCodingSession implements CodingSession {
       request.signal?.addEventListener("abort", onAbortSignal, { once: true });
     }
 
-    let attachmentDir: string | null = null;
+    const effectiveHostToolCallbacks = callbacksOverride ?? this.options.hostToolCallbacks;
+    let turnPrivateDir: string | undefined;
+    let mcpBridge: ClaudeHostMcpBridge | null = null;
+    let planProposedEmitted = false;
+    let questionnaireRequestedEmitted = false;
+    let touchActivity = () => {};
+    const bridgeCallCountByTool = new Map<string, number>();
+    const redactHostCredential = (text: string) => redactSecrets(text, [mcpBridge?.authToken]);
     const emit = (ev: RuntimeEvent) => onEvent?.(ev);
 
     try {
@@ -494,25 +534,23 @@ export class ClaudeCodeCodingSession implements CodingSession {
 
       // Stage stageScreenshotDataUrl, userAttachments, and repairFeedback screenshots to a private temp dir
       const stagedLines: string[] = [];
-      const ensureAttachmentDir = async (): Promise<string> => {
-        if (attachmentDir) return attachmentDir;
-        if (request.privateTmpDir) {
-          await mkdir(request.privateTmpDir, { recursive: true, mode: 0o700 });
-          attachmentDir = path.join(request.privateTmpDir, `claude-att-${randomUUID().slice(0, 8)}`);
-          await mkdir(attachmentDir, { recursive: true, mode: 0o700 });
-        } else {
-          attachmentDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-claude-att-"));
-        }
-        return attachmentDir;
+      const ensureTurnPrivateDir = async (): Promise<string> => {
+        if (turnPrivateDir) return turnPrivateDir;
+        const root = request.privateTmpDir ?? await realpath(resolveHealthyTempDir(env));
+        attemptAbort.signal.throwIfAborted();
+        turnPrivateDir = await createClaudePrivateDir(root, "turn");
+        return turnPrivateDir;
       };
+      const writeAttachment = (filePath: string, bytes: Buffer) =>
+        writeFile(filePath, bytes, { mode: 0o600, flag: "wx", signal: attemptAbort.signal });
 
       if (request.stageScreenshotDataUrl) {
         const compact = downscalePngDataUrlForAi(request.stageScreenshotDataUrl, 1280);
         const parsed = parseDataUrlBytes(compact);
         if (parsed) {
-          const dir = await ensureAttachmentDir();
+          const dir = await ensureTurnPrivateDir();
           const filePath = path.join(dir, `stage-screenshot.${parsed.ext}`);
-          await writeFile(filePath, parsed.bytes);
+          await writeAttachment(filePath, parsed.bytes);
           stagedLines.push(`- Current rendered stage screenshot: ${filePath}`);
         }
       }
@@ -523,10 +561,10 @@ export class ClaudeCodeCodingSession implements CodingSession {
         const compact = downscalePngDataUrlForAi(att.dataUrl, 1280);
         const parsed = parseDataUrlBytes(compact);
         if (!parsed) continue;
-        const dir = await ensureAttachmentDir();
+        const dir = await ensureTurnPrivateDir();
         const safeBase = sanitizeFileBaseName(att.name, `image-${i + 1}`);
         const filePath = path.join(dir, `attachment-${i + 1}-${safeBase}.${parsed.ext}`);
-        await writeFile(filePath, parsed.bytes);
+        await writeAttachment(filePath, parsed.bytes);
         stagedLines.push(
           `- Creator attached reference image${att.name ? ` (${att.name})` : ""}: ${filePath}`,
         );
@@ -537,9 +575,9 @@ export class ClaudeCodeCodingSession implements CodingSession {
         const compact = downscalePngDataUrlForAi(repairShots[i]!, 1024);
         const parsed = parseDataUrlBytes(compact);
         if (!parsed) continue;
-        const dir = await ensureAttachmentDir();
+        const dir = await ensureTurnPrivateDir();
         const filePath = path.join(dir, `repair-screenshot-${i + 1}.${parsed.ext}`);
-        await writeFile(filePath, parsed.bytes);
+        await writeAttachment(filePath, parsed.bytes);
         stagedLines.push(`- Playtest failure screenshot #${i + 1}: ${filePath}`);
       }
 
@@ -566,9 +604,99 @@ export class ClaudeCodeCodingSession implements CodingSession {
       const resumeSessionId =
         this.cliSessionId && revisionAligned ? this.cliSessionId : null;
 
+      if (effectiveHostToolCallbacks && request.workspaceDir) {
+        const ops = createRestrictedWorkspaceOps(request.workspaceDir);
+        mcpBridge = await ClaudeHostMcpBridge.start({
+          workspaceDir: request.workspaceDir,
+          ops,
+          mode,
+          ...(this.options.engineId ? { engineId: this.options.engineId } : {}),
+          ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
+          ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
+          ...(request.baselineArtDirection !== undefined
+            ? { baselineArtDirection: request.baselineArtDirection }
+            : {}),
+          userPrompt: request.userPrompt,
+          signal: attemptAbort.signal,
+          tempDir: await ensureTurnPrivateDir(),
+          callbacks: {
+            ...effectiveHostToolCallbacks,
+            onQuestionnaire: (q) => {
+              effectiveHostToolCallbacks.onQuestionnaire?.(q);
+              questionnaireRequestedEmitted = true;
+              emit({
+                type: "questionnaire_requested",
+                attemptId: request.attemptId,
+                questionnaireId: q.questionnaireId,
+                questionCount: q.questions.length,
+                timestamp: new Date().toISOString(),
+              });
+            },
+            onPlanProposed: (p) => {
+              effectiveHostToolCallbacks.onPlanProposed?.(p);
+              planProposedEmitted = true;
+              emit({
+                type: "plan_proposed",
+                attemptId: request.attemptId,
+                planId: p.planId,
+                title: p.title,
+                baseSourceRev: p.baseSourceRev,
+                timestamp: new Date().toISOString(),
+              });
+            },
+          },
+          onToolStarted: ({ callId, toolName, args }) => {
+            touchActivity();
+            bridgeCallCountByTool.set(toolName, (bridgeCallCountByTool.get(toolName) ?? 0) + 1);
+            const target = extractToolTargetFromInput(args);
+            emit({
+              type: "tool_started",
+              attemptId: request.attemptId,
+              callId,
+              toolName,
+              ...(target ? { target: redactHostCredential(target) } : {}),
+              timestamp: new Date().toISOString(),
+            });
+          },
+          onToolFinished: ({ callId, toolName, ok, durationMs, text }) => {
+            touchActivity();
+            const summary = text ? truncateSingleLine(text, 200) : undefined;
+            emit({
+              type: "tool_finished",
+              attemptId: request.attemptId,
+              callId,
+              toolName,
+              ok,
+              durationMs,
+              ...(summary ? { summary } : {}),
+              ...(!ok ? { errorMessage: summary || `Host tool ${toolName} failed` } : {}),
+              timestamp: new Date().toISOString(),
+            });
+          },
+        });
+      }
+
+      if (attempt.aborted) {
+        return {
+          attemptId: request.attemptId,
+          disposition: "cancelled",
+          settled: false,
+          cancelled: true,
+          finalText: "",
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: "claude-code",
+          modelId,
+          snapshot: await this.exportSnapshot(),
+        };
+      }
+
       const effectiveSystemPrompt = [
         request.systemPrompt.trim(),
-        mode === "plan" ? CLAUDE_PLAN_MODE_INSTRUCTIONS : "",
+        mode === "plan"
+          ? (mcpBridge ? CLAUDE_PLAN_MODE_MCP_INSTRUCTIONS : CLAUDE_PLAN_MODE_INSTRUCTIONS)
+          : "",
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -596,6 +724,25 @@ export class ClaudeCodeCodingSession implements CodingSession {
       } else {
         const permMode: ClaudeCodePermissionMode = this.options.permissionMode ?? "acceptEdits";
         cliArgs.push("--permission-mode", permMode);
+      }
+      if (mcpBridge) {
+        cliArgs.push(
+          "--mcp-config",
+          mcpBridge.configPath,
+          "--strict-mcp-config",
+          "--allowedTools",
+          "mcp__pressmake__*",
+        );
+        // Ensure ambient HTTP proxies never intercept Claude's loopback MCP connection.
+        const bypassHosts = new Set(
+          [env.NO_PROXY, env.no_proxy].flatMap(value => (value ?? "").split(/[,;]/))
+            .map(entry => entry.trim()).filter(Boolean),
+        );
+        for (const host of ["127.0.0.1", "localhost", "::1"]) bypassHosts.add(host);
+        // Claude's HTTP client consumes a comma-separated list.
+        const noProxy = [...bypassHosts].join(",");
+        env.NO_PROXY = noProxy;
+        env.no_proxy = noProxy;
       }
 
       const answersBlock = formatQuestionnaireAnswers(
@@ -676,7 +823,52 @@ export class ClaudeCodeCodingSession implements CodingSession {
       let stderrTail = "";
       let timeoutError: string | undefined;
 
+      const deltaRedactor = mcpBridge ? new StreamingSecretRedactor([mcpBridge.authToken]) : undefined;
+      const thinkingRedactor = mcpBridge ? new StreamingSecretRedactor([mcpBridge.authToken]) : undefined;
+      const stderrRedactor = mcpBridge ? new StreamingSecretRedactor([mcpBridge.authToken]) : undefined;
+
+      const emitAssistantText = (text: string, timestamp: string) => {
+        if (!text) return;
+        streamedText += text;
+        emit({ type: "assistant_delta", attemptId: request.attemptId, text, timestamp });
+      };
+
       const activeTools = new Map<string, { name: string; startedAt: number }>();
+      const pendingMcpNdjsonCalls = new Map<
+        string,
+        { toolName: string; target?: string; startedAt: number }
+      >();
+
+      const recordToolUseStart = (
+        callId: string,
+        rawToolName: string,
+        input: unknown,
+        ts: string,
+      ) => {
+        const normalizedName = normalizeClaudeToolName(rawToolName);
+        const target = extractToolTargetFromInput(input);
+        if (mcpBridge && rawToolName.startsWith(PRESSMAKE_MCP_PREFIX)) {
+          if (!pendingMcpNdjsonCalls.has(callId)) {
+            pendingMcpNdjsonCalls.set(callId, {
+              toolName: normalizedName,
+              ...(target ? { target } : {}),
+              startedAt: Date.now(),
+            });
+          }
+          return;
+        }
+        if (!activeTools.has(callId)) {
+          activeTools.set(callId, { name: normalizedName, startedAt: Date.now() });
+          emit({
+            type: "tool_started",
+            attemptId: request.attemptId,
+            callId,
+            toolName: normalizedName,
+            ...(target ? { target } : {}),
+            timestamp: ts,
+          });
+        }
+      };
 
       const emitThinking = (ts: string, force = false) => {
         const now = Date.now();
@@ -699,7 +891,9 @@ export class ClaudeCodeCodingSession implements CodingSession {
         if (!line || !line.startsWith("{")) return;
         let parsed: Record<string, unknown>;
         try {
-          const obj = JSON.parse(line) as unknown;
+          const obj = JSON.parse(line, (_key, value: unknown) =>
+            typeof value === "string" && mcpBridge ? mcpBridge.redactToken(value) : value,
+          ) as unknown;
           const rec = asRecord(obj);
           if (!rec) return;
           parsed = rec;
@@ -722,31 +916,14 @@ export class ClaudeCodeCodingSession implements CodingSession {
           } else if (innerType === "content_block_start") {
             const blk = asRecord(inner?.content_block);
             if (blk?.type === "tool_use" && typeof blk.id === "string" && typeof blk.name === "string") {
-              if (!activeTools.has(blk.id)) {
-                activeTools.set(blk.id, { name: blk.name, startedAt: Date.now() });
-                const target = extractToolTargetFromInput(blk.input);
-                emit({
-                  type: "tool_started",
-                  attemptId: request.attemptId,
-                  callId: blk.id,
-                  toolName: blk.name,
-                  ...(target ? { target } : {}),
-                  timestamp: ts,
-                });
-              }
+              recordToolUseStart(blk.id, blk.name, blk.input, ts);
             }
           } else if (innerType === "content_block_delta") {
             const delta = asRecord(inner?.delta);
             const deltaType = typeof delta?.type === "string" ? delta.type : "";
             if (deltaType === "text_delta" && typeof delta?.text === "string" && delta.text) {
               currentMsgStreamedText = true;
-              streamedText += delta.text;
-              emit({
-                type: "assistant_delta",
-                attemptId: request.attemptId,
-                text: delta.text,
-                timestamp: ts,
-              });
+              emitAssistantText(deltaRedactor?.push(delta.text) ?? delta.text, ts);
             } else if (
               deltaType === "thinking_delta" &&
               typeof delta?.thinking === "string" &&
@@ -754,7 +931,8 @@ export class ClaudeCodeCodingSession implements CodingSession {
             ) {
               currentMsgStreamedThinking = true;
               thinkingChars += delta.thinking.length;
-              thinkingBuffer = `${thinkingBuffer}${delta.thinking}`.slice(-1024);
+              const safeThinking = thinkingRedactor?.push(delta.thinking) ?? delta.thinking;
+              thinkingBuffer = `${thinkingBuffer}${safeThinking}`.slice(-1024);
               emitThinking(ts);
             }
           }
@@ -790,31 +968,14 @@ export class ClaudeCodeCodingSession implements CodingSession {
               }
             } else if (blk.type === "text" && typeof blk.text === "string" && blk.text) {
               if (!currentMsgStreamedText) {
-                streamedText += blk.text;
-                emit({
-                  type: "assistant_delta",
-                  attemptId: request.attemptId,
-                  text: blk.text,
-                  timestamp: ts,
-                });
+                emitAssistantText(deltaRedactor?.push(blk.text) ?? blk.text, ts);
               }
             } else if (
               blk.type === "tool_use" &&
               typeof blk.id === "string" &&
               typeof blk.name === "string"
             ) {
-              if (!activeTools.has(blk.id)) {
-                activeTools.set(blk.id, { name: blk.name, startedAt: Date.now() });
-                const target = extractToolTargetFromInput(blk.input);
-                emit({
-                  type: "tool_started",
-                  attemptId: request.attemptId,
-                  callId: blk.id,
-                  toolName: blk.name,
-                  ...(target ? { target } : {}),
-                  timestamp: ts,
-                });
-              }
+              recordToolUseStart(blk.id, blk.name, blk.input, ts);
             }
           }
           currentMsgStreamedText = false;
@@ -832,6 +993,38 @@ export class ClaudeCodeCodingSession implements CodingSession {
               typeof blk.tool_use_id === "string" && blk.tool_use_id
                 ? blk.tool_use_id
                 : `tool-${Date.now()}`;
+            const pendingMcp = pendingMcpNdjsonCalls.get(callId);
+            if (pendingMcp) {
+              pendingMcpNdjsonCalls.delete(callId);
+              const seenByBridge = bridgeCallCountByTool.get(pendingMcp.toolName) ?? 0;
+              if (seenByBridge > 0) {
+                bridgeCallCountByTool.set(pendingMcp.toolName, seenByBridge - 1);
+                continue;
+              }
+              const isError = blk.is_error === true;
+              const textOut = extractToolResultText(blk.content);
+              const summary = textOut ? truncateSingleLine(textOut, 200) : undefined;
+              emit({
+                type: "tool_started",
+                attemptId: request.attemptId,
+                callId,
+                toolName: pendingMcp.toolName,
+                ...(pendingMcp.target ? { target: pendingMcp.target } : {}),
+                timestamp: ts,
+              });
+              emit({
+                type: "tool_finished",
+                attemptId: request.attemptId,
+                callId,
+                toolName: pendingMcp.toolName,
+                ok: !isError,
+                durationMs: Math.max(0, Date.now() - pendingMcp.startedAt),
+                ...(summary ? { summary } : {}),
+                ...(isError ? { errorMessage: summary || "Claude Code tool failed" } : {}),
+                timestamp: ts,
+              });
+              continue;
+            }
             const tracked = activeTools.get(callId);
             activeTools.delete(callId);
             const isError = blk.is_error === true;
@@ -909,13 +1102,31 @@ export class ClaudeCodeCodingSession implements CodingSession {
         const finish = (res: { code: number | null; signal: NodeJS.Signals | null; spawnError?: Error }) => {
           if (settled) return;
           settled = true;
+          touchActivity = () => {};
+          attemptAbort.signal.removeEventListener("abort", onCancelled);
+          attemptAbort.abort();
           clearTimeout(maxTimer);
           if (idleTimer) clearTimeout(idleTimer);
           if (lineBuf.trim()) {
             processNdjsonLine(lineBuf);
             lineBuf = "";
           }
+          emitAssistantText(deltaRedactor?.flush() ?? "", new Date().toISOString());
+          stderrTail = `${stderrTail}${stderrRedactor?.flush() ?? ""}`.slice(-MAX_STDERR_BYTES);
           resolve(res);
+        };
+
+        const killAndFinish = () => {
+          void killActiveChild().then(() => finish({ code: child.exitCode, signal: child.signalCode }));
+        };
+        const onCancelled = () => {
+          if (attempt.aborted) killAndFinish();
+        };
+        attemptAbort.signal.addEventListener("abort", onCancelled, { once: true });
+        const timeOut = (message: string) => {
+          timeoutError ??= message;
+          attemptAbort.abort(new Error(timeoutError));
+          killAndFinish();
         };
 
         let idleTimer: NodeJS.Timeout | null = null;
@@ -923,19 +1134,19 @@ export class ClaudeCodeCodingSession implements CodingSession {
           if (settled) return;
           if (idleTimer) clearTimeout(idleTimer);
           idleTimer = setTimeout(() => {
-            timeoutError = `Claude Code CLI timed out with no activity for ${Math.round(idleMs / 1000)}s`;
-            void killActiveChild();
+            timeOut(`Claude Code CLI timed out with no activity for ${Math.round(idleMs / 1000)}s`);
           }, idleMs);
         };
+        touchActivity = resetIdle;
 
         const maxTimer = setTimeout(() => {
-          timeoutError = `Claude Code CLI exceeded maximum turn duration (${Math.round(maxMs / 1000)}s)`;
-          void killActiveChild();
+          timeOut(`Claude Code CLI exceeded maximum turn duration (${Math.round(maxMs / 1000)}s)`);
         }, maxMs);
         resetIdle();
 
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
+          if (settled) return;
           resetIdle();
           lineBuf += chunk;
           let idx = lineBuf.indexOf("\n");
@@ -949,13 +1160,15 @@ export class ClaudeCodeCodingSession implements CodingSession {
 
         child.stderr?.setEncoding("utf8");
         child.stderr?.on("data", (chunk: string) => {
+          if (settled) return;
           resetIdle();
-          stderrTail = `${stderrTail}${chunk}`.slice(-MAX_STDERR_BYTES);
+          stderrTail = `${stderrTail}${stderrRedactor?.push(chunk) ?? chunk}`.slice(-MAX_STDERR_BYTES);
         });
 
         child.once("error", (err) => {
           finish({ code: null, signal: null, spawnError: err });
         });
+        child.once("exit", () => attemptAbort.abort());
         child.once("close", (code, sig) => {
           finish({ code, signal: sig });
         });
@@ -973,7 +1186,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
           disposition: "cancelled",
           settled: false,
           cancelled: true,
-          finalText: streamedText || resultText,
+          finalText: redactHostCredential(streamedText || resultText),
           inputTokens,
           ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
           outputTokens,
@@ -988,8 +1201,8 @@ export class ClaudeCodeCodingSession implements CodingSession {
         throw exitResult.spawnError;
       }
 
-      const finalText = (streamedText.trim() || resultText.trim());
-      if (timeoutError || resultIsError || (exitResult.code !== null && exitResult.code !== 0)) {
+      const finalText = redactHostCredential(streamedText.trim() || resultText.trim());
+      if (timeoutError || resultIsError || exitResult.code !== 0) {
         const errMsg =
           timeoutError ||
           resultErrorMessage ||
@@ -1008,14 +1221,16 @@ export class ClaudeCodeCodingSession implements CodingSession {
           provider: "claude-code",
           modelId,
           snapshot: await this.exportSnapshot(),
-          errorMessage: errMsg,
+          errorMessage: redactHostCredential(errMsg),
         };
       }
 
-      // Extract Plan Mode structured payloads if present
-      let proposedPlan: ExecutionPlanProposal | undefined;
-      let requestedQuestionnaire: TurnQuestionnaire | undefined;
-      if (mode === "plan" && finalText) {
+      // Extract Plan Mode structured payloads: prefer MCP tool captures over XML regex fallback
+      let proposedPlan: ExecutionPlanProposal | undefined =
+        mode === "plan" ? mcpBridge?.plan : undefined;
+      let requestedQuestionnaire: TurnQuestionnaire | undefined =
+        mode === "plan" ? mcpBridge?.questionnaire : undefined;
+      if (mode === "plan" && !proposedPlan && !requestedQuestionnaire && finalText) {
         const extracted = extractClaudePlanAndQuestionnaire(finalText, {
           userPrompt: request.userPrompt,
           ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
@@ -1023,7 +1238,8 @@ export class ClaudeCodeCodingSession implements CodingSession {
         });
         requestedQuestionnaire = extracted.questionnaire;
         proposedPlan = extracted.plan;
-        if (requestedQuestionnaire) {
+        if (requestedQuestionnaire && !questionnaireRequestedEmitted) {
+          effectiveHostToolCallbacks?.onQuestionnaire?.(requestedQuestionnaire);
           emit({
             type: "questionnaire_requested",
             attemptId: request.attemptId,
@@ -1032,7 +1248,8 @@ export class ClaudeCodeCodingSession implements CodingSession {
             timestamp: new Date().toISOString(),
           });
         }
-        if (proposedPlan) {
+        if (proposedPlan && !planProposedEmitted) {
+          effectiveHostToolCallbacks?.onPlanProposed?.(proposedPlan);
           emit({
             type: "plan_proposed",
             attemptId: request.attemptId,
@@ -1092,13 +1309,15 @@ export class ClaudeCodeCodingSession implements CodingSession {
         provider: "claude-code",
         modelId,
         snapshot: await this.exportSnapshot(),
-        ...(cancelled ? {} : { errorMessage: err instanceof Error ? err.message : String(err) }),
+        ...(cancelled ? {} : { errorMessage: redactHostCredential(err instanceof Error ? err.message : String(err)) }),
       };
     } finally {
       request.signal?.removeEventListener("abort", onAbortSignal);
-      await killActiveChild();
-      if (attachmentDir) {
-        await rm(attachmentDir, { recursive: true, force: true }).catch(() => {});
+      attemptAbort.abort();
+      // Await pending host writes even when the child has already exited.
+      await Promise.all([killActiveChild(), mcpBridge?.close()]);
+      if (turnPrivateDir) {
+        await rm(turnPrivateDir, { recursive: true, force: true }).catch(() => {});
       }
       if (this.activeAttempt === attempt) {
         this.activeAttempt = null;

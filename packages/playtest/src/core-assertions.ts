@@ -6,6 +6,7 @@ import {
   evaluatePromotionGate,
   type AssertionResult,
   type GameSnapshot,
+  type GameplayMode,
   type PlaytestEvidence,
   type PlaytestProfile,
   type RenderMode,
@@ -62,7 +63,7 @@ export function classifyRenderMode(renderer?: string): RenderMode {
   return "unknown";
 }
 
-export type GameplayVerificationMode = "action" | "sandbox-pointer";
+export type GameplayVerificationMode = GameplayMode;
 
 export function getFiniteMetric(snap: GameSnapshot, key: string): number | null {
   const v = snap.metrics[key];
@@ -73,7 +74,7 @@ export function missingRequiredMetrics(
   snap: GameSnapshot,
   gameplayMode: GameplayVerificationMode = "action",
 ): string[] {
-  if (gameplayMode === "sandbox-pointer") return [];
+  if (gameplayMode === "sandbox-pointer" || gameplayMode === "generic-interactive") return [];
   return REQUIRED_GAMEPLAY_NUMERIC_METRICS.filter((k) => getFiniteMetric(snap, k) === null);
 }
 
@@ -117,6 +118,7 @@ export function parseDrainedTrajectory(
 export interface InputDeliveryBoundary {
   tick: number;
   recentEvents: readonly string[];
+  snapshot?: GameSnapshot;
 }
 
 function appendedEvents(before: readonly string[], after: readonly string[]): readonly string[] {
@@ -130,14 +132,18 @@ function appendedEvents(before: readonly string[], after: readonly string[]): re
   return after;
 }
 
-function sandboxSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  const aObjs = a.objects ?? [];
-  const bObjs = b.objects ?? [];
+function objectsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  const aObjs = a.objects;
+  const bObjs = b.objects;
   if (aObjs.length !== bObjs.length) return true;
-  for (let i = 0; i < aObjs.length; i++) {
-    const oa = aObjs[i]!;
-    const ob = bObjs[i]!;
-    if (oa.objectId !== ob.objectId || oa.kind !== ob.kind) return true;
+  const objectKey = (obj: GameSnapshot["objects"][number]) => JSON.stringify([obj.sceneId, obj.objectId]);
+  const byId = new Map(bObjs.map(obj => [objectKey(obj), obj]));
+  if (byId.size !== bObjs.length) return true;
+  for (const oa of aObjs) {
+    const key = objectKey(oa);
+    const ob = byId.get(key);
+    if (!ob || oa.kind !== ob.kind || oa.label !== ob.label) return true;
+    byId.delete(key);
     const ba = oa.screenBounds;
     const bb = ob.screenBounds;
     if (Boolean(ba) !== Boolean(bb)) return true;
@@ -152,17 +158,150 @@ function sandboxSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
       return true;
     }
   }
-  const keys = new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]);
+  return false;
+}
+
+function metricsDiffer(
+  a: GameSnapshot,
+  b: GameSnapshot,
+  allowedKeys?: ReadonlySet<string>,
+): boolean {
+  const keys = allowedKeys ?? new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]);
   for (const k of keys) {
     const va = a.metrics[k];
     const vb = b.metrics[k];
     if (typeof va === "number" && typeof vb === "number") {
-      if (Math.abs(va - vb) > 0.01) return true;
+      if (Number.isFinite(va) && Number.isFinite(vb) && Math.abs(va - vb) > 0.01) return true;
     } else if (va !== vb) {
       return true;
     }
   }
   return false;
+}
+
+function sandboxSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  return objectsDiffer(a, b) || metricsDiffer(a, b);
+}
+
+function genericSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  if (a.phase !== b.phase || objectsDiffer(a, b)) return true;
+  // Rendering clocks can disagree even at the same simulation tick.
+  const clockMetric = /^(?:tick|fps|frames?|framecount|timestamp|(?:(?:elapsed|delta|wall|wallclock|game|sim|simulation|play|total)?time|elapsed|clock|deltatime)(?:ms|s|sec|seconds)?)$/i;
+  const gameplayKeys = new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]
+    .filter(key => !clockMetric.test(key.replace(/[-_ ]/g, ""))));
+  return metricsDiffer(a, b, gameplayKeys);
+}
+
+function evaluateGenericDifferential(
+  ctrlPoints: readonly TrajectoryPoint[],
+  inputPoints: readonly TrajectoryPoint[],
+  ctrlStart: GameSnapshot,
+  inputStart: GameSnapshot,
+  delivery: InputDeliveryBoundary,
+): { ok: boolean; reason?: string } {
+  const controlByTick = new Map([[ctrlStart.tick, ctrlStart]]);
+  for (const pt of ctrlPoints) controlByTick.set(pt.tick, pt.snapshot);
+  const beforeInput = delivery.snapshot
+    ? GameSnapshotSchema.safeParse(delivery.snapshot).data
+    : inputPoints.find(pt => pt.tick === delivery.tick && pt.snapshot.phase === "playing")?.snapshot ??
+      (inputStart.tick === delivery.tick ? inputStart : undefined);
+  const sameBaseline = (control: GameSnapshot, input: GameSnapshot) =>
+    !genericSnapshotsDiffer(control, input) &&
+    control.recentEvents.length === input.recentEvents.length &&
+    control.recentEvents.every((event, index) => event === input.recentEvents[index]);
+
+  if (!beforeInput || beforeInput.tick !== delivery.tick || beforeInput.phase !== "playing") {
+    return { ok: false, reason: "Missing pre-input state from the trusted input boundary" };
+  }
+
+  const controlBeforeInput = controlByTick.get(delivery.tick);
+  if (!controlBeforeInput) {
+    return { ok: false, reason: "No same-tick control observation at the trusted input boundary" };
+  }
+  const baselineObservations = [
+    inputStart,
+    ...inputPoints.filter(pt => pt.tick < delivery.tick).map(pt => pt.snapshot),
+    beforeInput,
+  ];
+  for (const input of baselineObservations) {
+    const control = controlByTick.get(input.tick);
+    if (control && !sameBaseline(control, input)) {
+      return { ok: false, reason: `Cold-start baseline state diverged before input at tick ${input.tick}` };
+    }
+  }
+
+  let matchedCount = 0;
+  let previousInputEvents = delivery.recentEvents;
+  for (const { snapshot, tick, recentEvents } of inputPoints) {
+    if (tick < delivery.tick || (tick === delivery.tick && snapshot.phase === "playing")) continue;
+    const control = controlByTick.get(tick);
+    if (!control) continue;
+    const added = appendedEvents(previousInputEvents, recentEvents);
+    previousInputEvents = recentEvents;
+    matchedCount++;
+    if (genericSnapshotsDiffer(snapshot, control) || added.some(event =>
+      countOccurrences(recentEvents, event) > countOccurrences(control.recentEvents, event),
+    )) return { ok: true };
+  }
+  return {
+    ok: false,
+    reason: matchedCount === 0
+      ? "No same-tick control observations after trusted interactive input"
+      : `Real interactive input produced zero observable phase, object, metric, or event divergence across ${matchedCount} matched post-input snapshot(s)`,
+  };
+}
+
+function findNearestTrajectoryPoint(
+  points: readonly TrajectoryPoint[],
+  targetTick: number,
+): TrajectoryPoint {
+  let best = points[0]!;
+  let bestDist = Math.abs(best.tick - targetTick);
+  for (let i = 1; i < points.length; i++) {
+    const pt = points[i]!;
+    const dist = Math.abs(pt.tick - targetTick);
+    if (dist < bestDist) {
+      best = pt;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function countOccurrences(list: readonly string[], item: string): number {
+  let count = 0;
+  for (const el of list) {
+    if (el === item) count++;
+  }
+  return count;
+}
+
+function constantControlMetricKeys(ctrlPoints: readonly TrajectoryPoint[]): Set<string> {
+  const stable = new Set<string>();
+  if (ctrlPoints.length === 0) return stable;
+  const first = ctrlPoints[0]!.snapshot.metrics;
+  const allKeys = new Set<string>();
+  for (const pt of ctrlPoints) {
+    for (const k of Object.keys(pt.snapshot.metrics)) allKeys.add(k);
+  }
+  for (const k of allKeys) {
+    const base = first[k];
+    let isStable = true;
+    for (let i = 1; i < ctrlPoints.length; i++) {
+      const cur = ctrlPoints[i]!.snapshot.metrics[k];
+      if (typeof base === "number" && typeof cur === "number") {
+        if (!Number.isFinite(base) || !Number.isFinite(cur) || Math.abs(base - cur) > 0.01) {
+          isStable = false;
+          break;
+        }
+      } else if (base !== cur) {
+        isStable = false;
+        break;
+      }
+    }
+    if (isStable) stable.add(k);
+  }
+  return stable;
 }
 
 /**
@@ -249,6 +388,10 @@ export function evaluateSameTickDifferential(
       ok: false,
       reason: `Real pointer/touch input produced zero observable scene, object, metric, or event divergence in sandbox-pointer mode across ${matchedCount} post-input snapshot(s)`,
     };
+  }
+
+  if (gameplayMode === "generic-interactive") {
+    return evaluateGenericDifferential(ctrl.points, input.points, snapCtrlStart, snapInputStart, inputDelivery);
   }
 
   const missingCtrlStart = missingRequiredMetrics(snapCtrlStart);
@@ -531,11 +674,85 @@ export function evaluateRestartCleanliness(
     }
     const baselineEnd = ctrlPoints[ctrlPoints.length - 1]!.snapshot;
     const postEnd = postRestartDrained.points[postRestartDrained.points.length - 1]!.snapshot;
-    if ((baselineEnd.objects?.length ?? 0) !== (postEnd.objects?.length ?? 0)) {
+    if (objectsDiffer(baselineEnd, postEnd)) {
+      return { ok: false, reason: "Post-restart object identities or state diverged from clean baseline" };
+    }
+    return { ok: true };
+  }
+  if (gameplayMode === "generic-interactive") {
+    if (afterRestart.phase !== "playing" && afterRestart.phase !== "menu") {
+      return { ok: false, reason: `Unexpected phase after restart: ${afterRestart.phase}` };
+    }
+    if (afterRestart.tick >= inEnd.tick) {
       return {
         ok: false,
-        reason: `Post-restart object count diverged from clean baseline (baseline=${baselineEnd.objects?.length ?? 0}, postRestart=${postEnd.objects?.length ?? 0})`,
+        reason: `Simulation tick did not reset on restart (before=${inEnd.tick}, after=${afterRestart.tick})`,
       };
+    }
+    if (ctrlPoints.length < 1 || postRestartDrained.points.length < 1) {
+      return {
+        ok: false,
+        reason: `Insufficient post-restart telemetry samples to verify clean reset (ctrl=${ctrlPoints.length}, postRestart=${postRestartDrained.points.length})`,
+      };
+    }
+    for (const pt of postRestartDrained.points) {
+      if (pt.snapshot.seed !== expectedSeed || pt.snapshot.sceneId !== expectedSceneId) {
+        return {
+          ok: false,
+          reason: `Post-restart gameplay drifted seed/scene at tick ${pt.tick}`,
+        };
+      }
+    }
+    const startScore = getFiniteMetric(inStart, "score");
+    const afterScore = getFiniteMetric(afterRestart, "score");
+    if (startScore !== null && afterScore !== null && Math.abs(afterScore - startScore) > 0.01) {
+      return {
+        ok: false,
+        reason: `Score failed to reset to baseline after restart (baseline=${startScore}, got=${afterScore})`,
+      };
+    }
+    const ctrlByTick = new Map<number, TrajectoryPoint>();
+    for (const pt of ctrlPoints) {
+      if (!ctrlByTick.has(pt.tick)) ctrlByTick.set(pt.tick, pt);
+    }
+    const postEnd = postRestartDrained.points[postRestartDrained.points.length - 1]!.snapshot;
+    const exactEndBaseline = ctrlByTick.get(postEnd.tick)?.snapshot;
+    const baselineRef =
+      exactEndBaseline ?? findNearestTrajectoryPoint(ctrlPoints, postEnd.tick).snapshot;
+    if (objectsDiffer(baselineRef, postEnd)) {
+      return { ok: false, reason: "Post-restart object identities or state diverged from clean baseline" };
+    }
+    const baselineEndScore = getFiniteMetric(baselineRef, "score");
+    const postEndScore = getFiniteMetric(postEnd, "score");
+    const stableCtrlMetrics = constantControlMetricKeys(ctrlPoints);
+    if (
+      baselineEndScore !== null &&
+      postEndScore !== null &&
+      (Boolean(exactEndBaseline) || stableCtrlMetrics.has("score")) &&
+      Math.abs(postEndScore - baselineEndScore) > 0.01
+    ) {
+      return {
+        ok: false,
+        reason: `Post-restart score diverged from clean baseline (baseline=${baselineEndScore}, postRestart=${postEndScore})`,
+      };
+    }
+    for (const key of stableCtrlMetrics) {
+      const sVal = inStart.metrics[key];
+      const eVal = inEnd.metrics[key];
+      const postVal = postEnd.metrics[key];
+      if (typeof sVal === "number" && typeof eVal === "number") {
+        if (Math.abs(eVal - sVal) > 0.01 && typeof postVal === "number" && Math.abs(postVal - sVal) > 0.01) {
+          return {
+            ok: false,
+            reason: `Metric "${key}" leaked across restart (baseline=${sVal}, preRestart=${eVal}, postRestart=${postVal})`,
+          };
+        }
+      } else if (sVal !== undefined && eVal !== sVal && postVal !== undefined && postVal !== sVal) {
+        return {
+          ok: false,
+          reason: `Metric "${key}" leaked across restart (baseline=${String(sVal)}, preRestart=${String(eVal)}, postRestart=${String(postVal)})`,
+        };
+      }
     }
     return { ok: true };
   }
@@ -719,6 +936,7 @@ export function finalizeGatedEvidence(params: {
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
     startSceneId: params.startSceneId,
+    gameplayMode: params.profile.gameplayMode ?? "action",
     hookDetected,
     smokePromotionAuthorized: smokeAuthorized,
     verificationLevel,
@@ -868,25 +1086,35 @@ export const IN_PAGE_ARM_INPUT_DELIVERY_FN = `(() => {
     if (!event.isTrusted) return;
     window.removeEventListener("keydown", record, true);
     window.removeEventListener("touchstart", record, true);
+    window.removeEventListener("pointerdown", record, true);
+    window.removeEventListener("mousedown", record, true);
     const snapshot = window.__PRESSMAKE__?.getSnapshot?.();
     if (snapshot?.phase === "playing" && Array.isArray(snapshot.recentEvents)) {
-      window.__pmInputDelivery = { tick: snapshot.tick, recentEvents: [...snapshot.recentEvents] };
+      window.__pmInputDelivery = {
+        tick: snapshot.tick,
+        recentEvents: [...snapshot.recentEvents],
+        snapshot: structuredClone(snapshot),
+      };
     }
   };
   window.addEventListener("keydown", record, true);
   window.addEventListener("touchstart", record, true);
+  window.addEventListener("pointerdown", record, true);
+  window.addEventListener("mousedown", record, true);
 })()`;
 
 export const IN_PAGE_READ_INPUT_DELIVERY_FN = "window.__pmInputDelivery ?? null";
 
-export const IN_PAGE_INSTALL_RECORDER_FN = `(() => {
+export function inPageInstallRecorder(gameplayMode: GameplayVerificationMode): string {
+  return `(() => {
   if (window.__pmRecActive) return;
+  const recordPhaseChanges = ${gameplayMode !== "action"};
   window.__pmRecActive = true;
   window.__pmSamples = [];
   window.__pmRecorderErrors = [];
   window.__pmSawPlaying = false;
   const VALID_PHASES = new Set(["menu", "playing", "paused", "upgrade", "cleared", "failed"]);
-  const tick = () => {
+  const sample = () => {
     try {
       const s = window.__PRESSMAKE__ && window.__PRESSMAKE__.getSnapshot ? window.__PRESSMAKE__.getSnapshot() : null;
       if (!s || typeof s !== "object") {
@@ -897,15 +1125,15 @@ export const IN_PAGE_INSTALL_RECORDER_FN = `(() => {
         if (window.__pmSawPlaying) {
           window.__pmRecorderErrors.push("getSnapshot() returned missing or invalid phase (" + String(s.phase) + ") during playing");
         }
-      } else if (s.phase === "playing") {
+      } else if (s.phase === "playing" || (recordPhaseChanges && window.__pmSawPlaying)) {
         window.__pmSawPlaying = true;
         if (typeof s.tick !== "number" || !Number.isFinite(s.tick)) {
           window.__pmRecorderErrors.push("getSnapshot() missing finite numeric tick during playing");
         } else {
           const arr = window.__pmSamples;
           const prev = arr.length > 0 ? arr[arr.length - 1] : null;
-          if (!prev || prev.tick !== s.tick) {
-            arr.push(s);
+          if (!prev || prev.tick !== s.tick || prev.phase !== s.phase) {
+            arr.push(structuredClone(s));
             if (arr.length > 400) arr.shift();
           }
         }
@@ -913,10 +1141,15 @@ export const IN_PAGE_INSTALL_RECORDER_FN = `(() => {
     } catch (err) {
       window.__pmRecorderErrors.push("getSnapshot() threw during recording: " + (err && err.message ? err.message : String(err)));
     }
+  };
+  window.__pmSampleNow = sample;
+  const tick = () => {
+    sample();
     window.requestAnimationFrame(tick);
   };
   window.requestAnimationFrame(tick);
 })()`;
+}
 
 export const IN_PAGE_CLEAR_RECORDER_FN = `(() => {
   window.__pmSamples = [];
@@ -925,6 +1158,7 @@ export const IN_PAGE_CLEAR_RECORDER_FN = `(() => {
 })()`;
 
 export const IN_PAGE_DRAIN_RECORDER_FN = `(() => {
+  window.__pmSampleNow?.();
   const samples = window.__pmSamples ? [...window.__pmSamples] : [];
   const errors = window.__pmRecorderErrors ? [...window.__pmRecorderErrors] : [];
   window.__pmSamples = [];

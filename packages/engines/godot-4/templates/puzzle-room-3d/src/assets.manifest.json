@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "hero-cube",
+      "kind": "sprite",
+      "label": "符文石箱贴图",
+      "adoptedHash": "0effe7851d19767d2785c5c73122152f8129b4bc7aa2393bc83b20a5f1796cee",
+      "adoptedPath": "assets/hero-cube.png",
+      "expectedWidth": 64,
+      "expectedHeight": 64,
+      "maxAspectDelta": 0.15,
+      "hitbox": {
+        "unit": "world",
+        "width": 1.12,
+        "height": 1.12,
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "anchor": {
+        "origin": "center",
+        "x": 0.5,
+        "y": 0.5
+      },
+      "provenance": {
+        "source": "procedural",
+        "license": "MIT"
+      }
+    }
+  ]
+}

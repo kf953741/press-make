@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "playtestMode": "sandbox-pointer",
+  "touchControls": "none",
+  "defaultSeed": 42,
+  "specs": [
+    {
+      "key": "brushRadius",
+      "label": "画笔半径",
+      "type": "number",
+      "unit": "px",
+      "min": 18,
+      "max": 68,
+      "step": 2,
+      "defaultValue": 34,
+      "category": "feel"
+    },
+    {
+      "key": "flowerDensity",
+      "label": "野花密度",
+      "type": "number",
+      "unit": "x",
+      "min": 0.2,
+      "max": 1,
+      "step": 0.1,
+      "defaultValue": 0.6,
+      "category": "presentation"
+    },
+    {
+      "key": "windStrength",
+      "label": "微风摇曳",
+      "type": "number",
+      "unit": "x",
+      "min": 0,
+      "max": 2,
+      "step": 0.1,
+      "defaultValue": 0.9,
+      "category": "feel"
+    },
+    {
+      "key": "sunWarmth",
+      "label": "黄金时刻暖光",
+      "type": "number",
+      "unit": "x",
+      "min": 0,
+      "max": 1,
+      "step": 0.05,
+      "defaultValue": 0.55,
+      "category": "presentation"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱风动与闪烁",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "brushRadius": 34,
+    "flowerDensity": 0.6,
+    "windStrength": 0.9,
+    "sunWarmth": 0.55,
+    "reducedMotion": false
+  }
+}

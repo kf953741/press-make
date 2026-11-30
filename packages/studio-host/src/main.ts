@@ -9,6 +9,7 @@ export * from "./single-file-export.js";
 export * from "./credentials.js";
 export * from "./rpc.js";
 export * from "./engine-catalog.js";
+export type { DraftPreviewSessionInfo, BuildDraftPreviewResult } from "./dev-preview.js";
 export type {
   PreviewSessionInfo,
   RevisionDiffSummary,

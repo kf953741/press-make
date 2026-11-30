@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Puzzle Room 3D",
+  "engineId": "godot-4",
+  "coreFantasy": "Solve a crisp 3D isometric stone-chamber puzzle by sliding glowing rune blocks onto ancient pressure plates to awaken the central crystal pedestal.",
+  "coreLoop": "Click, drag, or use WASD/Arrows to guide the orb and push glowing stone crates onto pressure plates -> illuminate all plates -> awaken the crystal pedestal -> tune camera zoom, push speed, and room glow live",
+  "keyChoices": [
+    "Block pushing sequence: avoid trapping glowing rune crates against chamber walls",
+    "Direct pointer/touch dragging on the 3D chamber floor or crisp grid keyboard navigation"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-godot-compatibility-3d-web",
+      "statement": "Keep GL Compatibility renderer and variant/thread_support=false so the 3D puzzle room exports cleanly to single-threaded Web HTML5.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    },
+    {
+      "id": "lock-touch-controls-opt-out",
+      "statement": "Respect touchControls: none so pointer and touch gestures interact directly with the 3D puzzle chamber without an overlaid virtual D-pad.",
+      "lockedAtRevision": 1,
+      "category": "feel"
+    },
+    {
+      "id": "lock-clean-puzzle-restart",
+      "statement": "Restarting must restore explorer position, all rune blocks, pressure plates, and pedestal state cleanly to the seeded baseline.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#182236", "#334155", "#38BDF8", "#FBBF24", "#34D399"],
+    "camera": "Elevated 3D isometric-perspective Camera3D framing the entire 7x7 puzzle chamber cleanly",
+    "readabilityHierarchy": [
+      "Glowing cyan rune blocks & golden explorer orb",
+      "Illuminated pressure plates & crystal pedestal",
+      "Carved stone chamber walls & dark slate grid floor"
+    ],
+    "uiSafeZones": "Keep entire 3D chamber clear for direct click and drag interaction; hide virtual D-pad.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Resonant stone slides and crystalline unlock chimes",
+    "eventCues": [
+      "game_start",
+      "crate_pushed",
+      "plate_activated",
+      "puzzle_solved",
+      "game_restart"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

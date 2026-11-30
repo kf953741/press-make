@@ -25,6 +25,7 @@ function makePassingPlaytest(): PlaytestExecutor {
         testSuiteVersion: "1.0.0",
         seed: params.seed,
         startSceneId: params.startSceneId,
+        gameplayMode: params.profile.gameplayMode ?? "action",
         hookDetected: true,
         smokePromotionAuthorized: false,
         verificationLevel: "gameplay_verified",
@@ -84,8 +85,12 @@ describe("@pressmake/cli local stdio MCP server", () => {
     expect(v1?.committed).toBe(true);
     await setupHost.closeProject();
 
+    const simulateGame = vi.fn(async () => ({
+      ok: true, seedsRun: 2, bootPassRate: 1, startPassRate: 1, inputDivergenceRate: 1,
+      meanScore: 10, minScore: 5, maxScore: 15, meanTicks: 24, perSeed: [], summary: "passed", durationMs: 500,
+    }));
     const session = await createMcpStudioSession(projectDir, {
-      host: new StudioHost({ playtest: makePassingPlaytest() }),
+      host: new StudioHost({ playtest: makePassingPlaytest(), simulateGame }),
     });
     const input = new PassThrough();
     const output = new PassThrough();
@@ -134,7 +139,13 @@ describe("@pressmake/cli local stdio MCP server", () => {
 
       const toolsList = await rpc(3, "tools/list");
       const tools = (toolsList.result as { tools: Array<{ name: string }> }).tools;
-      expect(tools.length).toBe(15);
+      expect(tools.length).toBe(16);
+      expect(tools.map(t => t.name)).toContain("pressmake_simulate_game");
+      const sim = await rpc(33, "tools/call", { name: "pressmake_simulate_game", arguments: { seeds: [1, 7] } });
+      expect(sim.result).toMatchObject({ isError: false });
+      expect(simulateGame).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        seeds: [1, 7], sceneId: "cove-main", gameplayMode: "action",
+      }));
       expect(tools.map((t) => t.name)).toContain("pressmake_write_and_verify");
       expect(tools.map((t) => t.name)).toContain("pressmake_export_html");
       expect(tools.map((t) => t.name)).toContain("pressmake_list_skills");

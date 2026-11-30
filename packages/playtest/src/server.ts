@@ -516,6 +516,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (preferredPort !== 0 && (code === "EADDRINUSE" || code === "EACCES")) {
+      signal?.throwIfAborted();
       await listenOn(0);
     } else {
       throw err;

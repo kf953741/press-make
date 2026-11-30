@@ -271,6 +271,7 @@ export interface GodotTemplateInstallStatus {
 }
 
 export interface PreviewSessionInfo {
+  isDraft?: true;
   projectSessionId: string;
   baseUrl: string;
   origin: string;
@@ -283,6 +284,29 @@ export interface PreviewSessionInfo {
   seed: number;
   sceneId: string;
 }
+
+export interface DraftPreviewRequest {
+  projectId: string;
+  projectSessionId: string;
+  expectedBaseRevision?: number;
+  expectedBaseCasVersion?: number;
+  seed?: number;
+  sceneId?: string;
+  edits?: Array<{ path: string; content: string }>;
+  tuningPatch?: Record<string, number | boolean>;
+}
+
+export type DraftPreviewResult =
+  | { superseded: true; draftId: string; draftGeneration: number }
+  | (Omit<PreviewSessionInfo, "isPrebuiltSample" | "revision"> & {
+      superseded?: false;
+      isDraft: true;
+      draftId: string;
+      draftGeneration: number;
+      baseRevision: number | null;
+      buildDurationMs: number;
+      warnings: string[];
+    });
 
 export interface LanPreviewSessionInfo {
   active: boolean;
@@ -462,6 +486,32 @@ export interface ProjectedStageObject {
   screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
+export interface StageProjectionPerf {
+  fps?: number;
+  frameTimeMs?: number;
+  heapUsedMb?: number;
+}
+
+export type StageProfilerHealth = "good" | "warn" | "bad" | "unknown";
+
+export interface StageProfilerSample {
+  timestampMs: number;
+  tick: number;
+  sceneId: string;
+  seed: number;
+  fps: number | null;
+  frameTimeMs: number | null;
+  heapUsedMb: number | null;
+  source: "perf" | "estimated" | "none";
+  health: StageProfilerHealth;
+}
+
+export type StageViewportPreset =
+  | "desktop-16x9"
+  | "mobile-9x16"
+  | "mobile-landscape"
+  | "square-1x1";
+
 export interface StageProjectionSnapshot {
   sceneId: string;
   seed: number;
@@ -476,6 +526,7 @@ export interface StageProjectionSnapshot {
   selectedObjectId: string | null;
   viewport: { cssWidth: number; cssHeight: number; dpr: number };
   objects: ProjectedStageObject[];
+  perf?: StageProjectionPerf;
 }
 
 export interface PressMakeDesktopBridge {
@@ -513,6 +564,8 @@ export interface PressMakeDesktopBridge {
     sceneId?: string;
   }): Promise<PreviewSessionInfo>;
   stopPreview(): Promise<{ ok: boolean }>;
+  startDraftPreview?(req: DraftPreviewRequest): Promise<DraftPreviewResult>;
+  stopDraftPreview?(req: Pick<DraftPreviewRequest, "projectId" | "projectSessionId">): Promise<{ ok: boolean; stoppedActiveDraft: boolean }>;
   startLanPreview(req: {
     projectId: string;
     projectSessionId: string;

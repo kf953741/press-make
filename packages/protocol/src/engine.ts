@@ -23,8 +23,8 @@ export interface PlaytestProfile {
   allowSmokePromotion?: boolean;
   mandatoryAssertions: readonly string[];
   waivedConsolePatterns?: readonly string[];
-  /** Gameplay verification contract (`"action"` default; `"sandbox-pointer"` for click/drag builders & puzzles). */
-  gameplayMode?: "action" | "sandbox-pointer";
+  /** Gameplay verification contract (`"action"` default; `"sandbox-pointer"` for click/drag builders & puzzles; `"generic-interactive"` for any interactive game without action-specific metrics). */
+  gameplayMode?: "action" | "sandbox-pointer" | "generic-interactive";
   defaultSeed: number;
   defaultSceneId: string;
 }

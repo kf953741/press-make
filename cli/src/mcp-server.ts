@@ -10,17 +10,18 @@ import {
   MAX_PIXEL_ART_TARGET_DIMENSION,
   PLAYABLE_AD_MODES,
   PROP_3D_PRESETS,
+  SimulationScenarioSchema,
   assertSafeRelativePosixPath,
   type AudioPresetId,
   type PlayableAdMode,
   type Prop3DPresetId,
 } from "@pressmake/protocol";
-import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
+import { PlaywrightPlaytestRunner, runMultiSeedSimulation } from "@pressmake/playtest";
 import { StudioHost, type StudioProjectSnapshot } from "@pressmake/studio-host";
 
 type McpInputSchema =
   | { type: "object"; properties: Record<string, McpInputSchema>; required?: string[]; additionalProperties: false }
-  | { type: "array"; items: McpInputSchema; minItems: number; maxItems: number }
+  | { type: "array"; items: McpInputSchema; minItems: number; maxItems: number; uniqueItems?: true }
   | { type: "string"; description?: string; enum?: string[]; minLength?: number; maxLength?: number; pattern?: string }
   | { type: "integer" | "number"; minimum?: number; maximum?: number }
   | { type: "boolean" };
@@ -107,6 +108,25 @@ export const PRESSMAKE_MCP_TOOLS: McpToolSpec[] = [
       properties: {
         seed: { type: "number" },
         sceneId: { ...NON_BLANK, maxLength: 128 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "pressmake_simulate_game",
+    description: "Build the current game in isolation and compare idle and active gameplay across seeds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        seeds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          uniqueItems: true,
+          items: { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
+        },
+        sceneId: { ...NON_BLANK, maxLength: 128 },
+        durationMsPerSeed: { type: "integer", minimum: 200, maximum: 15_000 },
       },
       additionalProperties: false,
     },
@@ -308,6 +328,7 @@ export async function createMcpStudioSession(
     opts?.host ??
     new StudioHost({
       playtest: new PlaywrightPlaytestRunner(),
+      simulateGame: runMultiSeedSimulation,
     });
   const opened = await host.openProject({ projectDir: checked, autoBootstrapV1: false });
   return {
@@ -393,6 +414,16 @@ export async function dispatchMcpStudioTool(
         ...res,
         screenshotDataUrls: `[${res.screenshotDataUrls.length} screenshots omitted]`,
       });
+    }
+
+    case "pressmake_simulate_game": {
+      const scenario = SimulationScenarioSchema.parse(args);
+      const report = await session.host.simulateCandidateWorkspace({
+        ...scenario,
+        candidateWorkspaceDir: snap.workspaceDir,
+        ...(signal ? { signal } : {}),
+      });
+      return reply(report.ok, report);
     }
 
     case "pressmake_revision_history":

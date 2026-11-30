@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { crc32, deflateRawSync } from "node:zlib";
-import { GameConfigSchema } from "@pressmake/protocol";
+import { AssetsManifestSchema, GameConfigSchema } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -1041,5 +1041,86 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     desktopForced.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 5 }));
     expect(desktopForced.byId.get("pm-touch-controls")!.hidden).toBe(false);
     expect(desktopForced.byId.get("pm-touch-controls")!.style.display).toBe("flex");
+  });
+
+  it("scaffolds puzzle-room-3d with GL Compatibility 3D scene, valid schemas/assets, zero unsafe GDScript APIs, and touchControls=none opt-out", async () => {
+    const adapter = new Godot4EngineAdapter();
+    const projectDir = path.join(root, "puzzle-room-3d");
+    await adapter.scaffold(projectDir, "puzzle-room-3d", "Rune Vault 3D");
+
+    const profile = adapter.playtestProfile({
+      projectId: "proj-puzzle-3d",
+      name: "Rune Vault 3D",
+      engineId: "godot-4",
+      skeletonId: "puzzle-room-3d",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    });
+    expect(profile.defaultSceneId).toBe("puzzle-room-main");
+    expect(profile.gameplayMode).toBe("sandbox-pointer");
+    expect(profile.defaultSeed).toBe(42);
+
+    const pg = await readFile(path.join(projectDir, "project.godot"), "utf8");
+    expect(pg).toContain('config/name="Rune Vault 3D"');
+    expect(pg).toContain('run/main_scene="res://main.tscn"');
+    expect(pg).toContain('renderer/rendering_method="gl_compatibility"');
+
+    const presets = await readFile(path.join(projectDir, "export_presets.cfg"), "utf8");
+    expect(presets).toContain("variant/thread_support=false");
+
+    const tscn = await readFile(path.join(projectDir, "main.tscn"), "utf8");
+    expect(tscn).toContain('type="Node3D"');
+    expect(tscn).toContain('type="Camera3D"');
+    expect(tscn).toContain('type="DirectionalLight3D"');
+    expect(tscn).toContain('type="WorldEnvironment"');
+    expect(tscn).toContain('name="CrateA"');
+    expect(tscn).toContain('name="PressurePlateA"');
+    expect(tscn).toContain('name="CrystalPedestal"');
+
+    const rawCfg = JSON.parse(await readFile(path.join(projectDir, "src/config.json"), "utf8")) as Record<string, unknown>;
+    const parsedCfg = GameConfigSchema.parse(rawCfg);
+    expect(parsedCfg.playtestMode).toBe("sandbox-pointer");
+    expect(parsedCfg.touchControls).toBe("none");
+    expect(rawCfg.defaultSeed).toBe(42);
+    expect(parsedCfg.specs.map((s) => s.key)).toEqual(expect.arrayContaining(["cameraZoom", "cratePushSpeed", "roomGlow"]));
+
+    const manifest = AssetsManifestSchema.parse(
+      JSON.parse(await readFile(path.join(projectDir, "src/assets.manifest.json"), "utf8")),
+    );
+    const crateSlot = manifest.slots.find(slot => slot.slotId === "hero-cube")!;
+    expect(tscn).toContain(`type="Texture2D" path="res://${crateSlot.adoptedPath}" id="2_crate_texture"`);
+    expect(tscn).toMatch(/id="StandardMaterial3D_crate"\]\nalbedo_texture = ExtResource\("2_crate_texture"\)/);
+    for (const crate of ["CrateA", "CrateB"]) {
+      const node = tscn.split(`[node name="${crate}"`)[1]?.split("[node ")[0];
+      expect(node).toContain('surface_material_override/0 = SubResource("StandardMaterial3D_crate")');
+    }
+    for (const slot of manifest.slots) {
+      const absAsset = path.join(projectDir, slot.adoptedPath);
+      const digest = await sha256FileStreaming(absAsset);
+      expect(digest.sha256Hex).toBe(slot.adoptedHash);
+      const pngBuf = await readFile(absAsset);
+      expect(pngBuf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      if (slot.expectedWidth && slot.expectedHeight) {
+        expect(pngBuf.readUInt32BE(16)).toBe(slot.expectedWidth);
+        expect(pngBuf.readUInt32BE(20)).toBe(slot.expectedHeight);
+      }
+    }
+
+    const gd = await readFile(path.join(projectDir, "scripts/main.gd"), "utf8");
+    expect(gd).toContain('JavaScriptBridge.get_interface("__PRESSMAKE_GODOT__")');
+    expect(gd).toContain("setTouchControlsVisible(false)");
+    expect(gd).toMatch(/func _ready\(\) -> void:\s+_load_config_json\(\)\s+_apply_crate_texture\(\)/);
+    expect(gd).toContain('slot.get("slotId") != "hero-cube"');
+    expect(gd).toContain('slot.get("adoptedPath", "")');
+    expect(gd).toContain("for crate in [crate_a_mesh, crate_b_mesh]");
+    expect(gd).toContain("material.albedo_texture = texture");
+    expect(gd).not.toContain("JavaScriptBridge.eval");
+
+    const unsafeFindings = await scanGodotScriptsForUnsafeApis(projectDir);
+    expect(unsafeFindings).toEqual([]);
+
+    const validation = await adapter.validate(projectDir, { timeoutMs: 30_000 });
+    expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
+    expect(validation.issues).toEqual([]);
   });
 });

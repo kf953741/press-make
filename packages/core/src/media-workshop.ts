@@ -24,7 +24,7 @@ export {
 };
 export interface MinimalWorkspaceOps {
   readBytes(relPath: string, opts?: { maxFileBytes?: number; signal?: AbortSignal }): Promise<Buffer>;
-  writeBytes(relPath: string, data: Uint8Array, opts?: { maxFileBytes?: number }): Promise<{ bytes: number }>;
+  writeBytes(relPath: string, data: Uint8Array, opts?: { maxFileBytes?: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
 }
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -1300,7 +1300,7 @@ export async function processImageInWorkspace(
           }
           const frameIndex = r * cols + c;
           const rel = paths[frameIndex]!;
-          await ops.writeBytes(rel, encodePngRgba(tile), MEDIA_FILE_LIMIT);
+          await ops.writeBytes(rel, encodePngRgba(tile), { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
           frames.push(rel);
           framePositions.push({ path: rel, row: r, column: c, index: frameIndex });
         }
@@ -1366,7 +1366,7 @@ export async function processImageInWorkspace(
 
   const encoded = encodePngRgba(resultImg);
   signal?.throwIfAborted();
-  await ops.writeBytes(outPath, encoded, MEDIA_FILE_LIMIT);
+  await ops.writeBytes(outPath, encoded, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
   await reconcileWrittenImages(ops, [outPath], signal);
   return {
     op: args.op,
@@ -1406,6 +1406,7 @@ export interface GenerateAudioArgs {
 export async function generateProceduralWavAudio(
   ops: MinimalWorkspaceOps,
   args: GenerateAudioArgs,
+  signal?: AbortSignal,
 ): Promise<{ outputPath: string; preset: AudioPresetId; durationSec: number; sampleRate: number; bytes: number }> {
   if (!AUDIO_PRESETS.includes(args.preset)) {
     throw new Error(`Unknown audio preset: ${String(args.preset)}`);
@@ -1422,7 +1423,8 @@ export async function generateProceduralWavAudio(
     ...(args.volume !== undefined ? { volume: args.volume } : {}),
     ...(args.seed !== undefined ? { seed: args.seed } : {}),
   });
-  await ops.writeBytes(outRel, synth.wavBuffer, MEDIA_FILE_LIMIT);
+  signal?.throwIfAborted();
+  await ops.writeBytes(outRel, synth.wavBuffer, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
   return {
     outputPath: outRel,
     preset: synth.preset,

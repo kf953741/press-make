@@ -3,13 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
-import { BuiltArtifactSchema, isValidBase32Digest } from "@pressmake/protocol";
+import { AssetsManifestSchema, BuiltArtifactSchema, GameConfigSchema, isValidBase32Digest } from "@pressmake/protocol";
 import { Phaser2DEngineAdapter } from "./adapter.js";
 import {
   SunlitCoveSim,
   type CoveLevelData,
   type SunlitTuningValues,
 } from "../templates/sunlit-cove/src/game/sim.js";
+import {
+  CozyGardenSim,
+  type CozyGardenTuningValues,
+} from "../templates/cozy-garden/src/game/sim.js";
 import {
   hitTestProjectedObjects,
   initDormantPreviewBridge,
@@ -362,5 +366,92 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(hit?.objectId).toBe("hero-sailboat");
     expect(hitTestProjectedObjects([], 0.5, 0.5)).toBeNull();
     expect(hitTestProjectedObjects([], 1.2, 0.5)).toBeNull();
+  });
+
+  it("scaffolds, validates, builds, and runs deterministic sandbox-pointer sim + clean restart for cozy-garden", async () => {
+    const adapter = new Phaser2DEngineAdapter();
+    const workspaceDir = path.join(tmpRoot, "cozy-work");
+    const outDir = path.join(tmpRoot, "cozy-out");
+
+    await adapter.scaffold(workspaceDir, "cozy-garden", "My Cozy Garden");
+
+    const profile = adapter.playtestProfile({
+      projectId: "proj-cozy",
+      name: "My Cozy Garden",
+      engineId: "phaser-2d",
+      skeletonId: "cozy-garden",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    });
+    expect(profile.defaultSceneId).toBe("garden-glade");
+    expect(profile.gameplayMode).toBe("sandbox-pointer");
+    expect(profile.defaultSeed).toBe(42);
+
+    const rawCfg = JSON.parse(await readFile(path.join(workspaceDir, "src/config.json"), "utf8")) as Record<string, unknown>;
+    const parsedCfg = GameConfigSchema.parse(rawCfg);
+    expect(parsedCfg.playtestMode).toBe("sandbox-pointer");
+    expect(rawCfg.defaultSeed).toBe(42);
+    expect(parsedCfg.specs.map((s) => s.key)).toEqual(expect.arrayContaining(["brushRadius", "flowerDensity", "windStrength", "sunWarmth"]));
+
+    const manifest = AssetsManifestSchema.parse(
+      JSON.parse(await readFile(path.join(workspaceDir, "src/assets.manifest.json"), "utf8")),
+    );
+    for (const slot of manifest.slots) {
+      const absAsset = path.join(workspaceDir, slot.adoptedPath);
+      const digest = await sha256FileStreaming(absAsset);
+      expect(digest.sha256Hex).toBe(slot.adoptedHash);
+      const pngBuf = await readFile(absAsset);
+      expect(pngBuf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      if (slot.expectedWidth && slot.expectedHeight) {
+        expect(pngBuf.readUInt32BE(16)).toBe(slot.expectedWidth);
+        expect(pngBuf.readUInt32BE(20)).toBe(slot.expectedHeight);
+      }
+    }
+
+    const validation = await adapter.validate(workspaceDir, { timeoutMs: 30_000 });
+    expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
+    expect(validation.issues).toEqual([]);
+
+    const built = await adapter.build(workspaceDir, outDir, { timeoutMs: 30_000 });
+    BuiltArtifactSchema.parse(built);
+    expect(isValidBase32Digest(built.artifactDigestLabel)).toBe(true);
+    expect(built.manifest.files.map((f) => f.path)).toEqual([
+      "assets/garden-tile.png",
+      "assets/main.js",
+      "assets/style.css",
+      "assets/title-backdrop.png",
+      "index.html",
+    ]);
+    const builtAgain = await adapter.build(workspaceDir, path.join(tmpRoot, "cozy-out-2"), { timeoutMs: 30_000 });
+    expect(builtAgain.artifactDigestHex).toBe(built.artifactDigestHex);
+
+    // Deterministic sandbox painting + clean restart
+    const sim = new CozyGardenSim(parsedCfg.values as unknown as CozyGardenTuningValues, 42);
+    const baselineFlowers = sim.state.flowerCount;
+    expect(sim.state.wallCount).toBe(0);
+    sim.start();
+    const ev1 = sim.beginStroke(600, 360);
+    const ev2 = sim.continueStroke(660, 370);
+    const ev3 = sim.continueStroke(720, 380);
+    sim.endStroke();
+    expect([...ev1, ...ev2, ...ev3].map((e) => e.event)).toContain("placed_structure");
+    expect(sim.state.recentEvents).toContain("placed_structure");
+    expect(sim.state.wallCount).toBeGreaterThanOrEqual(3);
+    expect(sim.state.flowerCount).toBeGreaterThan(baselineFlowers);
+
+    sim.setTool("cottage");
+    sim.beginStroke(480, 420);
+    sim.endStroke();
+    expect(sim.state.cottageCount).toBe(2);
+    sim.step();
+    expect(sim.state.tick).toBe(1);
+
+    sim.restart(42, true);
+    expect(sim.state.tick).toBe(0);
+    expect(sim.state.phase).toBe("playing");
+    expect(sim.state.wallCount).toBe(0);
+    expect(sim.state.cottageCount).toBe(1);
+    expect(sim.state.flowerCount).toBe(baselineFlowers);
+    expect(sim.state.walls).toEqual([]);
   });
 });

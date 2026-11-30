@@ -52,7 +52,9 @@ type Activity =
   | { kind: "preview"; revision: number | null; seed: number; sceneId: string; values: TuningValues }
   | { kind: "tune"; expectedRevision: number; expectedCasVersion: number; tuningPatch: TuningValues }
   | { kind: "turn"; request: TurnRequest }
-  | { kind: "export"; format: ExportFormat; revision: number; ctaUrl?: string };
+  | { kind: "export"; format: ExportFormat; revision: number; ctaUrl?: string }
+  | { kind: "draft"; expectedBaseRevision: number; expectedBaseCasVersion: number }
+  | { kind: "stop-draft" };
 
 const gameHtml = /* html */ `<!doctype html>
   <html lang="en">
@@ -271,6 +273,20 @@ async function installFixtureHost(page: Page, activity: Activity[]): Promise<voi
           origin: fixture.stageOrigin, bridgeNonce: "creator-journey-nonce", isPrebuiltSample: revision === null,
         };
       },
+      startDraftPreview: async (request: { expectedBaseRevision: number; expectedBaseCasVersion: number }) => {
+        await record({ kind: "draft", expectedBaseRevision: request.expectedBaseRevision, expectedBaseCasVersion: request.expectedBaseCasVersion });
+        const baseRevision = revisions.length;
+        return {
+          isDraft: true, draftId: "draft-test", draftGeneration: 1, baseRevision,
+          projectSessionId: scope.projectSessionId, seed: fixture.seed, sceneId: fixture.scene,
+          baseUrl: fixture.stageOrigin + "/v" + baseRevision, origin: fixture.stageOrigin,
+          bridgeNonce: "creator-journey-nonce", frameAncestorsOrigin: location.origin,
+        };
+      },
+      stopDraftPreview: async () => {
+        await record({ kind: "stop-draft" });
+        return { ok: true, stoppedActiveDraft: true };
+      },
       getRevisionSummary: async ({ revision }: { revision: number }) => ({ configValues: savedValues.get(revision) }),
       captureStageFrame: async () => ({ dataUrl: null }),
       submitTuningSave: async (req: { expectedRevision: number; expectedCasVersion: number; tuningPatch: TuningValues }) => {
@@ -393,15 +409,19 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(quickBounds!.y + quickBounds!.height).toBeLessThanOrEqual(
       Math.min(620, welcomeBounds!.y + welcomeBounds!.height),
     );
-    const gallery = welcome.getByRole("button", { name: "浏览全部 7 套可玩模板" });
+    const gallery = welcome.getByRole("button", { name: "浏览全部 9 套可玩模板" });
     expect(await gallery.isVisible()).toBe(true);
     await gallery.click();
     const templates = page.locator("#new-proj-template-grid .template-card");
-    await expect.poll(() => templates.count()).toBe(7);
+    await expect.poll(() => templates.count()).toBe(9);
+    await page.getByRole("button", { name: "Godot 4 (2)", exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(2);
+    await templates.filter({ hasText: "符文密室 3D" }).waitFor();
     await page.getByRole("button", { name: "Three.js 3D (2)", exact: true }).click();
     await expect.poll(() => templates.count()).toBe(2);
-    await page.getByRole("button", { name: "Phaser 2D (4)", exact: true }).click();
-    await expect.poll(() => templates.count()).toBe(4);
+    await page.getByRole("button", { name: "Phaser 2D (5)", exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(5);
+    await templates.filter({ hasText: "疗愈庭院" }).waitFor();
     await templates.filter({ hasText: "阳光海湾 · Sunlit Cove" }).click();
     await page.getByRole("button", { name: "创建并开始", exact: true }).click();
     const stage = page.frameLocator("#stage-frame");
@@ -482,10 +502,10 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     const more = page.locator("#btn-stage-more");
     const diagnostics = page.locator("#btn-diagnostics-toggle");
     await more.click();
-    await diagnostics.click();
+    await diagnostics.press("Enter");
     await expect.poll(() => page.locator("#diag-phase").textContent()).toBe("playing");
     await more.click();
-    await diagnostics.click();
+    await diagnostics.press("Enter");
 
     const mountsBeforeTurn = activity.filter((call) => call.kind === "preview").length;
     await retry.click();
@@ -560,10 +580,10 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await badge.waitFor();
     expect(await badge.textContent()).toBe("1");
     await more.click();
-    await page.locator("#btn-console-toggle").click();
+    await page.locator("#btn-console-toggle").press("Enter");
     await page.locator("#stage-console-drawer").getByText(GAME_ERROR, { exact: true }).waitFor();
     await more.click();
-    await page.locator("#btn-console-toggle").click();
+    await page.locator("#btn-console-toggle").press("Enter");
 
     await page.getByRole("button", { name: "选元素", exact: true }).click();
     await page.locator("#pick-overlay").click();
@@ -575,6 +595,40 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await page.getByRole("button", { name: "换素材", exact: true }).click();
     await page.locator('[data-asset-slot-id="hero-boat"].creator-target-focus').waitFor();
     expect(await page.locator('[data-assets-cat="visual"]').getAttribute("aria-selected")).toBe("true");
+    await page.locator('[data-tab="code"]').click();
+    await page.locator("#btn-code-preview").click();
+    await page.locator("#draft-preview-bar").waitFor();
+    await expect.poll(() => page.locator("#draft-preview-status").textContent()).toBe("草稿预览 · 未保存");
+    expect(activity.find(call => call.kind === "draft")).toMatchObject({
+      expectedBaseRevision: 4, expectedBaseCasVersion: 4,
+    });
+    expect(await page.locator("#view-game iframe").count()).toBe(1);
+
+    const frameBox = page.locator("#stage-frame-box");
+    const aspect = async () => {
+      const size = await frameBox.boundingBox();
+      return size ? size.width / size.height : 0;
+    };
+    expect(await aspect()).toBeCloseTo(16 / 9, 2);
+    for (const [preset, ratio] of [["square-1x1", 1], ["mobile-landscape", 667 / 375]] as const) {
+      await more.click();
+      await diagnostics.press("Enter");
+      await page.locator("#diag-stage-preset-select").selectOption(preset);
+      await page.locator("#btn-stage-fullscreen").click();
+      await page.locator("#btn-exit-fullscreen").waitFor();
+      expect(await aspect()).toBeCloseTo(ratio, 2);
+      await page.locator("#btn-exit-fullscreen").click();
+      // The diagnostic drawer remains selected when returning from fullscreen.
+      if (await page.locator("#diag-stage-preset-select").isVisible()) {
+        await more.click();
+        await diagnostics.press("Enter");
+      }
+    }
+
+    await page.locator("#btn-stop-draft-preview").click();
+    await page.locator("#draft-preview-bar").waitFor({ state: "hidden" });
+    await expect.poll(() => stage.locator("#game-revision").textContent()).toBe("Revision 4");
+    expect(activity.some(call => call.kind === "stop-draft")).toBe(true);
     expect(pageErrors).toEqual([]);
   } finally {
     await browser.close();

@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "garden-tile",
+      "kind": "sprite",
+      "label": "暖阳草地地砖纹理",
+      "adoptedHash": "c5609243a12122abdfd48ca8baab0390a7f291100fcae9750ec7ca238c19be33",
+      "adoptedPath": "assets/garden-tile.png",
+      "expectedWidth": 64,
+      "expectedHeight": 64,
+      "maxAspectDelta": 0.15,
+      "hitbox": {
+        "unit": "world",
+        "width": 64,
+        "height": 64,
+        "offsetX": 0,
+        "offsetY": 0
+      },
+      "anchor": {
+        "origin": "center",
+        "x": 0.5,
+        "y": 0.5
+      },
+      "provenance": {
+        "source": "procedural",
+        "license": "MIT"
+      }
+    },
+    {
+      "slotId": "title-backdrop",
+      "kind": "poster",
+      "label": "疗愈庭院主视觉海报（无字安全区）",
+      "adoptedHash": "211c8dbb0515b8fef45b535f03dc5fd330014d113e5b1455982daed559721140",
+      "adoptedPath": "assets/title-backdrop.png",
+      "expectedWidth": 128,
+      "expectedHeight": 72,
+      "maxAspectDelta": 0.2,
+      "provenance": {
+        "source": "procedural",
+        "license": "MIT"
+      }
+    }
+  ]
+}
