@@ -24,6 +24,10 @@ interface RippleWave {
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number };
+  visible?: boolean;
+  props?: Record<string, number | boolean | string>;
   kind: string;
   label: string;
   screenBounds?: { x: number; y: number; w: number; h: number };
@@ -536,7 +540,12 @@ export class SunlitCoveScene extends Phaser.Scene {
     const cam = this.cameras?.main;
     if (!this.sceneCreated || !cam || cam.width <= 0 || cam.height <= 0) return [];
     const sceneId = this.sim.state.sceneId;
-    const out: ProjectedObject[] = [];
+    const parentId = "scene-root";
+    const sceneRoot: ProjectedObject = {
+      sceneId: sceneId, objectId: parentId, kind: "scene", label: "Sunlit Cove",
+      worldPos: { x: 0, y: 0 }, visible: true, props: { cameraZoom: cam.zoom },
+    };
+    const out: ProjectedObject[] = [sceneRoot];
 
     // Account for actual rendered canvas bounding box inside iframe viewport so letterbox/scale/DPR stay exact!
     const winW = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : cam.width;
@@ -555,7 +564,10 @@ export class SunlitCoveScene extends Phaser.Scene {
       worldTop: number,
       worldRight: number,
       worldBottom: number,
+      worldX = (worldLeft + worldRight) / 2,
+      worldY = (worldTop + worldBottom) / 2,
     ) => {
+      if (out.length >= 128) return;
       const camX1 = (worldLeft - cam.scrollX) / cam.width;
       const camY1 = (worldTop - cam.scrollY) / cam.height;
       const camX2 = (worldRight - cam.scrollX) / cam.width;
@@ -578,6 +590,10 @@ export class SunlitCoveScene extends Phaser.Scene {
         objectId,
         kind,
         label,
+        parentId,
+        worldPos: { x: worldX, y: worldY },
+        visible: inView,
+        props: { width: worldRight - worldLeft, height: worldBottom - worldTop },
         ...(inView ? { screenBounds: { x: x1, y: y1, w: clippedW, h: clippedH } } : {}),
       });
     };
@@ -607,6 +623,7 @@ export class SunlitCoveScene extends Phaser.Scene {
       b.y - 134,
       b.x + beaconHalfW,
       b.y + b.radius,
+      b.x, b.y,
     );
 
     for (const ring of this.sim.level.rings) {

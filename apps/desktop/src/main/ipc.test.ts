@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,7 @@ import { DesktopGodotService } from "./godot-service.js";
 import { MAX_COVER_PNG_OUTPUT_BYTES, processProjectCoverPng } from "./diagnostics.js";
 import { registerDesktopIpc } from "./ipc.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
+import type { FrameSubscriptionNativeImage } from "./stage-capture.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
@@ -65,7 +67,10 @@ function godotStatus(executablePath: string) {
 it("binds draft preview IPC to the active session and stops late origins from being authorized", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-draft-ipc-"));
   const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
-  const sender = { mainFrame: frame };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame, isDestroyed: () => false,
+    beginFrameSubscription: vi.fn(), endFrameSubscription: vi.fn(),
+  });
   const projectSessionId = "11111111-1111-4111-8111-111111111111";
   const req = { projectId: "proj-draft", projectSessionId };
   const invoke = (channel: string, args: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
@@ -106,6 +111,9 @@ it("binds draft preview IPC to the active session and stops late origins from be
     await expect(invoke(IPC_CHANNELS.startDraftPreview, req)).resolves.toMatchObject(reply);
     expect(call).toHaveBeenCalledWith("startDraftPreview", { ...req, frameAncestorsOrigin: WORKBENCH_ORIGIN });
     expect(controller.getActivePreviewOrigin()).toBe(loopback);
+    await invoke(IPC_CHANNELS.startStageFrameCapture, {
+      ...req, captureId: crypto.randomUUID(), rect: { x: 0, y: 0, width: 640, height: 360 },
+    });
 
     startDraft = async () => {
       await response.promise;
@@ -113,12 +121,112 @@ it("binds draft preview IPC to the active session and stops late origins from be
     };
     const pending = invoke(IPC_CHANNELS.startDraftPreview, req);
     await invoke(IPC_CHANNELS.stopDraftPreview, req);
+    expect(sender.endFrameSubscription).toHaveBeenCalledOnce();
     expect(controller.getActivePreviewOrigin()).toBeNull();
     response.release();
     await expect(pending).rejects.toThrow(/superseded/);
     expect(controller.getActivePreviewOrigin()).toBeNull();
   } finally {
     controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("authorizes native capture only for an active preview and releases it on stop, switch, close and active deletion", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-stage-capture-ipc-"));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const subscribe = vi.fn<(_dirty: boolean, deliver: (image: FrameSubscriptionNativeImage) => void) => void>();
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame, isDestroyed: () => false, getZoomFactor: () => 1, send: vi.fn(),
+    beginFrameSubscription: subscribe, endFrameSubscription: vi.fn(),
+  });
+  const mainWindow = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false, getContentSize: () => [640, 360], webContents: sender,
+  });
+  const req = { projectId: "clip-project", projectSessionId: crypto.randomUUID() };
+  const rect = { x: 0, y: 0, width: 640, height: 360 };
+  const workspaceDir = path.join(root, "clip-project");
+  const origin = "http://127.0.0.1:31123";
+  const closeEntered = gate();
+  const releaseClose = gate();
+  let holdClose = false;
+  const call = vi.fn(async (method: string) => {
+    if (method === "openProject") return {
+      workspaceDir, projectSessionId: req.projectSessionId,
+      project: { projectId: req.projectId, name: "Clips", engineId: "phaser-2d", skeletonId: "cozy-garden" },
+    };
+    if (method === "startPreview") return { ...req, origin };
+    if (method === "closeProject" && holdClose) {
+      closeEntered.release();
+      await releaseClose.promise;
+    }
+    return { ok: true };
+  });
+  const controller = registerDesktopIpc({
+    mainWindow: mainWindow as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(), managedProjectsRoot: root, isPackaged: false,
+  });
+  const invoke = (channel: string, args?: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+  const start = (options?: { captureId?: string; fps?: number }) =>
+    invoke(IPC_CHANNELS.startStageFrameCapture, { ...req, captureId: crypto.randomUUID(), rect, ...options });
+  const open = () => invoke(IPC_CHANNELS.openProject, { projectDir: workspaceDir });
+  const preview = () => invoke(IPC_CHANNELS.startPreview, req);
+  try {
+    await mkdir(path.join(workspaceDir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(workspaceDir, ".pressmake", "project.json"), JSON.stringify({
+      projectId: req.projectId, name: "Clips", engineId: "phaser-2d", skeletonId: "cozy-garden",
+    }));
+    await open();
+    await expect(start()).rejects.toThrow(/no active stage preview/i);
+    await preview();
+    await expect(start({ fps: 31 })).rejects.toThrow();
+    const captureId = crypto.randomUUID();
+    await expect(start({ captureId, fps: 24 })).resolves.toMatchObject({ captureId, fps: 24 });
+    const image = {
+      getSize: () => ({ width: 640, height: 360 }),
+      toJPEG: () => new Uint8Array([1, 2, 3]),
+    } as FrameSubscriptionNativeImage;
+    const pushFrame = subscribe.mock.calls.at(-1)![1];
+    pushFrame(image);
+    expect(sender.send).toHaveBeenCalledWith(IPC_CHANNELS.stageFramePush, expect.objectContaining({ captureId, seq: 1 }));
+    await expect(invoke(IPC_CHANNELS.ackStageFrameCapture, { captureId, seq: 2 })).resolves.toEqual({ acked: false });
+    await expect(invoke(IPC_CHANNELS.ackStageFrameCapture, { captureId, seq: 1 })).resolves.toEqual({ acked: true });
+    await expect(invoke(IPC_CHANNELS.ackStageFrameCapture, { captureId, seq: 1 })).resolves.toEqual({ acked: false });
+    await expect(invoke(IPC_CHANNELS.updateStageFrameCaptureRect, { captureId, rect: null }))
+      .resolves.toEqual({ updated: true });
+    await expect(invoke(IPC_CHANNELS.stopStageFrameCapture, { captureId })).resolves.toMatchObject({
+      stopped: true, stats: { deliveredFrames: 1, measuredFps: expect.any(Number), inFlight: 0 },
+    });
+
+    await start();
+    await invoke(IPC_CHANNELS.stopPreview);
+    await expect(start()).rejects.toThrow(/no active stage preview/i);
+    await preview();
+    await start();
+    await open();
+    await expect(start()).rejects.toThrow(/no active stage preview/i);
+    await preview();
+    await start();
+    await invoke(IPC_CHANNELS.closeProject);
+    await open();
+    await preview();
+    await start();
+    mainWindow.emit("closed");
+    expect(sender.endFrameSubscription).toHaveBeenCalledTimes(5);
+
+    await start();
+    holdClose = true;
+    const deleting = invoke(IPC_CHANNELS.deleteProject, { workspaceDir, projectId: req.projectId, mode: "trash" });
+    await closeEntered.promise;
+    expect(sender.endFrameSubscription).toHaveBeenCalledTimes(6);
+    await expect(start()).rejects.toThrow(/active project is closing/i);
+    releaseClose.release();
+    await expect(deleting).resolves.toMatchObject({ ok: true, closedActive: true });
+  } finally {
+    releaseClose.release();
+    controller.dispose();
+    trashItemMock.mockClear();
     await rm(root, { recursive: true, force: true });
   }
 });

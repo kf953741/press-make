@@ -117,6 +117,10 @@ export const IPC_CHANNELS = {
   openProjectInGodot: "pressmake:openProjectInGodot",
   setWindowTheme: "pressmake:setWindowTheme",
   captureStageFrame: "pressmake:captureStageFrame",
+  startStageFrameCapture: "pressmake:startStageFrameCapture",
+  stopStageFrameCapture: "pressmake:stopStageFrameCapture",
+  ackStageFrameCapture: "pressmake:ackStageFrameCapture",
+  updateStageFrameCaptureRect: "pressmake:updateStageFrameCaptureRect",
   copyTextToClipboard: "pressmake:copyTextToClipboard",
   openExternalUrl: "pressmake:openExternalUrl",
   notifyTurnFinished: "pressmake:notifyTurnFinished",
@@ -139,6 +143,7 @@ export const IPC_CHANNELS = {
   pickExportClipPath: "pressmake:dialog:pickExportClipPath",
   pickExportDiagnosticsPath: "pressmake:dialog:pickExportDiagnosticsPath",
   studioEventPush: "pressmake:event",
+  stageFramePush: "pressmake:stageFrame",
 } as const;
 
 export const SetWindowThemeRequestSchema = z
@@ -175,6 +180,47 @@ export const CaptureStageFrameRequestSchema = z
   })
   .strict();
 export type CaptureStageFrameRequest = z.infer<typeof CaptureStageFrameRequestSchema>;
+
+const StageCaptureRectSchema = z
+  .object({
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite().positive().max(8192),
+    height: z.number().finite().positive().max(8192),
+  })
+  .strict();
+
+export const StartStageFrameCaptureRequestSchema = z
+  .object({
+    captureId: z.string().uuid(),
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    rect: StageCaptureRectSchema,
+    fps: z.number().int().min(1).max(30).optional(),
+    format: z.enum(["jpeg", "png"]).optional(),
+    jpegQuality: z.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+export type StartStageFrameCaptureRequest = z.infer<typeof StartStageFrameCaptureRequestSchema>;
+
+export const StopStageFrameCaptureRequestSchema = z
+  .object({
+    captureId: z.string().uuid(),
+  })
+  .strict();
+export type StopStageFrameCaptureRequest = z.infer<typeof StopStageFrameCaptureRequestSchema>;
+
+export const AckStageFrameCaptureRequestSchema = z
+  .object({
+    captureId: z.string().uuid(),
+    seq: z.number().int().positive().safe(),
+  })
+  .strict();
+export type AckStageFrameCaptureRequest = z.infer<typeof AckStageFrameCaptureRequestSchema>;
+
+export const UpdateStageFrameCaptureRectRequestSchema = z
+  .object({ captureId: z.string().uuid(), rect: StageCaptureRectSchema.nullable() })
+  .strict();
 
 export const CopyTextToClipboardRequestSchema = z.string().min(1).max(256 * 1024);
 

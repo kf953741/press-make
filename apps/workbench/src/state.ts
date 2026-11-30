@@ -133,6 +133,7 @@ export function createWorkbenchState() {
       aiRevisionDraft: null as { revision: number; unapplied: Record<string, number | boolean> } | null,
       mobileAspect: false,
       stageFullscreen: false,
+      theatreMode: false,
       lanPreview: null as LanPreviewSessionInfo | null,
       selectedObject: null as ProjectedStageObject | null,
       creatorTarget: null as { tab: "tuning"; keys: string[] } | { tab: "assets"; slotId: string | null } | null,

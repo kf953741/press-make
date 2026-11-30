@@ -799,6 +799,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function resetWorkspacePanels(): void {
     context.skills.resetProjectSkillContext();
     context.preview.cancelStageRecording();
+    context.preview.resetWave3Tools();
     context.preview.setStageMoreOpen(false);
     dom.exportPopover.classList.remove("open");
     context.revisions.resetWorkspaceCode();
@@ -863,6 +864,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   async function resetToNoProjectState(): Promise<void> {
     if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
+    if (stageState.theatreMode) context.preview.setStageTheatreMode(false);
     setProjectSnapshot(null);
     resetWorkspacePanels();
     context.turns.resetComposerAttachments();
@@ -1058,6 +1060,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     projectState.projectSwitching = true;
+    context.preview.closeClipStudioModal();
     context.skills.resetProjectSkillContext();
     try {
       turnState.isBootstrapping = true;
@@ -1109,6 +1112,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
     closeNewProjectModal();
     projectState.projectSwitching = true;
+    context.preview.closeClipStudioModal();
     context.skills.resetProjectSkillContext();
     try {
       turnState.isBootstrapping = true;

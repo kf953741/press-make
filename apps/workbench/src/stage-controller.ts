@@ -100,6 +100,7 @@ export class SingleStageController {
   private consoleSeq = 0;
   private readonly consoleListeners = new Set<(entry: StageConsoleEntry) => void>();
   private readonly consoleResetListeners = new Set<() => void>();
+  private readonly previewTransitionListeners = new Set<(changing: boolean) => void>();
   private messageListenerAttached = false;
   private readonly handleWindowMessage = (ev: MessageEvent): void => {
     this.handleConsoleMessageEvent(ev);
@@ -143,6 +144,10 @@ export class SingleStageController {
     };
   }
 
+  onPreviewTransition(cb: (changing: boolean) => void): void {
+    this.previewTransitionListeners.add(cb);
+  }
+
   /**
    * Verifies strict origin, iframe `contentWindow` identity, and `pm:preview:console`
    * message envelope before appending to the bounded runtime console buffer.
@@ -178,6 +183,7 @@ export class SingleStageController {
     }
     this.consoleListeners.clear();
     this.consoleResetListeners.clear();
+    this.previewTransitionListeners.clear();
   }
 
   getCurrentPreview(): PreviewSessionInfo | null {
@@ -265,6 +271,7 @@ export class SingleStageController {
     };
 
     try {
+      for (const cb of this.previewTransitionListeners) cb(true);
       // Capture the outgoing revision before tearing it down.
       if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
         const frozen = await opts.captureRect().catch(() => null);
@@ -351,18 +358,28 @@ export class SingleStageController {
       throw err;
     } finally {
       opts.signal?.removeEventListener("abort", cancelNavigation);
-      if (seq === this.mountSeq) opts.onFreezeFrame?.(null);
+      if (seq === this.mountSeq) {
+        opts.onFreezeFrame?.(null);
+        for (const cb of this.previewTransitionListeners) cb(false);
+      }
     }
   }
 
   async unmount(iframe: HTMLIFrameElement): Promise<void> {
-    this.mountSeq++;
+    const seq = ++this.mountSeq;
     this.currentPreview = null;
     this.loadingPreview = null;
     this.activeIframe = null;
     this.abState = null;
-    this.resetConsoleBuffer();
-    await this.bridge.teardown();
-    await this.unloadIframeToBlank(iframe);
+    try {
+      for (const cb of this.previewTransitionListeners) cb(true);
+      this.resetConsoleBuffer();
+      await this.bridge.teardown();
+      await this.unloadIframeToBlank(iframe);
+    } finally {
+      if (seq === this.mountSeq) {
+        for (const cb of this.previewTransitionListeners) cb(false);
+      }
+    }
   }
 }

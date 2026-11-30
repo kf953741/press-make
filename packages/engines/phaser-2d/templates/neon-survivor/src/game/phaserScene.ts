@@ -4,8 +4,12 @@ import type { NeonSurvivorSim, SimEvent, SimInput } from "./sim.js";
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number };
+  visible?: boolean;
+  props?: Record<string, number | boolean | string>;
   label: string;
-  kind: "player" | "goal" | "hazard" | "collectible" | "prop";
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
   screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
@@ -162,26 +166,39 @@ export class NeonSurvivorScene extends Phaser.Scene {
         h: Math.min(1, bh),
       };
     };
+    const playerBounds = toBounds(s.player.x, s.player.y, 24);
+    const parentId = "scene-root";
+    const sceneRoot: ProjectedObject = {
+      sceneId: s.sceneId, objectId: parentId, kind: "scene", label: "Neon Survivor",
+      worldPos: { x: 0, y: 0 }, visible: true, props: { cameraZoom: cam.zoom },
+    };
     const out: ProjectedObject[] = [
+      sceneRoot,
       {
         sceneId: s.sceneId,
         objectId: "hero-drone",
         label: "主角霓虹战机",
         kind: "player",
-        ...(toBounds(s.player.x, s.player.y, 24) ? { screenBounds: toBounds(s.player.x, s.player.y, 24) } : {}),
+        parentId,
+        worldPos: { x: s.player.x, y: s.player.y },
+        visible: Boolean(playerBounds),
+        props: { hull: s.hull, level: s.level },
+        ...(playerBounds ? { screenBounds: playerBounds } : {}),
       },
     ];
     for (const e of s.enemies.slice(0, 12)) {
       const b = toBounds(e.x, e.y, e.radius + 4);
-      if (b) {
-        out.push({
-          sceneId: s.sceneId,
-          objectId: e.id,
-          label: e.kind === "brute" ? "重甲母虫" : e.kind === "dasher" ? "突袭机蜂" : "赛博蜂群",
-          kind: "hazard",
-          screenBounds: b,
-        });
-      }
+      out.push({
+        sceneId: s.sceneId,
+        objectId: e.id,
+        label: e.kind === "brute" ? "重甲母虫" : e.kind === "dasher" ? "突袭机蜂" : "赛博蜂群",
+        kind: "hazard",
+        parentId,
+        worldPos: { x: e.x, y: e.y },
+        visible: Boolean(b),
+        props: { hp: e.hp, maxHp: e.maxHp, variant: e.kind },
+        ...(b ? { screenBounds: b } : {}),
+      });
     }
     return out;
   }

@@ -6,6 +6,14 @@ import type {
   StageProjectionPerf,
   StageProjectionSnapshot,
 } from "./types.js";
+import {
+  MAX_INSPECT_ID_LENGTH,
+  MAX_INSPECT_KIND_LENGTH,
+  MAX_INSPECT_LABEL_LENGTH,
+  MAX_INSPECT_OBJECTS,
+  parseExtendedProjectedFields,
+  parseStageObjectId,
+} from "./scene-inspector.js";
 import { isComposerImeActive } from "./workshop-helpers.js";
 
 export type BridgeMode = "disconnected" | "connecting" | "connected" | "legacy";
@@ -93,7 +101,8 @@ const GAME_PHASES = new Set(["menu", "playing", "upgrade", "cleared", "failed"])
 export function parseProjectedStageObject(raw: unknown): ProjectedStageObject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
-  if (typeof o.objectId !== "string" || !o.objectId) return null;
+  const objectId = parseStageObjectId(o.objectId);
+  if (!objectId) return null;
   if (typeof o.label !== "string" || typeof o.kind !== "string") return null;
   let screenBounds: { x: number; y: number; w: number; h: number } | undefined;
   if (o.screenBounds !== undefined) {
@@ -124,11 +133,12 @@ export function parseProjectedStageObject(raw: unknown): ProjectedStageObject | 
     screenBounds = { x: b.x, y: b.y, w: b.w, h: b.h };
   }
   return {
-    ...(typeof o.sceneId === "string" ? { sceneId: o.sceneId } : {}),
-    objectId: o.objectId,
-    label: o.label,
-    kind: o.kind,
+    ...(typeof o.sceneId === "string" ? { sceneId: o.sceneId.slice(0, MAX_INSPECT_ID_LENGTH) } : {}),
+    objectId,
+    label: o.label.slice(0, MAX_INSPECT_LABEL_LENGTH),
+    kind: o.kind.slice(0, MAX_INSPECT_KIND_LENGTH),
     ...(screenBounds ? { screenBounds } : {}),
+    ...parseExtendedProjectedFields(o),
   };
 }
 
@@ -173,15 +183,19 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     return null;
   }
   const objects: ProjectedStageObject[] = [];
-  for (const item of m.objects) {
+  const seen = new Set<string>();
+  for (const item of m.objects.slice(0, MAX_INSPECT_OBJECTS)) {
     const parsed = parseProjectedStageObject(item);
-    if (parsed) objects.push(parsed);
+    if (parsed && !seen.has(parsed.objectId)) {
+      seen.add(parsed.objectId);
+      objects.push(parsed);
+    }
   }
   const perf = parseStageProjectionPerf(m.perf);
   return {
-    sceneId: m.sceneId,
+    sceneId: m.sceneId.slice(0, MAX_INSPECT_ID_LENGTH),
     seed: m.seed,
-    phase: m.phase,
+    phase: m.phase.slice(0, MAX_INSPECT_KIND_LENGTH),
     tick: m.tick,
     score: m.score,
     ringsPassed: m.ringsPassed,
@@ -189,7 +203,7 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     hull: m.hull,
     maxHull: m.maxHull,
     boostCharge: m.boostCharge,
-    selectedObjectId: typeof m.selectedObjectId === "string" ? m.selectedObjectId : null,
+    selectedObjectId: parseStageObjectId(m.selectedObjectId) ?? null,
     viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr },
     objects,
     ...(perf ? { perf } : {}),

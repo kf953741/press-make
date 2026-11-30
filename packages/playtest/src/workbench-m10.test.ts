@@ -194,6 +194,8 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
     ]);
     expect(await editor.inputValue()).toBe("unsaved A Markdown");
 
+    // Synchronize the modal hit-test region over the sandboxed game iframe.
+    await page.screenshot();
     await page.locator("#btn-close-skills-modal").click();
     await page.evaluate(() => { (window as unknown as M10Window).fixture.holdCatalog = true; });
     await openSkills.click();

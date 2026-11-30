@@ -85,6 +85,7 @@ import {
   type ChatHistoryItem,
 } from "@pressmake/protocol";
 import {
+  AckStageFrameCaptureRequestSchema,
   CaptureStageFrameRequestSchema,
   CopyTextToClipboardRequestSchema,
   CreateManagedProjectRequestSchema,
@@ -102,11 +103,15 @@ import {
   SaveStageClipRequestSchema,
   SetWindowThemeRequestSchema,
   StartDesktopPreviewRequestSchema,
+  StartStageFrameCaptureRequestSchema,
+  StopStageFrameCaptureRequestSchema,
+  UpdateStageFrameCaptureRectRequestSchema,
   WORKBENCH_ORIGIN,
   isTrustedWorkbenchUrl,
   type DesktopInfo,
   type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
+import { StageFrameCaptureSession, type FrameSubscriptionWebContents } from "./stage-capture.js";
 import { redactStructuredStrings, type DesktopAiRuntime } from "./ai-runtime.js";
 import {
   buildRedactedDiagnosticsZip,
@@ -335,6 +340,26 @@ export function registerDesktopIpc(params: {
   let latestPreviewPublished = 0;
   let godotConfigGeneration = 0;
   let godotStatusGeneration = 0;
+  let activeStageCapture: {
+    captureId: string;
+    projectSessionId: string;
+    session: StageFrameCaptureSession;
+  } | null = null;
+
+  const stopActiveStageCapture = (expectedCaptureId?: string) => {
+    if (!activeStageCapture) return null;
+    if (expectedCaptureId && activeStageCapture.captureId !== expectedCaptureId) {
+      return null;
+    }
+    const current = activeStageCapture;
+    activeStageCapture = null;
+    try {
+      current.session.stop();
+    } catch {
+      // Ignore teardown errors when the window/webContents already closed.
+    }
+    return current.session.getStats();
+  };
 
   const canonicalizeRealFs = (target: string) => canonicalizeRealFsPath(target, params.driveHelperPath);
   const canonicalize = (target: string) => canonicalizePathForAuth(target, params.driveHelperPath);
@@ -393,6 +418,7 @@ export function registerDesktopIpc(params: {
     normalizePathKey(await getCanonicalManagedRootFs());
 
   const setPreviewOrigin = (origin: string | null, isDraft = false) => {
+    if (origin !== activePreviewOrigin || isDraft !== activePreviewIsDraft) stopActiveStageCapture();
     activePreviewOrigin = origin;
     activePreviewIsDraft = isDraft;
     params.onPreviewOriginChanged?.(origin);
@@ -400,6 +426,7 @@ export function registerDesktopIpc(params: {
 
   const clearPreview = () => {
     previewStopGeneration++;
+    stopActiveStageCapture();
     setPreviewOrigin(null);
   };
 
@@ -687,6 +714,7 @@ export function registerDesktopIpc(params: {
     const req = StopDraftPreviewRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     ++draftStopGeneration;
+    stopActiveStageCapture();
     if (activePreviewIsDraft) setPreviewOrigin(null);
     return params.worker.call("stopDraftPreview", { ...req, projectSessionId });
   });
@@ -1360,12 +1388,14 @@ export function registerDesktopIpc(params: {
           )
         : null;
       const isActive = activeCanonical !== null && activeCanonical === targetKey;
-      await params.godotService?.stopEditorsForProject(targetFsPath);
       if (isActive) {
         const prevActive = activeProject;
         const prevOrigin = activePreviewOrigin;
+        const prevWasDraft = activePreviewIsDraft;
+        closingProjectSessionId = prevActive?.projectSessionId;
         clearPreview();
         try {
+          await params.godotService?.stopEditorsForProject(targetFsPath);
           await params.worker.call("closeProject");
           activeProject = null;
           authorizedExportPaths.clear();
@@ -1377,12 +1407,16 @@ export function registerDesktopIpc(params: {
           if (stillOpen?.preview?.origin) {
             setPreviewOrigin(stillOpen.preview.origin);
           } else if (prevOrigin) {
-            setPreviewOrigin(prevOrigin);
+            setPreviewOrigin(prevOrigin, prevWasDraft);
           }
           throw new Error(
             `Failed to close active project before deletion: ${err instanceof Error ? err.message : String(err)}`,
           );
+        } finally {
+          closingProjectSessionId = undefined;
         }
+      } else {
+        await params.godotService?.stopEditorsForProject(targetFsPath);
       }
 
       const verifyTargetUnchanged = async (): Promise<string> => {
@@ -1603,6 +1637,103 @@ export function registerDesktopIpc(params: {
     } catch {
       return { dataUrl: null };
     }
+  });
+
+  handle(IPC_CHANNELS.startStageFrameCapture, (_ev, rawReq) => {
+    const req = StartStageFrameCaptureRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    if (activePreviewOrigin === null) throw new Error("No active stage preview");
+    if (params.mainWindow.isDestroyed()) {
+      throw new Error("Main window is unavailable for stage frame capture");
+    }
+    const wc = params.mainWindow.webContents as unknown as Partial<FrameSubscriptionWebContents>;
+    if (
+      typeof wc.beginFrameSubscription !== "function" ||
+      typeof wc.endFrameSubscription !== "function" ||
+      typeof wc.on !== "function"
+    ) {
+      throw new Error("Native frame subscription is unavailable in this Electron runtime");
+    }
+
+    stopActiveStageCapture();
+    const { captureId } = req;
+    const session = new StageFrameCaptureSession({
+      webContents: wc as FrameSubscriptionWebContents,
+      fps: req.fps ?? 30,
+      format: req.format ?? "jpeg",
+      jpegQuality: req.jpegQuality ?? 82,
+      maxInFlight: 2,
+      manualAck: true,
+      rect: req.rect,
+      getContentSize: () => {
+        if (params.mainWindow.isDestroyed()) return null;
+        const [width = 0, height = 0] = params.mainWindow.getContentSize();
+        return width > 0 && height > 0 ? { width, height } : null;
+      },
+      onFrame: (frame) => {
+        if (
+          activeStageCapture?.captureId !== captureId ||
+          activeProject?.projectSessionId !== projectSessionId ||
+          closingProjectSessionId === projectSessionId ||
+          activePreviewOrigin === null ||
+          params.mainWindow.isDestroyed()
+        ) {
+          stopActiveStageCapture(captureId);
+          return;
+        }
+        params.mainWindow.webContents.send(IPC_CHANNELS.stageFramePush, {
+          captureId,
+          projectSessionId,
+          seq: frame.seq,
+          timestampMs: frame.timestampMs,
+          width: frame.width,
+          height: frame.height,
+          format: frame.format,
+          mimeType: frame.mimeType,
+          bytes: frame.bytes,
+        });
+      },
+      onStop: () => {
+        if (activeStageCapture?.captureId === captureId) {
+          activeStageCapture = null;
+        }
+      },
+    });
+    activeStageCapture = { captureId, projectSessionId, session };
+    const started = session.start();
+    if (!started) {
+      if (activeStageCapture?.captureId === captureId) {
+        activeStageCapture = null;
+      }
+      throw new Error("Failed to start native stage frame subscription");
+    }
+    return {
+      captureId,
+      projectSessionId,
+      fps: req.fps ?? 30,
+      format: req.format ?? "jpeg",
+    };
+  });
+
+  handle(IPC_CHANNELS.stopStageFrameCapture, (_ev, rawReq) => {
+    const req = StopStageFrameCaptureRequestSchema.parse(rawReq);
+    const stats = stopActiveStageCapture(req.captureId);
+    return stats ? { stopped: true, stats } : { stopped: false };
+  });
+
+  handle(IPC_CHANNELS.ackStageFrameCapture, (_ev, rawReq) => {
+    const req = AckStageFrameCaptureRequestSchema.parse(rawReq);
+    return {
+      acked: activeStageCapture?.captureId === req.captureId &&
+        activeStageCapture.session.ackFrame(req.seq),
+    };
+  });
+
+  handle(IPC_CHANNELS.updateStageFrameCaptureRect, (_ev, rawReq) => {
+    const req = UpdateStageFrameCaptureRectRequestSchema.parse(rawReq);
+    if (activeStageCapture?.captureId !== req.captureId) return { updated: false };
+    activeStageCapture.session.updateRect(req.rect);
+    return { updated: true };
   });
 
   handle(IPC_CHANNELS.listConfiguredProviders, () => params.secretStore.listConfiguredProviders());
@@ -1869,6 +2000,13 @@ export function registerDesktopIpc(params: {
     }
   });
 
+  const onMainWindowClosed = () => {
+    stopActiveStageCapture();
+  };
+  if (typeof (params.mainWindow as unknown as { on?: unknown }).on === "function") {
+    params.mainWindow.on("closed", onMainWindowClosed);
+  }
+
   return {
     getActivePreviewOrigin: () => activePreviewOrigin,
     hasActiveMutatingTurn: () => inFlightMutatingTurns.size > 0,
@@ -1882,6 +2020,10 @@ export function registerDesktopIpc(params: {
       authorizeExport(filePath, await canonicalizeRealFs(filePath), "any");
     },
     dispose: () => {
+      stopActiveStageCapture();
+      if (typeof (params.mainWindow as unknown as { removeListener?: unknown }).removeListener === "function") {
+        params.mainWindow.removeListener("closed", onMainWindowClosed);
+      }
       unsubscribeEvents();
       authorizedExportPaths.clear();
       authorizedDiagnosticsExportPaths.clear();

@@ -845,6 +845,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
   var pendingPatch = Object.create(null);
   var pendingCommand = "";
   var latestSnapshot = null;
+  var latestInspectorObjects = [];
   var touchMask = 0;
   var touchControlsOverride = null;
   var selectedObjectId = null;
@@ -1012,6 +1013,9 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
       try {
         var parsed = typeof jsonStr === "string" ? JSON.parse(jsonStr) : jsonStr;
         if (parsed && typeof parsed === "object") {
+          latestInspectorObjects = Array.isArray(parsed.inspectorObjects) ? parsed.inspectorObjects
+            : Array.isArray(parsed.objects) ? parsed.objects : [];
+          delete parsed.inspectorObjects;
           latestSnapshot = parsed;
           syncOverlayButtons();
           if (onSnapshot) onSnapshot();
@@ -1084,7 +1088,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
       boostCharge: metric(snap, "boostCharge"),
       selectedObjectId: selectedObjectId,
       viewport: { cssWidth: window.innerWidth, cssHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 },
-      objects: Array.isArray(snap.objects) ? snap.objects : []
+      objects: latestInspectorObjects.slice(0, 128)
     });
   }
 
@@ -1141,9 +1145,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
 
   function pickAt(normX, normY){
     if (!(normX >= 0 && normX <= 1 && normY >= 0 && normY <= 1)) return null;
-    var objects = latestSnapshot.objects;
-    if (!Array.isArray(objects)) return null;
-    return objects.find(function(object){
+    return latestInspectorObjects.slice(0, 128).find(function(object){
       var b = object && object.screenBounds;
       return b && b.w > 0 && b.h > 0 && normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h;
     }) || null;

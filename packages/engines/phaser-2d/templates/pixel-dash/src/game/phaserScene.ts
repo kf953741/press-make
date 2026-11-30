@@ -4,8 +4,12 @@ import type { PixelDashSim, SimEvent, SimInput } from "./sim.js";
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number };
+  visible?: boolean;
+  props?: Record<string, number | boolean | string>;
   label: string;
-  kind: "player" | "goal" | "hazard" | "collectible" | "prop";
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
   screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
@@ -152,22 +156,42 @@ export class PixelDashScene extends Phaser.Scene {
         h: Math.min(1, bh),
       };
     };
+    const playerBounds = toBounds(s.player.x, s.player.y, 22);
+    const parentId = "scene-root";
+    const sceneRoot: ProjectedObject = {
+      sceneId: s.sceneId, objectId: parentId, kind: "scene", label: "Pixel Dash",
+      worldPos: { x: 0, y: 0 }, visible: true, props: { cameraZoom: cam.zoom },
+    };
     const out: ProjectedObject[] = [
+      sceneRoot,
       {
         sceneId: s.sceneId,
         objectId: "hero-fox",
         label: "像素红围巾小狐狸",
         kind: "player",
-        ...(toBounds(s.player.x, s.player.y, 22) ? { screenBounds: toBounds(s.player.x, s.player.y, 22) } : {}),
+        parentId,
+        worldPos: { x: s.player.x, y: s.player.y },
+        visible: Boolean(playerBounds),
+        props: { grounded: s.player.grounded, hull: s.hull },
+        ...(playerBounds ? { screenBounds: playerBounds } : {}),
       },
     ];
     for (const lan of s.lanterns) {
+      if (out.length >= 127) break;
       if (lan.collected) continue;
       const b = toBounds(lan.x, lan.y, 16);
-      if (b) out.push({ sceneId: s.sceneId, objectId: lan.id, label: "发光纸灯笼", kind: "collectible", screenBounds: b });
+      out.push({
+        sceneId: s.sceneId, objectId: lan.id, parentId, label: "发光纸灯笼", kind: "collectible",
+        worldPos: { x: lan.x, y: lan.y }, visible: Boolean(b), props: { collected: lan.collected },
+        ...(b ? { screenBounds: b } : {}),
+      });
     }
     const gb = toBounds(s.goal.x, s.goal.y, 30);
-    if (gb) out.push({ sceneId: s.sceneId, objectId: "moon-bell", label: "月光钟楼", kind: "goal", screenBounds: gb });
+    out.push({
+      sceneId: s.sceneId, objectId: "moon-bell", parentId, label: "月光钟楼", kind: "goal",
+      worldPos: { ...s.goal }, visible: Boolean(gb), props: { lanternsCollected: s.lanternsCollected },
+      ...(gb ? { screenBounds: gb } : {}),
+    });
     return out;
   }
 }

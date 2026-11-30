@@ -21,6 +21,10 @@ interface BlossomPuff {
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number };
+  visible?: boolean;
+  props?: Record<string, number | boolean | string>;
   kind: string;
   label: string;
   screenBounds?: { x: number; y: number; w: number; h: number };
@@ -444,7 +448,12 @@ export class CozyGardenScene extends Phaser.Scene {
     if (!wv || wv.width <= 0 || wv.height <= 0) return [];
 
     const sceneId = this.sim.state.sceneId;
-    const out: ProjectedObject[] = [];
+    const parentId = "scene-root";
+    const sceneRoot: ProjectedObject = {
+      sceneId: sceneId, objectId: parentId, kind: "scene", label: "Cozy Garden Builder",
+      worldPos: { x: 0, y: 0 }, visible: true, props: { cameraZoom: cam.zoom },
+    };
+    const out: ProjectedObject[] = [sceneRoot];
 
     const winW = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : cam.width;
     const winH = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : cam.height;
@@ -462,7 +471,10 @@ export class CozyGardenScene extends Phaser.Scene {
       wt: number,
       wr: number,
       wb: number,
+      worldX = (wl + wr) / 2,
+      worldY = (wt + wb) / 2,
     ) => {
+      if (out.length >= 128) return;
       const nx1 = (wl - wv.x) / wv.width;
       const ny1 = (wt - wv.y) / wv.height;
       const nx2 = (wr - wv.x) / wv.width;
@@ -485,13 +497,17 @@ export class CozyGardenScene extends Phaser.Scene {
         objectId,
         kind,
         label,
+        parentId,
+        worldPos: { x: worldX, y: worldY },
+        visible: inView,
+        props: { width: wr - wl, height: wb - wt },
         ...(inView ? { screenBounds: { x: x1, y: y1, w, h } } : {}),
       });
     };
 
     const s = this.sim.state;
     for (const c of s.cottages) {
-      pushRect(c.objectId, "cottage", c.label, c.x - c.width * 0.55, c.y - c.height * 0.65, c.x + c.width * 0.55, c.y + c.height * 0.55);
+      pushRect(c.objectId, "cottage", c.label, c.x - c.width * 0.55, c.y - c.height * 0.65, c.x + c.width * 0.55, c.y + c.height * 0.55, c.x, c.y);
     }
     pushRect(s.well.objectId, "landmark", s.well.label, s.well.x - s.well.radius, s.well.y - s.well.radius, s.well.x + s.well.radius, s.well.y + s.well.radius);
 

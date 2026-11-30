@@ -7,7 +7,18 @@ import {
 import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "./creator-flow.js";
 import { el } from "./dom.js";
 import { SingleStageController } from "./stage-controller.js";
-import { StageClipRecorder } from "./stage-recorder.js";
+import { StageClipRecorder, type StageClip, type StageClipFrameSessionAdapter } from "./stage-recorder.js";
+import { StageAnnotatorController, type AnnotatorTool } from "./stage-annotator.js";
+import { SceneInspectorController, type SceneInspectSnapshot } from "./scene-inspector.js";
+import {
+  ClipTrimmerController,
+  encodeUint8ArrayToBase64,
+  MAX_CLIP_IMPORT_BYTES,
+  MIN_TRIM_SECONDS,
+  probeClipMetadata,
+  verifyWebmEbmlHeader,
+  type ClipTrimmerSnapshot,
+} from "./clip-composer.js";
 import { isPortraitSkeleton } from "./template-catalog.js";
 import { buildRuntimeConsoleRepairPrompt } from "./turn-diagnosis.js";
 import type {
@@ -102,7 +113,620 @@ export function createPreviewStage(context: PreviewStageContext) {
     viewportPreset: "desktop-16x9" as StageViewportPreset,
     profilerSample: null as StageProfilerSample | null,
     profilerProjectSessionId: null as string | null,
+    annotatorOpen: false,
+    annotatorDrawing: false,
+    annotatorGeneration: 0,
+    inspectorOpen: false,
+    stageTransitioning: false,
+    clipExportBusy: false,
   };
+
+  let lastRecordedClip: { projectSessionId: string; clip: StageClip } | null = null;
+  let activeStudioClip: { projectSessionId: string; clip: StageClip } | null = null;
+  let clipVideoObjectUrl: string | null = null;
+  let clipPlaybackFrame: number | null = null;
+  let clipTrimmer: ClipTrimmerController | null = null;
+  let clipImportGen = 0;
+  let clipImportAbort: AbortController | null = null;
+  let clipExportSeq = 0;
+  let clipExportAbort: AbortController | null = null;
+
+  const annotator = new StageAnnotatorController({
+    onChange: () => {
+      renderAnnotatorCanvas();
+      syncAnnotatorToolbarState();
+    },
+  });
+
+  const sceneInspector = new SceneInspectorController({
+    getProjection: () => stage.bridge.getLastProjection(),
+    getBridgeMode: () => stage.getBridgeMode(),
+    getEngineId: () => projectState.snapshot?.project.engineId ?? "phaser-2d",
+    getFallbackFps: () => localState.profilerSample?.fps ?? undefined,
+    requestProjection: () => stage.bridge.requestProjection(),
+    onSelectNode: (nodeId) => {
+      void stage.bridge.select(nodeId);
+    },
+    onSnapshot: (snapshot) => {
+      if (isSceneInspectorVisible()) {
+        renderSceneInspectorView(snapshot);
+      }
+    },
+    pollIntervalMs: 600,
+  });
+
+  function readStageFrameCssRect(): { x: number; y: number; width: number; height: number } | null {
+    const rect = dom.stageFrameBox.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return null;
+    return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+  }
+
+  function watchStageCaptureRect(captureId: string): () => void {
+    let pendingFrame: number | null = null;
+    let lastRect = "";
+    const sendRect = () => {
+      pendingFrame = null;
+      const rect = readStageFrameCssRect();
+      const key = JSON.stringify(rect);
+      if (key === lastRect) return;
+      lastRect = key;
+      void desktop.updateStageFrameCaptureRect?.({ captureId, rect }).catch(() => {});
+    };
+    const schedule = () => {
+      pendingFrame ??= requestAnimationFrame(sendRect);
+    };
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
+    observer?.observe(dom.stageFrameBox);
+    observer?.observe(dom.stagePane);
+    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", schedule, true);
+    document.addEventListener("fullscreenchange", schedule);
+    sendRect();
+    return () => {
+      observer?.disconnect();
+      if (pendingFrame !== null) cancelAnimationFrame(pendingFrame);
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, true);
+      document.removeEventListener("fullscreenchange", schedule);
+    };
+  }
+
+  function renderAnnotatorCanvas(): void {
+    if (!localState.annotatorOpen) return;
+    const snap = annotator.getSnapshot();
+    if (snap.imageWidth <= 0 || snap.imageHeight <= 0) return;
+    if (dom.stageAnnotatorCanvas.width !== snap.imageWidth || dom.stageAnnotatorCanvas.height !== snap.imageHeight) {
+      dom.stageAnnotatorCanvas.width = snap.imageWidth;
+      dom.stageAnnotatorCanvas.height = snap.imageHeight;
+    }
+    const ctx = dom.stageAnnotatorCanvas.getContext("2d");
+    if (!ctx) return;
+    annotator.renderToCanvas(ctx);
+  }
+
+  function syncAnnotatorToolbarState(): void {
+    const snap = annotator.getSnapshot();
+    dom.btnAnnUndo.disabled = !snap.canUndo;
+    for (const btn of dom.annToolGroup.querySelectorAll<HTMLButtonElement>("[data-ann-tool]")) {
+      btn.classList.toggle("active", btn.dataset.annTool === snap.tool);
+    }
+    for (const swatch of dom.annColorGroup.querySelectorAll<HTMLButtonElement>("[data-ann-color]")) {
+      swatch.classList.toggle("active", swatch.dataset.annColor === snap.color);
+    }
+  }
+
+  function closeStageAnnotator(): void {
+    localState.annotatorGeneration++;
+    localState.annotatorOpen = false;
+    localState.annotatorDrawing = false;
+    dom.stageAnnotatorCanvas.classList.add("hidden");
+    dom.stageAnnotatorToolbar.classList.add("hidden");
+    dom.btnStageAnnotate.classList.remove("active");
+    dom.stageAnnotatorCanvas.width = 0;
+    dom.stageAnnotatorCanvas.height = 0;
+    annotator.unbindSession();
+  }
+
+  function ownsAnnotation(projectSessionId: string, generation: number): boolean {
+    return localState.annotatorGeneration === generation &&
+      projectState.snapshot?.projectSessionId === projectSessionId &&
+      !projectState.projectSwitching && !localState.stageTransitioning &&
+      shellState.activeTab === "game" && stage.getCurrentPreview() !== null &&
+      annotator.isSessionCurrent(projectSessionId, generation);
+  }
+
+  async function openStageAnnotator(): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || !stage.getCurrentPreview() || localState.stageTransitioning ||
+        shellState.activeTab !== "game" || projectState.projectSwitching) return;
+    if (annotator.getSession()) {
+      closeStageAnnotator();
+      return;
+    }
+    const fixedSessionId = snap.projectSessionId;
+    const gen = ++localState.annotatorGeneration;
+    annotator.bindSession(fixedSessionId, gen);
+    try {
+      const dataUrl = await captureStageFreezeUrl();
+      if (!ownsAnnotation(fixedSessionId, gen)) return;
+      if (!dataUrl) {
+        closeStageAnnotator();
+        shell.showToast("未能截取当前舞台画面，请确保游戏正在试玩页运行", 3000);
+        return;
+      }
+      await annotator.loadBaseImage(dataUrl, {
+        expectedSession: { projectSessionId: fixedSessionId, stageGeneration: gen },
+      });
+      if (!ownsAnnotation(fixedSessionId, gen)) return;
+      localState.annotatorOpen = true;
+      dom.stageAnnotatorCanvas.classList.remove("hidden");
+      dom.stageAnnotatorToolbar.classList.remove("hidden");
+      dom.btnStageAnnotate.classList.add("active");
+      setPickMode(false);
+      renderAnnotatorCanvas();
+      syncAnnotatorToolbarState();
+    } catch (err) {
+      if (!ownsAnnotation(fixedSessionId, gen)) return;
+      closeStageAnnotator();
+      shell.showToast(`启动画圈标注失败：${err instanceof Error ? err.message : String(err)}`, 3200);
+    }
+  }
+
+  async function exportAnnotationToComposer(autoSend: boolean): Promise<void> {
+    const snap = projectState.snapshot;
+    const session = annotator.getSession();
+    if (!snap || !session || !localState.annotatorOpen ||
+        !ownsAnnotation(session.projectSessionId, session.stageGeneration)) return;
+    try {
+      const pngDataUrl = await annotator.exportAnnotatedPngDataUrl({ expectedSession: session });
+      if (!ownsAnnotation(session.projectSessionId, session.stageGeneration)) return;
+      const attached = context.turns.addComposerDataUrlAttachment(pngDataUrl, "stage-annotation.png");
+      if (!attached.ok) {
+        shell.showToast(attached.reason, 3200);
+        return;
+      }
+      closeStageAnnotator();
+      if (autoSend) {
+        if (!dom.composerInput.value.trim()) {
+          context.turns.setComposerPromptText("请根据我画圈标注的位置优化当前游戏画面与交互体验。", false);
+        }
+        await context.turns.handleComposerSubmit();
+      } else {
+        shell.showToast("已将画圈标注图附加到对话输入框", 2400);
+        dom.composerInput.focus();
+      }
+    } catch (err) {
+      if (ownsAnnotation(session.projectSessionId, session.stageGeneration)) {
+        shell.showToast(`导出标注图失败：${err instanceof Error ? err.message : String(err)}`, 3400);
+      }
+    }
+  }
+
+  function handleAnnotatorUndo(redo: boolean): boolean {
+    if (!localState.annotatorOpen) return false;
+    if (redo) annotator.redo();
+    else annotator.undo();
+    return true;
+  }
+
+  const inspectorRows = new Map<string, {
+    button: HTMLButtonElement;
+    label: HTMLSpanElement;
+    kind: HTMLSpanElement;
+  }>();
+  const inspectorEmpty = document.createElement("div");
+  inspectorEmpty.className = "console-empty";
+  let inspectorDetailKey = "";
+  let inspectorRefreshFrame: number | null = null;
+
+  function isSceneInspectorVisible(): boolean {
+    return localState.inspectorOpen && !localState.stageTransitioning &&
+      !stageState.stageFullscreen && !projectState.projectSwitching &&
+      shellState.activeTab === "game" && stage.getCurrentPreview() !== null;
+  }
+
+  function renderSceneInspectorView(snapshot: SceneInspectSnapshot): void {
+    const meta = [
+      `场景：${snapshot.sceneName || "--"}`,
+      `对象：${snapshot.entityCount}`,
+      snapshot.fps !== undefined ? `${snapshot.fps.toFixed(1)} FPS` : null,
+    ].filter(Boolean).join(" · ");
+    if (dom.inspectorSceneMeta.textContent !== meta) dom.inspectorSceneMeta.textContent = meta;
+
+    const tree = sceneInspector.getTreeRows();
+    const visibleIds = new Set(tree.map(({ node }) => node.objectId));
+    const focused = document.activeElement instanceof HTMLButtonElement &&
+      dom.inspectorNodeList.contains(document.activeElement) ? document.activeElement : null;
+    for (const [id, row] of inspectorRows) {
+      if (visibleIds.has(id)) continue;
+      row.button.remove();
+      inspectorRows.delete(id);
+    }
+
+    if (tree.length > 0) {
+      inspectorEmpty.remove();
+      for (const [index, { node, depth }] of tree.entries()) {
+        const id = node.objectId;
+        let row = inspectorRows.get(id);
+        if (!row) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "inspector-node-btn";
+          const label = document.createElement("span");
+          const kind = document.createElement("span");
+          kind.className = "inspector-node-kind";
+          button.append(label, kind);
+          button.addEventListener("click", () => { sceneInspector.selectNode(id); });
+          row = { button, label, kind };
+          inspectorRows.set(id, row);
+        }
+        if (row.label.textContent !== node.label) row.label.textContent = node.label;
+        if (row.kind.textContent !== node.kind) row.kind.textContent = node.kind;
+        row.button.classList.toggle("selected", node.selected);
+        const indent = String(Math.min(depth, 8));
+        if (row.button.style.getPropertyValue("--inspector-node-depth") !== indent) {
+          row.button.style.setProperty("--inspector-node-depth", indent);
+        }
+        const atIndex = dom.inspectorNodeList.children.item(index);
+        if (atIndex !== row.button) dom.inspectorNodeList.insertBefore(row.button, atIndex);
+      }
+      if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
+    } else {
+      const message = snapshot.error === "legacy_unavailable"
+        ? "当前运行的游戏未接入 Press Make 桥接协议，暂不支持实时场景对象树。"
+        : snapshot.nodes.length === 0 ? "当前场景暂无上报的可检视对象。" : "没有匹配筛选条件的对象。";
+      if (inspectorEmpty.textContent !== message) inspectorEmpty.textContent = message;
+      if (!inspectorEmpty.isConnected) dom.inspectorNodeList.appendChild(inspectorEmpty);
+    }
+
+    const selected = snapshot.nodes.find((node) => node.objectId === snapshot.selectedNodeId);
+    const detailKey = JSON.stringify([snapshot.error, selected]);
+    if (detailKey === inspectorDetailKey) return;
+    inspectorDetailKey = detailKey;
+    dom.inspectorNodeDetail.replaceChildren();
+    dom.btnInspectorAskAi.disabled = !selected;
+    if (snapshot.error === "legacy_unavailable") return;
+    if (!selected) {
+      const hint = document.createElement("div");
+      hint.className = "console-empty";
+      hint.textContent = "点击左侧任意场景对象，查看实时坐标、可见性与属性并一键带入 AI 对话。";
+      dom.inspectorNodeDetail.appendChild(hint);
+      return;
+    }
+
+    const addKv = (key: string, value: string) => {
+      const row = document.createElement("div");
+      row.className = "inspector-detail-kv";
+      const label = document.createElement("span");
+      label.textContent = key;
+      const text = document.createElement("strong");
+      text.textContent = value;
+      row.append(label, text);
+      dom.inspectorNodeDetail.appendChild(row);
+    };
+
+    addKv("名称 / ID", `${selected.label} (${selected.objectId})`);
+    addKv("类型", selected.kind);
+    if (selected.parentId) addKv("父对象", selected.parentId);
+    addKv("可见性", selected.visible === null ? "未知" : selected.visible ? "可见" : "隐藏");
+    if (selected.worldPos) {
+      const { x, y, z } = selected.worldPos;
+      addKv("世界坐标", z !== undefined ? `(${x}, ${y}, ${z})` : `(${x}, ${y})`);
+    }
+    if (selected.screenBounds) {
+      const b = selected.screenBounds;
+      addKv("屏幕区域", `${(b.x * 100).toFixed(1)}%, ${(b.y * 100).toFixed(1)}% · ${(b.w * 100).toFixed(1)}%×${(b.h * 100).toFixed(1)}%`);
+    }
+    for (const [key, value] of Object.entries(selected.props)) addKv(key, String(value));
+  }
+
+  function scheduleInspectorRefresh(): void {
+    if (!isSceneInspectorVisible() || inspectorRefreshFrame !== null) return;
+    inspectorRefreshFrame = requestAnimationFrame(() => {
+      inspectorRefreshFrame = null;
+      if (isSceneInspectorVisible()) sceneInspector.refresh();
+    });
+  }
+
+  function syncSceneInspectorVisibility(): void {
+    const visible = isSceneInspectorVisible();
+    const wasVisible = !dom.stageInspectorDrawer.classList.contains("hidden");
+    dom.stageInspectorDrawer.classList.toggle("hidden", !visible);
+    dom.btnInspectorToggle.classList.toggle("active", visible);
+    if (visible) {
+      sceneInspector.startPolling();
+      if (!wasVisible) {
+        sceneInspector.refresh();
+        void stage.bridge.requestProjection();
+      }
+    } else {
+      sceneInspector.stopPolling();
+      if (inspectorRefreshFrame !== null) cancelAnimationFrame(inspectorRefreshFrame);
+      inspectorRefreshFrame = null;
+    }
+  }
+
+  function setSceneInspectorOpen(open: boolean): void {
+    localState.inspectorOpen = open;
+    syncSceneInspectorVisibility();
+  }
+
+  function resetSceneInspector(): void {
+    sceneInspector.reset();
+    inspectorRows.clear();
+    inspectorDetailKey = "";
+    dom.inspectorFilterInput.value = "";
+    dom.inspectorSceneMeta.textContent = "";
+    dom.inspectorNodeList.replaceChildren();
+    dom.inspectorNodeDetail.replaceChildren();
+    dom.btnInspectorAskAi.disabled = true;
+  }
+
+  function setStageTheatreMode(enabled: boolean): void {
+    if (enabled && !stage.getCurrentPreview()) return;
+    if (stageState.theatreMode === enabled) return;
+    if (enabled && stageState.stageFullscreen) {
+      setStageFullscreen(false);
+    }
+    stageState.theatreMode = enabled;
+    dom.appWindow.classList.toggle("stage-theatre", enabled);
+    dom.btnExitTheatre.classList.toggle("hidden", !enabled);
+    dom.btnTheatreToggle.classList.toggle("active", enabled);
+    setStageMoreOpen(false);
+    shell.updateStatusChrome();
+  }
+
+  function stopClipPlaybackMonitor(): void {
+    if (clipPlaybackFrame !== null) cancelAnimationFrame(clipPlaybackFrame);
+    clipPlaybackFrame = null;
+  }
+
+  function revokeClipVideoUrl(): void {
+    stopClipPlaybackMonitor();
+    if (!clipVideoObjectUrl) return;
+    dom.clipStudioVideo.pause();
+    dom.clipStudioVideo.removeAttribute("src");
+    dom.clipStudioVideo.load();
+    URL.revokeObjectURL(clipVideoObjectUrl);
+    clipVideoObjectUrl = null;
+  }
+
+  function syncClipControls(snap: ClipTrimmerSnapshot): void {
+    const maxDur = Math.max(MIN_TRIM_SECONDS, snap.durationSec);
+    const disabled = !snap.loaded || localState.clipExportBusy || clipImportAbort !== null;
+    dom.clipTrimStart.max = String(maxDur);
+    dom.clipTrimEnd.max = String(maxDur);
+    dom.clipTrimStart.value = String(snap.range.startSec);
+    dom.clipTrimEnd.value = String(snap.range.endSec);
+    dom.clipTrimStart.disabled = disabled;
+    dom.clipTrimEnd.disabled = disabled;
+    dom.clipTrimRangeLabel.textContent = `${snap.range.startSec.toFixed(2)}s – ${snap.range.endSec.toFixed(2)}s（净长 ${snap.trimmedDurationSec.toFixed(2)}s）`;
+    dom.btnClipExportTrimmed.disabled = disabled;
+    dom.btnClipExportTrailer.disabled = disabled;
+  }
+
+  function ensureClipTrimmer(): ClipTrimmerController {
+    clipTrimmer ??= new ClipTrimmerController({ onChange: syncClipControls });
+    return clipTrimmer;
+  }
+
+  function enforceClipPlaybackRange(restart = false): void {
+    const video = dom.clipStudioVideo;
+    const range = clipTrimmer?.getRange();
+    if (!clipVideoObjectUrl || !range || video.readyState === 0) return;
+    if (video.currentTime < range.startSec || (restart && video.currentTime >= range.endSec)) {
+      video.currentTime = range.startSec;
+    } else if (video.currentTime >= range.endSec) {
+      video.pause();
+      if (video.currentTime > range.endSec) video.currentTime = range.endSec;
+    }
+  }
+
+  function monitorClipPlayback(): void {
+    clipPlaybackFrame = null;
+    enforceClipPlaybackRange();
+    if (clipVideoObjectUrl && !dom.clipStudioVideo.paused) {
+      clipPlaybackFrame = requestAnimationFrame(monitorClipPlayback);
+    }
+  }
+
+  function showStudioClipPreview(clip: StageClip): void {
+    revokeClipVideoUrl();
+    clipVideoObjectUrl = URL.createObjectURL(clip.blob);
+    dom.clipStudioVideo.src = clipVideoObjectUrl;
+    dom.clipStudioVideo.classList.remove("hidden");
+    dom.clipStudioEmptyHint.classList.add("hidden");
+    dom.clipStudioStatus.textContent = `已加载片段（${clip.durationSec.toFixed(2)}s，${Math.round(clip.blob.size / 1024)} KB）`;
+  }
+
+  function loadClipIntoStudio(clip: StageClip, projectSessionId: string): void {
+    activeStudioClip = { projectSessionId, clip };
+    ensureClipTrimmer().loadClip(clip);
+    showStudioClipPreview(clip);
+  }
+
+  function openClipStudioModal(): void {
+    const snap = projectState.snapshot;
+    if (!snap || projectState.projectSwitching || dom.clipStudioModal.classList.contains("open")) return;
+    dom.clipStudioModal.classList.add("open");
+    dom.clipStudioModal.setAttribute("aria-hidden", "false");
+    if (!dom.clipTitleInput.value.trim()) dom.clipTitleInput.value = snap.project.name;
+    if (!dom.clipEndInput.value.trim()) dom.clipEndInput.value = "使用 Press Make 创作 · 立即试玩";
+
+    if (activeStudioClip?.projectSessionId === snap.projectSessionId) {
+      showStudioClipPreview(activeStudioClip.clip);
+      syncClipControls(ensureClipTrimmer().getSnapshot());
+    } else if (lastRecordedClip?.projectSessionId === snap.projectSessionId) {
+      loadClipIntoStudio(lastRecordedClip.clip, snap.projectSessionId);
+    } else {
+      dom.clipStudioVideo.classList.add("hidden");
+      dom.clipStudioEmptyHint.classList.remove("hidden");
+      dom.clipStudioStatus.textContent = "准备就绪（请先录制片段或导入本地 WebM）";
+      syncClipControls(ensureClipTrimmer().getSnapshot());
+    }
+  }
+
+  function cancelClipImport(): void {
+    clipImportGen++;
+    clipImportAbort?.abort();
+    clipImportAbort = null;
+  }
+
+  function cancelClipExport(): void {
+    clipExportSeq++;
+    clipExportAbort?.abort();
+    clipExportAbort = null;
+    localState.clipExportBusy = false;
+    if (clipTrimmer) syncClipControls(clipTrimmer.getSnapshot());
+  }
+
+  function closeClipStudioModal(): void {
+    cancelClipImport();
+    cancelClipExport();
+    dom.clipStudioModal.classList.remove("open");
+    dom.clipStudioModal.setAttribute("aria-hidden", "true");
+    dom.clipStudioFileInput.value = "";
+    revokeClipVideoUrl();
+  }
+
+  function studioOwnsSession(sessionId: string): boolean {
+    return projectState.snapshot?.projectSessionId === sessionId && !projectState.projectSwitching &&
+      dom.clipStudioModal.classList.contains("open");
+  }
+
+  async function importStudioClip(file: File): Promise<void> {
+    const sessionId = projectState.snapshot?.projectSessionId;
+    if (!sessionId || !studioOwnsSession(sessionId)) return;
+    cancelClipImport();
+    const gen = clipImportGen;
+    const abort = new AbortController();
+    clipImportAbort = abort;
+    cancelClipExport();
+    const ownsImport = () => gen === clipImportGen && studioOwnsSession(sessionId);
+    dom.clipStudioStatus.textContent = "正在读取 WebM…";
+    try {
+      if (file.size > MAX_CLIP_IMPORT_BYTES) throw new Error("WebM 文件最大支持 40 MiB");
+      const header = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+      if (!ownsImport()) return;
+      if (!verifyWebmEbmlHeader(header)) throw new Error("所选文件不是有效的 WebM 视频");
+
+      const { durationSec } = await probeClipMetadata(file, abort.signal);
+      if (!ownsImport()) return;
+      loadClipIntoStudio({ blob: file, durationSec, mimeType: "video/webm" }, sessionId);
+    } catch (err) {
+      if (!ownsImport()) return;
+      const message = err instanceof Error ? err.message : String(err);
+      dom.clipStudioStatus.textContent = `读取视频失败：${message}`;
+      shell.showToast(dom.clipStudioStatus.textContent, 3200);
+    } finally {
+      if (clipImportAbort === abort) {
+        clipImportAbort = null;
+        if (ownsImport() && clipTrimmer) syncClipControls(clipTrimmer.getSnapshot());
+      }
+    }
+  }
+
+  async function handleExportStudioClip(withCards: boolean): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap || !studioOwnsSession(snap.projectSessionId) || localState.clipExportBusy || clipImportAbort) return;
+    const trimmer = ensureClipTrimmer();
+    if (!trimmer.getSnapshot().loaded) return;
+    if (typeof desktop.pickExportClipPath !== "function" || typeof desktop.saveStageClip !== "function") {
+      shell.showToast("当前桌面桥接暂不支持保存剪辑视频", 3000);
+      return;
+    }
+
+    const fixedProjectId = snap.project.projectId;
+    const fixedSessionId = snap.projectSessionId;
+    const exportSeq = ++clipExportSeq;
+    const abortController = new AbortController();
+    clipExportAbort = abortController;
+    const ownsExport = () => exportSeq === clipExportSeq && studioOwnsSession(fixedSessionId);
+    localState.clipExportBusy = true;
+    syncClipControls(trimmer.getSnapshot());
+    dom.clipStudioStatus.textContent = withCards ? "正在离线合成预告片…" : "正在导出裁剪片段…";
+
+    try {
+      const titleText = dom.clipTitleInput.value.trim();
+      const endText = dom.clipEndInput.value.trim();
+      const composed = await trimmer.exportTrimmedWebm({
+        signal: abortController.signal,
+        ...(withCards && titleText ? { titleCard: { title: titleText, durationSec: 1.8 } } : {}),
+        ...(withCards && endText ? { endCard: { title: endText, durationSec: 1.8 } } : {}),
+        onProgress: (p) => {
+          if (ownsExport()) {
+            dom.clipStudioStatus.textContent = `合成进度 ${Math.round(p.progress01 * 100)}%（${p.phase}）`;
+          }
+        },
+      });
+      if (!ownsExport()) return;
+      const slug = snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "pressmake";
+      const picked = await desktop.pickExportClipPath(`${slug}-${withCards ? "trailer" : "trimmed"}.webm`);
+      if (!ownsExport()) return;
+      if (picked.canceled) {
+        dom.clipStudioStatus.textContent = "已取消保存";
+        return;
+      }
+      const saved = await desktop.saveStageClip({
+        projectId: fixedProjectId,
+        projectSessionId: fixedSessionId,
+        outClipPath: picked.path,
+        bytesBase64: encodeUint8ArrayToBase64(composed.bytes),
+      });
+      if (!ownsExport()) return;
+      dom.clipStudioStatus.textContent = `导出成功（${composed.durationSec.toFixed(2)}s，${Math.round(saved.bytes / 1024)} KB）`;
+      shell.showToast(`已导出${withCards ? "宣传预告片" : "裁剪片段"}（${Math.round(saved.bytes / 1024)} KB）`, 3600);
+    } catch (err) {
+      if (ownsExport() && (err as Error)?.name !== "AbortError") {
+        const msg = err instanceof Error ? err.message : String(err);
+        dom.clipStudioStatus.textContent = `导出失败：${msg}`;
+        shell.showToast(`视频导出失败：${msg}`, 3600);
+      }
+    } finally {
+      if (exportSeq === clipExportSeq) {
+        clipExportAbort = null;
+        localState.clipExportBusy = false;
+        if (studioOwnsSession(fixedSessionId)) syncClipControls(trimmer.getSnapshot());
+      }
+    }
+  }
+
+  function renderWave3StageChrome(currentPreview: PreviewSessionInfo | null): void {
+    const hasProject = Boolean(projectState.snapshot);
+    dom.btnStageAnnotate.disabled = !currentPreview || projectState.projectSwitching;
+    dom.btnStageAnnotate.classList.toggle("active", localState.annotatorOpen);
+    dom.btnInspectorToggle.disabled = !currentPreview || projectState.projectSwitching;
+    syncSceneInspectorVisibility();
+    dom.btnClipStudio.disabled = !hasProject || projectState.projectSwitching;
+    dom.btnTheatreToggle.disabled = !currentPreview || projectState.projectSwitching;
+    dom.btnTheatreToggle.classList.toggle("active", stageState.theatreMode);
+  }
+
+  function pauseWave3ForInactiveTab(): void {
+    closeStageAnnotator();
+    syncSceneInspectorVisibility();
+    if (stageState.theatreMode) setStageTheatreMode(false);
+  }
+
+  function resetWave3Tools(): void {
+    pauseWave3ForInactiveTab();
+    setSceneInspectorOpen(false);
+    resetSceneInspector();
+    closeClipStudioModal();
+    lastRecordedClip = null;
+    activeStudioClip = null;
+    dom.clipTitleInput.value = "";
+    dom.clipEndInput.value = "";
+    if (clipTrimmer) {
+      clipTrimmer.dispose();
+      clipTrimmer = null;
+    }
+  }
+
+  function disposeWave3Tools(): void {
+    resetWave3Tools();
+    sceneInspector.dispose();
+  }
 
   function renderRecordingControl(currentPreview: PreviewSessionInfo | null): void {
     const recordingActive = Boolean(stageRecording?.started && !stageRecording.finalizing);
@@ -209,7 +833,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       return e.level === localState.consoleFilter;
     });
 
-    dom.stageConsoleList.innerHTML = "";
+    dom.stageConsoleList.replaceChildren();
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "console-empty";
@@ -305,7 +929,11 @@ export function createPreviewStage(context: PreviewStageContext) {
   function setStageFullscreen(enabled: boolean): void {
     if (enabled && !stage.getCurrentPreview()) return;
     if (stageState.stageFullscreen === enabled) return;
+    if (enabled && stageState.theatreMode) {
+      setStageTheatreMode(false);
+    }
     stageState.stageFullscreen = enabled;
+    syncSceneInspectorVisibility();
     dom.appWindow.classList.toggle("stage-fullscreen", enabled);
     dom.btnExitFullscreen.classList.toggle("hidden", !enabled);
     dom.btnStageFullscreen.classList.toggle("active", enabled);
@@ -340,7 +968,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.lanUrlControls.classList.remove("hidden");
 
     const urls = info.allUrls.length > 0 ? info.allUrls : [info.url];
-    dom.lanUrlSelect.innerHTML = "";
+    dom.lanUrlSelect.replaceChildren();
     for (const u of urls) {
       const opt = document.createElement("option");
       opt.value = u;
@@ -583,6 +1211,12 @@ export function createPreviewStage(context: PreviewStageContext) {
     const restorePreview = Boolean(
       stage.getCurrentPreview()?.isDraft || localState.draftRequest?.preview || localState.pendingMount?.preview?.isDraft,
     );
+    cancelStageRecording();
+    closeStageAnnotator();
+    if (restorePreview) {
+      setSceneInspectorOpen(false);
+      resetSceneInspector();
+    }
     const requestSequence = ++localState.mountRequestSeq;
     localState.draftRequest = null;
     localState.pendingMount = null;
@@ -885,6 +1519,9 @@ export function createPreviewStage(context: PreviewStageContext) {
           shell.showToast("录屏时长过短或已取消", 2400);
           return;
         }
+        if (activeStudioClip?.clip === lastRecordedClip?.clip &&
+            !dom.clipStudioModal.classList.contains("open")) activeStudioClip = null;
+        lastRecordedClip = { projectSessionId: recording.projectSessionId, clip };
         if (typeof desktop.pickExportClipPath !== "function" || typeof desktop.saveStageClip !== "function") {
           shell.showToast("当前桌面桥接暂不支持保存录屏", 3000);
           return;
@@ -893,14 +1530,16 @@ export function createPreviewStage(context: PreviewStageContext) {
         const picked = await desktop.pickExportClipPath(`${slug}-clip.webm`);
         if (picked.canceled || !isCurrentRecording(recording)) return;
 
+        const bytes = new Uint8Array(await clip.blob.arrayBuffer());
+        if (!isCurrentRecording(recording)) return;
         const saved = await desktop.saveStageClip({
           projectId: recording.projectId,
           projectSessionId: recording.projectSessionId,
           outClipPath: picked.path,
-          bytesBase64: clip.bytesBase64,
+          bytesBase64: encodeUint8ArrayToBase64(bytes),
         });
         if (isCurrentRecording(recording)) {
-          shell.showToast(`已保存实机录屏（${clip.durationSec}s，${Math.round(saved.bytes / 1024)} KB）`, 3600);
+          shell.showToast(`已保存实机录屏（${clip.durationSec.toFixed(1)}s，${Math.round(saved.bytes / 1024)} KB）`, 3600);
         }
       } catch (err) {
         if (isCurrentRecording(recording)) {
@@ -922,9 +1561,45 @@ export function createPreviewStage(context: PreviewStageContext) {
     const snap = projectState.snapshot;
     if (!snap || !stage.getCurrentPreview() || shellState.activeTab !== "game" || projectState.projectSwitching) return;
 
+    const hasNativeSub =
+      typeof desktop.startStageFrameCapture === "function" &&
+      typeof desktop.stopStageFrameCapture === "function" &&
+      typeof desktop.ackStageFrameCapture === "function" &&
+      typeof desktop.updateStageFrameCaptureRect === "function" &&
+      typeof desktop.onStageFrame === "function";
+
+    const frameSession: StageClipFrameSessionAdapter | undefined = hasNativeSub
+      ? {
+          projectSessionId: snap.projectSessionId,
+          start: async (captureId, targetFps) => {
+            const rect = readStageFrameCssRect();
+            if (!rect || !desktop.startStageFrameCapture) return false;
+            const started = await desktop.startStageFrameCapture({
+              captureId,
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+              rect,
+              fps: targetFps,
+              format: "jpeg",
+              jpegQuality: 82,
+            });
+            return started.captureId === captureId && started.projectSessionId === snap.projectSessionId;
+          },
+          stop: async (captureId) => {
+            await desktop.stopStageFrameCapture?.({ captureId });
+          },
+          ack: async (captureId, seq) => {
+            await desktop.ackStageFrameCapture?.({ captureId, seq });
+          },
+          onFrame: (cb) => desktop.onStageFrame!(cb),
+          watchRect: watchStageCaptureRect,
+        }
+      : undefined;
+
     const recorder = new StageClipRecorder({
       captureFrame: () => isCurrentRecording(recording) ? captureStageFreezeUrl() : Promise.resolve(null),
-      fps: 12,
+      ...(frameSession ? { frameSession } : {}),
+      fps: frameSession ? 24 : 12,
       maxDurationSec: 30,
       onTick: (sec) => {
         if (!isCurrentRecording(recording) || recording.finalizing) return;
@@ -1151,13 +1826,128 @@ export function createPreviewStage(context: PreviewStageContext) {
       localState.diagnosticsOpen = !localState.diagnosticsOpen;
       renderDiagnosticsDrawer();
     });
-    // Fullscreen Playtest
+    // Fullscreen Playtest & Wave 3 Stage Tools
     dom.btnStageFullscreen.addEventListener("click", () => {
       setStageFullscreen(!stageState.stageFullscreen);
     });
     dom.btnExitFullscreen.addEventListener("click", () => {
       setStageFullscreen(false);
     });
+    dom.btnTheatreToggle.addEventListener("click", () => {
+      setStageTheatreMode(!stageState.theatreMode);
+    });
+    dom.btnExitTheatre.addEventListener("click", () => {
+      setStageTheatreMode(false);
+    });
+    dom.btnStageAnnotate.addEventListener("click", () => void openStageAnnotator());
+    dom.btnAnnClose.addEventListener("click", () => closeStageAnnotator());
+    dom.btnAnnUndo.addEventListener("click", () => {
+      annotator.undo();
+    });
+    dom.btnAnnClear.addEventListener("click", () => {
+      annotator.clear();
+    });
+    dom.btnAnnAttach.addEventListener("click", () => void exportAnnotationToComposer(false));
+    dom.btnAnnSend.addEventListener("click", () => void exportAnnotationToComposer(true));
+    for (const btn of dom.annToolGroup.querySelectorAll<HTMLButtonElement>("[data-ann-tool]")) {
+      btn.addEventListener("click", () => {
+        const tool = btn.dataset.annTool as AnnotatorTool | undefined;
+        if (tool) annotator.setTool(tool);
+      });
+    }
+    for (const swatch of dom.annColorGroup.querySelectorAll<HTMLButtonElement>("[data-ann-color]")) {
+      swatch.addEventListener("click", () => {
+        const color = swatch.dataset.annColor;
+        if (color) annotator.setColor(color);
+      });
+    }
+    dom.stageAnnotatorCanvas.addEventListener("pointerdown", (ev) => {
+      if (!localState.annotatorOpen) return;
+      const pt = annotator.clientToImagePoint(ev.clientX, ev.clientY, dom.stageAnnotatorCanvas.getBoundingClientRect());
+      if (!pt.inside) return;
+      localState.annotatorDrawing = true;
+      dom.stageAnnotatorCanvas.setPointerCapture?.(ev.pointerId);
+      annotator.beginStroke({ x: pt.x, y: pt.y });
+    });
+    dom.stageAnnotatorCanvas.addEventListener("pointermove", (ev) => {
+      if (!localState.annotatorOpen || !localState.annotatorDrawing) return;
+      const pt = annotator.clientToImagePoint(ev.clientX, ev.clientY, dom.stageAnnotatorCanvas.getBoundingClientRect());
+      annotator.appendPoint({ x: pt.x, y: pt.y });
+    });
+    const finishAnnotatorStroke = () => {
+      if (!localState.annotatorDrawing) return;
+      localState.annotatorDrawing = false;
+      annotator.endStroke();
+    };
+    dom.stageAnnotatorCanvas.addEventListener("pointerup", finishAnnotatorStroke);
+    dom.stageAnnotatorCanvas.addEventListener("pointercancel", finishAnnotatorStroke);
+
+    // Live Scene Inspector
+    dom.btnInspectorToggle.addEventListener("click", () => {
+      setSceneInspectorOpen(!localState.inspectorOpen);
+    });
+    dom.btnInspectorRefresh.addEventListener("click", () => {
+      void stage.bridge.requestProjection();
+      sceneInspector.refresh();
+    });
+    dom.inspectorFilterInput.addEventListener("input", () => {
+      sceneInspector.setFilter(dom.inspectorFilterInput.value);
+      renderSceneInspectorView(sceneInspector.getSnapshot());
+    });
+    dom.btnInspectorAskAi.addEventListener("click", () => {
+      const ctx = sceneInspector.formatNodePromptContext();
+      if (!ctx) return;
+      context.turns.setComposerPromptText(`请调整以下场景对象：${ctx}\n期望改动：`, true);
+      shell.showToast("已将选中对象属性带入对话输入框", 2400);
+    });
+
+    // Clip Trimmer & Trailer Composer Modal
+    dom.btnClipStudio.addEventListener("click", () => openClipStudioModal());
+    dom.btnCloseClipStudio.addEventListener("click", () => closeClipStudioModal());
+    dom.clipStudioModal.addEventListener("click", (ev) => {
+      if (ev.target === dom.clipStudioModal) closeClipStudioModal();
+    });
+    dom.btnClipImportFile.addEventListener("click", () => {
+      dom.clipStudioFileInput.value = "";
+      dom.clipStudioFileInput.click();
+    });
+    dom.clipStudioFileInput.addEventListener("change", () => {
+      const file = dom.clipStudioFileInput.files?.[0];
+      if (file) void importStudioClip(file);
+    });
+    const seekTrimEdge = (edge: "start" | "end") => {
+      const trimmer = ensureClipTrimmer();
+      const { loaded, durationSec, range } = trimmer.getSnapshot();
+      if (!loaded || localState.clipExportBusy) return;
+      const start = edge === "start"
+        ? Math.min(Number(dom.clipTrimStart.value), Math.max(0, range.endSec - MIN_TRIM_SECONDS))
+        : range.startSec;
+      const end = edge === "end"
+        ? Math.max(Number(dom.clipTrimEnd.value), Math.min(durationSec, range.startSec + MIN_TRIM_SECONDS))
+        : range.endSec;
+      const updated = trimmer.setRange(start, end);
+      const time = trimmer.setPlayhead(edge === "start" ? updated.startSec : updated.endSec);
+      if (clipVideoObjectUrl && dom.clipStudioVideo.readyState > 0) {
+        dom.clipStudioVideo.pause();
+        dom.clipStudioVideo.currentTime = time;
+      }
+    };
+    dom.clipTrimStart.addEventListener("input", () => seekTrimEdge("start"));
+    dom.clipTrimEnd.addEventListener("input", () => seekTrimEdge("end"));
+    dom.clipStudioVideo.addEventListener("loadedmetadata", () => {
+      if (clipVideoObjectUrl && clipTrimmer) dom.clipStudioVideo.currentTime = clipTrimmer.getRange().startSec;
+    });
+    dom.clipStudioVideo.addEventListener("play", () => {
+      enforceClipPlaybackRange(true);
+      stopClipPlaybackMonitor();
+      clipPlaybackFrame = requestAnimationFrame(monitorClipPlayback);
+    });
+    dom.clipStudioVideo.addEventListener("pause", stopClipPlaybackMonitor);
+    for (const event of ["timeupdate", "seeking"]) {
+      dom.clipStudioVideo.addEventListener(event, () => enforceClipPlaybackRange());
+    }
+    dom.btnClipExportTrimmed.addEventListener("click", () => void handleExportStudioClip(false));
+    dom.btnClipExportTrailer.addEventListener("click", () => void handleExportStudioClip(true));
     // LAN QR Code Mobile Playtest Modal
     dom.btnLanPreview.addEventListener("click", () => void openLanPreviewModal());
     dom.btnCloseLanModal.addEventListener("click", () => void stopLanPreviewSession());
@@ -1220,6 +2010,15 @@ export function createPreviewStage(context: PreviewStageContext) {
       }
     });
     dom.btnConsoleSendAi.addEventListener("click", () => void handleSendConsoleErrorsToAi());
+    stage.onPreviewTransition((changing) => {
+      localState.stageTransitioning = changing;
+      if (changing) {
+        closeStageAnnotator();
+        resetSceneInspector();
+        cancelStageRecording();
+      }
+      syncSceneInspectorVisibility();
+    });
     stage.bridge.onProjection((proj) => {
       const sessionId = projectState.snapshot?.projectSessionId ?? null;
       if (sessionId !== localState.profilerProjectSessionId) {
@@ -1234,6 +2033,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       if (localState.diagnosticsOpen) {
         renderDiagnosticsDrawer();
       }
+      scheduleInspectorRefresh();
       if (stageState.selectedObject && proj.selectedObjectId === stageState.selectedObject.objectId) {
         const updated = proj.objects.find((o) => o.objectId === stageState.selectedObject?.objectId);
         if (updated) {
@@ -1287,6 +2087,16 @@ export function createPreviewStage(context: PreviewStageContext) {
     renderDiagnosticsDrawer,
     renderRecordingControl,
     renderStageConsoleDrawer,
+    renderWave3StageChrome,
+    closeStageAnnotator,
+    closeClipStudioModal,
+    pauseWave3ForInactiveTab,
+    resetWave3Tools,
+    disposeWave3Tools,
+    setStageTheatreMode,
+    isAnnotatorOpen: () => localState.annotatorOpen,
+    handleAnnotatorUndo,
+    syncSceneInspectorVisibility,
     resumeDeferredMount,
     setFreezeFrame,
     setPickMode,

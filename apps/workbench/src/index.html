@@ -241,6 +241,13 @@
               <button class="tab" data-tab="diff">变更</button>
             </div>
 
+            <div class="stage-w3-tools" id="stage-w3-tools" role="group" aria-label="画圈标注、场景树与剪辑工具">
+              <button class="quiet-btn" id="btn-stage-annotate" type="button" title="冻结当前画面画圈标注并直接发给 AI 精修" disabled>画圈标注</button>
+              <button class="quiet-btn" id="btn-inspector-toggle" type="button" title="展开实时场景对象层级树与属性检查器" disabled>场景树</button>
+              <button class="quiet-btn" id="btn-clip-studio" type="button" title="裁剪实机录屏并合成带片头片尾的宣传预告片" disabled>剪辑预告</button>
+              <button class="quiet-btn" id="btn-theatre-toggle" type="button" title="展开宽屏剧场试玩模式（折叠侧栏）" disabled>剧场</button>
+            </div>
+
             <div class="stage-icons">
               <button class="quiet-btn hidden" id="btn-open-in-godot" title="在本地 Godot 4 编辑器中打开当前项目">
                 Godot 编辑
@@ -335,6 +342,28 @@
                   <button id="btn-sel-tune" type="button">调手感</button>
                   <button id="btn-sel-asset" type="button">换素材</button>
                   <button id="btn-sel-clear" type="button">×</button>
+                </div>
+                <canvas class="stage-annotator-canvas hidden" id="stage-annotator-canvas" width="0" height="0" aria-label="舞台画圈标注画布"></canvas>
+                <div class="stage-annotator-toolbar hidden" id="stage-annotator-toolbar" role="toolbar" aria-label="舞台标注工具条">
+                  <div class="ann-tool-group" id="ann-tool-group">
+                    <button class="quiet-btn active" type="button" data-ann-tool="pen">画笔</button>
+                    <button class="quiet-btn" type="button" data-ann-tool="rect">方框</button>
+                    <button class="quiet-btn" type="button" data-ann-tool="circle">圆圈</button>
+                    <button class="quiet-btn" type="button" data-ann-tool="arrow">箭头</button>
+                  </div>
+                  <div class="ann-color-group" id="ann-color-group">
+                    <button class="ann-swatch active" type="button" data-ann-color="#ff4d4f" style="background:#ff4d4f" title="红色"></button>
+                    <button class="ann-swatch" type="button" data-ann-color="#facc15" style="background:#facc15" title="黄色"></button>
+                    <button class="ann-swatch" type="button" data-ann-color="#38bdf8" style="background:#38bdf8" title="蓝色"></button>
+                    <button class="ann-swatch" type="button" data-ann-color="#22c55e" style="background:#22c55e" title="绿色"></button>
+                  </div>
+                  <div class="ann-action-group">
+                    <button class="outline-btn" id="btn-ann-undo" type="button" disabled>撤销</button>
+                    <button class="outline-btn" id="btn-ann-clear" type="button">清空</button>
+                    <button class="outline-btn" id="btn-ann-attach" type="button">附加到对话</button>
+                    <button class="primary-btn" id="btn-ann-send" type="button">发送给 AI</button>
+                    <button class="quiet-btn" id="btn-ann-close" type="button">取消</button>
+                  </div>
                 </div>
               </div>
 
@@ -481,6 +510,9 @@
               <button class="fullscreen-exit-pill hidden" id="btn-exit-fullscreen" type="button" title="退出全屏试玩 (Esc)">
                 退出全屏 · Esc
               </button>
+              <button class="fullscreen-exit-pill hidden" id="btn-exit-theatre" type="button" title="退出剧场模式 (Esc)">
+                退出剧场 · Esc
+              </button>
             </div>
 
             <!-- M4.3 Collapsible Live Stage Telemetry Diagnostics Drawer -->
@@ -534,6 +566,22 @@
               </div>
               <div class="stage-console-list" id="stage-console-list">
                 <div class="console-empty">当前预览无运行期日志或报错。</div>
+              </div>
+            </div>
+
+            <!-- Wave 3 Collapsible Live Scene Hierarchy Inspector Drawer -->
+            <div class="stage-inspector-drawer hidden" id="stage-inspector-drawer">
+              <div class="inspector-drawer-head">
+                <span class="inspector-scene-meta" id="inspector-scene-meta">场景树 · 待连接</span>
+                <div class="inspector-head-controls">
+                  <input id="inspector-filter-input" class="text-field inspector-filter-input" type="text" placeholder="按名称/类型筛选对象…" />
+                  <button class="outline-btn console-act-btn" id="btn-inspector-refresh" type="button">刷新</button>
+                  <button class="primary-btn console-act-btn" id="btn-inspector-ask-ai" type="button" disabled>让 AI 修改此对象</button>
+                </div>
+              </div>
+              <div class="inspector-drawer-body">
+                <div class="inspector-node-list" id="inspector-node-list"></div>
+                <div class="inspector-node-detail" id="inspector-node-detail"></div>
               </div>
             </div>
 
@@ -2064,6 +2112,59 @@
                 <span class="agent-muted" id="skill-editor-hint">项目自定义技能保存在 .pressmake/skills/&lt;slug&gt;/SKILL.md，即时生效且不干扰版本回退</span>
                 <button class="primary-btn hidden" id="btn-skill-save" type="button">保存项目技能</button>
               </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Wave 3: Clip Trimmer & Trailer Composer Modal -->
+      <div class="modal-backdrop" id="clip-studio-modal" aria-hidden="true">
+        <div class="modal-card modal-card-wide clip-studio-card" role="dialog" aria-modal="true" aria-labelledby="clip-studio-title">
+          <div class="modal-head">
+            <div>
+              <h3 id="clip-studio-title">实机剪辑与宣传预告片工坊</h3>
+              <p class="modal-sub">离线裁剪实机录屏，并可叠加自定义标题片头与结尾号召卡片，导出可直接发布的 WebM 预告片</p>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <input id="clip-studio-file-input" type="file" accept="video/webm" hidden />
+              <button class="outline-btn" id="btn-clip-import-file" type="button">导入 WebM 片段</button>
+              <button class="icon-btn" id="btn-close-clip-studio" type="button" title="关闭">×</button>
+            </div>
+          </div>
+          <div class="modal-body clip-studio-body">
+            <div class="clip-preview-wrap">
+              <video id="clip-studio-video" class="clip-studio-video hidden" controls playsinline></video>
+              <div id="clip-studio-empty-hint" class="clip-studio-empty">
+                还没有可剪辑的实机录屏。请先在试玩页「更多 → 录制」录制一段画面，或点击右上角「导入 WebM 片段」。
+              </div>
+            </div>
+            <div class="clip-controls-grid">
+              <div class="clip-trim-row">
+                <label class="field-label">
+                  <span>起止裁剪区间：<strong id="clip-trim-range-label">0.0s – 0.0s</strong></span>
+                  <div class="clip-range-inputs">
+                    <input id="clip-trim-start" type="range" min="0" max="1" step="0.001" value="0" disabled />
+                    <input id="clip-trim-end" type="range" min="0" max="1" step="0.001" value="1" disabled />
+                  </div>
+                </label>
+              </div>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>片头标题卡（可选，预告片生效）</span>
+                  <input id="clip-title-input" class="text-field" type="text" maxlength="80" placeholder="例如：阳光海湾 · 全新版本上线" />
+                </label>
+                <label class="field-label">
+                  <span>片尾卡片文案（可选，预告片生效）</span>
+                  <input id="clip-end-input" class="text-field" type="text" maxlength="80" placeholder="例如：使用 Press Make 创作 · 立即试玩" />
+                </label>
+              </div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <span class="agent-muted" id="clip-studio-status">准备就绪（全程离线浏览器本地合成）</span>
+            <div style="display:flex;gap:8px;">
+              <button class="outline-btn" id="btn-clip-export-trimmed" type="button" disabled>导出裁剪片段</button>
+              <button class="primary-btn" id="btn-clip-export-trailer" type="button" disabled>合成宣传预告片</button>
             </div>
           </div>
         </div>

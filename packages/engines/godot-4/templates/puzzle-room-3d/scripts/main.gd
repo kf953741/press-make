@@ -374,48 +374,66 @@ func _project_node_bounds(world_pos: Vector3, box_w: float, box_h: float) -> Dic
 		var rect_size := get_viewport().get_visible_rect().size
 		if rect_size.x > 0.0 and rect_size.y > 0.0:
 			vp_size = rect_size
-	var screen := Vector2(vp_size.x * 0.5, vp_size.y * 0.5)
-	if camera != null and not camera.is_position_behind(world_pos):
-		screen = camera.unproject_position(world_pos)
+	if camera == null or camera.is_position_behind(world_pos):
+		return {}
+	var screen := camera.unproject_position(world_pos)
+	var centre := screen / vp_size
+	if centre.x < -box_w * 0.5 or centre.x > 1.0 + box_w * 0.5 or centre.y < -box_h * 0.5 or centre.y > 1.0 + box_h * 0.5:
+		return {}
+
 	var w := clampf(box_w, 0.02, 0.2)
 	var h := clampf(box_h, 0.02, 0.2)
 	var x := clampf((screen.x / vp_size.x) - w * 0.5, 0.0, 1.0 - w)
 	var y := clampf((screen.y / vp_size.y) - h * 0.5, 0.0, 1.0 - h)
 	return {"x": snappedf(x, 0.001), "y": snappedf(y, 0.001), "w": w, "h": h}
 
+func _inspect_mesh(
+	object_id: String, label: String, kind: String, mesh: Node3D,
+	fallback_pos: Vector3, props: Dictionary, box_size: Vector2 = Vector2.ZERO,
+) -> Dictionary:
+	var world := mesh.global_position if mesh != null else fallback_pos
+	var visible := mesh != null and mesh.is_visible_in_tree()
+	var object := {
+		"sceneId": SCENE_ID, "objectId": object_id, "kind": kind, "label": label,
+		"parentId": "scene-root", "worldPos": {"x": world.x, "y": world.y, "z": world.z},
+		"visible": visible, "props": props,
+	}
+	if visible and box_size != Vector2.ZERO:
+		var bounds := _project_node_bounds(world, box_size.x, box_size.y)
+		object["visible"] = not bounds.is_empty()
+		if not bounds.is_empty():
+			object["screenBounds"] = bounds
+	return object
+
 func _publish_web_snapshot() -> void:
 	if _web_bridge == null:
 		return
 	var objects: Array = [
 		{
-			"sceneId": SCENE_ID,
-			"objectId": "hero-explorer",
-			"kind": "player",
-			"label": "符文探索球",
-			"screenBounds": _project_node_bounds(player_mesh.position if player_mesh != null else _cell_to_world(player_cell, 0.52), 0.06, 0.08),
+			"sceneId": SCENE_ID, "objectId": "scene-root", "kind": "scene", "label": "Puzzle Room 3D",
+			"worldPos": {"x": global_position.x, "y": global_position.y, "z": global_position.z},
+			"visible": is_visible_in_tree(), "props": {"moves": moves_count, "activePlates": plates_active},
 		},
-		{
-			"sceneId": SCENE_ID,
-			"objectId": "crate-a",
-			"kind": "crate",
-			"label": "符文石箱 A",
-			"screenBounds": _project_node_bounds(crate_a_mesh.position if crate_a_mesh != null else _cell_to_world(crate_cells[0], 0.56), 0.07, 0.09),
-		},
-		{
-			"sceneId": SCENE_ID,
-			"objectId": "crate-b",
-			"kind": "crate",
-			"label": "符文石箱 B",
-			"screenBounds": _project_node_bounds(crate_b_mesh.position if crate_b_mesh != null else _cell_to_world(crate_cells[1], 0.56), 0.07, 0.09),
-		},
-		{
-			"sceneId": SCENE_ID,
-			"objectId": "crystal-pedestal",
-			"kind": "goal",
-			"label": "水晶基座",
-			"screenBounds": _project_node_bounds(crystal_mesh.position if crystal_mesh != null else _cell_to_world(PEDESTAL_CELL, 1.35), 0.07, 0.1),
-		},
+		_inspect_mesh("hero-explorer", "符文探索球", "player", player_mesh, _cell_to_world(player_cell, 0.52),
+			{"cellX": player_cell.x, "cellZ": player_cell.y}, Vector2(0.06, 0.08)),
+		_inspect_mesh("crate-a", "符文石箱 A", "crate", crate_a_mesh, _cell_to_world(crate_cells[0], 0.56),
+			{"cellX": crate_cells[0].x, "cellZ": crate_cells[0].y}, Vector2(0.07, 0.09)),
+		_inspect_mesh("crate-b", "符文石箱 B", "crate", crate_b_mesh, _cell_to_world(crate_cells[1], 0.56),
+			{"cellX": crate_cells[1].x, "cellZ": crate_cells[1].y}, Vector2(0.07, 0.09)),
+		_inspect_mesh("crystal-pedestal", "水晶基座", "goal", crystal_mesh, _cell_to_world(PEDESTAL_CELL, 1.35),
+			{"unlocked": pedestal_unlocked}, Vector2(0.07, 0.1)),
+		_inspect_mesh("pressure-plate-a", "压力板 A", "prop", plate_a_mesh, _cell_to_world(PLATE_CELLS[0], 0.0),
+			{"pressed": crate_cells.has(PLATE_CELLS[0])}),
+		_inspect_mesh("pressure-plate-b", "压力板 B", "prop", plate_b_mesh, _cell_to_world(PLATE_CELLS[1], 0.0),
+			{"pressed": crate_cells.has(PLATE_CELLS[1])}),
 	]
+	var playtest_objects: Array = []
+	for object in objects:
+		if object.has("screenBounds"):
+			playtest_objects.append({
+				"sceneId": SCENE_ID, "objectId": object["objectId"], "kind": object["kind"],
+				"label": object["label"], "screenBounds": object["screenBounds"],
+			})
 	var snap := {
 		"schemaVersion": 1,
 		"phase": phase,
@@ -435,7 +453,8 @@ func _publish_web_snapshot() -> void:
 			"roomGlow": snappedf(float(tuning.get("roomGlow", 1.1)), 0.1),
 		},
 		"recentEvents": recent_events,
-		"objects": objects,
+		"objects": playtest_objects,
+		"inspectorObjects": objects,
 	}
 	_web_bridge.publishSnapshot(JSON.stringify(snap))
 

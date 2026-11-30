@@ -485,6 +485,7 @@ export function createSkillsStudio(context: SkillsStudioContext) {
     clearProjectSkillDrafts,
     bindEvents,
     closeSkillMentionPopover,
+    closeSkillsStudioModal,
     refreshProjectSkills,
     resetProjectSkillContext,
   };

@@ -268,7 +268,12 @@ window.__PRESSMAKE__ = {
         rendererType: threeScene.getRendererType(),
       },
       recentEvents: [...s.recentEvents],
-      objects: threeScene.projectObjects(),
+      // Keep the v1 playtest hook compatible with existing runners.
+      objects: threeScene.projectObjects()
+        .filter((object) => object.screenBounds)
+        .map(({ sceneId, objectId, label, kind, screenBounds }) => ({
+          sceneId, objectId, label, kind, ...(screenBounds ? { screenBounds } : {}),
+        })),
     };
   },
   reset(seed?: number) {

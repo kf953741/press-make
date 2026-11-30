@@ -103,6 +103,37 @@ func _publish_web_snapshot() -> void:
 	for c in collected:
 		if c:
 			passed_count += 1
+	var world_player := to_global(player_pos)
+	var hero_bounds := {
+		"x": clampf((player_pos.x - 24.0) / 1280.0, 0.0, 0.95),
+		"y": clampf((player_pos.y - 24.0) / 720.0, 0.0, 0.95),
+		"w": 0.04, "h": 0.07,
+	}
+	var hero := {
+		"sceneId": scene_id, "objectId": "hero-lantern", "kind": "player", "label": "主角灯笼",
+		"screenBounds": hero_bounds,
+	}
+	var inspector_hero := hero.duplicate()
+	inspector_hero.merge({
+		"parentId": "scene-root", "worldPos": {"x": world_player.x, "y": world_player.y},
+		"visible": is_visible_in_tree(), "props": {"hull": hull, "grounded": player_pos.y >= floor_y},
+	})
+	var objects: Array = [
+		{
+			"sceneId": scene_id, "objectId": "scene-root", "kind": "scene", "label": "Lantern Hopper",
+			"worldPos": {"x": global_position.x, "y": global_position.y}, "visible": is_visible_in_tree(),
+			"props": {"floorY": floor_y},
+		},
+		inspector_hero,
+	]
+	for i in range(lanterns.size()):
+		var world_lantern := to_global(lanterns[i])
+		objects.append({
+			"sceneId": scene_id, "objectId": "lantern-%d" % i, "kind": "collectible",
+			"label": "灯笼 %d" % (i + 1), "parentId": "scene-root",
+			"worldPos": {"x": world_lantern.x, "y": world_lantern.y},
+			"visible": is_visible_in_tree() and not collected[i], "props": {"collected": collected[i]},
+		})
 	var snap := {
 		"schemaVersion": 1,
 		"phase": phase,
@@ -121,20 +152,8 @@ func _publish_web_snapshot() -> void:
 			"upgradeCount": 0,
 		},
 		"recentEvents": recent_events,
-		"objects": [
-			{
-				"sceneId": scene_id,
-				"objectId": "hero-lantern",
-				"kind": "player",
-				"label": "主角灯笼",
-				"screenBounds": {
-					"x": clampf((player_pos.x - 24.0) / 1280.0, 0.0, 0.95),
-					"y": clampf((player_pos.y - 24.0) / 720.0, 0.0, 0.95),
-					"w": 0.04,
-					"h": 0.07,
-				},
-			}
-		],
+		"objects": [hero],
+		"inspectorObjects": objects,
 	}
 	_web_bridge.publishSnapshot(JSON.stringify(snap))
 

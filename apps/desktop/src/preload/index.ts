@@ -101,6 +101,14 @@ const api = {
   openProjectInGodot: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openProjectInGodot, req),
   setWindowTheme: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.setWindowTheme, req),
   captureStageFrame: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.captureStageFrame, req),
+  startStageFrameCapture: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.startStageFrameCapture, req),
+  stopStageFrameCapture: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.stopStageFrameCapture, req),
+  ackStageFrameCapture: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.ackStageFrameCapture, req),
+  updateStageFrameCaptureRect: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.updateStageFrameCaptureRect, req),
   copyTextToClipboard: (text: string) => ipcRenderer.invoke(IPC_CHANNELS.copyTextToClipboard, text),
   openExternalUrl: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.openExternalUrl, req),
   notifyTurnFinished: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.notifyTurnFinished, req),
@@ -132,6 +140,13 @@ const api = {
     ipcRenderer.on(IPC_CHANNELS.studioEventPush, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.studioEventPush, handler);
+    };
+  },
+  onStageFrame: (callback: (frame: unknown) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.stageFramePush, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.stageFramePush, handler);
     };
   },
 };

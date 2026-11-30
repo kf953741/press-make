@@ -856,14 +856,14 @@ select:focus-visible {
 }
 
 .stage-tabs-bar {
-  height: 40px;
+  min-height: 40px;
   background: var(--pm-pane);
   border-bottom: 1px solid var(--pm-line);
-  padding: 0 12px;
+  padding: 4px 12px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   flex-shrink: 0;
 }
 
@@ -909,15 +909,13 @@ select:focus-visible {
 
 .stage-icons {
   display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
   align-items: center;
+  justify-content: flex-end;
   gap: 3px;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.stage-icons::-webkit-scrollbar {
-  display: none;
+  max-width: 100%;
+  margin-left: auto;
 }
 
 .stage-icons .icon-btn {
@@ -928,13 +926,44 @@ select:focus-visible {
   display: none;
 }
 
-.stage-pane[data-active-tab]:not([data-active-tab="game"]) .stage-icons {
+.stage-pane[data-active-tab]:not([data-active-tab="game"]) .stage-icons,
+.stage-pane[data-active-tab]:not([data-active-tab="game"]) .stage-w3-tools {
   display: none;
+}
+
+.stage-w3-tools {
+  display: flex;
+  align-items: center;
+  justify-content: safe flex-end;
+  gap: 3px;
+  flex: 1 1 204px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.stage-w3-tools > button {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .stage-icons > button {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .stage-tabs-bar {
+    padding-inline: 8px;
+  }
+
+  .stage-tabs-bar .tab {
+    padding-inline: 7px;
+  }
+
+  .stage-tabs-bar .quiet-btn {
+    padding-inline: 6px;
+  }
 }
 
 .stage-view {
@@ -4768,8 +4797,21 @@ select:focus-visible {
 .window.stage-fullscreen .ab-bar,
 .window.stage-fullscreen .stage-diag-drawer,
 .window.stage-fullscreen .stage-console-drawer,
+.window.stage-fullscreen .stage-inspector-drawer,
 .window.stage-fullscreen .quick-tune-strip {
   display: none !important;
+}
+
+/* Wave 3: Theatre Mode (collapses rail, chat, and quick-tune while keeping top titlebar & stage controls accessible) */
+.window.stage-theatre .rail,
+.window.stage-theatre .chat-pane,
+.window.stage-theatre .quick-tune-strip {
+  display: none !important;
+}
+
+.window.stage-theatre .stage-pane {
+  flex: 1 1 100%;
+  width: 100%;
 }
 
 .window.stage-fullscreen .workspace,
@@ -6821,4 +6863,216 @@ select:focus-visible {
   padding: 4px 12px;
   font-size: 12px;
   color: var(--pm-text-2);
+}
+
+/* Wave 3: Visual Stage Annotator */
+.stage-annotator-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 28;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.stage-annotator-toolbar {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(15, 18, 24, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+}
+
+.ann-tool-group,
+.ann-color-group,
+.ann-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ann-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.ann-swatch.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+}
+
+/* Wave 3: Scene Hierarchy Inspector Drawer */
+.stage-inspector-drawer {
+  border-top: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  min-height: 140px;
+}
+
+.inspector-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--pm-line);
+  font-size: 11.5px;
+}
+
+.inspector-scene-meta {
+  color: var(--pm-text-2);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inspector-head-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inspector-filter-input {
+  width: 170px;
+  height: 24px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.inspector-drawer-body {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(220px, 1.3fr);
+  min-height: 0;
+  flex: 1;
+}
+
+.inspector-node-list {
+  overflow-y: auto;
+  border-right: 1px solid var(--pm-line);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.inspector-node-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  padding-inline-start: calc(8px + var(--inspector-node-depth, 0) * 10px);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--pm-text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.inspector-node-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inspector-node-btn:hover {
+  background: var(--pm-hover);
+}
+
+.inspector-node-btn.selected {
+  background: var(--pm-accent-soft, rgba(56, 189, 248, 0.14));
+  border-color: var(--pm-accent-border, rgba(56, 189, 248, 0.4));
+}
+
+.inspector-node-kind {
+  font-size: 10px;
+  color: var(--pm-text-3);
+  text-transform: uppercase;
+}
+
+.inspector-node-detail {
+  overflow-y: auto;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: var(--pm-text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inspector-detail-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+/* Wave 3: Clip Trimmer & Trailer Composer Modal */
+.clip-studio-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.clip-preview-wrap {
+  width: 100%;
+  min-height: 220px;
+  max-height: 360px;
+  border-radius: 10px;
+  border: 1px solid var(--pm-line);
+  background: #0b0e14;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.clip-studio-video {
+  width: 100%;
+  max-height: 340px;
+  background: #000;
+}
+
+.clip-studio-empty {
+  padding: 24px;
+  text-align: center;
+  color: var(--pm-text-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.clip-controls-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.clip-range-inputs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }

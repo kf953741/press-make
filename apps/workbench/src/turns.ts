@@ -1354,13 +1354,44 @@ export function createTurnController(context: TurnControllerContext) {
     });
   }
 
+  function addComposerDataUrlAttachment(
+    dataUrl: string,
+    name = "stage-annotation.png",
+  ): { ok: true } | { ok: false; reason: string } {
+    const mediaMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(dataUrl.trim());
+    const mediaType = (mediaMatch?.[1]?.toLowerCase() ?? "image/png") as UserPromptImageAttachment["mediaType"];
+    const att: UserPromptImageAttachment = {
+      id: makeTurnToken("att"),
+      name,
+      mediaType,
+      dataUrl: dataUrl.trim(),
+    };
+    const res = appendComposerAttachment(localState.composerAttachments, att);
+    if (!res.ok) {
+      return { ok: false, reason: res.reason };
+    }
+    localState.composerAttachments = res.next;
+    renderComposerAttachments();
+    return { ok: true };
+  }
+
+  function setComposerPromptText(text: string, focus = true): void {
+    dom.composerInput.value = text;
+    if (focus) {
+      dom.composerInput.focus();
+      dom.composerInput.setSelectionRange(text.length, text.length);
+    }
+  }
+
   function resetComposerAttachments(): void {
     localState.composerAttachments = [];
     renderComposerAttachments();
   }
 
   return {
+    addComposerDataUrlAttachment,
     resetComposerAttachments,
+    setComposerPromptText,
     beginTurnTimeline,
     bindEvents,
     getTurnReadyProject,

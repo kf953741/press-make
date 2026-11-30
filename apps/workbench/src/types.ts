@@ -482,11 +482,27 @@ export interface SequencedStudioEvent {
 }
 
 export interface ProjectedStageObject {
+  parentId?: string;
   sceneId?: string;
   objectId: string;
   label: string;
   kind: string;
   screenBounds?: { x: number; y: number; w: number; h: number };
+  worldPos?: { x: number; y: number; z?: number };
+  visible?: boolean;
+  props?: Record<string, string | number | boolean | null>;
+}
+
+export interface StageFramePushPayload {
+  captureId: string;
+  projectSessionId: string;
+  seq: number;
+  timestampMs: number;
+  width: number;
+  height: number;
+  format: "jpeg" | "png";
+  mimeType: "image/jpeg" | "image/png";
+  bytes: Uint8Array;
 }
 
 export interface StageProjectionPerf {
@@ -1099,6 +1115,25 @@ export interface PressMakeDesktopBridge {
   captureStageFrame(req: {
     rect: { x: number; y: number; width: number; height: number };
   }): Promise<{ dataUrl: string | null }>;
+  startStageFrameCapture?(req: {
+    captureId: string;
+    projectId: string;
+    projectSessionId?: string;
+    rect: { x: number; y: number; width: number; height: number };
+    fps?: number;
+    format?: "jpeg" | "png";
+    jpegQuality?: number;
+  }): Promise<{ captureId: string; projectSessionId: string; fps: number; format: "jpeg" | "png" }>;
+  stopStageFrameCapture?(req: { captureId: string }): Promise<{ stopped: boolean }>;
+  ackStageFrameCapture?(req: {
+    captureId: string;
+    seq: number;
+  }): Promise<{ acked: boolean }>;
+  updateStageFrameCaptureRect?(req: {
+    captureId: string;
+    rect: { x: number; y: number; width: number; height: number } | null;
+  }): Promise<{ updated: boolean }>;
+  onStageFrame?(callback: (frame: StageFramePushPayload) => void): () => void;
   listConfiguredProviders(): Promise<string[]>;
   setProviderSecret(req: {
     providerId: string;

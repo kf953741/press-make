@@ -497,6 +497,8 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await retry.waitFor();
     expect(await failure.getByText(DIAGNOSIS, { exact: true }).isVisible()).toBe(true);
 
+    // Publish compositor hit-test regions after the iframe remount and toolbar relayout.
+    await page.screenshot();
     await stage.getByRole("button", { name: "Play", exact: true }).click();
     await stage.getByRole("button", { name: "Move", exact: true }).click();
     const more = page.locator("#btn-stage-more");

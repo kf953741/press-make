@@ -4,8 +4,12 @@ import type { GateRushSim, MathGate, SimEvent, SimInput } from "./sim.js";
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number };
+  visible?: boolean;
+  props?: Record<string, number | boolean | string>;
   label: string;
-  kind: "player" | "goal" | "hazard" | "collectible" | "prop";
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
   screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
@@ -207,12 +211,22 @@ export class GateRushScene extends Phaser.Scene {
     };
     const pPt = this.worldToScreen(s.player.x, s.player.y);
     const squadBounds = toBounds(pPt.sx - 43, pPt.sy - 34, 86, 68);
+    const parentId = "scene-root";
+    const sceneRoot: ProjectedObject = {
+      sceneId: s.sceneId, objectId: parentId, kind: "scene", label: "Gate Rush",
+      worldPos: { x: 0, y: 0 }, visible: true, props: { cameraZoom: cam.zoom },
+    };
     const out: ProjectedObject[] = [
+      sceneRoot,
       {
         sceneId: s.sceneId,
         objectId: "hero-squad",
         label: "蓝色像素军团",
         kind: "player",
+        parentId,
+        worldPos: { x: s.player.x, y: s.player.y },
+        visible: s.squad > 0 && Boolean(squadBounds),
+        props: { squad: s.squad, boostCharge: s.boostCharge },
         ...(s.squad > 0 && squadBounds ? { screenBounds: squadBounds } : {}),
       },
     ];
@@ -220,21 +234,33 @@ export class GateRushScene extends Phaser.Scene {
       if (gate.triggered) continue;
       const { x, y, w, h } = this.gateRect(gate);
       const screenBounds = toBounds(x, y, w, h);
-      if (screenBounds) out.push({
+      if (out.length >= 128) break;
+      out.push({
         sceneId: s.sceneId,
         objectId: gate.id,
         label: `算术门 ${gate.op}${gate.val}`,
         kind: gate.op === "-" ? "hazard" : "prop",
-        screenBounds,
+        parentId,
+        worldPos: { x: gate.side === "left" ? -74 : 74, y: gate.y },
+        visible: Boolean(screenBounds),
+        props: { side: gate.side, operation: gate.op, value: gate.val },
+        ...(screenBounds ? { screenBounds } : {}),
       });
     }
     for (const bar of s.barricades) {
+      if (out.length >= 128) break;
       if (bar.defeated) continue;
       const pt = this.worldToScreen(bar.x, bar.y);
       const w = (bar.isBoss ? 250 : 108) * this.laneScale();
       const h = bar.isBoss ? 52 : 34;
       const b = toBounds(pt.sx - w / 2, pt.sy - h / 2, w, h);
-      if (b) out.push({ sceneId: s.sceneId, objectId: bar.id, label: bar.isBoss ? "终点 Boss 要塞" : "敌方路障", kind: bar.isBoss ? "goal" : "hazard", screenBounds: b });
+      out.push({
+        sceneId: s.sceneId, objectId: bar.id, parentId,
+        label: bar.isBoss ? "终点 Boss 要塞" : "敌方路障", kind: bar.isBoss ? "goal" : "hazard",
+        worldPos: { x: bar.x, y: bar.y }, visible: Boolean(b),
+        props: { hp: bar.hp, maxHp: bar.maxHp, boss: bar.isBoss },
+        ...(b ? { screenBounds: b } : {}),
+      });
     }
     return out;
   }

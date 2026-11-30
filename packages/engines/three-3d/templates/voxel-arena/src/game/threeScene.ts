@@ -4,9 +4,13 @@ import { ARENA_HALF_EXTENT, type SimEvent, type SimInput, type VoxelArenaSim } f
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number; z: number };
+  visible?: boolean;
+  props?: Record<string, string | number | boolean>;
   label: string;
-  kind: "player" | "goal" | "hazard" | "collectible" | "prop";
-  screenBounds: ScreenBounds;
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
+  screenBounds?: ScreenBounds;
 }
 
 interface ScreenBounds {
@@ -15,6 +19,8 @@ interface ScreenBounds {
   w: number;
   h: number;
 }
+
+const SCENE_ROOT_ID = "scene-root";
 
 interface PickableEntry {
   objectId: string;
@@ -418,9 +424,14 @@ export class VoxelArenaThreeScene {
     };
   }
 
-  private visiblePickables(): Array<{ entry: PickableEntry; bounds: ScreenBounds; object: ProjectedObject }> {
+  private visiblePickables(entries = this.allPickables()): Array<{
+    entry: PickableEntry;
+    bounds: ScreenBounds;
+    screenBounds: ScreenBounds;
+  }> {
     const visible = [];
-    for (const entry of this.allPickables()) {
+    for (const entry of entries) {
+      if (!this.scene.visible || !entry.object3d.visible) continue;
       const points = boxCorners(new THREE.Box3().setFromObject(entry.object3d))
         .map((corner) => this.projectPoint(corner));
       if (points.some((point) => !point.visible)) continue;
@@ -436,13 +447,7 @@ export class VoxelArenaThreeScene {
       visible.push({
         entry,
         bounds: { x: left, y: top, w: right - left, h: bottom - top },
-        object: {
-          sceneId: this.sim.sceneId,
-          objectId: entry.objectId,
-          label: entry.label,
-          kind: entry.kind,
-          screenBounds: { x, y, w, h },
-        },
+        screenBounds: { x, y, w, h },
       });
     }
     return visible;
@@ -539,9 +544,26 @@ export class VoxelArenaThreeScene {
     }
   }
 
+  private describePickable(entry: PickableEntry, screenBounds?: ScreenBounds): ProjectedObject {
+    const { x, y, z } = entry.object3d.getWorldPosition(new THREE.Vector3());
+    return {
+      sceneId: this.sim.sceneId,
+      objectId: entry.objectId, label: entry.label, kind: entry.kind,
+      parentId: SCENE_ROOT_ID, worldPos: { x, y, z }, visible: Boolean(screenBounds),
+      props: { type: entry.object3d.type, children: entry.object3d.children.length },
+      ...(screenBounds ? { screenBounds } : {}),
+    };
+  }
+
   projectObjects(): ProjectedObject[] {
     this.syncTransforms();
-    return this.visiblePickables().map(({ object }) => object);
+    const entries = this.allPickables().slice(0, 127);
+    const visible = new Map(this.visiblePickables(entries).map(({ entry, screenBounds }) => [entry, screenBounds]));
+    return [{
+      sceneId: this.sim.sceneId, objectId: SCENE_ROOT_ID, label: "Voxel Arena", kind: "scene",
+      worldPos: { x: 0, y: 0, z: 0 }, visible: this.scene.visible,
+      props: { renderer: this.getRendererType() },
+    }, ...entries.map((entry) => this.describePickable(entry, visible.get(entry)))];
   }
 
   pickAtNormalized(normX: number, normY: number): ProjectedObject | null {
@@ -550,13 +572,13 @@ export class VoxelArenaThreeScene {
     const active = this.visiblePickables();
     if (!this.renderer) {
       for (let i = active.length - 1; i >= 0; i--) {
-        const { bounds: b, entry, object } = active[i]!;
+        const { bounds: b, entry, screenBounds } = active[i]!;
         const x = (normX - b.x) / b.w;
         const y = (normY - b.y) / b.h;
         const hit = entry.kind === "goal"
           ? (x - 0.5) ** 2 + (y - 0.5) ** 2 <= 0.25
           : x >= 0 && x <= 1 && y >= 0 && y <= 1;
-        if (hit) return object;
+        if (hit) return this.describePickable(entry, screenBounds);
       }
       return null;
     }
@@ -567,7 +589,7 @@ export class VoxelArenaThreeScene {
       let cur: THREE.Object3D | null = hits[0]!.object;
       while (cur) {
         const matched = active.find(({ entry }) => entry.object3d === cur);
-        if (matched) return matched.object;
+        if (matched) return this.describePickable(matched.entry, matched.screenBounds);
         cur = cur.parent;
       }
     }

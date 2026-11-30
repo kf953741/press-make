@@ -131,7 +131,7 @@ const WORKBENCH_CSP = [
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
-  "media-src data:",
+  "media-src data: blob:",
   "font-src 'self'",
   "connect-src 'none'",
   "frame-src http://127.0.0.1:*",

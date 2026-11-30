@@ -179,6 +179,7 @@ function startWorkbench(): void {
     if (tab !== "game") {
       preview.setStageMoreOpen(false);
       preview.cancelStageRecording();
+      preview.pauseWave3ForInactiveTab();
       preview.deferMountForInactiveTab();
     }
     for (const btn of dom.stageTabs.querySelectorAll<HTMLButtonElement>(".tab")) {
@@ -194,6 +195,7 @@ function startWorkbench(): void {
     for (const [k, id] of Object.entries(views)) {
       el(id).classList.toggle("active", k === tab);
     }
+    preview.syncSceneInspectorVisibility();
     if (tab === "game") preview.resumeDeferredMount();
     if (tab === "assets") {
       void assets.refreshWorkspaceMediaSection();
@@ -272,6 +274,7 @@ function startWorkbench(): void {
     dom.btnLanPreview.classList.toggle("active", Boolean(stageState.lanPreview?.active));
     dom.btnCaptureCover.disabled = !currentPreview || stageState.coverCaptureBusy || projectState.projectSwitching;
     preview.renderRecordingControl(currentPreview);
+    preview.renderWave3StageChrome(currentPreview);
     dom.btnPickMode.disabled = !currentPreview || bridgeMode !== "connected";
     dom.btnExportZip.disabled =
       !hasProject || isAnyWriteRunning() || projectState.projectSwitching || syncPending || Boolean(snap?.needsRepair);
@@ -626,40 +629,43 @@ function startWorkbench(): void {
     window.addEventListener("beforeunload", () => {
       settings.stopGodotInstallPolling();
       preview.cancelStageRecording();
+      preview.disposeWave3Tools();
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
+        const dismiss = [
+          [dom.clipStudioModal, () => preview.closeClipStudioModal()],
+          [dom.skillsStudioModal, () => skills.closeSkillsStudioModal()],
+          [dom.lanPreviewModal, () => preview.closeLanPreviewModal()],
+          [dom.newProjectModal, () => projects.closeNewProjectModal()],
+          [dom.projectsHubModal, () => projects.closeProjectsHub()],
+          [dom.assetLightboxModal, () => assets.closeAssetLightbox()],
+          [dom.aiSettingsModal, () => settings.closeAiSettingsModal()],
+          [dom.exportPopover, () => dom.exportPopover.classList.remove("open")],
+          [dom.stageMorePopover, () => {
+            preview.setStageMoreOpen(false);
+            dom.btnStageMore.focus();
+          }],
+        ] as const;
+        const openLayer = dismiss.find(([element]) => element.classList.contains("open"));
+        if (openLayer) {
+          ev.preventDefault();
+          openLayer[1]();
+          return;
+        }
+        if (preview.isAnnotatorOpen()) {
+          ev.preventDefault();
+          preview.closeStageAnnotator();
+          return;
+        }
         if (stageState.stageFullscreen) {
+          ev.preventDefault();
           preview.setStageFullscreen(false);
           return;
         }
-        if (dom.lanPreviewModal.classList.contains("open")) {
-          preview.closeLanPreviewModal();
-          return;
-        }
-        if (dom.newProjectModal.classList.contains("open")) {
-          projects.closeNewProjectModal();
-          return;
-        }
-        if (dom.projectsHubModal.classList.contains("open")) {
-          projects.closeProjectsHub();
-          return;
-        }
-        if (dom.assetLightboxModal.classList.contains("open")) {
-          assets.closeAssetLightbox();
-          return;
-        }
-        if (dom.aiSettingsModal.classList.contains("open")) {
-          settings.closeAiSettingsModal();
-          return;
-        }
-        if (dom.exportPopover.classList.contains("open")) {
-          dom.exportPopover.classList.remove("open");
-          return;
-        }
-        if (dom.stageMorePopover.classList.contains("open")) {
-          preview.setStageMoreOpen(false);
-          dom.btnStageMore.focus();
+        if (stageState.theatreMode) {
+          ev.preventDefault();
+          preview.setStageTheatreMode(false);
           return;
         }
       }
@@ -671,7 +677,12 @@ function startWorkbench(): void {
           target.isContentEditable ||
           Boolean(target.closest(".cm-editor")));
       if (isEditable) return;
-      if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && ev.key.toLowerCase() === "z") {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
+        if (preview.handleAnnotatorUndo(ev.shiftKey)) {
+          ev.preventDefault();
+          return;
+        }
+        if (ev.shiftKey) return;
         const snap = projectState.snapshot;
         const curRev = snap?.revisions.find((r) => r.revision === snap.pointers.previewRev);
         if (curRev?.parentRevision && !isAnyWriteRunning() && !stage.getAbState()?.active) {

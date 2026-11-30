@@ -217,7 +217,12 @@ window.__PRESSMAKE__ = {
         rendererType: game.renderer?.type === Phaser.WEBGL ? "webgl" : "canvas",
       },
       recentEvents: [...s.recentEvents],
-      objects: phaserScene.projectObjects(),
+      // Keep the v1 playtest hook compatible with existing runners.
+      objects: phaserScene.projectObjects()
+        .filter((object) => object.kind !== "scene")
+        .map(({ sceneId, objectId, label, kind, screenBounds }) => ({
+          sceneId, objectId, label, kind, ...(screenBounds ? { screenBounds } : {}),
+        })),
     };
   },
   reset(seed?: number) {

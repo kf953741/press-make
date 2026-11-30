@@ -4,10 +4,16 @@ import type { SkywardDriftSim, SimEvent, SimInput } from "./sim.js";
 export interface ProjectedObject {
   sceneId: string;
   objectId: string;
+  parentId?: string;
+  worldPos?: { x: number; y: number; z: number };
+  visible?: boolean;
+  props?: Record<string, string | number | boolean>;
   label: string;
-  kind: "player" | "goal" | "hazard" | "collectible" | "prop";
-  screenBounds: { x: number; y: number; w: number; h: number };
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
+  screenBounds?: { x: number; y: number; w: number; h: number };
 }
+
+const SCENE_ROOT_ID = "scene-root";
 
 interface PickableEntry {
   objectId: string;
@@ -449,28 +455,35 @@ export class SkywardThreeScene {
 
   projectObjects(): ProjectedObject[] {
     this.syncTransforms();
-    const out: ProjectedObject[] = [];
+    const sceneId = this.sim.sceneId;
+    const out: ProjectedObject[] = [{
+      sceneId, objectId: SCENE_ROOT_ID, label: "Skyward Drift", kind: "scene",
+      worldPos: { x: 0, y: 0, z: 0 }, visible: this.scene.visible,
+      props: { renderer: this.getRendererType() },
+    }];
     const passed = new Set(this.sim.state.passedRingIds);
-    for (const entry of this.pickables) {
-      if (passed.has(entry.objectId)) continue;
-      const proj = this.projectPoint(entry.object3d.position);
-      if (!proj.visible || proj.depth > 180) continue;
+    const world = new THREE.Vector3();
+    for (const entry of this.pickables.slice(0, 127)) {
+      entry.object3d.getWorldPosition(world);
+      const proj = this.projectPoint(world);
       const halfNorm = Math.min(0.22, Math.max(0.03, (entry.radius * 0.85) / proj.depth));
       const w = Math.max(0.01, Math.min(0.95, halfNorm * 2));
       const h = Math.max(0.01, Math.min(0.95, halfNorm * 2 * this.camera.aspect));
+      const visible = this.scene.visible && entry.object3d.visible && !passed.has(entry.objectId) &&
+        proj.visible && proj.depth <= 180 && proj.x + w / 2 > 0 && proj.x - w / 2 < 1 &&
+        proj.y + h / 2 > 0 && proj.y - h / 2 < 1;
       const x = Math.max(0, Math.min(1 - w, proj.x - w / 2));
       const y = Math.max(0, Math.min(1 - h, proj.y - h / 2));
       out.push({
-        sceneId: this.sim.sceneId,
-        objectId: entry.objectId,
-        label: entry.label,
-        kind: entry.kind,
-        screenBounds: {
+        sceneId, objectId: entry.objectId, label: entry.label, kind: entry.kind,
+        parentId: SCENE_ROOT_ID, worldPos: { x: world.x, y: world.y, z: world.z }, visible,
+        props: { type: entry.object3d.type, radius: entry.radius },
+        ...(visible ? { screenBounds: {
           x: Number(x.toFixed(4)),
           y: Number(y.toFixed(4)),
           w: Number(Math.min(w, 1 - x).toFixed(4)),
           h: Number(Math.min(h, 1 - y).toFixed(4)),
-        },
+        } } : {}),
       });
     }
     return out;
@@ -493,7 +506,7 @@ export class SkywardThreeScene {
       while (cur) {
         const matched = activeEntries.find((e) => e.object3d === cur);
         if (matched) {
-          return this.projectObjects().find((p) => p.objectId === matched.objectId) ?? null;
+          return this.projectObjects().find((p) => p.objectId === matched.objectId && p.visible) ?? null;
         }
         cur = cur.parent;
       }
