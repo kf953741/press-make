@@ -1447,19 +1447,24 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "cozy-garden",
     ]);
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
-    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post"]);
+    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift"]);
     const godotTemplates = resolveTemplatesForEngine([], "godot-4");
     expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d"]);
 
     expect(isPortraitSkeleton([], "gate-rush")).toBe(true);
     expect(isPortraitSkeleton([], "neon-survivor")).toBe(false);
     expect(isPortraitSkeleton([], "voxel-arena")).toBe(false);
+    expect(isPortraitSkeleton([], "alpine-drift")).toBe(false);
     expect(isPortraitSkeleton([], "blank")).toBe(false);
 
     expect(findCatalogTemplateBySkeleton([], "voxel-arena")?.defaultSceneId).toBe("voxel-bastion");
     expect(findCatalogTemplateBySkeleton([], "reedlight-post")).toMatchObject({
       defaultSceneId: "main",
       coverImage: "./media/tpl-reedlight-post.webp",
+    });
+    expect(findCatalogTemplateBySkeleton([], "alpine-drift")).toMatchObject({
+      defaultSceneId: "alpine-ridge",
+      coverImage: "./media/tpl-alpine-drift.webp",
     });
     expect(resolveStarterPromptRecipes([], "pixel-dash").length).toBeGreaterThanOrEqual(3);
     expect(resolveStarterPromptRecipes([], "blank").length).toBeGreaterThanOrEqual(3);

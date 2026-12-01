@@ -97,6 +97,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "skyward-drift",
       "voxel-arena",
       "reedlight-post",
+      "alpine-drift",
       "lantern-hopper",
       "puzzle-room-3d",
     ]);
@@ -107,6 +108,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     expect(inferEngineIdForSkeleton("cozy-garden")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("voxel-arena")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("reedlight-post")).toBe("three-3d");
+    expect(inferEngineIdForSkeleton("alpine-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("skyward-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
     expect(inferEngineIdForSkeleton("puzzle-room-3d")).toBe("godot-4");
@@ -118,12 +120,16 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       defaultSceneId: "main",
       coverImage: "./media/tpl-reedlight-post.webp",
     });
+    expect(findStudioTemplate("alpine-drift")).toMatchObject({
+      defaultSceneId: "alpine-ridge",
+      coverImage: "./media/tpl-alpine-drift.webp",
+    });
 
     const phaserCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "phaser-2d");
     const threeCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "three-3d");
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
     expect(phaserCatalog?.templates.length).toBe(5);
-    expect(threeCatalog?.templates.length).toBe(3);
+    expect(threeCatalog?.templates.length).toBe(4);
     expect(godotCatalog?.templates.length).toBe(2);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);
@@ -141,6 +147,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         { skeletonId: "gate-rush", expectedEngine: "phaser-2d", expectedSceneId: "gate-highway" },
         { skeletonId: "voxel-arena", expectedEngine: "three-3d", expectedSceneId: "voxel-bastion" },
         { skeletonId: "reedlight-post", expectedEngine: "three-3d", expectedSceneId: "main" },
+        { skeletonId: "alpine-drift", expectedEngine: "three-3d", expectedSceneId: "alpine-ridge" },
       ];
 
       for (const target of targets) {
@@ -180,6 +187,25 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
             expect(built.manifest.files).toContainEqual(expect.objectContaining({
               path: capybara?.adoptedPath,
               sha256Hex: capybara?.adoptedHash,
+            }));
+          }
+          if (target.skeletonId === "alpine-drift") {
+            const assets = AssetsManifestSchema.parse(JSON.parse(
+              await readFile(path.join(staging.stagingWorkspace, "src/assets.manifest.json"), "utf8"),
+            ));
+            const modelSlots = assets.slots.filter((slot) => slot.kind === "model3d");
+            expect(modelSlots.length).toBeGreaterThanOrEqual(12);
+            const rider = assets.slots.find((slot) => slot.slotId === "rider-corvus-x");
+            const board = assets.slots.find((slot) => slot.slotId === "board-corvus-x");
+            expect(rider).toMatchObject({ kind: "model3d", adoptedPath: "assets/fb/riders/corvus-x/drifter.glb" });
+            expect(board).toMatchObject({ kind: "model3d", adoptedPath: "assets/fb/riders/corvus-x/board.glb" });
+            expect(built.manifest.files).toContainEqual(expect.objectContaining({
+              path: rider?.adoptedPath,
+              sha256Hex: rider?.adoptedHash,
+            }));
+            expect(built.manifest.files).toContainEqual(expect.objectContaining({
+              path: board?.adoptedPath,
+              sha256Hex: board?.adoptedHash,
             }));
           }
           sealed = await store.sealBuiltOutput({
@@ -224,6 +250,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         }
       }
     },
-    180_000,
+    240_000,
   );
 });

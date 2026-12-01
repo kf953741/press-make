@@ -417,6 +417,16 @@ export class PlaywrightPlaytestRunner {
             { timeout: Math.min(params.profile.bootTimeoutMs, 5000) },
           )
           .catch(() => {});
+        await page
+          .waitForFunction(
+            () => {
+              const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
+              return !hook || typeof hook.isReady !== "function" || hook.isReady();
+            },
+            undefined,
+            { timeout: params.profile.bootTimeoutMs },
+          )
+          .catch(() => {});
         await page.waitForTimeout(180);
       }
 
@@ -670,6 +680,16 @@ export class PlaywrightPlaytestRunner {
               () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
               undefined,
               { timeout: Math.min(params.profile.bootTimeoutMs, 5000) },
+            )
+            .catch(() => {});
+          await page
+            .waitForFunction(
+              () => {
+                const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
+                return !hook || typeof hook.isReady !== "function" || hook.isReady();
+              },
+              undefined,
+              { timeout: params.profile.bootTimeoutMs },
             )
             .catch(() => {});
           await page.waitForTimeout(160);

@@ -13,6 +13,9 @@ import { PixelDashSim } from "./phaser-2d/templates/pixel-dash/src/game/sim.js";
 import skywardConfig from "./three-3d/templates/skyward-drift/src/config.json";
 import { initDormantPreviewBridge as initSkywardBridge } from "./three-3d/templates/skyward-drift/src/game/previewBridge.js";
 import { SkywardDriftSim } from "./three-3d/templates/skyward-drift/src/game/sim.js";
+import alpineConfig from "./three-3d/templates/alpine-drift/src/config.json";
+import { initDormantPreviewBridge as initAlpineBridge } from "./three-3d/templates/alpine-drift/src/game/previewBridge.js";
+import { AlpineDriftSim } from "./three-3d/templates/alpine-drift/src/game/sim.js";
 import voxelConfig from "./three-3d/templates/voxel-arena/src/config.json";
 import { initDormantPreviewBridge as initVoxelBridge } from "./three-3d/templates/voxel-arena/src/game/previewBridge.js";
 import { VoxelArenaSim } from "./three-3d/templates/voxel-arena/src/game/sim.js";
@@ -158,6 +161,7 @@ describe("M9 live template bridges", () => {
   testBridge("Gate Rush", gateConfig, () => new GateRushSim(gateConfig.values, 0), initGateBridge);
   testBridge("Voxel Arena", voxelConfig, () => new VoxelArenaSim(voxelConfig.values, 0), initVoxelBridge);
   testBridge("Skyward Drift", skywardConfig, () => new SkywardDriftSim(skywardConfig.values, 0), initSkywardBridge);
+  testBridge("Alpine Drift", alpineConfig, () => new AlpineDriftSim(alpineConfig.values, 0), initAlpineBridge);
 });
 
 describe("M9 simulation regressions", () => {

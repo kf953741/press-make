@@ -175,6 +175,24 @@ export const STUDIO_TEMPLATE_CATALOG: readonly StudioTemplateCatalogItem[] = [
     ],
   },
   {
+    skeletonId: "alpine-drift",
+    engineId: "three-3d",
+    name: "Alpine Drift",
+    nameZh: "极雪御行",
+    genre: "3D 雪山滑雪动作",
+    aspect: "16:9",
+    tagline: "6 位原创 3D 英雄踩上巨剑/浮板/磁带极速速降，喷气跃起穿越雪岭光环",
+    defaultSceneId: "alpine-ridge",
+    coverImage: "./media/tpl-alpine-drift.webp",
+    palette: ["#E8F4FF", "#1A2236", "#FF2244"],
+    highlights: ["6 位原创 3D 英雄实时切换", "专属创意载具与喷气背包", "角色定制粒子与粉雪滑行"],
+    starterPromptRecipes: [
+      "加入雪崩追逐与连续跳台空翻加分机制，落地连击越高喷气充能越快",
+      "新增极光夜滑天气模式，让雪面反射角色能量光晕并点亮沿途雪岭灯塔",
+      "加入计时竞速幽灵回放与第 7 位原创机甲滑手，自定义他的专属浮空坐骑与特效",
+    ],
+  },
+  {
     skeletonId: "lantern-hopper",
     engineId: "godot-4",
     name: "Lantern Hopper",
@@ -231,7 +249,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "three-3d",
     displayName: "Three.js 3D",
-    tagline: "内置 3 款 3D 可玩模板（云端滑翔 / 方块防御 / 苇灯邮航），支持 3D 点选与实时调参",
+    tagline: "内置 4 款 3D 可玩模板（云端滑翔 / 方块防御 / 苇灯邮航 / 极雪御行），支持 3D 点选与实时调参",
     defaultSkeletonId: "skyward-drift",
     defaultProjectName: "Skyward Drift",
     blankSkeletonId: "blank",
@@ -257,7 +275,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
 export function inferEngineIdForSkeleton(skeletonId?: string): "phaser-2d" | "three-3d" | "godot-4" {
   const matched = findStudioTemplate(skeletonId);
   if (matched) return matched.engineId;
-  if (skeletonId === "skyward-drift" || skeletonId === "voxel-arena") return "three-3d";
+  if (skeletonId === "skyward-drift" || skeletonId === "voxel-arena" || skeletonId === "reedlight-post" || skeletonId === "alpine-drift") return "three-3d";
   if (skeletonId === "lantern-hopper" || skeletonId === "puzzle-room-3d") return "godot-4";
   return "phaser-2d";
 }

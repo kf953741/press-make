@@ -86,10 +86,12 @@ export async function startSealedArtifactServer(
   const { signal } = options ?? {};
   signal?.throwIfAborted();
   const mode = options?.mode ?? "playtest";
-  const baseCsp =
-    artifact.manifest.engineId === "godot-4"
-      ? GODOT_WASM_CSP_NO_FRAME_ANCESTORS
-      : BASE_CSP_NO_FRAME_ANCESTORS;
+  const hasWasmAsset =
+    artifact.manifest.engineId === "godot-4" ||
+    artifact.manifest.files.some((file) => file.path.toLowerCase().endsWith(".wasm"));
+  const baseCsp = hasWasmAsset
+    ? GODOT_WASM_CSP_NO_FRAME_ANCESTORS
+    : BASE_CSP_NO_FRAME_ANCESTORS;
   const STRICT_OFFLINE_CSP = `${baseCsp}; frame-ancestors 'none'`;
   let entryDocumentCsp = STRICT_OFFLINE_CSP;
   function getPreviewGameServices() {
@@ -471,6 +473,7 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
       const headers: Record<string, string> = {
         ...profileHeaders,
         "content-type": target.contentType,
+        "accept-ranges": "bytes",
         "content-length": String(target.bytes),
         "cache-control": "no-store",
         "content-security-policy": isEntryDocument ? documentCsp : STRICT_OFFLINE_CSP,
@@ -481,6 +484,27 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
         res.writeHead(200, headers);
         res.end();
         return;
+      }
+
+      const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+      if (rangeHeader) {
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (rangeMatch && target.bytes > 0) {
+          const start = rangeMatch[1] ? Number.parseInt(rangeMatch[1], 10) : 0;
+          const end = rangeMatch[2]
+            ? Math.min(Number.parseInt(rangeMatch[2], 10), target.bytes - 1)
+            : target.bytes - 1;
+          if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < target.bytes) {
+            const slice = target.body.subarray(start, end + 1);
+            res.writeHead(206, {
+              ...headers,
+              "content-range": `bytes ${start}-${end}/${target.bytes}`,
+              "content-length": String(slice.byteLength),
+            });
+            res.end(slice);
+            return;
+          }
+        }
       }
 
       res.writeHead(200, headers);
