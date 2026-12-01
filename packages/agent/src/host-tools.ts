@@ -280,6 +280,7 @@ async function finishMediaTool(
       model: redactMediaProviderText(generated.model),
       ...("providerJobId" in generated ? {
         providerJobId: redactMediaProviderText(generated.providerJobId),
+        sha256: sha256Hex(bytes),
         report: report && {
           ...report,
           ...(report.generator ? { generator: redactMediaProviderText(report.generator) } : {}),

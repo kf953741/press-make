@@ -1669,7 +1669,17 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
     .join("\n");
 }
 
+const MODEL_ASSET_WORKFLOW = [
+  "3D asset production:",
+  "- When the requested work needs a new or redesigned player, vehicle, distinctive prop, or other important visible mesh, check the project and run pressmake_library_search with kind model3d. Reuse a fitting model when it meets the brief.",
+  "- When that search leaves a required asset missing or the creator wants an original design, call pressmake_generate_3d_model proactively if it is available. Use the configured default provider unless the creator picks another. Describe one isolated, game-ready subject, carry over the game's art direction, and save it to a stable path under assets/models/. Use image-to-3d for a suitable reference available in the workspace and text-to-3d otherwise.",
+  "- Keep generation scoped to the requested assets. Use a single job per required model and recover interrupted jobs with pressmake_resume_media_operation and their operation ID. If the provider explicitly rejects generation for maintenance, stop pursuing that asset for this turn and report the blocker. When service resumes, retry the same request with the same operation ID. Honor requests for existing assets, procedural art, or no generation.",
+  "- Use the returned SHA-256 to record the GLB in src/assets.manifest.json as a model3d slot with its actual provider and provenance. Load the local file through the game's existing scene or asset loader, fit its pivot, scale and orientation, and preserve gameplay and collision contracts.",
+  "- Verify the loaded model in a real candidate playtest, using pressmake_playtest_candidate when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.",
+].join("\n");
+
 function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
+  const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
   const blankGuidance =
     project.skeletonId === "blank"
       ? [
@@ -1687,6 +1697,7 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Preserve customInstructions, artDirection, and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
+    is3d ? MODEL_ASSET_WORKFLOW : "",
     constraintsBlock,
   ]
     .filter(Boolean)

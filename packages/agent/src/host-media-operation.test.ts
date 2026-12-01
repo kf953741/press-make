@@ -2,7 +2,8 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createRestrictedWorkspaceOps } from "@pressmake/core";
+import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { buildCodexDynamicToolSpecs, executeUnifiedHostTool, type UnifiedHostToolCallbacks } from "./host-tools.js";
 
 it("propagates stable operation IDs for all paid media tools and resumes by ID into the candidate", async () => {
@@ -47,6 +48,34 @@ it("propagates stable operation IDs for all paid media tools and resumes by ID i
     expect(resumed).toMatchObject({ ok: true, details: { operationId: supplied } });
     expect(resumeMediaOperation).toHaveBeenCalledWith("sfx", supplied, undefined);
     expect(await readFile(path.join(workspaceDir, "assets/recovered.wav"), "utf8")).toBe("audio");
+  } finally {
+    await rm(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+it("returns the verified model hash that the creator uses in the asset manifest", async () => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-model-provenance-"));
+  try {
+    const { glbBuffer: glb } = generateProceduralGlbBuffer({ preset: "crate" });
+    const outputPath = "assets/models/landmark.glb";
+    const result = await executeUnifiedHostTool(
+      {
+        workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute",
+        callbacks: {
+          generateModel3d: async () => ({
+            outcome: "completed", provider: "voxa3d", model: "textured",
+            providerJobId: "fixture-task", mediaType: "model/gltf-binary",
+            bytes: glb,
+          }),
+        },
+      },
+      "pressmake_generate_3d_model",
+      { prompt: "A new landmark", outputPath },
+    );
+    expect(result).toMatchObject({
+      ok: true, details: { outputPath, provider: "voxa3d", sha256: sha256Hex(glb) },
+    });
+    expect(await readFile(path.join(workspaceDir, outputPath))).toEqual(glb);
   } finally {
     await rm(workspaceDir, { recursive: true, force: true });
   }

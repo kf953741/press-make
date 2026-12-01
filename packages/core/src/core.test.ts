@@ -493,6 +493,31 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     await rm(tempRoot, { recursive: true, force: true });
   });
 
+  it.each(["three-3d", "godot-4", "phaser-2d"] as const)("scopes model production to 3D-capable execution prompts (%s)", async (engineId) => {
+    const meta: ProjectMeta = { ...project, engineId, projectId: "prompt-test", skeletonId: "blank" };
+    ledger.createProject(meta);
+    const engine = { ...makeFakeEngine(), id: engineId };
+    await engine.scaffold(workspaceDir, meta.skeletonId, meta.name);
+    const session = makeFakeSession();
+    const run = vi.spyOn(session, "run").mockRejectedValueOnce(new Error("End after capturing the prompt"));
+    const orch = new TurnOrchestrator({
+      project: meta, workspaceDir, ledger, store, engine, session,
+      playtest: { suiteVersion: "1.0.0", async run({ artifact }) { return makeEvidence(artifact.artifactDigestHex, true, "1.0.0"); } },
+    });
+    await orch.execute({
+      commandId: "inspect-execution-prompt", projectId: meta.projectId, expectedRevision: 0,
+      expectedCasVersion: 0, workerEpoch: 1, kind: "create", prompt: "Build a game",
+      createdAt: created, expiresAt: futureExpiry,
+    }, () => {});
+    expect(run).toHaveBeenCalledOnce();
+    const prompt = run.mock.calls[0]![0].systemPrompt;
+    if (engineId === "phaser-2d") {
+      expect(prompt).not.toContain("pressmake_generate_3d_model");
+    } else {
+      expect(prompt).toMatch(/pressmake_library_search[\s\S]*pressmake_generate_3d_model[\s\S]*assets\.manifest\.json[\s\S]*pressmake_playtest_candidate/);
+    }
+  });
+
   it("prevents fenced old worker from overwriting newer committed workspace (P0-1) & keeps lease safe when turn_started throws (P1-1)", async () => {
     const engine = makeFakeEngine();
     await engine.scaffold(workspaceDir, "sunlit-cove", "Sunlit Cove");

@@ -379,6 +379,34 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     ));
   });
 
+  it.each([
+    { transport: "HTTP", code: "service_maintenance", confirmedNotExecuted: true },
+    { transport: "MCP", code: "service_maintenance", confirmedNotExecuted: true },
+    { transport: "MCP", code: "upstream_unavailable", confirmedNotExecuted: false },
+  ])("classifies $transport 503 with $code", async ({ transport, code, confirmedNotExecuted }) => {
+    const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
+      const error = { code, message: "Generation is unavailable" };
+      if (transport === "HTTP") return Response.json({ error }, { status: 503 });
+      const body = JSON.parse(String(init?.body)) as { id: number };
+      return mcpJsonResponse(body.id, mcpToolResult({ http_status: 503, error }, true));
+    });
+
+    await expect(
+      submitVoxaMcpModel3dJob(
+        { protocol: "voxa-3d-mcp", apiKey: "vx_live_test_maintenance", fetchImpl },
+        {
+          idempotencyKey: "k-503",
+          providerAccountId: "voxa3d",
+          prompt: "lantern",
+          mode: "text-to-3d",
+          texture: true,
+          pbr: true,
+          rig: false,
+        },
+      ),
+    ).rejects.toMatchObject({ category: "server", httpStatus: 503, retryable: true, confirmedNotExecuted });
+  });
+
   it("integrates with MediaJobJournal, falls back to raw GLB when create_export fails, strips auth on CDN, and resumes after restart", async () => {
     const glbBytes = makeTinyGlb(64);
     const journal = new InMemoryMediaJobJournal();

@@ -207,6 +207,7 @@ function throwVoxaHttpStatusError(
   detail: string,
   operation: string,
   apiKey?: string,
+  errorCode?: unknown,
 ): never {
   if (status === 401 || status === 403) {
     throw new Model3dProviderError(`Voxa3D MCP ${operation} authentication failed (${status}): ${detail}`, {
@@ -237,7 +238,7 @@ function throwVoxaHttpStatusError(
   }
   throw new Model3dProviderError(`Voxa3D MCP ${operation} server error (${status}): ${detail}`, {
     category: "server",
-    confirmedNotExecuted: false,
+    confirmedNotExecuted: status === 503 && errorCode === "service_maintenance",
     retryable: status >= 500 || status === 408,
     httpStatus: status,
     ...(apiKey !== undefined ? { apiKey } : {}),
@@ -310,11 +311,12 @@ async function callVoxaMcpRpc(
   const root = asRecord(parsed);
 
   if (!response.ok) {
+    const error = root?.error ?? root;
     const detail = redactMediaProviderText(
-      extractMessageFromErrorRecord(root?.error ?? root, rawBody.trim() || `HTTP ${response.status}`),
+      extractMessageFromErrorRecord(error, rawBody.trim() || `HTTP ${response.status}`),
       secrets,
     ).slice(0, 400);
-    throwVoxaHttpStatusError(response.status, detail, operation, cfg.apiKey);
+    throwVoxaHttpStatusError(response.status, detail, operation, cfg.apiKey, asRecord(error)?.code);
   }
 
   if (!root) {
@@ -420,7 +422,7 @@ async function callVoxaMcpTool(
       });
     }
     if (httpStatus !== undefined) {
-      throwVoxaHttpStatusError(httpStatus, detail, toolName, cfg.apiKey);
+      throwVoxaHttpStatusError(httpStatus, detail, toolName, cfg.apiKey, errRec?.code);
     }
     const isInputReject =
       errType === "invalid_request_error" ||
