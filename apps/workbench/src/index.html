@@ -171,7 +171,7 @@
 
             <div class="composer" id="composer-box">
               <div class="composer-plan-banner hidden" id="composer-plan-banner" role="status">
-                <span data-i18n="composer.planBanner">📋 规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏</span>
+                <span data-i18n="composer.planBanner">规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏</span>
               </div>
               <div class="composer-selection-chip" id="composer-selection-chip">
                 <span id="composer-selection-label">已选对象</span>
@@ -416,15 +416,15 @@
                   </p>
                   <div class="blank-idea-chips" id="blank-idea-chips">
                     <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个躲避陨石、收集能量水晶的太空街机小游戏，支持键盘和触屏，有连击得分和清脆音效">
-                      <span>🚀 躲陨石接水晶 · 太空街机小游戏</span>
+                      <span>太空街机 · 躲陨石接水晶</span>
                       <span class="blank-idea-go">填入想法 →</span>
                     </button>
                     <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个俯视角像素割草生存小游戏，角色自动发射魔法弹，升级可三选一强化技能">
-                      <span>⚡ 俯视角像素割草 · 自动射击肉鸽</span>
+                      <span>像素肉鸽 · 自动射击割草</span>
                       <span class="blank-idea-go">填入想法 →</span>
                     </button>
                     <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个轻松治愈的接水果小游戏，支持手机竖屏单指拖动，接到金苹果触发狂热加倍时间">
-                      <span>🍎 治愈接水果 · 手机竖屏单指休闲</span>
+                      <span>竖屏休闲 · 单指接水果</span>
                       <span class="blank-idea-go">填入想法 →</span>
                     </button>
                   </div>
@@ -438,28 +438,33 @@
 
               <div class="welcome-overlay" id="welcome-overlay">
                 <div class="welcome-card">
-                  <div class="welcome-hero-head">
-                    <div class="welcome-hero-brand">
-                      <svg class="welcome-brand-mark" viewBox="0 0 128 128" fill="none" aria-hidden="true">
-                        <defs>
-                          <linearGradient id="pm-w-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
-                            <stop offset="0%" stop-color="#FFE047" />
-                            <stop offset="55%" stop-color="#FFD026" />
-                            <stop offset="100%" stop-color="#F0AC00" />
-                          </linearGradient>
-                        </defs>
-                        <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-w-sh)" />
-                        <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
-                        <g transform="rotate(-14 64 64)">
-                          <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
-                          <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
-                          <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
-                          <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
-                        </g>
-                      </svg>
-                      <div>
-                        <h2>先玩一分钟，亲手改一处</h2>
-                        <p>选一款游戏开玩，试着拖动舞台下方的滑条。手感满意后，保存为自己的第一个版本。</p>
+                  <div class="welcome-hero-banner">
+                    <img class="welcome-hero-art" src="./media/home-hero-cove.jpg" alt="" />
+                    <div class="welcome-hero-copy">
+                      <div class="welcome-hero-brand">
+                        <svg class="welcome-brand-mark" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+                          <defs>
+                            <linearGradient id="pm-w-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+                              <stop offset="0%" stop-color="#FFE047" />
+                              <stop offset="55%" stop-color="#FFD026" />
+                              <stop offset="100%" stop-color="#F0AC00" />
+                            </linearGradient>
+                          </defs>
+                          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-w-sh)" />
+                          <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
+                          <g transform="rotate(-14 64 64)">
+                            <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
+                            <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
+                            <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
+                            <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
+                          </g>
+                        </svg>
+                        <span class="welcome-brand-name">Press Make</span>
+                      </div>
+                      <h2>先玩一分钟，亲手改一处</h2>
+                      <p>选一款可玩模板立即开玩，拖动下方滑条实时调手感，满意后保存为你的第一个版本。</p>
+                      <div class="welcome-hero-cta">
+                        <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部可玩模板</button>
                       </div>
                     </div>
                     <button class="welcome-ai-pill" id="btn-welcome-ai-pill" type="button" title="查看或连接 AI 引擎">
@@ -470,39 +475,53 @@
 
                   <div class="welcome-quick-section">
                     <div class="welcome-section-label">
-                      <span>一键开玩 · 无需连接 AI</span>
+                      <span>可玩模板 · 无需配置 AI 即可开玩</span>
                     </div>
                     <div class="welcome-quick-grid" id="welcome-quick-templates">
-                      <button class="welcome-quick-card" type="button" style="--quick-accent:#38BDF8" data-quick-engine="phaser-2d" data-quick-skeleton="sunlit-cove" data-quick-name="Sunlit Cove">
-                        <div class="welcome-quick-card-top">
-                          <strong>阳光海湾</strong>
-                          <span class="welcome-quick-tag">2D · 航海</span>
+                      <button class="welcome-quick-card" type="button" data-quick-engine="phaser-2d" data-quick-skeleton="sunlit-cove" data-quick-name="Sunlit Cove">
+                        <div class="welcome-quick-media">
+                          <img class="welcome-quick-thumb" src="./media/tpl-sunlit-cove.png" alt="阳光海湾实机画面" />
                         </div>
-                        <span class="welcome-quick-desc">驾驶小帆船冲浪过环、收集星光，手感丝滑解压</span>
-                        <span class="welcome-quick-play-cta">立即开玩 →</span>
+                        <div class="welcome-quick-meta">
+                          <div class="welcome-quick-meta-head">
+                            <strong>阳光海湾</strong>
+                            <span class="welcome-quick-play-cta">试玩 →</span>
+                          </div>
+                          <span class="welcome-quick-tag">航道竞速 · Phaser 2D</span>
+                          <span class="welcome-quick-desc">驾驶小帆船冲浪过环、收集星光，手感丝滑解压</span>
+                        </div>
                       </button>
-                      <button class="welcome-quick-card" type="button" style="--quick-accent:#A855F7" data-quick-engine="phaser-2d" data-quick-skeleton="neon-survivor" data-quick-name="Neon Survivor">
-                        <div class="welcome-quick-card-top">
-                          <strong>霓虹幸存者</strong>
-                          <span class="welcome-quick-tag">2D · 肉鸽</span>
+                      <button class="welcome-quick-card" type="button" data-quick-engine="phaser-2d" data-quick-skeleton="neon-survivor" data-quick-name="Neon Survivor">
+                        <div class="welcome-quick-media">
+                          <img class="welcome-quick-thumb" src="./media/tpl-neon-survivor.png" alt="霓虹幸存者实机画面" />
                         </div>
-                        <span class="welcome-quick-desc">自动射击割草弹幕，清屏脉冲与多波次升级</span>
-                        <span class="welcome-quick-play-cta">立即开玩 →</span>
+                        <div class="welcome-quick-meta">
+                          <div class="welcome-quick-meta-head">
+                            <strong>霓虹幸存者</strong>
+                            <span class="welcome-quick-play-cta">试玩 →</span>
+                          </div>
+                          <span class="welcome-quick-tag">生存竞技 · Phaser 2D</span>
+                          <span class="welcome-quick-desc">自动射击割草弹幕，清屏脉冲与多波次升级</span>
+                        </div>
                       </button>
-                      <button class="welcome-quick-card" type="button" style="--quick-accent:#34D399" data-quick-engine="three-3d" data-quick-skeleton="voxel-arena" data-quick-name="Voxel Arena">
-                        <div class="welcome-quick-card-top">
-                          <strong>方块竞技场</strong>
-                          <span class="welcome-quick-tag">3D · 动作</span>
+                      <button class="welcome-quick-card" type="button" data-quick-engine="three-3d" data-quick-skeleton="voxel-arena" data-quick-name="Voxel Arena">
+                        <div class="welcome-quick-media">
+                          <img class="welcome-quick-thumb" src="./media/tpl-voxel-arena.png" alt="方块竞技场实机画面" />
                         </div>
-                        <span class="welcome-quick-desc">立体 3D 机甲双摇杆防御战，支持 3D 道具工坊</span>
-                        <span class="welcome-quick-play-cta">立即开玩 →</span>
+                        <div class="welcome-quick-meta">
+                          <div class="welcome-quick-meta-head">
+                            <strong>方块竞技场</strong>
+                            <span class="welcome-quick-play-cta">试玩 →</span>
+                          </div>
+                          <span class="welcome-quick-tag">机甲防守 · Three.js 3D</span>
+                          <span class="welcome-quick-desc">立体 3D 机甲双摇杆防御战，支持 3D 道具工坊</span>
+                        </div>
                       </button>
                     </div>
                   </div>
 
                   <div class="welcome-actions">
                     <div class="welcome-actions-primary">
-                      <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部可玩模板</button>
                       <button class="outline-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
                       <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
                       <button class="outline-btn hidden" id="btn-welcome-resume" type="button">← 返回当前项目</button>
@@ -512,9 +531,10 @@
                       <button class="text-link" id="btn-welcome-hub" type="button">全部项目</button>
                     </div>
                   </div>
+
                   <div class="welcome-recents hidden" id="welcome-recents">
                     <div class="welcome-recents-head">
-                      <span>继续上次的项目</span>
+                      <span>最近项目</span>
                       <button class="text-link" id="btn-welcome-see-all" type="button">管理全部项目 →</button>
                     </div>
                     <div class="welcome-recents-list" id="welcome-recents-list"></div>

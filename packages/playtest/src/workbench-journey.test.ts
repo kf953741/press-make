@@ -338,6 +338,10 @@ async function routeBuiltWorkbench(page: Page, activity: Activity[]): Promise<vo
     ["/", "index.html", "text/html"],
     ["/app.js", "app.js", "text/javascript"],
     ["/styles.css", "styles.css", "text/css"],
+    ["/media/home-hero-cove.jpg", "media/home-hero-cove.jpg", "image/jpeg"],
+    ["/media/tpl-sunlit-cove.png", "media/tpl-sunlit-cove.png", "image/png"],
+    ["/media/tpl-neon-survivor.png", "media/tpl-neon-survivor.png", "image/png"],
+    ["/media/tpl-voxel-arena.png", "media/tpl-voxel-arena.png", "image/png"],
   ] as const;
   const files = await Promise.all(assets.map(async ([url, file, contentType]) => [
     url, { body: await readFile(new URL(file, DIST)), contentType },

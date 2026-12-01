@@ -134,6 +134,12 @@ async function openWorkbench(opts: {
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: assets[0]! });
     if (url.pathname === "/app.js") return route.fulfill({ contentType: "application/javascript", body: assets[1]! });
     if (url.pathname === "/styles.css") return route.fulfill({ contentType: "text/css", body: assets[2]! });
+    if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
+      const contentType = url.pathname.endsWith(".jpg") ? "image/jpeg" : "image/png";
+      return readFile(new URL(url.pathname.slice(1), DIST))
+        .then((body) => route.fulfill({ contentType, body }))
+        .catch(() => route.abort());
+    }
     return route.abort();
   });
   await page.addInitScript(({ opts, gameOrigin, session, png }) => {

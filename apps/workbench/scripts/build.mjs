@@ -1,5 +1,5 @@
-import { watch as watchDirectory } from "node:fs";
-import { copyFile, mkdir, rm } from "node:fs/promises";
+import { existsSync, watch as watchDirectory } from "node:fs";
+import { copyFile, cp, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -32,6 +32,10 @@ async function copyStaticFiles(outDir, files = staticFiles) {
   await Promise.all(files.map((file) =>
     copyFile(path.join(srcDir, file), path.join(outDir, file)),
   ));
+  const mediaSrc = path.join(srcDir, "media");
+  if (existsSync(mediaSrc)) {
+    await cp(mediaSrc, path.join(outDir, "media"), { recursive: true, force: true });
+  }
 }
 
 async function prepareOutput(outDir, sourcemap) {
