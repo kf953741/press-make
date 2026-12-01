@@ -18,9 +18,9 @@
   <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
-![Maquette of a game stage surrounded by a slider panel, a model turntable, a sound console, and a clapperboard.](./docs/images/showcase.jpg)
+![Your game plays now — a moonlit floating island and a caped game hero leaping toward a glowing star.](./docs/images/showcase-en.jpg)
 
-*Feel sliders & stage editing · 2D & 3D asset workshop · Sound & voice · Record, publish & export*
+*Direct on the stage · Automated playtesting · 2D, 3D & audio workshop · Publish & export*
 
 ## Why Press Make
 
