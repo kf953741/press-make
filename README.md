@@ -1,24 +1,42 @@
+![Press Make — Local-First Desktop AI Game Studio](./docs/images/banner-en.jpg)
+
 # Press Make
 
-The jump is too long. Pause the game, circle the ledge, and ask AI to move it closer so you can try again. Press Make is a local-first desktop studio for making and playing your own games.
+**Press Make** is a local-first desktop AI game studio for building, playtesting, and shipping **Phaser 2D**, **Three.js 3D**, and **Godot 4** games in one window — using your choice of AI tools.
 
-[Quick start](#quick-start) · [简体中文](./README.zh-CN.md)
+[Why Press Make](#why-press-make) · [How it works](#how-it-works) · [What's inside](#whats-inside-the-studio) · [Quick start](#quick-start) · [简体中文](./README.zh-CN.md)
+
+## Why Press Make
+
+- **Edit on the stage.** Pause any frame to circle what needs changing, pick objects from the live scene tree, or tune movement with live feel sliders.
+- **Keep the last playable build.** AI edits build and run automated desktop and simulated phone checks in a separate copy first, so failed updates never overwrite your game.
+- **Keep projects local and bring your own AI.** Projects stay on your computer, work across Phaser 2D, Three.js 3D, and Godot 4, and connect to Codex CLI, Claude Code, API keys, or local models.
+
+![Maquette of a game stage surrounded by a slider panel, a model turntable, a sound console, and a clapperboard.](./docs/images/showcase.jpg)
+
+*Feel sliders & stage editing · 2D & 3D asset workshop · Sound & voice · Record, publish & export*
+
+## How it works
+
+### Edit directly on the stage
+
+The jump is too long? Pause the game, circle the ledge, and ask AI to move it closer — then try the jump again.
 
 ![A runner misses a circled ledge, then lands after the ledge moves closer.](./docs/images/edit-a-jump.png)
 
-*Workflow illustration of a stage edit and replay.*
+*Workflow illustration of pausing the stage, circling a ledge, and replaying the edit.*
 
-## Keep a playable version
+### Keep a playable version
 
 Press Make builds an AI edit in a separate copy and runs automated playtests in a desktop browser viewport and a simulated phone viewport with touch input. If a check fails, the last playable build stays on the stage while you fix the copy. Switch between two saved versions on the same stage from the same seed, or restore any saved version from history.
 
 ![The v1 rail stays live above a separate test track. The failed attempt loops back below, and the passing attempt joins the main rail at v2.](./docs/images/keep-a-build.png)
 
-*Workflow illustration. Retry on the copy. A passing edit becomes v2.*
+*Workflow illustration. Retry on the copy; only a passing edit becomes v2.*
 
 ## What's inside the studio
 
-- **Direct on the stage.** Pause and draw around what you want to change. Pick objects in the live scene tree or on the stage and tune movement or jump feel with live sliders. Use Plan Mode to review larger edits before they start, or scan a QR code to play on a phone on the same network.
+- **Plan Mode and phone testing.** Use Plan Mode to review larger edits before they start, or scan a QR code to playtest on a phone on the same network.
 - **Three engines.** Work in Phaser 2D, Three.js 3D, or Godot 4. Sync Godot projects with your local Godot editor (standard Godot 4.3+). Remix one of nine starter projects or start from a blank project.
 - **Built-in asset workshop.** Cut out images, repair pixel art, and preview sprite animations. Generate `.glb` models with Tripo or Meshy, convert files with local Blender, and inspect models on a WebGL turntable. Make sound effects with the offline synth, use ElevenLabs for audio, or use Gemini TTS for voice. Keep a style bible for each game and reuse assets across projects.
 - **Your own AI, your own machine.** Projects and version history live on your machine. Use your Codex CLI or Claude Code login, bring a key for OpenAI, Anthropic, Gemini, DeepSeek, or OpenRouter, or connect a compatible local server like Ollama or LM Studio. A remote provider receives the prompts, project context, or media sent with its request. External agents can work through the built-in local MCP server with 16 tools.
