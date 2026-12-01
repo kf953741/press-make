@@ -144,6 +144,21 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     defaultSpeechVoice: "JBFqnCBsd6RMkjVDRZzb",
   },
   {
+    id: "voxa3d",
+    displayName: "Voxa 3D (MCP)",
+    description: "通过 Voxa3D MCP 生成 PBR 3D 模型 (.glb)，支持文生 3D / 图生 3D 与免费游戏面数优化导出",
+    kind: "byok-cloud",
+    builtIn: true,
+    requiresSecret: true,
+    capabilities: ["model3d"],
+    baseUrl: "https://voxa3d.ai/mcp",
+    model3dProtocol: "voxa-3d-mcp",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    model3dModels: ["textured", "mesh", "lowpoly_textured", "lowpoly"],
+  },
+  {
     id: "tripo",
     displayName: "Tripo 3D",
     description: "文生 3D / 图生 3D GLB 模型生成（Tripo V3）",
@@ -306,6 +321,10 @@ function formatBuiltinModelDisplayName(modelId: string): string {
   if (modelId === "codex-image") return "Codex 原生生图";
   if (modelId === "procedural-sfx") return "内置程序化音效";
   if (modelId === "procedural-bgm") return "内置程序化 BGM";
+  if (modelId === "textured") return "PBR 材质 (textured)";
+  if (modelId === "mesh") return "白模网格 (mesh)";
+  if (modelId === "lowpoly_textured") return "低面材质 (lowpoly_textured)";
+  if (modelId === "lowpoly") return "低面白模 (lowpoly)";
   return modelId;
 }
 
@@ -595,9 +614,11 @@ export function resolveMediaCapabilitiesStatus(params: {
     const rawModel3dModels = uniqueModels(custom.model3dModels);
     const model3dModels =
       custom.capabilities.includes("model3d") && rawModel3dModels.length === 0
-        ? model3dProtocol === "meshy-3d"
-          ? ["meshy-6"]
-          : ["v3.0-20250812"]
+        ? model3dProtocol === "voxa-3d-mcp"
+          ? ["textured"]
+          : model3dProtocol === "meshy-3d"
+            ? ["meshy-6"]
+            : ["v3.0-20250812"]
         : rawModel3dModels;
     const defaultSpeechVoice =
       custom.defaultSpeechVoice?.trim() ||

@@ -3,6 +3,7 @@ export * from "./provider-registry.js";
 export * from "./media-adapters.js";
 export * from "./elevenlabs-audio.js";
 export * from "./tripo-meshy.js";
+export * from "./voxa-mcp.js";
 export * from "./redact.js";
 export * from "./tools.js";
 export * from "./media-tools.js";

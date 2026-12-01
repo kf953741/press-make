@@ -764,7 +764,7 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
       type: "function",
       name: "pressmake_generate_3d_model",
       description:
-        "Generate a PBR glTF 2.0 binary (.glb) 3D model via the configured 3D provider (Tripo 3D v3 or Meshy) with durable job tracking, then inspect and save into the candidate workspace.",
+        "Generate a PBR glTF 2.0 binary (.glb) 3D model via the configured 3D provider (Voxa 3D MCP, Tripo 3D v3, or Meshy) with durable job tracking, then inspect and save into the candidate workspace.",
       inputSchema: {
         type: "object",
         properties: {

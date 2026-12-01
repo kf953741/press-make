@@ -323,6 +323,7 @@ export const MusicAdapterProtocolSchema = z.enum([
 export type MusicAdapterProtocol = z.infer<typeof MusicAdapterProtocolSchema>;
 
 export const Model3dAdapterProtocolSchema = z.enum([
+  "voxa-3d-mcp",
   "tripo-3d",
   "meshy-3d",
 ]);

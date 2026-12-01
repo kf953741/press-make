@@ -112,6 +112,7 @@ export const BUILTIN_PROVIDER_IDS: readonly string[] = [
   "deepseek",
   "openrouter",
   "elevenlabs",
+  "voxa3d",
   "tripo",
   "meshy",
   "custom-openai",
@@ -606,6 +607,20 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     defaultSpeechVoice: "JBFqnCBsd6RMkjVDRZzb",
   },
   {
+    id: "voxa3d",
+    displayName: "Voxa 3D (MCP)",
+    description: "通过 Voxa3D MCP 生成 PBR 3D 模型 (.glb)，支持文生 3D / 图生 3D 与免费面数优化导出",
+    kind: "byok-cloud",
+    requiresSecret: true,
+    capabilities: ["model3d"],
+    baseUrl: "https://voxa3d.ai/mcp",
+    model3dProtocol: "voxa-3d-mcp",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    model3dModels: ["textured", "mesh", "lowpoly_textured", "lowpoly"],
+  },
+  {
     id: "tripo",
     displayName: "Tripo 3D",
     description: "文本/图片生成游戏就绪 PBR glTF (.glb) 3D 资产",
@@ -691,8 +706,9 @@ export function buildFallbackMediaCapabilities(
     let statusHint: string | undefined;
 
     if (def.kind === "byok-cloud") {
-      connected = hasSecret;
-      statusHint = hasSecret ? "已存 Key" : "未配置 Key";
+      const loopbackOverride = Boolean(override?.baseUrl?.trim() && isLoopbackBaseUrl(override.baseUrl.trim()));
+      connected = hasSecret || loopbackOverride;
+      statusHint = hasSecret ? "已存 Key" : loopbackOverride ? "本机免 Key 已连接" : "未配置 Key";
     } else if (def.id === "codex-cli") {
       const cliReady = Boolean(codexStatus?.found && codexStatus.compatible && codexStatus.signedIn);
       enabled = Boolean(settings.codex.enabled);

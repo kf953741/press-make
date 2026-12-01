@@ -23,6 +23,7 @@ async function fixture() {
   const secretStore = new InMemorySecretStore();
   await secretStore.setSecret("elevenlabs", "test-elevenlabs-api-key");
   await secretStore.setSecret("tripo", "test-tripo-api-key");
+  await secretStore.setSecret("voxa3d", "vx_live_test_runtime_secret_9876");
   const openRuntime = (fetchImpl: typeof fetch, store = secretStore) => {
     const runtime = new DesktopAiRuntime(store, { settingsFilePath, fetchImpl });
     runtimes.push(runtime);
@@ -144,5 +145,109 @@ it("caches and verifies a completed GLB larger than the former Workbench preview
   expect(res.kind).toBe("model3d");
   if (res.kind === "model3d" && res.result.outcome === "completed") expect(sha256Hex(res.result.bytes)).toBe(hash);
   else expect.fail("Expected verified GLB bytes after restart");
+  expect(noNetwork).not.toHaveBeenCalled();
+});
+
+it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + caches game-ready GLB with restart resume", async () => {
+  const { openRuntime, job } = await fixture();
+  const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const hash = sha256Hex(glb);
+  const operationId = "voxa-mcp-crate";
+  const seenTools: string[] = [];
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url === "https://voxa3d.ai/mcp") {
+      expect(headers.get("authorization")).toBe("Bearer vx_live_test_runtime_secret_9876");
+      expect(headers.get("accept")).toContain("application/json");
+      const rpc = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "get_balance" }] },
+        });
+      }
+      const name = rpc.params?.name ?? "";
+      seenTools.push(name);
+      const wrap = (payload: unknown) =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload },
+        });
+      if (name === "get_balance") return wrap({ balance_exact: "180" });
+      if (name === "text_to_3d") {
+        expect(job("model3d", operationId)).toMatchObject({ status: "claimed", idempotencyKey: operationId });
+        expect(rpc.params?.arguments?.idempotency_key).toBe(operationId);
+        return wrap({ id: "voxa_rt_task_01", status: "PENDING" });
+      }
+      if (name === "get_task") {
+        return wrap({
+          id: "voxa_rt_task_01",
+          mode: "textured",
+          status: "SUCCEEDED",
+          progress: 100,
+          model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb?signature=private" },
+        });
+      }
+      if (name === "create_export") {
+        expect(rpc.params?.arguments).toMatchObject({
+          task_id: "voxa_rt_task_01",
+          format: "glb",
+          target_polycount: 10000,
+          texture_size: 1024,
+        });
+        return wrap({ id: "exp_rt_01", status: "ready", model_url: "https://cdn.voxa3d.ai/opt.glb?signature=private" });
+      }
+      throw new Error(`Unexpected Voxa tool: ${name}`);
+    }
+    if (url.startsWith("https://cdn.voxa3d.ai/opt.glb")) {
+      expect(headers.get("authorization")).toBeNull();
+      return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  const probe = await runtime.testByok({ providerId: "voxa3d" });
+  expect(probe.ok).toBe(true);
+  expect(probe.replyPreview).toContain("3 个工具");
+  expect(probe.replyPreview).toContain("180 积分");
+
+  const generated = await runtime.generateModel3d(
+    {
+      projectId,
+      idempotencyKey: operationId,
+      providerId: "voxa3d",
+      modelId: "textured",
+      prompt: "Stylized wooden crate",
+      targetPolycount: 10000,
+    },
+    signal,
+  );
+  expect(generated.outcome).toBe("completed");
+  if (generated.outcome === "completed") {
+    expect(sha256Hex(generated.bytes)).toBe(hash);
+  }
+  expect(seenTools).toEqual(["get_balance", "text_to_3d", "get_task", "create_export"]);
+  expect(JSON.stringify(job("model3d", operationId))).not.toContain("signature=");
+  expect(JSON.stringify(job("model3d", operationId))).not.toContain("vx_live_test_runtime_secret_9876");
+
+  await runtime.disposeAll();
+  const noNetwork = vi.fn<typeof fetch>();
+  const reopened = openRuntime(noNetwork, new InMemorySecretStore());
+  const resumed = await reopened.resumeMediaOperation(projectId, "model3d", operationId, signal);
+  expect(resumed.kind).toBe("model3d");
+  if (resumed.kind === "model3d" && resumed.result.outcome === "completed") {
+    expect(sha256Hex(resumed.result.bytes)).toBe(hash);
+  } else {
+    expect.fail("Expected cached Voxa3D GLB after restart");
+  }
   expect(noNetwork).not.toHaveBeenCalled();
 });

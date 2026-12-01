@@ -280,6 +280,7 @@ export function bindWorkbenchDom() {
     aiAudioPreviewMeta: el<HTMLDivElement>("ai-audio-preview-meta"),
     aiAudioPreviewAudio: el<HTMLAudioElement>("ai-audio-preview-audio"),
     ai3dCapBadge: el<HTMLButtonElement>("ai-3d-cap-badge"),
+    ai3dModelSelect: el<HTMLSelectElement>("ai-3d-model-select"),
     ai3dPolySelect: el<HTMLSelectElement>("ai-3d-poly-select"),
     ai3dPbrCheck: el<HTMLInputElement>("ai-3d-pbr-check"),
     ai3dPromptInput: el<HTMLInputElement>("ai-3d-prompt-input"),

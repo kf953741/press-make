@@ -1028,17 +1028,23 @@
                 </div>
               </div>
 
-              <!-- Wave 2: AI 3D Generation (Tripo / Meshy) & Blender .blend -> .glb -->
+              <!-- Wave 2: AI 3D Generation (Voxa 3D MCP / Tripo / Meshy) & Blender .blend -> .glb -->
               <div class="prop3d-studio-section" id="assets-ai-3d-section">
                 <div class="panel-head">
                   <div class="panel-head-title-row">
-                    <h4>AI 3D 建模（Tripo / Meshy）与 Blender 转换</h4>
+                    <h4>AI 3D 建模（Voxa 3D MCP / Tripo / Meshy）与 Blender 转换</h4>
                     <button class="cap-status-badge" id="ai-3d-cap-badge" type="button">配置 3D 服务</button>
                   </div>
                   <span>文本生成 PBR glTF (.glb) 资产（内置防重复扣费任务日志），或调用本机 Blender 4.0+ 转换 .blend 文件</span>
                 </div>
                 <div class="tts-controls-card">
                   <div class="tts-grid">
+                    <label class="field-label">
+                      <span>3D 服务与模式</span>
+                      <select id="ai-3d-model-select" class="text-field">
+                        <option value="">默认（未配置 3D 服务）</option>
+                      </select>
+                    </label>
                     <label class="field-label">
                       <span>面数预算预设</span>
                       <select id="ai-3d-poly-select" class="text-field">
@@ -1047,14 +1053,14 @@
                         <option value="18000">精细模型（~18,000 面）</option>
                       </select>
                     </label>
-                    <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> 启用 PBR 材质贴图</label>
                   </div>
+                  <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> 启用 PBR 材质贴图</label>
                   <label class="field-label">
                     <span>3D 资产描述</span>
                     <input id="ai-3d-prompt-input" class="text-field" type="text" placeholder="例如：卡通低多边形灯塔，红白条纹，温暖发光灯罩" />
                   </label>
                   <div class="tts-actions-row">
-                    <span class="agent-muted" id="ai-3d-status-hint">支持 Tripo V3 与 Meshy BYOK；生成后可直接在 WebGL PBR 预览台检查</span>
+                    <span class="agent-muted" id="ai-3d-status-hint">支持 Voxa 3D MCP、Tripo V3 与 Meshy；生成后可直接在 WebGL PBR 预览台检查</span>
                     <div class="tts-btn-group">
                       <button class="outline-btn" id="btn-blender-probe" type="button">检测 Blender</button>
                       <button class="primary-btn" id="btn-ai-3d-generate" type="button">生成新 3D (.glb)</button>

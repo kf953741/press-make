@@ -621,7 +621,10 @@ export function createProvidersPanel(
       const baseUrlLabel = document.createElement("label");
       baseUrlLabel.className = "field-label";
       const baseUrlSpan = document.createElement("span");
-      baseUrlSpan.textContent = "自定义 Base URL（可选，用于代理或镜像覆盖，留空使用官方地址）";
+      baseUrlSpan.textContent =
+        provider.model3dProtocol === "voxa-3d-mcp"
+          ? "MCP 端点地址（留空使用 https://voxa3d.ai/mcp，支持本机 http://127.0.0.1:.../mcp）"
+          : "自定义 Base URL（可选，用于代理或镜像覆盖，留空使用官方地址）";
       const baseUrlInput = document.createElement("input");
       baseUrlInput.className = "text-field";
       baseUrlInput.type = "text";
@@ -677,6 +680,25 @@ export function createProvidersPanel(
         drawer.appendChild(grid);
       }
 
+      let model3dModelsInput: HTMLInputElement | null = null;
+      if (provider.capabilities.includes("model3d")) {
+        const lbl = document.createElement("label");
+        lbl.className = "field-label";
+        const sp = document.createElement("span");
+        sp.textContent =
+          provider.model3dProtocol === "voxa-3d-mcp"
+            ? "3D 生成模式列表（逗号分隔，例如 textured, mesh, lowpoly_textured, lowpoly）"
+            : "3D 模型列表（逗号分隔，留空使用内置列表）";
+        model3dModelsInput = document.createElement("input");
+        model3dModelsInput.className = "text-field";
+        model3dModelsInput.type = "text";
+        model3dModelsInput.value = (override?.model3dModels ?? provider.model3dModels).join(", ");
+        model3dModelsInput.placeholder =
+          provider.model3dProtocol === "voxa-3d-mcp" ? "textured, mesh, lowpoly_textured, lowpoly" : "v3.0-20250812";
+        lbl.append(sp, model3dModelsInput);
+        drawer.appendChild(lbl);
+      }
+
       const testStatus = document.createElement("span");
       testStatus.className = "agent-muted";
       testStatus.textContent = localState.providerTestStatusById.get(provider.id) ?? "";
@@ -702,12 +724,12 @@ export function createProvidersPanel(
           const testRes = await desktop.testByokConnection({
             ...(preset ? { presetId: preset.id } : {}),
             providerId: provider.id,
-            modelId: preset?.defaultModelId ?? provider.llmModels[0] ?? "gpt-4.1",
+            modelId: preset?.defaultModelId ?? provider.llmModels[0] ?? provider.model3dModels[0] ?? "gpt-4.1",
             ...(baseUrlInput.value.trim() ? { baseUrl: baseUrlInput.value.trim() } : {}),
             ...(provider.llmProtocol ? { apiProtocol: provider.llmProtocol } : {}),
           });
           const msg = testRes.ok
-            ? `连接成功（${testRes.latencyMs}ms）`
+            ? `连接成功（${testRes.latencyMs}ms）${testRes.replyPreview ? ` · ${testRes.replyPreview}` : ""}`
             : `连接失败：${testRes.errorMessage ?? "请检查 API Key 或网络"}`;
           localState.providerTestStatusById.set(provider.id, msg);
           testStatus.textContent = msg;
@@ -741,6 +763,7 @@ export function createProvidersPanel(
           }
           const imgList = imgModelsInput ? parseModelIdList(imgModelsInput.value) : undefined;
           const speechList = speechModelsInput ? parseModelIdList(speechModelsInput.value) : undefined;
+          const model3dList = model3dModelsInput ? parseModelIdList(model3dModelsInput.value) : undefined;
           const voiceVal = speechVoiceInput?.value.trim() || undefined;
           const prevProviders: Record<string, BuiltinProviderOverride> = {
             ...(settingsState.aiSettings.providers ?? {}),
@@ -751,6 +774,7 @@ export function createProvidersPanel(
             ...(customBase ? { baseUrl: customBase.replace(/\/+$/, "") } : { baseUrl: undefined }),
             ...(imgList && imgList.length > 0 ? { imageModels: imgList } : { imageModels: undefined }),
             ...(speechList && speechList.length > 0 ? { speechModels: speechList } : { speechModels: undefined }),
+            ...(model3dList && model3dList.length > 0 ? { model3dModels: model3dList } : { model3dModels: undefined }),
             ...(voiceVal ? { defaultSpeechVoice: voiceVal } : { defaultSpeechVoice: undefined }),
           };
           settingsState.aiSettings = await desktop.saveAiSettings({

@@ -94,6 +94,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     glbAnimPlaying: true,
     aiAudioBusy: false,
     ai3dBusy: false,
+    ai3dModelOverride: "",
     requestSeq: {
       audio: 0, model3d: 0, blender: 0, librarySearch: 0, libraryUse: 0, libraryImport: 0,
     },
@@ -488,6 +489,41 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       : speechReady && activeSpeechModel
         ? `当前模型：${activeSpeechModel.providerName} · ${activeSpeechModel.displayName}（支持 WAV / MP3 试听与导入）`
         : "先连接一个支持配音的服务商，即可生成游戏旁白与角色台词";
+
+    // AI 3D capability status & provider/mode selector
+    const model3dModels = caps.availableModels.model3d;
+    if (localState.ai3dModelOverride) {
+      const ref = decodeMediaModelRef(localState.ai3dModelOverride);
+      if (!ref || !model3dModels.some((m) => m.providerId === ref.providerId && m.modelId === ref.modelId)) {
+        localState.ai3dModelOverride = "";
+      }
+    }
+    const resolved3d = caps.resolvedDefaults.model3d ?? model3dModels[0] ?? null;
+    const default3dOpt = document.createElement("option");
+    default3dOpt.value = "";
+    default3dOpt.textContent = resolved3d
+      ? `默认（${resolved3d.providerName} · ${resolved3d.displayName}）`
+      : "默认（未配置 3D 服务）";
+    const model3dOpts: HTMLOptionElement[] = [default3dOpt];
+    for (const m of model3dModels) {
+      const opt = document.createElement("option");
+      opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
+      opt.textContent = `${m.providerName} · ${m.displayName}`;
+      model3dOpts.push(opt);
+    }
+    dom.ai3dModelSelect.replaceChildren(...model3dOpts);
+    dom.ai3dModelSelect.value = localState.ai3dModelOverride;
+    dom.ai3dModelSelect.disabled = model3dModels.length === 0 || localState.ai3dBusy;
+
+    if (caps.model3dAvailable && resolved3d) {
+      dom.ai3dCapBadge.textContent = `默认 3D · ${resolved3d.providerName} / ${resolved3d.displayName}`;
+      dom.ai3dCapBadge.classList.add("saved");
+      dom.ai3dCapBadge.classList.remove("warn");
+    } else {
+      dom.ai3dCapBadge.textContent = "配置 3D 服务";
+      dom.ai3dCapBadge.classList.remove("saved");
+      dom.ai3dCapBadge.classList.add("warn");
+    }
   }
 
   async function handleGenerateTts(adoptIntoProject: boolean): Promise<void> {
@@ -2311,6 +2347,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.ai3dCapBadge.addEventListener("click", () => {
       void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "model3d" });
     });
+    dom.ai3dModelSelect.addEventListener("change", () => {
+      localState.ai3dModelOverride = dom.ai3dModelSelect.value;
+    });
     dom.aiAudioKindSelect.addEventListener("change", syncAiAudioKind);
     dom.btnAiAudioGenerate.addEventListener("click", () => void handleAiAudio(false));
     dom.btnAiAudioResume.addEventListener("click", () => void handleAiAudio(true));
@@ -2568,6 +2607,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
   function setAi3dBusy(busy: boolean): void {
     localState.ai3dBusy = busy;
+    dom.ai3dModelSelect.disabled = busy || dom.ai3dModelSelect.options.length <= 1;
     dom.ai3dOperationId.disabled = busy;
     dom.btnAi3dGenerate.disabled = busy;
     dom.btnAi3dResume.disabled = busy;
@@ -2603,10 +2643,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     try {
       const session = { projectId, projectSessionId };
       const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId }) : undefined;
+      const selected3dRef = localState.ai3dModelOverride
+        ? decodeMediaModelRef(localState.ai3dModelOverride)
+        : null;
       const res = recovered
         ? (recovered.kind === "model3d" ? recovered.result : null)
         : await generate!({
             ...session, idempotencyKey: operationId, prompt,
+            ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
             targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
             texture: true, pbr: dom.ai3dPbrCheck.checked,
           });

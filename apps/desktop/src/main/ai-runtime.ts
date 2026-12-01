@@ -10,7 +10,10 @@ import {
   codexProjectPoolKey,
   PiCodingSession,
   StreamingSecretRedactor,
+  DEFAULT_VOXA_MCP_URL,
+  DEFAULT_VOXA_MODEL,
   ElevenLabsPreExecutionError,
+  testVoxaMcpConnection,
   discoverByokModels,
   estimateAudioBudgetSummary,
   generateImageViaProtocol,
@@ -908,6 +911,54 @@ export class DesktopAiRuntime {
     apiProtocol?: ByokApiProtocol;
   }): Promise<ByokConnectionTestResult> {
     const settings = await this.getSettings();
+    const requestedId = overrides?.providerId?.trim() || "";
+    const requestedCustom = this.findCustomProvider(settings, requestedId);
+    const isVoxaMcp =
+      requestedId === "voxa3d" || requestedCustom?.model3dProtocol === "voxa-3d-mcp";
+    if (isVoxaMcp) {
+      const providerId = requestedId || "voxa3d";
+      const modelId =
+        overrides?.modelId?.trim() ||
+        requestedCustom?.model3dModels?.[0] ||
+        DEFAULT_VOXA_MODEL;
+      const baseUrl =
+        overrides?.baseUrl?.trim() ||
+        settings.providers?.[providerId]?.baseUrl?.trim() ||
+        requestedCustom?.baseUrl?.trim() ||
+        DEFAULT_VOXA_MCP_URL;
+      const apiKey = (await this.getAiSecret(providerId))?.trim() || "";
+      const keylessAllowed = isLoopbackBaseUrl(baseUrl);
+      if (!apiKey && !keylessAllowed) {
+        return {
+          ok: false,
+          latencyMs: 0,
+          providerId,
+          modelId,
+          errorMessage: `尚未保存 "${providerId}" 的 API Key，请先填写并保存。`,
+        };
+      }
+      const secrets = await this.collectAllStoredSecrets(apiKey);
+      const probe = await testVoxaMcpConnection({
+        protocol: "voxa-3d-mcp",
+        providerId,
+        baseUrl,
+        ...(apiKey ? { apiKey } : {}),
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        diagnosticSecrets: secrets,
+      });
+      const preview = probe.ok
+        ? `Voxa3D MCP 已连通（${probe.toolCount ?? 0} 个工具${probe.balanceSummary ? ` · ${probe.balanceSummary}` : ""}）`
+        : undefined;
+      return {
+        ok: probe.ok,
+        latencyMs: probe.latencyMs,
+        providerId,
+        modelId,
+        ...(preview ? { replyPreview: redactSecrets(preview, secrets) } : {}),
+        ...(probe.errorMessage ? { errorMessage: redactSecrets(probe.errorMessage, secrets) } : {}),
+      };
+    }
+
     const effective = this.resolveLlmEndpoint(settings, overrides);
 
     const apiKey = (await this.getAiSecret(effective.providerId))?.trim() || "";
@@ -1614,7 +1665,13 @@ export class DesktopAiRuntime {
       if (!provider.connected || !provider.enabled) {
         throw new Error(`服务商「${provider.displayName}」未连接或已禁用。`);
       }
-      return { provider, modelId: cleanModelId || provider.model3dModels[0] || "v3.0-20250812" };
+      const fallbackModel =
+        provider.model3dProtocol === "voxa-3d-mcp"
+          ? DEFAULT_VOXA_MODEL
+          : provider.model3dProtocol === "meshy-3d"
+            ? "meshy-6"
+            : "v3.0-20250812";
+      return { provider, modelId: cleanModelId || provider.model3dModels[0] || fallbackModel };
     }
     const def = caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
     if (def) {
@@ -1623,7 +1680,7 @@ export class DesktopAiRuntime {
         return { provider, modelId: cleanModelId || def.modelId };
       }
     }
-    throw new Error("尚未连接支持 3D 生成的服务商：请先在「设置 → 服务商」配置 Tripo 3D 或 Meshy API Key。");
+    throw new Error("尚未连接支持 3D 生成的服务商：请先在「设置 → 服务商」配置 Voxa 3D (MCP)、Tripo 3D 或 Meshy API Key。");
   }
 
   private async readAudioJob(job: MediaJobRecord): Promise<MainAudioGenerationOutcome> {

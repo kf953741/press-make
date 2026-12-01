@@ -1,0 +1,473 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
+import {
+  DEFAULT_VOXA_EXPORT_POLYCOUNT,
+  DEFAULT_VOXA_MCP_URL,
+  Model3dProviderError,
+  generateModel3dWithJournal,
+  pollVoxaMcpModel3dJob,
+  resolveVoxaMode,
+  resumeModel3dWithJournal,
+  snapVoxaExportPolycount,
+  submitVoxaMcpModel3dJob,
+  testVoxaMcpConnection,
+} from "./index.js";
+
+function makeTinyGlb(payloadBytes = 32): Buffer {
+  const header = Buffer.alloc(12);
+  header[0] = 0x67;
+  header[1] = 0x6c;
+  header[2] = 0x54;
+  header[3] = 0x46;
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(12 + payloadBytes, 8);
+  return Buffer.concat([header, Buffer.alloc(payloadBytes, 0x20)]);
+}
+
+function makeTinyPngBase64(): string {
+  return encodePngRgba({
+    width: 2,
+    height: 2,
+    rgba: new Uint8Array(2 * 2 * 4).fill(210),
+  }).toString("base64");
+}
+
+function mcpJsonResponse(id: unknown, result: unknown, status = 200): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function mcpToolResult(payload: unknown, isError = false): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+const openJournals: MediaJobJournal[] = [];
+afterEach(() => {
+  for (const journal of openJournals.splice(0)) journal.close();
+});
+
+class InMemoryMediaJobJournal extends MediaJobJournal {
+  constructor() {
+    super(":memory:");
+    openJournals.push(this);
+  }
+}
+
+describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
+  it("resolves Voxa modes and snaps export polycounts to supported tiers", () => {
+    expect(resolveVoxaMode("textured", true)).toBe("textured");
+    expect(resolveVoxaMode("textured", false)).toBe("mesh");
+    expect(resolveVoxaMode("lowpoly_textured", false)).toBe("lowpoly");
+    expect(resolveVoxaMode("unknown-mode", true)).toBe("textured");
+
+    expect(snapVoxaExportPolycount(3000)).toBe(5000);
+    expect(snapVoxaExportPolycount(8000)).toBe(10000);
+    expect(snapVoxaExportPolycount(15000)).toBe(20000);
+    expect(snapVoxaExportPolycount(500000)).toBe(200000);
+  });
+
+  it("tests Streamable HTTP MCP connection via tools/list + get_balance, supports SSE fallback and loopback keyless endpoints", async () => {
+    const seenHeaders: Array<{ accept: string | null; auth: string | null; method: string }> = [];
+    const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string; params?: Record<string, unknown> };
+      seenHeaders.push({ accept: headers.get("accept"), auth: headers.get("authorization"), method: body.method });
+
+      if (body.method === "tools/list") {
+        // Exercise text/event-stream SSE response parsing
+        const sse = `event: message\ndata: ${JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [{ name: "text_to_3d" }, { name: "image_to_3d" }, { name: "get_task" }, { name: "get_balance" }],
+          },
+        })}\n\n`;
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (body.method === "tools/call" && body.params?.name === "get_balance") {
+        return mcpJsonResponse(body.id, mcpToolResult({ balance_exact: "420", currency: "USD" }));
+      }
+      throw new Error(`Unexpected RPC method: ${body.method}`);
+    });
+
+    const probe = await testVoxaMcpConnection({
+      protocol: "voxa-3d-mcp",
+      apiKey: "vx_live_test_secret_123456",
+      fetchImpl,
+    });
+    expect(probe.ok).toBe(true);
+    expect(probe.endpointUrl).toBe(DEFAULT_VOXA_MCP_URL);
+    expect(probe.toolCount).toBe(4);
+    expect(probe.balanceSummary).toBe("余额 420 积分");
+    expect(seenHeaders[0]).toEqual({
+      accept: "application/json, text/event-stream",
+      auth: "Bearer vx_live_test_secret_123456",
+      method: "tools/list",
+    });
+
+    // Loopback endpoint allows keyless local testing
+    const localFetch: typeof fetch = vi.fn(async (input, init) => {
+      expect(String(input)).toBe("http://127.0.0.1:8088/mcp");
+      expect(new Headers(init?.headers).get("authorization")).toBeNull();
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+      return mcpJsonResponse(body.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }] });
+    });
+    const localProbe = await testVoxaMcpConnection({
+      protocol: "voxa-3d-mcp",
+      baseUrl: "http://127.0.0.1:8088/mcp",
+      fetchImpl: localFetch,
+    });
+    expect(localProbe.ok).toBe(true);
+    expect(localProbe.toolCount).toBe(2);
+  });
+
+  it("submits text_to_3d with idempotency_key, handles transient missing GLB URL, and runs free create_export + get_export", async () => {
+    const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let getTaskCount = 0;
+    let getExportCount = 0;
+
+    const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      expect(body.method).toBe("tools/call");
+      rpcCalls.push({ name: body.params.name, args: body.params.arguments });
+
+      if (body.params.name === "text_to_3d") {
+        return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", status: "PENDING" }));
+      }
+      if (body.params.name === "get_task") {
+        getTaskCount += 1;
+        if (getTaskCount === 1) {
+          return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", status: "IN_PROGRESS", progress: 42 }));
+        }
+        if (getTaskCount === 2) {
+          // Transient SUCCEEDED before signed URL is populated
+          return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", mode: "textured", status: "SUCCEEDED", progress: 100 }));
+        }
+        return mcpJsonResponse(
+          body.id,
+          mcpToolResult({
+            id: "TI2cbb508474e91fb0bdbc55abdeae9733",
+            mode: "textured",
+            status: "SUCCEEDED",
+            progress: 100,
+            model_urls: { glb: "https://cdn.voxa3d.ai/raw-24mb.glb?sig=raw" },
+          }),
+        );
+      }
+      if (body.params.name === "create_export") {
+        if (getTaskCount === 2) {
+          return mcpJsonResponse(
+            body.id,
+            mcpToolResult({ http_status: 429, error: { code: "export_busy", message: "try again" } }, true),
+          );
+        }
+        return mcpJsonResponse(body.id, mcpToolResult({ id: "exp_9001", status: "queued" }));
+      }
+      if (body.params.name === "get_export") {
+        getExportCount += 1;
+        if (getExportCount === 1) {
+          return mcpJsonResponse(body.id, mcpToolResult({ id: "exp_9001", status: "converting" }));
+        }
+        return mcpJsonResponse(
+          body.id,
+          mcpToolResult({ id: "exp_9001", status: "ready", model_url: "https://cdn.voxa3d.ai/decimated-10k.glb?sig=exp" }),
+        );
+      }
+      throw new Error(`Unexpected tool: ${body.params.name}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, apiKey: "vx_live_key_abc123", fetchImpl };
+    const submitted = await submitVoxaMcpModel3dJob(cfg, {
+      idempotencyKey: "op-voxa-chest-01",
+      providerAccountId: "voxa3d",
+      prompt: "stylized wooden pirate treasure chest",
+      mode: "text-to-3d",
+      targetPolycount: 8000,
+      texture: true,
+      pbr: true,
+      rig: false,
+    });
+    expect(submitted).toEqual({
+      providerJobId: "TI2cbb508474e91fb0bdbc55abdeae9733",
+      provider: "voxa3d",
+      model: "textured",
+    });
+    expect(rpcCalls[0]).toEqual({
+      name: "text_to_3d",
+      args: {
+        prompt: "stylized wooden pirate treasure chest",
+        mode: "textured",
+        idempotency_key: "op-voxa-chest-01",
+      },
+    });
+
+    const p1 = await pollVoxaMcpModel3dJob(cfg, submitted.providerJobId, {
+      targetPolycount: 8000,
+      waitSeconds: 10,
+      sleepImpl: async () => {},
+    });
+    expect(p1).toMatchObject({ status: "running", progressPct: 42 });
+
+    // Transient SUCCEEDED with no model_urls.glb and failed create_export stays running (re-pollable)
+    const p2 = await pollVoxaMcpModel3dJob(cfg, submitted.providerJobId, {
+      targetPolycount: 8000,
+      sleepImpl: async () => {},
+    });
+    expect(p2).toMatchObject({ status: "running", progressPct: 99 });
+
+    // Final poll uses free create_export -> get_export decimated GLB
+    const p3 = await pollVoxaMcpModel3dJob(cfg, submitted.providerJobId, {
+      targetPolycount: 8000,
+      sleepImpl: async () => {},
+    });
+    expect(p3).toMatchObject({
+      status: "completed",
+      downloadUrl: "https://cdn.voxa3d.ai/decimated-10k.glb?sig=exp",
+      mediaType: "model/gltf-binary",
+    });
+
+    const exportCreateCall = rpcCalls.find((c) => c.name === "create_export");
+    expect(exportCreateCall?.args).toEqual({
+      task_id: "TI2cbb508474e91fb0bdbc55abdeae9733",
+      format: "glb",
+      target_polycount: 10000,
+      texture_size: 1024,
+    });
+  });
+
+  it("uploads reference image via upload_image then calls image_to_3d, and supports lowpoly_textured face_count", async () => {
+    const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id: number;
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      rpcCalls.push({ name: body.params.name, args: body.params.arguments });
+      if (body.params.name === "upload_image") {
+        return mcpJsonResponse(body.id, mcpToolResult({ id: "img_ref_007" }));
+      }
+      if (body.params.name === "image_to_3d") {
+        return mcpJsonResponse(body.id, mcpToolResult({ id: "task_img_009", status: "PENDING" }));
+      }
+      if (body.params.name === "get_task") {
+        return mcpJsonResponse(
+          body.id,
+          mcpToolResult({
+            id: "task_img_009",
+            mode: "lowpoly_textured",
+            status: "SUCCEEDED",
+            progress: 100,
+            model_urls: { glb: "https://cdn.voxa3d.ai/lowpoly.glb" },
+          }),
+        );
+      }
+      throw new Error(`Unexpected tool: ${body.params.name}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, apiKey: "vx_live_img_key_1234", fetchImpl };
+    const submitted = await submitVoxaMcpModel3dJob(cfg, {
+      idempotencyKey: "op-voxa-shield-02",
+      providerAccountId: "voxa3d",
+      modelId: "lowpoly_textured",
+      prompt: "wooden kite shield",
+      mode: "image-to-3d",
+      referenceImage: {
+        mediaType: "image/png",
+        bytesBase64: makeTinyPngBase64(),
+        role: "concept-mockup",
+      },
+      targetPolycount: 6000,
+      texture: true,
+      pbr: true,
+      rig: false,
+    });
+    expect(submitted).toEqual({ providerJobId: "task_img_009", provider: "voxa3d", model: "lowpoly_textured" });
+    expect(rpcCalls[0]?.name).toBe("upload_image");
+    expect(rpcCalls[0]?.args.file_name).toBe("reference.png");
+    expect(rpcCalls[1]).toEqual({
+      name: "image_to_3d",
+      args: {
+        image_id: "img_ref_007",
+        mode: "lowpoly_textured",
+        idempotency_key: "op-voxa-shield-02",
+        face_count: 6000,
+      },
+    });
+
+    // lowpoly_textured skips create_export and returns model_urls.glb directly
+    const polled = await pollVoxaMcpModel3dJob(cfg, "task_img_009", { model: "lowpoly_textured", targetPolycount: 6000 });
+    expect(polled).toMatchObject({ status: "completed", downloadUrl: "https://cdn.voxa3d.ai/lowpoly.glb" });
+    expect(rpcCalls.some((c) => c.name === "create_export")).toBe(false);
+  });
+
+  it("classifies pre-execution rejections vs uncertain errors and redacts secrets", async () => {
+    const secret = "vx_live_super_secret_token_99999";
+
+    const insufficientFetch: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { id: number };
+      return mcpJsonResponse(
+        body.id,
+        mcpToolResult(
+          {
+            http_status: 402,
+            error: { type: "billing_error", code: "insufficient_credits", message: `No credits for ${secret}` },
+          },
+          true,
+        ),
+      );
+    });
+    await expect(
+      submitVoxaMcpModel3dJob(
+        { protocol: "voxa-3d-mcp", apiKey: secret, fetchImpl: insufficientFetch },
+        {
+          idempotencyKey: "k-402",
+          providerAccountId: "voxa3d",
+          prompt: "lantern",
+          mode: "text-to-3d",
+          texture: true,
+          pbr: true,
+          rig: false,
+        },
+      ),
+    ).rejects.toSatisfy((err: unknown) => (
+      err instanceof Model3dProviderError &&
+      err.category === "bad_request" &&
+      err.confirmedNotExecuted === true &&
+      !err.message.includes(secret)
+    ));
+
+    const uncertainFetch: typeof fetch = vi.fn(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { id: number };
+      return mcpJsonResponse(
+        body.id,
+        mcpToolResult(
+          {
+            error: { type: "request_error", message: `Backend timeout with ${secret}` },
+          },
+          true,
+        ),
+      );
+    });
+    await expect(
+      submitVoxaMcpModel3dJob(
+        { protocol: "voxa-3d-mcp", apiKey: secret, fetchImpl: uncertainFetch },
+        {
+          idempotencyKey: "k-uncertain",
+          providerAccountId: "voxa3d",
+          prompt: "lantern",
+          mode: "text-to-3d",
+          texture: true,
+          pbr: true,
+          rig: false,
+        },
+      ),
+    ).rejects.toSatisfy((err: unknown) => (
+      err instanceof Model3dProviderError &&
+      err.confirmedNotExecuted === false &&
+      err.retryable === true &&
+      !err.message.includes(secret)
+    ));
+  });
+
+  it("integrates with MediaJobJournal, falls back to raw GLB when create_export fails, strips auth on CDN, and resumes after restart", async () => {
+    const glbBytes = makeTinyGlb(64);
+    const journal = new InMemoryMediaJobJournal();
+    let createCalls = 0;
+    let exportTargetSeen: number | undefined;
+    let exportTextureSeen: number | undefined;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url === DEFAULT_VOXA_MCP_URL) {
+        const body = JSON.parse(String(init?.body)) as {
+          id: number;
+          params: { name: string; arguments: Record<string, unknown> };
+        };
+        if (body.params.name === "text_to_3d") {
+          createCalls += 1;
+          return mcpJsonResponse(body.id, mcpToolResult({ id: "voxa_task_777", status: "PENDING" }));
+        }
+        if (body.params.name === "get_task") {
+          return mcpJsonResponse(
+            body.id,
+            mcpToolResult({
+              id: "voxa_task_777",
+              mode: "mesh",
+              status: "SUCCEEDED",
+              progress: 100,
+              model_urls: { glb: "https://cdn.voxa3d.ai/fallback-mesh.glb?X-Amz-Signature=secret" },
+            }),
+          );
+        }
+        if (body.params.name === "create_export") {
+          exportTargetSeen = Number(body.params.arguments.target_polycount);
+          exportTextureSeen = body.params.arguments.texture_size as number | undefined;
+          // Simulate export failure -> must fall back cleanly to raw model_urls.glb
+          return mcpJsonResponse(
+            body.id,
+            mcpToolResult({ http_status: 429, error: { code: "rate_limited", message: "export queue full" } }, true),
+          );
+        }
+      }
+      if (url.startsWith("https://cdn.voxa3d.ai/fallback-mesh.glb")) {
+        expect(headers.get("authorization")).toBeNull();
+        return new Response(new Uint8Array(glbBytes), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const cfg = {
+      protocol: "voxa-3d-mcp" as const,
+      providerId: "voxa3d",
+      apiKey: "vx_live_journal_key_1234",
+      fetchImpl,
+    };
+
+    const result = await generateModel3dWithJournal({
+      projectId: "proj-voxa",
+      config: cfg,
+      request: {
+        idempotencyKey: "voxa-journal-op-1",
+        providerAccountId: "voxa3d",
+        prompt: "stone dungeon column",
+        mode: "text-to-3d",
+        texture: false,
+        pbr: false,
+        rig: false,
+      },
+      journal,
+      sleepImpl: async () => {},
+      readPersistedArtifact: async () => glbBytes,
+      persistArtifact: async () => ({ localPath: "assets/models/column.glb" }),
+    });
+
+    expect(result.outcome.outcome).toBe("completed");
+    if (result.outcome.outcome === "completed") {
+      expect(Buffer.from(result.outcome.bytes)).toEqual(glbBytes);
+    }
+    expect(createCalls).toBe(1);
+    // Omitted targetPolycount defaults to DEFAULT_VOXA_EXPORT_POLYCOUNT, and mesh mode omits texture_size
+    expect(exportTargetSeen).toBe(DEFAULT_VOXA_EXPORT_POLYCOUNT);
+    expect(exportTextureSeen).toBeUndefined();
+
+    // Resuming completed job replays persisted artifact without creating another paid task
+    const resumed = await resumeModel3dWithJournal(
+      { journal, readPersistedArtifact: async () => glbBytes },
+      result.job.jobId,
+      cfg,
+    );
+    expect(resumed.outcome.outcome).toBe("completed");
+    expect(createCalls).toBe(1);
+  });
+});

@@ -418,6 +418,7 @@ export const Model3dResumeSettingsSchema = z.object({
   mode: z.enum(["text-to-3d", "image-to-3d"]),
   refine: z.boolean(),
   pbr: z.boolean(),
+  targetPolycount: z.number().int().min(100).max(300_000).optional(),
 }).strict();
 export type Model3dResumeSettings = z.infer<typeof Model3dResumeSettingsSchema>;
 

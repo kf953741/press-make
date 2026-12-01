@@ -14,6 +14,13 @@ import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node
 import { sniffImageMediaType } from "./codex/images.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
+import {
+  DEFAULT_VOXA_MAX_WAIT_MS,
+  DEFAULT_VOXA_MCP_URL,
+  DEFAULT_VOXA_MODEL,
+  pollVoxaMcpModel3dJob,
+  submitVoxaMcpModel3dJob,
+} from "./voxa-mcp.js";
 
 export const DEFAULT_TRIPO_BASE_URL = "https://openapi.tripo3d.ai/v3";
 export const DEFAULT_TRIPO_MODEL = "v3.0-20250812";
@@ -1109,6 +1116,9 @@ export async function submitModel3dJob(
   request: Model3dGenerationRequest,
   signal?: AbortSignal,
 ): Promise<Model3dSubmitResult> {
+  if (cfg.protocol === "voxa-3d-mcp") {
+    return submitVoxaMcpModel3dJob(cfg, request, signal);
+  }
   if (cfg.protocol === "tripo-3d") {
     return submitTripoModel3dJob(cfg, request, signal);
   }
@@ -1118,8 +1128,26 @@ export async function submitModel3dJob(
 export async function pollModel3dJob(
   cfg: Model3dProviderConfig,
   providerJobId: string,
-  opts?: { mode?: "text-to-3d" | "image-to-3d"; signal?: AbortSignal },
+  opts?: {
+    mode?: "text-to-3d" | "image-to-3d";
+    model?: string;
+    targetPolycount?: number;
+    waitSeconds?: number;
+    exportPollIntervalMs?: number;
+    sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    signal?: AbortSignal;
+  },
 ): Promise<Model3dJobPollResult> {
+  if (cfg.protocol === "voxa-3d-mcp") {
+    return pollVoxaMcpModel3dJob(cfg, providerJobId, {
+      ...(opts?.model !== undefined ? { model: opts.model } : {}),
+      ...(opts?.targetPolycount !== undefined ? { targetPolycount: opts.targetPolycount } : {}),
+      ...(opts?.waitSeconds !== undefined ? { waitSeconds: opts.waitSeconds } : {}),
+      ...(opts?.exportPollIntervalMs !== undefined ? { exportPollIntervalMs: opts.exportPollIntervalMs } : {}),
+      ...(opts?.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
+      ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+    });
+  }
   if (cfg.protocol === "tripo-3d") {
     return pollTripoModel3dJob(cfg, providerJobId, opts?.signal);
   }
@@ -1225,7 +1253,13 @@ function safeErrorMessage(err: unknown, apiKey?: string, secrets: readonly strin
 type Model3dExecutionOptions = Omit<GenerateModel3dWithJournalParams, "projectId" | "request" | "config">;
 
 function model3dEndpointFingerprint(config: Model3dProviderConfig): string {
-  const url = config.baseUrl ?? (config.protocol === "tripo-3d" ? DEFAULT_TRIPO_BASE_URL : DEFAULT_MESHY_BASE_URL);
+  const defaultUrl =
+    config.protocol === "voxa-3d-mcp"
+      ? DEFAULT_VOXA_MCP_URL
+      : config.protocol === "tripo-3d"
+        ? DEFAULT_TRIPO_BASE_URL
+        : DEFAULT_MESHY_BASE_URL;
+  const url = config.baseUrl ?? defaultUrl;
   return computeCanonicalFingerprint({ protocol: config.protocol, url: url.trim().replace(/\/+$/, "") });
 }
 
@@ -1269,6 +1303,12 @@ async function completedModel3d(
     // Before the artifact cache existed, completed rows stored only the hash and task ID.
     const poll = await pollModel3dJob(config, job.providerJobId, {
       mode: job.model3dResume?.mode ?? "text-to-3d",
+      model: job.model,
+      ...(job.model3dResume?.targetPolycount !== undefined
+        ? { targetPolycount: job.model3dResume.targetPolycount }
+        : {}),
+      ...(opts.pollIntervalMs !== undefined ? { exportPollIntervalMs: opts.pollIntervalMs } : {}),
+      ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
     if (poll.status !== "completed" || !poll.downloadUrl) {
@@ -1304,12 +1344,23 @@ async function continueModel3dJob(
   opts: Model3dExecutionOptions,
   initialJob: MediaJobRecord,
   config: Model3dProviderConfig,
-  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr">,
+  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount">,
 ): Promise<GenerateModel3dWithJournalResult> {
   const { journal, signal } = opts;
   let job = initialJob;
-  const pollOptions = { mode: settings.mode, ...(signal ? { signal } : {}) };
-  const deadline = Date.now() + (opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
+  const pollOptions = {
+    mode: settings.mode,
+    model: job.model,
+    ...(settings.targetPolycount !== undefined ? { targetPolycount: settings.targetPolycount } : {}),
+    ...(config.protocol === "voxa-3d-mcp" && opts.pollIntervalMs === undefined && !opts.sleepImpl
+      ? { waitSeconds: 10 }
+      : {}),
+    ...(opts.pollIntervalMs !== undefined ? { exportPollIntervalMs: opts.pollIntervalMs } : {}),
+    ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
+    ...(signal ? { signal } : {}),
+  };
+  const defaultMaxWait = config.protocol === "voxa-3d-mcp" ? DEFAULT_VOXA_MAX_WAIT_MS : DEFAULT_MAX_WAIT_MS;
+  const deadline = Date.now() + (opts.maxWaitMs ?? defaultMaxWait);
   const maxPollAttempts = opts.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS;
   const sleep = opts.sleepImpl ?? defaultSleep;
   try {
@@ -1401,14 +1452,25 @@ export async function generateModel3dWithJournal(
 ): Promise<GenerateModel3dWithJournalResult> {
   const req = Model3dGenerationRequestSchema.parse(params.request);
   const { config, journal, signal } = params;
-  const providerId = config.providerId ?? req.providerId ?? (config.protocol === "tripo-3d" ? "tripo" : "meshy");
-  const model = req.modelId ?? config.model ?? (config.protocol === "tripo-3d" ? DEFAULT_TRIPO_MODEL : DEFAULT_MESHY_MODEL);
-  const model3dResume = {
+  const providerId =
+    config.providerId ??
+    req.providerId ??
+    (config.protocol === "voxa-3d-mcp" ? "voxa3d" : config.protocol === "tripo-3d" ? "tripo" : "meshy");
+  const model =
+    req.modelId ??
+    config.model ??
+    (config.protocol === "voxa-3d-mcp"
+      ? DEFAULT_VOXA_MODEL
+      : config.protocol === "tripo-3d"
+        ? DEFAULT_TRIPO_MODEL
+        : DEFAULT_MESHY_MODEL);
+  const model3dResume: Model3dResumeSettings = {
     protocol: config.protocol,
     endpointFingerprint: model3dEndpointFingerprint(config),
     mode: req.mode,
     refine: config.protocol === "meshy-3d" && req.mode === "text-to-3d" && req.texture && params.meshyRefine !== false,
     pbr: req.texture && req.pbr,
+    ...(req.targetPolycount !== undefined ? { targetPolycount: req.targetPolycount } : {}),
   };
   const legacyRequestFingerprint = computeModel3dRequestFingerprint({ protocol: config.protocol, providerId, model, request: req });
   const secrets = [...(config.apiKey ? [config.apiKey] : []), ...(config.diagnosticSecrets ?? [])];
