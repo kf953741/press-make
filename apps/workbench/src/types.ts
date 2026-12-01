@@ -1075,6 +1075,22 @@ export interface PressMakeDesktopBridge {
     summary?: string;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
+  resolveExternalWorkspaceChanges?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    expectedCasVersion: number;
+    mode: "adopt" | "restore";
+    summary?: string;
+    turnToken?: string;
+  }): Promise<{
+    ok: boolean;
+    mode: "adopt" | "restore";
+    unchanged?: boolean;
+    backupDir?: string;
+    revision?: number;
+    turnResult?: TurnExecutionResult;
+    snapshot?: StudioProjectSnapshot;
+  }>;
   listManagedProjects(): Promise<ManagedProjectSummary[]>;
   renameProject(req: {
     projectId: string;

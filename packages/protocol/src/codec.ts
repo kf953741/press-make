@@ -200,11 +200,13 @@ export function assertSafeRelativePosixPath(relPath: string): string {
 }
 
 const GENERATED_SOURCE_ROOT_ENTRIES = new Set(["node_modules", "dist", "build", "out", ".godot"]);
+const OS_METADATA_IGNORED_ENTRIES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
 
 /** Source tree exclusions. Godot's .godot cache is reserved only at the project root. */
 export function isIgnoredSourceEntry(segment: string, depth: number): boolean {
   const name = segment.replace(/[. ]+$/, "").toLowerCase();
   return name === ".pressmake" || name === ".git" ||
+    OS_METADATA_IGNORED_ENTRIES.has(name) ||
     (depth === 0 && GENERATED_SOURCE_ROOT_ENTRIES.has(name));
 }
 

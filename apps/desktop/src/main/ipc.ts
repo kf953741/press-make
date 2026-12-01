@@ -50,6 +50,7 @@ import {
   ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
+  ResolveExternalWorkspaceChangesRequestSchema,
   STUDIO_ENGINE_CATALOG,
   SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
@@ -1682,6 +1683,27 @@ export function registerDesktopIpc(params: {
     const projectSessionId = currentSessionFor(req);
     const turnToken = req.turnToken ?? randomUUID();
     return params.worker.call("submitManualFileEdit", { ...req, projectSessionId, turnToken }, 300_000);
+  });
+
+  handle(IPC_CHANNELS.resolveExternalWorkspaceChanges, (_ev, rawReq) => {
+    const req = ResolveExternalWorkspaceChangesRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const turnToken = req.turnToken ?? randomUUID();
+    return trackMutatingTurn(async () => {
+      const res = await params.worker.call<{
+        ok: boolean;
+        mode: "adopt" | "restore";
+        unchanged?: boolean;
+        backupDir?: string;
+        revision?: number;
+        turnResult?: unknown;
+        snapshot?: StudioProjectSnapshot;
+      }>("resolveExternalWorkspaceChanges", { ...req, projectSessionId, turnToken }, 300_000);
+      if (res.snapshot && activeProject?.projectSessionId === res.snapshot.projectSessionId) {
+        activeProject = res.snapshot;
+      }
+      return res;
+    });
   });
 
   handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {

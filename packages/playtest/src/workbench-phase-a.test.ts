@@ -27,6 +27,7 @@ interface FixtureState {
   previewRequests: Request[];
   tuning: TestTuning | null;
   rollbackRequests: Request[];
+  resolveExternalRequests: Request[];
   imageRequests: Request[];
   savedAiSettings: Request[];
   openedExternalUrls: string[];
@@ -144,7 +145,7 @@ async function openWorkbench(opts: {
       busy: false, syncPending: false, hasGlb: false,
       revision: opts.revision ?? 1, casVersion: opts.revision ?? 1,
       engine: "phaser-2d", rejectBeforeStart: false,
-      agentRequests: [], planRequests: [], previewRequests: [], rollbackRequests: [], imageRequests: [], savedAiSettings: [], openedExternalUrls: [], exports: [],
+      agentRequests: [], planRequests: [], previewRequests: [], rollbackRequests: [], resolveExternalRequests: [], imageRequests: [], savedAiSettings: [], openedExternalUrls: [], exports: [],
       tuning: opts.tuning ?? null,
       emit(event, turnToken) {
         emitToApp?.({ seq: ++seq, projectId: "fixture-project", projectSessionId: session, event, turnToken });
@@ -265,6 +266,15 @@ async function openWorkbench(opts: {
           qa.revision = Number(req.targetRevision);
           qa.casVersion++;
           return { committed: true, revision: { revision: qa.revision } };
+        },
+        resolveExternalWorkspaceChanges: async (req: Request) => {
+          qa.resolveExternalRequests.push(req);
+          if (req.mode === "adopt") {
+            qa.revision++;
+            qa.casVersion++;
+            return { ok: true, mode: "adopt", revision: qa.revision, snapshot: makeSnapshot() };
+          }
+          return { ok: true, mode: "restore", backupDir: "/fixture/.pressmake/restore-1/backup", snapshot: makeSnapshot() };
         },
         generateAndAdoptAsset: async (req: Request) => {
           qa.imageRequests.push(req);
@@ -468,6 +478,38 @@ it("opens the externally changed source from the conflict card", async () => {
   expect(await page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getState().activeTab)).toBe("code");
   await expect.poll(() => page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.getCodeEditorValue()))
     .toBe("// external edit");
+});
+
+it("resolves external workspace edits in one click and automatically resumes the paused AI turn", async () => {
+  await openWorkbench({ aiReady: true });
+  await page.locator("#composer-input").fill("优化画圈处的视觉细节");
+  await page.locator("#btn-composer-send").click();
+  await page.waitForFunction(() => Boolean((window as FixtureWindow).qa.complete));
+
+  const conflict = { reason: "changed", changedFiles: ["scripts/main.gd"], changedFileCount: 1 };
+  await page.evaluate((c) => {
+    const qa = (window as FixtureWindow).qa;
+    qa.emit({ type: "turn_failed", code: "MANUAL_EDIT_CONFLICT", workspaceConflict: c });
+    qa.complete?.({ committed: false, errorCode: "MANUAL_EDIT_CONFLICT", workspaceConflict: c });
+  }, conflict);
+
+  const adoptBtn = page.getByRole("button", { name: "保留外部修改并继续" });
+  await expect.poll(() => adoptBtn.isVisible()).toBe(true);
+  await expect.poll(() => page.getByRole("button", { name: "恢复上次版本并继续" }).isVisible()).toBe(true);
+
+  await adoptBtn.click();
+  await page.waitForFunction(() => (window as FixtureWindow).qa.agentRequests.length === 2);
+  const { resolveReqs, agentReqs } = await page.evaluate(() => ({
+    resolveReqs: (window as FixtureWindow).qa.resolveExternalRequests,
+    agentReqs: (window as FixtureWindow).qa.agentRequests,
+  }));
+  expect(resolveReqs).toHaveLength(1);
+  expect(resolveReqs[0]).toMatchObject({ mode: "adopt", expectedCasVersion: 1 });
+  expect(agentReqs[1]).toMatchObject({
+    prompt: "优化画圈处的视觉细节",
+    expectedRevision: 2,
+    expectedCasVersion: 2,
+  });
 });
 
 it("keeps 3D controls available only on 3D-capable projects or when a GLB is present", async () => {

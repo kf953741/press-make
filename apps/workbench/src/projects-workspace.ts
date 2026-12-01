@@ -797,6 +797,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   function resetWorkspacePanels(): void {
+    turnState.pendingConflictRetry = null;
     context.turns.clearPromptQueueAndRetry("workspace_reset");
     context.exporter.closeExportFactoryModal();
     context.exporter.closeCloudPublishModal();

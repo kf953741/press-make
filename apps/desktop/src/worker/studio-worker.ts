@@ -613,6 +613,10 @@ export function attachStudioHost(
         return host.submitManualFileEdit(
           req.params as Parameters<StudioHost["submitManualFileEdit"]>[0],
         );
+      case "resolveExternalWorkspaceChanges":
+        return host.resolveExternalWorkspaceChanges(
+          req.params as Parameters<StudioHost["resolveExternalWorkspaceChanges"]>[0],
+        );
       case "renameProject":
         return host.renameProject(req.params as Parameters<StudioHost["renameProject"]>[0]);
       case "getProjectStorageStats":

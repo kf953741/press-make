@@ -372,7 +372,13 @@ export function createTuningPanel(context: TuningPanelContext) {
         }
       } else if (res.errorCode === "TURN_CANCELLED") {
         shell.showToast("本次验证已取消，主舞台未受影响");
-      } else if (!res.workspaceConflict) {
+      } else if (res.workspaceConflict) {
+        turnState.pendingConflictRetry = {
+          projectSessionId: snap.projectSessionId,
+          label: "继续保存手感调整",
+          retry: () => void handleSaveTuning(),
+        };
+      } else {
         context.stream.addNote("agent", `尝试修改被试玩门禁拦截（未覆盖主舞台）：${res.errorMessage ?? "断言未通过"}`);
         shell.showToast(`验收未通过，已保持原版本：${res.errorMessage ?? ""}`, 4000);
       }

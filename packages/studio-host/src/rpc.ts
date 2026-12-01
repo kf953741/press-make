@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { TurnExecutionResult } from "@pressmake/core";
 import {
   ArtDirectionSchema,
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
@@ -807,3 +808,26 @@ export const ListInstalledPluginsRequestSchema = z
   .strict()
   .optional();
 export type ListInstalledPluginsRequest = z.infer<typeof ListInstalledPluginsRequestSchema>;
+
+export const ResolveExternalWorkspaceChangesRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    expectedCasVersion: z.number().int().nonnegative(),
+    mode: z.enum(["adopt", "restore"]),
+    summary: z.string().trim().max(200).optional(),
+    turnToken: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type ResolveExternalWorkspaceChangesRequest = z.infer<
+  typeof ResolveExternalWorkspaceChangesRequestSchema
+>;
+
+export interface ResolveExternalWorkspaceChangesResult {
+  ok: boolean;
+  mode: "adopt" | "restore";
+  unchanged?: boolean;
+  backupDir?: string;
+  revision?: number;
+  turnResult?: TurnExecutionResult;
+  snapshot: unknown;
+}

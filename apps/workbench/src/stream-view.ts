@@ -16,7 +16,7 @@ import { buildFailureDiagnosisRepairPayload } from "./turn-diagnosis.js";
 import type { StudioProjectSnapshot } from "./types.js";
 
 type StreamViewContext = Pick<WorkbenchAppContext,
-  "assets" | "desktop" | "dom" | "preview" | "revisions" | "settings" | "shell" | "stage"
+  "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell" | "stage"
   | "state" | "tuning" | "turns"
 >;
 
@@ -72,6 +72,7 @@ export function createStreamView(context: StreamViewContext) {
         | "onAction"
         | "secondaryActionLabel"
         | "onSecondaryAction"
+        | "extraActions"
       >
     >,
   ): void {
@@ -101,6 +102,7 @@ export function createStreamView(context: StreamViewContext) {
       ...(opts?.secondaryActionLabel && opts?.onSecondaryAction
         ? { secondaryActionLabel: opts.secondaryActionLabel, onSecondaryAction: opts.onSecondaryAction }
         : {}),
+      ...(opts?.extraActions?.length ? { extraActions: opts.extraActions } : {}),
     });
     if (localState.streamNotes.length > 40) {
       localState.streamNotes.splice(0, localState.streamNotes.length - 40);
@@ -114,9 +116,6 @@ export function createStreamView(context: StreamViewContext) {
     const files = changedFiles.length
       ? `涉及 ${changedFileCount} 个文件：${changedFiles.join("、")}${hiddenCount > 0 ? `，另有 ${hiddenCount} 个` : ""}。`
       : "";
-    const title = reason === "sync_pending" ? "工作区待同步，本次操作已暂停。"
-      : reason === "unverifiable" ? "无法确认工作区文件，本次操作已暂停。"
-      : "检测到外部文件修改，本次操作已暂停。";
     const isCurrent = () => projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching;
     const reveal = () => {
       if (isCurrent()) {
@@ -125,20 +124,157 @@ export function createStreamView(context: StreamViewContext) {
         });
       }
     };
-    addNote("agent", title, {
-      subtext: `${files}磁盘上的文件已保留。可打开项目目录，先备份外部修改。`,
-      actionLabel: "打开项目目录",
-      onAction: reveal,
-      ...(reason !== "sync_pending" ? {
-        secondaryActionLabel: "在代码中查看",
-        onSecondaryAction: () => {
-          if (!isCurrent()) return;
-          const codePath = changedFiles.find((file) => /\.(?:[cm]?[jt]sx?|gd|json|md|txt|html|css)$/i.test(file));
-          if (codePath) void context.revisions.jumpToCodeFile(codePath, snap.projectSessionId);
-          else shell.setActiveTab("code");
-        },
-      } : {}),
-    });
+    const openCode = () => {
+      if (!isCurrent()) return;
+      const codePath = changedFiles.find((file) => /\.(?:[cm]?[jt]sx?|gd|json|md|txt|html|css|godot|tscn)$/i.test(file));
+      if (codePath) void context.revisions.jumpToCodeFile(codePath, snap.projectSessionId);
+      else shell.setActiveTab("code");
+    };
+
+    const canResolveOneClick =
+      reason === "changed" && typeof desktop.resolveExternalWorkspaceChanges === "function";
+
+    const resolveExternal = async (mode: "adopt" | "restore"): Promise<void> => {
+      if (!isCurrent() || shell.isAnyWriteRunning() || !desktop.resolveExternalWorkspaceChanges) return;
+      const curSnap = projectState.snapshot;
+      if (!curSnap || curSnap.projectSessionId !== snap.projectSessionId) return;
+      const origSessionId = curSnap.projectSessionId;
+      const token = `ext-${Date.now().toString(36)}`;
+      const capturedRetry =
+        turnState.pendingConflictRetry?.projectSessionId === origSessionId
+          ? turnState.pendingConflictRetry
+          : null;
+      turnState.isMutatingTurn = true;
+      turnState.activeTurnToken = token;
+      turnState.activeTurnPhase = mode === "adopt" ? "同步外部修改并验收" : "备份并恢复上一版本";
+      shell.updateStatusChrome();
+      renderStream();
+      let resumedRetry: (() => void) | null = null;
+      try {
+        const res = await desktop.resolveExternalWorkspaceChanges({
+          projectId: curSnap.project.projectId,
+          projectSessionId: origSessionId,
+          expectedCasVersion: curSnap.pointers.casVersion,
+          mode,
+          turnToken: token,
+        });
+        if (projectState.snapshot?.projectSessionId !== origSessionId || projectState.projectSwitching) return;
+        const latest = await context.projects.refreshSnapshot(origSessionId);
+        if (projectState.snapshot?.projectSessionId !== origSessionId || projectState.projectSwitching) return;
+
+        if (res.ok) {
+          if (mode === "adopt" && res.revision && latest) {
+            stage.setAbState(null);
+            await context.preview.mountPreviewRevision({
+              projectSessionId: origSessionId,
+              revision: res.revision,
+              captureFreeze: true,
+            });
+          } else if (mode === "restore") {
+            context.revisions.resetWorkspaceCode({ keepDirtyDrafts: true });
+          }
+          const msg = mode === "adopt"
+            ? (res.unchanged
+                ? "工作区已同步，无需重复处理"
+                : res.revision
+                  ? `已保留外部修改并保存为 v${res.revision}`
+                  : "已保留外部修改，可以继续操作")
+            : (res.unchanged
+                ? "工作区已是最新保存版本"
+                : "已自动备份外部改动并恢复为上次版本");
+          shell.showToast(msg, 3200);
+          addNote("agent", msg, {
+            ...(res.backupDir ? { subtext: `备份目录：${res.backupDir}` } : {}),
+          });
+          if (capturedRetry) {
+            resumedRetry = capturedRetry.retry;
+            if (turnState.pendingConflictRetry === capturedRetry) {
+              turnState.pendingConflictRetry = null;
+            }
+          }
+        } else if (res.turnResult?.failedDiagnosis) {
+          addNote("agent", "外部修改暂时未能通过试玩检查，可以让 AI 帮你直接修好，或恢复到上次版本。", {
+            failedDiagnosis: res.turnResult.failedDiagnosis,
+            failedIntent: "修复我在外部编辑器中的修改，让游戏正常编译并通过试玩检查。",
+          });
+          shell.showToast("外部修改未通过试玩检查，已提供一键 AI 修复", 4000);
+        } else {
+          const detail = res.turnResult?.errorMessage ?? "无法完成同步";
+          shell.showToast(`同步未完成：${detail}`, 4000);
+        }
+      } catch (err) {
+        if (projectState.snapshot?.projectSessionId === origSessionId) {
+          shell.showToast(`同步失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+        }
+      } finally {
+        if (turnState.activeTurnToken === token) {
+          turnState.isMutatingTurn = false;
+          turnState.activeTurnToken = null;
+          turnState.activeTurnPhase = null;
+          shell.updateStatusChrome();
+        }
+        if (projectState.snapshot?.projectSessionId === origSessionId && !projectState.projectSwitching) {
+          context.tuning.renderTuningPanel();
+          context.assets.renderAssetsPanel();
+          context.revisions.renderVersionPopover();
+          renderStream();
+        }
+      }
+      if (resumedRetry) {
+        resumedRetry();
+      } else {
+        context.turns.drainPromptQueueIfIdle();
+      }
+    };
+
+    const title = reason === "sync_pending"
+      ? "工作区待同步，本次操作已暂停。"
+      : reason === "unverifiable"
+        ? "无法确认工作区文件，本次操作已暂停。"
+        : canResolveOneClick
+          ? "发现项目文件在外部被改动了，已先帮你保住这些改动"
+          : "检测到外部文件修改，本次操作已暂停。";
+    const subtext = canResolveOneClick
+      ? `${files}不用担心，你的修改都完好保留着；点下面任意一个按钮即可一键继续：`
+      : `${files}磁盘上的文件已保留。可打开项目目录，先备份外部修改。`;
+
+    if (canResolveOneClick) {
+      addNote("agent", title, {
+        subtext,
+        extraActions: [
+          {
+            label: "保留外部修改并继续",
+            variant: "primary",
+            onClick: () => void resolveExternal("adopt"),
+          },
+          {
+            label: "恢复上次版本并继续",
+            variant: "outline",
+            onClick: () => void resolveExternal("restore"),
+          },
+          {
+            label: "在代码中查看",
+            variant: "quiet",
+            onClick: openCode,
+          },
+          {
+            label: "打开项目目录",
+            variant: "quiet",
+            onClick: reveal,
+          },
+        ],
+      });
+    } else {
+      addNote("agent", title, {
+        subtext,
+        actionLabel: "打开项目目录",
+        onAction: reveal,
+        ...(reason !== "sync_pending" ? {
+          secondaryActionLabel: "在代码中查看",
+          onSecondaryAction: openCode,
+        } : {}),
+      });
+    }
     shell.showToast(title, 4200);
   }
 
@@ -1407,20 +1543,38 @@ export function createStreamView(context: StreamViewContext) {
           pCard.appendChild(pActions);
           wrap.appendChild(pCard);
         }
-        if (note.actionLabel && note.onAction) {
+        if ((note.actionLabel && note.onAction) || note.extraActions?.length) {
           const actRow = document.createElement("div");
           actRow.className = "card-quick-actions";
-          const actBtn = document.createElement("button");
-          actBtn.className = "outline-btn";
-          actBtn.textContent = note.actionLabel;
-          actBtn.addEventListener("click", note.onAction);
-          actRow.appendChild(actBtn);
+          if (note.actionLabel && note.onAction) {
+            const actBtn = document.createElement("button");
+            actBtn.type = "button";
+            actBtn.className = "outline-btn";
+            actBtn.textContent = note.actionLabel;
+            actBtn.addEventListener("click", note.onAction);
+            actRow.appendChild(actBtn);
+          }
           if (note.secondaryActionLabel && note.onSecondaryAction) {
             const secBtn = document.createElement("button");
+            secBtn.type = "button";
             secBtn.className = "outline-btn";
             secBtn.textContent = note.secondaryActionLabel;
             secBtn.addEventListener("click", note.onSecondaryAction);
             actRow.appendChild(secBtn);
+          }
+          for (const extra of note.extraActions ?? []) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className =
+              extra.variant === "primary"
+                ? "primary-btn"
+                : extra.variant === "quiet"
+                  ? "quiet-btn"
+                  : "outline-btn";
+            btn.textContent = extra.label;
+            btn.disabled = shell.isAnyWriteRunning();
+            btn.addEventListener("click", extra.onClick);
+            actRow.appendChild(btn);
           }
           wrap.appendChild(actRow);
         }

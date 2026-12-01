@@ -59,6 +59,11 @@ export interface StreamNote {
   onAction?: () => void;
   secondaryActionLabel?: string;
   onSecondaryAction?: () => void;
+  extraActions?: Array<{
+    label: string;
+    onClick: () => void;
+    variant?: "primary" | "outline" | "quiet";
+  }>;
 }
 
 export function makeTurnToken(prefix: string): string {
@@ -151,6 +156,11 @@ export function createWorkbenchState() {
       liveTimeline: [] as TurnTimelineStep[],
       isBootstrapping: false,
       isMutatingTurn: false,
+      pendingConflictRetry: null as {
+        projectSessionId: string;
+        label: string;
+        retry: () => void;
+      } | null,
     },
     settings: {
       aiSettings: { ...DEFAULT_AI_SETTINGS } as AiSettings,

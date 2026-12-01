@@ -110,6 +110,7 @@ export const IPC_CHANNELS = {
   readWorkspaceFile: "pressmake:readWorkspaceFile",
   readWorkspaceMediaAsset: "pressmake:readWorkspaceMediaAsset",
   submitManualFileEdit: "pressmake:submitManualFileEdit",
+  resolveExternalWorkspaceChanges: "pressmake:resolveExternalWorkspaceChanges",
   listManagedProjects: "pressmake:listManagedProjects",
   renameProject: "pressmake:renameProject",
   deleteProject: "pressmake:deleteProject",
@@ -505,6 +506,7 @@ export interface MainToWorkerRpcRequest {
     | "readWorkspaceFile"
     | "readWorkspaceMediaAsset"
     | "submitManualFileEdit"
+    | "resolveExternalWorkspaceChanges"
     | "renameProject"
     | "getProjectStorageStats"
     | "pruneProjectCache"

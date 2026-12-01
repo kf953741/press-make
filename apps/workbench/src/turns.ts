@@ -898,7 +898,16 @@ export function createTurnController(context: TurnControllerContext) {
         await showStaleFailureCandidate(origSessionId, opts?.resumeCandidateBaseline);
         return;
       }
-      if (res.workspaceConflict) return;
+      if (res.workspaceConflict) {
+        turnState.pendingConflictRetry = {
+          projectSessionId: origSessionId,
+          label: "继续刚才的 AI 修改",
+          retry: () => {
+            void runAiAgentTurn(prompt, opts);
+          },
+        };
+        return;
+      }
       const latest = await context.projects.refreshSnapshot(origSessionId);
       if (projectState.snapshot?.projectSessionId !== origSessionId || projectState.projectSwitching) return;
       context.tuning.renderTuningPanel();
@@ -1402,6 +1411,9 @@ export function createTurnController(context: TurnControllerContext) {
       }
 
       if (type === "turn_started") {
+        if (!seqEv.turnToken?.startsWith("ext-")) {
+          turnState.pendingConflictRetry = null;
+        }
         if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken) {
           settleComposerTurnStart(seqEv.turnToken, true);
         }

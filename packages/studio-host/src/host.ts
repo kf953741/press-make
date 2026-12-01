@@ -181,6 +181,7 @@ import {
   ReadWorkspaceMediaAssetRequestSchema,
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
+  ResolveExternalWorkspaceChangesRequestSchema,
   SaveProjectSkillRequestSchema,
   SetProviderSecretRequestSchema,
   StartDraftPreviewRequestSchema,
@@ -238,6 +239,8 @@ import {
   type SealedArtifactEntryPayload,
   type RenameProjectRequest,
   type ResetChatSessionRequest,
+  type ResolveExternalWorkspaceChangesRequest,
+  type ResolveExternalWorkspaceChangesResult,
   type ResumeFailureContext,
   type SaveProjectSkillRequest,
   type SetProviderSecretRequest,
@@ -267,6 +270,7 @@ import {
 } from "./single-file-export.js";
 import { writeAtomicExportFile } from "./export-destination.js";
 import { buildExportTargetPackage } from "./export-targets/index.js";
+import { isPureGodotEditorSideEffect } from "./godot-editor-noise.js";
 
 export type BootstrapState = "uninitialized" | "bootstrapping_v1" | "ready" | "needs_repair";
 
@@ -2968,10 +2972,206 @@ export class StudioHost {
       }, err);
     });
     if (changes) {
+      if (ctx.project.engineId === "godot-4") {
+        const baselineSnap = await ctx.store.openSourceSnapshot(baselineSourceRev).catch(() => null);
+        if (baselineSnap && await isPureGodotEditorSideEffect(ctx.canonicalWorkspaceDir, baselineSnap, signal)) {
+          return;
+        }
+      }
       throw new WorkspaceEditConflictError("The active workspace differs from the committed source. External edits were preserved.", {
         reason: "changed", ...changes,
       });
     }
+  }
+
+  /**
+   * Beginner-friendly one-click resolution for genuine external workspace edits:
+   * - `restore`: atomically backs up displaced external files to `.pressmake/restore-.../backup/`
+   *   and restores the clean committed baseline to disk.
+   * - `adopt`: snapshots current disk files and validates/builds/playtests them through the
+   *   authoritative TurnOrchestrator gate (committing verified vN+1, or returning diagnosis).
+   */
+  async resolveExternalWorkspaceChanges(
+    rawReq: ResolveExternalWorkspaceChangesRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<ResolveExternalWorkspaceChangesResult> {
+    const req = ResolveExternalWorkspaceChangesRequestSchema.parse(rawReq);
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before resolving workspace changes: ${ctx.repairReason ?? "unknown"}`);
+    }
+
+    const turnToken = req.turnToken ?? turnOpts?.turnToken;
+    return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+      const signal = abortController.signal;
+      const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+      if (!sync) throw new Error("Project missing from ledger");
+      if (sync.casVersion !== req.expectedCasVersion) {
+        throw new LedgerConflictError("Project state changed while resolving external edits; please retry.");
+      }
+      if (sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
+        throw new WorkspaceEditConflictError("Active workspace synchronization is pending.", {
+          reason: "sync_pending", changedFiles: [], changedFileCount: 0,
+        });
+      }
+
+      const baselineSourceRev =
+        sync.previewRev !== null
+          ? (ctx.ledger.getRevision(ctx.project.projectId, sync.previewRev)?.sourceRev ?? null)
+          : sync.baselineSourceRev;
+      if (!baselineSourceRev) {
+        throw new Error("Missing baseline source snapshot for active project");
+      }
+
+      if (req.mode === "restore") {
+        const { leaseId, workerEpoch } = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+        let backupDir: string | undefined;
+        try {
+          const liveDigest = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
+          if (liveDigest === baselineSourceRev) {
+            return {
+              ok: true,
+              mode: "restore" as const,
+              unchanged: true,
+              snapshot: await this.getProjectState(),
+            };
+          }
+          await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
+            backupDir = await ctx.store.restoreSource(baselineSourceRev, ctx.canonicalWorkspaceDir, {
+              retainBackup: true,
+              beforeApply: async () => {
+                signal.throwIfAborted();
+                this.assertNotClosing(ctx);
+                ctx.ledger.assertActiveLease(ctx.project.projectId, leaseId, workerEpoch);
+              },
+            });
+          });
+          return {
+            ok: true,
+            mode: "restore" as const,
+            ...(backupDir ? { backupDir } : {}),
+            snapshot: await this.getProjectState(),
+          };
+        } finally {
+          this.safeReleaseMaintenanceLease(ctx, leaseId);
+        }
+      }
+
+      // mode === "adopt"
+      const { sourceRev: adoptedSourceRev } = await ctx.store.snapshotSource(ctx.canonicalWorkspaceDir);
+      if (adoptedSourceRev === baselineSourceRev) {
+        return {
+          ok: true,
+          mode: "adopt" as const,
+          unchanged: true,
+          snapshot: await this.getProjectState(),
+        };
+      }
+
+      if (sync.previewRev === null) {
+        const { leaseId, workerEpoch } = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+        try {
+          await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
+            signal.throwIfAborted();
+            this.assertNotClosing(ctx);
+            await this.verifyActiveWorkspace(ctx, adoptedSourceRev, signal);
+            const committedVersion = ctx.ledger.commitUpdatedBaseline({
+              projectId: ctx.project.projectId,
+              leaseId,
+              workerEpoch,
+              expectedCasVersion: req.expectedCasVersion,
+              previousSourceRev: baselineSourceRev,
+              sourceRev: adoptedSourceRev,
+            });
+            ctx.ledger.completeWorkspaceSync({
+              projectId: ctx.project.projectId,
+              attemptId: leaseId,
+              expectedWorkerEpoch: workerEpoch,
+              expectedCasVersion: committedVersion,
+            });
+          });
+          return {
+            ok: true,
+            mode: "adopt" as const,
+            snapshot: await this.getProjectState(),
+          };
+        } finally {
+          this.safeReleaseMaintenanceLease(ctx, leaseId);
+        }
+      }
+
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      const summary = req.summary?.trim() || "采纳外部编辑器修改";
+      const preservedSnap =
+        ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ??
+        (await (await createDeterministicStudioSession()).exportSnapshot());
+
+      const adoptSession: CodingSession = {
+        adapterKind:
+          preservedSnap.adapterKind === "codex-cli"
+            ? "codex-cli"
+            : preservedSnap.adapterKind === "pi-sdk"
+              ? "pi-sdk"
+              : "mock",
+        async run(runReq) {
+          signal.throwIfAborted();
+          await ctx.store.restoreSource(adoptedSourceRev, runReq.workspaceDir);
+          return {
+            attemptId: runReq.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: summary,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: "external-sync",
+            modelId: "external-workspace-adopt",
+            snapshot: preservedSnap,
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return preservedSnap;
+        },
+        async restore() {},
+      };
+
+      const turnResult = await this.runOrchestratedTurn({
+        ctx,
+        kind: "edit",
+        turnToken,
+        abortController,
+        sessionOverride: adoptSession,
+        expectedLiveSourceRev: adoptedSourceRev,
+        allowCustomInstructionsChange: true,
+        allowArtDirectionChange: true,
+        maxAiRepairRounds: 0,
+        command: {
+          commandId: `studio-adopt-ext-${randomUUID().slice(0, 8)}`,
+          projectId: ctx.project.projectId,
+          expectedRevision: sync.previewRev,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: latestProj.pointers.workerEpoch,
+          kind: "edit",
+          prompt: summary,
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        },
+      });
+
+      return {
+        ok: Boolean(turnResult.committed),
+        mode: "adopt" as const,
+        ...(turnResult.revision ? { revision: turnResult.revision.revision } : {}),
+        turnResult,
+        snapshot: await this.getProjectState(),
+      };
+    });
   }
 
   /**
@@ -5272,6 +5472,7 @@ export class StudioHost {
     onSqlCommitted?: () => void;
     sessionOverride?: CodingSession;
     manualEdits?: SubmitManualFileEditRequest["edits"];
+    expectedLiveSourceRev?: string;
     verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
     metadataOnly?: boolean;
     authorizedRuleChangeIds?: readonly string[];
@@ -5365,7 +5566,13 @@ export class StudioHost {
         },
         {
           signal: abortController.signal,
-          verifyActiveWorkspace: (baseline) => this.verifyActiveWorkspace(ctx, baseline, abortController.signal, params.manualEdits),
+          verifyActiveWorkspace: (baseline) =>
+            this.verifyActiveWorkspace(
+              ctx,
+              params.expectedLiveSourceRev ?? baseline,
+              abortController.signal,
+              params.manualEdits,
+            ),
           ...(params.metadataOnly ? { metadataOnly: true } : {}),
           ...(params.verifyCandidateArtifact ? { verifyCandidateArtifact: params.verifyCandidateArtifact } : {}),
           ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
