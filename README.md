@@ -1,20 +1,32 @@
-![Press Make — Local-First Desktop AI Game Studio](./docs/images/banner-en.jpg)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./brand/pressmake-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./brand/pressmake-lockup-light.svg" />
+    <img alt="Press Make" src="./brand/pressmake-lockup-dark.svg" width="340" />
+  </picture>
+</p>
 
-# Press Make
+<p align="center">
+  <strong>Local-first desktop AI game studio</strong> for building, playtesting, and shipping <strong>Phaser 2D</strong>, <strong>Three.js 3D</strong>, and <strong>Godot 4</strong> games in one window — using your choice of AI tools.
+</p>
 
-**Press Make** is a local-first desktop AI game studio for building, playtesting, and shipping **Phaser 2D**, **Three.js 3D**, and **Godot 4** games in one window — using your choice of AI tools.
+<p align="center">
+  <a href="#why-press-make">Why Press Make</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
+  <a href="#whats-inside-the-studio">What's inside</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-[Why Press Make](#why-press-make) · [How it works](#how-it-works) · [What's inside](#whats-inside-the-studio) · [Quick start](#quick-start) · [简体中文](./README.zh-CN.md)
+![Maquette of a game stage surrounded by a slider panel, a model turntable, a sound console, and a clapperboard.](./docs/images/showcase.jpg)
+
+*Feel sliders & stage editing · 2D & 3D asset workshop · Sound & voice · Record, publish & export*
 
 ## Why Press Make
 
 - **Edit on the stage.** Pause any frame to circle what needs changing, pick objects from the live scene tree, or tune movement with live feel sliders.
 - **Keep the last playable build.** AI edits build and run automated desktop and simulated phone checks in a separate copy first, so failed updates never overwrite your game.
 - **Keep projects local and bring your own AI.** Projects stay on your computer, work across Phaser 2D, Three.js 3D, and Godot 4, and connect to Codex CLI, Claude Code, API keys, or local models.
-
-![Maquette of a game stage surrounded by a slider panel, a model turntable, a sound console, and a clapperboard.](./docs/images/showcase.jpg)
-
-*Feel sliders & stage editing · 2D & 3D asset workshop · Sound & voice · Record, publish & export*
 
 ## How it works
 

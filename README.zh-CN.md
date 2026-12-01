@@ -1,20 +1,32 @@
-![Press Make — 本地优先桌面 AI 游戏工作室](./docs/images/banner-zh.jpg)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./brand/pressmake-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./brand/pressmake-lockup-light.svg" />
+    <img alt="Press Make" src="./brand/pressmake-lockup-dark.svg" width="340" />
+  </picture>
+</p>
 
-# Press Make
+<p align="center">
+  <strong>本地优先的桌面 AI 游戏工作室</strong>——在同一个窗口里，用你自己的 AI 创作、自动试玩并发布 <strong>Phaser 2D</strong>、<strong>Three.js 3D</strong> 与 <strong>Godot 4</strong> 游戏。
+</p>
 
-**Press Make** 是一款本地优先的桌面 AI 游戏工作室——在同一个窗口里，用你自己的 AI 创作、自动试玩并发布 **Phaser 2D**、**Three.js 3D** 与 **Godot 4** 游戏。
+<p align="center">
+  <a href="#为什么选择-press-make">核心优势</a> &nbsp;·&nbsp;
+  <a href="#如何工作">工作方式</a> &nbsp;·&nbsp;
+  <a href="#工作室里有什么">功能一览</a> &nbsp;·&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="./README.md">English</a>
+</p>
 
-[核心优势](#为什么选择-press-make) · [工作方式](#如何工作) · [功能一览](#工作室里有什么) · [快速开始](#快速开始) · [English](./README.md)
+![微缩游戏舞台，周围有滑条面板、模型转台、音效控制台和场记板。](./docs/images/showcase.jpg)
+
+*手感滑条与舞台编辑 · 2D 与 3D 素材工坊 · 音效与配音 · 录制、发布与导出*
 
 ## 为什么选择 Press Make
 
 - **在舞台上圈选修改。** 暂停任意画面圈出想改的地方、点场景树选对象，或边玩边拖滑条调整手感。
 - **检查失败时保留上一版。** AI 改动先在独立副本构建并跑桌面与模拟手机自动试玩，没通过不会覆盖当前舞台。
 - **项目留在本机，AI 自己选。** 文件保存在自己电脑上，支持 Phaser 2D、Three.js 3D 与 Godot 4，可接 Codex CLI、Claude Code、自有密钥或本地模型。
-
-![微缩游戏舞台，周围有滑条面板、模型转台、音效控制台和场记板。](./docs/images/showcase.jpg)
-
-*手感滑条与舞台编辑 · 2D 与 3D 素材工坊 · 音效与配音 · 录制、发布与导出*
 
 ## 如何工作
 
