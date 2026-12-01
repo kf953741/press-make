@@ -2,6 +2,8 @@ export type StudioEngineId = "phaser-2d" | "three-3d" | "godot-4";
 
 export type ArchetypeId =
   | "slope-glide-3d"
+  | "ocean-skiff-3d"
+  | "street-racer-3d"
   | "sky-flight-3d"
   | "cozy-ferry-3d"
   | "arena-defense-3d"
@@ -333,6 +335,41 @@ interface RouteRule {
   readonly directorHint: string;
 }
 
+const THREE_RUNTIME_ROUTES = {
+  "street-racer-3d": {
+    archetypeId: "street-racer-3d",
+    requiresAnimatedRig: false,
+    requiresSurfaceTrails: true,
+    directorHint:
+      "Build a Need-for-Speed-style 3D midnight street drift racer on @pressmake/three-runtime (SplineRoadTrack + ArcadeCarController + createWetAsphaltRoad with shader underglow + createDualTireSkidSystem + createNitroExhaustSystem + FollowCamera3C + ContactVfx + LayeredAudio) with 3 AI rival supercars, drift-to-charge nitro, twin cobalt flames, and real live tuning sliders.",
+  },
+  "ocean-skiff-3d": {
+    archetypeId: "ocean-skiff-3d",
+    requiresAnimatedRig: true,
+    requiresSurfaceTrails: true,
+    directorHint:
+      "Build a 3D stylized ocean hydrofoil wave-riding game on @pressmake/three-runtime (OceanWaveField + HydrofoilSkiffController + createOceanSurface + createRibbonWakeSystem + createVolumetricBeacon + createWhirlpoolVortex + scatterInstancedOceanProps + blendAtmosphereStormMood + loadActorWithContract) with trim-charge crest launches and storm-clearing lighthouses.",
+  },
+} as const;
+
+export function findThreeRuntimeArchetype(archetypeId?: string) {
+  if (archetypeId === "street-racer-3d" || archetypeId === "ocean-skiff-3d") return THREE_RUNTIME_ROUTES[archetypeId];
+  return undefined;
+}
+
+function makeRuntimeRoute(archetype: NonNullable<ReturnType<typeof findThreeRuntimeArchetype>>, matchedCues: string[], confidence: number): PromptRouteDecision {
+  return {
+    archetypeId: archetype.archetypeId,
+    engineId: "three-3d",
+    skeletonId: "sand-kite-rescue",
+    confidence,
+    matchedCues,
+    runtimePackages: ["three", "@pressmake/three-runtime"],
+    recommendedSkills: ["game-studio", "three-3d-creator", "3d-asset-pipeline", "visual-juice-vfx", "game-playtest-qa"],
+    directorHint: archetype.directorHint,
+  };
+}
+
 const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
   {
     skeletonId: "sand-kite-rescue",
@@ -389,7 +426,7 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
   },
   {
     skeletonId: "pixel-dash",
-    patterns: [/横版|平台跳跃|像素.*跑酷|跑酷|跳跃.*冲刺|\bplatformer\b|\bside.?scroll\b|\bpixel.*dash\b|\brooftop\b/i],
+    patterns: [/横版|平台跳跃|像素.*跑酷|跑酷|跳跃.*冲刺|\bplatformer\b|\bside[ -]?scroll(?:er|ing)?\b|\bpixel.*dash\b|\brooftop\b/i],
     directorHint: "Use the 2D 3C platformer archetype with coyote time, jump buffering, and air dash.",
   },
   {
@@ -420,12 +457,32 @@ export function routePromptToArchetype(
 ): PromptRouteDecision {
   const text = prompt.trim();
   const preferRuntime = opts?.preferIndependent3DRuntime ?? opts?.preferThreeRuntime;
-  const dimension = /\b2d\b|二维/i.test(text) ? 2 : /\b3d\b|三维|立体/i.test(text) ? 3 : undefined;
-  const engine = opts?.preferredEngineId ?? (/\bgodot\b|\bgdscript\b/i.test(text) ? "godot-4"
+  const dimension = /\b(?:godot4?\s*)?2d\b|二维/i.test(text) ? 2 : /\b(?:godot4?\s*)?3d\b|三维|立体/i.test(text) ? 3 : undefined;
+  const implicit2D = /像素|横版|竖屏|肉鸽|\bpixel(?:[ -]art)?\b|\bplatformer\b|\bside[ -]?scroll|\broguelike\b|\bbullet\s*heaven\b/i.test(text);
+  const engine = opts?.preferredEngineId ?? (/\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?\b|\bgdscript\b/i.test(text) ? "godot-4"
     : /\bphaser\b/i.test(text) ? "phaser-2d" : /\bthree(?:\.js)?\b|\bwebgpu\b/i.test(text) ? "three-3d"
-    : dimension === 2 ? "phaser-2d" : dimension === 3 ? "three-3d" : undefined);
-  const wants3D = dimension === 3 || /雪山|滑雪|滑沙|沙海|滑翔|赛车|卡丁|第三人称|开放世界|追尾|机甲|海岛|地形/i.test(text);
+    : dimension === 3 ? "three-3d" : dimension === 2 || implicit2D ? "phaser-2d" : undefined);
+  const wants3D = dimension === 3 || /雪山|滑雪|滑沙|沙海|滑翔|赛车|飙车|漂移|超跑|极品飞车|水翼|灯塔|海浪|卡丁|第三人称|开放世界|追尾|机甲|海岛|地形/i.test(text);
   const wantsPortrait = /9:16|竖屏|试玩广告|单指/i.test(text);
+
+  if ((!engine || engine === "three-3d") && dimension !== 2) {
+    const street = text.match(/极品飞车|赛车|飙车|漂移.*氮气|氮气.*漂移|\bneed\s*for\s*speed\b|\b(?:street|drift|car)\s*rac(?:e[rs]?|ing)\b|\brace\s*cars?\b/gi) ?? [];
+    const streetDetails = text.match(/超跑|卡丁|\bnfs\b|\bsupercars?\b|\bnitro\b|\basphalt\b/gi) ?? [];
+    const ocean = text.match(/水翼(?:艇|竞速)?|海上.*冲浪|\bhydrofoils?\b|\btidebreaker\b|\bocean\s*surf(?:ing)?\b|\bwave[ -]rid(?:e[rs]?|ing)\b/gi) ?? [];
+    const oceanDetails = text.match(/海蚀拱门|点亮灯塔|灯塔|\bsea\s*arch\b|\blighthouses?\b/gi) ?? [];
+    const runtimeMatch = (
+      id: keyof typeof THREE_RUNTIME_ROUTES, strong: string[], details: string[], corroboration: RegExp,
+    ) => {
+      const supportingCue = corroboration.exec(text)?.[0];
+      if (!strong.length && !(details.length && supportingCue)) return undefined;
+      const cues = [...new Set([...strong, ...details, ...(supportingCue ? [supportingCue] : [])])];
+      return makeRuntimeRoute(THREE_RUNTIME_ROUTES[id], cues, Math.min(96, 72 + cues.length * 8) / 100);
+    };
+    const streetRoute = runtimeMatch("street-racer-3d", street, streetDetails, /漂移|\b(?:drift|drifting|racing|roadster)\b/i);
+    const oceanRoute = runtimeMatch("ocean-skiff-3d", ocean, oceanDetails, /海浪|海上|快艇|\b(?:ocean|waves?|skiff|motorboat)\b/i);
+    if (streetRoute && (!oceanRoute || street.length >= ocean.length)) return streetRoute;
+    if (oceanRoute) return oceanRoute;
+  }
 
   let best: { tpl: CanonicalTemplateSpec; score: number } | null = null;
 
@@ -495,13 +552,19 @@ export function resolveArchetypeSkills(params: {
   prompt?: string;
   engineId?: StudioEngineId;
   skeletonId?: string;
+  archetypeId?: string;
   explicitSkills?: readonly string[];
 }): SkillSelectionResult {
   const matchedTemplate = params.skeletonId
     ? CANONICAL_TEMPLATE_CATALOG.find((t) => t.skeletonId === params.skeletonId)
     : undefined;
 
-  const route = matchedTemplate
+  const runtimeArchetype = params.engineId === undefined || params.engineId === "three-3d"
+    ? findThreeRuntimeArchetype(params.archetypeId)
+    : undefined;
+  const route = runtimeArchetype
+    ? makeRuntimeRoute(runtimeArchetype, [runtimeArchetype.archetypeId], 1)
+    : matchedTemplate
     ? {
         archetypeId: matchedTemplate.archetypeId,
         engineId: matchedTemplate.engineId,

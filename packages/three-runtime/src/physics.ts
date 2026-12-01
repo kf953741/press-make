@@ -2,6 +2,17 @@ import { ContactBus, type SurfaceMaterial, type Vec3Tuple } from "./contact-bus.
 
 export const FIXED_DT = 1 / 60;
 
+export function safeVehicleTimeStep(dt: number): number {
+  return Number.isFinite(dt) && dt > 0 ? Math.max(0.0001, Math.min(0.1, dt)) : FIXED_DT;
+}
+
+export function validateGeometryCount(count: number, name: string, min: number, max: number): number {
+  if (!Number.isSafeInteger(count) || count < min || count > max) {
+    throw new RangeError(`${name} must be an integer from ${min} to ${max}`);
+  }
+  return count;
+}
+
 export function createSeededRng(seed: number): () => number {
   let state = (seed | 0) ^ 0x9e3779b9;
   return () => {

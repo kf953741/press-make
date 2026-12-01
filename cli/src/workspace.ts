@@ -4,6 +4,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   buildPlayOriginUrl,
+  findThreeRuntimeArchetype,
+  QualityTierSchema,
+  routePromptToArchetype,
   type CodingSession,
   type EngineAdapter,
   type ProjectMeta,
@@ -54,6 +57,7 @@ export async function initLocalProject(params: {
   targetDir: string;
   name: string;
   skeletonId?: string;
+  archetypeId?: string;
 }): Promise<{ project: ProjectMeta; workspaceDir: string }> {
   const resolvedSkeletonId = params.skeletonId?.trim() ?? "sunlit-cove";
   if (!resolvedSkeletonId) throw new Error("--skeleton requires a non-empty template ID");
@@ -173,6 +177,7 @@ export async function initLocalProject(params: {
       name: params.name,
       engineId: engine.id,
       skeletonId: resolvedSkeletonId,
+      ...(params.archetypeId ? { archetypeId: params.archetypeId } : {}),
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };
@@ -344,6 +349,7 @@ export async function runCliCommand(
     env.GITHUB_TOKEN,
   ];
   const [cmd, ...rest] = argv;
+  let playtestJson = false;
   if (!cmd || cmd === "--help" || cmd === "-h") {
     return {
       exitCode: 0,
@@ -352,9 +358,10 @@ export async function runCliCommand(
         "",
         "Commands:",
         `  pressmake init <dir> [--name <title>] [--skeleton ${[...STUDIO_TEMPLATE_CATALOG.map((template) => template.skeletonId), "blank"].join("|")}]`,
+        "  pressmake init <dir> [--name <title>] [--prompt <idea>] [--skeleton ...]",
         "  pressmake status [dir]",
         "  pressmake build [dir]",
-        "  pressmake playtest [dir] [--seed 42]",
+        "  pressmake playtest [dir] [--seed 42] [--json] [--require-quality deliverable|playable_needs_polish]",
         "  pressmake commit [dir] [--message <summary>]",
         "  pressmake tune [dir] <key=value>...",
         "  pressmake rollback [dir] <targetRevision>",
@@ -371,21 +378,26 @@ export async function runCliCommand(
 
   try {
     if (cmd === "init") {
-      const targetDir = rest[0] ?? ".";
-      const skeletonId = readFlag(rest, "--skeleton")?.trim();
-      if (rest.includes("--skeleton") && (!skeletonId || skeletonId.startsWith("--"))) {
-        throw new Error("--skeleton requires a non-empty template ID");
-      }
+      const { dir: targetDir, values } = parseProjectArgs(rest, ["--skeleton", "--prompt", "--name"]);
+      const explicitSkeleton = values.get("--skeleton");
+      const promptArg = values.get("--prompt");
+      const route = !explicitSkeleton && promptArg ? routePromptToArchetype(promptArg, { preferThreeRuntime: true }) : null;
+      const skeletonId = explicitSkeleton ?? route?.skeletonId;
       const templateMeta = findStudioTemplate(skeletonId);
-      const name = readFlag(rest, "--name") ?? templateMeta?.name ?? "Sunlit Cove";
+      const name = values.get("--name") ?? templateMeta?.name ?? "Sunlit Cove";
       const { project, workspaceDir } = await initLocalProject({
         targetDir,
         name,
         ...(skeletonId !== undefined ? { skeletonId } : {}),
+        ...(route && findThreeRuntimeArchetype(route.archetypeId) ? { archetypeId: route.archetypeId } : {}),
       });
       return {
         exitCode: 0,
-        stdout: `Initialized Press Make project "${project.name}" (${project.projectId}) at ${workspaceDir}\nEngine: ${project.engineId} | Skeleton: ${project.skeletonId}`,
+        stdout: [
+          `Initialized Press Make project "${project.name}" (${project.projectId}) at ${workspaceDir}`,
+          `Engine: ${project.engineId} | Skeleton: ${project.skeletonId}`,
+          ...(route ? [`Routed archetype: ${route.archetypeId} (confidence=${route.confidence})`] : []),
+        ].join("\n"),
         stderr: "",
       };
     }
@@ -472,8 +484,15 @@ export async function runCliCommand(
     }
 
     if (cmd === "playtest") {
-      const dir = rest[0] && !rest[0].startsWith("--") ? rest[0] : ".";
-      const rawSeed = readFlag(rest, "--seed");
+      const { dir, values, asJson } = parseProjectArgs(rest, ["--seed", "--require-quality"], true);
+      const qualityFlag = values.get("--require-quality");
+      const requireQuality = qualityFlag === undefined ? undefined : QualityTierSchema.safeParse(qualityFlag);
+      if (requireQuality && !requireQuality.success) {
+        throw new Error(`Unknown --require-quality tier "${qualityFlag}". Expected ${QualityTierSchema.options.join(", ")}.`);
+      }
+      playtestJson = asJson;
+      const minimumTier = requireQuality?.data;
+      const rawSeed = values.get("--seed");
       const parsedSeed =
         rawSeed !== undefined && /^-?\d+$/.test(rawSeed.trim())
           ? Number.parseInt(rawSeed.trim(), 10)
@@ -514,7 +533,10 @@ export async function runCliCommand(
         }
         const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
         if (!policy) throw new Error("Project has no trusted playtest policy");
-        const profile = policy.profile;
+        const needs3DQuality = minimumTier !== undefined &&
+          (policy.profile.engineId === "three-3d" || policy.profile.skeletonId === "puzzle-room-3d" ||
+            (policy.profile.engineId === "godot-4" && policy.profile.defaultSceneId === "puzzle-room-main"));
+        const profile = needs3DQuality ? { ...policy.profile, requireHardware3D: true } : policy.profile;
         const evDir = path.join(ctx.store.evidenceDir, `cli-${Date.now()}`);
         const evidence = await ctx.playtest.run({
           artifact: sealed,
@@ -525,16 +547,44 @@ export async function runCliCommand(
           evidenceBaseDir: ctx.store.storeRoot,
         });
         const passed = evidence.assertions.filter((a) => a.passed).length;
+        const qa = evidence.qualityAssessment;
+        const qualityOk = minimumTier === undefined ||
+          (qa !== undefined && QualityTierSchema.options.indexOf(qa.tier) <= QualityTierSchema.options.indexOf(minimumTier));
+        const ok = evidence.promotable && qualityOk;
+        if (asJson) {
+          return {
+            exitCode: ok ? 0 : 1,
+            stdout: JSON.stringify(
+              {
+                ok,
+                promotable: evidence.promotable,
+                verificationLevel: evidence.verificationLevel,
+                artifactLabel: sealed.artifactDigestLabel,
+                assertionsPassed: passed,
+                assertionsTotal: evidence.assertions.length,
+                qualityAssessment: qa ?? null,
+                evidenceDir: evDir,
+              },
+              null,
+              2,
+            ),
+            stderr: "",
+          };
+        }
         return {
-          exitCode: evidence.promotable ? 0 : 1,
+          exitCode: ok ? 0 : 1,
           stdout: [
-            `Playtest ${evidence.promotable ? "PASSED" : "FAILED"} (${evidence.verificationLevel}) in ${evidence.durationMs}ms`,
+            `Playtest ${ok ? "PASSED" : "FAILED"} (${evidence.verificationLevel}) in ${evidence.durationMs}ms`,
             `  artifactLabel: ${sealed.artifactDigestLabel}`,
             `  assertions:    ${passed}/${evidence.assertions.length}`,
+            ...(qa ? [`  quality:       ${qa.tier} (${qa.score0to10}/10, backend=${qa.renderBackend})`] : []),
             `  frames:        ${evidence.contactSheetPaths.length} PNG(s) in ${evDir}/frames`,
             ...evidence.assertions
               .filter((a) => !a.passed)
               .map((a) => `  FAIL [${a.viewportId}:${a.id}] ${a.message ?? a.name}`),
+            ...(!qualityOk
+              ? [`  FAIL [quality-gate] required=${minimumTier}, actual=${qa?.tier ?? "missing"}`]
+              : []),
           ].join("\n"),
           stderr: "",
         };
@@ -909,13 +959,42 @@ export async function runCliCommand(
 
     return { exitCode: 1, stdout: "", stderr: `Unknown command: ${cmd}` };
   } catch (err) {
-    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = redactSecrets(err instanceof Error ? err.message : String(err), activeSecrets);
     return {
       exitCode: 1,
-      stdout: "",
-      stderr: redactSecrets(rawMessage, activeSecrets),
+      stdout: playtestJson ? JSON.stringify({ ok: false, error: message }) : "",
+      stderr: message,
     };
   }
+}
+
+function parseProjectArgs(args: readonly string[], valueFlags: readonly string[], allowJson = false) {
+  const hasDir = args[0] !== undefined && !args[0].startsWith("-");
+  const dir = hasDir ? args[0]! : ".";
+  const values = new Map<string, string>();
+  let asJson = false;
+  for (let i = hasDir ? 1 : 0; i < args.length; i++) {
+    const arg = args[i]!;
+    const eq = arg.indexOf("=");
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (flag === "--json" && allowJson) {
+      const next = args[i + 1];
+      if (eq !== -1 || (next !== undefined && !next.startsWith("-"))) {
+        throw new Error("--json does not take a value");
+      }
+      asJson = true;
+      continue;
+    }
+    if (!valueFlags.includes(flag)) throw new Error(`Unexpected argument: ${arg}`);
+    if (values.has(flag)) throw new Error(`Duplicate option: ${flag}`);
+    const rawValue = eq === -1 ? args[++i] : arg.slice(eq + 1);
+    const value = rawValue?.trim();
+    if (!value || (value.startsWith("-") && !(flag === "--seed" && /^-\d+$/.test(value)))) {
+      throw new Error(`${flag} requires a non-empty value`);
+    }
+    values.set(flag, value);
+  }
+  return { dir, values, asJson };
 }
 
 function readFlag(args: readonly string[], flag: string): string | undefined {

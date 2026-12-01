@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CANONICAL_TEMPLATE_CATALOG, routePromptToArchetype } from "./catalog.js";
+import { CANONICAL_TEMPLATE_CATALOG, resolveArchetypeSkills, routePromptToArchetype } from "./catalog.js";
 
 describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", () => {
   it("exposes unique skeletons with complete runtime and skill metadata", () => {
@@ -58,4 +58,38 @@ it("retains engine and dimension intent, selects whole-word cues, and uses the f
   expect(routePromptToArchetype("ski in Godot 3D").skeletonId).toBe("puzzle-room-3d");
   expect(routePromptToArchetype("Godot 2D sand rescue").skeletonId).toBe("lantern-hopper");
   expect(routePromptToArchetype("a Three.js skill tree").engineId).toBe("three-3d");
+
+  const ocean = routePromptToArchetype("做一个 3D 水翼竞速游戏，冲过海蚀拱门点亮灯塔");
+  expect(ocean.archetypeId).toBe("ocean-skiff-3d");
+  expect(ocean.engineId).toBe("three-3d");
+  expect(ocean.runtimePackages).toContain("@pressmake/three-runtime");
+  expect(ocean.directorHint).toContain("HydrofoilSkiffController");
+
+  const nfs = routePromptToArchetype("做一个类似极品飞车的午夜雨夜漂移氮气赛车游戏");
+  expect(nfs.archetypeId).toBe("street-racer-3d");
+  expect(nfs.engineId).toBe("three-3d");
+  expect(nfs.runtimePackages).toContain("@pressmake/three-runtime");
+  expect(nfs.directorHint).toContain("ArcadeCarController");
+
+  for (const route of [ocean, nfs]) {
+    expect(CANONICAL_TEMPLATE_CATALOG.some(t => t.skeletonId === route.skeletonId)).toBe(true);
+    const selected = resolveArchetypeSkills({ ...route, prompt: "Tune the camera and the controls", explicitSkills: ["my-skill"] });
+    expect(selected.route.archetypeId).toBe(route.archetypeId);
+    expect(selected.route.directorHint).toBe(route.directorHint);
+    expect(selected.skillSlugs).toEqual(["my-skill", ...route.recommendedSkills]);
+  }
+  expect(resolveArchetypeSkills({ engineId: "three-3d", skeletonId: "sand-kite-rescue" }).route.archetypeId).toBe("slope-glide-3d");
+});
+
+it.each([
+  ["A pixel-art platformer inside a lighthouse", "phaser-2d", "pixel-dash"],
+  ["A roguelike with a nitro perk and a lighthouse boss", "phaser-2d", "neon-survivor"],
+  ["NFS themed pixel-art side scroller", "phaser-2d", "pixel-dash"],
+  ["A lighthouse garden with planting and irrigation", "phaser-2d", "cozy-garden"],
+  ["A snowboarding course with an NFS billboard", "three-3d", "alpine-drift"],
+  ["Godot4 platformer on rooftops", "godot-4", "lantern-hopper"],
+  ["Godot3D snowboarding", "godot-4", "puzzle-room-3d"],
+  ["Godot4.3 3D floating island", "godot-4", "puzzle-room-3d"],
+] as const)("routes %s with its intended dimension and engine", (prompt, engineId, skeletonId) => {
+  expect(routePromptToArchetype(prompt)).toMatchObject({ engineId, skeletonId });
 });

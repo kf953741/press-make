@@ -106,7 +106,7 @@ export function createTuningPanel(context: TuningPanelContext) {
       }
       return;
     }
-    const signature = descriptors.map((d) => `${d.key}:${d.min}:${d.max}:${d.step}`).join("|");
+    const signature = JSON.stringify(descriptors.map((d) => [d.key, d.label, d.unit ?? "", d.min, d.max, d.step]));
     if (dom.quickSliders.dataset.sig !== signature) {
       dom.quickSliders.dataset.sig = signature;
       dom.quickSliders.innerHTML = "";

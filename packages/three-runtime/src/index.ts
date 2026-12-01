@@ -65,3 +65,66 @@ export {
   FrameTimeTracker,
   type RuntimeQualityTelemetry,
 } from "./telemetry.js";
+
+export {
+  DEFAULT_HYDROFOIL_TUNING,
+  HydrofoilSkiffController,
+  OceanWaveField,
+  type HydrofoilSkiffInput,
+  type HydrofoilSkiffState,
+  type HydrofoilSkiffTuning,
+  type OceanWaveComponent,
+  type OceanWaveFieldOptions,
+  type OceanWaveSample,
+  type OceanWaveShaderParams,
+} from "./ocean-physics.js";
+
+export {
+  createOceanSurface,
+  createRibbonWakeSystem,
+  type OceanSurfaceHandle,
+  type OceanSurfaceOptions,
+  type RibbonWakeHandle,
+  type RibbonWakeOptions,
+} from "./ocean-surface.js";
+
+export {
+  loadActorWithContract,
+  updateSeatedPilotOnVehicle,
+  type ActorLoadStatus,
+  type LoadActorWithContractOptions,
+  type LoadedGlbAsset,
+  type SeatedPilotTelemetry,
+} from "./actor-loader.js";
+
+export {
+  blendAtmosphereStormMood,
+  createProceduralTextureSet,
+  createVolumetricBeacon,
+  createWhirlpoolVortex,
+  scatterInstancedOceanProps,
+  type InstancedSeaPropsHandle,
+  type ProceduralTextureSet,
+  type VolumetricBeaconHandle,
+  type WhirlpoolVortexHandle,
+} from "./scene-dressing.js";
+
+export {
+  ArcadeCarController,
+  DEFAULT_ARCADE_CAR_TUNING,
+  SplineRoadTrack,
+  type ArcadeCarInput,
+  type ArcadeCarState,
+  type ArcadeCarTuning,
+  type RoadControlPoint,
+  type RoadSample,
+} from "./arcade-car-physics.js";
+
+export {
+  createDualTireSkidSystem,
+  createNitroExhaustSystem,
+  createWetAsphaltRoad,
+  type DualSkidMarksHandle,
+  type NitroExhaustHandle,
+  type WetAsphaltRoadHandle,
+} from "./street-track.js";

@@ -1,7 +1,13 @@
 import * as THREE from "three";
 import { ContactBus } from "./contact-bus.js";
 
-export type AtmospherePresetId = "alpine-sun" | "aurora-night" | "desert-gold" | "dusk-river";
+export type AtmospherePresetId =
+  | "alpine-sun"
+  | "aurora-night"
+  | "desert-gold"
+  | "dusk-river"
+  | "coastal-squall"
+  | "midnight-neon";
 
 export interface AtmospherePalette {
   readonly skyZenith: number;
@@ -60,6 +66,34 @@ export const ATMOSPHERE_PRESETS: Readonly<Record<AtmospherePresetId, AtmosphereP
     exposure: 1.14,
     groundPrimary: 0xebb977,
     groundAccent: 0xc98249,
+  },
+  "coastal-squall": {
+    skyZenith: 0x0e2a4c,
+    skyHorizon: 0x5c89a8,
+    sunColor: 0xffe4b3,
+    sunDirection: [0.42, 0.44, -0.78],
+    hemiSky: 0x8cc9e8,
+    hemiGround: 0x154b5c,
+    rimColor: 0x4de6d2,
+    fogColor: 0x456e8c,
+    fogDensity: 0.0029,
+    exposure: 1.15,
+    groundPrimary: 0x1aa69a,
+    groundAccent: 0x0b3650,
+  },
+  "midnight-neon": {
+    skyZenith: 0x060918,
+    skyHorizon: 0x1a1740,
+    sunColor: 0xff70a6,
+    sunDirection: [0.18, 0.24, -0.95],
+    hemiSky: 0x38bdf8,
+    hemiGround: 0x1e1338,
+    rimColor: 0xf43f5e,
+    fogColor: 0x0c1026,
+    fogDensity: 0.0026,
+    exposure: 1.24,
+    groundPrimary: 0x111827,
+    groundAccent: 0x1e293b,
   },
   "dusk-river": {
     skyZenith: 0x243b6b,

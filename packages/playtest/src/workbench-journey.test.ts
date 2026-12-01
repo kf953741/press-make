@@ -168,8 +168,9 @@ function gameScript(preview: Extract<Activity, { kind: "preview" }>): string {
 }
 
 /** Test double for preload/host I/O only. Workbench decisions are driven by the DOM and the preview bridge. */
-async function installFixtureHost(page: Page, activity: Activity[]): Promise<void> {
+async function installFixtureHost(page: Page, activity: Activity[], waitForBootstrap: () => Promise<void> = async () => {}): Promise<void> {
   await page.exposeFunction("recordCreatorActivity", (call: Activity) => { activity.push(call); });
+  await page.exposeFunction("waitForFixtureBootstrap", waitForBootstrap);
   await page.addInitScript((fixture) => {
     if (location.origin !== fixture.workbenchOrigin) return;
     const record = (window as unknown as {
@@ -258,7 +259,10 @@ async function installFixtureHost(page: Page, activity: Activity[]): Promise<voi
         created = request;
         return snapshot();
       },
-      ensureV1Bootstrapped: async () => commit("Template ready"),
+      ensureV1Bootstrapped: async () => {
+        await (window as unknown as { waitForFixtureBootstrap(): Promise<void> }).waitForFixtureBootstrap();
+        return commit("Template ready");
+      },
       startPreview: async (req: { revision?: number; seed?: number; sceneId?: string }) => {
         const revision = req.revision ?? (revisions.length || null);
         const seed = req.seed ?? fixture.seed;
@@ -658,4 +662,45 @@ it("previews the prompt-matched template and sends the original sentence through
       name: "Sand Kite Rescue", initialPrompt: prompt, autoBootstrapV1: false,
     });
   } finally { await browser.close(); }
+});
+
+it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefills the new composer once", async mode => {
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  try {
+    const page = await browser.newPage();
+    const activity: Activity[] = [];
+    await Promise.all([routeBuiltWorkbench(page, activity), installFixtureHost(page, activity, () => promise)]);
+    await page.goto(WORKBENCH_ORIGIN);
+    await page.locator(mode === "blank" ? "#btn-welcome-new" : "#btn-welcome-start").click();
+    const idea = page.locator("#inp-new-proj-prompt");
+    const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
+    await idea.fill(prompt);
+    if (mode === "template") {
+      await page.locator('[data-skeleton-id="sunlit-cove"]').click();
+      await idea.fill(prompt + "，加上风筝");
+      expect(await page.locator('[data-skeleton-id="sunlit-cove"]').getAttribute("aria-pressed")).toBe("true");
+    } else {
+      expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
+    }
+    const expectedDraft = await idea.inputValue();
+    await page.getByRole("button", { name: "创建并开始", exact: true }).click();
+    await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
+      name: mode === "blank" ? "My 2D Game" : "Sunlit Cove",
+      engineId: "phaser-2d", skeletonId: mode === "blank" ? "blank" : "sunlit-cove", autoBootstrapV1: false,
+    });
+    const composer = page.locator("#composer-input");
+    await expect.poll(() => composer.inputValue()).toBe(expectedDraft);
+    await composer.fill("");
+    resolve();
+    if (mode === "template") {
+      await expect.poll(() => activity.some(call => call.kind === "preview" && call.revision === 1)).toBe(true);
+    }
+    expect(await composer.inputValue()).toBe("");
+  } finally {
+    resolve();
+    await browser.close();
+  }
 });

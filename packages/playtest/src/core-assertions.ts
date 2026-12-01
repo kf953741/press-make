@@ -55,10 +55,32 @@ export interface RuntimeProbeResult {
   hasHook: boolean;
 }
 
+export interface GameplayCanvasProbe {
+  backend: NonNullable<RuntimeEnvironmentInfo["gameplayCanvasBackend"]>;
+  vendor?: string;
+  renderer?: string;
+  software?: boolean;
+}
+
+export function withGameplayCanvasEnvironment(
+  env: RuntimeEnvironmentInfo, probe: GameplayCanvasProbe | null,
+): RuntimeEnvironmentInfo {
+  const { gpuVendor: _vendor, gpuRenderer: _renderer, gameplayCanvasBackend: _backend, ...base } = env;
+  return {
+    ...base,
+    gpuBackend: probe?.renderer?.slice(0, 80) || probe?.backend || "unknown",
+    renderMode: probe?.software ? "software" : classifyRenderMode(probe?.renderer),
+    webgl2Available: base.webgl2Available || probe?.backend === "webgl2",
+    ...(probe ? { gameplayCanvasBackend: probe.backend } : {}),
+    ...(probe?.vendor ? { gpuVendor: probe.vendor } : {}),
+    ...(probe?.renderer ? { gpuRenderer: probe.renderer } : {}),
+  };
+}
+
 export function classifyRenderMode(renderer?: string): RenderMode {
   if (!renderer) return "unknown";
-  if (/swiftshader|llvmpipe|software|basic render/i.test(renderer)) return "software";
-  if (/metal|apple|nvidia|amd|radeon|intel|angle|geforce|adreno|mali/i.test(renderer)) {
+  if (/swiftshader|llvmpipe|lavapipe|software|basic render|fallback|\bwarp\b/i.test(renderer)) return "software";
+  if (/apple|nvidia|amd|radeon|intel|geforce|adreno|mali|qualcomm|powervr|imagination/i.test(renderer)) {
     return "hardware";
   }
   return "unknown";
@@ -971,6 +993,164 @@ export function finalizeGatedEvidence(params: {
 }
 
 /** Shared in-page scripts usable identically in Playwright `page.evaluate` & Electron `executeJavaScript`. */
+export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
+  const contexts = new WeakMap();
+  const drawn = new WeakSet();
+  const adapters = new WeakMap();
+  const configured = new WeakMap();
+  const wrap = (proto, key, observe) => {
+    const original = proto?.[key];
+    if (typeof original !== "function") return;
+    Object.defineProperty(proto, key, {
+      configurable: true, writable: true,
+      value: function (...args) {
+        const result = Reflect.apply(original, this, args);
+        observe(this, args, result);
+        return result;
+      },
+    });
+  };
+  wrap(HTMLCanvasElement.prototype, "getContext", (canvas, [kind], gl) => {
+    const backend = kind === "2d" ? "canvas2d" : kind === "experimental-webgl" ? "webgl" : kind;
+    if (gl && ["canvas2d", "webgl", "webgl2", "webgpu"].includes(backend)) {
+      contexts.set(canvas, { backend, context: gl });
+    }
+  });
+  for (const proto of [window.WebGLRenderingContext?.prototype, window.WebGL2RenderingContext?.prototype]) {
+    for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements"]) {
+      wrap(proto, method, gl => drawn.add(gl));
+    }
+  }
+  wrap(window.GPUAdapter?.prototype, "requestDevice", (adapter, _, device) => {
+    void device.then(value => adapters.set(value, adapter.info), () => {});
+  });
+  wrap(window.GPUCanvasContext?.prototype, "configure", (context, [config]) => {
+    configured.set(context, config.device);
+    drawn.delete(context);
+  });
+  wrap(window.GPUCanvasContext?.prototype, "unconfigure", context => {
+    configured.delete(context);
+    drawn.delete(context);
+  });
+  wrap(window.GPUCanvasContext?.prototype, "getCurrentTexture", context => drawn.add(context));
+
+  Object.defineProperty(window, "__pmReadGameplayCanvas", {
+    value: () => {
+      let largest;
+      let area = 0;
+      for (const canvas of document.querySelectorAll("canvas")) {
+        if (canvas.width < 2 || canvas.height < 2 ||
+            (canvas.checkVisibility && !canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) continue;
+        const rect = canvas.getBoundingClientRect();
+        const visibleArea = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)) *
+          Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
+        if (visibleArea > area) { area = visibleArea; largest = canvas; }
+      }
+      const active = contexts.get(largest);
+      if (!active) return null;
+      const { backend, context } = active;
+      if (backend === "canvas2d") return { backend, software: true };
+      if (!drawn.has(context)) return null;
+      if (backend === "webgpu") {
+        const info = adapters.get(configured.get(context));
+        return {
+          backend,
+          vendor: info?.vendor,
+          renderer: info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" ") : undefined,
+          software: info?.isFallbackAdapter === true,
+        };
+      }
+      if (context.isContextLost()) return null;
+      const dbg = context.getExtension("WEBGL_debug_renderer_info");
+      return {
+        backend,
+        vendor: String(context.getParameter(dbg?.UNMASKED_VENDOR_WEBGL ?? context.VENDOR) ?? ""),
+        renderer: String(context.getParameter(dbg?.UNMASKED_RENDERER_WEBGL ?? context.RENDERER) ?? ""),
+      };
+    },
+  });
+})()`;
+
+export const IN_PAGE_READ_GAMEPLAY_CANVAS_FN = "window.__pmReadGameplayCanvas?.() ?? null";
+
+interface QualityInputTarget {
+  x: number;
+  y: number;
+  endX: number;
+  endY: number;
+}
+
+export function inPageQualityInputTarget(hasTouch: boolean): string {
+  return `(() => {
+    const targets = document.querySelectorAll(${JSON.stringify(hasTouch
+      ? "#touch-boost, #touch-right, #touch-forward, [data-control=boost], [data-control=right], canvas"
+      : "canvas")});
+    let result = null;
+    for (const el of targets) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const canvas = el instanceof HTMLCanvasElement;
+      const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
+      const y = Math.round(r.top + r.height * .55);
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !el.contains(hit)) continue;
+      if (!canvas) return { x, y, endX: x, endY: y };
+      result ??= { x, y, endX: Math.min(innerWidth - 1, x + Math.round(r.width * .15)), endY: y };
+    }
+    return result;
+  })()`;
+}
+
+type QualityInputCommand =
+  | [method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown" | "keyUp"; key: string; code: string; windowsVirtualKeyCode: number }]
+  | [method: "Input.dispatchMouseEvent", params: { type: "mousePressed" | "mouseMoved" | "mouseReleased"; x: number; y: number; button: "left"; buttons?: number; clickCount?: number }]
+  | [method: "Input.dispatchTouchEvent", params: { type: "touchStart" | "touchMove" | "touchEnd"; touchPoints: { x: number; y: number; id: number }[] }];
+
+export async function withQualityGameplayInput(
+  send: (...command: QualityInputCommand) => Promise<unknown>,
+  target: QualityInputTarget | null, hasTouch: boolean, observe: () => Promise<void>,
+): Promise<void> {
+  if (hasTouch && target) {
+    const { x, y, endX, endY } = target;
+    await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
+    let release: Promise<unknown> | undefined;
+    const endTouch = () => send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
+    try {
+      if (x !== endX || y !== endY) {
+        await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
+      }
+      release = new Promise<void>(resolve => setTimeout(resolve, 100)).then(endTouch);
+      await observe();
+    } finally {
+      await (release ?? endTouch());
+    }
+    return;
+  }
+
+  const keys = [
+    { key: " ", code: "Space", windowsVirtualKeyCode: 32 },
+    { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
+    { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 },
+    { key: "w", code: "KeyW", windowsVirtualKeyCode: 87 },
+    { key: "d", code: "KeyD", windowsVirtualKeyCode: 68 },
+  ];
+  try {
+    for (const key of keys) await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+    if (target) {
+      const { x, y, endX, endY } = target;
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+      try {
+        await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: endX, y: endY, button: "left", buttons: 1 });
+      } finally {
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: endX, y: endY, button: "left", clickCount: 1 }).catch(() => {});
+      }
+    }
+    await observe();
+  } finally {
+    for (const key of keys) await send("Input.dispatchKeyEvent", { type: "keyUp", ...key }).catch(() => {});
+  }
+}
+
 export const IN_PAGE_PROBE_RUNTIME_FN = `(() => {
   const canvas = document.createElement("canvas");
   const gl2 = canvas.getContext("webgl2");

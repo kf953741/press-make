@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { BrowserWindow, session, type Session } from "electron";
@@ -18,6 +18,8 @@ import type { PlaytestExecutor } from "@pressmake/core";
 import {
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
+  IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
+  IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
@@ -28,10 +30,14 @@ import {
   finalizeGatedEvidence,
   collectViewportQuality, type ViewportQuality,
   inPageInstallRecorder,
+  inPageQualityInputTarget,
   missingRequiredMetrics,
   parseDrainedTrajectory,
   startSealedArtifactServer,
+  withGameplayCanvasEnvironment,
+  withQualityGameplayInput,
   type DrainedTrajectory,
+  type GameplayCanvasProbe,
   type GameplayVerificationMode,
   type InputDeliveryBoundary,
   type RuntimeProbeResult,
@@ -315,7 +321,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       callback({ cancel: false });
     });
 
-    const disableWebgl = !params.profile.requiresWebGL &&
+    const disableWebgl = !params.profile.requiresWebGL && !params.profile.requireHardware3D &&
       (this.options.forceCanvas2d || (process.platform === "win32" && process.env.CI === "true"));
 
     const win = new BrowserWindow({
@@ -459,6 +465,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       await cdpSendWithTimeout(handle, "Page.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(handle, "Runtime.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(handle, "Log.enable", undefined, 8_000, params.signal);
+      if (params.profile.engineId === "three-3d" || params.profile.requiresWebGL || params.profile.requireHardware3D) {
+        await cdpSendWithTimeout(handle, "Page.addScriptToEvaluateOnNewDocument",
+          { source: IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN }, 8_000, params.signal);
+      }
       // Defense-in-depth alongside CSP `worker-src 'none'`: explicitly block WebRTC peer
       // connections & ServiceWorker registrations before any game script executes!
       await cdpSendWithTimeout(
@@ -1216,12 +1226,28 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       const quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         evaluate: script => evalJson(inputHandle, script, params.signal),
+        startGameplay: () => triggerRealStart(inputHandle, vp, [], params.signal),
         capture: async label => {
-          const file = path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png");
           inputHandle.resetPaintCache();
-          return await capturePng(inputHandle, file, params.startMs, "quality-" + label, params.signal) ? readFile(file) : undefined;
+          return capturePngBytes(inputHandle, params.startMs, "quality-" + label, params.signal);
+        },
+        observeGameplayCanvas: async () => {
+          const probe = await evalJson<GameplayCanvasProbe | null>(inputHandle, IN_PAGE_READ_GAMEPLAY_CANVAS_FN, params.signal);
+          if (probe || params.profile.engineId === "three-3d" || params.profile.requireHardware3D) {
+            env = withGameplayCanvasEnvironment(env, probe);
+          }
+        },
+        withGameplayInput: async observe => {
+          const target = await evalJson<Parameters<typeof withQualityGameplayInput>[1]>(
+            inputHandle, inPageQualityInputTarget(vp.hasTouch), params.signal);
+          await withQualityGameplayInput(
+            (method, args) => cdpSendWithTimeout(inputHandle, method, args, 8_000, params.signal),
+            target, vp.hasTouch, observe);
         },
       });
+      for (const [label, png] of [["playing", quality.frames.playingPng], ["action", quality.frames.actionPng]] as const) {
+        if (png) await writeFile(path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png"), png, { signal: params.signal });
+      }
       return {
         env, quality,
         assertions,
@@ -1766,9 +1792,21 @@ async function capturePng(
   label: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  const png = await capturePngBytes(handle, startMs, label, signal);
+  if (!png) return false;
+  await writeFile(outPath, png, { signal });
+  return true;
+}
+
+async function capturePngBytes(
+  handle: ElectronPlaytestPageHandle,
+  startMs: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<Buffer | undefined> {
   if (signal?.aborted) throw makeAbortError();
   try {
-    if (handle.win.isDestroyed()) return false;
+    if (handle.win.isDestroyed()) return undefined;
     const beforeSeq = handle.getPaintSeq();
     try {
       handle.win.webContents.invalidate();
@@ -1782,14 +1820,12 @@ async function capturePng(
     image ??= handle.getLatestPaintImage();
     if (!image || image.isEmpty()) {
       tracePt(startMs, handle.tag, `capture ${label} FAILED (no paint for this stage)`);
-      return false;
+      return undefined;
     }
-    let source = "osr-paint";
     const osrPng = image.toPNG();
     if (isValidDecodedPng(osrPng)) {
-      await writeFile(outPath, osrPng, { signal });
-      tracePt(startMs, handle.tag, `capture ${label} via ${source} (${osrPng.byteLength}B)`);
-      return true;
+      tracePt(startMs, handle.tag, `capture ${label} via osr-paint (${osrPng.byteLength}B)`);
+      return osrPng;
     }
 
     // Fallback 1: bounded CDP surface screenshot
@@ -1804,10 +1840,8 @@ async function capturePng(
       if (cdpShot?.data) {
         const png = Buffer.from(cdpShot.data, "base64");
         if (isValidDecodedPng(png)) {
-          await writeFile(outPath, png, { signal });
-          source = "cdp-surface";
-          tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
-          return true;
+          tracePt(startMs, handle.tag, `capture ${label} via cdp-surface (${png.byteLength}B)`);
+          return png;
         }
       }
     } catch (err) {
@@ -1826,17 +1860,15 @@ async function capturePng(
     if (image && !image.isEmpty()) {
       const png = image.toPNG();
       if (isValidDecodedPng(png)) {
-        await writeFile(outPath, png, { signal });
-        source = "capturePage";
-        tracePt(startMs, handle.tag, `capture ${label} via ${source} (${png.byteLength}B)`);
-        return true;
+        tracePt(startMs, handle.tag, `capture ${label} via capturePage (${png.byteLength}B)`);
+        return png;
       }
     }
     tracePt(startMs, handle.tag, `capture ${label} FAILED (empty/invalid frame)`);
-    return false;
+    return undefined;
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err;
     tracePt(startMs, handle.tag, `capture ${label} ERROR (${err instanceof Error ? err.message : String(err)})`);
-    return false;
+    return undefined;
   }
 }

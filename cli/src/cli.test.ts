@@ -28,6 +28,46 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }, 30_000);
 
+  const cliBin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+  const runCli = (args: string[]) => spawnSync(process.execPath, [cliBin, ...args], { encoding: "utf8", timeout: 45_000 });
+
+  it("rejects malformed prompt, quality, and JSON options before accessing a workspace", async () => {
+    const absent = path.join(tmpDir, "absent");
+    for (const args of [[], [""], ["  "], ["--name", "Example"], ["-h"], ["--prompt=-h"]]) {
+      const invalid = runCli(["init", absent, ...(args[0]?.startsWith("--prompt=") ? args : ["--prompt", ...args])]);
+      expect(invalid.status).toBe(1);
+      expect(invalid.stderr).toMatch(/--prompt requires a non-empty value/);
+      expect(invalid.stdout).toBe("");
+    }
+    for (const args of [[], [""], ["  "], ["--json"], ["-h"], ["best"]]) {
+      const invalid = runCli(["playtest", absent, "--require-quality", ...args]);
+      expect(invalid.status).toBe(1);
+      expect(invalid.stderr).toMatch(/--require-quality/);
+      expect(invalid.stdout).toBe("");
+    }
+    for (const args of [["--json=foo"], ["--json", "foo"]]) {
+      const invalid = runCli(["playtest", absent, ...args]);
+      expect(invalid.status).toBe(1);
+      expect(invalid.stderr).toMatch(/--json does not take a value|Unexpected argument: foo/);
+      expect(invalid.stdout).toBe("");
+    }
+    expect(await readdir(tmpDir)).toEqual([]);
+  });
+
+  it.each([
+    ["A hydrofoil race over ocean waves", "ocean-skiff-3d"],
+    ["A rainy midnight street racer with nitro", "street-racer-3d"],
+  ] as const)("keeps the CLI route and playtest profile for %s after reopening", async (prompt, archetypeId) => {
+    const dir = path.join(tmpDir, archetypeId);
+    const init = runCli(["init", dir, "--prompt", prompt]);
+    expect(init.status, init.stderr).toBe(0);
+    const ctx = await openLocalProject(dir);
+    try {
+      expect(ctx.project).toMatchObject({ engineId: "three-3d", skeletonId: "sand-kite-rescue", archetypeId });
+      expect(ctx.ledger.getProjectPolicy(ctx.project.projectId)?.profile).toMatchObject({ archetypeId });
+    } finally { ctx.ledger.close(); }
+  });
+
   it("rejects empty, missing, and unknown skeleton IDs before claiming the workspace", async () => {
     const dir = path.join(tmpDir, "unclaimed");
     for (const flagArgs of [[], [""], ["  \t"], ["--name", "Example"], ["unknown-template"]]) {
@@ -92,6 +132,11 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const playRes = await runCliCommand(["playtest", projDir, "--seed", "0"]);
     expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
     expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
+    for (const [extra, expectedCode] of [[[], 0], [["--require-quality=deliverable"], 1]] as const) {
+      const json = runCli(["playtest", projDir, "--seed", "0", "--json", ...extra]);
+      expect(json.status, json.stderr).toBe(expectedCode);
+      expect(JSON.parse(json.stdout)).toMatchObject({ ok: expectedCode === 0, promotable: true, verificationLevel: "gameplay_verified" });
+    }
 
     // Commit verified v1 (picks up user's edited index.html!)
     const commitRes = await runCliCommand(["commit", projDir, "--message", "Initial Sunlit Cove"]);
@@ -517,5 +562,24 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       await server2.close();
       await server2.done;
     }
+
+    // 3. Verify --prompt prompt routing and --json / --require-quality CLI help flags
+    const helpRes = await runCliCommand(["--help"]);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("--prompt");
+    expect(helpRes.stdout).toContain("--require-quality");
+
+    const promptProjDir = path.join(tmpDir, "prompt-nfs");
+    const promptInit = await runCliCommand([
+      "init",
+      promptProjDir,
+      "--name",
+      "Midnight Drift",
+      "--prompt",
+      "做一个极品飞车风格的午夜雨夜霓虹漂移赛车 3D 游戏",
+    ]);
+    expect(promptInit.exitCode, promptInit.stderr).toBe(0);
+    const promptProjJson = await readFile(path.join(promptProjDir, ".pressmake/project.json"), "utf8");
+    expect(promptProjJson).toContain('"engineId": "three-3d"');
   }, 120_000);
 });

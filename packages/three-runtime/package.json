@@ -36,6 +36,30 @@
     "./telemetry": {
       "types": "./dist/telemetry.d.ts",
       "import": "./dist/telemetry.js"
+    },
+    "./ocean-physics": {
+      "types": "./dist/ocean-physics.d.ts",
+      "import": "./dist/ocean-physics.js"
+    },
+    "./ocean-surface": {
+      "types": "./dist/ocean-surface.d.ts",
+      "import": "./dist/ocean-surface.js"
+    },
+    "./actor-loader": {
+      "types": "./dist/actor-loader.d.ts",
+      "import": "./dist/actor-loader.js"
+    },
+    "./scene-dressing": {
+      "types": "./dist/scene-dressing.d.ts",
+      "import": "./dist/scene-dressing.js"
+    },
+    "./arcade-car-physics": {
+      "types": "./dist/arcade-car-physics.d.ts",
+      "import": "./dist/arcade-car-physics.js"
+    },
+    "./street-track": {
+      "types": "./dist/street-track.d.ts",
+      "import": "./dist/street-track.js"
     }
   },
   "scripts": {

@@ -15,6 +15,7 @@ import {
   inferEngineIdForSkeleton,
   initStudioProject,
 } from "./index.js";
+import { openStudioProject } from "./project-lifecycle.js";
 
 const tempDirs: string[] = [];
 
@@ -35,6 +36,22 @@ function readGameSnapshot(): GameSnapshot {
   return (globalThis as unknown as { __PRESSMAKE__: { getSnapshot(): GameSnapshot } })
     .__PRESSMAKE__.getSnapshot();
 }
+
+it.each([
+  ["A 3D hydrofoil game racing through sea arches", "ocean-skiff-3d"],
+  ["A midnight street racer with drift and nitro", "street-racer-3d"],
+] as const)("persists the routed studio archetype for %s", async (prompt, archetypeId) => {
+  const projectDir = path.join(await makeTempDir("pm-vehicle-route-"), "project");
+  const playtest = new PlaywrightPlaytestRunner();
+  await initStudioProject({ targetDir: projectDir, name: "Vehicle", initialPrompt: prompt, playtestSuiteVersion: playtest.suiteVersion });
+  const opened = await openStudioProject({ projectDir, playtest });
+  try {
+    expect(opened.project).toMatchObject({ engineId: "three-3d", skeletonId: "sand-kite-rescue", archetypeId });
+    expect(opened.ledger.getProjectPolicy(opened.project.projectId)?.profile).toMatchObject({ archetypeId });
+    expect(opened.engine.playtestProfile(opened.project)).toMatchObject({ archetypeId });
+    expect(opened.ledger.renameProject(opened.project.projectId, "Renamed").archetypeId).toBe(archetypeId);
+  } finally { opened.ledger.close(); }
+});
 
 async function exercisePixelDashControls(artifact: Parameters<typeof startSealedArtifactServer>[0]) {
   const server = await startSealedArtifactServer(artifact);

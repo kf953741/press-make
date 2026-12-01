@@ -21,6 +21,7 @@ import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
+  findThreeRuntimeArchetype,
   type AssetsManifest,
   type CodingSession,
   type DesignConstraints,
@@ -103,10 +104,13 @@ const ProjectMetaFileSchema = z
     name: z.string().min(1),
     engineId: z.string().min(1),
     skeletonId: z.string().min(1),
+    archetypeId: z.string().min(1).optional(),
     servingProfile: z.enum(["standard-static", "cross-origin-isolated"]),
     createdAt: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .transform(({ archetypeId, ...project }): ProjectMeta =>
+    archetypeId === undefined ? project : { ...project, archetypeId });
 
 export function makeInitialEmptySessionSnapshot(): SessionSnapshot {
   return {
@@ -302,6 +306,7 @@ export async function initStudioProject(
       name: params.name,
       engineId: engine.id,
       skeletonId: resolvedSkeletonId,
+      ...(routed && findThreeRuntimeArchetype(routed.archetypeId) ? { archetypeId: routed.archetypeId } : {}),
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };

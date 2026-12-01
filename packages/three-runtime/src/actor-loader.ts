@@ -1,0 +1,431 @@
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import {
+  createHumanoidPoseController,
+  type ActorContract,
+  type HumanoidPoseController,
+} from "./rig-ik.js";
+
+export type ActorLoadStatus = "loading" | "loaded" | "fallback";
+
+export interface LoadedGlbAsset {
+  readonly root: THREE.Group;
+  readonly status: ActorLoadStatus;
+  readonly sockets: Readonly<Record<string, THREE.Object3D>>;
+  readonly boneCount: number;
+  readonly poseController: HumanoidPoseController | null;
+  readonly contract: ActorContract | null;
+  dispose(): void;
+}
+
+export interface LoadActorWithContractOptions {
+  readonly glbUrl: string;
+  readonly contractUrl?: string;
+  readonly contract?: ActorContract;
+  readonly fallbackBuilder?: () => {
+    root: THREE.Group;
+    sockets?: Record<string, THREE.Object3D>;
+    poseController?: HumanoidPoseController | null;
+    boneCount?: number;
+  };
+  readonly castShadow?: boolean;
+  readonly receiveShadow?: boolean;
+  readonly bindHumanoidPose?: boolean;
+  readonly onReady?: (asset: LoadedGlbAsset) => void;
+}
+
+function collectNamedSockets(root: THREE.Object3D): Record<string, THREE.Object3D> {
+  const sockets: Record<string, THREE.Object3D> = {};
+  root.traverse((obj) => {
+    if (obj.name && /^(?:Socket_|Mount_|Anchor_)/i.test(obj.name)) {
+      sockets[obj.name] = obj;
+    }
+  });
+  return sockets;
+}
+
+function countSceneBones(root: THREE.Object3D): number {
+  let count = 0;
+  root.traverse((obj) => {
+    if ((obj as THREE.Bone).isBone) count += 1;
+  });
+  return count;
+}
+
+function disposeObjectTrees(roots: readonly THREE.Object3D[]): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  const skeletons = new Set<THREE.Skeleton>();
+  const instances = new Set<THREE.InstancedMesh>();
+  for (const root of roots) {
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) geometries.add(mesh.geometry);
+      if (mesh.material) {
+        for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) materials.add(material);
+      }
+      if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
+        const skeleton = (obj as THREE.SkinnedMesh).skeleton;
+        if (skeleton) skeletons.add(skeleton);
+      }
+      if ((obj as THREE.InstancedMesh).isInstancedMesh) instances.add(obj as THREE.InstancedMesh);
+    });
+  }
+  const collectTexture = (value: unknown): void => {
+    if (value instanceof THREE.Texture) textures.add(value);
+    if (Array.isArray(value)) for (const item of value) if (item instanceof THREE.Texture) textures.add(item);
+  };
+  for (const material of materials) {
+    for (const property of Object.values(material)) collectTexture(property);
+    if (material instanceof THREE.ShaderMaterial) {
+      for (const uniform of Object.values(material.uniforms)) collectTexture(uniform.value);
+    }
+  }
+  for (const instance of instances) instance.dispose();
+  for (const skeleton of skeletons) skeleton.dispose();
+  for (const g of geometries) g.dispose();
+  for (const t of textures) t.dispose();
+  for (const m of materials) m.dispose();
+}
+
+function disposeOnce(roots: readonly THREE.Object3D[]): () => void {
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    disposeObjectTrees(roots);
+  };
+}
+
+function validateActorContract(value: unknown): ActorContract {
+  const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+  const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  if (!record(value) || value.schemaVersion !== 1 || typeof value.actorId !== "string" || !value.actorId.trim() ||
+      (value.role !== "humanoid_actor" && value.role !== "vehicle_prop" && value.role !== "environment_prop") ||
+      !finite(value.heightMeters) || value.heightMeters <= 0 ||
+      !finite(value.recommendedScale) || value.recommendedScale <= 0 || !finite(value.pivotOffsetY) ||
+      typeof value.pivotGrounded !== "boolean" || !finite(value.jointCount) ||
+      !Number.isSafeInteger(value.jointCount) || value.jointCount < 0 ||
+      !record(value.boneMap) || !Object.values(value.boneMap).every(name => typeof name === "string" && name.trim()) ||
+      !record(value.sockets)) {
+    throw new Error("Invalid actor contract");
+  }
+  for (const name of ["footLeft", "footRight", "backpack", "handRight", "head"]) {
+    const socket = value.sockets[name];
+    if (!Array.isArray(socket) || socket.length !== 3 || ![socket[0], socket[1], socket[2]].every(finite)) {
+      throw new Error("Invalid actor contract socket: " + name);
+    }
+  }
+  return value as unknown as ActorContract;
+}
+
+/**
+ * Browser-safe GLB + `.actor.json` sidecar loader.
+ * Immediately mounts a synchronous placeholder/fallback root so first-frame rendering never stalls,
+ * then asynchronously swaps in the verified normalized GLB with exact contract scale/pivot, named sockets,
+ * and automatic HumanoidPoseController binding.
+ */
+export function loadActorWithContract(opts: LoadActorWithContractOptions): {
+  readonly container: THREE.Group;
+  getState(): LoadedGlbAsset;
+  readonly ready: Promise<LoadedGlbAsset>;
+  dispose(): void;
+} {
+  const container = new THREE.Group();
+  let disposed = false;
+  let suppliedContract: ActorContract | null = null;
+  let invalidContract = false;
+  if (opts.contract !== undefined) {
+    try { suppliedContract = validateActorContract(opts.contract); }
+    catch { invalidContract = true; }
+  }
+
+  const fallback = opts.fallbackBuilder?.();
+  const fallbackRoot = fallback?.root ?? new THREE.Group();
+  container.add(fallbackRoot);
+
+  let activeState: LoadedGlbAsset = {
+    root: fallbackRoot,
+    status: "loading",
+    sockets: fallback?.sockets ?? collectNamedSockets(fallbackRoot),
+    boneCount: fallback?.boneCount ?? countSceneBones(fallbackRoot),
+    poseController: fallback?.poseController ?? null,
+    contract: suppliedContract,
+    dispose: disposeOnce([fallbackRoot]),
+  };
+
+  const ready = (async (): Promise<LoadedGlbAsset> => {
+    if (invalidContract || typeof fetch !== "function" || typeof window === "undefined") {
+      activeState = { ...activeState, status: "fallback" };
+      opts.onReady?.(activeState);
+      return activeState;
+    }
+
+    let preparedScenes: readonly THREE.Object3D[] = [];
+    try {
+      let contract = suppliedContract;
+      if (!contract && opts.contractUrl) {
+        const cRes = await fetch(opts.contractUrl, { credentials: "omit" });
+        if (!cRes.ok) throw new Error(`Actor contract request failed (${cRes.status})`);
+        contract = validateActorContract(await cRes.json());
+      }
+
+      if (disposed) return activeState;
+      const loader = new GLTFLoader();
+      const gltf = await loader.loadAsync(opts.glbUrl);
+      preparedScenes = [...new Set([gltf.scene, ...gltf.scenes])];
+      if (disposed) {
+        disposeObjectTrees(preparedScenes);
+        return activeState;
+      }
+
+      const modelRoot = new THREE.Group();
+      modelRoot.name = "pressmake_actor_root";
+      const inner = gltf.scene;
+      inner.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh) {
+          mesh.castShadow = opts.castShadow ?? true;
+          mesh.receiveShadow = opts.receiveShadow ?? true;
+        }
+      });
+
+      modelRoot.add(inner);
+
+      const boneCount = countSceneBones(inner);
+      const poseController = opts.bindHumanoidPose && boneCount >= 6
+        ? createHumanoidPoseController(modelRoot, contract ?? undefined)
+        : null;
+      if (!poseController && contract) {
+        modelRoot.scale.setScalar(contract.recommendedScale);
+        modelRoot.position.y = contract.pivotOffsetY;
+      }
+      const root = poseController?.root ?? modelRoot;
+      const nextState: LoadedGlbAsset = {
+        root,
+        status: "loaded",
+        sockets: collectNamedSockets(root),
+        boneCount: poseController ? Math.max(boneCount, poseController.bones.size) : boneCount,
+        poseController,
+        contract,
+        dispose: disposeOnce([root, ...preparedScenes]),
+      };
+      const previous = activeState;
+      container.remove(fallbackRoot);
+      container.add(root);
+      activeState = nextState;
+      preparedScenes = [];
+      previous.dispose();
+    } catch {
+      disposeObjectTrees(preparedScenes);
+      if (!disposed && activeState.status !== "loaded") {
+        activeState = { ...activeState, status: "fallback" };
+      }
+    }
+    if (!disposed) opts.onReady?.(activeState);
+    return activeState;
+  })();
+
+  return {
+    container,
+    getState: () => activeState,
+    ready,
+    dispose() {
+      disposed = true;
+      activeState.dispose();
+      container.clear();
+    },
+  };
+}
+
+export interface SeatedPilotTelemetry {
+  readonly activeBoneCount: number;
+  readonly animatedBoneDelta: number;
+  /** True 3D Euclidean attachment error (meters) between pilot pelvis/hands and skiff seat/grip sockets. */
+  readonly attachmentErrorMeters: number | null;
+}
+
+/**
+ * Mounts an articulated pilot rig into a vehicle's authored sockets (`Socket_Seat`, `Socket_Grip_L`,
+ * `Socket_Grip_R`) and drives expressive seated leaning, crest-trim crouching, and wave-shock compression
+ * while measuring true 3D socket attachment residuals.
+ */
+export function updateSeatedPilotOnVehicle(params: {
+  pilotContainer: THREE.Object3D;
+  poseController: HumanoidPoseController | null;
+  seatSocket: THREE.Object3D | null;
+  gripLeftSocket: THREE.Object3D | null;
+  gripRightSocket: THREE.Object3D | null;
+  carveAngle: number;
+  speed: number;
+  trimming: boolean;
+  boosting: boolean;
+  onWater: boolean;
+  landingCompression: number;
+  time: number;
+  dt: number;
+}): SeatedPilotTelemetry {
+  const {
+    pilotContainer,
+    poseController,
+    seatSocket,
+    gripLeftSocket,
+    gripRightSocket,
+    carveAngle,
+    speed,
+    trimming,
+    boosting,
+    onWater,
+    landingCompression,
+    time,
+    dt,
+  } = params;
+
+  const seatPos = new THREE.Vector3();
+  const parent = pilotContainer.parent;
+  if (seatSocket) {
+    seatSocket.updateWorldMatrix(true, false);
+    seatSocket.getWorldPosition(seatPos);
+    seatSocket.getWorldQuaternion(pilotContainer.quaternion);
+    if (parent) {
+      parent.updateWorldMatrix(true, false);
+      pilotContainer.position.copy(parent.worldToLocal(seatPos.clone()));
+      const parentRotation = parent.getWorldQuaternion(new THREE.Quaternion());
+      pilotContainer.quaternion.premultiply(parentRotation.invert());
+    } else {
+      pilotContainer.position.copy(seatPos);
+    }
+  }
+
+  let animatedBoneDelta = 0;
+  let activeBoneCount = 0;
+  let attachmentErrorMeters: number | null = null;
+
+  if (poseController) {
+    const pose = poseController.update(
+      {
+        speed,
+        carveAngle,
+        grounded: false,
+        airTime: onWater ? 0 : 0.35,
+        boosting: boosting || trimming,
+        landingCompression: landingCompression + (trimming ? 0.35 : 0),
+        time,
+      },
+      dt,
+    );
+    activeBoneCount = pose.activeBoneCount;
+    animatedBoneDelta = pose.animatedBoneDelta;
+
+    // Bend legs into athletic standing/crouched hydrofoil stance & reach hands cleanly toward handlebars
+    const crouch = (trimming ? 0.42 : 0.16) + landingCompression * 0.25;
+    const thighL = poseController.bones.get("thigh_l");
+    const thighR = poseController.bones.get("thigh_r");
+    const calfL = poseController.bones.get("calf_l");
+    const calfR = poseController.bones.get("calf_r");
+    if (thighL && thighR && calfL && calfR) {
+      thighL.rotation.x = -0.35 - crouch * 0.55;
+      thighR.rotation.x = -0.35 - crouch * 0.55;
+      calfL.rotation.x = 0.48 + crouch * 0.72;
+      calfR.rotation.x = 0.48 + crouch * 0.72;
+    }
+
+    const pelvis = poseController.bones.get("hips");
+    if (seatSocket && pelvis) {
+      const pelvisLocal = pelvis.getWorldPosition(new THREE.Vector3());
+      if (parent) parent.worldToLocal(pelvisLocal);
+      pilotContainer.position.add(pilotContainer.position.clone().sub(pelvisLocal));
+    }
+
+    // Solve true 2-bone analytic arm IK so left/right hands genuinely lock onto handlebar grip sockets
+    const solveArmIk = (
+      side: "l" | "r",
+      gripSocket: THREE.Object3D | null,
+    ): void => {
+      if (!gripSocket) return;
+      const upper = poseController.bones.get(`upperarm_${side}`);
+      const lower = poseController.bones.get(`lowerarm_${side}`);
+      const hand = poseController.bones.get(`hand_${side}`);
+      if (!upper || !lower || !hand) return;
+
+      const shoulder = new THREE.Vector3();
+      const elbow = new THREE.Vector3();
+      const wrist = new THREE.Vector3();
+      const target = new THREE.Vector3();
+      upper.getWorldPosition(shoulder);
+      lower.getWorldPosition(elbow);
+      hand.getWorldPosition(wrist);
+      gripSocket.getWorldPosition(target);
+
+      const len1 = shoulder.distanceTo(elbow);
+      const len2 = elbow.distanceTo(wrist);
+      const axis = target.clone().sub(shoulder);
+      const rawDist = axis.length();
+      if (rawDist < 1e-5 || len1 < 1e-4 || len2 < 1e-4) return;
+      const clampedDist = Math.max(Math.abs(len1 - len2) + 1e-4, Math.min(len1 + len2 - 1e-4, rawDist));
+      axis.divideScalar(rawDist);
+
+      // Elbow bends slightly outward and downward in vehicle space
+      const bendDir = new THREE.Vector3(side === "l" ? -0.65 : 0.65, -0.72, 0.22)
+        .transformDirection(pilotContainer.matrixWorld)
+        .normalize();
+      bendDir.addScaledVector(axis, -bendDir.dot(axis));
+      if (bendDir.lengthSq() < 1e-5) {
+        bendDir.set(Math.abs(axis.x) < 0.9 ? 1 : 0, Math.abs(axis.x) < 0.9 ? 0 : 1, 0);
+        bendDir.addScaledVector(axis, -bendDir.dot(axis));
+      }
+      bendDir.normalize();
+
+      const along = (len1 * len1 - len2 * len2 + clampedDist * clampedDist) / (2 * clampedDist);
+      const perp = Math.sqrt(Math.max(0, len1 * len1 - along * along));
+      const elbowGoal = shoulder.clone().addScaledVector(axis, along).addScaledVector(bendDir, perp);
+
+      const aimBone = (bone: THREE.Object3D, childPos: THREE.Vector3, bonePos: THREE.Vector3, aimPos: THREE.Vector3) => {
+        const curDir = childPos.clone().sub(bonePos).normalize();
+        const wantDir = aimPos.clone().sub(bonePos).normalize();
+        if (curDir.lengthSq() < 1e-6 || wantDir.lengthSq() < 1e-6) return;
+        const deltaWorld = new THREE.Quaternion().setFromUnitVectors(curDir, wantDir);
+        const parentQuat = new THREE.Quaternion();
+        bone.parent?.getWorldQuaternion(parentQuat);
+        const curWorld = new THREE.Quaternion();
+        bone.getWorldQuaternion(curWorld);
+        const nextWorld = deltaWorld.multiply(curWorld);
+        bone.quaternion.copy(parentQuat.invert().multiply(nextWorld));
+        bone.updateWorldMatrix(true, true);
+      };
+
+      aimBone(upper, elbow, shoulder, elbowGoal);
+      lower.getWorldPosition(elbow);
+      hand.getWorldPosition(wrist);
+      aimBone(lower, wrist, elbow, target);
+    };
+
+    solveArmIk("l", gripLeftSocket);
+    solveArmIk("r", gripRightSocket);
+
+    const errors: number[] = [];
+    const targets = [
+      [seatSocket, pelvis],
+      [gripLeftSocket, poseController.bones.get("hand_l")],
+      [gripRightSocket, poseController.bones.get("hand_r")],
+    ] as const;
+    for (const [socket, joint] of targets) {
+      if (!socket) continue;
+      if (!joint) {
+        errors.length = 0;
+        break;
+      }
+      const actual = joint.getWorldPosition(new THREE.Vector3());
+      const intended = socket.getWorldPosition(new THREE.Vector3());
+      errors.push(actual.distanceTo(intended));
+    }
+    if (errors.length) attachmentErrorMeters = Math.max(...errors);
+  }
+
+  return {
+    activeBoneCount,
+    animatedBoneDelta,
+    attachmentErrorMeters,
+  };
+}

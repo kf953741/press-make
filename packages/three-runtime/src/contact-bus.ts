@@ -1,4 +1,4 @@
-export type SurfaceMaterial = "snow" | "sand" | "water" | "stone" | "ice" | "wood" | "grass";
+export type SurfaceMaterial = "snow" | "sand" | "water" | "stone" | "ice" | "wood" | "grass" | "asphalt";
 
 export type ContactEventKind =
   | "ground_carve"

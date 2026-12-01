@@ -13,7 +13,13 @@ export interface ViewportPreset {
 export interface PlaytestProfile {
   engineId: EngineId;
   skeletonId?: string;
+  /** Gameplay identity when a prompt-routed runtime uses a shared scaffold. */
+  archetypeId?: string;
   requireHardware3D?: boolean;
+  requiresAnimatedRig?: boolean;
+  requiresSurfaceTrails?: boolean;
+  requireAudioResponse?: boolean;
+  actorContact?: "grounded" | "mounted";
   viewports: readonly ViewportPreset[];
   bootTimeoutMs: number;
   requiresWebGL: boolean;
@@ -36,6 +42,7 @@ export interface ProjectMeta {
   name: string;
   engineId: EngineId;
   skeletonId: string;
+  archetypeId?: string;
   servingProfile: ServingProfile;
   createdAt: string;
 }

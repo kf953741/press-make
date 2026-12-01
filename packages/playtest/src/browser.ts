@@ -142,7 +142,8 @@ export async function resolveChromiumBinary(
 }
 
 
-export function chromiumRenderingArgs(requiresWebGL: boolean): string[] {
+export function chromiumRenderingArgs(requiresWebGL: boolean, requireHardware3D = false): string[] {
+  if (requireHardware3D) return [];
   if (requiresWebGL) {
     return process.env.CI === "true" || process.platform === "win32" ? ["--enable-unsafe-swiftshader"] : [];
   }

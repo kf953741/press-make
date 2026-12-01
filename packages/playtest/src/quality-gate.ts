@@ -1,5 +1,5 @@
 import {
-  CANONICAL_TEMPLATE_CATALOG, GameSnapshotSchema, QualityAssessmentSchema,
+  CANONICAL_TEMPLATE_CATALOG, findThreeRuntimeArchetype, GameSnapshotSchema, QualityAssessmentSchema,
   type GameSnapshot, type PlaytestProfile, type RuntimeEnvironmentInfo, type ViewportId,
   type QualityAssessment,
   type QualityCheckResult,
@@ -24,6 +24,7 @@ export interface RuntimeQualitySignal {
   readonly activeBoneCount?: number;
   readonly animatedBoneDelta?: number;
   readonly footSlipMeters?: number | null;
+  readonly attachmentErrorMeters?: number | null;
   readonly renderMode?: string;
   readonly gpuRenderer?: string;
   readonly audioContextState?: string;
@@ -48,6 +49,7 @@ interface GameplayFrames {
   menuPng?: Buffer;
   playingPng?: Buffer;
   actionPng?: Buffer;
+  inputExercised?: boolean;
 }
 
 export interface QualityGateInput {
@@ -61,6 +63,7 @@ export interface QualityGateInput {
   readonly requireHardwareBackend?: boolean;
   readonly requireAudioResponse?: boolean;
   readonly requireTuningSensitivity?: boolean;
+  readonly actorContact?: "grounded" | "mounted";
   readonly frames: GameplayFrames;
   readonly runtime: RuntimeQualitySignal;
 }
@@ -165,13 +168,50 @@ function slopeControls(skeletonId?: string): ControlProbe[] {
   ];
 }
 
-export function evaluateDeliverableQuality(input: QualityGateInput): QualityAssessment {
-  const rt = input.runtime, frames = input.frames;
-  const template = CANONICAL_TEMPLATE_CATALOG.find(t => input.skeletonId
-    ? t.skeletonId === input.skeletonId : t.archetypeId === input.archetypeId);
+type QualityContract = Omit<QualityGateInput, "artifactDigestHex" | "suiteVersion" | "frames" | "runtime" | "gameplayVerified">;
+
+function resolveQualityRequirements(contract: QualityContract, observations: readonly RuntimeQualitySignal[]) {
+  const runtimeArchetype = findThreeRuntimeArchetype(contract.archetypeId);
+  const template = runtimeArchetype ? undefined : CANONICAL_TEMPLATE_CATALOG.find(t => contract.skeletonId
+    ? t.skeletonId === contract.skeletonId : t.archetypeId === contract.archetypeId);
+  const isCustom3D = Boolean(runtimeArchetype) || (!template && contract.archetypeId === "custom-3d-runtime");
+  const trustedProfile = Boolean(template) || isCustom3D;
   const slope = template?.archetypeId === "slope-glide-3d";
+  const footObserved = observations.some(rt => rt.footSlipMeters != null);
+  const attachmentObserved = observations.some(rt => rt.attachmentErrorMeters != null);
+  const requiresAnimatedRig = Boolean(template?.requiresAnimatedRig || runtimeArchetype?.requiresAnimatedRig ||
+    contract.requiresAnimatedRig || contract.actorContact || (isCustom3D &&
+      (footObserved || attachmentObserved || observations.some(rt => (rt.activeBoneCount ?? 0) > 0 || (rt.animatedBoneDelta ?? 0) > 0))));
+  const requireAttachment = contract.actorContact === "mounted" || runtimeArchetype?.archetypeId === "ocean-skiff-3d" || attachmentObserved;
+  return {
+    archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? contract.archetypeId,
+    trustedProfile,
+    isCustom3D,
+    hardware: contract.requireHardwareBackend ??
+      (template?.engineId === "three-3d" || template?.archetypeId === "godot-puzzle-3d" || isCustom3D),
+    requiresAnimatedRig,
+    requireFootSlip: slope || contract.actorContact === "grounded" || footObserved || !requireAttachment,
+    requireAttachment,
+    requiresSurfaceTrails: Boolean(template?.requiresSurfaceTrails || runtimeArchetype?.requiresSurfaceTrails ||
+      contract.requiresSurfaceTrails || (isCustom3D &&
+        observations.some(rt => rt.surfaceTrailPoints !== undefined || rt.contactEventsCount !== undefined))),
+    audio: contract.requireAudioResponse ?? true,
+    controls: slope ? slopeControls(contract.skeletonId) : [],
+    tuning: slope || Boolean(contract.requireTuningSensitivity),
+  };
+}
+
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+export function evaluateDeliverableQuality(input: QualityGateInput): QualityAssessment {
+  return evaluateQuality(input, resolveQualityRequirements(input, [input.runtime]));
+}
+
+function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeof resolveQualityRequirements>): QualityAssessment {
+  const rt = input.runtime, frames = input.frames;
+  const { trustedProfile, isCustom3D, hardware } = requirements;
   const checks: QualityCheckResult[] = [];
-  let incomplete = !template;
+  let incomplete = !trustedProfile;
   function check(id: QualityCheckResult["id"], name: string, required: boolean, available: boolean, passed: boolean, detail: string) {
     if (required && !available) incomplete = true;
     checks.push({ id, name, required, passed: !required || (available && passed),
@@ -179,7 +219,9 @@ export function evaluateDeliverableQuality(input: QualityGateInput): QualityAsse
   }
 
   let visual = false, frameEvidence = false, visualDetail = "Two playing frames from the same viewport at distinct ticks are required";
-  if (frames.playingPng && frames.actionPng && frames.playingViewport && frames.playingViewport === frames.actionViewport &&
+  if (isCustom3D && !frames.inputExercised) {
+    visualDetail = "A gameplay input window is required";
+  } else if (frames.playingPng && frames.actionPng && frames.playingViewport && frames.playingViewport === frames.actionViewport &&
       Number.isSafeInteger(frames.playingTick) && Number.isSafeInteger(frames.actionTick) && frames.actionTick! > frames.playingTick!) {
     try {
       const motion = computePngMotionDelta(frames.playingPng, frames.actionPng);
@@ -191,38 +233,43 @@ export function evaluateDeliverableQuality(input: QualityGateInput): QualityAsse
     } catch (err) { visualDetail = String(err); }
   }
   check("visual_non_graybox_variance", "Gameplay frame richness and motion", true, frameEvidence, visual, visualDetail);
-  const hardware = input.requireHardwareBackend ?? (template?.engineId === "three-3d" || template?.archetypeId === "godot-puzzle-3d");
   const backend = rt.rendererBackend ?? "unknown";
-  const isGpu = /^(webgl2?|webgpu)$/i.test(backend) && rt.renderMode === "hardware" && !rt.degraded &&
-    !/swiftshader|software|llvmpipe|basic render|fallback|canvas2d/i.test(backend + " " + (rt.gpuRenderer ?? ""));
-  check("runtime_backend_verified", "Hardware 3D rendering", hardware, !!rt.renderMode && rt.renderMode !== "unknown" && backend !== "unknown",
+  const isGpu = /^(webgl2|webgpu)$/i.test(backend) && rt.renderMode === "hardware" && !rt.degraded &&
+    !/swiftshader|software|llvmpipe|lavapipe|basic render|fallback/i.test(rt.gpuRenderer ?? "");
+  const backendObserved = backend !== "unknown" && (rt.renderMode === "hardware" || rt.renderMode === "software" ||
+    backend === "canvas2d" || backend === "webgl");
+  check("runtime_backend_verified", "Hardware 3D rendering", hardware, backendObserved,
     isGpu, [rt.renderMode, rt.gpuRenderer, backend].filter(Boolean).join(", "));
-  const rig = !!template?.requiresAnimatedRig || !!input.requiresAnimatedRig;
-  const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
-  check("actor_animation_and_contact", "Articulated pose and grounded foot contact", rig,
-    [rt.activeBoneCount, rt.animatedBoneDelta, rt.footSlipMeters].every(finite),
-    (rt.activeBoneCount ?? 0) >= 6 && (rt.animatedBoneDelta ?? 0) > 0.001 && finite(rt.footSlipMeters) && rt.footSlipMeters >= 0 && rt.footSlipMeters <= 0.14,
-    "bones=" + rt.activeBoneCount + ", pose delta=" + rt.animatedBoneDelta + ", grounded slip=" + rt.footSlipMeters);
-  check("surface_feedback_and_trails", "Contact-driven surface trails", !!template?.requiresSurfaceTrails || !!input.requiresSurfaceTrails,
+  const contactMetrics = [
+    ...(requirements.requireFootSlip ? [{ key: "footSlipMeters", value: rt.footSlipMeters, max: 0.14 }] : []),
+    ...(requirements.requireAttachment ? [{ key: "attachmentErrorMeters", value: rt.attachmentErrorMeters, max: 0.25 }] : []),
+  ];
+  check("actor_animation_and_contact", "Articulated pose and actor contact", requirements.requiresAnimatedRig,
+    finite(rt.activeBoneCount) && finite(rt.animatedBoneDelta) && contactMetrics.every(({ value }) => finite(value)),
+    (rt.activeBoneCount ?? 0) >= 6 && (rt.animatedBoneDelta ?? 0) > 0.001 &&
+      contactMetrics.every(({ value, max }) => finite(value) && value >= 0 && value <= max),
+    ["bones=" + rt.activeBoneCount, "pose delta=" + rt.animatedBoneDelta,
+      ...contactMetrics.map(({ key, value }) => key + "=" + value)].join(", "));
+  check("surface_feedback_and_trails", "Contact-driven surface trails", requirements.requiresSurfaceTrails,
     finite(rt.surfaceTrailPoints) && finite(rt.contactEventsCount), (rt.surfaceTrailPoints ?? 0) >= 4 && (rt.contactEventsCount ?? 0) >= 2,
     "trail points=" + rt.surfaceTrailPoints + ", contacts=" + rt.contactEventsCount);
-  check("audio_responsiveness", "Running audio responds to gameplay input", !!template || (input.requireAudioResponse ?? true),
+  check("audio_responsiveness", "Running audio responds to gameplay input", requirements.audio,
     typeof rt.audioMuted === "boolean" && typeof rt.audioUnlocked === "boolean" && !!rt.audioContextState && finite(rt.audioCueCount) && finite(rt.audioPeakDelta),
     rt.audioMuted === false && rt.audioUnlocked === true && rt.audioContextState === "running" && (rt.audioCueCount ?? 0) > 0 && (rt.audioPeakDelta ?? 0) > 0,
     "context=" + rt.audioContextState + ", muted=" + rt.audioMuted + ", new cues=" + rt.audioCueCount + ", peak change=" + rt.audioPeakDelta);
-  const controls = slope ? slopeControls(input.skeletonId) : [];
+  const { controls } = requirements;
   const tuning = rt.tuningDeltas ?? {};
-  check("tuning_slider_sensitivity", "Per-control observable response", slope || !!input.requireTuningSensitivity,
+  check("tuning_slider_sensitivity", "Per-control observable response", requirements.tuning,
     controls.length > 0 && controls.every(c => finite(tuning[c.key])), controls.every(c => (tuning[c.key] ?? 0) >= c.threshold),
     controls.map(c => c.key + " (" + c.metric + ")=" + (tuning[c.key] ?? "missing")).join(", ") || "No control probes specified");
   const applicable = checks.filter(c => c.required), failed = applicable.filter(c => !c.passed);
   const score0to10 = Number((10 * applicable.reduce((sum, c) => sum + c.score, 0) / applicable.length).toFixed(2));
   const reasons = failed.map(c => c.id + ": " + c.detail);
-  if (!template) reasons.push("Unknown trusted template or archetype");
+  if (!trustedProfile) reasons.push("Unknown trusted template or archetype");
   if (input.gameplayVerified === false) reasons.push("Functional gameplay verification did not pass");
   const tier: QualityTier = incomplete || input.gameplayVerified === false ? "unverified" : !failed.length ? "deliverable"
     : failed.some(c => c.id === "visual_non_graybox_variance" || c.id === "runtime_backend_verified") ? "graybox_rejected" : "playable_needs_polish";
-  return QualityAssessmentSchema.parse({ schemaVersion: 1, archetypeId: template?.archetypeId ?? input.archetypeId,
+  return QualityAssessmentSchema.parse({ schemaVersion: 1, archetypeId: requirements.archetypeId,
     artifactDigestHex: input.artifactDigestHex, suiteVersion: input.suiteVersion, renderBackend: backend,
     tier, score0to10, checks, rejectionReasons: reasons, createdAt: new Date().toISOString() });
 }
@@ -234,6 +281,7 @@ export interface ViewportQuality {
 }
 
 function profileTemplate(profile: PlaytestProfile) {
+  if (profile.engineId === "three-3d" && findThreeRuntimeArchetype(profile.archetypeId)) return undefined;
   return CANONICAL_TEMPLATE_CATALOG.find(t => t.engineId === profile.engineId &&
     (profile.skeletonId ? t.skeletonId === profile.skeletonId : t.defaultSceneId === profile.defaultSceneId));
 }
@@ -241,15 +289,36 @@ function profileTemplate(profile: PlaytestProfile) {
 export function assessViewportQuality(digest: string, suite: string, profile: PlaytestProfile,
   environments: RuntimeEnvironmentInfo[], runs: ViewportQuality[], gameplayVerified: boolean): QualityAssessment {
   const template = profileTemplate(profile);
+  const runtimeArchetype = profile.engineId === "three-3d" ? findThreeRuntimeArchetype(profile.archetypeId) : undefined;
+  const contract: QualityContract = {
+    archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? (profile.engineId === "three-3d" ? "custom-3d-runtime" : "unknown"),
+    ...(template ? { skeletonId: template.skeletonId } : {}),
+    ...(profile.requiresAnimatedRig ? { requiresAnimatedRig: true } : {}),
+    ...(profile.requiresSurfaceTrails ? { requiresSurfaceTrails: true } : {}),
+    ...(profile.actorContact ? { actorContact: profile.actorContact } : {}),
+    ...(profile.requireHardware3D !== undefined ? { requireHardwareBackend: profile.requireHardware3D } : {}),
+    ...(profile.requireAudioResponse !== undefined ? { requireAudioResponse: profile.requireAudioResponse } : {}),
+  };
+  const viewportRuns = profile.viewports.flatMap(vp => {
+    const run = runs.find(r => r.viewport === vp.id);
+    return run ? [run.runtime] : [];
+  });
+  const requirements = resolveQualityRequirements(contract, viewportRuns);
   const assessments = profile.viewports.map(vp => {
     const run = runs.find(r => r.viewport === vp.id), env = environments.find(e => e.viewportId === vp.id);
-    const a = evaluateDeliverableQuality({ artifactDigestHex: digest, suiteVersion: suite, gameplayVerified,
-      archetypeId: template?.archetypeId ?? "unknown", ...(template ? { skeletonId: template.skeletonId } : {}),
-      ...(profile.requireHardware3D !== undefined ? { requireHardwareBackend: profile.requireHardware3D } : {}),
-      frames: run?.frames ?? {}, runtime: { rendererBackend: "unknown", degraded: false, ...run?.runtime,
-        ...(env ? { renderMode: env.renderMode, gpuRenderer: env.gpuRenderer ?? env.gpuBackend } : {}) } });
+    const a = evaluateQuality({ ...contract, artifactDigestHex: digest, suiteVersion: suite, gameplayVerified,
+      frames: run?.frames.playingViewport === vp.id && run.frames.actionViewport === vp.id ? run.frames : {},
+      runtime: { degraded: false, ...run?.runtime,
+        rendererBackend: env?.gameplayCanvasBackend ?? "unknown",
+        renderMode: env?.renderMode ?? "unknown",
+        gpuRenderer: env?.gpuRenderer ?? env?.gpuBackend ?? "unknown" },
+    }, requirements);
     return { ...a, rejectionReasons: a.rejectionReasons.map(reason => vp.id + ": " + reason) };
   });
+  if (!assessments.length) {
+    return evaluateQuality({ ...contract, artifactDigestHex: digest, suiteVersion: suite, gameplayVerified: false,
+      frames: {}, runtime: { rendererBackend: "unknown", degraded: false } }, requirements);
+  }
   const order: QualityTier[] = ["unverified", "graybox_rejected", "playable_needs_polish", "deliverable"];
   assessments.sort((a,b) => order.indexOf(a.tier) - order.indexOf(b.tier) || a.score0to10-b.score0to10);
   const worst = assessments[0]!;
@@ -289,52 +358,165 @@ function runControlTrial(trial: Trial) {
   return state.metrics[trial.metric];
 }
 
+type QualitySample = Pick<GameSnapshot, "phase" | "tick" | "seed" | "sceneId" | "metrics">;
+
+// Audio peaks can change between simulation ticks and while the compositor captures a screenshot.
+function recordQualityWindow() {
+  const page = globalThis as unknown as {
+    __PRESSMAKE__?: { getSnapshot?: () => GameSnapshot };
+    __pmStopQualityWindow?: () => QualitySample[];
+  };
+  const samples: QualitySample[] = [];
+  const sample = () => {
+    const state = page.__PRESSMAKE__?.getSnapshot?.();
+    if (state?.phase === "playing" && samples.length < 240) {
+      const { phase, tick, seed, sceneId, metrics } = state;
+      samples.push({ phase, tick, seed, sceneId, metrics: { ...metrics } });
+    }
+    request = requestAnimationFrame(sample);
+  };
+  let request = requestAnimationFrame(sample);
+  page.__pmStopQualityWindow = () => {
+    cancelAnimationFrame(request);
+    delete page.__pmStopQualityWindow;
+    return samples;
+  };
+}
+
+function summarizeQualityWindow(
+  playing: GameSnapshot, lastPlaying: GameSnapshot, samples: readonly QualitySample[],
+): RuntimeQualitySignal {
+  const start = playing.metrics;
+  const metrics = lastPlaying.metrics;
+  const window = samples
+    .filter(s => s.phase === "playing" && s.tick >= playing.tick && s.seed === playing.seed && s.sceneId === playing.sceneId)
+    .map(s => s.metrics);
+  const peakChanges = window.flatMap(sample => [
+    sample.audioPeakDelta,
+    finite(sample.audioOutputPeak) && finite(start.audioOutputPeak)
+      ? Math.abs(sample.audioOutputPeak - start.audioOutputPeak)
+      : undefined,
+  ]).filter(finite);
+  const cueCounts = finite(start.audioCueCount)
+    ? window.map(s => s.audioCueCount).filter(finite).map(count => count - Number(start.audioCueCount))
+    : [];
+  const footSlips = [start, ...window].filter(sample => sample.grounded !== false).map(s => s.footSlipMeters).filter(finite);
+  const attachments = [start, ...window].map(s => s.attachmentErrorMeters).filter(finite);
+  const worstResidual = (errors: number[]) => Math.min(...errors) < 0 ? Math.min(...errors) : Math.max(...errors);
+  return {
+    rendererBackend: String(metrics.renderer ?? metrics.rendererBackend ?? "unknown"),
+    degraded: [start, ...window].some(s => s.degraded === true || s.degraded === 1),
+    ...(finite(metrics.activeBoneCount) ? { activeBoneCount: metrics.activeBoneCount } : {}),
+    ...(finite(metrics.animatedBoneDelta) ? { animatedBoneDelta: metrics.animatedBoneDelta } : {}),
+    ...(finite(metrics.surfaceTrailPoints) ? { surfaceTrailPoints: metrics.surfaceTrailPoints } : {}),
+    ...(finite(metrics.contactEventsCount) ? { contactEventsCount: metrics.contactEventsCount } : {}),
+    ...(footSlips.length ? { footSlipMeters: worstResidual(footSlips) } : {}),
+    ...(attachments.length ? { attachmentErrorMeters: worstResidual(attachments) } : {}),
+    ...(typeof metrics.audioMuted === "boolean" ? { audioMuted: metrics.audioMuted } : {}),
+    ...(typeof metrics.audioUnlocked === "boolean" ? { audioUnlocked: metrics.audioUnlocked } : {}),
+    ...(typeof metrics.audioContextState === "string" ? { audioContextState: metrics.audioContextState } : {}),
+    ...(cueCounts.length ? { audioCueCount: Math.max(0, ...cueCounts) } : {}),
+    ...(peakChanges.length ? { audioPeakDelta: Math.max(0, ...peakChanges) } : {}),
+  };
+}
+
 /** Captures both gameplay frames, audio changes and paired tuning trials in one live page. */
 export async function collectViewportQuality(options: {
   viewport: ViewportId; profile: PlaytestProfile; seed: number;
   evaluate: (script: string) => Promise<unknown>;
   capture: (label: "playing" | "action") => Promise<Buffer | undefined>;
+  observeGameplayCanvas?: () => Promise<void>;
+  withGameplayInput?: (observe: () => Promise<void>) => Promise<void>;
+  startGameplay?: () => Promise<void>;
 }): Promise<ViewportQuality> {
   const { viewport, evaluate, capture, profile } = options;
   const frames: GameplayFrames = { playingViewport: viewport, actionViewport: viewport };
   const runtime: { -readonly [K in keyof RuntimeQualitySignal]: RuntimeQualitySignal[K] } = { rendererBackend: "unknown", degraded: false };
   const template = profileTemplate(profile);
-  if (!template) return { viewport, frames, runtime };
+  const isCustom3D = !template && profile.engineId === "three-3d";
+  if (!template && !isCustom3D) return { viewport, frames, runtime };
   const hook = "window.__PRESSMAKE__";
   const read = async () => GameSnapshotSchema.safeParse(await evaluate(hook + "?.getSnapshot?.()")).data;
-  const replay = template.archetypeId === "slope-glide-3d";
+  const replay = template?.archetypeId === "slope-glide-3d";
   const seed = JSON.stringify(options.seed);
   const inputs = { right: true, throttle: true };
   const step = (ticks: number, boost: boolean) => hook + ".step?.(" + ticks + "," + JSON.stringify({ ...inputs, boost }) + ")";
   const reset = hook + ".restart?.(" + seed + ",true);";
+  const waitFrame = () => evaluate("new Promise(resolve => setTimeout(resolve, 16))");
   try {
     if (replay) await evaluate(hook + ".setAutomaticStep?.(false);" + reset + step(32, false));
-    const playing = await read();
+    let playing = await read();
+    if (isCustom3D && (!playing || playing.phase !== "playing" || playing.tick >= 16)) {
+      await evaluate(hook + "?.restart?.(" + seed + ",true)");
+      playing = await read();
+    }
+    if (isCustom3D && playing?.phase === "menu" && options.startGameplay) {
+      await options.startGameplay();
+      playing = await read();
+    }
     if (playing?.phase !== "playing") return { viewport, frames, runtime };
+    const hasStep = isCustom3D && await evaluate("typeof " + hook + ".step === 'function'") === true;
+    if (hasStep) await evaluate(hook + ".setAutomaticStep?.(false)");
     const first = await capture("playing");
     if (first) { frames.playingPng = first; frames.playingTick = playing.tick; }
-    if (replay) await evaluate(step(34, true));
-    // Give the audio graph a render quantum and the browser compositor a new frame.
-    await evaluate("new Promise(resolve => setTimeout(resolve, 120))");
-    const action = await read();
-    if (action?.phase !== "playing") return { viewport, frames, runtime };
-    const second = await capture("action");
-    if (second) { frames.actionPng = second; frames.actionTick = action.tick; }
-    const m = action.metrics, start = playing.metrics;
-    runtime.rendererBackend = String(m.renderer ?? m.rendererBackend ?? "unknown");
-    runtime.degraded = m.degraded === true || m.degraded === 1;
-    for (const key of ["activeBoneCount", "animatedBoneDelta", "surfaceTrailPoints", "contactEventsCount", "audioPeakDelta"] as const) {
-      if (typeof m[key] === "number") runtime[key] = m[key];
+    const baseline = playing;
+    const samples: QualitySample[] = [];
+    let lastPlaying = baseline;
+    let bestMotion = -1;
+    const samePlayingRun = (state: GameSnapshot | undefined): state is GameSnapshot =>
+      state?.phase === "playing" && state.seed === baseline.seed && state.sceneId === baseline.sceneId && state.tick >= baseline.tick;
+    const observe = async (captureFrame: boolean, inputExercised = false) => {
+      const action = await read();
+      if (!samePlayingRun(action)) return false;
+      lastPlaying = action;
+      if (action.tick === baseline.tick) return true;
+      samples.push(action);
+      if (inputExercised) frames.inputExercised = true;
+      if (captureFrame) {
+        const second = await capture("action");
+        if (!samePlayingRun(await read())) return false;
+        if (!second) return true;
+        const motion = first ? computePngMotionDelta(first, second) : 0;
+        if (motion >= bestMotion) {
+          await options.observeGameplayCanvas?.();
+          frames.actionPng = second;
+          frames.actionTick = action.tick;
+          bestMotion = motion;
+        }
+      }
+      return true;
+    };
+
+    await evaluate("(" + recordQualityWindow.toString() + ")()");
+    try {
+      if (replay || hasStep) {
+        let stepped = 0;
+        const target = replay ? 34 : 28;
+        while (stepped < target) {
+          const ticks = Math.min(replay ? 6 : stepped === 0 ? 1 : 3, target - stepped);
+          await evaluate(step(ticks, true));
+          stepped += ticks;
+          if (!await observe((!replay && !frames.actionPng) || stepped === target, true)) break;
+          await waitFrame();
+        }
+      }
+      if (isCustom3D && !frames.inputExercised && options.withGameplayInput) {
+        if (hasStep) await evaluate(hook + ".setAutomaticStep?.(true)");
+        await options.withGameplayInput(async () => {
+          for (let i = 0; i < 18; i++) {
+            if (!await observe(!frames.actionPng || i === 8 || i === 17, true)) break;
+            await waitFrame();
+          }
+        });
+      } else if (!replay && !isCustom3D) {
+        await evaluate("new Promise(resolve => setTimeout(resolve, 120))");
+        await observe(true);
+      }
+    } finally {
+      const observations = await evaluate("window.__pmStopQualityWindow?.() ?? []");
+      if (Array.isArray(observations)) samples.push(...observations as QualitySample[]);
+      Object.assign(runtime, summarizeQualityWindow(baseline, lastPlaying, samples));
     }
-    const slips = [start, m].filter(sample => sample.grounded === true && typeof sample.footSlipMeters === "number");
-    if (slips.length) runtime.footSlipMeters = Math.max(...slips.map(s => Number(s.footSlipMeters)));
-    if (typeof m.audioOutputPeak === "number" && typeof start.audioOutputPeak === "number") {
-      runtime.audioPeakDelta = Math.abs(m.audioOutputPeak - start.audioOutputPeak);
-    }
-    if (typeof m.audioMuted === "boolean") runtime.audioMuted = m.audioMuted;
-    if (typeof m.audioUnlocked === "boolean") runtime.audioUnlocked = m.audioUnlocked;
-    if (typeof m.audioContextState === "string") runtime.audioContextState = m.audioContextState;
-    if (typeof m.audioCueCount === "number" && typeof start.audioCueCount === "number") runtime.audioCueCount = m.audioCueCount - start.audioCueCount;
     if (replay) {
       runtime.tuningDeltas = {};
       const controls = slopeControls(template.skeletonId);

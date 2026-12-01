@@ -1,6 +1,12 @@
 import { deflateSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
-import { analyzePngVisualMetrics, computePngMotionDelta, evaluateDeliverableQuality } from "./quality-gate.js";
+import { createContext, runInContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
+import type { GameSnapshot, PlaytestProfile, RuntimeEnvironmentInfo } from "@pressmake/protocol";
+import { chromiumRenderingArgs } from "./browser.js";
+import {
+  analyzePngVisualMetrics, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality,
+  type ViewportQuality,
+} from "./quality-gate.js";
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -75,7 +81,27 @@ function makeFlatGrayboxPng(): Buffer {
 }
 
 const DIGEST = "a".repeat(64);
-const pair = { playingTick: 15, actionTick: 44, playingViewport: "desktop", actionViewport: "desktop" } as const;
+const pair = { playingTick: 15, actionTick: 44, playingViewport: "desktop", actionViewport: "desktop", inputExercised: true } as const;
+const BLANK_PROFILE: PlaytestProfile = {
+  engineId: "three-3d",
+  skeletonId: "blank",
+  viewports: [
+    { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+    { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+  ],
+  mandatoryAssertions: [],
+  gameplayMode: "generic-interactive",
+  bootTimeoutMs: 12000,
+  requiresWebGL: false,
+  requiresPressMakeHook: true,
+  defaultSeed: 42,
+  defaultSceneId: "main",
+};
+const environments: RuntimeEnvironmentInfo[] = BLANK_PROFILE.viewports.map(vp => ({
+  browserName: "chromium", browserVersion: "136", gpuBackend: "Apple M5 Pro", renderMode: "hardware",
+  webgl2Available: true, gameplayCanvasBackend: "webgpu", viewportId: vp.id,
+  viewportWidth: vp.width, viewportHeight: vp.height,
+}));
 const BASE_RUNTIME = {
   rendererBackend: "webgpu", renderMode: "hardware", gpuRenderer: "Apple GPU",
   audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: .12,
@@ -222,4 +248,154 @@ it("decodes RGB and RGBA identically and rejects mismatched motion captures", ()
   expect(analyzePngVisualMetrics(rgb)).toMatchObject({ distinctColorBins: 1, lumaStdDev: 0 });
   expect(computePngMotionDelta(rgb, rgba)).toBe(0);
   expect(() => computePngMotionDelta(rgb, encodeSyntheticPng(49, 31, solid))).toThrow(/dimensions/);
+});
+
+it("supports Blank/custom Three.js 3D projects with attachmentErrorMeters and rejects unverified unknown archetypes", () => {
+  const frames = { ...pair, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) };
+  const { footSlipMeters: _omit, ...vehicleBase } = BASE_RUNTIME;
+  const ocean = evaluateDeliverableQuality({
+    artifactDigestHex: DIGEST,
+    suiteVersion: "2.0.0",
+    archetypeId: "ocean-skiff-3d",
+    requiresAnimatedRig: true,
+    requiresSurfaceTrails: true,
+    frames,
+    runtime: { ...vehicleBase, attachmentErrorMeters: 0.08 },
+  });
+  expect(ocean.tier).toBe("deliverable");
+  expect(ocean.score0to10).toBe(10);
+
+  const blankProfileAssessment = assessViewportQuality(
+    DIGEST,
+    "2.0.0",
+    {
+      ...BLANK_PROFILE,
+      viewports: BLANK_PROFILE.viewports.slice(0, 1),
+      requireHardware3D: true,
+    },
+    environments.slice(0, 1),
+    [{
+      viewport: "desktop",
+      frames,
+      runtime: {
+        ...vehicleBase,
+        activeBoneCount: 0,
+        animatedBoneDelta: 0,
+        surfaceTrailPoints: 18,
+        contactEventsCount: 6,
+      },
+    }],
+    true,
+  );
+  expect(blankProfileAssessment.archetypeId).toBe("custom-3d-runtime");
+  expect(blankProfileAssessment.tier).toBe("deliverable");
+  expect(blankProfileAssessment.score0to10).toBe(10);
+
+  const unknown = evaluateDeliverableQuality({
+    artifactDigestHex: DIGEST,
+    suiteVersion: "2.0.0",
+    archetypeId: "not-registered",
+    frames,
+    runtime: BASE_RUNTIME,
+  });
+  expect(unknown.tier).toBe("unverified");
+});
+
+it("requires the same rig, trail, audio, and canvas evidence on every custom viewport", () => {
+  const runs: ViewportQuality[] = BLANK_PROFILE.viewports.map(({ id }) => ({
+    viewport: id, runtime: BASE_RUNTIME,
+    frames: { ...pair, playingViewport: id, actionViewport: id, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) },
+  }));
+  const assess = (envs = environments, observations = runs, profile = BLANK_PROFILE) =>
+    assessViewportQuality(DIGEST, "2", profile, envs, observations, true);
+  expect(assess().tier).toBe("deliverable");
+  const desktop = runs[0]!, mobile = runs[1]!;
+  const { surfaceTrailPoints, contactEventsCount, ...noTrail } = mobile.runtime;
+  const missing = assess(environments, [desktop, { ...mobile, runtime: noTrail }]);
+  expect(missing.tier).toBe("unverified");
+  expect(missing.checks.find(c => c.id === "surface_feedback_and_trails")).toMatchObject({ required: true, passed: false });
+  expect(missing.rejectionReasons.join("\n")).toMatch(/mobile: surface_feedback_and_trails/);
+  const { footSlipMeters, animatedBoneDelta, activeBoneCount, ...noRig } = mobile.runtime;
+  expect(assess(environments, [desktop, { ...mobile, runtime: noRig }]).tier).toBe("unverified");
+  const { gameplayCanvasBackend, ...capabilityOnly } = environments[1]!;
+  expect(assess([environments[0]!, capabilityOnly]).tier).toBe("unverified");
+  expect(assess(environments.slice(0, 1)).tier).toBe("unverified");
+  expect(assess([environments[0]!, { ...environments[1]!, gameplayCanvasBackend: "canvas2d" }]).tier).toBe("graybox_rejected");
+  expect(assess(environments, [desktop, { ...mobile, frames: { ...mobile.frames, inputExercised: false } }]).tier).toBe("unverified");
+  const { audioCueCount, ...noAudio } = mobile.runtime;
+  expect(assess(environments, [desktop, { ...mobile, runtime: noAudio }]).tier).toBe("unverified");
+  expect(assess(environments, runs, { ...BLANK_PROFILE, archetypeId: "street-racer-3d", skeletonId: "sand-kite-rescue" }))
+    .toMatchObject({ archetypeId: "street-racer-3d", tier: "deliverable" });
+});
+
+it("enforces the required contact type and checks both metrics when present", () => {
+  const frames = { ...pair, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) };
+  const assess = (archetypeId: string, runtime: Parameters<typeof evaluateDeliverableQuality>[0]["runtime"]) =>
+    evaluateDeliverableQuality({ artifactDigestHex: DIGEST, suiteVersion: "2", archetypeId, frames, runtime });
+  expect(assess("slope-glide-3d", { ...BASE_RUNTIME, footSlipMeters: null, attachmentErrorMeters: 0.01 }).tier).toBe("unverified");
+  expect(assess("ocean-skiff-3d", BASE_RUNTIME).tier).toBe("unverified");
+  expect(assess("ocean-skiff-3d", { ...BASE_RUNTIME, attachmentErrorMeters: 0.255 }).tier).toBe("playable_needs_polish");
+  expect(assess("ocean-skiff-3d", { ...BASE_RUNTIME, footSlipMeters: 0.145, attachmentErrorMeters: 0.15 }).tier).toBe("playable_needs_polish");
+});
+
+it.each([false, true])("collects mid-action audio and captures a playing frame before a short run ends (step=%s)", async hasStep => {
+  let tick = 4;
+  let requestedFrame = 0;
+  let nativeInputHeld = false;
+  const nativeInput = vi.fn(async (observe: () => Promise<void>) => {
+    nativeInputHeld = true;
+    await observe();
+    nativeInputHeld = false;
+  });
+  const actions: Record<string, boolean>[] = [];
+  const raf = new Map<number, () => void>();
+  const context = createContext({
+    __PRESSMAKE__: {
+      ...(hasStep ? {
+        step(ticks: number, input: Record<string, boolean>) {
+          tick += ticks;
+          actions.push(input);
+        },
+      } : {}),
+      getSnapshot(): GameSnapshot {
+        return {
+          schemaVersion: 1, phase: tick < 8 ? "playing" : "cleared",
+          tick, seed: 42, sceneId: "main", recentEvents: [], objects: [],
+          metrics: {
+            audioContextState: "running", audioMuted: false, audioUnlocked: true,
+            audioOutputPeak: 0.1, audioPeakDelta: tick === 5 ? 0.21 : 0,
+            audioCueCount: tick === 5 ? 12 : 10,
+          },
+        };
+      },
+    },
+    requestAnimationFrame(callback: () => void) { raf.set(++requestedFrame, callback); return requestedFrame; },
+    cancelAnimationFrame(id: number) { raf.delete(id); },
+    setTimeout(finish: () => void) {
+      if (nativeInputHeld) tick++;
+      const callbacks = [...raf.values()];
+      raf.clear();
+      for (const callback of callbacks) callback();
+      finish();
+    },
+  });
+  context.window = context;
+  const run = await collectViewportQuality({
+    viewport: "desktop", profile: BLANK_PROFILE, seed: 42, withGameplayInput: nativeInput,
+    evaluate: async script => runInContext(script, context) as unknown,
+    capture: async label => makeRichScenePng(label === "playing" ? 0 : 10),
+  });
+  if (hasStep) expect(actions[0]).toMatchObject({ right: true, throttle: true, boost: true });
+  expect(nativeInput).toHaveBeenCalledTimes(hasStep ? 0 : 1);
+  expect(run.frames).toMatchObject({ playingTick: 4, actionTick: 5, inputExercised: true });
+  expect(run.frames.actionPng).toBeDefined();
+  expect(run.runtime).toMatchObject({ audioCueCount: 2, audioPeakDelta: 0.21 });
+});
+
+it("leaves the GPU enabled for a hardware profile even with the fallback flag set", () => {
+  vi.stubEnv("PRESSMAKE_DISABLE_WEBGL", "1");
+  try {
+    expect(chromiumRenderingArgs(false)).toContain("--disable-webgl2");
+    expect(chromiumRenderingArgs(false, true)).toEqual([]);
+  } finally { vi.unstubAllEnvs(); }
 });

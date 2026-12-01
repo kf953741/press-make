@@ -39,6 +39,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     hubConfirmDeleteDir: null as string | null,
     hubRenamingProjectId: null as string | null,
     newProjStarterMode: "blank" as "blank" | "template",
+    newProjStarterModeUserLocked: false,
+    newProjTemplatePicked: false,
     newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
     newProjTemplateFilter: "all" as "all" | StudioEngineCatalogItem["engineId"],
     newProjSkeletonId: "sunlit-cove",
@@ -554,6 +556,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           if (id !== "all" && localState.newProjEngineId !== id) {
             localState.newProjEngineId = id;
             localState.newProjSkeletonId = defaultSkeleton(id);
+            localState.newProjTemplatePicked = false;
             if (!localState.newProjNameEdited) {
               dom.inpNewProjName.value = getDefaultNewProjectName(id, "template", localState.newProjSkeletonId);
             }
@@ -670,8 +673,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         card.append(top, desc, meta);
         card.addEventListener("click", () => {
           localState.newProjEngineId = tpl.engineId;
-          dom.inpNewProjPrompt.value = "";
           localState.newProjSkeletonId = tpl.skeletonId;
+          localState.newProjTemplatePicked = true;
           if (!localState.newProjNameEdited) {
             dom.inpNewProjName.value = tpl.name;
           }
@@ -717,6 +720,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   async function openNewProjectModal(
     initialEngine?: "phaser-2d" | "three-3d" | "godot-4",
     initialMode: "blank" | "template" = context.settings.isAiReady() ? "blank" : "template",
+    lockStarterMode = false,
   ): Promise<void> {
     const request = ++newProjectModalRequest;
     closeProjectsHub();
@@ -727,6 +731,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       updateWelcomeTemplateCount();
     }
     localState.newProjStarterMode = initialMode;
+    localState.newProjStarterModeUserLocked = lockStarterMode;
+    localState.newProjTemplatePicked = false;
     localState.newProjEngineId = initialEngine ?? "phaser-2d";
     localState.newProjTemplateFilter = initialEngine ?? "all";
     localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
@@ -961,8 +967,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
-  async function activateNewProjectSnapshot(snap: StudioProjectSnapshot): Promise<void> {
+  async function activateNewProjectSnapshot(snap: StudioProjectSnapshot, initialPrompt?: string): Promise<void> {
     setProjectSnapshot(snap);
+    if (initialPrompt) {
+      dom.composerInput.value = initialPrompt;
+      dom.composerInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
     context.revisions.clearRevisionDiffs();
     context.stream.clearHistory();
     context.stream.clearNotes();
@@ -1093,7 +1103,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         ? "blank"
         : selectedTemplate?.skeletonId ?? defaultSkeleton(engineId);
     const initialPrompt = dom.inpNewProjPrompt.value.trim();
-    const selection = initialPrompt
+    const selection = skeletonId !== "blank" && !localState.newProjTemplatePicked && initialPrompt
       ? { initialPrompt, ...(localState.newProjTemplateFilter !== "all" ? { engineId } : {}) }
       : { engineId, skeletonId };
     if (localState.newProjUseCustomDir && !localState.newProjCustomDir) {
@@ -1126,7 +1136,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             autoBootstrapV1: false,
           });
       projectState.projectSwitching = false;
-      await activateNewProjectSnapshot(snap);
+      await activateNewProjectSnapshot(snap, initialPrompt);
     } catch (err) {
       projectState.projectSwitching = false;
       void context.skills.refreshProjectSkills(await refreshSnapshot());
@@ -1216,7 +1226,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function bindEvents(): void {
     dom.btnWelcomeStart.addEventListener("click", () => void openNewProjectModal(undefined, "template"));
-    dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank"));
+    dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank", true));
     dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
     dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
     for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
@@ -1305,7 +1315,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     });
     dom.inpNewProjPrompt.addEventListener("input", () => {
       const prompt = dom.inpNewProjPrompt.value.trim();
-      if (!prompt) return;
+      if (!prompt || localState.newProjTemplatePicked ||
+          (localState.newProjStarterModeUserLocked && localState.newProjStarterMode === "blank")) return;
       const filter = localState.newProjTemplateFilter;
       const route = routePromptToArchetype(prompt, {
         ...(filter === "all" ? {} : { preferredEngineId: filter }), preferIndependent3DRuntime: true,
@@ -1322,8 +1333,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
       btn.addEventListener("click", () => {
         const mode = btn.dataset.starterMode === "template" ? "template" : "blank";
-        if (mode === "blank") dom.inpNewProjPrompt.value = "";
         localState.newProjStarterMode = mode;
+        localState.newProjStarterModeUserLocked = true;
         if (mode === "template") localState.newProjTemplateFilter = "all";
         if (!localState.newProjNameEdited) {
           dom.inpNewProjName.value = getDefaultNewProjectName(

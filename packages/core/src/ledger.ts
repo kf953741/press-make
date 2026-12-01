@@ -279,6 +279,7 @@ export class LocalLedger {
         name TEXT NOT NULL,
         engine_id TEXT NOT NULL,
         skeleton_id TEXT NOT NULL,
+        archetype_id TEXT,
         serving_profile TEXT NOT NULL,
         preview_rev INTEGER,
         cas_version INTEGER NOT NULL DEFAULT 0,
@@ -450,6 +451,10 @@ export class LocalLedger {
       this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
     }
     this.runTransaction(() => {
+      const projectCols = this.db.prepare(`PRAGMA table_info(projects)`).all();
+      if (!projectCols.some((column) => column.name === "archetype_id")) {
+        this.db.exec(`ALTER TABLE projects ADD COLUMN archetype_id TEXT`);
+      }
       const attemptCols = this.db.prepare(`PRAGMA table_info(attempts)`).all();
       if (!attemptCols.some((column) => column.name === "failure_base_source_rev")) {
         this.db.exec(`ALTER TABLE attempts ADD COLUMN failure_base_source_rev TEXT`);
@@ -536,18 +541,19 @@ export class LocalLedger {
     this.db
       .prepare(
         `INSERT INTO projects (
-          project_id, name, engine_id, skeleton_id, serving_profile,
+          project_id, name, engine_id, skeleton_id, archetype_id, serving_profile,
           preview_rev, cas_version, synced_cas_version, pending_sync_source_rev,
           active_attempt_id, active_owner_pid, baseline_source_rev, baseline_session_json,
           playtest_profile_json, expected_suite_version,
           published_rev, published_digest_label, worker_epoch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
       )
       .run(
         meta.projectId,
         meta.name,
         meta.engineId,
         meta.skeletonId,
+        meta.archetypeId ?? null,
         meta.servingProfile,
         initialPolicy ? JSON.stringify(withExplicitGameplayMode(initialPolicy.profile)) : null,
         initialPolicy ? initialPolicy.expectedSuiteVersion : null,
@@ -585,6 +591,7 @@ export class LocalLedger {
         name: updated.name,
         engineId: updated.engineId,
         skeletonId: updated.skeletonId,
+        ...(updated.archetypeId ? { archetypeId: updated.archetypeId } : {}),
         servingProfile: updated.servingProfile,
         createdAt: updated.createdAt,
       };
@@ -893,6 +900,7 @@ export class LocalLedger {
       name: String(row.name),
       engineId: String(row.engine_id) as EngineId,
       skeletonId: String(row.skeleton_id),
+      ...(typeof row.archetype_id === "string" ? { archetypeId: row.archetype_id } : {}),
       servingProfile: String(row.serving_profile) as ServingProfile,
       createdAt: String(row.created_at),
       pointers: {

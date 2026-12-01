@@ -22,6 +22,8 @@ import {
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
+  IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
+  IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
   classifyRenderMode,
   decodeStandardPngRgba,
@@ -29,9 +31,13 @@ import {
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
   inPageInstallRecorder,
+  inPageQualityInputTarget,
   missingRequiredMetrics,
   parseDrainedTrajectory,
+  withGameplayCanvasEnvironment,
+  withQualityGameplayInput,
   type DrainedTrajectory,
+  type GameplayCanvasProbe,
   type GameplayVerificationMode,
   type InputDeliveryBoundary,
 } from "./core-assertions.js";
@@ -137,7 +143,7 @@ export class PlaywrightPlaytestRunner {
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             `--proxy-server=http://127.0.0.1:${server.port}`,
             `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-            ...chromiumRenderingArgs(params.profile.requiresWebGL),
+            ...chromiumRenderingArgs(params.profile.requiresWebGL, params.profile.requireHardware3D),
           ],
         });
       } catch (err) {
@@ -307,6 +313,9 @@ export class PlaywrightPlaytestRunner {
   }): Promise<Page> {
     const vp = params.viewport;
     const page = await params.context.newPage();
+    if (params.profile.engineId === "three-3d" || params.profile.requiresWebGL || params.profile.requireHardware3D) {
+      await page.addInitScript(IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN);
+    }
     page.on("pageerror", (err) => {
       params.pageErrors.push(`[${vp.id}] ${err.message}`);
     });
@@ -997,8 +1006,27 @@ export class PlaywrightPlaytestRunner {
       const quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         evaluate: script => page.evaluate(script),
-        capture: label => page.screenshot({ path: path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png") }),
+        capture: () => page.screenshot(),
+        startGameplay: () => triggerRealStart(inputContext, page, vp, []),
+        observeGameplayCanvas: async () => {
+          const probe = await page.evaluate<GameplayCanvasProbe | null>(IN_PAGE_READ_GAMEPLAY_CANVAS_FN);
+          if (probe || params.profile.engineId === "three-3d" || params.profile.requireHardware3D) {
+            env = withGameplayCanvasEnvironment(env, probe);
+          }
+        },
+        withGameplayInput: async observe => {
+          const target = await page.evaluate<Parameters<typeof withQualityGameplayInput>[1]>(inPageQualityInputTarget(vp.hasTouch));
+          const cdp = await inputContext.newCDPSession(page);
+          try {
+            await withQualityGameplayInput((method, args) => cdp.send(method, args), target, vp.hasTouch, observe);
+          } finally {
+            await cdp.detach().catch(() => {});
+          }
+        },
       });
+      for (const [label, png] of [["playing", quality.frames.playingPng], ["action", quality.frames.actionPng]] as const) {
+        if (png) await writeFile(path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png"), png);
+      }
       return {
         env, quality,
         assertions,
@@ -1232,7 +1260,10 @@ async function readSnapshotSafe(
     if (!raw) return { ok: false, error: "getSnapshot() returned null" };
     const parsed = GameSnapshotSchema.safeParse(raw);
     if (!parsed.success) {
-      return { ok: false, error: parsed.error.issues.map((i) => i.message).join("; ") };
+      return {
+        ok: false,
+        error: parsed.error.issues.map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`).join("; "),
+      };
     }
     return { ok: true, snapshot: parsed.data };
   } catch (err) {

@@ -264,6 +264,7 @@ export interface LayeredAudioEngine {
     boosting: boolean;
     surface: SurfaceMaterial;
   }): void;
+  playSpatialChime(pan?: number, pitchScale?: number): void;
   getTelemetry(): AudioMixerTelemetry;
   suspend(): void;
   reset(): void;
@@ -278,6 +279,7 @@ const SURFACE_FILTER_HZ: Readonly<Record<SurfaceMaterial, number>> = {
   ice: 2400,
   wood: 1100,
   grass: 780,
+  asphalt: 1550,
 };
 
 /**
@@ -382,7 +384,7 @@ export function createLayeredAudioEngine(bus: ContactBus): LayeredAudioEngine {
     }
   }
 
-  function playTransient(freqStart: number, freqEnd: number, durationSec: number, gainPeak: number): void {
+  function playTransient(freqStart: number, freqEnd: number, durationSec: number, gainPeak: number, pan = 0): void {
     if (muted || ctx?.state !== "running" || !master) return;
     try {
       const now = ctx.currentTime;
@@ -395,8 +397,21 @@ export function createLayeredAudioEngine(bus: ContactBus): LayeredAudioEngine {
       g.gain.linearRampToValueAtTime(gainPeak, now + 0.015);
       g.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
       osc.connect(g);
-      g.connect(master);
-      osc.onended = () => { scheduled.delete(osc); osc.disconnect(); g.disconnect(); };
+      let panner: StereoPannerNode | null = null;
+      if (Math.abs(pan) > 0.02 && typeof ctx.createStereoPanner === "function") {
+        panner = ctx.createStereoPanner();
+        panner.pan.setValueAtTime(Math.max(-1, Math.min(1, pan)), now);
+        g.connect(panner);
+        panner.connect(master);
+      } else {
+        g.connect(master);
+      }
+      osc.onended = () => {
+        scheduled.delete(osc);
+        osc.disconnect();
+        g.disconnect();
+        panner?.disconnect();
+      };
       osc.start(now);
       osc.stop(now + durationSec + 0.02);
       scheduled.add(osc);
@@ -445,6 +460,10 @@ export function createLayeredAudioEngine(bus: ContactBus): LayeredAudioEngine {
       surfGain.gain.setTargetAtTime(muted ? 0 : lastSurf, now, 0.06);
       surfFilter.frequency.setTargetAtTime(SURFACE_FILTER_HZ[surface] + carveIntensity * 420, now, 0.06);
       boostGain.gain.setTargetAtTime(muted ? 0 : (boosting ? 0.16 : 0), now, 0.05);
+    },
+    playSpatialChime(pan = 0, pitchScale = 1) {
+      const base = 523.25 * Math.max(0.5, Math.min(2, pitchScale));
+      playTransient(base, base * 1.5, 0.28, 0.24, pan);
     },
     getTelemetry() {
       const unlocked = ctx?.state === "running" && !!analyser;

@@ -30,6 +30,7 @@ export interface Camera3CTelemetry {
 
 export interface FollowCamera3C {
   update(target: CameraTargetState, dt: number): Camera3CTelemetry;
+  triggerImpulse(amount: number): void;
   setReducedMotion(reduced: boolean): void;
   setTerrain(sampler: TerrainSampler): void;
   reset(target: CameraTargetState): void;
@@ -164,6 +165,11 @@ export function createFollowCamera3C(
 
   return {
     update,
+    triggerImpulse(amount: number) {
+      if (!reducedMotion && Number.isFinite(amount)) {
+        landingDip = Math.min(1.0, landingDip + Math.max(0, amount));
+      }
+    },
     setTerrain(sampler) { terrain = sampler; },
     setReducedMotion(reduced: boolean) {
       reducedMotion = reduced;

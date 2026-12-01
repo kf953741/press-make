@@ -42,7 +42,14 @@ export interface Three3DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue"]);
+const ALLOWED_SKELETONS = new Set([
+  "blank",
+  "skyward-drift",
+  "voxel-arena",
+  "reedlight-post",
+  "alpine-drift",
+  "sand-kite-rescue",
+]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
   "skyward-drift": "sky-archipelago",
@@ -63,6 +70,12 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/camera`,
   `${THREE_RUNTIME_PACKAGE}/vfx-audio`,
   `${THREE_RUNTIME_PACKAGE}/telemetry`,
+  `${THREE_RUNTIME_PACKAGE}/ocean-physics`,
+  `${THREE_RUNTIME_PACKAGE}/ocean-surface`,
+  `${THREE_RUNTIME_PACKAGE}/actor-loader`,
+  `${THREE_RUNTIME_PACKAGE}/scene-dressing`,
+  `${THREE_RUNTIME_PACKAGE}/arcade-car-physics`,
+  `${THREE_RUNTIME_PACKAGE}/street-track`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -539,6 +552,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
     return {
       engineId: this.id,
       skeletonId: project.skeletonId,
+      ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },

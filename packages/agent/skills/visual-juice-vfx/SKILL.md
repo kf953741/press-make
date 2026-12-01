@@ -15,4 +15,5 @@ description: Event-driven visual polish, contact-driven VFX, squash-and-stretch,
 ## Readability & Accessibility Discipline
 - Maintain a 4-tier luminance/contrast hierarchy: (1) Hero & active equipment, (2) Interactive goals/allies, (3) Hazards & telegraphs, (4) Muted atmospheric background.
 - Always honor `reducedMotion` / `reducedFlash` toggles: disable camera roll, FOV surge, and full-screen flashes when reduced motion is enabled.
-- Honor the project's **Art Style Bible (`artDirection`)** palette across sky dome, terrain, VFX, and UI.
+- Honor the project's **Art Style Bible (`artDirection`)** palette across sky dome, terrain, VFX, and UI — keep gameplay lighting & saturation aligned with `title-backdrop.png` so hitting Start never drops into washed-out midday glare.
+- Use surface-anchored high-contrast hazard signifiers (`createWhirlpoolVortex` dark spinning core + crisp white concentric foam rings; neon barrier sparks on guardrail contact) instead of faint smoky blurs, and prefer shader-feathered road underglow (`road.update(time, heroGlow)`) + layered additive `createNitroExhaustSystem` cones over flat rectangular glow cards.
