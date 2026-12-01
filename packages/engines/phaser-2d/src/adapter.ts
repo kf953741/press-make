@@ -524,6 +524,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
   playtestProfile(project: ProjectMeta): PlaytestProfile {
     return {
       engineId: this.id,
+      skeletonId: project.skeletonId,
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },

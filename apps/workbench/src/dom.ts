@@ -537,6 +537,7 @@ export function bindWorkbenchDom() {
     hubProjectGrid: el<HTMLDivElement>("hub-project-grid"),
     newProjectModal: el<HTMLDivElement>("new-project-modal"),
     btnCloseNewProjModal: el<HTMLButtonElement>("btn-close-new-proj-modal"),
+    inpNewProjPrompt: el<HTMLInputElement>("inp-new-proj-prompt"),
     inpNewProjName: el<HTMLInputElement>("inp-new-proj-name"),
     newProjStarterGrid: el<HTMLDivElement>("new-proj-starter-grid"),
     newProjEngineGrid: el<HTMLDivElement>("new-proj-engine-grid"),

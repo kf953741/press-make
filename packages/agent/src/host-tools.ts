@@ -7,6 +7,7 @@ import {
   generateProceduralGlbBuffer,
   inspectGlbInWorkspace,
   inspectGlbBuffer,
+  processActorGlbInWorkspace,
   proceduralGlbProvenance,
   type RestrictedWorkspaceOps,
 } from "@pressmake/core";
@@ -55,6 +56,7 @@ import {
 import type { GodotControlledToolsCallbacks } from "./tools.js";
 
 export interface CandidatePlaytestToolOutput {
+  qualityAssessment?: import("@pressmake/protocol").QualityAssessment;
   ok: boolean;
   promotable: boolean;
   passedCount: number;
@@ -303,7 +305,9 @@ async function finishMediaTool(
  * Returns the exact Codex `dynamicTools` specification list for the current project & execution mode.
  * In `plan` mode, ONLY strictly read-only inspection + questionnaire + plan submission tools are exposed!
  */
-export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDynamicToolSpec[] {
+type ToolAvailability = { mode: UnifiedHostToolContext["mode"]; callbacks?: Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & { godot?: { exportWeb?: unknown } } | undefined };
+
+export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): CodexDynamicToolSpec[] {
   const tools: CodexDynamicToolSpec[] = [
     {
       type: "function",
@@ -625,6 +629,25 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
         required: ["inputPath", "outputPath"],
       },
     },
+    {
+      type: "function",
+      name: "pressmake_process_3d_actor",
+      description:
+        "Normalize a workspace 3D .glb asset (metric scale, grounded pivot, optional canonical 36-bone humanoid auto-rigging via Blender 4.0+) and emit a verified .actor.json contract sidecar with bone mappings, sockets, and collider bounds.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          inputPath: { type: "string", description: "Workspace-relative source .glb path" },
+          outputPath: { type: "string", description: "Optional workspace-relative normalized .glb output path" },
+          actorId: { type: "string", description: "Semantic actor identifier (e.g. 'dune-surfer')" },
+          role: { type: "string", enum: ["humanoid_actor", "vehicle_prop", "environment_prop"] },
+          stylePreset: { type: "string", enum: ["pbr", "cel-stylized"] },
+          targetHeightMeters: { type: "number", description: "Target metric height (default 1.75m for humanoid)" },
+          autoRig: { type: "boolean", description: "Synthesize canonical humanoid armature & skinning weights when Blender 4.0+ is available" },
+        },
+        required: ["inputPath"],
+      },
+    },
   );
 
   if (ctx.callbacks?.generateImage) {
@@ -819,6 +842,14 @@ export function buildCodexDynamicToolSpecs(ctx: UnifiedHostToolContext): CodexDy
   return tools;
 }
 
+/** Includes every conditional provider capability and both planning and execution tools. */
+export function listRegisteredHostToolNames(): string[] {
+  const callbacks = { playtestCandidate: true, simulateGame: true, generateImage: true, generateTts: true,
+    generateSfx: true, generateMusic: true, generateModel3d: true, resumeMediaOperation: true, godot: { exportWeb: true } };
+  return [...new Set((["plan", "execute"] as const).flatMap(mode =>
+    buildCodexDynamicToolSpecs({ mode, callbacks }).map(spec => spec.name)))];
+}
+
 /**
  * Single authoritative executor shared by BOTH Codex `item/tool/call` AND Pi custom tools!
  * Enforces Plan Mode read-only boundary at the host bridge regardless of which AI engine invoked it.
@@ -851,6 +882,7 @@ export async function executeUnifiedHostTool(
         readOpt("src/assets.manifest.json"),
         readOpt("design-constraints.json"),
       ]);
+      if (constraints?.productionStage === "critic-verified") constraints.productionStage = "vertical-slice";
       return {
         ok: true,
         text: JSON.stringify({ config, assets, constraints, mode: ctx.mode, engineId: ctx.engineId ?? null }, null, 2),
@@ -887,7 +919,7 @@ export async function executeUnifiedHostTool(
         ...(viewports && viewports.length > 0 ? { viewports } : {}),
       });
       const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
-      for (const rawUrl of (out.screenshotDataUrls ?? []).slice(0, 2)) {
+      for (const rawUrl of (out.screenshotDataUrls ?? []).slice(0, 4)) {
         const compactUrl = downscalePngDataUrlForAi(rawUrl, 640);
         const parsed = parseImageDataUrl(compactUrl);
         if (parsed) images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
@@ -902,6 +934,7 @@ export async function executeUnifiedHostTool(
         pageErrors: out.pageErrors ?? [],
         gateReasons: out.gateReasons ?? [],
         summary: out.summary,
+        qualityAssessment: out.qualityAssessment ?? null,
         attachedScreenshots: images.length,
       };
       return {
@@ -1355,6 +1388,34 @@ export async function executeUnifiedHostTool(
         inputRelPath: inputPath,
         outputRelPath: outputPath,
         timeoutMs,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
+    }
+
+    if (toolName === "pressmake_process_3d_actor") {
+      const inputPath = String(rawArgs.inputPath ?? "").trim();
+      if (!inputPath) throw new Error("inputPath is required");
+      const outputPath = typeof rawArgs.outputPath === "string" && rawArgs.outputPath.trim() ? rawArgs.outputPath.trim() : undefined;
+      const actorId = typeof rawArgs.actorId === "string" && rawArgs.actorId.trim() ? rawArgs.actorId.trim() : undefined;
+      const role =
+        rawArgs.role === "humanoid_actor" || rawArgs.role === "vehicle_prop" || rawArgs.role === "environment_prop"
+          ? rawArgs.role
+          : "humanoid_actor";
+      const stylePreset = rawArgs.stylePreset === "cel-stylized" ? "cel-stylized" : "pbr";
+      const targetHeightMeters =
+        typeof rawArgs.targetHeightMeters === "number" && Number.isFinite(rawArgs.targetHeightMeters) && rawArgs.targetHeightMeters > 0.05
+          ? rawArgs.targetHeightMeters
+          : undefined;
+      const res = await processActorGlbInWorkspace({
+        workspaceDir: ctx.workspaceDir,
+        inputRelPath: inputPath,
+        ...(outputPath ? { outputRelPath: outputPath } : {}),
+        ...(actorId ? { actorId } : {}),
+        role,
+        stylePreset,
+        ...(targetHeightMeters !== undefined ? { targetHeightMeters } : {}),
+        autoRig: rawArgs.autoRig === true,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };

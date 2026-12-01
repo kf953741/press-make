@@ -676,7 +676,7 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     expect(await more.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("opens the nine-template gallery from the primary play-first action", async () => {
+  it("opens the full template gallery from the primary play-first action", async () => {
     await openWorkbench({ hasProject: false });
     expect(await page.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(3);
     expect(await page.locator("#btn-welcome-start").getAttribute("class")).toBe("primary-btn");
@@ -684,18 +684,18 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await page.locator("#btn-welcome-start").click();
     const modal = page.locator("#new-project-modal");
     const cards = modal.locator("[data-skeleton-id]");
-    await expect.poll(() => cards.count()).toBe(9);
-    expect(await modal.locator('[data-template-engine="all"]').textContent()).toBe("全部 (9)");
+    await expect.poll(() => cards.count()).toBe(12);
+    expect(await modal.locator('[data-template-engine="all"]').textContent()).toBe("全部 (12)");
     expect(await modal.locator('[data-template-engine="all"]').getAttribute("aria-pressed")).toBe("true");
     expect(await cards.locator("text=Phaser 2D").count()).toBe(5);
-    expect(await cards.locator("text=Three.js 3D").count()).toBe(2);
+    expect(await cards.locator("text=Three.js 3D").count()).toBe(5);
     expect(await modal.locator('[data-skeleton-id="lantern-hopper"]').textContent()).toContain("本机 Godot 4.3+");
     expect(await modal.locator('[data-starter-mode="blank"]').textContent()).not.toContain("推荐");
 
     await modal.locator('[data-template-engine="three-3d"]').click();
-    expect(await cards.count()).toBe(2);
+    expect(await cards.count()).toBe(5);
     await modal.locator('[data-template-engine="all"]').click();
-    expect(await cards.count()).toBe(9);
+    expect(await cards.count()).toBe(12);
     await modal.locator('[data-skeleton-id="lantern-hopper"]').click();
     expect(await modal.locator("#inp-new-proj-name").inputValue()).toBe("Lantern Hopper");
   });

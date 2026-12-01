@@ -1,3 +1,4 @@
+import { createAccessorReader } from "./gltf-accessors.js";
 import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";
 
 const GLB_MAGIC = 0x46546c67; // "glTF" little-endian
@@ -5,7 +6,7 @@ const GLB_VERSION_2 = 2;
 const CHUNK_TYPE_JSON = 0x4e4f534a; // "JSON"
 const CHUNK_TYPE_BIN = 0x004e4942; // "BIN\0"
 const MAX_GLB_JSON_CHUNK_BYTES = 16 * 1024 * 1024;
-const DEFAULT_MAX_GLB_FILE_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_MAX_GLB_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_GLB_CHUNKS = 32;
 
 export interface GlbBounds {
@@ -28,6 +29,13 @@ export interface GlbInspectionReport {
   materialCount: number;
   textureCount: number;
   animationCount: number;
+  skinCount: number;
+  jointCount: number;
+  jointNames: string[];
+  hasSkinningAttributes: boolean;
+  humanoidRigCoverage: number;
+  pivotGrounded: boolean;
+  heightMeters: number | null;
   vertexCount: number;
   triangleCount: number;
   selfContained: boolean;
@@ -57,12 +65,38 @@ function isFiniteVec3(v: unknown): v is [number, number, number] {
   );
 }
 
-function parseGlbJsonChunk(
-  json: Buffer,
-  fileBytes: number,
-  binChunkBytes: number | undefined,
-  signal?: AbortSignal,
-): GlbInspectionReport {
+type Mat4 = number[];
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+function nodeMatrix(node: Record<string, unknown>): Mat4 {
+  function vector(value: unknown, defaults: number[]): number[] {
+    if (value === undefined) return defaults;
+    if (!Array.isArray(value) || value.length !== defaults.length || !value.every(Number.isFinite)) {
+      throw new Error("Invalid glTF node transform");
+    }
+    return value;
+  }
+  if (node.matrix !== undefined) return vector(node.matrix, IDENTITY);
+  const [x = 0, y = 0, z = 0, w = 1] = vector(node.rotation, [0, 0, 0, 1]);
+  const [a = 1, b = 1, c = 1] = vector(node.scale, [1, 1, 1]);
+  const t = vector(node.translation, [0, 0, 0]);
+  return [
+    a*(1-2*(y*y+z*z)), a*2*(x*y+w*z), a*2*(x*z-w*y), 0,
+    b*2*(x*y-w*z), b*(1-2*(x*x+z*z)), b*2*(y*z+w*x), 0,
+    c*2*(x*z+w*y), c*2*(y*z-w*x), c*(1-2*(x*x+y*y)), 0,
+    ...t, 1,
+  ];
+}
+
+function multiplyMatrices(parent: Mat4, local: Mat4): Mat4 {
+  return local.map((_, i) => {
+    const row = i % 4, col = i - row;
+    return parent[row]! * local[col]! + parent[row+4]! * local[col+1]! +
+      parent[row+8]! * local[col+2]! + parent[row+12]! * local[col+3]!;
+  });
+}
+
+function parseDocument(json: Buffer): Record<string, unknown> {
   let root: Record<string, unknown>;
   try {
     if (json.includes(0)) throw new Error("JSON chunk contains NUL bytes; GLB padding must use spaces");
@@ -76,6 +110,17 @@ function parseGlbJsonChunk(
     throw new Error(`Invalid glTF JSON chunk: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  return root;
+}
+
+function parseGlbJsonChunk(
+  json: Buffer,
+  fileBytes: number,
+  binChunkBytes: number | undefined,
+  signal?: AbortSignal,
+  binary?: Buffer,
+  root = parseDocument(json),
+): GlbInspectionReport {
   const asset = asRecord(root.asset);
   const assetVersion = typeof asset?.version === "string" ? asset.version : "";
   if (assetVersion !== "2.0" || (asset?.minVersion !== undefined && asset.minVersion !== "2.0")) {
@@ -91,6 +136,7 @@ function parseGlbJsonChunk(
   const materials = asArray(root.materials);
   const textures = asArray(root.textures);
   const animations = asArray(root.animations);
+  const skins = asArray(root.skins);
   const accessors = asArray(root.accessors).map((a) => asRecord(a));
   const buffers = optionalArray(root, "buffers");
   const views = optionalArray(root, "bufferViews");
@@ -99,8 +145,8 @@ function parseGlbJsonChunk(
   const resourceUri = (record: Record<string, unknown>, label: string): string | undefined => {
     if (record.uri === undefined) return undefined;
     if (typeof record.uri !== "string" || !record.uri.trim()) throw new Error(`Invalid ${label}.uri`);
-    const uri = record.uri.trim();
-    if (!uri.toLowerCase().startsWith("data:")) externalUris.push(uri);
+    const uri = record.uri;
+    if (!uri.startsWith("data:")) externalUris.push(uri);
     return uri;
   };
 
@@ -145,6 +191,7 @@ function parseGlbJsonChunk(
   let primitiveCount = 0;
   let vertexCount = 0;
   let triangleCount = 0;
+  let hasSkinningAttributes = false;
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
@@ -152,7 +199,37 @@ function parseGlbJsonChunk(
   let maxY = -Infinity;
   let maxZ = -Infinity;
 
-  for (const rawMesh of meshes) {
+  const readAccessor = createAccessorReader(accessors, views, buffers, binary);
+  function extendBounds(x: number, y: number, z: number): void {
+    if (![x,y,z].every(Number.isFinite)) throw new Error("Non-finite glTF world position");
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+  }
+  function transform(m: Mat4, x: number, y: number, z: number, axis: number) {
+    return m[axis]! * x + m[4+axis]! * y + m[8+axis]! * z + m[12+axis]!;
+  }
+
+  const jointIndices = new Set<number>();
+  let invalidSkin = false;
+  const scene = asRecord(scenes[Number(root.scene ?? 0)]);
+  const pending = asArray(scene?.nodes).map(index => ({ index, parent: IDENTITY }));
+  const worlds = new Map<number, Mat4>();
+  while (pending.length) {
+    const { index, parent } = pending.pop()!;
+    if (typeof index !== "number" || worlds.has(index)) throw new Error("Invalid glTF scene hierarchy");
+    const node = asRecord(nodes[index]);
+    if (!node) throw new Error("Missing glTF scene node");
+    const matrix = multiplyMatrices(parent, nodeMatrix(node));
+    worlds.set(index, matrix);
+    for (const child of asArray(node.children)) pending.push({ index: child, parent: matrix });
+  }
+  for (const [nodeIndex, matrix] of worlds) {
+    const node = asRecord(nodes[nodeIndex])!;
+    if (node.mesh === undefined) continue;
+    const rawMesh = meshes[Number(node.mesh)];
+    const skin = asRecord(skins[Number(node.skin)]);
+    const joints = asArray(skin?.joints);
     signal?.throwIfAborted();
     const mesh = asRecord(rawMesh);
     const prims = asArray(mesh?.primitives);
@@ -166,13 +243,58 @@ function parseGlbJsonChunk(
       const posCount = typeof posAcc?.count === "number" && posAcc.count >= 0 ? Math.floor(posAcc.count) : 0;
       vertexCount += posCount;
 
-      if (isFiniteVec3(posAcc?.min) && isFiniteVec3(posAcc?.max)) {
-        minX = Math.min(minX, posAcc.min[0]);
-        minY = Math.min(minY, posAcc.min[1]);
-        minZ = Math.min(minZ, posAcc.min[2]);
-        maxX = Math.max(maxX, posAcc.max[0]);
-        maxY = Math.max(maxY, posAcc.max[1]);
-        maxZ = Math.max(maxZ, posAcc.max[2]);
+      const positions = readAccessor(posIdx, "VEC3");
+      if (node.skin !== undefined) {
+        const inverseBind = readAccessor(skin?.inverseBindMatrices, "MAT4");
+        const bindValid = skin?.inverseBindMatrices === undefined || (inverseBind && inverseBind.count >= joints.length &&
+          accessors[Number(skin?.inverseBindMatrices)]?.componentType === 5126);
+        const jointMatrices = joints.map((j, i) => {
+          const world = typeof j === "number" ? worlds.get(j) : undefined;
+          if (!world || !bindValid) return;
+          return inverseBind ? multiplyMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
+        });
+        const influences = Object.keys(attrs ?? {}).filter(key => /^JOINTS_\d+$/.test(key)).map(key => {
+          const j = attrs![key], w = attrs!["WEIGHTS_" + key.slice(7)];
+          const jointsAcc = accessors[Number(j)], weightsAcc = accessors[Number(w)];
+          if (!jointsAcc || !weightsAcc || ![5121,5123].includes(Number(jointsAcc.componentType)) || jointsAcc.normalized ||
+              !(weightsAcc.componentType === 5126 || ([5121,5123].includes(Number(weightsAcc.componentType)) && weightsAcc.normalized === true))) return;
+          const indices = readAccessor(j, "VEC4"), weights = readAccessor(w, "VEC4");
+          return indices?.count === posCount && weights?.count === posCount ? { indices, weights } : undefined;
+        });
+        let usable = !!bindValid && !!positions && posCount > 0 && attrs?.JOINTS_0 !== undefined && influences.length > 0 &&
+          influences.every(Boolean) && joints.length > 0 && jointMatrices.every(Boolean);
+        for (let v = 0; usable && v < posCount; v++) {
+          const x = positions!.read(v,0), y = positions!.read(v,1), z = positions!.read(v,2);
+          let tx = 0, ty = 0, tz = 0, total = 0;
+          for (const set of influences) for (let channel = 0; channel < 4; channel++) {
+            const m = jointMatrices[set!.indices.read(v,channel)], w = set!.weights.read(v,channel);
+            if (!m || !Number.isFinite(w) || w < 0) { usable = false; break; }
+            if (w === 0) continue;
+            total += w;
+            tx += w * transform(m,x,y,z,0);
+            ty += w * transform(m,x,y,z,1);
+            tz += w * transform(m,x,y,z,2);
+          }
+          if (total > 0 && usable) extendBounds(tx/total, ty/total, tz/total);
+          else usable = false;
+        }
+        if (usable) {
+          hasSkinningAttributes = true;
+          for (const j of joints) jointIndices.add(j as number);
+        } else invalidSkin = true;
+      } else if (posCount && isFiniteVec3(posAcc?.min) && isFiniteVec3(posAcc?.max)) {
+        if (positions && [1,2,4,6,8,9].some(i => Math.abs(matrix[i]!) > 1e-9)) {
+          for (let v=0; v<posCount; v++) {
+            const x=positions.read(v,0), y=positions.read(v,1), z=positions.read(v,2);
+            extendBounds(transform(matrix,x,y,z,0), transform(matrix,x,y,z,1), transform(matrix,x,y,z,2));
+          }
+        } else {
+          for (const x of [posAcc.min[0], posAcc.max[0]]) for (const y of [posAcc.min[1], posAcc.max[1]]) {
+            for (const z of [posAcc.min[2], posAcc.max[2]]) {
+              extendBounds(transform(matrix,x,y,z,0), transform(matrix,x,y,z,1), transform(matrix,x,y,z,2));
+            }
+          }
+        }
       }
 
       const mode = typeof prim.mode === "number" ? prim.mode : 4; // 4 = TRIANGLES
@@ -216,6 +338,38 @@ function parseGlbJsonChunk(
     warnings.push(`Large GLB asset (${(fileBytes / (1024 * 1024)).toFixed(1)} MiB); consider Draco/texture compression.`);
   }
 
+  const jointNames: string[] = [];
+  for (const idx of jointIndices) {
+    const node = asRecord(nodes[idx]);
+    const name = typeof node?.name === "string" && node.name.trim() ? node.name.trim() : `joint_${idx}`;
+    jointNames.push(name);
+  }
+  const CORE_HUMANOID_TOKENS = [
+    ["hips", "hip", "pelvis"],
+    ["spine", "chest"],
+    ["head"],
+    ["upperarm_l", "arm_upperl", "leftarm", "arm_l"],
+    ["lowerarm_l", "arm_lowerl", "leftforearm", "forearm_l"],
+    ["upperarm_r", "arm_upperr", "rightarm", "arm_r"],
+    ["lowerarm_r", "arm_lowerr", "rightforearm", "forearm_r"],
+    ["thigh_l", "leg_upperl", "leftupleg", "upleg_l"],
+    ["calf_l", "leg_lowerl", "leftleg", "shin_l"],
+    ["foot_l", "footl", "leftfoot"],
+    ["thigh_r", "leg_upperr", "rightupleg", "upleg_r"],
+    ["calf_r", "leg_lowerr", "rightleg", "shin_r"],
+    ["foot_r", "footr", "rightfoot"],
+  ];
+  const lowerJoints = jointNames.map((n) => n.toLowerCase().replace(/[^a-z0-9_]/g, ""));
+  let matchedCore = 0;
+  for (const group of CORE_HUMANOID_TOKENS) {
+    if (lowerJoints.some((jn) => group.some((tok) => jn.includes(tok)))) {
+      matchedCore++;
+    }
+  }
+  const humanoidRigCoverage = Number((matchedCore / CORE_HUMANOID_TOKENS.length).toFixed(3));
+  const heightMeters = bounds ? Number(bounds.size[1].toFixed(4)) : null;
+  const pivotGrounded = Boolean(bounds && Math.abs(bounds.min[1]) <= 0.12);
+
   return {
     valid: true,
     version: GLB_VERSION_2,
@@ -230,6 +384,13 @@ function parseGlbJsonChunk(
     materialCount: materials.length,
     textureCount: textures.length,
     animationCount: animations.length,
+    skinCount: skins.length,
+    jointCount: jointIndices.size,
+    jointNames,
+    hasSkinningAttributes: hasSkinningAttributes && !invalidSkin,
+    humanoidRigCoverage,
+    pivotGrounded,
+    heightMeters,
     vertexCount,
     triangleCount,
     selfContained: externalUris.length === 0,
@@ -318,10 +479,11 @@ export function inspectGlbBuffer(raw: Uint8Array, opts?: GlbReadOptions): GlbIns
   let step = layout.next();
   while (!step.done) step = layout.next(buf.subarray(step.value, step.value + 8));
   const { jsonBytes, binBytes } = step.value;
-  return parseGlbJsonChunk(buf.subarray(20, 20 + jsonBytes), buf.length, binBytes, signal);
+  return parseGlbJsonChunk(buf.subarray(20, 20 + jsonBytes), buf.length, binBytes, signal,
+    binBytes ? buf.subarray(28 + jsonBytes, 28 + jsonBytes + binBytes) : undefined);
 }
 
-/** Reads only chunk headers and the bounded JSON chunk, regardless of geometry size. */
+/** Geometry-only inspections need only the chunk headers and bounded JSON metadata. */
 export async function inspectGlbFile(filePath: string, opts?: GlbReadOptions): Promise<GlbInspectionReport> {
   const signal = opts?.signal;
   signal?.throwIfAborted();
@@ -345,12 +507,18 @@ export async function inspectGlbFile(filePath: string, opts?: GlbReadOptions): P
     while (!step.done) step = layout.next(await readExact(step.value, 8));
     const { jsonBytes, binBytes } = step.value;
     const json = await readExact(20, jsonBytes);
+    const doc = parseDocument(json);
+    const needsVertexData = asArray(doc.skins).length > 0 || asArray(doc.nodes).some(item => {
+      const node = asRecord(item);
+      return node?.rotation !== undefined || node?.matrix !== undefined;
+    });
+    const binary = binBytes && needsVertexData ? await readExact(28 + jsonBytes, binBytes) : undefined;
     const after = await fh.stat();
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
       throw new Error("GLB file changed during inspection");
     }
     signal?.throwIfAborted();
-    return parseGlbJsonChunk(json, before.size, binBytes, signal);
+    return parseGlbJsonChunk(json, before.size, binBytes, signal, binary, doc);
   } finally {
     await fh.close();
   }

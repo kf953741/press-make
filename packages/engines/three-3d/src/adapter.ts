@@ -5,6 +5,7 @@ import * as esbuild from "esbuild";
 import { z } from "zod";
 import {
   AssetsManifestSchema,
+  STUDIO_ENGINE_CATALOG,
   DesignConstraintsSchema,
   GameConfigSchema,
   inferArtifactContentType,
@@ -41,16 +42,28 @@ export interface Three3DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift"]);
+const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue"]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
   "skyward-drift": "sky-archipelago",
   "voxel-arena": "voxel-bastion",
   "reedlight-post": "main",
   "alpine-drift": "alpine-ridge",
+  "sand-kite-rescue": "dune-basin",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
 const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);
+const THREE_RUNTIME_PACKAGE = "@pressmake/three-runtime";
+const THREE_RUNTIME_IMPORTS = new Set([
+  THREE_RUNTIME_PACKAGE,
+  `${THREE_RUNTIME_PACKAGE}/contact-bus`,
+  `${THREE_RUNTIME_PACKAGE}/physics`,
+  `${THREE_RUNTIME_PACKAGE}/atmosphere`,
+  `${THREE_RUNTIME_PACKAGE}/rig`,
+  `${THREE_RUNTIME_PACKAGE}/camera`,
+  `${THREE_RUNTIME_PACKAGE}/vfx-audio`,
+  `${THREE_RUNTIME_PACKAGE}/telemetry`,
+]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
 const REQUIRED_FILES = [
@@ -67,6 +80,7 @@ function createConstrainedResolverPlugin(
   canonicalThreeRoot: string,
   engineNodeModulesDir: string,
   canonicalSdkRoot: string | null,
+  canonicalRuntimeRoot: string | null,
   resolveBaseDir: string,
   immutableSourceFiles?: ReadonlyMap<string, BuildSourceEntry>,
 ): esbuild.Plugin {
@@ -95,6 +109,27 @@ function createConstrainedResolverPlugin(
           }
           const candidate = path.resolve(args.resolveDir, args.path);
           return { path: await resolveExistingModulePath(candidate, canonicalSdkRoot, false) };
+        }
+
+        if (canonicalRuntimeRoot && args.resolveDir && isInsideDir(args.resolveDir, canonicalRuntimeRoot)) {
+          if (args.path.startsWith("./") || args.path.startsWith("../")) {
+            const candidate = path.resolve(args.resolveDir, args.path);
+            return { path: await resolveExistingModulePath(candidate, canonicalRuntimeRoot, false) };
+          }
+          if (args.path === "three" || args.path.startsWith("three/")) {
+            const result = await build.resolve(args.path, {
+              resolveDir: resolveBaseDir,
+              kind: args.kind,
+              pluginData: { __pmInternalResolve: true },
+            });
+            if (result.errors.length > 0) return { errors: result.errors };
+            const realTarget = await realpath(result.path);
+            if (!isInsideDir(realTarget, canonicalThreeRoot)) {
+              return { errors: [{ text: `Runtime three import escaped three package root: ${args.path}` }] };
+            }
+            return { path: realTarget };
+          }
+          return { errors: [{ text: `Disallowed @pressmake/three-runtime dependency: ${args.path}` }] };
         }
 
         // Allow Three.js internal imports strictly within canonicalThreeRoot (works identically in pnpm dev & packaged layouts!)
@@ -151,12 +186,16 @@ function createConstrainedResolverPlugin(
 
         const allowedRoot = GAME_SDK_IMPORTS.has(args.path)
           ? canonicalSdkRoot
-          : args.path.split("/")[0] === "three" ? canonicalThreeRoot : null;
+          : THREE_RUNTIME_IMPORTS.has(args.path)
+            ? canonicalRuntimeRoot
+            : args.path.split("/")[0] === "three"
+              ? canonicalThreeRoot
+              : null;
         if (!allowedRoot) {
           return {
             errors: [
               {
-                text: `Disallowed package import "${args.path}" (allowed engine packages: three, ${[...GAME_SDK_IMPORTS].join(", ")})`,
+                text: `Disallowed package import "${args.path}" (allowed engine packages: three, ${THREE_RUNTIME_PACKAGE}, ${[...GAME_SDK_IMPORTS].join(", ")})`,
               },
             ],
           };
@@ -239,7 +278,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
     projectName: string,
     opts?: { allowExistingPressMakeDir?: boolean },
   ): Promise<void> {
-    const resolvedSkeleton = skeletonId || "skyward-drift";
+    const resolvedSkeleton = skeletonId || STUDIO_ENGINE_CATALOG.find(engine => engine.engineId === this.id)!.defaultSkeletonId;
     if (!ALLOWED_SKELETONS.has(resolvedSkeleton)) {
       throw new Error(
         `Unknown or disallowed three-3d skeleton "${resolvedSkeleton}" (allowed: ${[...ALLOWED_SKELETONS].join(", ")})`,
@@ -335,6 +374,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       const canonicalRoot = await realpath(workspaceDir);
       const canonicalThree = await realpath(path.join(this.engineNodeModules, "three"));
       const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
+      const canonicalRuntimeRoot = await realpath(path.join(this.engineNodeModules, THREE_RUNTIME_PACKAGE)).catch(() => null);
       await runEsbuildCancellable(
         {
           absWorkingDir: canonicalRoot,
@@ -351,6 +391,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
               canonicalThree,
               this.engineNodeModules,
               canonicalSdkRoot,
+              canonicalRuntimeRoot,
               this.resolveBaseDir,
             ),
           ],
@@ -396,6 +437,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
     const canonicalStaging = await realpath(stagingDir);
     const canonicalThree = await realpath(path.join(this.engineNodeModules, "three"));
     const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
+    const canonicalRuntimeRoot = await realpath(path.join(this.engineNodeModules, THREE_RUNTIME_PACKAGE)).catch(() => null);
 
     const { entries: immutableSourceFiles, sourceRev: builtFromSourceRev } =
       await captureBuildSource(canonicalStaging, (relative) => {
@@ -432,6 +474,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
             canonicalThree,
             this.engineNodeModules,
             canonicalSdkRoot,
+            canonicalRuntimeRoot,
             this.resolveBaseDir,
             immutableSourceFiles,
           ),
@@ -445,8 +488,12 @@ export class Three3DEngineAdapter implements EngineAdapter {
       for (const inputKey of Object.keys(result.metafile.inputs)) {
         if (inputKey.startsWith("pressmake-immutable-src:")) continue;
         const realInput = await realpath(path.resolve(canonicalStaging, inputKey));
-        if (!isInsideDir(realInput, canonicalStaging) && !isInsideDir(realInput, canonicalThree) &&
-            (!canonicalSdkRoot || !isInsideDir(realInput, canonicalSdkRoot))) {
+        if (
+          !isInsideDir(realInput, canonicalStaging) &&
+          !isInsideDir(realInput, canonicalThree) &&
+          (!canonicalSdkRoot || !isInsideDir(realInput, canonicalSdkRoot)) &&
+          (!canonicalRuntimeRoot || !isInsideDir(realInput, canonicalRuntimeRoot))
+        ) {
           throw new Error(`esbuild read unauthorized input outside sealed root: ${inputKey}`);
         }
       }
@@ -491,6 +538,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
   playtestProfile(project: ProjectMeta): PlaytestProfile {
     return {
       engineId: this.id,
+      skeletonId: project.skeletonId,
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },

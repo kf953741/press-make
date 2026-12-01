@@ -1,22 +1,22 @@
 ---
 name: 3d-asset-pipeline
-description: 3D scene composition, GLB/glTF asset budget, lighting & materials, Three.js Raycaster picking, and Canvas2D/SwiftShader resilience for Three.js 3D and Godot 3D projects.
+description: End-to-end 3D actor & prop normalization, canonical 36-bone humanoid auto-rigging, grounded pivot & socket contracts, PBR/stylized lighting, and GLB verification for Three.js 3D and Godot 4 projects.
 ---
 
-# 3D Scene, Lighting & Asset Pipeline
+# 3D Scene, Lighting & Actor Normalization Pipeline
 
-## Lighting, Materials & Readability
-- Use a structured 3-point or hemisphere + directional sun + rim light setup so silhouettes read crisply at both `1280x720` and `390x844` without washed-out flats or pitch-black shadows.
-- Add atmospheric depth (subtle distance fog, ground/water reference grid or horizon gradient, contact shadow under the player) so 3D spatial depth and speed are immediately legible.
-- Keep procedural meshes and `.glb` models lightweight with clean material roughness/metalness contrast and properly disposed geometries/textures on restart/teardown.
+## 1. Never Drop Unrigged Statues as Hero Characters
+- Generating a pretty `.glb` only solves silhouette; natural motion comes from **canonical bone contracts + runtime pose/IK (`createHumanoidPoseController` + `enforceFootLock`)**.
+- After searching (`pressmake_library_search`) or generating a `.glb` (`pressmake_generate_3d_model`), ALWAYS run `pressmake_inspect_glb` and `pressmake_process_3d_actor` (`role: "humanoid_actor" | "vehicle_prop" | "environment_prop"`).
+- `pressmake_process_3d_actor` normalizes metric height (default `1.75m` for humanoids), grounds the pivot (`minY = 0`), optionally synthesizes canonical humanoid skinning via local Blender 4.0+ (`--background --factory-startup --disable-autoexec`), and writes a validated `.actor.json` sidecar containing `boneMap`, `sockets`, `collider`, and `readyForAnimation`.
+- If a humanoid GLB fails rigging (`readyForAnimation === false`), pair it with a verified articulated rig (`createStylizedArticulatedRig`) or substitute a verified rigged library actor and record provenance honestly.
 
-## Three.js Runtime & Preview Contract
-- Only import `three` and `three/addons/*` (no external CDN fetches or `node:*` imports; runtime is strictly offline!).
-- Keep deterministic fixed-step simulation separated in `src/sim.ts`.
-- Tag interactive/editable meshes with semantic `userData.pressmakeObjectId` and `userData.pressmakeLabel` so Press Make's 3D Raycaster object picker lets creators click any object on stage to tune or modify it!
-- Place all static textures, title posters, audio, and `.glb` models in root `assets/` (served at `./assets/<filename>`). When `image_gen__imagegen` is available on a new 3D game, generate a cohesive key-art backdrop (`assets/title-backdrop.png`, registered as `kind: "poster"` in `src/assets.manifest.json`) for the entry screen and optional decals/banner textures to elevate visual polish beyond bare geometry.
-- Maintain clean renderer fallback behavior when WebGL is software-rendered or unavailable so the game boots cleanly without unhandled WebGL exceptions.
+## 2. Lighting, Atmosphere & Spatial Legibility
+- Always pair procedural sky dome + calibrated 3-point lighting (hemisphere + shadow-casting sun + rim backlight) + exponential distance fog (`createAtmosphericSkyRig`) so foreground silhouettes pop at both `1280x720` and `390x844`.
+- Pair moving ground characters with persistent surface feedback (`createSurfaceTrailSystem`) so speed, slope carving, and landings leave readable world-space marks.
+- Dispose all Three.js geometries, materials, and textures cleanly on reset/teardown.
 
-## Blender & GLB 3D Asset Verification
-- Before integrating any `.glb` model, run `pressmake_inspect_glb` to confirm `selfContained: true`, check bounding-box scale (`bounds.size`), and keep per-asset triangle budgets WebGL-friendly (prefer `< 30,000` triangles for interactive heroes/props on mobile).
-- When working with `.blend` source assets and local Blender 4.0+ is installed (`pressmake_blender_status`), use `pressmake_blend_to_glb` to export self-contained `.glb` assets safely with `--disable-autoexec` and automatic post-export glTF 2.0 validation.
+## 3. Offline Manifest & Blender Export Rules
+- Place all `.glb`, `.actor.json`, textures, and audio under root `assets/` (served via `./assets/<path>`).
+- Record every asset in `src/assets.manifest.json` with SHA-256 `adoptedHash` and valid `provenance.source` (`"generated" | "procedural" | "user-upload" | "library-cc0"`).
+- Use `pressmake_blender_status` and `pressmake_blend_to_glb` whenever exporting `.blend` sources.

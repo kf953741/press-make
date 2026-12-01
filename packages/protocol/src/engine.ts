@@ -12,6 +12,8 @@ export interface ViewportPreset {
 
 export interface PlaytestProfile {
   engineId: EngineId;
+  skeletonId?: string;
+  requireHardware3D?: boolean;
   viewports: readonly ViewportPreset[];
   bootTimeoutMs: number;
   requiresWebGL: boolean;

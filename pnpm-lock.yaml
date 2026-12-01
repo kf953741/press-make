@@ -245,6 +245,9 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../../protocol
+      '@pressmake/three-runtime':
+        specifier: workspace:*
+        version: link:../../three-runtime
       esbuild:
         specifier: ^0.25.2
         version: 0.25.12
@@ -312,6 +315,16 @@ importers:
       playwright-core:
         specifier: ^1.65.1
         version: 1.65.1
+
+  packages/three-runtime:
+    dependencies:
+      three:
+        specifier: ^0.174.0
+        version: 0.174.0
+    devDependencies:
+      '@types/three':
+        specifier: ^0.174.0
+        version: 0.174.0
 
 packages:
 

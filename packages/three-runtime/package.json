@@ -1,0 +1,52 @@
+{
+  "name": "@pressmake/three-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./contact-bus": {
+      "types": "./dist/contact-bus.d.ts",
+      "import": "./dist/contact-bus.js"
+    },
+    "./physics": {
+      "types": "./dist/physics.d.ts",
+      "import": "./dist/physics.js"
+    },
+    "./atmosphere": {
+      "types": "./dist/atmosphere.d.ts",
+      "import": "./dist/atmosphere.js"
+    },
+    "./rig": {
+      "types": "./dist/rig-ik.d.ts",
+      "import": "./dist/rig-ik.js"
+    },
+    "./camera": {
+      "types": "./dist/camera-3c.d.ts",
+      "import": "./dist/camera-3c.js"
+    },
+    "./vfx-audio": {
+      "types": "./dist/vfx-audio.d.ts",
+      "import": "./dist/vfx-audio.js"
+    },
+    "./telemetry": {
+      "types": "./dist/telemetry.d.ts",
+      "import": "./dist/telemetry.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.174.0"
+  }
+}

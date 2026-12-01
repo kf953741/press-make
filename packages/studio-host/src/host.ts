@@ -23,6 +23,7 @@ import {
   inferSlotAspectRatio,
   formatQuestionnaireAnswers,
   parseSkillMentions,
+  resolveArchetypeSkills,
   type ArtDirection,
   type AssetCandidate,
   type AssetsManifest,
@@ -351,6 +352,7 @@ export interface StudioCandidatePlaytestResult {
   gateReasons?: string[];
   summary: string;
   screenshotDataUrls: string[];
+  qualityAssessment?: PlaytestEvidence["qualityAssessment"];
 }
 
 export interface StudioPlanTurnResult {
@@ -656,9 +658,16 @@ interface PendingPlan {
   questionnaireQuestions?: SubmitPlanTurnRequest["questionnaireQuestions"];
 }
 
-function resolveInvokedSkills(prompt: string, skills: readonly LoadedSkillEntry[]) {
+function resolveInvokedSkills(prompt: string, skills: readonly LoadedSkillEntry[], project: ProjectMeta) {
   const bySlug = new Map(skills.map((skill) => [skill.slug, skill]));
-  const invoked = parseSkillMentions(prompt, [...bySlug.keys()]).map((slug) => bySlug.get(slug)!);
+  const explicitSkills = parseSkillMentions(prompt, [...bySlug.keys()]);
+  const engineId = project.engineId;
+  const selection = resolveArchetypeSkills({ prompt, skeletonId: project.skeletonId, explicitSkills,
+    ...(engineId === "three-3d" || engineId === "godot-4" || engineId === "phaser-2d" ? { engineId: engineId as "three-3d" | "godot-4" | "phaser-2d" } : {}) });
+  const invoked = selection.skillSlugs.flatMap(slug => {
+    const skill = bySlug.get(slug);
+    return skill && (!skill.disableModelInvocation || explicitSkills.includes(slug)) ? [skill] : [];
+  });
   return {
     block: formatInvokedSkillsPromptBlock(invoked),
     fingerprint: sha256Hex(JSON.stringify(invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]))),
@@ -1012,6 +1021,7 @@ export class StudioHost {
         name: req.name,
         ...(req.engineId ? { engineId: req.engineId } : {}),
         ...(req.skeletonId ? { skeletonId: req.skeletonId } : {}),
+        ...(req.initialPrompt ? { initialPrompt: req.initialPrompt } : {}),
         playtestSuiteVersion: this.playtest.suiteVersion,
         ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
         ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
@@ -3403,7 +3413,7 @@ export class StudioHost {
   /**
    * M3.3-3: In-turn candidate Playtest & visual inspection helper (NEVER commits or alters SQLite!).
    * Validates + builds the candidate workspace into an ephemeral outDir, runs the real Playtest executor,
-   * and returns structured assertion results + up to 2 live rendered PNG screenshots as base64 data URLs.
+   * and returns structured assertion results + up to 4 live rendered PNG screenshots as base64 data URLs.
    */
   async playtestCandidateWorkspace(params: {
     candidateWorkspaceDir: string;
@@ -3489,6 +3499,8 @@ export class StudioHost {
         promotable,
         passedCount,
         totalCount: evidence.assertions.length,
+        ...(evidence.qualityAssessment?.artifactDigestHex === built.artifactDigestHex &&
+          evidence.qualityAssessment.suiteVersion === runner.suiteVersion ? { qualityAssessment: evidence.qualityAssessment } : {}),
         failedAssertions,
         consoleErrors,
         pageErrors,
@@ -3568,7 +3580,7 @@ export class StudioHost {
       const attemptId = `plan-${randomUUID().slice(0, 8)}`;
       const constraints = await readDesignConstraintsFromSourceRev(ctx.store, baseSourceRev);
       const skills = await this.listSkillsForProject(ctx);
-      const invoked = resolveInvokedSkills(req.prompt, skills);
+      const invoked = resolveInvokedSkills(req.prompt, skills, ctx.project);
 
       const staging = await ctx.store.createIsolatedStagingFromSourceRev(
         baseSourceRev,
@@ -3733,7 +3745,7 @@ export class StudioHost {
           : undefined;
       const turnPrompt = initialApproved?.plan.prompt ?? req.prompt;
       let skills = await this.listSkillsForProject(ctx);
-      let invoked = resolveInvokedSkills(turnPrompt, skills);
+      let invoked = resolveInvokedSkills(turnPrompt, skills, ctx.project);
       if (initialApproved && initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) {
         throw new PlanStaleError();
       }
@@ -3760,7 +3772,7 @@ export class StudioHost {
       });
       if (initialApproved) {
         skills = await this.listSkillsForProject(ctx);
-        invoked = resolveInvokedSkills(turnPrompt, skills);
+        invoked = resolveInvokedSkills(turnPrompt, skills, ctx.project);
         if (initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) throw new PlanStaleError();
       }
       abortController.signal.throwIfAborted();

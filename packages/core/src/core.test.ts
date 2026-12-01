@@ -2778,6 +2778,25 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     }
   });
 
+  it("attaches gameplay from both viewports and puts a failed assertion screenshot first", async () => {
+    const root = await makeTempDir();
+    try {
+      const evidence = makeEvidence("a".repeat(64), true);
+      const sizes = ["desktop", "mobile"].flatMap(viewport => ["menu", "playing", "action", "restart"].map(phase => viewport + "-" + phase + ".png"));
+      const bytes = sizes.map((_, i) => makeRealValidPng(10+i, 12));
+      await Promise.all(sizes.map((name,i) => writeFile(path.join(root, name), bytes[i]!)));
+      evidence.assertions = [];
+      evidence.contactSheetPaths = sizes;
+      const urls = bytes.map(frame => "data:image/png;base64," + frame.toString("base64"));
+      expect(new Set(await readPlaytestScreenshotDataUrls(evidence,root))).toEqual(new Set([urls[1],urls[2],urls[5],urls[6]]));
+      evidence.assertions.push({ id:"restart", name:"Reset", mandatory:true, passed:false, viewportId:"mobile", screenshotPath:sizes[7]! });
+      const failure = await readPlaytestScreenshotDataUrls(evidence, root);
+      expect(failure[0]).toBe(urls[7]);
+      expect(failure).toContain(urls[1]);
+      expect(failure).toHaveLength(4);
+    } finally { await rm(root, { recursive:true, force:true }); }
+  });
+
   it("M3.3: streams >64 MiB binary assets with O(1) CAS, APFS CoW staging, cache filtering, and multimodal repair feedback", async () => {
     const root = await makeTempDir();
     const ws = path.join(root, "ws-large");

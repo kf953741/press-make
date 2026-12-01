@@ -524,6 +524,8 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/worker/studio-worker.mjs",
       "extra-runtime/worker/pressmake-mcp.mjs",
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
+      "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
+      "extra-runtime/scripts/process_actor_glb.py",
     ];
     for (const rel of stagedRequired) {
       const abs = path.join(options.stageDir, rel);

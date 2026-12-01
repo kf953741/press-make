@@ -192,33 +192,15 @@ async function readSafeEvidencePng(
   return null;
 }
 
-/** Reads up to two bounded PNGs from this playtest's own evidence directory. */
+/** Reads up to four representative bounded PNGs from this playtest's own evidence directory. */
 export async function readPlaytestScreenshotDataUrls(
   evidence: PlaytestEvidence,
   evidenceOutDir: string,
   evidenceBaseDir?: string,
+  maxFrames = 4,
 ): Promise<string[]> {
-  const candidates = new Set(evidence.assertions.flatMap((a) =>
-    !a.passed && a.screenshotPath ? [a.screenshotPath] : [],
-  ));
-  for (const framePath of evidence.contactSheetPaths ?? []) candidates.add(framePath);
-
-  const result: string[] = [];
-  const seen = new Set<string>();
-  let root: string;
-  try {
-    await assertNoSymlinkPath(evidenceOutDir, { leaf: "directory" });
-    root = await realpath(evidenceOutDir);
-  } catch {
-    return result;
-  }
-
-  for (const raw of candidates) {
-    if (result.length === 2) break;
-    const read = await readSafeEvidencePng(raw, evidenceOutDir, root, evidenceBaseDir, seen);
-    if (read) result.push(read.dataUrl);
-  }
-  return result;
+  const frames = await readPlaytestFailedFrames(evidence, evidenceOutDir, evidenceBaseDir);
+  return frames.slice(0, Math.max(0, maxFrames)).map(frame => frame.dataUrl);
 }
 
 /**
@@ -275,6 +257,10 @@ export async function readPlaytestFailedFrames(
   for (const a of evidence.assertions) {
     if (!a.passed && a.screenshotPath) pushCandidate(a.screenshotPath, true, a.viewportId);
   }
+  for (const vp of ["desktop", "mobile"] as const) for (const phase of ["playing", "action"]) {
+    const match = evidence.contactSheetPaths.find(file => path.basename(file).endsWith(vp + "-" + phase + ".png"));
+    pushCandidate(match, false, vp);
+  }
   for (const a of evidence.assertions) {
     if (a.passed && a.screenshotPath) pushCandidate(a.screenshotPath, false, a.viewportId);
   }
@@ -303,12 +289,10 @@ export async function readPlaytestFailedFrames(
     return false;
   };
 
-  // Prioritize at least one desktop frame (failed first, then any) and one mobile frame (failed first, then any).
-  if (!(await tryPick((c) => c.viewportId === "desktop" && c.failed))) {
-    await tryPick((c) => c.viewportId === "desktop");
-  }
-  if (!(await tryPick((c) => c.viewportId === "mobile" && c.failed))) {
-    await tryPick((c) => c.viewportId === "mobile");
+  const viewports = ["desktop", "mobile"] as const;
+  for (const vp of viewports) await tryPick(c => c.failed && c.viewportId === vp);
+  for (const vp of viewports) {
+    if (!result.some(frame => frame.viewportId === vp)) await tryPick(c => c.viewportId === vp);
   }
   // Fill remaining slots (up to 4) prioritizing failed assertions, then remaining frames.
   while (result.length < 4) {
@@ -1678,8 +1662,16 @@ const MODEL_ASSET_WORKFLOW = [
   "- Verify the loaded model in a real candidate playtest, using pressmake_playtest_candidate when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.",
 ].join("\n");
 
+const THREE_RUNTIME_GUIDANCE = [
+  "High-Craft 3D Runtime & Studio Production Pipeline (MANDATORY for Three.js 3D):",
+  "- Import composable runtime kits from `@pressmake/three-runtime` instead of hand-coding flat WebGL boxes or naive physics:",
+  "  `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
+  "- Follow the 5-stage production flow inside your turn: (1) Lock 30s core loop + signatureMoment in `design-constraints.json`, (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D `.glb` through `pressmake_process_3d_actor` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters), (4) Wire single-source `ContactBus` events to animation, persistent ground trails, VFX, camera, and audio, plus ensure every `src/config.json` slider measurably affects gameplay, (5) Run `pressmake_playtest_candidate` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.",
+].join("\n");
+
 function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
   const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
+  const isThree3d = project.engineId === "three-3d";
   const blankGuidance =
     project.skeletonId === "blank"
       ? [
@@ -1694,6 +1686,7 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
     blankGuidance,
+    isThree3d ? THREE_RUNTIME_GUIDANCE : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Preserve customInstructions, artDirection, and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",

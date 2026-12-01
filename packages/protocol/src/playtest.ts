@@ -12,6 +12,52 @@ export const VerificationLevelSchema = z.enum([
 ]);
 export type VerificationLevel = z.infer<typeof VerificationLevelSchema>;
 
+export const QualityTierSchema = z.enum([
+  "deliverable",
+  "playable_needs_polish",
+  "graybox_rejected",
+  "unverified",
+]);
+export type QualityTier = z.infer<typeof QualityTierSchema>;
+
+export const QualityCheckResultSchema = z.object({
+  id: z.enum([
+    "visual_non_graybox_variance",
+    "runtime_backend_verified",
+    "actor_animation_and_contact",
+    "surface_feedback_and_trails",
+    "audio_responsiveness",
+    "tuning_slider_sensitivity",
+  ]),
+  name: z.string().min(1),
+  passed: z.boolean(),
+  required: z.boolean(),
+  score: z.number().min(0).max(1),
+  detail: z.string().min(1),
+});
+export type QualityCheckResult = z.infer<typeof QualityCheckResultSchema>;
+
+export const QualityAssessmentSchema = z.object({
+  schemaVersion: z.literal(1),
+  artifactDigestHex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex"),
+  suiteVersion: z.string().min(1),
+  archetypeId: z.string().min(1),
+  renderBackend: z.string().min(1),
+  tier: QualityTierSchema,
+  score0to10: z.number().min(0).max(10),
+  checks: z.array(QualityCheckResultSchema).min(1),
+  rejectionReasons: z.array(z.string()),
+  createdAt: z.string().datetime(),
+}).superRefine((a, ctx) => {
+  if (a.tier === "deliverable" && (a.score0to10 < 8 || a.rejectionReasons.length || !a.checks.some(c => c.required) ||
+      a.checks.some(c => c.required && !c.passed))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Deliverable requires all applicable quality checks to pass" });
+  }
+}).transform(a => ({
+  ...a, ...(a.tier === "deliverable" ? { productionStage: "critic-verified" as const } : {}),
+}));
+export type QualityAssessment = z.infer<typeof QualityAssessmentSchema>;
+
 export const RenderModeSchema = z.enum(["hardware", "software", "unknown"]);
 export type RenderMode = z.infer<typeof RenderModeSchema>;
 
@@ -148,9 +194,14 @@ export const PlaytestEvidenceSchema = z
     waivedConsoleErrors: z.array(z.string()).default([]),
     pageErrors: z.array(z.string()),
     durationMs: SafeNonNegativeIntSchema,
+    qualityAssessment: QualityAssessmentSchema.optional(),
     createdAt: z.string().datetime(),
   })
   .superRefine((ev, ctx) => {
+    if (ev.qualityAssessment && (ev.qualityAssessment.artifactDigestHex !== ev.artifactDigestHex ||
+        ev.qualityAssessment.suiteVersion !== ev.testSuiteVersion)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Quality assessment does not match the artifact and suite" });
+    }
     const seenAssertions = new Set<string>();
     const seenViewports = new Set<string>();
 

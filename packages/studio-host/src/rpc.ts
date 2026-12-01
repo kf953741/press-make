@@ -38,6 +38,7 @@ export const CreateProjectRequestSchema = z
     name: z.string().trim().min(1).max(80),
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
+    initialPrompt: z.string().trim().min(1).max(8000).optional(),
     autoBootstrapV1: z.boolean().default(true),
   })
   .strict();

@@ -575,6 +575,7 @@ export interface PressMakeDesktopBridge {
     name?: string;
     engineId?: "phaser-2d" | "three-3d" | "godot-4";
     skeletonId?: string;
+    initialPrompt?: string;
     autoBootstrapV1?: boolean;
   }): Promise<StudioProjectSnapshot>;
   createProjectAtAuthorizedDir(req: {
@@ -582,6 +583,7 @@ export interface PressMakeDesktopBridge {
     name: string;
     engineId?: "phaser-2d" | "three-3d" | "godot-4";
     skeletonId?: string;
+    initialPrompt?: string;
     autoBootstrapV1?: boolean;
   }): Promise<StudioProjectSnapshot>;
   openProject(req: {

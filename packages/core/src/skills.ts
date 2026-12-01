@@ -401,8 +401,8 @@ export async function deleteProjectCustomSkill(workspaceDir: string, rawSlug: st
 export function formatInvokedSkillsPromptBlock(skills: readonly LoadedSkillEntry[]): string {
   if (skills.length === 0) return "";
   const sections: string[] = [
-    "## Explicitly Invoked Craft Skills ($skill)",
-    "The creator explicitly invoked the following specialized skills for this turn. Follow their guidelines closely:",
+    "## Project Craft Skills",
+    "Apply the following skills selected for this project and creator request.",
   ];
   let totalChars = sections.join("\n").length;
   for (const skill of skills) {

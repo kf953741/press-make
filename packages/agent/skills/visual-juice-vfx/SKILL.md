@@ -1,16 +1,18 @@
 ---
 name: visual-juice-vfx
-description: High-craft visual polish, hitstop, squash-and-stretch, particle trails, damage flash, color hierarchy, and accessibility-safe screen shake.
+description: Event-driven visual polish, contact-driven VFX, squash-and-stretch, color hierarchy, and accessibility-safe motion feedback mapped per gameplay contact event.
 ---
 
-# Visual Juice & Readability VFX
+# Visual Juice & Event-Driven Contact VFX
 
-## Kinesthetic Feedback
-- **Micro Hitstop (`25-55ms`)**: Brief freeze-frame on heavy hits, boss takedowns, or big pickups amplifies impact weight without breaking input responsiveness.
-- **Squash & Stretch**: Apply subtle spring scale impulse on jump launch, landing, dash start, and collectible pickup (`scaleX/scaleY` returning smoothly to `1.0`).
-- **Trails & Radial Bursts**: Pair player movement bursts and enemy defeats with short-lived colored sparks, shockwave rings, and floating `+score` popups.
+## Match Feedback to Each Gameplay Event (No Blanket Shake/Hitstop)
+- **Ground Carving / Surface Slide (`ground_carve`)**: Emit continuous surface-matched spray (powder snow, sand roost, water wake) and persistent terrain trails proportional to `speed * carveIntensity`. Never use screen shake or hitstop during continuous skiing/gliding.
+- **Boost / Kite Lift (`boost_ignite`, `boost_tick`)**: Pair dark-ink contrast halos with bright emissive cores so flames/plumes stay crisp even against bright sunlit sky or snow; ramp camera FOV smoothly instead of jarring jumps.
+- **Landing Impact (`land`)**: Drive knee crouch compression (`landingCompression`), subtle camera dip spring, radial dust/snow burst ring, and low-frequency thump proportional to vertical impact velocity.
+- **Heavy Combat Hit / Boss Takedown (`hazard_hit` in action/arena games)**: Reserve micro-hitstop (`25–55ms`) and damped micro-shake strictly for discrete combat impacts, never cozy/gliding loops.
+- **Objective / Rescue (`objective_hit`, `rescue_complete`)**: Emit crisp celebratory burst rings, rising harmonic audio cue, and clear HUD delta feedback.
 
 ## Readability & Accessibility Discipline
-- Maintain a clear 4-tier luminance/contrast hierarchy: (1) Hero & player projectiles, (2) Interactive collectibles & goals, (3) Hazards & enemy telegraphs, (4) Muted atmospheric background.
-- Always respect `reducedMotion` / `reducedFlash` tuning toggles: damp or disable screen shake and full-screen white flashes when reduced motion is enabled.
-- Honor the project's **Art Style Bible (`artDirection`)** palette and aesthetic across canvas rendering, UI badges, and generated sprite/poster assets.
+- Maintain a 4-tier luminance/contrast hierarchy: (1) Hero & active equipment, (2) Interactive goals/allies, (3) Hazards & telegraphs, (4) Muted atmospheric background.
+- Always honor `reducedMotion` / `reducedFlash` toggles: disable camera roll, FOV surge, and full-screen flashes when reduced motion is enabled.
+- Honor the project's **Art Style Bible (`artDirection`)** palette across sky dome, terrain, VFX, and UI.

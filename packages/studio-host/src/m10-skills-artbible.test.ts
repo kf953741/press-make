@@ -249,10 +249,10 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       const initial = await host.createProject({
         targetDir: projectDir,
         name: "M10 Craft Studio",
-        engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        initialPrompt: "Make a 2D sailing race",
         autoBootstrapV1: false,
       });
+      expect(initial.project.skeletonId).toBe("sunlit-cove");
       const boot = await host.ensureV1Bootstrapped({
         projectId: initial.project.projectId,
         projectSessionId: initial.projectSessionId,
@@ -329,8 +329,9 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       });
       expect(planRes.ok).toBe(true);
       expect(capturedCalls[0]?.mode).toBe("plan");
-      expect(capturedCalls[0]?.systemPrompt).toContain("Explicitly Invoked Craft Skills");
+      expect(capturedCalls[0]?.systemPrompt).toContain("Project Craft Skills");
       expect(capturedCalls[0]?.systemPrompt).toContain("$roguelike-balance");
+      expect(capturedCalls[0]?.systemPrompt).toContain("Project-specific VFX instructions.");
       expect(capturedCalls[0]?.systemPrompt).toContain("telegraph laser sweeps for 600ms");
       expect(capturedCalls[0]?.systemPrompt).toContain("Art Style Bible (MUST FOLLOW");
       expect(capturedCalls[0]?.systemPrompt).toContain("#22D3EE");
@@ -351,6 +352,7 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       expect(tamperRes.committed).toBe(false);
       expect(tamperRes.errorMessage).toContain("artDirection");
       expect(capturedCalls[1]?.mode).toBe("execute");
+      expect(capturedCalls[1]?.systemPrompt).toContain("Project-specific VFX instructions.");
       expect(capturedCalls[1]?.systemPrompt).toContain("telegraph laser sweeps for 600ms");
       expect(capturedCalls[1]?.systemPrompt).toContain("Art Style Bible (MUST FOLLOW");
       expect(capturedCalls[1]?.skills).toEqual(capturedCalls[0]?.skills);

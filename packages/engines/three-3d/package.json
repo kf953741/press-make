@@ -17,6 +17,7 @@
   "dependencies": {
     "@pressmake/game-sdk": "workspace:*",
     "@pressmake/protocol": "workspace:*",
+    "@pressmake/three-runtime": "workspace:*",
     "esbuild": "^0.25.2",
     "three": "^0.174.0",
     "zod": "^3.24.2"

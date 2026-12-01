@@ -576,7 +576,7 @@ export class PiCodingSession implements CodingSession {
             attachedNames.push(att.name?.trim() || att.id);
           }
         }
-        for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 2)) {
+        for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 4)) {
           const failImg = parseStageScreenshotImage(failUrl);
           if (failImg) promptImages.push(failImg);
         }

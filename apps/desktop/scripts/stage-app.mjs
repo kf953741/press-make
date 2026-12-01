@@ -259,6 +259,27 @@ await cp(gameSdkDistDir, path.join(gameSdkStageDir, "dist"), {
   recursive: true,
   dereference: true,
 });
+const threeRuntimeDir = path.join(repoRoot, "packages", "three-runtime");
+const threeRuntimeDistDir = path.join(threeRuntimeDir, "dist");
+const threeRuntimeEntry = path.join(threeRuntimeDistDir, "index.js");
+if (!existsSync(threeRuntimeEntry)) {
+  throw new Error(
+    `Missing built @pressmake/three-runtime dist/index.js at ${threeRuntimeEntry}; run pnpm --filter @pressmake/three-runtime build first`,
+  );
+}
+const threeRuntimeStageDir = path.join(extraRuntimeDir, "engine-libs", "@pressmake", "three-runtime");
+await mkdir(threeRuntimeStageDir, { recursive: true });
+await cp(path.join(threeRuntimeDir, "package.json"), path.join(threeRuntimeStageDir, "package.json"), {
+  dereference: true,
+});
+await cp(threeRuntimeDistDir, path.join(threeRuntimeStageDir, "dist"), {
+  recursive: true,
+  dereference: true,
+});
+
+const actorScriptsDir = path.join(extraRuntimeDir, "scripts");
+await mkdir(actorScriptsDir, { recursive: true });
+await cp(path.join(repoRoot, "packages/core/scripts/process_actor_glb.py"), path.join(actorScriptsDir, "process_actor_glb.py"));
 
 // 4. Write clean self-contained package.json + copy electron-builder.yml into `build-stage/`
 //    so `electron-builder` runs with `cwd: build-stage` and NEVER pulls workspace dev deps / playwright-core!

@@ -189,6 +189,11 @@ describe("runDesktopReleaseCheck", () => {
     await mkdir(path.join(stageDir, "renderer"), { recursive: true });
     await mkdir(path.join(stageDir, "dist"), { recursive: true });
     const sdkDir = path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist");
+    for (const relative of ["extra-runtime/scripts/process_actor_glb.py", "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js"]) {
+      const staged = path.join(stageDir, relative);
+      await mkdir(path.dirname(staged), { recursive: true });
+      await writeFile(staged, "fixture");
+    }
     await mkdir(sdkDir, { recursive: true });
     await writeFile(path.join(sdkDir, "index.js"), "// SDK");
     await writeFile(path.join(stageDir, "dist", "main.mjs"), "// staged main");
@@ -215,6 +220,8 @@ describe("runDesktopReleaseCheck", () => {
     expect(okReport.errors).toEqual([]);
     expect(okReport.warnings.length).toBeGreaterThan(0); // missing signing creds advisory
 
+    await rm(path.join(stageDir, "extra-runtime/scripts/process_actor_glb.py"));
+    await rm(path.join(stageDir, "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js"));
     const badReport = await runDesktopReleaseCheck({
       appVersion: "2.0.0",
       desktopDir,
@@ -224,6 +231,8 @@ describe("runDesktopReleaseCheck", () => {
       requireSigning: true,
     });
     expect(badReport.ok).toBe(false);
+    expect(badReport.errors.join(" ")).toContain("process_actor_glb.py");
+    expect(badReport.errors.join(" ")).toContain("three-runtime/dist/index.js");
     expect(badReport.errors.some((e) => e.includes("does not match"))).toBe(true);
     expect(badReport.errors.some((e) => e.includes("Smoke test"))).toBe(true);
     expect(badReport.errors.some((e) => e.includes("Code signing"))).toBe(true);

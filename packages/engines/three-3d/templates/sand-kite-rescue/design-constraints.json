@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "沙海风筝救援 · Sand Kite Rescue",
+  "engineId": "three-3d",
+  "archetypeId": "slope-glide-3d",
+  "productionStage": "vertical-slice",
+  "signatureMoment": "拉满牵引风筝凌空越过赤红沙暴旋涡，精准落沙压弯在沙丘脊线上留下一道深邃沙痕并一把接住遇险旅人",
+  "coreFantasy": "踩上沙海滑板拉起金色翼伞风筝，在阳光炽烈的巨型沙丘间高速切弯、拉升飞跃、营救遇险旅人",
+  "coreLoop": "顺沙丘滑行积蓄速度 → 切弯绕过或风筝拉升越过沙暴旋涡 → 逼近翡翠色信号烟柱完成旅人营救并补充风能 → 连击冲刺营救全部 8 名旅人",
+  "keyChoices": [
+    "走安全缓坡稳妥收集风能，还是切入沙暴边缘触发 2× 险道营救倍率",
+    "把风能留到深谷起跳越过沙暴，还是立即拉升风筝抢占沙丘制高点路线"
+  ],
+  "lockedRules": [
+    {
+      "id": "runtime-independence",
+      "statement": "Must run 100% independently on @pressmake/three-runtime + three with zero external network calls or Frostburn dependencies.",
+      "category": "rule",
+      "lockedAtRevision": 1
+    },
+    {
+      "id": "feel-sliders-live",
+      "statement": "carveSpeed, turnGrip, kiteLift, vfxIntensity, and reducedMotion sliders must measurably alter runtime behavior.",
+      "category": "feel",
+      "lockedAtRevision": 1
+    },
+    {
+      "id": "restart-determinism",
+      "statement": "Pressing R or clicking restart resets traveler rescues, hull, boost fuel, tick, and surfer spawn deterministically for the active seed.",
+      "category": "rule",
+      "lockedAtRevision": 1
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#1D4E89", "#F9C784", "#F97316", "#10B981", "#DC2626"],
+    "camera": "3rd-person anti-occlusion chase camera with speed FOV ramp, subtle carve bank, and landing spring compression",
+    "readabilityHierarchy": [
+      "Articulated desert surfer + glowing orange/sky parafoil kite + dual taut kite lines",
+      "Emerald signal smoke beacons & pulsing traveler rescue rings",
+      "Crimson swirling sandstorm vortices with clear hazard floor decals",
+      "Sun-drenched procedural golden sand dune sea & cobalt-to-amber sky dome"
+    ],
+    "uiSafeZones": "Compact top HUD strip and touch-only bottom left/right thumb controls keeping center 65% unobstructed on 1280x720 and 390x844",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Sun-drenched desert wind rush, sand-carving grit, taut kite whoosh, and uplifting harmonic rescue chimes",
+    "eventCues": ["ground_carve", "boost_ignite", "air_takeoff", "land", "rescue_complete", "hazard_hit"]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  },
+  "artDirection": {
+    "presetId": "lowpoly-3d",
+    "stylePrompt": "Stylized sunlit golden desert dune sea inspired by Journey and Alto's Odyssey, crisp cobalt sky fading into warm amber horizon, bold hero silhouette with glowing kite sail and emerald rescue smoke beacons",
+    "paletteHex": ["#1D4E89", "#F9C784", "#F97316", "#10B981", "#DC2626"],
+    "lighting": "Warm afternoon sun key light with crisp cast shadows, cool cobalt sky hemisphere fill, and fiery amber rim backlight",
+    "cameraStyle": "Dynamic 3rd-person chase camera with terrain clearance",
+    "avoidList": ["flat untextured gray boxes", "muddy brown fog hiding horizon", "unrigged static statues"]
+  }
+}

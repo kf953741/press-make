@@ -56,6 +56,9 @@ import {
   defaultSkeletonForEngine,
   findStudioTemplate,
   inferEngineIdForSkeleton,
+  routePromptToArchetype,
+  type ArchetypeId,
+  type PromptRouteDecision,
   type StudioEngineCatalogItem,
   type StudioEnginesOptions,
   type StudioTemplateCatalogItem,
@@ -67,6 +70,9 @@ export {
   defaultSkeletonForEngine,
   findStudioTemplate,
   inferEngineIdForSkeleton,
+  routePromptToArchetype,
+  type ArchetypeId,
+  type PromptRouteDecision,
   type StudioEngineCatalogItem,
   type StudioEnginesOptions,
   type StudioTemplateCatalogItem,
@@ -154,6 +160,8 @@ export interface InitStudioProjectParams {
   name: string;
   engineId?: string;
   skeletonId?: string;
+  /** Optional one-sentence prompt used to auto-route to a matching gameplay archetype when skeletonId is omitted. */
+  initialPrompt?: string;
   engineOptions?: Phaser2DEngineOptions;
   enginesOptions?: StudioEnginesOptions;
   playtestSuiteVersion: string;
@@ -219,8 +227,17 @@ export async function initStudioProject(
     throw err;
   }
 
-  const resolvedEngineId = params.engineId ?? inferEngineIdForSkeleton(params.skeletonId);
-  const resolvedSkeletonId = params.skeletonId ?? defaultSkeletonForEngine(resolvedEngineId);
+  const routed =
+    !params.skeletonId && params.initialPrompt?.trim()
+      ? routePromptToArchetype(params.initialPrompt, {
+          ...(params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
+            ? { preferredEngineId: params.engineId }
+            : {}),
+          preferIndependent3DRuntime: true,
+        })
+      : null;
+  const resolvedEngineId = params.engineId ?? routed?.engineId ?? inferEngineIdForSkeleton(params.skeletonId);
+  const resolvedSkeletonId = params.skeletonId ?? routed?.skeletonId ?? defaultSkeletonForEngine(resolvedEngineId);
   const engine = createStudioEngineAdapter(resolvedEngineId, {
     ...(params.engineOptions ? { engineOptions: params.engineOptions } : {}),
     ...(params.enginesOptions ? { enginesOptions: params.enginesOptions } : {}),

@@ -339,6 +339,13 @@ export const DesignConstraintsSchema = z
     customInstructions: z.string().max(4000).optional(),
     /** Optional structured Art Style Bible persistently injected into Coding Agent & Image Generation. */
     artDirection: ArtDirectionSchema.optional(),
+    /** Optional gameplay archetype ID routed by PressMake's one-sentence router. */
+    archetypeId: z.string().min(1).max(64).optional(),
+    /** Optional signature player moment locked during Director Specification stage. */
+    signatureMoment: z.string().max(400).optional(),
+    /** A source file records progress. Verification belongs to digest-bound playtest evidence. */
+    productionStage: z.enum(["director", "art-bible", "assets", "runtime", "vertical-slice", "critic-verified"])
+      .transform(stage => stage === "critic-verified" ? "vertical-slice" : stage).optional(),
   })
   .superRefine((doc, ctx) => {
     const seenIds = new Set<string>();

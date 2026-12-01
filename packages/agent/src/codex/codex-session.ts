@@ -1300,7 +1300,7 @@ export class CodexCodingSession implements CodingSession {
         inputItems.push({ type: "image", url: attUrl });
       }
       // M3.3-3 Multimodal Repair: attach failed Playtest keyframe screenshots directly to the repair turn!
-      for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 2)) {
+      for (const failUrl of (request.repairFeedback?.screenshotDataUrls ?? []).slice(0, 4)) {
         const parsedFail = parseStageImageDataUrl(failUrl);
         if (parsedFail) {
           inputItems.push({ type: "image", url: parsedFail });

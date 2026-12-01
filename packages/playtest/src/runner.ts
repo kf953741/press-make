@@ -1,3 +1,4 @@
+import { collectViewportQuality, type ViewportQuality } from "./quality-gate.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -148,6 +149,7 @@ export class PlaywrightPlaytestRunner {
 
       const browserVersion = browser.version();
       const environments: RuntimeEnvironmentInfo[] = [];
+      const qualityRuns: ViewportQuality[] = [];
       const assertions: AssertionResult[] = [];
       const contactSheetPaths: string[] = [];
       const allConsoleErrors: string[] = [];
@@ -175,6 +177,7 @@ export class PlaywrightPlaytestRunner {
         });
 
         environments.push(vpResult.env);
+        if (vpResult.quality) qualityRuns.push(vpResult.quality);
         assertions.push(...vpResult.assertions);
         contactSheetPaths.push(...vpResult.frames);
         allConsoleErrors.push(...vpResult.consoleErrors);
@@ -212,6 +215,7 @@ export class PlaywrightPlaytestRunner {
         environments,
         assertions,
         contactSheetPaths,
+        qualityRuns,
         tracePath,
         consoleErrors: allConsoleErrors,
         waivedConsoleErrors: allWaivedConsoleErrors,
@@ -342,6 +346,7 @@ export class PlaywrightPlaytestRunner {
     env: RuntimeEnvironmentInfo;
     assertions: AssertionResult[];
     frames: string[];
+    quality?: ViewportQuality;
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
@@ -989,8 +994,13 @@ export class PlaywrightPlaytestRunner {
         ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
       });
 
+      const quality = await collectViewportQuality({
+        viewport: vp.id, profile: params.profile, seed: params.seed,
+        evaluate: script => page.evaluate(script),
+        capture: label => page.screenshot({ path: path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png") }),
+      });
       return {
-        env,
+        env, quality,
         assertions,
         frames,
         consoleErrors,

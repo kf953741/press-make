@@ -45,6 +45,17 @@ async function withFileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T
   }
 }
 
+/** Use the same locks as regular workspace writes, including manifest read-modify-write. */
+export function withWorkspaceFileLocks<T>(root: string, paths: readonly string[], fn: () => Promise<T>): Promise<T> {
+  const keys = [...new Set(paths.map(p => p.toLowerCase()))].sort();
+  // Asset tools acquire the manifest before writing any adopted file.
+  const manifest = keys.indexOf("src/assets.manifest.json");
+  if (manifest >= 0) keys.unshift(...keys.splice(manifest, 1));
+  const next = (index: number): Promise<T> => index === keys.length ? fn()
+    : withFileLock(root + "::" + keys[index], () => next(index + 1));
+  return next(0);
+}
+
 type WindowsDriveKind = "local" | "remote" | "unknown";
 
 const execFileAsync = promisify(execFile);

@@ -652,8 +652,9 @@ export function registerDesktopIpc(params: {
     return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
       name: req.name,
-      engineId: resolvedEngine,
-      skeletonId: resolvedSkeleton,
+      ...(req.initialPrompt && !req.skeletonId
+        ? { initialPrompt: req.initialPrompt, ...(req.engineId ? { engineId: req.engineId } : {}) }
+        : { engineId: resolvedEngine, skeletonId: resolvedSkeleton }),
       autoBootstrapV1: resolvedSkeleton === "blank" ? false : req.autoBootstrapV1,
     }));
   }));

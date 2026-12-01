@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "carveSpeed",
+      "label": "滑沙速度",
+      "type": "number",
+      "unit": "×",
+      "min": 0.6,
+      "max": 1.8,
+      "step": 0.05,
+      "defaultValue": 1.0,
+      "category": "feel"
+    },
+    {
+      "key": "turnGrip",
+      "label": "切弯抓沙力",
+      "type": "number",
+      "unit": "×",
+      "min": 0.5,
+      "max": 2.0,
+      "step": 0.05,
+      "defaultValue": 1.05,
+      "category": "feel"
+    },
+    {
+      "key": "kiteLift",
+      "label": "风筝拉升力",
+      "type": "number",
+      "unit": "×",
+      "min": 0.6,
+      "max": 2.0,
+      "step": 0.05,
+      "defaultValue": 1.1,
+      "category": "feel"
+    },
+    {
+      "key": "vfxIntensity",
+      "label": "沙尘特效强度",
+      "type": "number",
+      "unit": "×",
+      "min": 0,
+      "max": 2.0,
+      "step": 0.1,
+      "defaultValue": 1.1,
+      "category": "presentation"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头晃动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "carveSpeed": 1.0,
+    "turnGrip": 1.05,
+    "kiteLift": 1.1,
+    "vfxIntensity": 1.1,
+    "reducedMotion": false
+  }
+}

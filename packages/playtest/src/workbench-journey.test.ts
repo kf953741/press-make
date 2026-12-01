@@ -413,16 +413,16 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(quickBounds!.y + quickBounds!.height).toBeLessThanOrEqual(
       Math.min(620, welcomeBounds!.y + welcomeBounds!.height),
     );
-    const gallery = welcome.getByRole("button", { name: "浏览全部 9 套可玩模板" });
+    const gallery = welcome.getByRole("button", { name: "浏览全部 12 套可玩模板" });
     expect(await gallery.isVisible()).toBe(true);
     await gallery.click();
     const templates = page.locator("#new-proj-template-grid .template-card");
-    await expect.poll(() => templates.count()).toBe(9);
+    await expect.poll(() => templates.count()).toBe(12);
     await page.getByRole("button", { name: "Godot 4 (2)", exact: true }).click();
     await expect.poll(() => templates.count()).toBe(2);
     await templates.filter({ hasText: "符文密室 3D" }).waitFor();
-    await page.getByRole("button", { name: "Three.js 3D (2)", exact: true }).click();
-    await expect.poll(() => templates.count()).toBe(2);
+    await page.getByRole("button", { name: "Three.js 3D (5)", exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(5);
     await page.getByRole("button", { name: "Phaser 2D (5)", exact: true }).click();
     await expect.poll(() => templates.count()).toBe(5);
     await templates.filter({ hasText: "疗愈庭院" }).waitFor();
@@ -640,3 +640,22 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await browser.close();
   }
 }, 60_000);
+
+it("previews the prompt-matched template and sends the original sentence through preload without a default skeleton", async () => {
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  try {
+    const page = await browser.newPage();
+    const activity: Activity[] = [];
+    await Promise.all([routeBuiltWorkbench(page, activity), installFixtureHost(page, activity)]);
+    await page.goto(WORKBENCH_ORIGIN);
+    await page.locator("#btn-welcome-start").click();
+    const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
+    await page.locator("#inp-new-proj-prompt").fill(prompt);
+    expect(await page.locator('[data-skeleton-id="sand-kite-rescue"]').getAttribute("aria-pressed")).toBe("true");
+    await page.getByRole("button", { name:"创建并开始", exact:true }).click();
+    await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
+      name: "Sand Kite Rescue", initialPrompt: prompt, autoBootstrapV1: false,
+    });
+  } finally { await browser.close(); }
+});

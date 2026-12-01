@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { BrowserWindow, session, type Session } from "electron";
@@ -26,6 +26,7 @@ import {
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
+  collectViewportQuality, type ViewportQuality,
   inPageInstallRecorder,
   missingRequiredMetrics,
   parseDrainedTrajectory,
@@ -175,6 +176,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       const browserVersion = process.versions.chrome || "unknown";
       const environments: RuntimeEnvironmentInfo[] = [];
+      const qualityRuns: ViewportQuality[] = [];
       const assertions: AssertionResult[] = [];
       const contactSheetPaths: string[] = [];
       const allConsoleErrors: string[] = [];
@@ -198,6 +200,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           signal: effectiveSignal,
         });
         environments.push(vpResult.env);
+        if (vpResult.quality) qualityRuns.push(vpResult.quality);
         assertions.push(...vpResult.assertions);
         contactSheetPaths.push(...vpResult.frames);
         allConsoleErrors.push(...vpResult.consoleErrors);
@@ -226,6 +229,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         environments,
         assertions,
         contactSheetPaths,
+        qualityRuns,
         tracePath,
         consoleErrors: allConsoleErrors,
         waivedConsoleErrors: allWaivedConsoleErrors,
@@ -568,6 +572,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     env: RuntimeEnvironmentInfo;
     assertions: AssertionResult[];
     frames: string[];
+    quality?: ViewportQuality;
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
@@ -632,7 +637,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError) {
-        await waitForBootReady(ctrlHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
+        await waitForBootReady(ctrlHandle, params.profile.bootTimeoutMs, params.signal);
         await sleep(180, params.signal);
         tracePt(params.startMs, ctrlTag, `boot ready (paintSeq=${ctrlHandle.getPaintSeq()})`);
       }
@@ -857,7 +862,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           inputHandle.resetPaintCache();
           tracePt(params.startMs, inputTag, "load game url");
           await navigateWithTimeout(inputHandle, url, params.profile.bootTimeoutMs, params.signal);
-          await waitForBootReady(inputHandle, Math.min(params.profile.bootTimeoutMs, 5000), params.signal);
+          await waitForBootReady(inputHandle, params.profile.bootTimeoutMs, params.signal);
           await sleep(160, params.signal);
           await evalVoid(inputHandle, inPageInstallRecorder(gameplayMode), params.signal);
 
@@ -1208,8 +1213,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
       });
 
+      const quality = await collectViewportQuality({
+        viewport: vp.id, profile: params.profile, seed: params.seed,
+        evaluate: script => evalJson(inputHandle, script, params.signal),
+        capture: async label => {
+          const file = path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png");
+          inputHandle.resetPaintCache();
+          return await capturePng(inputHandle, file, params.startMs, "quality-" + label, params.signal) ? readFile(file) : undefined;
+        },
+      });
       return {
-        env,
+        env, quality,
         assertions,
         frames,
         consoleErrors,
@@ -1343,7 +1357,7 @@ async function waitForBootReady(
     const remaining = Math.max(250, Math.min(3_000, deadline - Date.now()));
     const ready = await evalJson<boolean>(
       handle,
-      `Boolean(window.__PRESSMAKE__ || document.querySelector("canvas"))`,
+      `(async () => { const h = window.__PRESSMAKE__; return h?.isReady ? !!(await h.isReady()) : !!(h || document.querySelector("canvas")); })()`,
       signal,
       remaining,
     ).catch((err) => {

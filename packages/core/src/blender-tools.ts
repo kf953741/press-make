@@ -92,7 +92,7 @@ async function isExecutableFile(p: string): Promise<boolean> {
   }
 }
 
-async function runProcessCollect(
+export async function runProcessCollect(
   command: string,
   args: string[],
   opts: { cwd: string; env: Record<string, string>; timeoutMs: number; signal?: AbortSignal },
@@ -141,7 +141,10 @@ async function runProcessCollect(
     const killTree = () => {
       if (killTimer) return;
       // Inherited stdout/stderr can outlive Blender. Bound the termination wait.
-      killTimer = setTimeout(() => finish(exitCode), 2_000);
+      killTimer = setTimeout(() => {
+        if (processExited) finish(exitCode);
+        else child.kill("SIGKILL");
+      }, 2_000);
       if (process.platform === "win32" && child.pid) {
         const taskkillExe = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
         taskkill = spawn(taskkillExe, ["/T", "/F", "/PID", String(child.pid)], {
