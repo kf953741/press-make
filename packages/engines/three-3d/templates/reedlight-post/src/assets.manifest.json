@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "capybara-model",
+      "kind": "model3d",
+      "label": "水豚角色",
+      "adoptedHash": "56e4838649055db9b1365d1f956c38273ff76745d6a2ef384d122a5f0b926eaf",
+      "adoptedPath": "assets/models/capybara.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Blender"
+      }
+    }
+  ]
+}

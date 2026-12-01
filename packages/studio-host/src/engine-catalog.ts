@@ -17,6 +17,7 @@ export interface StudioTemplateCatalogItem {
   aspect: "16:9" | "9:16";
   tagline: string;
   defaultSceneId: string;
+  coverImage?: string;
   palette: readonly [string, string, string];
   highlights: readonly string[];
   starterPromptRecipes: readonly string[];
@@ -156,6 +157,24 @@ export const STUDIO_TEMPLATE_CATALOG: readonly StudioTemplateCatalogItem[] = [
     ],
   },
   {
+    skeletonId: "reedlight-post",
+    engineId: "three-3d",
+    name: "Reedlight Post",
+    nameZh: "苇灯邮航",
+    genre: "3D 休闲摆渡",
+    aspect: "16:9",
+    tagline: "划船接上八只水豚，稳住摇晃的堆叠，把它们送到上游邮站",
+    defaultSceneId: "main",
+    coverImage: "./media/tpl-reedlight-post.webp",
+    palette: ["#246F98", "#62BED3", "#DBC49A"],
+    highlights: ["水豚惯性堆叠与落水救援", "浅滩折射、倒影与柔光焦散", "键盘与触屏划船"],
+    starterPromptRecipes: [
+      "在上游加一条浅水支流，布置新的接客浮台和一段需要慢划的弯道",
+      "增加黄昏场景，让码头灯笼点亮，并在水面留下暖色倒影",
+      "为水豚设计不同的性格和重量，让接客顺序影响堆叠与转弯",
+    ],
+  },
+  {
     skeletonId: "lantern-hopper",
     engineId: "godot-4",
     name: "Lantern Hopper",
@@ -212,7 +231,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "three-3d",
     displayName: "Three.js 3D",
-    tagline: "内置 2 款 3D 可玩模板（云端滑翔 / 方块防御），支持 3D 点选与实时调参",
+    tagline: "内置 3 款 3D 可玩模板（云端滑翔 / 方块防御 / 苇灯邮航），支持 3D 点选与实时调参",
     defaultSkeletonId: "skyward-drift",
     defaultProjectName: "Skyward Drift",
     blankSkeletonId: "blank",

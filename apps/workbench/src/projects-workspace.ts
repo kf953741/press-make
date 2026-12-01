@@ -521,7 +521,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           {
             engineId: "three-3d",
             displayName: "Three.js 3D",
-            tagline: "内置 2 款 3D 可玩模板（云端滑翔 / 方块防御），支持 3D 点选与实时调参",
+            tagline: "内置 3 款 3D 可玩模板（云端滑翔 / 方块防御 / 苇灯邮航），支持 3D 点选与实时调参",
             defaultSkeletonId: "skyward-drift",
             defaultProjectName: "Skyward Drift",
             blankSkeletonId: "blank",
@@ -691,6 +691,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         }
         meta.append(engineTag, dots);
 
+        if (tpl.coverImage) {
+          const cover = document.createElement("img");
+          cover.className = "template-card-cover";
+          cover.src = tpl.coverImage;
+          cover.alt = "";
+          cover.loading = "lazy";
+          card.appendChild(cover);
+        }
         card.append(top, desc, meta);
         card.addEventListener("click", () => {
           localState.newProjEngineId = tpl.engineId;
@@ -1053,9 +1061,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             ? `${snap.project.name}（9:16 竖屏算术门试玩模板）已启动！已自动切到 9:16 竖屏比例，左右移动穿过蓝色增益门壮大军团，拖动下方滑条可实时调节奏。`
             : snap.project.skeletonId === "voxel-arena"
               ? `${snap.project.name}（Three.js 3D 方块防御模板）已启动！使用 WASD / 方向键驾驶机甲巡防星核、空格释放等离子脉冲，也可拖动下方滑条实时调参。`
-              : snap.project.engineId === "three-3d"
-                ? `${snap.project.name}（${tplMeta?.nameZh ?? "Three.js 3D 滑翔模板"}）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
-                : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
+              : snap.project.skeletonId === "reedlight-post"
+                ? `${snap.project.name}（苇灯邮航）已启动。按 ↑ 或空格划桨，← / → 转向，↓ 倒划。触屏可用画面下方的按钮。`
+                : snap.project.engineId === "three-3d"
+                  ? `${snap.project.name}（${tplMeta?.nameZh ?? "Three.js 3D 滑翔模板"}）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
+                  : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
     context.stream.addNote("agent", label, { subtext: "后台正在自动完成构建与双视口试玩验收（v1）…" });
     await context.preview.mountPreviewRevision({ captureFreeze: false });
     await runBackgroundV1Bootstrap(snap);

@@ -232,6 +232,7 @@ export interface StudioTemplateCatalogItem {
   aspect: "16:9" | "9:16";
   tagline: string;
   defaultSceneId: string;
+  coverImage?: string;
   palette: readonly [string, string, string];
   highlights: readonly string[];
   starterPromptRecipes: readonly string[];

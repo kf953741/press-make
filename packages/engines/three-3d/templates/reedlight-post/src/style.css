@@ -1,0 +1,78 @@
+:root {
+  color-scheme: dark;
+  --ink: #fff1d0;
+  --mist: #d2dfcd;
+  --panel: rgba(15, 51, 54, .85);
+  --border: rgba(241, 235, 181, .29);
+  --warm: #f1c37b;
+  font-family: "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body, #game-shell { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+body { background: #457a73; color: var(--ink); }
+#game-shell { position: relative; isolation: isolate; user-select: none; }
+#three-root, .menu-shade, #three-root canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#three-root canvas { display: block; touch-action: none; }
+.menu-shade { opacity: 0; pointer-events: none; background: linear-gradient(90deg, rgba(13,40,42,.72), rgba(13,40,42,.29) 28%, transparent 57%); transition: opacity .35s; }
+[data-phase="menu"] .menu-shade { opacity: 1; }
+button { font: inherit; cursor: pointer; }
+button:focus-visible { outline: 3px solid var(--warm); outline-offset: 4px; }
+button.primary { border: 0; border-radius: 11px; color: #2d463d; background: linear-gradient(#ffda91, #eeb16a); box-shadow: 0 4px 0 #a86d4c, 0 11px 24px #19373455; padding: 12px 18px; font-weight: 760; }
+button.primary:active { transform: translateY(2px); box-shadow: 0 2px 0 #a86d4c; }
+button.primary:disabled { opacity: .67; cursor: progress; }
+.welcome { position: absolute; top: 49%; left: clamp(22px,5.8vw,104px); max-width: min(330px, 39vw); transform: translateY(-42%); }
+.welcome h1 { margin: 0; font: 760 clamp(40px,5.65vw,101px)/1.06 "Songti SC", "Noto Serif CJK SC", serif; letter-spacing: .02em; text-shadow: 0 4px 15px #153c3d6b; white-space: nowrap; }
+.subtitle { margin-top: 9px; font: italic 520 clamp(19px,2.43vw,43px)/1.05 Georgia, serif; color: #efcc94; }
+.welcome p { margin: clamp(13px,3.1vh,30px) 0 22px; font-size: clamp(12px,1.6vw,16px); max-width: 255px; line-height: 1.62; color: var(--mist); }
+.welcome button span { padding-left: 16px; }
+.game-ui { position: absolute; inset: 0; pointer-events: none; }
+.dash { position: absolute; left: max(14px,env(safe-area-inset-left)); top: max(14px,env(safe-area-inset-top)); display: flex; align-items: center; gap: 15px; background: var(--panel); border: 1px solid var(--border); border-radius: 15px; padding: 8px 11px; box-shadow: 0 3px 18px #142b3536; }
+.goal { display: flex; align-items: center; gap: 10px; }
+.goal strong { display: block; font-size: 14px; }
+#direction { font-size: 11px; color: #d3e3cc; margin-top: 1px; white-space: nowrap; }
+.parcels { display: flex; align-items: center; gap: 3px; }
+.parcels i { display: block; width: 8px; height: 11px; border: 1px solid #dbbb85; border-radius: 5px 5px 4px 4px; transform: rotate(-10deg); }
+.parcels i.filled { background: #ecb46d; }
+.balance { height: 3px; margin-top: 4px; overflow: hidden; border-radius: 3px; background: #a4c7ae45; }
+.balance i { display: block; max-width: 100%; width: var(--sway,0%); height: 100%; background: #f3ba6b; border-radius: inherit; transition: width .15s; }
+#clock { padding-left: 10px; border-left: 1px solid var(--border); font: 600 16px/1 ui-monospace, monospace; }
+.actions { position: absolute; right: max(14px,env(safe-area-inset-right)); top: max(14px,env(safe-area-inset-top)); display: flex; gap: 5px; }
+.actions button, .touch-pad button { pointer-events: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--ink); min-width: 38px; min-height: 38px; padding: 0 8px; }
+.actions button[aria-pressed="false"] { color: #c3c3ab; background: #294846bc; }
+#glow { font-size: 12px; }
+.toast { position: absolute; bottom: 16%; left: 50%; transform: translateX(-50%); font-size: 13px; border-radius: 24px; white-space: nowrap; }
+.toast:not(:empty) { background: var(--panel); border: 1px solid var(--border); padding: 7px 12px; }
+.keys { margin: 0; position: absolute; left: 16px; bottom: 15px; padding: 6px 9px; border-radius: 8px; background: var(--panel); font-size: 12px; }
+.keys span { margin: 0 7px; }
+.touch-pad { display: none; }
+.end { position: absolute; inset: 0; display: grid; place-items: center; background: #122d38b0; }
+.panel { max-width: 88vw; padding: 24px 26px; border: 1px solid var(--border); border-radius: 17px; background: #244f51; box-shadow: 0 10px 48px #16354280; }
+.panel h2 { margin: 0; font: 740 29px/1.13 "Songti SC", serif; }
+.panel p { margin: 13px 0 18px; line-height: 1.55; color: var(--mist); }
+@media (pointer: coarse), (max-width: 680px) {
+  .keys { display: none; }
+  .touch-pad { position: absolute; bottom: max(15px,env(safe-area-inset-bottom)); left: max(12px,env(safe-area-inset-left)); right: max(12px,env(safe-area-inset-right)); display: flex; justify-content: space-between; }
+  .touch-pad .rudder, .touch-pad .paddles { display: flex; gap: 6px; }
+  .touch-pad button { min-width: 43px; min-height: 47px; touch-action: none; box-shadow: 0 3px 13px #1536375c; }
+  .touch-pad button.is-held { background: #6d876b; }
+  .touch-pad .rudder button { font-size: 27px; }
+  .touch-pad button.primary { padding: 5px 16px; font-size: 15px; }
+}
+@media (max-aspect-ratio: 4/5) {
+  .menu-shade { background: linear-gradient(0deg, #193c43ec, #24444970 35%, transparent 68%); }
+  .welcome { transform: none; top: auto; bottom: 10%; left: 7vw; max-width: 86vw; }
+  .welcome h1 { font-size: clamp(42px,13.5vw,70px); }
+  .subtitle { font-size: 23px; }
+  .welcome p { margin: 13px 0 17px; font-size: 14px; }
+  .dash { gap: 8px; padding: 7px 8px; }
+  .goal { gap: 7px; }
+  .goal strong { font-size: 12px; }
+  .parcels { display: grid; grid-template-columns: repeat(4,7px); gap: 3px; }
+  .parcels i { width: 7px; height: 10px; }
+  #clock { font-size: 13px; padding-left: 7px; }
+  .actions { gap: 4px; }
+  .actions button { min-width: 33px; min-height: 35px; }
+}
+@media (max-width: 340px), (max-height: 340px) { #clock { display: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }

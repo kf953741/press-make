@@ -41,11 +41,12 @@ export interface Three3DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift", "voxel-arena"]);
+const ALLOWED_SKELETONS = new Set(["blank", "skyward-drift", "voxel-arena", "reedlight-post"]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
   "skyward-drift": "sky-archipelago",
   "voxel-arena": "voxel-bastion",
+  "reedlight-post": "main",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
 const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);

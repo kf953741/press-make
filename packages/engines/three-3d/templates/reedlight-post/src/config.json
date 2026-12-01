@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    { "key": "paddlePower", "label": "划桨推力", "type": "number", "min": 3.6, "max": 10.4, "step": 0.2, "defaultValue": 7.4, "category": "feel" },
+    { "key": "glow", "label": "水底焦散", "type": "number", "min": 0, "max": 1.8, "step": 0.1, "defaultValue": 1.2, "category": "presentation" },
+    { "key": "waves", "label": "波纹强度", "type": "number", "min": 0, "max": 2, "step": 0.1, "defaultValue": 1.1, "category": "presentation" }
+  ],
+  "values": { "paddlePower": 7.4, "glow": 1.2, "waves": 1.1 }
+}

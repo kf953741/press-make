@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>苇灯邮航 · Reedlight Post</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <main id="game-shell" data-phase="menu">
+    <div id="three-root" aria-label="苇灯邮航游戏画面"></div>
+    <div class="menu-shade" aria-hidden="true"></div>
+    <section class="welcome" id="welcome" aria-labelledby="title">
+      <h1 id="title">苇灯邮航</h1>
+      <div class="subtitle" lang="en">Reedlight Post</div>
+      <p id="welcome-note">沿河湾接上八只水豚，再到上游邮站靠泊。浅滩绕行，转弯前松桨能稳住堆叠。</p>
+      <button class="primary" id="btn-start" type="button" disabled>开始邮航 <span aria-hidden="true">↗</span></button>
+    </section>
+    <div class="game-ui" id="playing-ui" hidden>
+      <header class="dash">
+        <div class="goal">
+          <div class="parcels" id="passenger-icons" aria-hidden="true"></div>
+          <div><strong id="count">0 / 8 水豚</strong><div id="direction">暖沙汀</div>
+            <div id="balance" class="balance" role="meter" aria-label="堆叠晃动程度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div></div>
+        </div>
+        <time id="clock" datetime="PT0S">0:00.0</time>
+      </header>
+      <div class="actions">
+        <button id="glow" type="button" aria-label="水底焦散" aria-pressed="true">焦散</button>
+        <button id="pause" type="button" aria-label="暂停">Ⅱ</button>
+        <button id="restart" type="button" aria-label="重开邮航">↻</button>
+      </div>
+      <div class="toast" id="toast" role="status"></div>
+      <p class="keys">↑／空格　划桨 <span>← →　转向</span> ↓　倒划</p>
+      <div class="touch-pad" aria-label="触屏划船">
+        <div class="rudder">
+          <button id="touch-left" data-move="left" type="button" aria-label="向左转">‹</button>
+          <button id="touch-right" data-move="right" type="button" aria-label="向右转">›</button>
+        </div>
+        <div class="paddles">
+          <button id="touch-reverse" data-move="reverse" type="button" aria-label="倒划">↓</button>
+          <button class="primary" id="touch-boost" data-move="gas" type="button">划桨</button>
+        </div>
+      </div>
+    </div>
+    <section id="end" class="end" hidden>
+      <div class="panel"><h2 id="end-title">水豚到站</h2><p id="end-desc"></p>
+      <button class="primary" id="continue" type="button">再跑一趟</button></div>
+    </section>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>

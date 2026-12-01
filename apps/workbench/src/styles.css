@@ -3070,6 +3070,14 @@ select:focus-visible {
   opacity: 1;
 }
 
+.template-card-cover {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 7px;
+}
+
 .template-card-top {
   display: flex;
   align-items: center;

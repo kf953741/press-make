@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "苇灯邮航 · Reedlight Post",
+  "engineId": "three-3d",
+  "coreFantasy": "开木船沿清透的河湾接上八只小水豚，顺水绕过自然沙洲，把乘客送到上游苇灯邮站。",
+  "coreLoop": "靠近浮台接客，看水色区分航道与浅滩，搭载八只水豚后抵达上游码头。急转导致乘客落水时，可以折返接回。",
+  "keyChoices": [
+    "沿开阔河湾顺路访问浮台，或选择其他可通行水道",
+    "转弯前松桨稳住高层，有水豚落水则折返接回"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": [
+      "#246f98",
+      "#62bed3",
+      "#dbc49a",
+      "#af6d45",
+      "#f1c37b"
+    ],
+    "camera": "低一些的斜俯视跟随镜头，兼顾船上的表情、倒向和近处航路。",
+    "readabilityHierarchy": [
+      "船尾水豚和下一座浮台",
+      "沙洲浅滩的水色边缘和水域外缘的木桩护栏",
+      "载客计数、航向提示和水纹"
+    ],
+    "uiSafeZones": "沙洲与水域置于画面中央，收件与计时在上边缘，触控位于下边缘。",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "安静湿地和轻巧的取件提示",
+    "eventCues": [
+      "上船",
+      "落水",
+      "接回",
+      "靠泊"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": true
+  }
+}

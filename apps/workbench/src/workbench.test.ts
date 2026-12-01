@@ -1447,7 +1447,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "cozy-garden",
     ]);
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
-    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena"]);
+    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post"]);
     const godotTemplates = resolveTemplatesForEngine([], "godot-4");
     expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d"]);
 
@@ -1457,6 +1457,10 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(isPortraitSkeleton([], "blank")).toBe(false);
 
     expect(findCatalogTemplateBySkeleton([], "voxel-arena")?.defaultSceneId).toBe("voxel-bastion");
+    expect(findCatalogTemplateBySkeleton([], "reedlight-post")).toMatchObject({
+      defaultSceneId: "main",
+      coverImage: "./media/tpl-reedlight-post.webp",
+    });
     expect(resolveStarterPromptRecipes([], "pixel-dash").length).toBeGreaterThanOrEqual(3);
     expect(resolveStarterPromptRecipes([], "blank").length).toBeGreaterThanOrEqual(3);
   });

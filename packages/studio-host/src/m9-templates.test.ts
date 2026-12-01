@@ -1,10 +1,10 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocalCasStore } from "@pressmake/core";
 import { PlaywrightPlaytestRunner, resolveChromiumBinary, startSealedArtifactServer } from "@pressmake/playtest";
-import type { GameSnapshot } from "@pressmake/protocol";
+import { AssetsManifestSchema, type GameSnapshot } from "@pressmake/protocol";
 import { chromium, type Page } from "playwright-core";
 import {
   STUDIO_ENGINE_CATALOG,
@@ -86,7 +86,7 @@ async function exercisePixelDashControls(artifact: Parameters<typeof startSealed
 }
 
 describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
-  it("exposes all 7 curated playable templates across Phaser 2D, Three.js 3D, and Godot 4", () => {
+  it("exposes the curated playable templates across Phaser 2D, Three.js 3D, and Godot 4", () => {
     const ids = STUDIO_TEMPLATE_CATALOG.map((t) => t.skeletonId);
     expect(ids).toEqual([
       "sunlit-cove",
@@ -96,6 +96,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "cozy-garden",
       "skyward-drift",
       "voxel-arena",
+      "reedlight-post",
       "lantern-hopper",
       "puzzle-room-3d",
     ]);
@@ -105,6 +106,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     expect(inferEngineIdForSkeleton("gate-rush")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("cozy-garden")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("voxel-arena")).toBe("three-3d");
+    expect(inferEngineIdForSkeleton("reedlight-post")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("skyward-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
     expect(inferEngineIdForSkeleton("puzzle-room-3d")).toBe("godot-4");
@@ -112,12 +114,16 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     const gateRush = findStudioTemplate("gate-rush");
     expect(gateRush?.aspect).toBe("9:16");
     expect(gateRush?.defaultSceneId).toBe("gate-highway");
+    expect(findStudioTemplate("reedlight-post")).toMatchObject({
+      defaultSceneId: "main",
+      coverImage: "./media/tpl-reedlight-post.webp",
+    });
 
     const phaserCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "phaser-2d");
     const threeCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "three-3d");
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
     expect(phaserCatalog?.templates.length).toBe(5);
-    expect(threeCatalog?.templates.length).toBe(2);
+    expect(threeCatalog?.templates.length).toBe(3);
     expect(godotCatalog?.templates.length).toBe(2);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);
@@ -126,7 +132,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
   });
 
   it(
-    "scaffolds, validates, builds, passes dual-viewport Playwright playtest, and exports offline HTML for all 4 new M9 templates",
+    "scaffolds, validates, builds, playtests, and exports the selected web templates",
     async () => {
       const playtest = new PlaywrightPlaytestRunner();
       const targets: Array<{ skeletonId: string; expectedEngine: "phaser-2d" | "three-3d"; expectedSceneId: string }> = [
@@ -134,6 +140,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         { skeletonId: "pixel-dash", expectedEngine: "phaser-2d", expectedSceneId: "rooftop-run" },
         { skeletonId: "gate-rush", expectedEngine: "phaser-2d", expectedSceneId: "gate-highway" },
         { skeletonId: "voxel-arena", expectedEngine: "three-3d", expectedSceneId: "voxel-bastion" },
+        { skeletonId: "reedlight-post", expectedEngine: "three-3d", expectedSceneId: "main" },
       ];
 
       for (const target of targets) {
@@ -164,6 +171,17 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
 
           const built = await engine.build(staging.stagingWorkspace, staging.stagingOutDir, { timeoutMs: 45_000 });
           expect(built.builtFromSourceRev).toBe(sourceRev);
+          if (target.skeletonId === "reedlight-post") {
+            const assets = AssetsManifestSchema.parse(JSON.parse(
+              await readFile(path.join(staging.stagingWorkspace, "src/assets.manifest.json"), "utf8"),
+            ));
+            const capybara = assets.slots.find((slot) => slot.slotId === "capybara-model");
+            expect(capybara).toMatchObject({ kind: "model3d", adoptedPath: "assets/models/capybara.glb" });
+            expect(built.manifest.files).toContainEqual(expect.objectContaining({
+              path: capybara?.adoptedPath,
+              sha256Hex: capybara?.adoptedHash,
+            }));
+          }
           sealed = await store.sealBuiltOutput({
             rawOutDir: built.outDir,
             engineId: engine.id,
@@ -197,11 +215,12 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
 
         if (target.skeletonId === "pixel-dash") await exercisePixelDashControls(sealed);
 
-        if (target.skeletonId === "gate-rush" || target.skeletonId === "voxel-arena") {
+        if (["gate-rush", "voxel-arena", "reedlight-post"].includes(target.skeletonId)) {
           const htmlOut = path.join(root, `${target.skeletonId}-offline.html`);
           const exported = await exportSealedArtifactToSingleHtml(sealed, htmlOut);
           expect(exported.htmlBytes).toBeGreaterThan(50_000);
-          expect(exported.embeddedAssetCount).toBeGreaterThanOrEqual(2);
+          const minimumAssets = target.skeletonId === "reedlight-post" ? 1 : 2;
+          expect(exported.embeddedAssetCount).toBeGreaterThanOrEqual(minimumAssets);
         }
       }
     },
