@@ -166,7 +166,7 @@ export const STUDIO_TEMPLATE_CATALOG: readonly StudioTemplateCatalogItem[] = [
     tagline: "划船接上八只水豚，稳住摇晃的堆叠，把它们送到上游邮站",
     defaultSceneId: "main",
     coverImage: "./media/tpl-reedlight-post.webp",
-    palette: ["#246F98", "#62BED3", "#DBC49A"],
+    palette: ["#246F98", "#49A9C5", "#DBC49A"],
     highlights: ["水豚惯性堆叠与落水救援", "浅滩折射、倒影与柔光焦散", "键盘与触屏划船"],
     starterPromptRecipes: [
       "在上游加一条浅水支流，布置新的接客浮台和一段需要慢划的弯道",

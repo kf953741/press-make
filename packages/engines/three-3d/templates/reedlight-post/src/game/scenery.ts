@@ -33,19 +33,20 @@ const causticGLSL = `
   }
 
   float focusedLight(vec2 p,float depth) {
-    float time=uRiverTime*.24;
-    vec2 reach=p+vec2(.30,-.22)*depth;
-    vec2 refraction=vec2(
-      sediment(reach*.72+vec2(time*.51,4.2)),
-      sediment(vec2(-reach.y,reach.x)*.65+vec2(11.8,-time*.46))
+    float time=uRiverTime*.46;
+    vec2 reach=p+vec2(-.36,-.32)*depth;
+    vec2 warp=vec2(
+      sediment(reach*.79+vec2(time*.61,4.2)),
+      sediment(vec2(-reach.y,reach.x)*.72+vec2(11.8,-time*.51))
     )-.5;
-    float fold=lightFold((reach+refraction*.92)*1.23,time*1.7);
-    float softness=.43+.075*clamp(depth,0.,2.)+min(.10,fwidth(fold)*.38);
-    float light=1.-smoothstep(.043,softness,fold);
-    float pools=smoothstep(.22,.70,sediment(p*.63+vec2(-time*.16,19.2)));
-    float gaps=smoothstep(.25,.66,sediment(reach*1.83+vec2(6.7,time*.29)));
+    float fold=lightFold((reach+warp*1.32)*1.14,time*1.7);
+    float width=.41+.068*depth+min(.16,fwidth(fold)*.48);
+    float core=1.-smoothstep(.06,width,fold);
+    float halo=1.-smoothstep(.14,width*2.15,fold);
+    float pools=mix(.34,1.,smoothstep(.24,.73,sediment(p*.57+vec2(-time*.18,19.2))));
+    float breaks=mix(.52,1.,smoothstep(.24,.72,sediment(reach*1.37+vec2(6.7,time*.31))));
     float footprint=max(length(dFdx(p)),length(dFdy(p)));
-    return light*pools*gaps*(1.-smoothstep(.044,.16,footprint));
+    return (.73*core+.27*halo)*pools*breaks*(1.-smoothstep(.061,.20,footprint));
   }
 `;
 
@@ -94,12 +95,12 @@ function illuminatedBed(uniforms:Uniforms,color:string,kind:"detail"|"sand"|"fis
       #include <lights_fragment_end>
       if(uCaustic>0.0){
         float waterDepth=max(0.,${WATER_LEVEL.toFixed(3)}-vRiver.y);
-        float fade=smoothstep(.28,.76,waterDepth)*(1.-smoothstep(1.43,2.75,waterDepth))
-          *exp(-waterDepth*.71);
+        float fade=smoothstep(.055,.34,waterDepth)*(1.-smoothstep(1.42,2.86,waterDepth))
+          *exp(-waterDepth*.32);
         vec3 upInView=mat3(viewMatrix)*vec3(0.,1.,0.);
-        float facing=smoothstep(.20,.89,dot(normal,upInView));
-        float sunlight=focusedLight(vRiver.xz,waterDepth)*fade*facing*uCaustic*1.12;
-        reflectedLight.directDiffuse *= 1.+vec3(1.,.96,.79)*sunlight;
+        float facing=smoothstep(.15,.85,dot(normal,upInView));
+        float sunlight=focusedLight(vRiver.xz,waterDepth)*fade*facing*uCaustic*1.72;
+        reflectedLight.directDiffuse *= 1.+vec3(.99,.97,.83)*sunlight;
       }
     `);
   };
@@ -152,7 +153,7 @@ function islandMesh(island: (typeof SHORE)[number]): T.Mesh {
   const sectors = 68, rings = 20;
   const vertices: number[] = [], colors: number[] = [], faces: number[] = [];
   const grass = new T.Color("#638756"), dark = new T.Color("#416f55"), edge = new T.Color("#b7a771");
-  const stone=new T.Color("#d6b992"), wet=new T.Color("#a28c6c"), tone=new T.Color(), siltTone=new T.Color();
+  const stone=new T.Color("#d6b992"), wet=new T.Color("#897a5d"), tone=new T.Color(), siltTone=new T.Color();
   for (let r = 0; r <= rings; r++) {
     const radius = Math.max(.001,r/rings*BANK_MESH_RADIUS);
     for (let i = 0; i <= sectors; i++) {
@@ -164,12 +165,12 @@ function islandMesh(island: (typeof SHORE)[number]): T.Mesh {
       const floor=bottomAt(worldX,worldZ)-.11;
       const y=bankElevation(worldX,worldZ,island,radius,floor);
       const depth=WATER_LEVEL-y;
-      const wetness=smooth(-.13,.18,depth+.069*noise);
+      const wetness=smooth(-.16,.25,depth+.069*noise);
       vertices.push(x, y, z);
       tone.copy(grass).lerp(dark, .33 + .24 * noise).lerp(edge, smooth(.63,.96,radius))
         .lerp(stone, smooth(.81,1.06,radius) * (.79 + .15 * noise))
-        .lerp(wet,wetness*(.27+.12*noise))
-        .lerp(substrate(siltTone,worldX,worldZ,floor),smooth(.015,.36,depth+.060*noise));
+        .lerp(wet,wetness*(.54+.11*noise))
+        .lerp(substrate(siltTone,worldX,worldZ,floor),smooth(.10,.55,depth+.060*noise));
       colors.push(tone.r, tone.g, tone.b);
       if (r > 0 && i > 0) {
         const id = r * (sectors + 1) + i;

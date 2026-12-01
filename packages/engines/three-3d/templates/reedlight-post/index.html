@@ -33,14 +33,14 @@
       </div>
       <div class="toast" id="toast" role="status"></div>
       <p class="keys">↑／空格　划桨 <span>← →　转向</span> ↓　倒划</p>
-      <div class="touch-pad" aria-label="触屏划船">
-        <div class="rudder">
-          <button id="touch-left" data-move="left" type="button" aria-label="向左转">‹</button>
-          <button id="touch-right" data-move="right" type="button" aria-label="向右转">›</button>
+      <div class="touch-pad" id="touch-pad">
+        <div class="paddles" role="group" aria-label="前进和后退">
+          <button id="touch-boost" data-move="gas" type="button">前进</button>
+          <button id="touch-reverse" data-move="reverse" type="button">后退</button>
         </div>
-        <div class="paddles">
-          <button id="touch-reverse" data-move="reverse" type="button" aria-label="倒划">↓</button>
-          <button class="primary" id="touch-boost" data-move="gas" type="button">划桨</button>
+        <div class="rudder" role="group" aria-label="转向">
+          <button id="touch-left" data-move="left" type="button">左转</button>
+          <button id="touch-right" data-move="right" type="button">右转</button>
         </div>
       </div>
     </div>

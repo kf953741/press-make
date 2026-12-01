@@ -15,6 +15,7 @@ const shell = find("game-shell");
 const stage = find("three-root");
 const view = createView(stage);
 const welcome = find("welcome"), dash = find("playing-ui"), end = find("end");
+const touchPad = find("touch-pad");
 const endTitle = find("end-title"), endDesc = find("end-desc"), replay = find<HTMLButtonElement>("continue");
 const count = find("count"), direction = find("direction"), clock = find<HTMLTimeElement>("clock"), toast = find("toast");
 const startButton = find<HTMLButtonElement>("btn-start"), balance = find("balance");
@@ -72,7 +73,7 @@ function clearControls(): void {
   pressed.clear();
   held.clear();
   scripted = null;
-  for (const button of dash.querySelectorAll(".is-held")) button.classList.remove("is-held");
+  for (const button of touchPad.querySelectorAll(".is-held")) button.classList.remove("is-held");
 }
 
 function timeLabel(seconds: number): string {
@@ -176,9 +177,20 @@ window.addEventListener("keydown", (event) => {
 });
 window.addEventListener("keyup", (event) => pressed.delete(event.code));
 window.addEventListener("blur", clearControls);
-for (const button of dash.querySelectorAll<HTMLButtonElement>("[data-move]")) {
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearControls();
+});
+
+// WebKit can open a selection callout during a long touch even after pointerdown is canceled.
+const cancelTouchDefault = (event: Event) => {
+  if (event.cancelable) event.preventDefault();
+};
+touchPad.addEventListener("touchstart", cancelTouchDefault, { passive: false });
+touchPad.addEventListener("contextmenu", cancelTouchDefault);
+touchPad.addEventListener("selectstart", cancelTouchDefault);
+for (const button of touchPad.querySelectorAll<HTMLButtonElement>("[data-move]")) {
   button.addEventListener("pointerdown", (event) => {
-    if (run.phase !== "playing") return;
+    if (event.button !== 0 || run.phase !== "playing") return;
     event.preventDefault();
     held.set(event.pointerId, button.dataset.move!);
     button.classList.add("is-held");

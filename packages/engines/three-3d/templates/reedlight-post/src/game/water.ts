@@ -266,7 +266,8 @@ const SURFACE_FRAGMENT = `
     vec3 V = normalize(ray);
     float metresPerViewUnit = length(ray)/vClip.w;
     vec2 field = fieldUV(p), texelX = vec2(uTexel.x,0.), texelZ = vec2(0.,uTexel.y);
-    float shelf = texture2D(uBathymetry,field).r;
+    float shelf = max(0.,texture2D(uBathymetry,field).r);
+    float openWater = smoothstep(.12,.94,shelf);
     float west = texture2D(uHeight,field-texelX).r, east = texture2D(uHeight,field+texelX).r;
     float north = texture2D(uHeight,field-texelZ).r, south = texture2D(uHeight,field+texelZ).r;
     vec2 impulse = vec2(east-west,south-north);
@@ -289,8 +290,10 @@ const SURFACE_FRAGMENT = `
     vec2 roomUV = mix(baseUV,displacedUV,refraction);
     vec3 bottom = texture2D(uBed,roomUV).rgb;
     float lengthInWater = mix(originalPath,displacedPath,refraction);
+    float wetShelf = smoothstep(.025,.48,lengthInWater)*(1.-smoothstep(.64,1.83,shelf));
+    bottom *= 1.-vec3(.28,.17,.12)*wetShelf;
     vec3 absorption = exp(-vec3(.72,.33,.21)*min(7.0,lengthInWater));
-    vec3 volume = mix(shallow,deep,smoothstep(.58,2.81,shelf));
+    vec3 volume = mix(shallow,deep,smoothstep(.19,2.76,shelf));
     vec3 color = mix(volume,bottom,absorption);
 
     vec2 local = vec2(rel.x*uBoat.z-rel.y*uBoat.w,rel.x*uBoat.w+rel.y*uBoat.z);
@@ -304,7 +307,7 @@ const SURFACE_FRAGMENT = `
     float frameFade = smoothstep(.002,.085,min(min(mirrorUV.x,mirrorUV.y),min(1.-mirrorUV.x,1.-mirrorUV.y)));
     vec3 reflected = atmosphere*(1.-mirror.a*frameFade)+mirror.rgb*vec3(.74,.89,.87)*frameFade;
     float grazing = pow(1.-clamp(dot(N,V),0.,1.),3.65);
-    float reflection = .022+.27*grazing+.071*mirror.a*frameFade;
+    float reflection = (.022+.27*grazing+.071*mirror.a*frameFade)*mix(.32,1.,openWater);
     color = mix(color,reflected,reflection);
 
     vec2 flow = vec2(dot(p,vec2(.92,-.39)),dot(p,vec2(.39,.92)));
@@ -327,7 +330,7 @@ const SURFACE_FRAGMENT = `
       *(1.-smoothstep(.84,1.19,shoulder))*smoothstep(.75,1.51,front)*move;
     float wash = bladeFoam*.23+(wake.x*.46+bowFoam*.33)*uWaves;
     float whitecaps = smoothstep(.020,.10,crest)*.13*lace*uWaves;
-    color += sheenColor*(sheen+whitecaps)+vec3(.052,.135,.117)*wake.y*uWaves;
+    color += sheenColor*(sheen+whitecaps)*openWater+vec3(.052,.135,.117)*wake.y*uWaves;
     color = mix(color,vec3(.68,.84,.77),clamp(wash,0.,.58));
 
     gl_FragColor = vec4(color,1.);
@@ -426,7 +429,7 @@ export class RiverSurface {
       uTrail:{value:this.trail}, uTrailCount:{value:0},
       uRingBound:{value:new T.Vector4()}, uRings:{value:this.rings}, uRingCount:{value:0},
       uBoatSpeed:{value:0}, uAspect:{value:1},
-      shallow:{value:new T.Color("#62bed3")}, deep:{value:new T.Color("#246f98")}, sky:{value:new T.Color("#9ec8dc")},
+      shallow:{value:new T.Color("#49a9c5")}, deep:{value:new T.Color("#246f98")}, sky:{value:new T.Color("#9ec8dc")},
     };
     const surface = new Reflector(new T.PlaneGeometry(142,142,170,170),{
       multisample:0, clipBias:.0015, textureWidth:1, textureHeight:1,
