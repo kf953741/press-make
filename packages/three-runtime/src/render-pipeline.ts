@@ -94,6 +94,8 @@ export interface CinemaPostPipelineOptions {
   readonly width?: number;
   readonly height?: number;
   readonly dpr?: number;
+  /** Set false when another integration owns the renderer's output viewport or drawing buffer. */
+  readonly manageOutputSize?: boolean;
   readonly exposure?: number;
   readonly reducedMotion?: boolean;
   readonly bloomStrength?: number;
@@ -398,7 +400,7 @@ function getNextLowerTier(tier: RenderCapabilityTier): RenderCapabilityTier | nu
 
 /**
  * Unified linear HDR post-processing pipeline:
- * RenderPass -> half-res UnrealBloomPass -> preset color-grade/lens ShaderPass -> single OutputPass (ACESFilmic).
+ * RenderPass -> half-res UnrealBloomPass -> optional color-grade/lens pass -> single OutputPass (ACESFilmic).
  * Probing WebGL2 float FBO & MSAA gracefully; falls back cleanly to direct renderer.render(scene, camera)
  * on headless/mock WebGL or low-capability devices, with automatic rolling frame-budget tier downgrade.
  */
@@ -454,6 +456,7 @@ export function createCinemaPostPipeline(
 
   let viewportWidth = initialSize.width;
   let viewportHeight = initialSize.height;
+  let outputSizeSpecified = opts?.width !== undefined && opts?.height !== undefined;
   let rawDpr = opts?.dpr ?? (() => {
     try {
       return typeof renderer.getPixelRatio === "function" ? renderer.getPixelRatio() || 1 : 1;
@@ -541,12 +544,30 @@ export function createCinemaPostPipeline(
     }
   };
 
+  const outputSize = new THREE.Vector2();
+  const resizeOutput = (): void => {
+    if (!outputSizeSpecified || opts?.manageOutputSize === false || contextLost ||
+        typeof renderer.setDrawingBufferSize !== "function") return;
+    const cfg = getActiveConfig();
+    // The compositor's scene target is scaled independently. Keep its final canvas
+    // sharp; for direct rendering honor the tier's rendering budget on the canvas.
+    const scale = composer ? 1 : cfg.renderScale;
+    const width = Math.max(1, Math.floor(viewportWidth * scale));
+    const height = Math.max(1, Math.floor(viewportHeight * scale));
+    const dpr = computeEffectiveDpr();
+    renderer.getSize(outputSize);
+    if (outputSize.x === width && outputSize.y === height && renderer.getPixelRatio() === dpr) return;
+    // Unlike setPixelRatio/setSize with updateStyle=true, this does not write CSS dimensions.
+    renderer.setDrawingBufferSize(width, height, dpr);
+  };
+
   const applySizes = (): void => {
     const cfg = getActiveConfig();
     const effDpr = computeEffectiveDpr();
     const scaledW = Math.max(1, Math.floor(viewportWidth * cfg.renderScale));
     const scaledH = Math.max(1, Math.floor(viewportHeight * cfg.renderScale));
 
+    resizeOutput();
     if (composer) {
       composer.setPixelRatio(effDpr);
       composer.setSize(scaledW, scaledH);
@@ -707,6 +728,7 @@ export function createCinemaPostPipeline(
     tier = nextTier;
     if (composer && composer.renderTarget1.samples !== samplesForTier()) disposeComposerInternal();
     buildComposerIfNeeded();
+    resizeOutput();
     syncUniformsAndBloom();
   };
 
@@ -753,6 +775,7 @@ export function createCinemaPostPipeline(
     frameRingCount = 0;
     frameRingCursor = 0;
     buildComposerIfNeeded();
+    resizeOutput();
     syncUniformsAndBloom();
   };
   const canvas = renderer.domElement;
@@ -760,6 +783,7 @@ export function createCinemaPostPipeline(
   canvas?.addEventListener?.("webglcontextrestored", onContextRestored);
 
   buildComposerIfNeeded();
+  resizeOutput();
   syncUniformsAndBloom();
 
   return {
@@ -777,7 +801,8 @@ export function createCinemaPostPipeline(
       return outputPass;
     },
     resize(width: number, height: number, dpr?: number): void {
-      if (disposed) return;
+      if (disposed || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      outputSizeSpecified = true;
       viewportWidth = Math.max(1, Math.floor(width));
       viewportHeight = Math.max(1, Math.floor(height));
       if (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) {
@@ -825,6 +850,7 @@ export function createCinemaPostPipeline(
           // Graceful runtime fallback if composer pass fails mid-frame (e.g. context loss / incomplete mock)
           const screenRestored = disposeComposerInternal(originalAutoClear);
           fallbackReason = err instanceof Error ? err.message : "composer-render-failed";
+          resizeOutput();
           syncUniformsAndBloom();
           if (screenRestored && !contextLost) renderer.render(scene, camera);
         }

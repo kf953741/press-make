@@ -76,6 +76,7 @@ export interface WorldPresentationOptions {
   readonly width?: number;
   readonly height?: number;
   readonly dpr?: number;
+  readonly manageOutputSize?: boolean;
   readonly exposure?: number;
   readonly reducedMotion?: boolean;
   readonly autoDowngrade?: boolean;
@@ -724,6 +725,7 @@ export function createWorldPresentation(
     ...(opts.width !== undefined ? { width: opts.width } : {}),
     ...(opts.height !== undefined ? { height: opts.height } : {}),
     ...(opts.dpr !== undefined ? { dpr: opts.dpr } : {}),
+    ...(opts.manageOutputSize !== undefined ? { manageOutputSize: opts.manageOutputSize } : {}),
     ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
     ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
     ...(opts.autoDowngrade !== undefined ? { autoDowngrade: opts.autoDowngrade } : {}),

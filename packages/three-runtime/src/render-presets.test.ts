@@ -24,8 +24,8 @@ function createMockWebGL2Renderer(opts?: {
   sampleCounts?: number[];
   incompleteSamples?: number[];
 }) {
-  const width = opts?.width ?? 1280;
-  const height = opts?.height ?? 720;
+  let width = opts?.width ?? 1280;
+  let height = opts?.height ?? 720;
   let pixelRatio = opts?.dpr ?? 1;
   let currentRt: THREE.WebGLRenderTarget | null = null;
   const renderCalls = vi.fn();
@@ -67,6 +67,11 @@ function createMockWebGL2Renderer(opts?: {
     setPixelRatio: (v: number) => {
       pixelRatio = v;
     },
+    setDrawingBufferSize: vi.fn((w: number, h: number, dpr: number) => {
+      width = w;
+      height = h;
+      pixelRatio = dpr;
+    }),
     getSize: (target: THREE.Vector2) => target.set(width, height),
     getDrawingBufferSize: (target: THREE.Vector2) =>
       target.set(Math.floor(width * pixelRatio), Math.floor(height * pixelRatio)),
@@ -292,6 +297,30 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
   });
 
   describe("createCinemaPostPipeline", () => {
+    it("scales the visible canvas independently of the scene target and allows an integration to own its output size", () => {
+      const { renderer } = createMockWebGL2Renderer({ width: 300, height: 150 });
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera();
+      const pipeline = createCinemaPostPipeline(renderer, scene, camera, { tier: "mobile-portrait" });
+      const output = new THREE.Vector2();
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([300, 150]);
+      pipeline.resize(390, 560, 2);
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([585, 840]);
+      expect(pipeline.composer?.readBuffer).toMatchObject({ width: 537, height: 772.5 });
+      pipeline.resize(390, 560, 2);
+      expect(renderer.setDrawingBufferSize).toHaveBeenCalledTimes(1);
+      pipeline.setTier("low-capability");
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([273, 392]);
+      pipeline.dispose();
+
+      const managed = createCinemaPostPipeline(renderer, scene, camera, {
+        tier: "high-desktop", width: 1280, height: 720, manageOutputSize: false,
+      });
+      managed.resize(1280, 720, 2);
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([273, 392]);
+      managed.dispose();
+    });
+
     it("keeps standard PBR neutral with restrained bloom and no cel or neon grading pass", () => {
       const { renderer } = createMockWebGL2Renderer();
       const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
