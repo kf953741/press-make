@@ -865,6 +865,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
       let inputInteractionError: string | undefined;
       let probeResult: string | undefined;
+      let probeError: string | undefined;
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
@@ -909,12 +910,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
               frames.push(before);
             }
 
-            probeResult = await replayExperience(probe, vp, {
-              send: (method, args) => cdpSendWithTimeout(inputHandle, method, args, 8_000, params.signal),
-              evaluate: script => evalJson(inputHandle, script, params.signal),
-              readSnapshot: async () => { const r = await readSnapshotSafe(inputHandle, params.signal); return r.ok ? r.snapshot : null; },
-              pause: ms => sleep(ms, params.signal),
-            }, trace);
+            try {
+              probeResult = await replayExperience(probe, vp, {
+                send: (method, args) => cdpSendWithTimeout(inputHandle, method, args, 8_000, params.signal),
+                evaluate: script => evalJson(inputHandle, script, params.signal),
+                readSnapshot: async () => { const r = await readSnapshotSafe(inputHandle, params.signal); return r.ok ? r.snapshot : null; },
+                pause: ms => sleep(ms, params.signal),
+              }, trace);
+            } catch (err) {
+              if (params.signal?.aborted) throw err;
+              probeError = err instanceof Error ? err.message : String(err);
+            }
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
@@ -1134,7 +1140,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       if (params.profile.experienceProbe) {
         const outcome = await assessExperienceResult({
-          probe: params.profile.experienceProbe, result: probeResult, error: inputInteractionError,
+          probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
           control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
           before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
         });

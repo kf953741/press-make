@@ -77,7 +77,17 @@ export async function replayExperience(
     await driver.pause(65);
   }
   await driver.pause(probe.settleMs ?? 100);
-  const after = await driver.readSnapshot();
+  let after = await driver.readSnapshot();
+  if (probe.metric && before.metrics[probe.metric.name] !== probe.metric.equals) {
+    // Rendering and physics progress at different wall-clock rates in an offscreen viewport.
+    // Observe the real transition without re-sending input or advancing the game hook.
+    const { name, equals } = probe.metric;
+    for (let remaining = outcomeWaitAllowance(probe);
+      after && after.seed === before.seed && after.metrics[name] !== equals && remaining > 0; remaining -= 100) {
+      await driver.pause(Math.min(100, remaining));
+      after = await driver.readSnapshot();
+    }
+  }
   if (!after || after.seed !== before.seed) throw new Error("Missing representative action result in the same run");
   if (probe.metric) {
     const { name, equals } = probe.metric;
@@ -90,11 +100,15 @@ export async function replayExperience(
     (probe.metric ? " • Observed " + probe.metric.name + " → " + JSON.stringify(probe.metric.equals) : " • Inputs delivered; inspect the captured result.");
 }
 
+function outcomeWaitAllowance(probe: ExperienceProbe): number {
+  return probe.metric ? Math.min(3000, Math.max(750, 2 * (probe.settleMs ?? 100))) : 0;
+}
+
 /** Leave room for the same sequence in an independent idle run, including compositor and CDP latency. */
 export function replayControlDuration(probe: ExperienceProbe, view: ViewportPreset): number {
   const gestures = probe[view.id].reduce((ms, input) =>
     ms + 150 + (input.type === "key" ? input.holdMs ?? 90 : input.type === "drag" ? 280 : 0), 0);
-  return gestures + (probe.settleMs ?? 100) + 600;
+  return gestures + (probe.settleMs ?? 100) + outcomeWaitAllowance(probe) + 600;
 }
 
 export async function assessExperienceResult(params: {

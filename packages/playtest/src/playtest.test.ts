@@ -10,7 +10,7 @@ import {
   type PlaytestProfile,
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
-import { assessExperienceResult } from "./experience-replay.js";
+import { assessExperienceResult, replayExperience } from "./experience-replay.js";
 import { resolveChromiumBinary } from "./browser.js";
 import {
   PlaywrightPlaytestRunner,
@@ -289,6 +289,28 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
 
   afterEach(async () => {
     await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("waits for a slow visual transition without repeating input and stops when it never arrives", async () => {
+    const probe = { action: "Open", expected: "A page opens", metric: { name: "open", equals: true },
+      desktop: [{ type: "tap" as const, at: { x: 0.5, y: 0.5 } }], mobile: [{ type: "tap" as const, at: { x: 0.5, y: 0.5 } }], settleMs: 150 };
+    let elapsed = 0;
+    let opensAt = 700;
+    let nativeEvents = 0;
+    const driver = {
+      send: async () => { nativeEvents++; }, evaluate: async () => null,
+      pause: async (ms: number) => { elapsed += ms; },
+      readSnapshot: async () => ({ schemaVersion: 1 as const, phase: "playing" as const, seed: 42,
+        sceneId: "main", tick: Math.floor(elapsed / 30), metrics: { open: elapsed >= opensAt }, objects: [], recentEvents: [] }),
+    };
+    const desktop = DUAL_PROFILE.viewports[0]!;
+    await expect(replayExperience(probe, desktop, driver, [])).resolves.toContain("Observed open");
+    expect(nativeEvents).toBe(2);
+    elapsed = 0;
+    opensAt = Infinity;
+    await expect(replayExperience(probe, desktop, driver, [])).rejects.toThrow(/required a transition/);
+    expect(elapsed).toBeLessThan(1200);
+    expect(nativeEvents).toBe(4);
   });
 
   it("replays a game-specific keyboard and touch gesture with a visible result from the same run", async () => {

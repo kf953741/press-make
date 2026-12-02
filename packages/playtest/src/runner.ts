@@ -181,6 +181,7 @@ export class PlaywrightPlaytestRunner {
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
+          ...(params.signal ? { signal: params.signal } : {}),
         });
 
         environments.push(vpResult.env);
@@ -352,6 +353,7 @@ export class PlaywrightPlaytestRunner {
     seed: number;
     startSceneId: string;
     framesDir: string;
+    signal?: AbortSignal;
   }): Promise<{
     env: RuntimeEnvironmentInfo;
     assertions: AssertionResult[];
@@ -684,6 +686,7 @@ export class PlaywrightPlaytestRunner {
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
       let inputInteractionError: string | undefined;
       let probeResult: string | undefined;
+      let probeError: string | undefined;
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
@@ -749,7 +752,12 @@ export class PlaywrightPlaytestRunner {
                 readSnapshot: async () => { const r = await readSnapshotSafe(page); return r.ok ? r.snapshot : null; },
                 pause: ms => page.waitForTimeout(ms),
               }, trace);
-            } finally { await cdp.detach().catch(() => {}); }
+            } catch (err) {
+              if (params.signal?.aborted) throw err;
+              probeError = err instanceof Error ? err.message : String(err);
+            } finally {
+              await cdp.detach().catch(() => {});
+            }
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
@@ -916,7 +924,7 @@ export class PlaywrightPlaytestRunner {
       // Assertion 5: real_input_moves_player (identical cold-start baseline + zero missing telemetry + exact same-tick!)
       if (params.profile.experienceProbe) {
         const outcome = await assessExperienceResult({
-          probe: params.profile.experienceProbe, result: probeResult, error: inputInteractionError,
+          probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
           control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
           before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
         });
