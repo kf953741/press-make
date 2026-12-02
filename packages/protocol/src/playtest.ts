@@ -3,7 +3,16 @@ import { SafeNonNegativeIntSchema } from "./artifact.js";
 import { assertSafeRelativePosixPath, canonicalJson, isValidSha256Hex } from "./codec.js";
 import { ExperienceProbeSchema, StableObjectRefSchema } from "./creative.js";
 import type { PlaytestProfile } from "./engine.js";
+import {
+  SceneAuditSummarySchema,
+  SceneAuditViewportReportSchema,
+  evaluateSceneAuditFindings,
+  sceneAuditMatchesFrame,
+  type SceneAuditViewportReport,
+} from "./scene-audit.js";
 import { FailedCandidateBaselineSchema } from "./turn.js";
+
+export * from "./scene-audit.js";
 
 export const VerificationLevelSchema = z.enum([
   "gameplay_verified",
@@ -24,6 +33,7 @@ export const QualityCheckResultSchema = z.object({
   id: z.enum([
     "visual_non_graybox_variance",
     "visual_craft_pipeline",
+    "visual_scene_craft_audit",
     "runtime_backend_verified",
     "actor_animation_and_contact",
     "surface_feedback_and_trails",
@@ -59,6 +69,8 @@ export type QualityAssessment = z.infer<typeof QualityAssessmentSchema>;
 
 export const VISUAL_CRAFT_POLICY = Object.freeze({
   rubricVersion: "visual-craft-v1",
+  sceneAuditRubricVersion: "visual-craft-v2",
+  acceptedRubricVersions: Object.freeze(["visual-craft-v1", "visual-craft-v2"] as const),
   minimumScore: 75,
   maxForegroundBoxRatio: 0.35,
 });
@@ -101,7 +113,7 @@ export function checkVisualCraftTelemetry(expectedPreset: string, telemetry: Vis
   return { missing, violations };
 }
 
-export const VisualAssessmentVerdictSchema = z.enum(["ship", "fix_first", "rejected"]);
+export const VisualAssessmentVerdictSchema = z.enum(["ship", "fix_first", "needs_polish", "rejected"]);
 export type VisualAssessmentVerdict = z.infer<typeof VisualAssessmentVerdictSchema>;
 
 export const VisualAssessmentSubscoresSchema = z
@@ -133,6 +145,7 @@ export const VisualViewportEvidenceSchema = z.object({
   telemetry: VisualCraftTelemetrySchema,
   playing: VisualFrameEvidenceSchema.optional(),
   action: VisualFrameEvidenceSchema.optional(),
+  sceneAudit: SceneAuditViewportReportSchema.optional(),
 }).strict();
 export type VisualViewportEvidence = z.infer<typeof VisualViewportEvidenceSchema>;
 
@@ -147,6 +160,7 @@ export const VisualAssessmentSchema = z
     subscores: VisualAssessmentSubscoresSchema,
     blockingIssues: z.array(z.string()),
     viewportEvidence: z.array(VisualViewportEvidenceSchema).max(2).optional(),
+    sceneAudit: SceneAuditSummarySchema.optional(),
     createdAt: z.string().datetime(),
   })
   .strict();
@@ -293,6 +307,7 @@ export const PlaytestEvidenceSchema = z
     durationMs: SafeNonNegativeIntSchema,
     qualityAssessment: QualityAssessmentSchema.optional(),
     visualAssessment: VisualAssessmentSchema.optional(),
+    sceneAudit: SceneAuditSummarySchema.optional(),
     /** The authored intent and replay instructions. Actual outcomes are recorded per viewport in assertions. */
     experienceProbe: ExperienceProbeSchema.optional(),
     createdAt: z.string().datetime(),
@@ -535,6 +550,10 @@ export function evaluatePromotionGate(
   }
 
   const craftRequired = requiresVisualCraft(profile);
+  const va = ev.visualAssessment;
+  const v2Required = Boolean(profile.sceneAuditPolicy);
+  const usesV2 = va?.rubricVersion === VISUAL_CRAFT_POLICY.sceneAuditRubricVersion;
+  if (v2Required && !usesV2) reasons.push("Project policy requires a visual-craft-v2 scene audit");
   const quality = ev.qualityAssessment;
   if (craftRequired && !["visual_craft_pipeline", "visual_non_graybox_variance"].every(id => {
     const checks = quality?.checks.filter(check => check.id === id);
@@ -542,18 +561,46 @@ export function evaluatePromotionGate(
   })) {
     reasons.push("Visual assessment requires passing craft and gameplay frame quality checks");
   }
+  const sceneAuditCheck = quality?.checks.find(check => check.id === "visual_scene_craft_audit");
+  if (sceneAuditCheck && sceneAuditCheck.required && !sceneAuditCheck.passed) {
+    reasons.push(`Visual scene craft audit failed: ${sceneAuditCheck.detail}`);
+  }
   if (quality?.tier === "graybox_rejected") {
     reasons.push("Visual assessment rejected the graybox: " + quality.rejectionReasons.join("; "));
   }
 
-  const va = ev.visualAssessment;
+  const seenSceneAuditReasons = new Set<string>();
+  const enforceSceneAuditReport = (report: SceneAuditViewportReport | undefined, fallbackViewport?: string) => {
+    if (!report?.probeDetected) return;
+    const findings = evaluateSceneAuditFindings(report, profile.lookPreset, profile.sceneAuditPolicy);
+    const vpLabel = report.viewportId ?? fallbackViewport ?? "scene";
+    for (const finding of findings) {
+      if (finding.severity !== "blocking") continue;
+      const key = `${vpLabel}:${finding.code}`;
+      if (seenSceneAuditReasons.has(key)) continue;
+      seenSceneAuditReasons.add(key);
+      reasons.push(`Scene craft audit blocking defect (${vpLabel}): ${finding.code} - ${finding.message}`);
+    }
+  };
+
+  if (ev.sceneAudit?.probeDetected) {
+    for (const report of ev.sceneAudit.viewports) {
+      enforceSceneAuditReport(report);
+    }
+  }
+
   if (craftRequired && !va) reasons.push("Missing host visual assessment");
   if (va) {
     if (va.artifactDigestHex !== expected.artifactDigestHex) {
       reasons.push(`Visual assessment artifactDigestHex mismatch: visual=${va.artifactDigestHex}, expected=${expected.artifactDigestHex}`);
     }
-    if (va.rubricVersion !== VISUAL_CRAFT_POLICY.rubricVersion) {
+    if (!(VISUAL_CRAFT_POLICY.acceptedRubricVersions as readonly string[]).includes(va.rubricVersion)) {
       reasons.push(`Visual assessment rubric mismatch: ${va.rubricVersion}`);
+    }
+    if (va.sceneAudit?.probeDetected) {
+      for (const report of va.sceneAudit.viewports) {
+        enforceSceneAuditReport(report);
+      }
     }
     if (va.verdict !== "ship") {
       reasons.push(`Visual assessment verdict "${va.verdict}" blocks promotion (requires "ship")`);
@@ -566,7 +613,7 @@ export function evaluatePromotionGate(
         `Visual assessment score ${va.score0to100}/100 is below threshold ${VISUAL_CRAFT_POLICY.minimumScore}/100`,
       );
     }
-    if (craftRequired || va.viewportEvidence) {
+    if (craftRequired || va.viewportEvidence || usesV2 || v2Required) {
       const scores = Object.values(va.subscores);
       if (va.score0to100 !== Math.round(scores.reduce((total, score) => total + score, 0) / scores.length)) {
         reasons.push("Visual assessment score does not match its rubric subscores");
@@ -579,6 +626,9 @@ export function evaluatePromotionGate(
       for (const vp of profile.viewports) {
         const matches = samples.filter(sample => sample.viewportId === vp.id);
         const sample = matches[0];
+        if ((usesV2 || v2Required) && (matches.length !== 1 || !sceneAuditMatchesFrame(sample?.sceneAudit, vp.id, sample?.action))) {
+          reasons.push(`Missing scene audit bound to the action frame for viewport ${vp.id}`);
+        }
         if (matches.length !== 1 || !sample?.playing || !sample.action ||
             sample.playing.tick >= sample.action.tick || sample.playing.sha256Hex === sample.action.sha256Hex ||
             sample.playing.path === sample.action.path || paths.has(sample.playing.path) || paths.has(sample.action.path)) {
@@ -592,6 +642,9 @@ export function evaluatePromotionGate(
           if (missing.length || violations.length) {
             reasons.push(`Visual assessment telemetry failed on ${vp.id}: ${[...missing.map(key => "missing " + key), ...violations].join(", ")}`);
           }
+        }
+        if (sample.sceneAudit?.probeDetected) {
+          enforceSceneAuditReport(sample.sceneAudit, vp.id);
         }
       }
     }
@@ -700,6 +753,12 @@ function explainReasonZh(reason: string): string {
   if (/Missing contact sheet frame/i.test(reason)) return "缺少桌面端或移动端的有效试玩截图帧。";
   if (/Verification level is failed/i.test(reason)) return "自动试玩验证级别为失败（failed）。";
   if (/Visual assessment artifactDigestHex mismatch/i.test(reason)) return "视觉美术评审报告与当前构建产物摘要不匹配。";
+  if (/SHADOWLESS_SUNLIT_WORLD/.test(reason)) return `场景缺少真实日照投射阴影（SHADOWLESS_SUNLIT_WORLD）：${reason}`;
+  if (/UNLIT_WORLD_MATERIALS/.test(reason)) return `场景中大量世界地形/建筑使用了无光照 MeshBasicMaterial（UNLIT_WORLD_MATERIALS）：${reason}`;
+  if (/PRIMITIVE_DRESSING_SPAM/.test(reason)) return `场景存在大量重复低模几何体堆砌（PRIMITIVE_DRESSING_SPAM）：${reason}`;
+  if (/UNTEXTURED_WORLD_SURFACES/.test(reason)) return `场景缺少带纹理的受光地表/建筑材质（UNTEXTURED_WORLD_SURFACES）：${reason}`;
+  if (/HERO_FRAMING_OFF/.test(reason)) return `主角镜头构图异常或被裁切（HERO_FRAMING_OFF）：${reason}`;
+  if (/LOW_WORLD_CONTRAST/.test(reason)) return `3D 世界画布本身明暗层次过平（LOW_WORLD_CONTRAST）：${reason}`;
   if (/Visual assessment (?:verdict|score)/i.test(reason)) return `视觉美术评审未达发布门槛：${reason}`;
   return reason;
 }

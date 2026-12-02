@@ -831,12 +831,7 @@ export class TurnOrchestrator {
             const constraintsContext = baselineConstraints
               ? formatDesignConstraintsPromptBlock(baselineConstraints)
               : "";
-            const systemPrompt = [
-              buildSystemPrompt(this.deps.project, constraintsContext),
-              ...(options?.extraSystemPromptBlocks ?? []),
-            ]
-              .filter(Boolean)
-              .join("\n\n");
+            const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext, options?.extraSystemPromptBlocks);
             const initialResumeFeedback: AiRepairFeedback | undefined =
               round === 0 && options?.resumeFailureContext
                 ? {
@@ -1688,11 +1683,21 @@ const MODEL_ASSET_WORKFLOW = [
 const THREE_RUNTIME_GUIDANCE = [
   "High-Craft 3D Runtime & Studio Production Pipeline (MANDATORY for Three.js 3D):",
   "- Import composable runtime kits from `@pressmake/three-runtime` instead of hand-coding flat WebGL boxes or naive physics:",
-  "  `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
+  "  `createWorldPresentation`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createHeroPresentation`, `createSignatureEffects`, `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
   "- Follow the 5-stage production flow inside your turn: (1) Lock 30s core loop + signatureMoment in `design-constraints.json`, (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D `.glb` through `pressmake_process_3d_actor` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters), (4) Wire single-source `ContactBus` events to animation, persistent ground trails, VFX, camera, and audio, plus ensure every `src/config.json` slider measurably affects gameplay, (5) Run `pressmake_playtest_candidate` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.",
 ].join("\n");
 
-function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
+const THREE_BLANK_WORLD_CRAFT_GUIDANCE = [
+  "Three.js 3D World-Craft Runtime Kit (MANDATORY for original Three.js 3D games — compose your original layout, rules, and mechanics on top of these visual primitives):",
+  "- Wire presentation, shadows, IBL, post-processing, and scene-graph probe via `@pressmake/three-runtime/world-presentation` (`createWorldPresentation` + `createCelSky`), lit stratified terrain/cliffs via `@pressmake/three-runtime/terrain-surface` (`createTerrainSurface`), PBR roads/paths with kerbs/parapets/gantries via `@pressmake/three-runtime/path-surface` (`createPathSurface`), sculpted architecture & foliage dressing via `@pressmake/three-runtime/scene-dressing` (`createKitbashDressing`) and `@pressmake/three-runtime/facade-material` (`createWindowFacadeMaterial`), hero grounding & wheel articulation via `@pressmake/three-runtime/hero-presentation` (`createHeroPresentation` + `createSignatureEffects`), and dramatic framing via `createFollowCamera3C` (use `framing: \"low-three-quarter-drift\"` for driving/drift chase games).",
+  "- Offline Art Kit (ONE call to `pressmake_materialize_art_kit` using exact manifest IDs matching `<pressmake-look-spec>`): for `stylized-cel`, materialize `[\"hdri/golden-coast\", \"pbr/asphalt/diff\", \"pbr/asphalt/nor\", \"pbr/asphalt/rough\", \"pbr/limestone/diff\", \"pbr/limestone/nor\", \"pbr/limestone/rough\", \"models/coastal_kit\"]` (swap `hdri/alpine-day` for snow/alpine worlds); for `unbound-neon`, materialize `[\"hdri/night-city\", \"pbr/asphalt/diff\", \"pbr/asphalt/nor\", \"pbr/asphalt/rough\", \"pbr/dark_metal/diff\", \"pbr/dark_metal/nor\", \"pbr/dark_metal/rough\", \"models/city_kit\"]`.",
+  "- Voxa3D Hero-First & Wheel Articulation Check: generate the creator's original hero character, vehicle, or landmark with `pressmake_generate_3d_model` first when available, process it with `pressmake_process_3d_actor` (preserving PBR textures and baking `_SMOOTH_NORMAL`), inspect `.actor.json` (`wheelNodes` / `rigStatus`), and mount it with `createHeroPresentation` so original textures/contrast are preserved and vehicle wheels visibly spin and steer instead of freezing as a washed-out static mesh.",
+  "- Hard Anti-Slop Bans (enforced by Scene-Graph Craft Audit V2): NEVER ship shadowless sunlit land scenes (`SHADOWLESS_SUNLIT_WORLD`), NEVER use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`UNLIT_WORLD_MATERIALS`), NEVER spam repeated primitive `IcosahedronGeometry` / `SphereGeometry` / `ConeGeometry` / `BoxGeometry` bushes, trees, or foreground city blocks (`PRIMITIVE_DRESSING_SPAM`), and NEVER overwrite Voxa3D PBR hero textures with flat monochrome cel paint.",
+].join("\n");
+
+export function buildSystemPrompt(
+  project: ProjectMeta, constraintsBlock: string, extraSystemPromptBlocks: readonly string[] = [],
+): string {
   const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
   const isThree3d = project.engineId === "three-3d";
   const blankGuidance = project.skeletonId === "blank"
@@ -1710,12 +1715,21 @@ function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): stri
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
     blankGuidance,
-    isThree3d && project.skeletonId !== "blank" ? THREE_RUNTIME_GUIDANCE : "",
+    isThree3d
+      ? project.skeletonId === "blank"
+        ? THREE_BLANK_WORLD_CRAFT_GUIDANCE
+        : THREE_RUNTIME_GUIDANCE
+      : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Preserve customInstructions, artDirection, and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
     is3d ? MODEL_ASSET_WORKFLOW : "",
+    project.sceneAuditPolicy ? [
+      `The host requires a live scene audit on both viewports for the project's ${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting} look.`,
+      "Register the renderer, scene and camera that draw the gameplay canvas. Keep the playable subject readable in the captured action frame.",
+    ].join(" ") : "",
     constraintsBlock,
+    ...extraSystemPromptBlocks,
   ]
     .filter(Boolean)
     .join("\n\n");

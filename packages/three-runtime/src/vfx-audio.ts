@@ -65,6 +65,7 @@ export function createContactVfxSystem(
       shader.fragmentShader.replace("#include <color_fragment>", "#include <color_fragment>\ndiffuseColor.a *= vAlpha;");
   };
   const mesh = new THREE.InstancedMesh(geo, mat, maxParticles);
+  mesh.userData.pressmakeRole = "vfx";
   mesh.count = 0;
   mesh.frustumCulled = false;
   scene.add(mesh);

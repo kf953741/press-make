@@ -409,6 +409,9 @@ export function createCinemaPostPipeline(
   const baseBloomRadius = opts?.bloomRadius ?? presetDefaults.bloomRadius;
   const baseBloomThreshold = opts?.bloomThreshold ?? presetDefaults.bloomThreshold;
   const exposure = opts?.exposure ?? presetDefaults.exposure;
+  const previousToneMapping = renderer.toneMapping;
+  const previousExposure = renderer.toneMappingExposure;
+  const previousOutputColorSpace = renderer.outputColorSpace;
 
   // Enforce unified ACESFilmicToneMapping + sRGB output across both composer & direct fallback
   try {
@@ -463,6 +466,7 @@ export function createCinemaPostPipeline(
   let contextLost = false;
 
   let composer: EffectComposer | null = null;
+  const composerTargets = new WeakSet<THREE.WebGLRenderTarget>();
   let renderPass: RenderPass | null = null;
   let bloomPass: UnrealBloomPass | null = null;
   let gradePass: ShaderPass | null = null;
@@ -562,10 +566,10 @@ export function createCinemaPostPipeline(
     }
   };
 
-  const disposeComposerInternal = (autoClear = renderer.autoClear): boolean => {
+  const disposeComposerInternal = (autoClear = renderer.autoClear, restoreScreen = true): boolean => {
     let screenRestored = true;
     try {
-      restoreScreenTarget(autoClear);
+      if (restoreScreen) restoreScreenTarget(autoClear);
     } catch {
       // A lost context can no longer bind a render target.
       screenRestored = false;
@@ -649,6 +653,7 @@ export function createCinemaPostPipeline(
 
       try {
         composer = new EffectComposer(renderer, rt);
+        composerTargets.add(composer.renderTarget1).add(composer.renderTarget2);
       } catch (error) {
         rt.dispose();
         throw error;
@@ -849,7 +854,11 @@ export function createCinemaPostPipeline(
       disposed = true;
       canvas?.removeEventListener?.("webglcontextlost", onContextLost);
       canvas?.removeEventListener?.("webglcontextrestored", onContextRestored);
-      disposeComposerInternal();
+      const activeTarget = renderer.getRenderTarget?.();
+      disposeComposerInternal(renderer.autoClear, Boolean(activeTarget && composerTargets.has(activeTarget)));
+      renderer.toneMapping = previousToneMapping;
+      renderer.toneMappingExposure = previousExposure;
+      renderer.outputColorSpace = previousOutputColorSpace;
       currentBloomStrength = 0;
     },
   };

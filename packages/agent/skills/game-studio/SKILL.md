@@ -1,6 +1,6 @@
 ---
 name: game-studio
-description: Produce and review an original playable scene from the creator's brief across Phaser, Three.js and Godot.
+description: Produce and review an original playable scene from the creator's brief in the project's engine.
 ---
 
 # Making a game from a brief

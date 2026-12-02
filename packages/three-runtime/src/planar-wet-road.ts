@@ -37,6 +37,8 @@ export interface PlanarWetRoadOptions {
   readonly tier?: RenderCapabilityTier;
   /** Enable planar mirror Reflector on flat/coplanar road sections (desktop/balanced tiers only). */
   readonly coplanarReflection?: boolean;
+  /** Project reflections over a lit road that already supplies the wet IBL fallback. */
+  readonly reflectionOnly?: boolean;
   /** Three.js layer indices rendered by the planar reflection camera (default: [0]). */
   readonly reflectionLayers?: readonly number[];
   readonly maps?: PlanarWetRoadMaps;
@@ -315,6 +317,14 @@ const WET_ASPHALT_FRAGMENT_SHADER = /* glsl */ `
     float fresnel = f0 + (1.0 - f0) * pow(max(1.0 - NdotV, 0.0001), mix(4.8, 3.2, puddle));
     float reflStrength = clamp(fresnel * mix(0.32, 1.06, puddle), 0.03, 0.95);
 
+    #ifdef PRESSMAKE_REFLECTION_ONLY
+      float reflectionFade = exp(-square(viewDist * uFogDensity));
+      gl_FragColor = vec4(refl + rippleGlint, min(reflStrength, 0.65) * reflectionFade);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+      return;
+    #endif
+
     // Analytical dynamic local light pools
     vec2 relCar = vWorldPos.xz - uCarPos.xz;
     float localFwd = dot(relCar, uCarForward.xz);
@@ -493,7 +503,7 @@ function copyVec3Like(target: THREE.Vector3, source: WetRoadVec3Like): void {
   }
 }
 
-function placeGeometryOnReflectorPlane(geometry: THREE.BufferGeometry) {
+function findReflectorPlane(geometry: THREE.BufferGeometry) {
   const positions = geometry.getAttribute("position");
   if (!positions || positions.itemSize < 3 || positions.count < 3) return null;
   const bounds = new THREE.Box3();
@@ -531,8 +541,11 @@ function placeGeometryOnReflectorPlane(geometry: THREE.BufferGeometry) {
     if (Math.abs(vertex.fromBufferAttribute(positions, i).sub(origin).dot(normal)) > tolerance) return null;
   }
   const rotation = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
-  const toPlane = new THREE.Matrix4().compose(origin, rotation, new THREE.Vector3(1, 1, 1)).invert();
-  return { geometry: geometry.clone().applyMatrix4(toPlane), origin, rotation };
+  return { origin, rotation };
+}
+
+export function isCoplanarWetRoadGeometry(geometry: THREE.BufferGeometry): boolean {
+  return findReflectorPlane(geometry) !== null;
 }
 
 /**
@@ -547,7 +560,7 @@ export function createPlanarWetRoad(opts?: PlanarWetRoadOptions): PlanarWetRoadH
   const length = Math.max(4, opts?.length ?? 720);
   const roadGeometry = customGeometry ?? new THREE.PlaneGeometry(width, length, 1, 1);
   const ownsGeometry = customGeometry === null;
-  let plane: ReturnType<typeof placeGeometryOnReflectorPlane> | undefined;
+  let plane: { origin: THREE.Vector3; rotation: THREE.Quaternion; geometry: THREE.BufferGeometry } | null | undefined;
   const hdr = opts?.renderer ? probeHalfFloatTargets(opts.renderer, 4) : undefined;
   const targetType = hdr?.supported ? THREE.HalfFloatType : THREE.UnsignedByteType;
 
@@ -645,14 +658,16 @@ export function createPlanarWetRoad(opts?: PlanarWetRoadOptions): PlanarWetRoadH
     if (disposed) return;
     const spec = TIER_REFLECTION_SPECS[tier];
     if (customGeometry && coplanarEnabled && spec.enabled && plane === undefined) {
-      plane = placeGeometryOnReflectorPlane(customGeometry);
+      const pose = findReflectorPlane(customGeometry);
+      const toPlane = pose && new THREE.Matrix4().compose(pose.origin, pose.rotation, new THREE.Vector3(1, 1, 1)).invert();
+      plane = pose && toPlane ? { ...pose, geometry: customGeometry.clone().applyMatrix4(toPlane) } : null;
     }
     const shouldUsePlanar = coplanarEnabled && spec.enabled && (!customGeometry || !!plane);
     const multisample = hdr?.samples.find(count => count <= spec.multisample) ?? 0;
 
     if (!shouldUsePlanar) {
       disposeReflector();
-      fallbackMesh.visible = true;
+      fallbackMesh.visible = !opts?.reflectionOnly;
       sharedUniforms.uUsePlanarReflection!.value = 0.0;
       return;
     }
@@ -701,7 +716,16 @@ export function createPlanarWetRoad(opts?: PlanarWetRoadOptions): PlanarWetRoadH
     }
 
     // Re-bind shared live uniform references (Reflector clones uniforms in constructor)
-    const refUniforms = (nextReflector.material as THREE.ShaderMaterial).uniforms;
+    const reflectionMaterial = nextReflector.material as THREE.ShaderMaterial;
+    if (opts?.reflectionOnly) {
+      reflectionMaterial.defines.PRESSMAKE_REFLECTION_ONLY = 1;
+      reflectionMaterial.transparent = true;
+      reflectionMaterial.depthWrite = false;
+      reflectionMaterial.polygonOffset = true;
+      reflectionMaterial.polygonOffsetFactor = -1;
+      reflectionMaterial.polygonOffsetUnits = -1;
+    }
+    const refUniforms = reflectionMaterial.uniforms;
     for (const key of Object.keys(sharedUniforms)) {
       if (key === "tDiffuse" || key === "textureMatrix" || key === "color") continue;
       refUniforms[key] = sharedUniforms[key]!;

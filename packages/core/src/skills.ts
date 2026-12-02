@@ -20,6 +20,13 @@ import { randomUUID } from "node:crypto";
 import {
   MAX_SKILL_FILE_BYTES,
   SKILL_SLUG_PATTERN,
+  findThreeRuntimeArchetype,
+  formatLookSpecPromptBlock,
+  getLookSpecForPreset,
+  parseSkillMentions,
+  resolveArchetypeSkills,
+  resolveLookSpecForPrompt,
+  type ProjectMeta,
   type CodingSkill,
   type ProjectSkillScope,
   type ProjectSkillSummary,
@@ -414,4 +421,47 @@ export function formatInvokedSkillsPromptBlock(skills: readonly LoadedSkillEntry
     totalChars += header.length + body.length;
   }
   return sections.join("\n").trim();
+}
+
+export function resolveInvokedSkills(prompt: string, skills: readonly LoadedSkillEntry[], project: ProjectMeta) {
+  const bySlug = new Map(skills.map((skill) => [skill.slug, skill]));
+  const explicitSkills = parseSkillMentions(prompt, [...bySlug.keys()]);
+  const engineId = project.engineId;
+  const selection = resolveArchetypeSkills({ prompt, skeletonId: project.skeletonId, explicitSkills,
+    ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
+    ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
+    ...(engineId === "three-3d" || engineId === "godot-4" || engineId === "phaser-2d" ? { engineId: engineId as "three-3d" | "godot-4" | "phaser-2d" } : {}) });
+  const invoked = selection.skillSlugs.flatMap(slug => {
+    const skill = bySlug.get(slug);
+    return skill && (!skill.disableModelInvocation || explicitSkills.includes(slug)) ? [skill] : [];
+  });
+  const route = selection.route;
+  const archetypeBlock = findThreeRuntimeArchetype(route.archetypeId)
+    ? `<pressmake-gameplay-archetype id="${route.archetypeId}">\n${route.directorHint}\n</pressmake-gameplay-archetype>`
+    : "";
+  const is3dProject =
+    project.engineId === "three-3d" ||
+    (project.engineId === "godot-4" &&
+      (project.archetypeId === "custom-3d-runtime" ||
+        project.archetypeId === "godot-puzzle-3d" ||
+        project.skeletonId === "puzzle-room-3d" ||
+        project.skeletonId === "forward-plus-3d" ||
+        project.lookPreset === "godot-forward-plus" ||
+        route.archetypeId.endsWith("3d") ||
+        route.archetypeId === "custom-3d-runtime"));
+  const lookSpec = is3dProject
+    ? project.engineId === "godot-4"
+      ? getLookSpecForPreset("godot-forward-plus", { prompt })
+      : project.lookPreset
+        ? getLookSpecForPreset(project.lookPreset, { prompt })
+        : resolveLookSpecForPrompt(prompt, project.engineId)
+    : undefined;
+  const lookSpecBlock = lookSpec ? formatLookSpecPromptBlock(lookSpec) : "";
+  const fingerprints = invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]);
+  if (archetypeBlock) fingerprints.push([archetypeBlock]);
+  if (lookSpecBlock) fingerprints.push([lookSpecBlock]);
+  return {
+    block: [archetypeBlock, lookSpecBlock, formatInvokedSkillsPromptBlock(invoked)].filter(Boolean).join("\n\n"),
+    fingerprint: sha256Hex(JSON.stringify(fingerprints)),
+  };
 }

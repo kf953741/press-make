@@ -8,3 +8,4 @@ export * from "./agent.js";
 export * from "./media.js";
 export * from "./catalog.js";
 export * from "./look-spec.js";
+export * from "./scene-audit.js";

@@ -39,9 +39,9 @@ function readGameSnapshot(): GameSnapshot {
 }
 
 it.each([
-  ["A 3D hydrofoil game racing through sea arches", "ocean-skiff-3d"],
-  ["A midnight street racer with drift and nitro", "street-racer-3d"],
-] as const)("persists the routed studio archetype for %s", async (prompt, archetypeId) => {
+  ["A 3D hydrofoil game racing through sea arches", "ocean-skiff-3d", "daylight", "open-water"],
+  ["A midnight street racer with drift and nitro", "street-racer-3d", "nocturnal", "land"],
+] as const)("persists the routed studio archetype and scene policy for %s", async (prompt, archetypeId, lighting, setting) => {
   const projectDir = path.join(await makeTempDir("pm-vehicle-route-"), "project");
   const playtest = new PlaywrightPlaytestRunner();
   await initStudioProject({ targetDir: projectDir, name: "Vehicle", initialPrompt: prompt, playtestSuiteVersion: playtest.suiteVersion });
@@ -50,6 +50,7 @@ it.each([
     expect(opened.project).toMatchObject({ engineId: "three-3d", skeletonId: "blank", archetypeId });
     expect(opened.ledger.getProjectPolicy(opened.project.projectId)?.profile).toMatchObject({
       archetypeId, gameplayMode: "generic-interactive", defaultSceneId: "main",
+      sceneAuditPolicy: { lighting, setting },
     });
     const design = JSON.parse(await readFile(path.join(projectDir, "design-constraints.json"), "utf8"));
     expect(design.creatorRequest).toBe(prompt);

@@ -13,8 +13,18 @@ function readVec3(src: VfxVec3Like, out: THREE.Vector3): THREE.Vector3 {
 // 1. Two-Pass Merged-Silhouette Instanced Cel Drift Smoke (Route B)
 // ============================================================================
 
+export type MergedCelSmokeStyle = "compact" | "bold-drift-plume";
+
 export interface MergedCelSmokeOptions {
   readonly maxPuffs?: number;
+  /** Plume silhouette profile: "compact" (default) or Route B hero-scaled "bold-drift-plume". */
+  readonly style?: MergedCelSmokeStyle;
+  /** Keep billowing puffs low & curling along the road surface (defaults true for "bold-drift-plume"). */
+  readonly groundHug?: boolean;
+  /** Viewport width/height aspect ratio used for automatic portrait-safe scale clamping. */
+  readonly viewportAspect?: number;
+  /** Optional explicit world-space per-puff scale ceiling. */
+  readonly maxPuffScale?: number;
   readonly outlineWidth?: number;
   readonly outlineRenderOrder?: number;
   readonly fillRenderOrder?: number;
@@ -36,6 +46,7 @@ export interface MergedCelSmokeHandle {
   reset(seed?: number): void;
   activeCount(): number;
   setSunDirection(dir: VfxVec3Like): void;
+  setViewportAspect(aspect: number): void;
   dispose(): void;
 }
 
@@ -44,6 +55,7 @@ interface CelSmokeSlot {
   age: number;
   life: number;
   baseScale: number;
+  groundY: number;
   px: number;
   py: number;
   pz: number;
@@ -69,7 +81,16 @@ export function createMergedCelSmoke(
   bus?: ContactBus | null,
   opts?: MergedCelSmokeOptions,
 ): MergedCelSmokeHandle {
-  const maxPuffs = Math.max(8, Math.floor(opts?.maxPuffs ?? 96));
+  const style: MergedCelSmokeStyle = opts?.style ?? "compact";
+  const isBoldPlume = style === "bold-drift-plume";
+  const groundHug = opts?.groundHug ?? isBoldPlume;
+  let viewportAspect =
+    typeof opts?.viewportAspect === "number" && Number.isFinite(opts.viewportAspect) && opts.viewportAspect > 0.1
+      ? opts.viewportAspect
+      : typeof window !== "undefined" && window.innerHeight > 0
+        ? window.innerWidth / window.innerHeight
+        : 16 / 9;
+  const maxPuffs = Math.max(8, Math.floor(opts?.maxPuffs ?? (isBoldPlume ? 120 : 96)));
   const outlineRenderOrder = opts?.outlineRenderOrder ?? 10;
   const fillRenderOrder = opts?.fillRenderOrder ?? 11;
   const initialSeed = opts?.seed ?? 9001;
@@ -77,9 +98,9 @@ export function createMergedCelSmoke(
 
   const sunDir = readVec3(opts?.sunDirection ?? [0.54, 0.2, -0.818], new THREE.Vector3()).normalize();
 
-  // Compact sculpted stylized cloud lobe (radius ~0.45, subtle multi-harmonic puff contour)
-  // so merged puffs form crisp anime drift clouds rather than oversized intersecting billiard balls.
-  const puffGeo = new THREE.IcosahedronGeometry(0.45, 2);
+  // Soft sculpted stylized cloud puff (radius ~0.48, smooth organic contour)
+  // so merged puffs form billowing anime drift clouds rather than angular white pebbles.
+  const puffGeo = new THREE.IcosahedronGeometry(0.48, 2);
   const posAttr = puffGeo.getAttribute("position");
   for (let i = 0; i < posAttr.count; i++) {
     const x = posAttr.getX(i);
@@ -89,8 +110,8 @@ export function createMergedCelSmoke(
     const nx = x / len;
     const ny = y / len;
     const nz = z / len;
-    const lobe = 1.0 + 0.14 * Math.sin(nx * 3.1 + ny * 2.4) * Math.cos(nz * 2.9 - ny * 1.7);
-    posAttr.setXYZ(i, x * lobe, y * lobe * 0.86, z * lobe);
+    const lobe = 1.0 + 0.08 * Math.sin(nx * 2.6 + ny * 2.1) * Math.cos(nz * 2.4 - ny * 1.5);
+    posAttr.setXYZ(i, x * lobe, y * lobe * 0.88, z * lobe);
   }
   puffGeo.computeVertexNormals();
 
@@ -100,7 +121,7 @@ export function createMergedCelSmoke(
     depthTest: true,
     depthWrite: false,
     uniforms: {
-      uOutlineWidth: { value: opts?.outlineWidth ?? 0.06 },
+      uOutlineWidth: { value: opts?.outlineWidth ?? (isBoldPlume ? 0.088 : 0.06) },
       uInkColor: { value: new THREE.Color(opts?.inkColor ?? "#16132c") },
     },
     vertexShader: /* glsl */ `
@@ -129,10 +150,10 @@ export function createMergedCelSmoke(
     depthWrite: true,
     uniforms: {
       uSunDirWorld: { value: sunDir },
-      uShadowColor: { value: new THREE.Color(opts?.shadowColor ?? "#7d6eb0") },
-      uMidColor: { value: new THREE.Color(opts?.midColor ?? "#ebb896") },
-      uLitColor: { value: new THREE.Color(opts?.litColor ?? "#faedd6") },
-      uRimColor: { value: new THREE.Color(opts?.rimColor ?? "#c28f4d") },
+      uShadowColor: { value: new THREE.Color(opts?.shadowColor ?? (isBoldPlume ? "#796ab0" : "#7d6eb0")) },
+      uMidColor: { value: new THREE.Color(opts?.midColor ?? (isBoldPlume ? "#efb792" : "#ebb896")) },
+      uLitColor: { value: new THREE.Color(opts?.litColor ?? (isBoldPlume ? "#fbf0da" : "#faedd6")) },
+      uRimColor: { value: new THREE.Color(opts?.rimColor ?? (isBoldPlume ? "#d49a52" : "#c28f4d")) },
     },
     vertexShader: /* glsl */ `
       varying vec3 vNormalW;
@@ -191,6 +212,7 @@ export function createMergedCelSmoke(
   const group = new THREE.Group();
   group.name = "PressMakeMergedCelSmoke";
   group.add(outlineMesh, fillMesh);
+  group.traverse(node => { node.userData.pressmakeRole = "vfx"; });
   scene.add(group);
 
   const slots: CelSmokeSlot[] = Array.from({ length: maxPuffs }, () => ({
@@ -198,6 +220,7 @@ export function createMergedCelSmoke(
     age: 0,
     life: 1,
     baseScale: 0.5,
+    groundY: 0,
     px: 0,
     py: 0,
     pz: 0,
@@ -221,16 +244,30 @@ export function createMergedCelSmoke(
 
   const syncInstances = (): void => {
     let activeIdx = 0;
+    const isPortrait = viewportAspect < 1;
+    const portraitClamp = isPortrait ? 0.58 + 0.42 * Math.max(0.42, viewportAspect) : 1.0;
+    const maxScaleCap = opts?.maxPuffScale ?? (isPortrait ? 1.15 : 1.95);
+    const styleMult = isBoldPlume ? 1.65 : 1.0;
+
     for (let i = 0; i < maxPuffs; i++) {
       const s = slots[i]!;
       if (!s.active) continue;
       const t = Math.max(0, Math.min(1, s.age / Math.max(s.life, 0.001)));
       const grow = Math.sin(Math.pow(t, 0.65) * Math.PI);
-      const sc = Math.max(0.04, s.baseScale * (0.24 + grow * 0.92));
+      const rawSc = isBoldPlume || groundHug
+        ? s.baseScale * styleMult * (0.28 + grow * 0.96) * portraitClamp
+        : s.baseScale * (0.24 + grow * 0.92);
+      const sc = isBoldPlume || groundHug || opts?.maxPuffScale !== undefined
+        ? Math.max(0.05, Math.min(maxScaleCap, rawSc))
+        : Math.max(0.04, rawSc);
 
       dummy.position.set(s.px, s.py, s.pz);
       dummy.rotation.set(s.rx, s.ry, s.rz);
-      dummy.scale.setScalar(sc);
+      if (groundHug) {
+        dummy.scale.set(sc * 1.18, sc * 0.78, sc * 1.18);
+      } else {
+        dummy.scale.setScalar(sc);
+      }
       dummy.updateMatrix();
       outlineMesh.setMatrixAt(activeIdx, dummy.matrix);
       fillMesh.setMatrixAt(activeIdx, dummy.matrix);
@@ -243,7 +280,7 @@ export function createMergedCelSmoke(
     fillMesh.instanceMatrix.needsUpdate = true;
   };
 
-  const emit = (pos: VfxVec3Like, vel: VfxVec3Like, scale = 0.58, life = 1.15): void => {
+  const emit = (pos: VfxVec3Like, vel: VfxVec3Like, scale = isBoldPlume ? 0.82 : 0.58, life = isBoldPlume ? 1.28 : 1.15): void => {
     if (disposed) return;
     readVec3(pos, tmpPos);
     readVec3(vel, tmpVel);
@@ -254,6 +291,7 @@ export function createMergedCelSmoke(
     s.age = 0;
     s.life = Math.max(0.08, Number.isFinite(life) ? life : 1.15);
     s.baseScale = Math.max(0.05, Number.isFinite(scale) ? scale : 0.58);
+    s.groundY = tmpPos.y;
     s.px = tmpPos.x;
     s.py = tmpPos.y;
     s.pz = tmpPos.z;
@@ -272,21 +310,21 @@ export function createMergedCelSmoke(
   const onContactEvent = (ev: ContactEvent): void => {
     if (disposed) return;
     if (ev.kind === "ground_carve" && ev.intensity > 0.12) {
-      const count = ev.intensity > 0.65 ? 2 : 1;
+      const count = isBoldPlume ? (ev.intensity > 0.55 ? 3 : 2) : (ev.intensity > 0.65 ? 2 : 1);
       for (let i = 0; i < count; i++) {
         emit(
           [
-            ev.position[0] + (rng() - 0.5) * 0.35,
-            ev.position[1] + 0.12,
-            ev.position[2] + (rng() - 0.5) * 0.35,
+            ev.position[0] + (rng() - 0.5) * (isBoldPlume ? 0.55 : 0.35),
+            ev.position[1] + (groundHug ? 0.14 : 0.12),
+            ev.position[2] + (rng() - 0.5) * (isBoldPlume ? 0.55 : 0.35),
           ],
           [
-            ev.velocity[0] * -0.18 + (rng() - 0.5) * 2.2,
-            1.1 + rng() * 1.1,
-            ev.velocity[2] * -0.18 + (rng() - 0.5) * 2.2,
+            ev.velocity[0] * (isBoldPlume ? -0.22 : -0.18) + (rng() - 0.5) * (isBoldPlume ? 2.8 : 2.2),
+            groundHug ? 0.38 + rng() * 0.45 : 1.1 + rng() * 1.1,
+            ev.velocity[2] * (isBoldPlume ? -0.22 : -0.18) + (rng() - 0.5) * (isBoldPlume ? 2.8 : 2.2),
           ],
-          0.42 + ev.intensity * 0.45 + rng() * 0.18,
-          0.85 + rng() * 0.45,
+          isBoldPlume ? 0.64 + ev.intensity * 0.48 + rng() * 0.22 : 0.42 + ev.intensity * 0.45 + rng() * 0.18,
+          isBoldPlume ? 1.05 + rng() * 0.45 : 0.85 + rng() * 0.45,
         );
       }
     } else if (ev.kind === "land" && ev.intensity > 0.2) {
@@ -294,8 +332,8 @@ export function createMergedCelSmoke(
         const angle = (i / 4) * Math.PI * 2 + rng() * 0.6;
         emit(
           [ev.position[0] + Math.cos(angle) * 0.4, ev.position[1] + 0.14, ev.position[2] + Math.sin(angle) * 0.4],
-          [Math.cos(angle) * 2.4, 0.95 + rng() * 0.8, Math.sin(angle) * 2.4],
-          0.48 + ev.intensity * 0.35,
+          [Math.cos(angle) * 2.4, groundHug ? 0.55 + rng() * 0.45 : 0.95 + rng() * 0.8, Math.sin(angle) * 2.4],
+          (isBoldPlume ? 0.62 : 0.48) + ev.intensity * 0.35,
           0.75 + rng() * 0.35,
         );
       }
@@ -327,7 +365,16 @@ export function createMergedCelSmoke(
         s.py += s.vy * step;
         s.pz += s.vz * step;
         s.vx *= damp;
-        s.vy = s.vy * damp + step * 0.65;
+        if (groundHug) {
+          s.vy = s.vy * damp + step * 0.16;
+          const ceilingY = s.groundY + (isBoldPlume ? 1.35 : 1.05);
+          if (s.py > ceilingY) {
+            s.py = ceilingY;
+            s.vy = Math.min(s.vy, 0.04);
+          }
+        } else {
+          s.vy = s.vy * damp + step * 0.65;
+        }
         s.vz *= damp;
         s.rx += s.vrx * step;
         s.ry += s.vry * step;
@@ -355,6 +402,11 @@ export function createMergedCelSmoke(
       if (disposed) return;
       readVec3(dir, sunDir);
       if (sunDir.lengthSq() > 1e-8) sunDir.normalize();
+    },
+    setViewportAspect(aspect: number): void {
+      if (disposed || !Number.isFinite(aspect) || aspect <= 0.1) return;
+      viewportAspect = aspect;
+      syncInstances();
     },
     dispose(): void {
       if (disposed) return;
@@ -998,6 +1050,8 @@ export function createUnboundGraffitiVfx(
   sparkLines.frustumCulled = false;
   sparkLines.renderOrder = 13;
   worldGroup.add(sparkLines);
+  group.traverse(node => { node.userData.pressmakeRole = "vfx"; });
+  if (worldGroup !== group) worldGroup.traverse(node => { node.userData.pressmakeRole = "vfx"; });
 
   const sparks: CurvedSparkSlot[] = Array.from({ length: maxSparks }, () => ({
     active: false,

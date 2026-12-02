@@ -111,6 +111,11 @@ function validateActorContract(value: unknown): ActorContract {
       !record(value.sockets)) {
     throw new Error("Invalid actor contract");
   }
+  if (value.wheelNodeIndices !== undefined && (!Array.isArray(value.wheelNodeIndices) ||
+      !value.wheelNodeIndices.every(index => Number.isSafeInteger(index) && index >= 0) ||
+      new Set(value.wheelNodeIndices).size !== value.wheelNodeIndices.length)) {
+    throw new Error("Invalid actor contract wheel node identities");
+  }
   for (const name of ["footLeft", "footRight", "backpack", "handRight", "head"]) {
     const socket = value.sockets[name];
     if (!Array.isArray(socket) || socket.length !== 3 || ![socket[0], socket[1], socket[2]].every(finite)) {
@@ -184,6 +189,12 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
       modelRoot.name = "pressmake_actor_root";
       const inner = gltf.scene;
       inner.traverse((obj) => {
+        const nodeIndex = gltf.parser.associations?.get(obj)?.nodes;
+        if (nodeIndex !== undefined) {
+          obj.userData.pressmakeGlbNodeIndex = nodeIndex;
+          const nodeName: unknown = gltf.parser.json?.nodes?.[nodeIndex]?.name;
+          if (typeof nodeName === "string") obj.userData.pressmakeGlbNodeName = nodeName;
+        }
         const mesh = obj as THREE.Mesh;
         if (mesh.isMesh) {
           mesh.castShadow = opts.castShadow ?? true;

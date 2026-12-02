@@ -8,6 +8,8 @@ Usage (invoked by packages/core/src/actor-pipeline.ts):
 
 import json
 import math
+import os
+import re
 import struct
 import sys
 import tempfile
@@ -34,6 +36,7 @@ def parse_args():
 
     style_mode = None
     bake_smooth_normals = False
+    sidecar_out = None
     i = 6
     while i < len(args):
         flag = args[i]
@@ -52,6 +55,14 @@ def parse_args():
         elif flag == "--bake-smooth-normals":
             bake_smooth_normals = True
             i += 1
+        elif flag == "--sidecar-out":
+            if i + 1 >= len(args):
+                raise RuntimeError("Missing value for --sidecar-out")
+            sidecar_out = args[i + 1]
+            i += 2
+        elif flag.startswith("--sidecar-out="):
+            sidecar_out = flag.split("=", 1)[1]
+            i += 1
         else:
             raise RuntimeError(f"Unknown option for process_actor_glb.py: {flag}")
 
@@ -61,7 +72,7 @@ def parse_args():
     if style_mode == "stylized-cel":
         bake_smooth_normals = True
 
-    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals
+    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out
 
 
 def clear_scene():
@@ -204,6 +215,143 @@ def assign_segment_weights(mesh_obj, arm_obj):
         child.matrix_world = world
 
 
+WHEEL_EXCLUDE_TOKENS = ("steering", "wheel_well", "wheelwell", "wheel_arch", "wheelarch", "wheelhouse", "fender", "spoiler", "trim")
+WHEEL_TOKEN_RE = re.compile(r"^(?:wheel|wheels|tire|tires|tyre|tyres|rim|rims|whl)(?:fl|fr|rl|rr|lf|rf|lr|l|r|\d+)?$")
+
+
+def _is_wheel_node_name(name: str) -> bool:
+    n = (name or "").strip().lower()
+    if not n or any(bad in n for bad in WHEEL_EXCLUDE_TOKENS):
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", n) if tok]
+    return any(WHEEL_TOKEN_RE.match(tok) for tok in tokens)
+
+
+def detect_wheel_nodes(meshes, allow_geometric_fallback):
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    bounds = {}
+    mesh_set = set(meshes)
+
+    def extend(obj, lo, hi):
+        if obj not in bounds:
+            bounds[obj] = (lo.copy(), hi.copy())
+            return
+        current_lo, current_hi = bounds[obj]
+        for axis in range(3):
+            current_lo[axis] = min(current_lo[axis], lo[axis])
+            current_hi[axis] = max(current_hi[axis], hi[axis])
+
+    lo = Vector((float("inf"),) * 3)
+    hi = Vector((-float("inf"),) * 3)
+    for obj in meshes:
+        evaluated = obj.evaluated_get(graph)
+        mlo = Vector((float("inf"),) * 3)
+        mhi = Vector((-float("inf"),) * 3)
+        for vertex in evaluated.data.vertices:
+            point = evaluated.matrix_world @ vertex.co
+            for axis in range(3):
+                mlo[axis] = min(mlo[axis], point[axis])
+                mhi[axis] = max(mhi[axis], point[axis])
+        if not math.isfinite(mlo.x):
+            continue
+        for axis in range(3):
+            lo[axis] = min(lo[axis], mlo[axis])
+            hi[axis] = max(hi[axis], mhi[axis])
+        ancestor = obj
+        while ancestor is not None:
+            extend(ancestor, mlo, mhi)
+            ancestor = ancestor.parent
+
+    span = hi - lo
+    if not all(math.isfinite(size) and size > 1e-4 for size in span):
+        return []
+    center = (hi + lo) * 0.5
+    quadrants = {}
+
+    def visit(obj, parent_hint, geometric):
+        if obj not in bounds:
+            return
+        named = _is_wheel_node_name(obj.name)
+        hinted = named or parent_hint
+        if hinted or (geometric and obj in mesh_set):
+            mlo, mhi = bounds[obj]
+            size = mhi - mlo
+            delta = (mlo + mhi) * 0.5 - center
+            if (
+                size.x <= span.x * 0.52 and size.y <= span.y * 0.52
+                and span.z * 0.10 <= size.z <= span.z * 0.75
+                and mlo.z <= lo.z + span.z * 0.32 and delta.z < 0
+                and abs(delta.x) >= span.x * 0.12 and abs(delta.y) >= span.y * 0.12
+            ):
+                # Blender +Y forward becomes glTF -Z forward.
+                corner = (0 if delta.y > 0 else 2) + (0 if delta.x < 0 else 1)
+                priority = 2 if named else 1 if hinted else 0
+                previous = quadrants.get(corner)
+                if previous is None or (priority, size.z) > previous[:2]:
+                    quadrants[corner] = (priority, size.z, delta.y, obj.name)
+                if hinted:
+                    return
+        for child in obj.children:
+            visit(child, hinted, geometric)
+
+    roots = [node for node in bounds if node.parent not in bounds]
+    for root in roots:
+        visit(root, False, False)
+    if len(quadrants) < 4 and allow_geometric_fallback:
+        for root in roots:
+            visit(root, False, True)
+    if (
+        len(quadrants) != 4 or abs(quadrants[0][2] - quadrants[1][2]) > span.y * 0.22
+        or abs(quadrants[2][2] - quadrants[3][2]) > span.y * 0.22
+    ):
+        return []
+    return [quadrants[corner][3] for corner in range(4)]
+
+def analyze_actor_rig(meshes, armatures, role: str):
+    wheel_nodes = detect_wheel_nodes(meshes, role == "vehicle_prop")
+    mesh_count = len(meshes)
+    used_mats = {
+        slot.material
+        for obj in meshes
+        for slot in obj.material_slots
+        if slot.material is not None
+    }
+    material_count = len(used_mats)
+    has_bones = any(len(arm.data.bones) > 0 for arm in armatures if arm.data is not None)
+    has_skin = has_bones and any(
+        obj.find_armature() is not None
+        or any(mod.type == "ARMATURE" and mod.object is not None for mod in obj.modifiers)
+        for obj in meshes
+    )
+    if has_skin:
+        rig_status = "skinned-rig"
+    elif len(wheel_nodes) == 4:
+        rig_status = "articulated-wheels"
+    elif mesh_count <= 1 and role in ("vehicle_prop", "humanoid_actor"):
+        rig_status = "fused-single-mesh"
+    else:
+        rig_status = "static-prop"
+    return {
+        "wheelNodes": wheel_nodes,
+        "meshCount": mesh_count,
+        "materialCount": material_count,
+        "rigStatus": rig_status,
+    }
+
+
+def _material_has_image_textures(mat, bsdf) -> bool:
+    if mat.node_tree:
+        for n in mat.node_tree.nodes:
+            if n.type == "TEX_IMAGE" and getattr(n, "image", None) is not None:
+                return True
+    for inp_name in ("Base Color", "Normal", "Roughness", "Metallic", "Emission Color"):
+        inp = bsdf.inputs.get(inp_name)
+        if inp is not None and inp.is_linked:
+            return True
+    return False
+
+
 def _classify_material_role(mat_name: str, bsdf) -> str:
     n = mat_name.lower()
     if any(tok in n for tok in ("taillight", "headlight", "brake_light", "led", "emissive", "neon", "lamp", "glow", "beacon")):
@@ -215,7 +363,7 @@ def _classify_material_role(mat_name: str, bsdf) -> str:
         return "glass"
     if any(tok in n for tok in ("tire", "tyre", "rubber", "tread")):
         return "rubber"
-    if any(tok in n for tok in ("chrome", "exhaust", "rim", "wheel", "alloy", "caliper", "metal")):
+    if any(tok in n for tok in ("chrome", "exhaust", "wheel_rim", "alloy", "caliper", "metal")) or _is_wheel_node_name(n):
         return "metal"
     if any(tok in n for tok in ("paint", "body", "chassis", "livery", "fender", "hood")):
         return "paint"
@@ -229,6 +377,7 @@ def apply_material_styling(role: str, style_preset: str, style_mode: str):
         for node in mat.node_tree.nodes:
             if node.type != "BSDF_PRINCIPLED":
                 continue
+            has_pbr_textures = _material_has_image_textures(mat, node)
             mat_role = _classify_material_role(mat.name, node)
             rough_in = node.inputs.get("Roughness")
             metal_in = node.inputs.get("Metallic")
@@ -236,21 +385,26 @@ def apply_material_styling(role: str, style_preset: str, style_mode: str):
             coat_rough_in = node.inputs.get("Coat Roughness")
             em_str_in = node.inputs.get("Emission Strength")
 
+            # CRITICAL: NEVER destroy, unlink, or wash out existing PBR image textures
+            # (such as Voxa3D baked albedo/normal/roughness textures) under stylized-cel!
+            if style_mode == "stylized-cel" and has_pbr_textures and mat_role == "generic":
+                continue
+
             if role == "vehicle_prop":
                 # Preserve & enhance dedicated vehicle material roles across every style mode!
                 if mat_role == "glass":
                     if rough_in and not rough_in.is_linked:
                         rough_in.default_value = min(rough_in.default_value, 0.10)
-                    if coat_in:
+                    if coat_in and not coat_in.is_linked:
                         coat_in.default_value = max(coat_in.default_value, 0.9)
-                    if coat_rough_in:
+                    if coat_rough_in and not coat_rough_in.is_linked:
                         coat_rough_in.default_value = min(coat_rough_in.default_value, 0.04)
                 elif mat_role == "rubber":
                     if rough_in and not rough_in.is_linked:
                         rough_in.default_value = max(0.78, min(0.92, rough_in.default_value))
                     if metal_in and not metal_in.is_linked:
                         metal_in.default_value = 0.0
-                    if coat_in:
+                    if coat_in and not coat_in.is_linked:
                         coat_in.default_value = 0.0
                 elif mat_role == "emissive":
                     if rough_in and not rough_in.is_linked:
@@ -263,32 +417,32 @@ def apply_material_styling(role: str, style_preset: str, style_mode: str):
                             em_str_in.default_value = max(em_str_in.default_value, floor_em)
                 elif mat_role == "paint":
                     if style_mode == "unbound-neon":
-                        if coat_in:
+                        if coat_in and not coat_in.is_linked:
                             coat_in.default_value = 1.0
-                        if coat_rough_in:
+                        if coat_rough_in and not coat_rough_in.is_linked:
                             coat_rough_in.default_value = 0.04
                         if rough_in and not rough_in.is_linked:
                             rough_in.default_value = min(rough_in.default_value, 0.22)
                         if metal_in and not metal_in.is_linked:
                             metal_in.default_value = max(metal_in.default_value, 0.55)
                     elif style_mode == "stylized-cel":
-                        if coat_in:
+                        if coat_in and not coat_in.is_linked:
                             coat_in.default_value = max(coat_in.default_value, 0.65)
-                        if coat_rough_in:
+                        if coat_rough_in and not coat_rough_in.is_linked:
                             coat_rough_in.default_value = 0.08
                         if rough_in and not rough_in.is_linked:
                             rough_in.default_value = max(0.26, min(0.45, rough_in.default_value))
                     else:
-                        if coat_in:
+                        if coat_in and not coat_in.is_linked:
                             coat_in.default_value = max(coat_in.default_value, 0.85)
                 elif mat_role == "metal":
                     if style_mode == "unbound-neon" and rough_in and not rough_in.is_linked:
                         rough_in.default_value = min(rough_in.default_value, 0.26)
-                elif style_mode == "stylized-cel" and rough_in and not rough_in.is_linked:
+                elif style_mode == "stylized-cel" and not has_pbr_textures and rough_in and not rough_in.is_linked:
                     rough_in.default_value = max(0.42, rough_in.default_value)
             else:
                 if style_mode == "stylized-cel" or style_preset == "cel-stylized":
-                    if mat_role not in ("glass", "emissive") and rough_in and not rough_in.is_linked:
+                    if not has_pbr_textures and mat_role not in ("glass", "emissive") and rough_in and not rough_in.is_linked:
                         rough_in.default_value = max(0.55, rough_in.default_value)
                 elif style_mode == "unbound-neon":
                     if mat_role == "emissive" and em_str_in and not em_str_in.is_linked:
@@ -524,8 +678,66 @@ def import_actor_scene(path):
         bpy.ops.import_scene.gltf(filepath=str(isolated), disable_bone_shape=True)
 
 
+def embed_actor_rig_extras(glb_path: str, rig_meta: dict) -> None:
+    with open(glb_path, "rb") as stream:
+        raw = stream.read()
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        raise ValueError("Invalid GLB file")
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    if json_type != 0x4E4F534A:
+        raise ValueError("First GLB chunk is not JSON")
+    doc = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+    tail = raw[20 + json_len :]
+
+    exported_nodes = {node.get("name"): index for index, node in enumerate(doc.get("nodes", []))}
+    rig_meta["wheelNodeIndices"] = [exported_nodes[name] for name in rig_meta["wheelNodes"] if name in exported_nodes]
+    if rig_meta["rigStatus"] == "articulated-wheels" and len(set(rig_meta["wheelNodeIndices"])) != 4:
+        rig_meta["wheelNodes"] = []
+        rig_meta["wheelNodeIndices"] = []
+        rig_meta["rigStatus"] = "static-prop"
+    asset = doc.setdefault("asset", {"version": "2.0"})
+    extras = asset.setdefault("extras", {})
+    if isinstance(extras, dict):
+        extras["pressmake"] = {
+            "wheelNodes": list(rig_meta["wheelNodes"]),
+            "wheelNodeIndices": list(rig_meta["wheelNodeIndices"]),
+            "meshCount": int(rig_meta["meshCount"]),
+            "materialCount": int(rig_meta["materialCount"]),
+            "rigStatus": str(rig_meta["rigStatus"]),
+        }
+
+    json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    json_pad = (-len(json_bytes)) % 4
+    if json_pad:
+        json_bytes += b" " * json_pad
+
+    out_total = 12 + 8 + len(json_bytes) + len(tail)
+    with open(glb_path, "wb") as stream:
+        stream.write(struct.pack("<4sII", b"glTF", 2, out_total))
+        stream.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        stream.write(json_bytes)
+        stream.write(tail)
+
+
+def update_actor_sidecar(sidecar_path: str, rig_meta: dict) -> None:
+    existing = {}
+    if os.path.isfile(sidecar_path):
+        with open(sidecar_path, "r", encoding="utf-8") as stream:
+            loaded = json.load(stream)
+            if isinstance(loaded, dict):
+                existing = loaded
+    existing["wheelNodes"] = list(rig_meta["wheelNodes"])
+    existing["wheelNodeIndices"] = list(rig_meta["wheelNodeIndices"])
+    existing["meshCount"] = int(rig_meta["meshCount"])
+    existing["materialCount"] = int(rig_meta["materialCount"])
+    existing["rigStatus"] = str(rig_meta["rigStatus"])
+    with open(sidecar_path, "w", encoding="utf-8") as stream:
+        json.dump(existing, stream, indent=2)
+        stream.write("\n")
+
+
 def main():
-    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals = parse_args()
+    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out = parse_args()
     assert_embedded(input_path)
     clear_scene()
     import_actor_scene(input_path)
@@ -540,7 +752,9 @@ def main():
         arm_obj = build_canonical_humanoid_armature(target_height)
         for m in meshes:
             assign_segment_weights(m, arm_obj)
+        armatures = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
 
+    rig_meta = analyze_actor_rig(meshes, armatures, role)
     apply_material_styling(role, style_preset, style_mode)
 
     bpy.ops.export_scene.gltf(
@@ -553,6 +767,9 @@ def main():
 
     if bake_smooth_normals:
         bake_gltf_smooth_normals(output_path)
+    embed_actor_rig_extras(output_path, rig_meta)
+    if sidecar_out:
+        update_actor_sidecar(sidecar_out, rig_meta)
 
     assert_embedded(output_path)
     clear_scene()

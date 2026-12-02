@@ -2,6 +2,8 @@ import * as THREE from "three";
 import { ContactBus } from "./contact-bus.js";
 import type { TerrainSampler } from "./physics.js";
 
+export type FollowCameraFraming = "standard" | "low-three-quarter-drift";
+
 export interface FollowCameraOptions {
   distance?: number;
   height?: number;
@@ -10,7 +12,17 @@ export interface FollowCameraOptions {
   maxBoostFov?: number;
   terrainClearance?: number;
   reducedMotion?: boolean;
+  /** Camera framing profile: "standard" (default) or Route B style "low-three-quarter-drift". */
+  framing?: FollowCameraFraming;
+  /** Maximum lateral drift swing in meters for "low-three-quarter-drift" framing. */
+  driftLateralOffset?: number;
+  /** Boost FOV kick in degrees (+6..10° default 8°) for "low-three-quarter-drift" framing. */
+  boostFovKick?: number;
+  /** Extra chase pullback in meters applied automatically when camera.aspect < 1. */
+  portraitPullback?: number;
 }
+
+export type FollowCamera3COptions = FollowCameraOptions;
 
 export interface CameraTargetState {
   readonly x: number;
@@ -20,23 +32,34 @@ export interface CameraTargetState {
   readonly speed: number;
   readonly carveAngle: number;
   readonly boosting: boolean;
+  /** Optional signed drift slip (-1..1 or radians); falls back to carveAngle when omitted. */
+  readonly slip?: number;
+  /** Optional continuous boost intensity (0..1); combines with boosting boolean. */
+  readonly boost?: number;
 }
 
 export interface Camera3CTelemetry {
   readonly occluded: boolean;
   readonly fov: number;
   readonly clearanceMeters: number;
+  readonly framing?: FollowCameraFraming;
+  readonly rollRad?: number;
+  readonly portraitPullback?: number;
+  readonly lateralOffset?: number;
 }
 
 export interface FollowCamera3C {
   update(target: CameraTargetState, dt: number): Camera3CTelemetry;
   triggerImpulse(amount: number): void;
   setReducedMotion(reduced: boolean): void;
+  setFraming(framing: FollowCameraFraming): void;
   setTerrain(sampler: TerrainSampler): void;
   reset(target: CameraTargetState): void;
   getTelemetry(): Camera3CTelemetry;
   dispose(): void;
 }
+
+export type FollowCamera3CHandle = FollowCamera3C;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -52,24 +75,46 @@ export function createFollowCamera3C(
   bus: ContactBus,
   opts?: FollowCameraOptions,
 ): FollowCamera3C {
-  const distance = opts?.distance ?? 8.2;
-  const height = opts?.height ?? 3.6;
-  const lookAhead = opts?.lookAhead ?? 6.5;
-  const baseFov = opts?.baseFov ?? 60;
-  const maxBoostFov = opts?.maxBoostFov ?? 74;
-  const clearance = opts?.terrainClearance ?? 1.45;
+  let framing: FollowCameraFraming = opts?.framing ?? "standard";
   let reducedMotion = Boolean(opts?.reducedMotion);
+
+  const getProfile = () => {
+    const isLowDrift = framing === "low-three-quarter-drift";
+    const baseFov = opts?.baseFov ?? (isLowDrift ? 52 : 60);
+    const boostKick = clamp(opts?.boostFovKick ?? 8, 4, 12);
+    const maxBoostFov = opts?.maxBoostFov ?? (isLowDrift ? baseFov + boostKick + 4 : 74);
+    return {
+      isLowDrift,
+      distance: opts?.distance ?? (isLowDrift ? 6.1 : 8.2),
+      height: opts?.height ?? (isLowDrift ? 2.25 : 3.6),
+      lookAhead: opts?.lookAhead ?? (isLowDrift ? 9.5 : 6.5),
+      baseFov,
+      boostKick,
+      maxBoostFov,
+      clearance: opts?.terrainClearance ?? (isLowDrift ? 1.25 : 1.45),
+      driftLateralOffset: opts?.driftLateralOffset ?? 2.85,
+      portraitPullbackMax: opts?.portraitPullback ?? 2.6,
+    };
+  };
 
   const curPos = new THREE.Vector3();
   const curLook = new THREE.Vector3();
   const desiredPos = new THREE.Vector3();
   const desiredLook = new THREE.Vector3();
   let landingDip = 0;
+  let curRoll = 0;
+  let lastPortraitPullback = 0;
+  let lastLateralOffset = 0;
   let initialized = false;
+  const initProfile = getProfile();
   let lastTelemetry: Camera3CTelemetry = {
     occluded: false,
-    fov: baseFov,
-    clearanceMeters: clearance,
+    fov: initProfile.baseFov,
+    clearanceMeters: initProfile.clearance,
+    framing,
+    rollRad: 0,
+    portraitPullback: 0,
+    lateralOffset: 0,
   };
 
   const unsubscribe = bus.subscribe((ev) => {
@@ -78,47 +123,129 @@ export function createFollowCamera3C(
     }
   });
 
+  function resolveSlip(target: CameraTargetState): number {
+    const raw = typeof target.slip === "number" && Number.isFinite(target.slip)
+      ? target.slip
+      : target.carveAngle;
+    return clamp(Number.isFinite(raw) ? raw : 0, -1.25, 1.25);
+  }
+
+  function resolveBoost(target: CameraTargetState): number {
+    const continuous = typeof target.boost === "number" && Number.isFinite(target.boost)
+      ? clamp(target.boost, 0, 1)
+      : 0;
+    return Math.max(target.boosting ? 1 : 0, continuous);
+  }
+
   function computeDesired(target: CameraTargetState): void {
+    const p = getProfile();
     const fwdX = -Math.sin(target.heading);
     const fwdZ = -Math.cos(target.heading);
     const rightX = Math.cos(target.heading);
     const rightZ = -Math.sin(target.heading);
     const speedRatio = clamp(target.speed / 30, 0, 1.2);
-    const dynDist = distance + speedRatio * 1.4 + (target.boosting ? 0.9 : 0);
+    const boostAmt = resolveBoost(target);
+
+    if (p.isLowDrift) {
+      const slip = resolveSlip(target);
+      const slipAbs = Math.abs(slip);
+      const aspect = Number.isFinite(camera.aspect) && camera.aspect > 0.1 ? camera.aspect : 16 / 9;
+      const portraitFactor = aspect < 1 ? clamp((1 - aspect) / 0.55, 0, 1) : 0;
+      const portraitExtraDist = portraitFactor * p.portraitPullbackMax;
+      const portraitExtraHeight = portraitFactor * 0.55;
+      lastPortraitPullback = portraitExtraDist;
+
+      // Subtle 3/4 default offset swings into bold side-exposing drift angle as slip builds.
+      const baseBias = -0.58 * (1 - clamp(slipAbs * 2.5, 0, 1));
+      const rawLateral = (baseBias + slip * p.driftLateralOffset) * (1 - portraitFactor * 0.28);
+      const lateralOffset = reducedMotion ? clamp(rawLateral * 0.35, -0.9, 0.9) : rawLateral;
+      lastLateralOffset = lateralOffset;
+
+      const dynDist =
+        p.distance +
+        portraitExtraDist +
+        speedRatio * 0.85 +
+        slipAbs * 0.65 +
+        (reducedMotion ? 0 : boostAmt * 0.55);
+
+      desiredPos.set(
+        target.x - fwdX * dynDist + rightX * lateralOffset,
+        target.y + p.height + portraitExtraHeight - (reducedMotion ? 0 : landingDip * 0.45) + speedRatio * 0.22,
+        target.z - fwdZ * dynDist + rightZ * lateralOffset,
+      );
+
+      const floorY = terrain.heightAt(desiredPos.x, desiredPos.z) + p.clearance;
+      const occluded = desiredPos.y < floorY;
+      if (occluded) desiredPos.y = floorY;
+
+      const lookLat = slip * (reducedMotion ? 0.65 : 1.9);
+      desiredLook.set(
+        target.x + fwdX * p.lookAhead + rightX * lookLat,
+        target.y + 0.95,
+        target.z + fwdZ * p.lookAhead + rightZ * lookLat,
+      );
+
+      lastTelemetry = {
+        occluded,
+        fov: camera.fov,
+        clearanceMeters: Number((desiredPos.y - (floorY - p.clearance)).toFixed(3)),
+        framing,
+        rollRad: Number(curRoll.toFixed(4)),
+        portraitPullback: Number(portraitExtraDist.toFixed(3)),
+        lateralOffset: Number(lateralOffset.toFixed(3)),
+      };
+      return;
+    }
+
+    const dynDist = p.distance + speedRatio * 1.4 + (boostAmt > 0.05 ? 0.9 * boostAmt : 0);
+    const lateralOffset = target.carveAngle * 1.35;
+    lastPortraitPullback = 0;
+    lastLateralOffset = lateralOffset;
 
     desiredPos.set(
-      target.x - fwdX * dynDist + rightX * target.carveAngle * 1.35,
-      target.y + height - landingDip * 0.55 + speedRatio * 0.45,
-      target.z - fwdZ * dynDist + rightZ * target.carveAngle * 1.35,
+      target.x - fwdX * dynDist + rightX * lateralOffset,
+      target.y + p.height - landingDip * 0.55 + speedRatio * 0.45,
+      target.z - fwdZ * dynDist + rightZ * lateralOffset,
     );
 
-    const floorY = terrain.heightAt(desiredPos.x, desiredPos.z) + clearance;
+    const floorY = terrain.heightAt(desiredPos.x, desiredPos.z) + p.clearance;
     const occluded = desiredPos.y < floorY;
     if (occluded) desiredPos.y = floorY;
 
     desiredLook.set(
-      target.x + fwdX * lookAhead + rightX * target.carveAngle * 2.1,
+      target.x + fwdX * p.lookAhead + rightX * target.carveAngle * 2.1,
       target.y + 1.45,
-      target.z + fwdZ * lookAhead + rightZ * target.carveAngle * 2.1,
+      target.z + fwdZ * p.lookAhead + rightZ * target.carveAngle * 2.1,
     );
 
     lastTelemetry = {
       occluded,
       fov: camera.fov,
-      clearanceMeters: Number((desiredPos.y - (floorY - clearance)).toFixed(3)),
+      clearanceMeters: Number((desiredPos.y - (floorY - p.clearance)).toFixed(3)),
+      framing,
+      rollRad: Number(curRoll.toFixed(4)),
+      portraitPullback: 0,
+      lateralOffset: Number(lateralOffset.toFixed(3)),
     };
   }
 
   function reset(target: CameraTargetState): void {
+    const p = getProfile();
     landingDip = 0;
+    curRoll = 0;
     computeDesired(target);
     curPos.copy(desiredPos);
     curLook.copy(desiredLook);
     camera.position.copy(curPos);
-    camera.fov = baseFov;
+    camera.fov = p.baseFov;
     camera.updateProjectionMatrix();
     camera.lookAt(curLook);
     initialized = true;
+    lastTelemetry = {
+      ...lastTelemetry,
+      fov: Number(camera.fov.toFixed(2)),
+      rollRad: 0,
+    };
   }
 
   function update(target: CameraTargetState, dt: number): Camera3CTelemetry {
@@ -127,15 +254,17 @@ export function createFollowCamera3C(
       return lastTelemetry;
     }
 
-    landingDip *= Math.exp(-8.5 * dt);
+    const p = getProfile();
+    const step = Math.max(0, Number.isFinite(dt) ? dt : 0);
+    landingDip *= Math.exp(-8.5 * step);
     computeDesired(target);
 
-    const posAlpha = 1 - Math.exp(-7.8 * dt);
-    const lookAlpha = 1 - Math.exp(-10.5 * dt);
+    const posAlpha = 1 - Math.exp(-(p.isLowDrift ? 8.8 : 7.8) * step);
+    const lookAlpha = 1 - Math.exp(-(p.isLowDrift ? 11.2 : 10.5) * step);
     curPos.lerp(desiredPos, posAlpha);
     curLook.lerp(desiredLook, lookAlpha);
 
-    const floorY = terrain.heightAt(curPos.x, curPos.z) + clearance;
+    const floorY = terrain.heightAt(curPos.x, curPos.z) + p.clearance;
     let occluded = false;
     if (curPos.y < floorY) {
       curPos.y = floorY;
@@ -143,22 +272,43 @@ export function createFollowCamera3C(
     }
 
     const speedRatio = clamp(target.speed / 30, 0, 1);
-    const targetFov = reducedMotion
-      ? baseFov
-      : baseFov + speedRatio * (maxBoostFov - baseFov) * (target.boosting ? 1 : 0.65);
-    camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-6.5 * dt));
+    const boostAmt = resolveBoost(target);
+    let targetFov = p.baseFov;
+    if (!reducedMotion) {
+      if (p.isLowDrift) {
+        targetFov = Math.min(
+          p.maxBoostFov,
+          p.baseFov + speedRatio * 2.6 + boostAmt * p.boostKick,
+        );
+      } else {
+        targetFov = p.baseFov + speedRatio * (p.maxBoostFov - p.baseFov) * (boostAmt > 0.05 ? 1 : 0.65);
+      }
+    }
+    camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-6.5 * step));
     camera.updateProjectionMatrix();
     camera.position.copy(curPos);
     camera.lookAt(curLook);
 
-    if (!reducedMotion) {
-      camera.rotateZ(-target.carveAngle * 0.045);
+    if (reducedMotion) {
+      curRoll = 0;
+    } else if (p.isLowDrift) {
+      const slip = resolveSlip(target);
+      const targetRoll = clamp(-slip * 0.055 - boostAmt * slip * 0.02, -0.09, 0.09);
+      curRoll += (targetRoll - curRoll) * (1 - Math.exp(-9.0 * step));
+      camera.rotateZ(curRoll);
+    } else {
+      curRoll = -target.carveAngle * 0.045;
+      camera.rotateZ(curRoll);
     }
 
     lastTelemetry = {
       occluded,
       fov: Number(camera.fov.toFixed(2)),
-      clearanceMeters: Number((curPos.y - (floorY - clearance)).toFixed(3)),
+      clearanceMeters: Number((curPos.y - (floorY - p.clearance)).toFixed(3)),
+      framing,
+      rollRad: Number(curRoll.toFixed(4)),
+      portraitPullback: Number(lastPortraitPullback.toFixed(3)),
+      lateralOffset: Number(lastLateralOffset.toFixed(3)),
     };
     return lastTelemetry;
   }
@@ -173,6 +323,13 @@ export function createFollowCamera3C(
     setTerrain(sampler) { terrain = sampler; },
     setReducedMotion(reduced: boolean) {
       reducedMotion = reduced;
+      if (reduced) {
+        landingDip = 0;
+        curRoll = 0;
+      }
+    },
+    setFraming(next: FollowCameraFraming) {
+      framing = next;
     },
     reset,
     getTelemetry: () => lastTelemetry,

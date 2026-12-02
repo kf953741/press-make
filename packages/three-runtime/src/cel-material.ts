@@ -435,7 +435,12 @@ void RE_Direct_Toon( const in IncidentLight directLight, const in vec3 geometryP
   reflectedLight.directDiffuse += irradiance * ( celDiffuse + skyFillContrib + specContrib + rimContrib ) * RECIPROCAL_PI;
 }
 void RE_IndirectDiffuse_Toon( const in vec3 irradiance, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in ToonMaterial material, inout ReflectedLight reflectedLight ) {
-  reflectedLight.indirectDiffuse += irradiance * material.diffuseColor * 0.14;
+  // Luminous colored cel shadow fill driven strictly by scene hemisphere/ambient irradiance.
+  // Remains strictly zero when a scene has no ambient/hemisphere fill, preserving point/spot attenuation.
+  vec3 indIrr = max( irradiance, vec3( 0.0 ) );
+  float indLum = dot( indIrr, vec3( 0.2126, 0.7152, 0.0722 ) );
+  vec3 shadowFill = material.diffuseColor * mix( uShadowTint, vec3( 0.48, 0.56, 0.84 ), 0.28 ) * clamp( indLum * 0.64, 0.0, 0.94 );
+  reflectedLight.indirectDiffuse += shadowFill + indIrr * material.diffuseColor * 0.24;
 }
 #define RE_Direct RE_Direct_Toon
 #define RE_IndirectDiffuse RE_IndirectDiffuse_Toon`,

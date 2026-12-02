@@ -1,7 +1,27 @@
 import * as THREE from "three";
+import type { CelLightingController, Vec3Like } from "./cel-material.js";
 import { ContactBus } from "./contact-bus.js";
 import { OCEAN_FOAM, type OceanWaveField } from "./ocean-physics.js";
 import { validateGeometryCount } from "./physics.js";
+
+export interface OceanShorelineFoamOptions {
+  /** World X coordinate of the coastal shoreline edge (for coasts along Z). */
+  readonly shorelineX?: number;
+  /** World Z coordinate of the coastal shoreline edge (for coasts along X). */
+  readonly shorelineZ?: number;
+  /** +1 means open ocean lies in the positive coordinate direction from shore, -1 negative (default +1). */
+  readonly oceanSide?: -1 | 1;
+  /** Width of animated surf foam bands extending from shore in meters (default 36). */
+  readonly width?: number;
+  /** Shoreline foam ribbon intensity in [0, 1.5] (default 0.95). */
+  readonly intensity?: number;
+  /** Organic cove wobble amplitude along shoreline in meters (default 5.5). */
+  readonly waveAmplitude?: number;
+  /** Organic cove wobble spatial frequency (default 0.043). */
+  readonly waveFrequency?: number;
+  /** Foam contour color override (defaults to crestFoamColor). */
+  readonly color?: THREE.ColorRepresentation;
+}
 
 export interface OceanSurfaceOptions {
   readonly size?: number;
@@ -10,8 +30,14 @@ export interface OceanSurfaceOptions {
   readonly jadeColor?: number;
   readonly crestFoamColor?: number;
   readonly skyReflectColor?: number;
-  readonly sunDirection?: readonly [number, number, number];
+  readonly sunDirection?: Vec3Like;
   readonly sunColor?: number;
+  /** Route B sparkling sun specular glitter path intensity (default 0.35, or 0.85 when `lighting` is provided). */
+  readonly sparkleIntensity?: number;
+  /** Optional Route B crisp animated white contour shoreline/cliff foam bands. */
+  readonly shorelineFoam?: boolean | OceanShorelineFoamOptions;
+  /** Optional scene CelLightingController to synchronize sun direction & warm/cool horizon haze. */
+  readonly lighting?: CelLightingController;
 }
 
 export interface OceanSurfaceHandle {
@@ -61,7 +87,37 @@ export function createOceanSurface(
   const geo = new THREE.PlaneGeometry(size, size, segments, segments);
   geo.rotateX(-Math.PI / 2);
 
-  const sunDir = new THREE.Vector3(...(opts?.sunDirection ?? [0.42, 0.44, -0.78])).normalize();
+  const lighting = opts?.lighting;
+  const explicitSunDir = opts?.sunDirection !== undefined;
+  const sunDir = new THREE.Vector3();
+  if (opts?.sunDirection instanceof THREE.Vector3) {
+    sunDir.copy(opts.sunDirection);
+  } else if (opts?.sunDirection) {
+    sunDir.set(opts.sunDirection[0], opts.sunDirection[1], opts.sunDirection[2]);
+  } else if (lighting) {
+    sunDir.copy(lighting.uniforms.uSunDirWorld.value);
+  } else {
+    sunDir.set(0.42, 0.44, -0.78);
+  }
+  if (sunDir.lengthSq() <= 1e-10) sunDir.set(0.42, 0.44, -0.78);
+  sunDir.normalize();
+
+  const sparkleIntensity = Math.max(0, opts?.sparkleIntensity ?? (lighting ? 0.85 : 0.35));
+  const shoreCfg: OceanShorelineFoamOptions | null =
+    opts?.shorelineFoam === true
+      ? {}
+      : typeof opts?.shorelineFoam === "object" && opts.shorelineFoam !== null
+        ? opts.shorelineFoam
+        : null;
+  const shoreUseZ = shoreCfg !== null && shoreCfg.shorelineZ !== undefined && shoreCfg.shorelineX === undefined;
+  const shoreOrigin = shoreCfg ? (shoreUseZ ? (shoreCfg.shorelineZ ?? 0) : (shoreCfg.shorelineX ?? 0)) : 0;
+  const shoreSide = shoreCfg?.oceanSide ?? 1;
+  const shoreWidth = Math.max(2, shoreCfg?.width ?? 36);
+  const shoreIntensity = Math.max(0, shoreCfg?.intensity ?? 0.95);
+  const shoreWaveAmp = Math.max(0, shoreCfg?.waveAmplitude ?? 5.5);
+  const shoreWaveFreq = Math.max(0.001, shoreCfg?.waveFrequency ?? 0.043);
+  const shoreColor = new THREE.Color(shoreCfg?.color ?? opts?.crestFoamColor ?? 0xfcf8ef);
+
   const params = waveField.getShaderParams();
 
   const uWaveA = params.waveA.map((w) => new THREE.Vector4(w[0], w[1], w[2], w[3]));
@@ -81,11 +137,24 @@ export function createOceanSurface(
       uSkyColor: { value: new THREE.Color(opts?.skyReflectColor ?? 0x7bc2e6) },
       uStormSkyColor: { value: new THREE.Color(0x284768) },
       uSunDir: { value: sunDir },
-      uSunColor: { value: new THREE.Color(opts?.sunColor ?? 0xffdda4) },
+      uSunColor: { value: new THREE.Color(opts?.sunColor ?? (lighting ? lighting.uniforms.uSunWarmColor.value : 0xffdda4)) },
       uFogColor: { value: new THREE.Color(0x8ec3d6) },
+      uFogWarmColor: { value: lighting ? lighting.uniforms.uFogWarmColor.value.clone() : new THREE.Color(0xf59f5b) },
+      uFogCoolColor: { value: lighting ? lighting.uniforms.uFogCoolColor.value.clone() : new THREE.Color(0x7f6594) },
+      uUseCelHorizon: { value: lighting ? 1.0 : 0.0 },
       uFogDensity: { value: 0.0024 },
       uHorizonRadius: { value: size * 0.46 },
       uStormFactor: { value: 0.35 },
+      uSparkleIntensity: { value: sparkleIntensity },
+      uShoreFoamEnabled: { value: shoreCfg ? 1.0 : 0.0 },
+      uShoreAxis: { value: shoreUseZ ? 1.0 : 0.0 },
+      uShoreOrigin: { value: shoreOrigin },
+      uShoreSide: { value: shoreSide },
+      uShoreWidth: { value: shoreWidth },
+      uShoreIntensity: { value: shoreIntensity },
+      uShoreWaveAmp: { value: shoreWaveAmp },
+      uShoreWaveFreq: { value: shoreWaveFreq },
+      uShoreFoamColor: { value: shoreColor },
     },
     vertexShader: /* glsl */ `
       uniform float uTime;
@@ -148,9 +217,22 @@ export function createOceanSurface(
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
       uniform vec3 uFogColor;
+      uniform vec3 uFogWarmColor;
+      uniform vec3 uFogCoolColor;
+      uniform float uUseCelHorizon;
       uniform float uFogDensity;
       uniform float uHorizonRadius;
       uniform float uStormFactor;
+      uniform float uSparkleIntensity;
+      uniform float uShoreFoamEnabled;
+      uniform float uShoreAxis;
+      uniform float uShoreOrigin;
+      uniform float uShoreSide;
+      uniform float uShoreWidth;
+      uniform float uShoreIntensity;
+      uniform float uShoreWaveAmp;
+      uniform float uShoreWaveFreq;
+      uniform vec3 uShoreFoamColor;
 
       varying vec3 vWorldPos;
       varying vec3 vNormal;
@@ -200,11 +282,23 @@ export function createOceanSurface(
         float fresnel = 0.04 + 0.96 * pow(max(1.0 - clamp(dot(N, V), 0.0, 1.0), 0.0), 4.2);
         waterCol = mix(waterCol, skyCol, clamp(fresnel * 0.72, 0.0, 0.82));
 
-        // Crisp sun specular path
+        // Crisp sun specular path + Route B sparkling glitter ribbon
         vec3 H = normalize(L + V);
-        float specBroad = pow(max(dot(N, H), 0.0), 48.0) * 0.42;
-        float specSharp = pow(max(dot(N, H), 0.0), 260.0) * 1.45;
+        float ndh = clamp(dot(N, H), 1e-4, 1.0);
+        float specBroad = pow(max(ndh, 1e-4), 48.0) * 0.42;
+        float specSharp = pow(max(ndh, 1e-4), 260.0) * 1.45;
         waterCol += uSunColor * (specBroad + specSharp) * (1.0 - uStormFactor * 0.55);
+
+        if (uSparkleIntensity > 0.001) {
+          float sparkleField = noise2(vWorldPos.xz * 0.48 + vec2(uTime * 0.9, -uTime * 0.55));
+          float sunSheen = smoothstep(0.82, 0.95, pow(max(ndh, 1e-4), 14.0));
+          float sunBand = pow(max(ndh, 1e-4), 48.0);
+          float sparkle1 = smoothstep(0.44, 0.52, sunBand * (0.65 + sparkleField * 0.85));
+          float sparkle2 = smoothstep(0.68, 0.74, pow(max(ndh, 1e-4), 110.0) * (0.55 + sparkleField * 1.05));
+          float sparkleFade = (1.0 - uStormFactor * 0.62) * uSparkleIntensity;
+          waterCol = mix(waterCol, uSunColor * vec3(1.0, 0.90, 0.72), sunSheen * 0.36 * clamp(sparkleFade, 0.0, 1.0));
+          waterCol += uSunColor * (sparkle1 * 0.68 + sparkle2 * 1.15) * sparkleFade;
+        }
 
         // Domain-warped FBM crest foam breaks up wave repetition into organic sea-spray lace
         vec2 warp = vec2(
@@ -217,12 +311,36 @@ export function createOceanSurface(
         float crestFoam = smoothstep(0.70, 0.93, vFoam * 0.84 + foamNoise * 0.22) * (0.42 + 0.58 * lacyPattern);
         waterCol = mix(waterCol, uFoamColor * (0.88 + 0.12 * ndl), crestFoam * 0.82);
 
+        // Optional Route B crisp hand-drawn contour shoreline/cliff foam ribbons
+        if (uShoreFoamEnabled > 0.5) {
+          float coord = mix(vWorldPos.x, vWorldPos.z, uShoreAxis);
+          float along = mix(vWorldPos.z, vWorldPos.x, uShoreAxis);
+          float coveWobble = sin(along * uShoreWaveFreq + 1.1) * uShoreWaveAmp + cos(along * uShoreWaveFreq * 2.07) * (uShoreWaveAmp * 0.62);
+          float shoreDist = (coord - (uShoreOrigin + coveWobble)) * uShoreSide;
+          float nShoreA = noise2(vWorldPos.xz * 0.055 + vec2(uTime * 0.28, -uTime * 0.16));
+          float nShoreB = noise2(vWorldPos.xz * 0.13 + vec2(-uTime * 0.22, uTime * 0.31));
+          float warpedShore = shoreDist + (nShoreA - 0.5) * 5.8 + (nShoreB - 0.5) * 2.4;
+          float normShore = warpedShore / max(uShoreWidth, 1.0);
+          float surfPhase = warpedShore * 0.46 - uTime * 1.45;
+          float foamRing1 = (1.0 - smoothstep(1.5, 4.5, abs(warpedShore))) * 0.98;
+          float foamRing2 = smoothstep(0.60, 0.70, sin(surfPhase)) * (1.0 - smoothstep(0.06, 0.85, normShore)) * smoothstep(-0.08, 0.04, normShore);
+          float foamRing3 = smoothstep(0.76, 0.84, sin(surfPhase * 1.6 + 1.3)) * (1.0 - smoothstep(0.16, 1.22, normShore)) * smoothstep(0.0, 0.12, normShore);
+          float shoreMask = clamp((foamRing1 + foamRing2 * 0.92 + foamRing3 * 0.74) * uShoreIntensity, 0.0, 1.0);
+          waterCol = mix(waterCol, uShoreFoamColor, shoreMask);
+        }
+
         // Seamless distance mist + edge-radius horizon fade (eliminates razor-sharp sea/sky cutoff!)
         float dist = length(cameraPosition - vWorldPos);
         float fogDepth = dist * uFogDensity;
         float fogFactor = 1.0 - exp(-fogDepth * fogDepth);
         float horizonFade = smoothstep(uHorizonRadius * 0.62, uHorizonRadius * 0.99, dist);
-        waterCol = mix(waterCol, uFogColor, clamp(max(fogFactor, horizonFade), 0.0, 1.0));
+        vec3 horizonTint = uFogColor;
+        if (uUseCelHorizon > 0.5) {
+          vec3 viewDirW = normalize(vWorldPos - cameraPosition + vec3(1e-5));
+          float sunAlign = pow(max(dot(viewDirW, L), 1e-4), 2.2);
+          horizonTint = mix(uFogCoolColor, uFogWarmColor, clamp(sunAlign * 0.85 + 0.20, 0.0, 1.0));
+        }
+        waterCol = mix(waterCol, horizonTint, clamp(max(fogFactor, horizonFade), 0.0, 1.0));
 
         gl_FragColor = vec4(waterCol, 1.0);
         #include <colorspace_fragment>
@@ -233,6 +351,7 @@ export function createOceanSurface(
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.receiveShadow = false;
+  mesh.userData.pressmakeRole = "ocean";
   scene.add(mesh);
 
   const heights = new Map<number, number>();
@@ -303,6 +422,13 @@ export function createOceanSurface(
       mesh.position.set(snappedX, 0, snappedZ);
       material.uniforms.uTime!.value = time;
       material.uniforms.uStormFactor!.value = THREE.MathUtils.clamp(stormFactor, 0, 1);
+      if (lighting) {
+        if (!explicitSunDir) {
+          (material.uniforms.uSunDir!.value as THREE.Vector3).copy(lighting.uniforms.uSunDirWorld.value).normalize();
+        }
+        (material.uniforms.uFogWarmColor!.value as THREE.Color).copy(lighting.uniforms.uFogWarmColor.value);
+        (material.uniforms.uFogCoolColor!.value as THREE.Color).copy(lighting.uniforms.uFogCoolColor.value);
+      }
       if (scene.fog instanceof THREE.FogExp2) {
         (material.uniforms.uFogColor!.value as THREE.Color).copy(scene.fog.color);
         material.uniforms.uFogDensity!.value = scene.fog.density;
@@ -444,6 +570,7 @@ export function createRibbonWakeSystem(
   const mesh = new THREE.Mesh(geo, mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = 3;
+  mesh.userData.pressmakeRole = "vfx";
   scene.add(mesh);
 
   const unsubscribe = bus.subscribe((ev) => {

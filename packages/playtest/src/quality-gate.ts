@@ -3,13 +3,17 @@ import path from "node:path";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CANONICAL_TEMPLATE_CATALOG, findThreeRuntimeArchetype, GameSnapshotSchema, QualityAssessmentSchema,
-  VISUAL_CRAFT_POLICY, checkVisualCraftTelemetry, requiresVisualCraft,
-  type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo, type ViewportId,
+  VISUAL_CRAFT_POLICY, checkVisualCraftTelemetry, evaluateSceneAuditFindings, normalizeSceneAuditViewportReport,
+  requiresVisualCraft, sceneAuditContrast, sceneAuditMatchesFrame, summarizeSceneAudits,
+  type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo, type SceneAuditPolicy,
+  type SceneAuditViewportReport, type ViewportId,
   type QualityAssessment,
   type QualityCheckResult,
   type QualityTier, type VisualAssessment, type VisualAssessmentSubscores, type VisualCraftTelemetry, type VisualViewportEvidence,
 } from "@pressmake/protocol";
 import { decodeStandardPngRgba } from "./png.js";
+import { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
+export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport };
 
 export interface VisualFrameMetrics {
   readonly width: number;
@@ -51,6 +55,7 @@ export interface RuntimeQualitySignal {
   readonly foregroundBoxCityRatio?: number;
   readonly heroAssetKind?: string;
   readonly renderCapabilityTier?: string;
+  readonly sceneAudit?: SceneAuditViewportReport;
 }
 
 interface GameplayFrames {
@@ -70,6 +75,7 @@ export interface QualityGateInput {
   readonly archetypeId: string;
   readonly skeletonId?: string;
   readonly lookPreset?: LookPresetId;
+  readonly sceneAuditPolicy?: SceneAuditPolicy;
   readonly gameplayVerified?: boolean;
   readonly requiresAnimatedRig?: boolean;
   readonly requiresSurfaceTrails?: boolean;
@@ -217,12 +223,25 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
+function readableNocturnalSubjectContrast(policy: SceneAuditPolicy | undefined, audit?: SceneAuditViewportReport): number | undefined {
+  if (policy?.lighting !== "nocturnal" || audit?.heroClipped !== false) return undefined;
+  const spread = audit.heroLuminanceSpreadP95P10;
+  return spread !== undefined && spread >= sceneAuditContrast(audit, policy).warningMin ? spread : undefined;
+}
+
 export function evaluateDeliverableQuality(input: QualityGateInput): QualityAssessment {
   return evaluateQuality(input, resolveQualityRequirements(input, [input.runtime]));
 }
 
 function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeof resolveQualityRequirements>): QualityAssessment {
   const rt = input.runtime, frames = input.frames;
+  const rawSceneAudit = rt.sceneAudit;
+  const sceneAuditDetected = Boolean(rawSceneAudit?.probeDetected);
+  const boundSceneAudit = sceneAuditDetected && sceneAuditMatchesFrame(rawSceneAudit, frames.actionViewport,
+    frames.actionPng && frames.actionTick !== undefined
+      ? { tick: frames.actionTick, sha256Hex: sha256Hex(frames.actionPng) }
+      : undefined);
+  const darkSubject = boundSceneAudit && readableNocturnalSubjectContrast(input.sceneAuditPolicy, rawSceneAudit) !== undefined;
   const { trustedProfile, isCustom3D, hardware } = requirements;
   const checks: QualityCheckResult[] = [];
   let incomplete = !trustedProfile;
@@ -241,7 +260,8 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
       const motion = computePngMotionDelta(frames.playingPng, frames.actionPng);
       const metrics = [frames.playingPng, frames.actionPng].map(analyzePngVisualMetrics);
       frameEvidence = true;
-      visual = motion >= 0.012 && metrics.every(m => m.distinctColorBins >= 18 && m.lumaStdDev >= 0.085 && m.nonBlackRatio >= 0.25);
+      visual = motion >= 0.012 && metrics.every(m => m.distinctColorBins >= 18 &&
+        (m.lumaStdDev >= 0.085 || darkSubject) && m.nonBlackRatio >= (darkSubject ? 0.08 : 0.25));
       visualDetail = frames.playingViewport + " ticks " + frames.playingTick + "/" + frames.actionTick +
         ", motion=" + motion + ", color bins=" + metrics.map(m => m.distinctColorBins).join("/") +
         ", luminance spread=" + metrics.map(m => m.lumaStdDev).join("/") +
@@ -255,6 +275,29 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     craft.missing.length === 0 && craft.violations.length === 0,
     [...craft.missing.map(key => "missing " + key), ...craft.violations].join(", ") ||
       [rt.lookPreset, rt.renderCapabilityTier, rt.heroAssetKind, "foreground ratio=" + rt.foregroundBoxCityRatio].join(", "));
+  const sceneAuditFindings = sceneAuditDetected && rawSceneAudit
+    ? evaluateSceneAuditFindings(rawSceneAudit, input.lookPreset, input.sceneAuditPolicy)
+    : [];
+  const sceneAuditBlocking = sceneAuditFindings.filter(f => f.severity === "blocking");
+  const sceneAuditWarnings = sceneAuditFindings.filter(f => f.severity === "warning");
+  check(
+    "visual_scene_craft_audit",
+    "Live scene-graph & pixel visual craft audit",
+    Boolean(input.sceneAuditPolicy) || sceneAuditDetected,
+    input.sceneAuditPolicy ? boundSceneAudit : sceneAuditDetected,
+    sceneAuditBlocking.length === 0,
+    sceneAuditDetected && rawSceneAudit
+      ? sceneAuditBlocking.length > 0
+        ? sceneAuditBlocking.map(f => `${f.code}: ${f.message}`).join("; ")
+        : [
+            `shadows=${rawSceneAudit.shadowMapEnabled ? "on" : "off"}(lights=${rawSceneAudit.activeShadowLightCount},casters=${rawSceneAudit.visibleShadowCasterCount},receivers=${rawSceneAudit.visibleShadowReceiverCount}${rawSceneAudit.shadowReceiverDeltaRatio !== undefined ? `,delta=${rawSceneAudit.shadowReceiverDeltaRatio}` : ""})`,
+            `unlitTris=${rawSceneAudit.unlitOpaqueWorldTriangleRatio}`,
+            `primSpam=${rawSceneAudit.repeatedPrimitiveDressingInstances}`,
+            `textured=${rawSceneAudit.texturedWorldSurfaceCount}`,
+            ...(sceneAuditWarnings.length ? [`warnings=${sceneAuditWarnings.map(w => w.code).join(",")}`] : []),
+          ].join(", ")
+      : input.sceneAuditPolicy ? "No scene audit bound to the gameplay frame" : "No live scene audit",
+  );
   const backend = rt.rendererBackend ?? "unknown";
   const isGpu = /^(webgl2|webgpu)$/i.test(backend) && rt.renderMode === "hardware" && !rt.degraded &&
     !/swiftshader|software|llvmpipe|lavapipe|basic render|fallback/i.test(rt.gpuRenderer ?? "");
@@ -290,7 +333,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   if (!trustedProfile) reasons.push("Unknown trusted template or archetype");
   if (input.gameplayVerified === false) reasons.push("Functional gameplay verification did not pass");
   const visualFailure = failed.some(c =>
-    (c.id === "visual_non_graybox_variance" || c.id === "visual_craft_pipeline" || c.id === "runtime_backend_verified") &&
+    (c.id === "visual_non_graybox_variance" || c.id === "visual_craft_pipeline" || c.id === "visual_scene_craft_audit" || c.id === "runtime_backend_verified") &&
     !c.detail.startsWith("Missing evidence."));
   const tier: QualityTier = visualFailure && (requirements.requiresVisualCraftPipeline || (!incomplete && input.gameplayVerified !== false))
     ? "graybox_rejected" : incomplete || input.gameplayVerified === false ? "unverified"
@@ -334,7 +377,7 @@ function craftTelemetry(runtime: RuntimeQualitySignal): VisualCraftTelemetry {
 }
 
 function scoreVisualViewport(
-  run: ViewportQuality | undefined, sample: VisualViewportEvidence, lookPreset: LookPresetId,
+  run: ViewportQuality | undefined, sample: VisualViewportEvidence, lookPreset: LookPresetId, policy?: SceneAuditPolicy,
 ): { scores: VisualAssessmentSubscores; issues: string[] } {
   const rt = sample.telemetry;
   const craft = checkVisualCraftTelemetry(lookPreset, rt);
@@ -359,17 +402,97 @@ function scoreVisualViewport(
     }
   }
   // Frame measurements are reproducible proxies for readability, motion, and lighting.
-  // The authored pipeline contract supplies hero, foreground, and art-direction evidence.
+  // When a live V2 scene probe is present, measured scene-graph & world-canvas contrast
+  // strictly penalize shadowless worlds, unlit MeshBasicMaterial terrain, primitive spam,
+  // untextured surfaces, clipped heroes, and bright-HUD contrast spoofing.
   const score = (observed: number, baseline: number) => Math.round(Math.min(100, VISUAL_CRAFT_POLICY.minimumScore * observed / baseline));
   const ratio = rt.foregroundBoxCityRatio;
   const colorScore = score(colors, 18);
+  const rawAudit = sample.sceneAudit ?? run?.runtime.sceneAudit;
+  const subjectContrast = sceneAuditMatchesFrame(rawAudit, sample.viewportId, sample.action)
+    ? readableNocturnalSubjectContrast(policy, rawAudit)
+    : undefined;
+  const coverageScore = score(coverage, subjectContrast !== undefined ? 0.08 : 0.25);
+  const contrastScore = subjectContrast !== undefined ? score(subjectContrast, 0.09) : score(contrast, 0.085);
+  let heroSilhouette = !rt.heroAssetKind || rt.heroAssetKind === "primitive-box" ? 0 : coverageScore;
+  let worldComposition = ratio === undefined || ratio < 0 || ratio > 1 ? 0 : score(1 - ratio, 1 - VISUAL_CRAFT_POLICY.maxForegroundBoxRatio);
+  let lightingMaterials = rt.postProcessActive && rt.iblLoaded ? contrastScore : 0;
+  let artCohesion = craft.missing.length || craft.violations.length ? 0 : colorScore;
+  let motionEffects = score(motion, 0.012);
+  let gameplayReadability = Math.min(colorScore, coverageScore, contrastScore);
+
+  if (rawAudit?.probeDetected) {
+    const audit = normalizeSceneAuditViewportReport(rawAudit, lookPreset, policy);
+    const measured = sceneAuditContrast(audit, policy);
+    if (measured.spread !== undefined) {
+      const nocturnal = policy?.lighting === "nocturnal";
+      lightingMaterials = Math.min(lightingMaterials, score(measured.spread, nocturnal ? 0.09 : 0.3));
+      gameplayReadability = Math.min(gameplayReadability, score(measured.spread, nocturnal ? 0.08 : 0.25));
+      if (measured.spread < measured.blockingMin) {
+        motionEffects = Math.min(motionEffects, 40);
+      }
+    }
+    const byCode = new Map(audit.defects.map(defect => [defect.code, defect]));
+    for (const defect of audit.defects) {
+      if (defect.severity === "blocking") {
+        issues.push(`${defect.code}: ${defect.message}`);
+      }
+    }
+    if (byCode.has("SHADOWLESS_SUNLIT_WORLD")) {
+      lightingMaterials = Math.min(lightingMaterials, 25);
+      artCohesion = Math.min(artCohesion, 45);
+    }
+    if (byCode.has("UNLIT_WORLD_MATERIALS")) {
+      const unlitPenalty = Math.round(Math.max(audit.unlitOpaqueWorldTriangleRatio, audit.unlitOpaqueWorldMeshRatio) * 60);
+      lightingMaterials = Math.min(lightingMaterials, Math.max(10, 45 - unlitPenalty));
+      artCohesion = Math.min(artCohesion, 35);
+    }
+    if (byCode.has("PRIMITIVE_DRESSING_SPAM")) {
+      const excess = Math.max(0, audit.repeatedPrimitiveDressingInstances - 24);
+      worldComposition = Math.min(worldComposition, Math.max(10, 40 - Math.round(excess * 0.15)));
+      artCohesion = Math.min(artCohesion, 40);
+    }
+    const untextured = byCode.get("UNTEXTURED_WORLD_SURFACES");
+    if (untextured) {
+      if (untextured.severity === "blocking") {
+        lightingMaterials = Math.min(lightingMaterials, 35);
+        worldComposition = Math.min(worldComposition, 45);
+        artCohesion = Math.min(artCohesion, 45);
+      } else {
+        lightingMaterials = Math.max(0, lightingMaterials - 15);
+        worldComposition = Math.max(0, worldComposition - 10);
+        artCohesion = Math.max(0, artCohesion - 10);
+      }
+    }
+    const heroOff = byCode.get("HERO_FRAMING_OFF");
+    if (heroOff) {
+      if (heroOff.severity === "blocking") {
+        heroSilhouette = Math.min(heroSilhouette, 25);
+        gameplayReadability = Math.min(gameplayReadability, 35);
+      } else {
+        heroSilhouette = Math.min(heroSilhouette, 60);
+        gameplayReadability = Math.max(0, gameplayReadability - 15);
+      }
+    }
+    const lowContrast = byCode.get("LOW_WORLD_CONTRAST");
+    if (lowContrast) {
+      if (lowContrast.severity === "blocking") {
+        lightingMaterials = Math.min(lightingMaterials, 20);
+        gameplayReadability = Math.min(gameplayReadability, 20);
+      } else {
+        lightingMaterials = Math.min(lightingMaterials, 60);
+        gameplayReadability = Math.min(gameplayReadability, 60);
+      }
+    }
+  }
+
   return { issues, scores: {
-    heroSilhouette: !rt.heroAssetKind || rt.heroAssetKind === "primitive-box" ? 0 : score(coverage, 0.25),
-    worldComposition: ratio === undefined || ratio < 0 || ratio > 1 ? 0 : score(1 - ratio, 1 - VISUAL_CRAFT_POLICY.maxForegroundBoxRatio),
-    lightingMaterials: rt.postProcessActive && rt.iblLoaded ? score(contrast, 0.085) : 0,
-    artCohesion: craft.missing.length || craft.violations.length ? 0 : colorScore,
-    motionEffects: score(motion, 0.012),
-    gameplayReadability: Math.min(colorScore, score(coverage, 0.25), score(contrast, 0.085)),
+    heroSilhouette,
+    worldComposition,
+    lightingMaterials,
+    artCohesion,
+    motionEffects,
+    gameplayReadability,
   } };
 }
 
@@ -378,6 +501,7 @@ export function assessVisualCraft(
   profile: PlaytestProfile, quality: QualityAssessment, runs: readonly ViewportQuality[],
 ): VisualAssessment | undefined {
   const lookPreset = profile.lookPreset;
+  const policy = profile.sceneAuditPolicy;
   if (!lookPreset || !requiresVisualCraft(profile)) return undefined;
   const viewportEvidence: VisualViewportEvidence[] = [];
   const subscores: VisualAssessmentSubscores = {
@@ -385,13 +509,24 @@ export function assessVisualCraft(
     artCohesion: 100, motionEffects: 100, gameplayReadability: 100,
   };
   const blockingIssues = quality.checks.filter(check => check.required && !check.passed &&
-    ["visual_non_graybox_variance", "visual_craft_pipeline", "runtime_backend_verified"].includes(check.id))
+    ["visual_non_graybox_variance", "visual_craft_pipeline", "visual_scene_craft_audit", "runtime_backend_verified"].includes(check.id))
     .map(check => check.name + ": " + check.detail);
+  const detectedSceneAudits: SceneAuditViewportReport[] = [];
   for (const vp of profile.viewports) {
     const run = runs.find(entry => entry.viewport === vp.id);
-    const sample = { viewportId: vp.id, telemetry: run ? craftTelemetry(run.runtime) : {}, ...run?.capturedFrames };
+    const audit = run?.runtime.sceneAudit;
+    const normalizedSceneAudit = audit?.probeDetected && audit.viewportId === vp.id
+      ? normalizeSceneAuditViewportReport(audit, lookPreset, policy)
+      : undefined;
+    if (normalizedSceneAudit) detectedSceneAudits.push(normalizedSceneAudit);
+    const sample: VisualViewportEvidence = {
+      viewportId: vp.id,
+      telemetry: run ? craftTelemetry(run.runtime) : {},
+      ...run?.capturedFrames,
+      ...(normalizedSceneAudit ? { sceneAudit: normalizedSceneAudit } : {}),
+    };
     viewportEvidence.push(sample);
-    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset);
+    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset, policy);
     for (const key of Object.keys(scores) as (keyof VisualAssessmentSubscores)[]) {
       subscores[key] = Math.min(subscores[key], scores[key]);
     }
@@ -402,12 +537,16 @@ export function assessVisualCraft(
     ? Math.round(Object.values(subscores).reduce((total, value) => total + value, 0) / Object.keys(subscores).length)
     : 0;
   const threshold0to100 = VISUAL_CRAFT_POLICY.minimumScore;
+  const sceneAuditSummary = detectedSceneAudits.length > 0
+    ? summarizeSceneAudits(detectedSceneAudits, lookPreset, policy)
+    : undefined;
   return {
     schemaVersion: 1,
     artifactDigestHex: quality.artifactDigestHex,
-    rubricVersion: VISUAL_CRAFT_POLICY.rubricVersion,
+    rubricVersion: policy || sceneAuditSummary ? VISUAL_CRAFT_POLICY.sceneAuditRubricVersion : VISUAL_CRAFT_POLICY.rubricVersion,
     score0to100, threshold0to100, subscores, blockingIssues, viewportEvidence,
-    verdict: blockingIssues.length ? "rejected" : score0to100 < threshold0to100 ? "fix_first" : "ship",
+    ...(sceneAuditSummary ? { sceneAudit: sceneAuditSummary } : {}),
+    verdict: blockingIssues.length ? "rejected" : score0to100 < threshold0to100 ? "needs_polish" : "ship",
     createdAt: quality.createdAt,
   };
 }
@@ -426,6 +565,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
     archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? (profile.engineId === "three-3d" ? "custom-3d-runtime" : "unknown"),
     ...(template ? { skeletonId: template.skeletonId } : {}),
     ...(profile.lookPreset ? { lookPreset: profile.lookPreset } : {}),
+    ...(profile.sceneAuditPolicy ? { sceneAuditPolicy: profile.sceneAuditPolicy } : {}),
     ...(profile.requiresAnimatedRig ? { requiresAnimatedRig: true } : {}),
     ...(profile.requiresSurfaceTrails ? { requiresSurfaceTrails: true } : {}),
     ...(profile.actorContact ? { actorContact: profile.actorContact } : {}),
@@ -618,7 +758,12 @@ export async function collectViewportQuality(options: {
     }
     if (playing?.phase !== "playing") return { viewport, frames, runtime };
     const hasStep = isCustom3D && await evaluate("typeof " + hook + ".step === 'function'") === true;
-    if (hasStep) await evaluate(hook + ".setAutomaticStep?.(false)");
+    let automaticStepDisabled = false;
+    if (hasStep) {
+      automaticStepDisabled = await evaluate(
+        "typeof " + hook + ".setAutomaticStep === 'function' && (" + hook + ".setAutomaticStep(false), true)",
+      ) === true;
+    }
     const first = await capture("playing");
     if (first) { frames.playingPng = first; frames.playingTick = playing.tick; }
     const baseline = playing;
@@ -635,11 +780,25 @@ export async function collectViewportQuality(options: {
       samples.push(action);
       if (inputExercised) frames.inputExercised = true;
       if (captureFrame) {
+        if (profile.engineId === "three-3d") await evaluate("window.__pmMarkGameplayCanvas?.()");
         const second = await capture("action");
-        if (!samePlayingRun(await read())) return false;
+        const afterCapture = await read();
+        if (!samePlayingRun(afterCapture)) return false;
         if (!second) return true;
         const motion = first ? computePngMotionDelta(first, second) : 0;
         if (motion >= bestMotion) {
+          delete runtime.sceneAudit;
+          if (profile.engineId === "three-3d" && (!automaticStepDisabled || afterCapture.tick === action.tick)) {
+            try {
+              const audit = parseSceneAuditViewportReport(await evaluate(IN_PAGE_RUN_SCENE_AUDIT_FN),
+                viewport, profile.lookPreset, profile.sceneAuditPolicy);
+              if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
+                runtime.sceneAudit = { ...audit, actionFrame: { tick: action.tick, sha256Hex: sha256Hex(second) } };
+              }
+            } catch (err) {
+              if ((err as Error).name === "AbortError") throw err;
+            }
+          }
           await options.observeGameplayCanvas?.();
           frames.actionPng = second;
           frames.actionTick = action.tick;
@@ -663,7 +822,10 @@ export async function collectViewportQuality(options: {
         }
       }
       if (isCustom3D && !frames.inputExercised && options.withGameplayInput) {
-        if (hasStep) await evaluate(hook + ".setAutomaticStep?.(true)");
+        if (automaticStepDisabled) {
+          await evaluate(hook + ".setAutomaticStep(true)");
+          automaticStepDisabled = false;
+        }
         await options.withGameplayInput(async () => {
           for (let i = 0; i < 18; i++) {
             if (!await observe(!frames.actionPng || i === 8 || i === 17, true)) break;

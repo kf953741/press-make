@@ -81,6 +81,12 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/cel-material`,
   `${THREE_RUNTIME_PACKAGE}/planar-wet-road`,
   `${THREE_RUNTIME_PACKAGE}/stylized-vfx`,
+  `${THREE_RUNTIME_PACKAGE}/scene-probe`,
+  `${THREE_RUNTIME_PACKAGE}/world-presentation`,
+  `${THREE_RUNTIME_PACKAGE}/terrain-surface`,
+  `${THREE_RUNTIME_PACKAGE}/path-surface`,
+  `${THREE_RUNTIME_PACKAGE}/facade-material`,
+  `${THREE_RUNTIME_PACKAGE}/hero-presentation`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -559,6 +565,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       skeletonId: project.skeletonId,
       ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
       ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
+      ...(project.sceneAuditPolicy ? { sceneAuditPolicy: project.sceneAuditPolicy } : {}),
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },

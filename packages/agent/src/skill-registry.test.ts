@@ -1,6 +1,8 @@
-import { glob, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { glob, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { REGISTERED_PRESSMAKE_TOOLS, auditSkillMarkdownConsistency, resolveArchetypeSkills } from "./skill-registry.js";
 
@@ -30,6 +32,46 @@ describe("Layer 5 — Registry-Driven Skill Selection & Doc-Code Drift Guard", (
       expect(report.issues, `Drift issues in ${file}: ${report.issues.join("; ")}`).toEqual([]);
     }
   });
+});
+
+it("typechecks the skill Markdown examples against the shipped Three.js runtime declarations", async () => {
+  const engineUrl = new URL("../../engines/three-3d/", import.meta.url);
+  const engine = fileURLToPath(engineUrl);
+  const docs = [
+    new URL("../skills/visual-juice-vfx/SKILL.md", import.meta.url),
+    new URL("skills/three-3d-creator/SKILL.md", engineUrl),
+  ];
+  const fixtures = new Map<string, string>();
+  for (const doc of docs) {
+    const markdown = await readFile(doc, "utf8");
+    const snippets = [...markdown.matchAll(/^```ts\r?\n([\s\S]*?)^```/gm)];
+    expect(snippets.length, doc.pathname).toBeGreaterThan(0);
+    for (const [, code] of snippets) {
+      const contract = doc.pathname.includes("/visual-juice-vfx/")
+        ? '\nconst _contact: import("@pressmake/three-runtime/contact-bus").ContactEvent = landingContact;\n'
+        : "";
+      fixtures.set(path.join(engine, `skill-example-${fixtures.size + 1}.mts`), code + contract);
+    }
+  }
+  const options: ts.CompilerOptions = {
+    noEmit: true,
+    strict: true,
+    exactOptionalPropertyTypes: true,
+    noUncheckedIndexedAccess: true,
+    skipLibCheck: true,
+    target: ts.ScriptTarget.ES2023,
+    module: ts.ModuleKind.NodeNext,
+  };
+  const host = ts.createCompilerHost(options);
+  const originalSource = host.getSourceFile.bind(host);
+  host.getSourceFile = (file, target, onError, createNewSourceFile) => {
+    const code = fixtures.get(file);
+    return code === undefined
+      ? originalSource(file, target, onError, createNewSourceFile)
+      : ts.createSourceFile(file, code, target, true);
+  };
+  const program = ts.createProgram([...fixtures.keys()], options, host);
+  expect(ts.formatDiagnosticsWithColorAndContext(ts.getPreEmitDiagnostics(program), host)).toBe("");
 });
 
 it("checks documented provenance and dynamic tool names against their real definitions", async () => {

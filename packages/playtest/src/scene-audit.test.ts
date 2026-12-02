@@ -1,0 +1,1352 @@
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { createContext, runInContext } from "node:vm";
+import { deflateSync } from "node:zlib";
+import {
+  PlaytestEvidenceSchema,
+  VISUAL_CRAFT_POLICY,
+  evaluatePromotionGate,
+  evaluateSceneAuditFindings,
+  resolveSceneAuditPolicy,
+  type GameSnapshot,
+  type LookPresetId,
+  type PlaytestProfile,
+  type RuntimeEnvironmentInfo,
+  type SceneAuditViewportReport,
+} from "@pressmake/protocol";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { sha256Hex } from "@pressmake/protocol/node";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { finalizeGatedEvidence, IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN } from "./core-assertions.js";
+import {
+  analyzePngVisualMetrics,
+  collectViewportQuality,
+  evaluateDeliverableQuality,
+  persistViewportQualityFrames,
+  type ViewportQuality,
+} from "./quality-gate.js";
+import { IN_PAGE_RUN_SCENE_AUDIT_FN, parseSceneAuditViewportReport } from "./scene-audit.js";
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i]!;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
+}
+
+function encodeSyntheticPng(
+  width: number,
+  height: number,
+  pixelFn: (x: number, y: number) => [number, number, number],
+): Buffer {
+  const sig = Buffer.from("89504e470d0a1a0a", "hex");
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (width * 4 + 1);
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x++) {
+      const [r, g, b] = pixelFn(x, y);
+      const o = rowStart + 1 + x * 4;
+      raw[o] = r;
+      raw[o + 1] = g;
+      raw[o + 2] = b;
+      raw[o + 3] = 255;
+    }
+  }
+  return Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function makeRichScenePng(shiftX: number): Buffer {
+  return encodeSyntheticPng(96, 54, (x, y) => {
+    if (y < 24) {
+      const t = y / 24;
+      return [Math.round(24 + t * 170), Math.round(60 + t * 155), Math.round(135 + t * 115)];
+    }
+    const wave = Math.sin((x + shiftX) * 0.25 + y * 0.12) * 28;
+    const isHero = Math.abs(x - (48 + shiftX)) < 6 && y >= 28 && y <= 44;
+    if (isHero) return [245, 78, 42];
+    return [
+      Math.max(0, Math.min(255, Math.round(215 + wave))),
+      Math.max(0, Math.min(255, Math.round(182 + wave))),
+      Math.max(0, Math.min(255, Math.round(138 + wave * 0.7))),
+    ];
+  });
+}
+
+/** Simulates a flat washed-out 3D world behind a bright colorful HTML HUD overlay. */
+function makeBrightHudOverFlatWorldPng(shiftX: number): Buffer {
+  return encodeSyntheticPng(96, 54, (x, y) => {
+    // Top colorful rainbow HUD banner + moving speed bar.
+    if (y < 14) {
+      return [
+        Math.round(((x + shiftX * 3) * 19) % 255),
+        Math.round((y * 17 + 40) % 255),
+        Math.round(((96 - x) * 13) % 255),
+      ];
+    }
+    if (y > 42 && x > 10 + shiftX && x < 72 + shiftX) {
+      return [255, 220, 40];
+    }
+    return [128, 128, 128];
+  });
+}
+
+function makeIdentityMatrix4(tx = 0, ty = 0, tz = 0, sx = 1, sy = 1, sz = 1) {
+  return {
+    elements: [
+      sx, 0, 0, 0,
+      0, sy, 0, 0,
+      0, 0, sz, 0,
+      tx, ty, tz, 1,
+    ],
+  };
+}
+
+function makePerspectiveCamera(fovDeg = 60, aspect = 16 / 9, near = 0.5, far = 200, camZ = 10) {
+  const f = 1 / Math.tan(((fovDeg * Math.PI) / 180) / 2);
+  const nf = 1 / (near - far);
+  const proj = [
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far + near) * nf, -1,
+    0, 0, 2 * far * near * nf, 0,
+  ];
+  // Camera at (0, 0, camZ) looking down -Z => inverse translates world by (0, 0, -camZ).
+  const inv = [
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, -camZ, 1,
+  ];
+  return {
+    projectionMatrix: { elements: proj },
+    matrixWorldInverse: { elements: inv },
+  };
+}
+
+const mockVector = {
+  clone() { return this; },
+  fromArray() { return this; },
+};
+
+const mockTarget = (width: number, height: number) => ({
+  isWebGLRenderTarget: true, width, height, viewport: mockVector, scissor: mockVector, dispose() {},
+});
+
+function makeMockRenderer(opts: {
+  shadowMapEnabled: boolean;
+  width?: number;
+  height?: number;
+  pixelColor: (x: number, y: number, shadowsOn: boolean) => [number, number, number];
+}) {
+  const width = opts.width ?? 32;
+  const height = opts.height ?? 18;
+  const shadowMap = { enabled: opts.shadowMapEnabled, autoUpdate: true, needsUpdate: false };
+  let renderCalls = 0;
+  let activeTarget: unknown = null;
+  let lastRenderedShadowState = shadowMap.enabled;
+  const gl = {
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+    SCISSOR_BOX: 0x0c10,
+    SCISSOR_TEST: 0x0c11,
+    getParameter: (key: number) => key === 0x8ca6 ? activeTarget : [0, 0, width, height],
+    isEnabled: () => false,
+    readPixels(_x: number, _y: number, w: number, h: number, _f: number, _t: number, out: Uint8Array) {
+      for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+          const [r, g, b] = opts.pixelColor(Math.floor(px * width / w), Math.floor(py * height / h), lastRenderedShadowState);
+          const idx = (py * w + px) * 4;
+          out[idx] = r;
+          out[idx + 1] = g;
+          out[idx + 2] = b;
+          out[idx + 3] = 255;
+        }
+      }
+    },
+  };
+  return {
+    shadowMap,
+    isWebGLRenderer: true,
+    domElement: { width, height },
+    getActiveCubeFace: () => 0,
+    getActiveMipmapLevel: () => 0,
+    getViewport: () => mockVector,
+    getCurrentViewport: () => mockVector,
+    getScissor: () => mockVector,
+    getScissorTest: () => false,
+    getClearColor: () => ({}),
+    getClearAlpha: () => 0,
+    setClearColor: () => {},
+    setViewport: () => {},
+    setScissor: () => {},
+    setScissorTest: () => {},
+    state: { viewport() {}, scissor() {}, setScissorTest() {} },
+    getContext: () => gl,
+    getRenderTarget: () => activeTarget,
+    setRenderTarget: (target: unknown) => {
+      activeTarget = target;
+    },
+    render: () => {
+      renderCalls += 1;
+      lastRenderedShadowState = Boolean(shadowMap.enabled);
+    },
+    getStats: () => ({ renderCalls, shadowEnabled: shadowMap.enabled, lastRenderedShadowState }),
+  };
+}
+
+function makeSphericalVertices(radius: number, count = 24): Float32Array {
+  const arr = new Float32Array(count * 3);
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < count; i++) {
+    const y = 1 - (i / (count - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const theta = golden * i;
+    arr[i * 3] = Math.cos(theta) * r * radius;
+    arr[i * 3 + 1] = y * radius;
+    arr[i * 3 + 2] = Math.sin(theta) * r * radius;
+  }
+  return arr;
+}
+
+function runInPageAudit(probe: unknown, lookPreset?: LookPresetId): SceneAuditViewportReport {
+  const ctx = createContext({
+    __PRESSMAKE_SCENE_PROBE__: probe && { ...(probe as object), createAuditRenderTarget: mockTarget },
+    __pmGetGameplayAuditContext: ({ renderer }: { renderer?: ReturnType<typeof makeMockRenderer> }) => renderer?.getContext() ?? {},
+  });
+  ctx.window = ctx;
+  const raw = runInContext(IN_PAGE_RUN_SCENE_AUDIT_FN, ctx);
+  const parsed = parseSceneAuditViewportReport(raw, "desktop", lookPreset);
+  expect(parsed).toBeDefined();
+  return parsed!;
+}
+
+function linkParents(node: { children?: unknown[]; parent?: unknown }, parent: unknown = null) {
+  node.parent = parent;
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (child && typeof child === "object") {
+        linkParents(child as { children?: unknown[]; parent?: unknown }, node);
+      }
+    }
+  }
+}
+
+const DIGEST = "c".repeat(64);
+const PROFILE_CEL: PlaytestProfile = {
+  engineId: "three-3d",
+  skeletonId: "blank",
+  archetypeId: "street-racer-3d",
+  lookPreset: "stylized-cel",
+  viewports: [
+    { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+    { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+  ],
+  mandatoryAssertions: ["boot"],
+  gameplayMode: "generic-interactive",
+  bootTimeoutMs: 12_000,
+  requiresWebGL: false,
+  requiresPressMakeHook: true,
+  defaultSeed: 42,
+  defaultSceneId: "main",
+};
+const ENVIRONMENTS: RuntimeEnvironmentInfo[] = PROFILE_CEL.viewports.map((vp) => ({
+  browserName: "chromium",
+  browserVersion: "136",
+  gpuBackend: "Apple M5 Pro",
+  gpuRenderer: "Apple M5 Pro",
+  renderMode: "hardware",
+  webgl2Available: true,
+  gameplayCanvasBackend: "webgl2",
+  viewportId: vp.id,
+  viewportWidth: vp.width,
+  viewportHeight: vp.height,
+}));
+const BASE_COMPLIANT_RUNTIME = {
+  rendererBackend: "webgl2",
+  renderMode: "hardware",
+  gpuRenderer: "Apple M5 Pro",
+  degraded: false,
+  audioUnlocked: true,
+  audioContextState: "running",
+  audioMuted: false,
+  audioCueCount: 3,
+  audioPeakDelta: 0.14,
+  surfaceTrailPoints: 24,
+  contactEventsCount: 8,
+  postProcessActive: true,
+  iblLoaded: true,
+  lookPreset: "stylized-cel",
+  heroAssetKind: "glb",
+  foregroundBoxCityRatio: 0.08,
+  renderCapabilityTier: "high-desktop",
+};
+
+async function runFinalizedFixture(params: {
+  profile: PlaytestProfile;
+  sceneAudit?: SceneAuditViewportReport;
+  missingAuditViewport?: "desktop" | "mobile";
+  playingPng?: Buffer;
+  actionPng?: Buffer;
+  lookPreset?: LookPresetId;
+}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pm-scene-audit-"));
+  try {
+    const framesDir = path.join(root, "frames");
+    await mkdir(framesDir, { recursive: true });
+    const screenshots = ["frames/desktop.png", "frames/mobile.png"];
+    const playingPng = params.playingPng ?? makeRichScenePng(0);
+    const actionPng = params.actionPng ?? makeRichScenePng(10);
+    const qualityRuns: ViewportQuality[] = params.profile.viewports.map(({ id }) => ({
+      viewport: id,
+      frames: {
+        playingViewport: id,
+        actionViewport: id,
+        playingTick: 12,
+        actionTick: 40,
+        playingPng,
+        actionPng,
+        inputExercised: true,
+      },
+      runtime: {
+        ...BASE_COMPLIANT_RUNTIME,
+        ...(params.profile.lookPreset ? { lookPreset: params.profile.lookPreset } : {}),
+        renderCapabilityTier: id === "desktop" ? "high-desktop" : "mobile-portrait",
+        ...(params.sceneAudit && params.missingAuditViewport !== id ? {
+          sceneAudit: { ...params.sceneAudit, viewportId: id, actionFrame: { tick: 40, sha256Hex: sha256Hex(actionPng) } },
+        } : {}),
+      },
+    }));
+    for (const run of qualityRuns) {
+      await persistViewportQualityFrames(run, framesDir, root);
+    }
+    return finalizeGatedEvidence({
+      evidenceId: "ev-v2-audit",
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      profile: params.profile,
+      seed: 42,
+      startSceneId: "main",
+      environments: ENVIRONMENTS,
+      assertions: params.profile.viewports.map((vp, i) => ({
+        id: "boot",
+        viewportId: vp.id,
+        name: "Boot",
+        mandatory: true,
+        passed: true,
+        screenshotPath: screenshots[i]!,
+      })),
+      contactSheetPaths: screenshots,
+      tracePath: "trace.json",
+      consoleErrors: [],
+      waivedConsoleErrors: [],
+      pageErrors: [],
+      allViewportsDetectedHook: true,
+      durationMs: 850,
+      qualityRuns,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+describe("Visual Craft Audit V2 — Scene-Graph & Pixel Anti-Slop Gate", () => {
+  it("REGRESSION: Sunset Coast Drift 3.6/10 fixture (shadowless + unlit MeshBasicMaterial terrain + 505 icosahedron bushes + zero textures) FAILS V2", async () => {
+    const hero = {
+      type: "Mesh",
+      name: "HeroCoupe",
+      visible: true,
+      castShadow: false,
+      receiveShadow: false,
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 4200 } },
+        index: { count: 12_600 },
+        boundingBox: { min: { x: -1.1, y: 0, z: -2.2 }, max: { x: 1.1, y: 1.3, z: 2.2 } },
+      },
+      material: { type: "MeshStandardMaterial" },
+    };
+    const terrain = {
+      type: "Mesh",
+      name: "CoastalTerrain",
+      visible: true,
+      castShadow: false,
+      receiveShadow: true, // MeshBasicMaterial silently ignores receiveShadow!
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      geometry: {
+        type: "PlaneGeometry",
+        parameters: { width: 500, height: 500 },
+        attributes: { position: { count: 10_000 } },
+        index: { count: 54_000 },
+        boundingBox: { min: { x: -250, y: -5, z: -250 }, max: { x: 250, y: 35, z: 250 } },
+      },
+      material: { isMeshBasicMaterial: true, type: "MeshBasicMaterial", side: 2 },
+    };
+    const unlitRoad = {
+      type: "Mesh",
+      name: "CoastalRoad",
+      visible: true,
+      castShadow: false,
+      receiveShadow: true,
+      matrixWorld: makeIdentityMatrix4(0, 0.05, 0),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 4000 } },
+        index: { count: 18_000 },
+        boundingBox: { min: { x: -120, y: 0, z: -120 }, max: { x: 120, y: 1, z: 120 } },
+      },
+      material: { isMeshBasicMaterial: true, type: "MeshBasicMaterial" },
+    };
+    const bushSpam = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "IcoBushes",
+      visible: true,
+      count: 505,
+      castShadow: false,
+      receiveShadow: false,
+      matrixWorld: makeIdentityMatrix4(),
+      geometry: {
+        type: "IcosahedronGeometry",
+        parameters: { radius: 1.4 },
+        attributes: { position: { count: 60 } },
+        boundingBox: { min: { x: -1.4, y: -1.4, z: -1.4 }, max: { x: 1.4, y: 1.4, z: 1.4 } },
+      },
+      material: { type: "MeshStandardMaterial" },
+    };
+    const scene = { type: "Scene", visible: true, children: [hero, terrain, unlitRoad, bushSpam] };
+    linkParents(scene);
+
+    const renderer = makeMockRenderer({
+      shadowMapEnabled: false,
+      pixelColor: (_x, y) => (y < 9 ? [220, 175, 130] : [130, 145, 110]),
+    });
+    const camera = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 8);
+
+    const audit = runInPageAudit({ renderer, scene, camera, getHeroObject: () => hero }, "stylized-cel");
+
+    expect(audit.probeDetected).toBe(true);
+    expect(audit.shadowMapEnabled).toBe(false);
+    expect(audit.visibleShadowCasterCount).toBe(0);
+    expect(audit.visibleShadowReceiverCount).toBe(0);
+    expect(audit.unlitOpaqueWorldTriangleRatio).toBeGreaterThan(0.25);
+    expect(audit.repeatedPrimitiveDressingInstances).toBe(505);
+    expect(audit.texturedWorldSurfaceCount).toBe(0);
+    const defectCodes = audit.defects.map((d) => d.code);
+    expect(defectCodes).toContain("SHADOWLESS_SUNLIT_WORLD");
+    expect(defectCodes).toContain("UNLIT_WORLD_MATERIALS");
+    expect(defectCodes).toContain("PRIMITIVE_DRESSING_SPAM");
+    expect(defectCodes).toContain("UNTEXTURED_WORLD_SURFACES");
+
+    const quality = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "street-racer-3d",
+      lookPreset: "stylized-cel",
+      frames: {
+        playingViewport: "desktop",
+        actionViewport: "desktop",
+        playingTick: 10,
+        actionTick: 40,
+        playingPng: makeRichScenePng(0),
+        actionPng: makeRichScenePng(10),
+        inputExercised: true,
+      },
+      runtime: { ...BASE_COMPLIANT_RUNTIME, sceneAudit: audit },
+    });
+    expect(quality.tier).toBe("graybox_rejected");
+    expect(quality.checks.find((c) => c.id === "visual_scene_craft_audit")).toMatchObject({
+      required: true,
+      passed: false,
+    });
+
+    const evidence = await runFinalizedFixture({ profile: PROFILE_CEL, sceneAudit: audit });
+    expect(evidence.promotable).toBe(false);
+    expect(evidence.verificationLevel).toBe("failed");
+    expect(evidence.qualityAssessment?.tier).toBe("graybox_rejected");
+    expect(evidence.visualAssessment?.verdict).not.toBe("ship");
+    expect(evidence.visualAssessment?.verdict).toBe("rejected");
+    expect(evidence.visualAssessment?.rubricVersion).toBe(VISUAL_CRAFT_POLICY.sceneAuditRubricVersion);
+    expect(evidence.visualAssessment?.score0to100).toBeLessThan(75);
+    expect(evidence.sceneAudit?.blockingDefectCodes).toEqual(
+      expect.arrayContaining([
+        "SHADOWLESS_SUNLIT_WORLD",
+        "UNLIT_WORLD_MATERIALS",
+        "PRIMITIVE_DRESSING_SPAM",
+      ]),
+    );
+    const blockingText = evidence.visualAssessment?.blockingIssues.join(" ") ?? "";
+    expect(blockingText).toContain("SHADOWLESS_SUNLIT_WORLD");
+    expect(blockingText).toContain("UNLIT_WORLD_MATERIALS");
+    expect(blockingText).toContain("PRIMITIVE_DRESSING_SPAM");
+  });
+
+  it("rejects hidden shadow casters (visible=false or hidden parent group or zero scale) and zero-delta shadow maps", () => {
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.4 };
+    const hiddenCaster = {
+      type: "Mesh",
+      name: "HiddenTree",
+      visible: false,
+      castShadow: true,
+      receiveShadow: false,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 900 } }, index: { count: 2700 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const hiddenParentGroup = {
+      type: "Group",
+      name: "HiddenGroup",
+      visible: false,
+      children: [
+        {
+          type: "Mesh",
+          name: "CasterInHiddenGroup",
+          visible: true,
+          castShadow: true,
+          receiveShadow: false,
+          geometry: { type: "BufferGeometry", attributes: { position: { count: 900 } }, index: { count: 2700 } },
+          material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+        },
+      ],
+    };
+    const zeroScaleCaster = {
+      type: "Mesh",
+      name: "ZeroScaleCaster",
+      visible: true,
+      scale: { x: 0, y: 1, z: 1 },
+      castShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 900 } }, index: { count: 2700 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const litRoad = {
+      type: "Mesh",
+      name: "AsphaltRoad",
+      visible: true,
+      castShadow: false,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 1200 } }, index: { count: 3600 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const scene = { type: "Scene", visible: true, children: [sunLight, hiddenCaster, hiddenParentGroup, zeroScaleCaster, litRoad] };
+    linkParents(scene);
+
+    const renderer = makeMockRenderer({
+      shadowMapEnabled: true,
+      pixelColor: (_x, y) => (y < 9 ? [230, 190, 140] : [70, 75, 82]),
+    });
+    const camera = makePerspectiveCamera();
+
+    const hiddenAudit = runInPageAudit({ renderer, scene, camera }, "stylized-cel");
+    expect(hiddenAudit.activeShadowLightCount).toBe(1);
+    expect(hiddenAudit.visibleShadowCasterCount).toBe(0);
+    expect(hiddenAudit.visibleShadowReceiverCount).toBe(1);
+    expect(hiddenAudit.defects.some((d) => d.code === "SHADOWLESS_SUNLIT_WORLD" && d.severity === "blocking")).toBe(true);
+
+    // Now unhide a real caster, BUT mock renderer produces ZERO pixel difference with shadows on vs off.
+    hiddenCaster.visible = true;
+    const zeroDeltaAudit = runInPageAudit({ renderer, scene, camera }, "stylized-cel");
+    expect(zeroDeltaAudit.visibleShadowCasterCount).toBe(1);
+    expect(zeroDeltaAudit.shadowReceiverDeltaRatio).toBe(0);
+    expect(zeroDeltaAudit.defects.some((d) => d.code === "SHADOWLESS_SUNLIT_WORLD" && d.severity === "blocking")).toBe(true);
+    // Verify renderer shadowMap.enabled was cleanly restored in finally!
+    expect(renderer.getStats().shadowEnabled).toBe(true);
+    expect(renderer.getStats()).toMatchObject({ renderCalls: 3, lastRenderedShadowState: false });
+  });
+
+  it("catches renamed primitive BufferGeometry spam (12-vertex icosahedron & spherical shells) without false-positiving on sculpted kitbash GLBs", () => {
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.4 };
+    const litRoad = {
+      type: "Mesh",
+      name: "Road",
+      visible: true,
+      castShadow: false,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 2000 } }, index: { count: 6000 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const renamedInstancedIcos = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "FoliageClumps",
+      visible: true,
+      count: 40,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: {
+        type: "BufferGeometry", // Renamed from IcosahedronGeometry!
+        attributes: { position: { count: 12 } },
+        index: { count: 60 },
+        boundingBox: { min: { x: -1, y: -1, z: -1 }, max: { x: 1, y: 1, z: 1 } },
+      },
+      material: { type: "MeshStandardMaterial" },
+    };
+    const sceneA = { type: "Scene", visible: true, children: [sunLight, litRoad, renamedInstancedIcos] };
+    linkParents(sceneA);
+    const auditA = runInPageAudit({ scene: sceneA }, "stylized-cel");
+    expect(auditA.repeatedPrimitiveDressingInstances).toBe(40);
+    expect(auditA.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
+    // 28 individual renamed spherical BufferGeometry blobs with varying radii STILL hash to the same normalized aspect.
+    const scatteredBlobs = Array.from({ length: 28 }, (_, i) => {
+      const radius = 0.8 + (i % 7) * 0.25;
+      return {
+        type: "Mesh",
+        name: `CustomShrub_${i}`,
+        visible: true,
+        castShadow: true,
+        receiveShadow: true,
+        geometry: {
+          type: "BufferGeometry",
+          attributes: { position: { count: 24, itemSize: 3, array: makeSphericalVertices(radius, 24) } },
+          index: { count: 108 },
+          boundingBox: { min: { x: -radius, y: -radius, z: -radius }, max: { x: radius, y: radius, z: radius } },
+        },
+        material: { type: "MeshStandardMaterial" },
+      };
+    });
+    const sceneB = { type: "Scene", visible: true, children: [sunLight, litRoad, ...scatteredBlobs] };
+    linkParents(sceneB);
+    const auditB = runInPageAudit({ scene: sceneB }, "stylized-cel");
+    expect(auditB.repeatedPrimitiveDressingInstances).toBe(28);
+    expect(auditB.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
+    // Sculpted high-tri textured kitbash pines + sky dome + smooth outlines + VFX + small emissive headlights -> ZERO false positives!
+    const kitbashPines = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "Pine_Cluster_A",
+      visible: true,
+      count: 60,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 1400 } },
+        index: { count: 4200 },
+        boundingBox: { min: { x: -2.2, y: 0, z: -2.0 }, max: { x: 2.2, y: 6.4, z: 2.0 } },
+      },
+      material: { type: "MeshToonMaterial", map: { isTexture: true } },
+    };
+    const skyDome = {
+      type: "Mesh",
+      name: "CelSkyDome",
+      visible: true,
+      geometry: { type: "SphereGeometry", parameters: { radius: 450 }, attributes: { position: { count: 64 } } },
+      material: { isMeshBasicMaterial: true, type: "MeshBasicMaterial", side: 1, depthWrite: false },
+    };
+    const outlineMesh = {
+      type: "Mesh",
+      name: "HeroOutline",
+      visible: true,
+      userData: { __pressmakeOutline: true },
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 4000 } }, index: { count: 12000 } },
+      material: { isMeshBasicMaterial: true, type: "MeshBasicMaterial", name: "PressMakeSmoothOutline", side: 1 },
+    };
+    const vfxSmoke = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "DriftSmokePlume",
+      visible: true,
+      count: 80,
+      geometry: { type: "IcosahedronGeometry", attributes: { position: { count: 60 } } },
+      material: { isMeshBasicMaterial: true, type: "MeshBasicMaterial", transparent: true, opacity: 0.65, depthWrite: false },
+    };
+    const headlight = {
+      type: "Mesh",
+      name: "Headlight_L",
+      visible: true,
+      matrixWorld: makeIdentityMatrix4(),
+      geometry: {
+        type: "BoxGeometry",
+        parameters: { width: 0.3, height: 0.15, depth: 0.1 },
+        attributes: { position: { count: 24 } },
+        index: { count: 36 },
+      },
+      material: { isMeshBasicMaterial: true, type: "MeshBasicMaterial" },
+    };
+    const cleanScene = { type: "Scene", visible: true, children: [sunLight, litRoad, kitbashPines, skyDome, outlineMesh, vfxSmoke, headlight] };
+    linkParents(cleanScene);
+    const cleanAudit = runInPageAudit({ scene: cleanScene }, "stylized-cel");
+    expect(cleanAudit.repeatedPrimitiveDressingInstances).toBe(0);
+    expect(cleanAudit.unlitOpaqueWorldMeshRatio).toBe(0);
+    expect(cleanAudit.unlitOpaqueWorldTriangleRatio).toBe(0);
+    expect(cleanAudit.texturedWorldSurfaceCount).toBe(2);
+  });
+
+  it("prevents bright HTML HUD spoofing from bypassing world canvas contrast checks", async () => {
+    const hudPlaying = makeBrightHudOverFlatWorldPng(0);
+    const hudAction = makeBrightHudOverFlatWorldPng(8);
+    // Confirm the bright HUD fools V1 whole-page PNG metrics.
+    const v1Metrics = analyzePngVisualMetrics(hudPlaying);
+    expect(v1Metrics.lumaStdDev).toBeGreaterThanOrEqual(0.085);
+    expect(v1Metrics.distinctColorBins).toBeGreaterThanOrEqual(18);
+
+    // Meanwhile, the pure 3D WebGL canvas behind the HUD is flat uniform gray.
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.2 };
+    const road = {
+      type: "Mesh",
+      name: "FlatWorld",
+      visible: true,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 1600 } }, index: { count: 4800 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const scene = { type: "Scene", visible: true, children: [sunLight, road] };
+    linkParents(scene);
+    const flatRenderer = makeMockRenderer({
+      shadowMapEnabled: true,
+      pixelColor: () => [128, 128, 128],
+    });
+    const audit = runInPageAudit({ renderer: flatRenderer, scene, camera: makePerspectiveCamera() }, "unbound-neon");
+    expect(audit.worldLuminanceSpreadP95P10).toBe(0);
+    expect(audit.defects.some((d) => d.code === "LOW_WORLD_CONTRAST" && d.severity === "blocking")).toBe(true);
+
+    const neonProfile: PlaytestProfile = { ...PROFILE_CEL, lookPreset: "unbound-neon" };
+    const evidence = await runFinalizedFixture({
+      profile: neonProfile,
+      sceneAudit: audit,
+      playingPng: hudPlaying,
+      actionPng: hudAction,
+    });
+    expect(evidence.promotable).toBe(false);
+    expect(evidence.visualAssessment?.verdict).toBe("rejected");
+    expect(evidence.visualAssessment?.subscores.lightingMaterials).toBeLessThanOrEqual(20);
+    expect(evidence.visualAssessment?.subscores.gameplayReadability).toBeLessThanOrEqual(20);
+    expect(evidence.visualAssessment?.blockingIssues.join(" ")).toContain("LOW_WORLD_CONTRAST");
+  });
+
+  it("measures hero frustum projection width and catches clipped or off-scale hero framing", () => {
+    const camera = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 10);
+    const makeHeroAt = (x: number, halfWidth: number) => ({
+      type: "Mesh",
+      name: "Hero",
+      visible: true,
+      matrixWorld: makeIdentityMatrix4(x, 0, 0),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 2400 } },
+        index: { count: 7200 },
+        boundingBox: { min: { x: -halfWidth, y: -1, z: -1 }, max: { x: halfWidth, y: 1, z: 1 } },
+      },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    });
+    const centeredHero = makeHeroAt(0, 2.2);
+    const centeredScene = { type: "Scene", visible: true, children: [centeredHero] };
+    linkParents(centeredScene);
+    const centeredAudit = runInPageAudit({ scene: centeredScene, camera, getHeroObject: () => centeredHero }, "unbound-neon");
+    expect(centeredAudit.heroClipped).toBe(false);
+    expect(centeredAudit.heroViewportWidthRatio).toBeGreaterThan(0.15);
+    expect(centeredAudit.heroViewportWidthRatio).toBeLessThan(0.5);
+    expect(centeredAudit.defects.some((d) => d.code === "HERO_FRAMING_OFF")).toBe(false);
+
+    const clippedHero = makeHeroAt(11, 2.2);
+    const clippedScene = { type: "Scene", visible: true, children: [clippedHero] };
+    linkParents(clippedScene);
+    const clippedAudit = runInPageAudit({ scene: clippedScene, camera, getHeroObject: () => clippedHero }, "unbound-neon");
+    expect(clippedAudit.heroClipped).toBe(true);
+    expect(clippedAudit.defects.some((d) => d.code === "HERO_FRAMING_OFF" && d.severity === "blocking")).toBe(true);
+  });
+
+  it("PASSES valid sunlit stylized-cel and valid night unbound-neon worlds, and blocks untextured unbound-neon", async () => {
+    const camera = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 10);
+    const hero = {
+      type: "Mesh",
+      name: "HeroCoupe",
+      visible: true,
+      castShadow: true,
+      receiveShadow: true,
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 5000 } },
+        index: { count: 15_000 },
+        boundingBox: { min: { x: -1.8, y: 0, z: -2.2 }, max: { x: 1.8, y: 1.3, z: 2.2 } },
+      },
+      material: { type: "MeshToonMaterial", map: { isTexture: true } },
+    };
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.6 };
+    const asphaltRoad = {
+      type: "Mesh",
+      name: "AsphaltPath",
+      visible: true,
+      castShadow: false,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 3200 } }, index: { count: 9600 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true }, normalMap: { isTexture: true } },
+    };
+    const celTerrain = {
+      type: "Mesh",
+      name: "CoastalCliffs",
+      visible: true,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 6400 } }, index: { count: 19_200 } },
+      material: { type: "MeshToonMaterial" },
+    };
+    const kitbashTrees = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "CoastalPines",
+      visible: true,
+      count: 48,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 1500 } }, index: { count: 4500 } },
+      material: { type: "MeshToonMaterial", map: { isTexture: true } },
+    };
+    const celScene = { type: "Scene", visible: true, children: [sunLight, hero, asphaltRoad, celTerrain, kitbashTrees] };
+    linkParents(celScene);
+    const celRenderer = makeMockRenderer({
+      shadowMapEnabled: true,
+      pixelColor: (x, y, shadowsOn) => {
+        if (y < 7) return [245, 200, 145]; // bright sunlit sky
+        if (shadowsOn && x >= 10 && x <= 20 && y >= 10 && y <= 15) return [42, 46, 78]; // real cast shadow patch
+        return [165, 145, 118]; // sunlit ground
+      },
+    });
+
+    const celAudit = runInPageAudit({ renderer: celRenderer, scene: celScene, camera, getHeroObject: () => hero }, "stylized-cel");
+    expect(celAudit.shadowMapEnabled).toBe(true);
+    expect(celAudit.shadowReceiverDeltaRatio).toBeGreaterThanOrEqual(0.05);
+    expect(celAudit.worldLuminanceSpreadP95P10).toBeGreaterThan(0.35);
+    expect(celAudit.defects).toEqual([]);
+
+    const celEvidence = await runFinalizedFixture({ profile: PROFILE_CEL, sceneAudit: celAudit });
+    expect(celEvidence.promotable).toBe(true);
+    expect(celEvidence.qualityAssessment?.tier).toBe("deliverable");
+    expect(celEvidence.visualAssessment?.verdict).toBe("ship");
+    expect(celEvidence.visualAssessment?.rubricVersion).toBe("visual-craft-v2");
+    expect(celEvidence.visualAssessment?.score0to100).toBeGreaterThanOrEqual(85);
+    expect(celEvidence.sceneAudit?.passed).toBe(true);
+
+    // Valid night unbound-neon: no directional sun shadow map required; textured wet road + lit facades + contrast PASS!
+    const neonWetRoad = {
+      type: "Mesh",
+      name: "PlanarWetRoad",
+      visible: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 2400 } }, index: { count: 7200 } },
+      material: { type: "ShaderMaterial", uniforms: { tDiffuse: { value: { isTexture: true } } } },
+    };
+    const neonScene = { type: "Scene", visible: true, children: [hero, neonWetRoad] };
+    linkParents(neonScene);
+    const neonRenderer = makeMockRenderer({
+      shadowMapEnabled: false,
+      pixelColor: (x, y) => (y < 6 && x % 4 === 0 ? [255, 70, 210] : [18, 22, 34]),
+    });
+    const neonAudit = runInPageAudit({ renderer: neonRenderer, scene: neonScene, camera, getHeroObject: () => hero }, "unbound-neon");
+    expect(neonAudit.shadowMapEnabled).toBe(false);
+    expect(neonAudit.texturedWorldSurfaceCount).toBeGreaterThanOrEqual(2);
+    expect(neonAudit.defects).toEqual([]);
+
+    const neonProfile: PlaytestProfile = { ...PROFILE_CEL, lookPreset: "unbound-neon" };
+    const neonEvidence = await runFinalizedFixture({ profile: neonProfile, sceneAudit: neonAudit });
+    expect(neonEvidence.promotable).toBe(true);
+    expect(neonEvidence.qualityAssessment?.tier).toBe("deliverable");
+    expect(neonEvidence.visualAssessment?.verdict).toBe("ship");
+
+    // Untextured unbound-neon MUST fail with blocking UNTEXTURED_WORLD_SURFACES!
+    const untexturedNeonFindings = evaluateSceneAuditFindings(
+      { ...neonAudit, texturedWorldSurfaceCount: 0 },
+      "unbound-neon",
+    );
+    expect(untexturedNeonFindings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "UNTEXTURED_WORLD_SURFACES", severity: "blocking" }),
+      ]),
+    );
+  });
+
+  it("collects live probe inside collectViewportQuality, enforces anti-tamper in evaluatePromotionGate, and stays 100% V1 backward compatible", async () => {
+    // 1. Probe-absent page returns probeDetected=false cleanly.
+    const emptyAudit = runInPageAudit(undefined, "stylized-cel");
+    expect(emptyAudit.probeDetected).toBe(false);
+    expect(emptyAudit.defects).toEqual([]);
+
+    // 2. collectViewportQuality automatically runs IN_PAGE_RUN_SCENE_AUDIT_FN when probe exists.
+    let tick = 4;
+    const raf = new Map<number, () => void>();
+    let rafId = 0;
+    const bushSpam = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "Bushes",
+      visible: true,
+      count: 64,
+      geometry: { type: "IcosahedronGeometry", attributes: { position: { count: 60 } } },
+      material: { type: "MeshStandardMaterial" },
+    };
+    const liveScene = { type: "Scene", visible: true, children: [bushSpam] };
+    linkParents(liveScene);
+    const renderer = makeMockRenderer({ shadowMapEnabled: false, pixelColor: () => [0, 0, 0] });
+    const context = createContext({
+      __PRESSMAKE_SCENE_PROBE__: { scene: liveScene, camera: makePerspectiveCamera(), renderer, createAuditRenderTarget: mockTarget },
+      __pmGetGameplayAuditContext: () => renderer.getContext(),
+      __PRESSMAKE__: {
+        step(ticks: number) {
+          tick += ticks;
+        },
+        getSnapshot(): GameSnapshot {
+          return {
+            schemaVersion: 1,
+            phase: "playing",
+            tick,
+            seed: 42,
+            sceneId: "main",
+            recentEvents: [],
+            objects: [],
+            metrics: {
+              audioContextState: "running",
+              audioMuted: false,
+              audioUnlocked: true,
+              audioOutputPeak: 0.2,
+              audioPeakDelta: 0.12,
+              audioCueCount: tick,
+              postProcessActive: true,
+              iblLoaded: true,
+              lookPreset: "stylized-cel",
+              renderCapabilityTier: "high-desktop",
+              foregroundBoxCityRatio: 0.05,
+              heroAssetKind: "glb",
+            },
+          };
+        },
+      },
+      requestAnimationFrame(cb: () => void) {
+        raf.set(++rafId, cb);
+        return rafId;
+      },
+      cancelAnimationFrame(id: number) {
+        raf.delete(id);
+      },
+      setTimeout(finish: () => void) {
+        for (const cb of [...raf.values()]) cb();
+        raf.clear();
+        finish();
+      },
+    });
+    context.window = context;
+    const collected = await collectViewportQuality({
+      viewport: "desktop",
+      profile: PROFILE_CEL,
+      seed: 42,
+      evaluate: async (script) => runInContext(script, context),
+      capture: async (label) => makeRichScenePng(label === "playing" ? 0 : 10),
+    });
+    expect(collected.runtime.sceneAudit?.probeDetected).toBe(true);
+    expect(collected.runtime.sceneAudit?.repeatedPrimitiveDressingInstances).toBe(64);
+    expect(collected.runtime.sceneAudit?.actionFrame).toEqual({
+      sha256Hex: sha256Hex(collected.frames.actionPng!), tick: collected.frames.actionTick,
+    });
+    expect(collected.runtime.sceneAudit?.defects.map((d) => d.code)).toContain("PRIMITIVE_DRESSING_SPAM");
+
+    // 3. Legacy V1 evidence without sceneAudit remains 100% readable and promotable.
+    const legacyV1 = await runFinalizedFixture({ profile: PROFILE_CEL });
+    expect(legacyV1.promotable).toBe(true);
+    expect(legacyV1.sceneAudit).toBeUndefined();
+    expect(legacyV1.visualAssessment?.rubricVersion).toBe("visual-craft-v1");
+    expect(PlaytestEvidenceSchema.safeParse(legacyV1).success).toBe(true);
+
+    // 4. Anti-tamper: forging verdict=ship & defects=[] while sceneAudit metrics fail is STILL blocked by evaluatePromotionGate!
+    const tamperedReport: SceneAuditViewportReport = {
+      schemaVersion: 2,
+      viewportId: "desktop",
+      probeDetected: true,
+      shadowMapEnabled: false,
+      activeShadowLightCount: 0,
+      visibleShadowCasterCount: 0,
+      visibleShadowReceiverCount: 0,
+      unlitOpaqueWorldMeshRatio: 0.6,
+      unlitOpaqueWorldTriangleRatio: 0.7,
+      repeatedPrimitiveDressingInstances: 505,
+      texturedWorldSurfaceCount: 0,
+      defects: [], // Forged empty defects!
+    };
+    const forgedEvidence = {
+      ...legacyV1,
+      sceneAudit: {
+        schemaVersion: 2 as const,
+        probeDetected: true,
+        viewports: [tamperedReport],
+        blockingDefectCodes: [],
+        warningDefectCodes: [],
+        defects: [],
+        passed: true, // Forged pass!
+      },
+    };
+    const decision = evaluatePromotionGate(forgedEvidence, PROFILE_CEL, {
+      artifactDigestHex: DIGEST,
+      testSuiteVersion: "2.0.0",
+      seed: 42,
+      startSceneId: "main",
+    });
+    expect(decision.promotable).toBe(false);
+    expect(decision.reasons.join(" ")).toContain("SHADOWLESS_SUNLIT_WORLD");
+    expect(decision.reasons.join(" ")).toContain("UNLIT_WORLD_MATERIALS");
+    expect(decision.reasons.join(" ")).toContain("PRIMITIVE_DRESSING_SPAM");
+  });
+});
+
+describe("trusted scene audit coverage", () => {
+  const expected = { artifactDigestHex: DIGEST, testSuiteVersion: "2.0.0", seed: 42, startSceneId: "main" };
+  const profile: PlaytestProfile = { ...PROFILE_CEL, sceneAuditPolicy: { lighting: "daylight", setting: "land" } };
+  const report: SceneAuditViewportReport = {
+    schemaVersion: 2, probeDetected: true, shadowMapEnabled: true,
+    activeShadowLightCount: 1, visibleShadowCasterCount: 3, visibleShadowReceiverCount: 2, shadowReceiverDeltaRatio: 0.05,
+    unlitOpaqueWorldMeshRatio: 0, unlitOpaqueWorldTriangleRatio: 0,
+    repeatedPrimitiveDressingInstances: 0, texturedWorldSurfaceCount: 2,
+    heroViewportWidthRatio: 0.3, heroClipped: false, worldLuminanceSpreadP95P10: 0.45, defects: [],
+  };
+
+  it("requires V2 from trusted policy when probe collection is absent while legacy V1 remains promotable", async () => {
+    const legacy = await runFinalizedFixture({ profile: PROFILE_CEL });
+    expect(legacy.promotable).toBe(true);
+    expect(legacy.visualAssessment?.rubricVersion).toBe("visual-craft-v1");
+    expect(evaluatePromotionGate(legacy, profile, expected).reasons).toContain("Project policy requires a visual-craft-v2 scene audit");
+
+    const incomplete = await runFinalizedFixture({ profile, sceneAudit: report, missingAuditViewport: "mobile" });
+    expect(incomplete.promotable).toBe(false);
+    expect(incomplete.visualAssessment?.rubricVersion).toBe("visual-craft-v2");
+    expect(incomplete.qualityAssessment?.checks.find(check => check.id === "visual_scene_craft_audit"))
+      .toMatchObject({ required: true, passed: false });
+  });
+
+  it("rejects V2 with missing, cross-viewport or stale action-frame reports even when the summary passes", async () => {
+    const evidence = await runFinalizedFixture({ profile, sceneAudit: report });
+    expect(evidence.promotable).toBe(true);
+    const visual = evidence.visualAssessment!;
+    const [desktop, mobile] = visual.viewportEvidence!;
+    for (const mobileAudit of [
+      undefined,
+      desktop!.sceneAudit,
+      { ...mobile!.sceneAudit!, actionFrame: { ...mobile!.sceneAudit!.actionFrame!, sha256Hex: "0".repeat(64) } },
+    ]) {
+      const decision = evaluatePromotionGate({
+        ...evidence,
+        visualAssessment: { ...visual, viewportEvidence: [desktop!, { ...mobile!, sceneAudit: mobileAudit }] },
+      }, PROFILE_CEL, expected);
+      expect(decision.promotable).toBe(false);
+      expect(decision.reasons).toContain("Missing scene audit bound to the action frame for viewport mobile");
+    }
+  });
+
+  it("still rejects daylight land scenes that lack a measurable shadow comparison", () => {
+    const missingPixels = { ...report, shadowReceiverDeltaRatio: undefined };
+    expect(evaluateSceneAuditFindings(missingPixels, "stylized-cel", profile.sceneAuditPolicy))
+      .toContainEqual(expect.objectContaining({ code: "SHADOWLESS_SUNLIT_WORLD", severity: "blocking" }));
+  });
+
+  it("uses the bound subject contrast when a moonlit world has low whole-frame luminance variance", async () => {
+    const frame = (shift: number) => encodeSyntheticPng(96, 54, (x, y) => [
+      12 + (x * 2 + y + shift) % 85,
+      12 + (y * 3) % 40,
+      16 + (x + y * 2 + shift) % 80,
+    ]);
+    const playingPng = frame(0), actionPng = frame(30);
+    expect(analyzePngVisualMetrics(playingPng).lumaStdDev).toBeLessThan(0.085);
+    const evidence = await runFinalizedFixture({
+      profile: { ...profile, sceneAuditPolicy: resolveSceneAuditPolicy("A moonlit cabin", "stylized-cel") },
+      sceneAudit: {
+        ...report, shadowMapEnabled: false, activeShadowLightCount: 0, visibleShadowCasterCount: 0,
+        visibleShadowReceiverCount: 0, worldLuminanceSpreadP95P10: 0.024, heroLuminanceSpreadP95P10: 0.13,
+      },
+      playingPng, actionPng,
+    });
+    expect(evidence.promotable).toBe(true);
+  });
+});
+
+describe("Three.js r174 scene audit in Chromium WebGL2", () => {
+  let browser: Browser;
+  let page: Page;
+  const origin = "http://pressmake-audit.test";
+  const runtimeDir = new URL("../../three-runtime/dist/", import.meta.url);
+  const requireThree = createRequire(new URL("../../three-runtime/package.json", import.meta.url));
+  const threeDir = path.dirname(path.dirname(requireThree.resolve("three")));
+
+  beforeAll(async () => {
+    const { executablePath } = await resolveChromiumBinary();
+    browser = await chromium.launch({
+      headless: true,
+      chromiumSandbox: true,
+      ...(executablePath ? { executablePath } : {}),
+      args: chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1"),
+    });
+  });
+
+  beforeEach(async () => {
+    page = await browser.newPage({ viewport: { width: 320, height: 180 } });
+    await page.addInitScript(IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN);
+    await page.route(origin + "/**", async route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname.startsWith("/three/")) {
+        await route.fulfill({ path: path.join(threeDir, pathname.slice("/three/".length)), contentType: "text/javascript" });
+      } else if (pathname.startsWith("/runtime/")) {
+        await route.fulfill({ body: await readFile(new URL(pathname.slice("/runtime/".length), runtimeDir)), contentType: "text/javascript" });
+      } else {
+        await route.fulfill({ contentType: "text/html", body: `
+          <style>body{margin:0}canvas{display:block}</style>
+          <script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/addons/":"/three/examples/jsm/"}}</script>
+          <script type="module">
+          import * as THREE from "three";
+          import { registerSceneProbe } from "/runtime/scene-probe.js";
+
+          const renderer = new THREE.WebGLRenderer({ preserveDrawingBuffer: true });
+          renderer.setSize(innerWidth, innerHeight);
+          document.body.append(renderer.domElement);
+          const gl = renderer.getContext();
+          renderer.shadowMap.enabled = true;
+          renderer.shadowMap.type = THREE.PCFShadowMap;
+
+          const scene = new THREE.Scene();
+          scene.background = new THREE.Color("#183050");
+          const camera = new THREE.PerspectiveCamera(49, innerWidth / innerHeight, 0.1, 1000);
+          camera.position.set(5, 6, 9);
+          camera.lookAt(0, 0, 0);
+          const sun = new THREE.DirectionalLight(0xffffff, 2);
+          sun.position.set(-4, 7, -2);
+          sun.castShadow = true;
+          sun.shadow.mapSize.set(512, 512);
+          sun.shadow.camera.left = sun.shadow.camera.bottom = -9;
+          sun.shadow.camera.right = sun.shadow.camera.top = 9;
+          sun.shadow.camera.updateProjectionMatrix();
+          const ambient = new THREE.AmbientLight(0xffffff, 0.24);
+          scene.add(ambient, sun, sun.target);
+
+          const receiver = new THREE.Mesh(new THREE.PlaneGeometry(32, 32), new THREE.MeshLambertMaterial({ color: "#c1aa83" }));
+          receiver.rotation.x = -Math.PI / 2;
+          receiver.receiveShadow = true;
+          const hero = new THREE.Group();
+          const caster = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.5, 2.4), new THREE.MeshLambertMaterial({ color: "#aa362c" }));
+          caster.position.y = 1.25;
+          caster.castShadow = true;
+          hero.add(caster);
+          scene.add(receiver, hero);
+          registerSceneProbe({ renderer, scene, camera, getHeroObject: () => hero });
+          renderer.render(scene, camera);
+
+          // Paint a distinct final frame after the scene pass, as a compositor would.
+          const screen = new THREE.Scene();
+          const screenCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+          screen.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ color: 0xef1966 })));
+          renderer.render(screen, screenCamera);
+          window.__pmMarkGameplayCanvas();
+          window.fixture = { THREE, renderer, gl, scene, camera, sun, ambient, receiver, caster, hero, screen, screenCamera };
+          </script>`,
+        });
+      }
+    });
+    await page.goto(origin);
+    await page.waitForFunction("Boolean(window.fixture)");
+  });
+
+  afterEach(async () => { await page?.close(); });
+  afterAll(async () => { await browser?.close(); });
+
+  async function audit(preset: LookPresetId = "stylized-cel", policy?: ReturnType<typeof resolveSceneAuditPolicy>) {
+    const report = parseSceneAuditViewportReport(await page.evaluate(IN_PAGE_RUN_SCENE_AUDIT_FN), "desktop", preset, policy);
+    expect(report).toBeDefined();
+    return report!;
+  }
+
+  it("measures real r174 cast-shadow pixels and preserves the visible post-processed frame", async () => {
+    const { revision, gpu } = await page.evaluate<{ revision: string; gpu: string }>(`(() => {
+      const { THREE, gl } = window.fixture;
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      return { revision: THREE.REVISION, gpu: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) };
+    })()`);
+    expect(revision).toBe("174");
+    if (process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1") {
+      expect(gpu).not.toMatch(/swiftshader|software|llvmpipe|lavapipe|fallback/i);
+    }
+    const frame = "window.fixture.renderer.domElement.toDataURL()";
+    const before = await page.evaluate(frame);
+    const report = await audit("stylized-cel", { lighting: "daylight", setting: "land" });
+    expect(report.shadowReceiverDeltaRatio).toBeGreaterThan(0.01);
+    expect(report.defects.map(f => f.code)).not.toContain("SHADOWLESS_SUNLIT_WORLD");
+    expect(await page.evaluate(frame)).toBe(before);
+    expect((await audit()).shadowReceiverDeltaRatio).toBe(report.shadowReceiverDeltaRatio);
+  });
+
+  it("rejects detached renderers, visible decoys, fake contexts and replacement gameplay canvases", async () => {
+    await page.evaluate(`(() => {
+      const { THREE, scene, camera } = window.fixture;
+      const trueProbe = window.__PRESSMAKE_SCENE_PROBE__;
+      const decoy = new THREE.WebGLRenderer();
+      decoy.setSize(100, 80);
+      decoy.render(scene, camera);
+      window.testDecoy = { trueProbe, decoy };
+      window.__PRESSMAKE_SCENE_PROBE__ = { ...trueProbe, renderer: decoy };
+    })()`);
+    expect((await audit()).probeDetected).toBe(false);
+    await page.evaluate("document.body.append(window.testDecoy.decoy.domElement); window.__pmMarkGameplayCanvas()");
+    expect((await audit()).probeDetected).toBe(false);
+    await page.evaluate(`(() => {
+      const { trueProbe, decoy } = window.testDecoy;
+      window.__PRESSMAKE_SCENE_PROBE__ = { ...trueProbe, renderer: {
+        domElement: trueProbe.renderer.domElement, getContext: () => decoy.getContext(),
+      } };
+    })(); window.__pmMarkGameplayCanvas()`);
+    expect((await audit()).probeDetected).toBe(false);
+    await page.evaluate(`(() => {
+      const { trueProbe, decoy } = window.testDecoy;
+      trueProbe.renderer.domElement.remove();
+      window.__PRESSMAKE_SCENE_PROBE__ = { ...trueProbe, renderer: decoy };
+    })()`);
+    expect((await audit()).probeDetected).toBe(false);
+    await page.evaluate("window.__pmMarkGameplayCanvas()");
+    expect((await audit()).probeDetected).toBe(true);
+  });
+
+  it("rejects a registration swapped around capture and a decoy scene on the same renderer", async () => {
+    await page.evaluate(`(() => {
+      const { THREE } = window.fixture;
+      window.__PRESSMAKE_SCENE_PROBE__ = { ...window.__PRESSMAKE_SCENE_PROBE__, scene: new THREE.Scene() };
+    })()`);
+    expect((await audit()).probeDetected).toBe(false);
+    await page.evaluate("window.__pmMarkGameplayCanvas()");
+    expect((await audit()).probeDetected).toBe(false);
+  });
+
+  it("restores cube face, mip, logical and GL bounds, clear and shadow state even when the first render throws", async () => {
+    await page.evaluate(`(() => {
+      const { THREE, renderer, gl } = window.fixture;
+      const cube = new THREE.WebGLCubeRenderTarget(64, { generateMipmaps: true });
+      cube.viewport.set(1, 2, 12, 11);
+      cube.scissor.set(3, 1, 8, 7);
+      cube.scissorTest = false;
+      renderer.setRenderTarget(cube, 4, 2);
+      renderer.setViewport(2, 3, 11, 10);
+      renderer.setScissor(4, 2, 6, 5);
+      renderer.setScissorTest(true);
+      renderer.setClearColor(0x314159, 0.41);
+      renderer.autoClear = false;
+      renderer.autoClearColor = renderer.autoClearDepth = renderer.autoClearStencil = false;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
+      window.readState = () => ({
+        sameTarget: renderer.getRenderTarget() === cube,
+        face: renderer.getActiveCubeFace(), mip: renderer.getActiveMipmapLevel(),
+        viewport: renderer.getViewport(new THREE.Vector4()).toArray(),
+        currentViewport: renderer.getCurrentViewport(new THREE.Vector4()).toArray(),
+        glViewport: [...gl.getParameter(gl.VIEWPORT)],
+        scissor: renderer.getScissor(new THREE.Vector4()).toArray(),
+        glScissor: [...gl.getParameter(gl.SCISSOR_BOX)],
+        scissorTest: renderer.getScissorTest(), glScissorTest: gl.isEnabled(gl.SCISSOR_TEST),
+        cubeViewport: cube.viewport.toArray(), cubeScissor: cube.scissor.toArray(), cubeScissorTest: cube.scissorTest,
+        clear: renderer.getClearColor(new THREE.Color()).getHex(), alpha: renderer.getClearAlpha(),
+        autoClear: [renderer.autoClear, renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil],
+        shadows: [renderer.shadowMap.enabled, renderer.shadowMap.autoUpdate, renderer.shadowMap.needsUpdate, renderer.shadowMap.type],
+      });
+    })()`);
+    const baseline = await page.evaluate("window.readState()");
+    expect(baseline).toMatchObject({ sameTarget: true, face: 4, mip: 2, glScissorTest: true });
+    expect((await audit()).shadowReceiverDeltaRatio).toBeGreaterThan(0.01);
+    expect(await page.evaluate("window.readState()")).toEqual(baseline);
+    await page.evaluate("window.fixture.scene.onBeforeRender = () => { throw new Error('first pass failed'); }");
+    expect((await audit()).worldLuminanceSpreadP95P10).toBeUndefined();
+    expect(await page.evaluate("window.readState()")).toEqual(baseline);
+  });
+
+  it("excludes 40 live drift puffs from scenery and hero bounds", async () => {
+    const baseline = await audit();
+    const counts = await page.evaluate(`(async () => {
+      const { scene, hero } = window.fixture;
+      const { createMergedCelSmoke } = await import("/runtime/stylized-vfx.js");
+      const smoke = createMergedCelSmoke(scene, null, { maxPuffs: 64, style: "bold-drift-plume" });
+      hero.add(smoke.group);
+      smoke.group.position.x = 18;
+      for (let i = 0; i < 40; i++) smoke.emit([i * 0.03, 0.4, 0], [1, 0, 0], 1, 2);
+      smoke.update(1 / 60);
+      return [smoke.activeCount(), smoke.fillMesh.count, smoke.outlineMesh.count];
+    })()`);
+    expect(counts).toEqual([40, 40, 40]);
+    const report = await audit();
+    expect(report.repeatedPrimitiveDressingInstances).toBe(0);
+    expect(report.heroViewportWidthRatio).toBe(baseline.heroViewportWidthRatio);
+    expect(report.heroClipped).toBe(false);
+    expect(report.defects.map(f => f.code)).not.toContain("PRIMITIVE_DRESSING_SPAM");
+  });
+
+  it("measures a moonlit subject against its surroundings and accepts visibly lit open water", async () => {
+    await page.evaluate(`(() => {
+      const { THREE, renderer, scene, camera, caster, receiver, sun, ambient } = window.fixture;
+      renderer.shadowMap.enabled = false;
+      sun.intensity = 0;
+      ambient.intensity = 0.05;
+      scene.background = new THREE.Color(0x050508);
+      receiver.material.color.set(0x222229);
+      caster.material.emissive.set(0x636069);
+      renderer.render(scene, camera);
+    })()`);
+    const moonlit = await audit("stylized-cel", resolveSceneAuditPolicy("A moonlit cabin", "stylized-cel"));
+    expect(moonlit.heroLuminanceSpreadP95P10).toBeGreaterThan(0.07);
+    expect(moonlit.defects.filter(f => f.severity === "blocking")).toEqual([]);
+
+    await page.evaluate(`(async () => {
+      const { renderer, scene, camera, receiver, sun, ambient } = window.fixture;
+      const { createOceanSurface } = await import("/runtime/ocean-surface.js");
+      const { OceanWaveField } = await import("/runtime/ocean-physics.js");
+      receiver.visible = false;
+      sun.intensity = 2;
+      ambient.intensity = 0.24;
+      renderer.shadowMap.enabled = true;
+      createOceanSurface(scene, new OceanWaveField({ seed: 42 }), { size: 100, segments: 16 });
+      renderer.render(scene, camera);
+    })()`);
+    const ocean = await audit("stylized-cel", resolveSceneAuditPolicy("Sunlit skiff race", "stylized-cel", "ocean-skiff-3d"));
+    expect(ocean.visibleShadowReceiverCount).toBe(0);
+    expect(ocean.defects.map(f => f.code)).not.toContain("SHADOWLESS_SUNLIT_WORLD");
+    expect(ocean.defects.map(f => f.code)).not.toContain("UNTEXTURED_WORLD_SURFACES");
+  });
+
+  it("renders the cel dome through the far plane at 500 and 1000 world units", async () => {
+    const pixels = await page.evaluate(`(async () => {
+      const { THREE, renderer, gl } = window.fixture;
+      const { createCelSky } = await import("/runtime/world-presentation.js");
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0);
+      const camera = new THREE.PerspectiveCamera(53, innerWidth / innerHeight, 0.1, 1000);
+      camera.position.set(100, 40, 25);
+      camera.lookAt(100, 41, 24);
+      const sky = createCelSky(scene, { cloudQuality: "off" });
+      const pixels = [500, 1000].map(far => {
+        camera.far = far;
+        camera.updateProjectionMatrix();
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        gl.readPixels(160, 150, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return [...pixel];
+      });
+      sky.dispose();
+      return pixels;
+    })()`) as number[][];
+    for (const pixel of pixels) expect(Math.max(...pixel.slice(0, 3))).toBeGreaterThan(40);
+    expect(pixels[0]).toEqual(pixels[1]);
+  });
+});

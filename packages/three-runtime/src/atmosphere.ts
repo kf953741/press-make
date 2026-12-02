@@ -355,6 +355,7 @@ export function createSurfaceTrailSystem(
   });
 
   const mesh = new THREE.InstancedMesh(geo, mat, maxPoints);
+  mesh.userData.pressmakeRole = "vfx";
   mesh.count = 0;
   mesh.frustumCulled = false;
   scene.add(mesh);

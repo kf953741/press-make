@@ -80,6 +80,30 @@
     "./stylized-vfx": {
       "types": "./dist/stylized-vfx.d.ts",
       "import": "./dist/stylized-vfx.js"
+    },
+    "./scene-probe": {
+      "types": "./dist/scene-probe.d.ts",
+      "import": "./dist/scene-probe.js"
+    },
+    "./world-presentation": {
+      "types": "./dist/world-presentation.d.ts",
+      "import": "./dist/world-presentation.js"
+    },
+    "./terrain-surface": {
+      "types": "./dist/terrain-surface.d.ts",
+      "import": "./dist/terrain-surface.js"
+    },
+    "./path-surface": {
+      "types": "./dist/path-surface.d.ts",
+      "import": "./dist/path-surface.js"
+    },
+    "./facade-material": {
+      "types": "./dist/facade-material.d.ts",
+      "import": "./dist/facade-material.js"
+    },
+    "./hero-presentation": {
+      "types": "./dist/hero-presentation.d.ts",
+      "import": "./dist/hero-presentation.js"
     }
   },
   "scripts": {

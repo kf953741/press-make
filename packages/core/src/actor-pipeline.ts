@@ -12,7 +12,10 @@ import {
   type BlenderSpawnSpec,
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
-import { DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, type GlbInspectionReport } from "./glb.js";
+import {
+  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, transformGltfCoordinate,
+  type GlbInspectionReport,
+} from "./glb.js";
 import { inspectGlbSmoothNormals } from "./kitbash-pipeline.js";
 import {
   ensureParentDirsNoSymlink,
@@ -41,6 +44,7 @@ export function resolveActorScriptPath(configuredScriptPath?: string): string {
 export type ActorRole = "humanoid_actor" | "vehicle_prop" | "environment_prop";
 export type ActorStylePreset = "pbr" | "cel-stylized";
 export type ActorStyleMode = "stylized-cel" | "unbound-neon" | "pbr";
+export type ActorRigStatus = "articulated-wheels" | "skinned-rig" | "fused-single-mesh" | "static-prop";
 
 export interface ActorContractFile {
   schemaVersion: 1;
@@ -49,6 +53,11 @@ export interface ActorContractFile {
   stylePreset: ActorStylePreset;
   styleMode?: ActorStyleMode;
   hasSmoothNormals?: boolean;
+  wheelNodes?: string[];
+  wheelNodeIndices?: number[];
+  meshCount?: number;
+  materialCount?: number;
+  rigStatus?: ActorRigStatus;
   sourceGlbPath: string;
   sourceGlbSha256: string;
   heightMeters: number;
@@ -113,6 +122,13 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
       !["pbr", "cel-stylized"].includes(String(c.stylePreset)) ||
       (c.styleMode !== undefined && !["stylized-cel", "unbound-neon", "pbr"].includes(String(c.styleMode))) ||
       (c.hasSmoothNormals !== undefined && typeof c.hasSmoothNormals !== "boolean") ||
+      (c.wheelNodes !== undefined && (!Array.isArray(c.wheelNodes) || !c.wheelNodes.every(w => typeof w === "string" && w.trim().length > 0))) ||
+      (c.wheelNodeIndices !== undefined && (!Array.isArray(c.wheelNodeIndices) ||
+        !c.wheelNodeIndices.every(index => Number.isSafeInteger(index) && index >= 0) ||
+        new Set(c.wheelNodeIndices).size !== c.wheelNodeIndices.length)) ||
+      (c.meshCount !== undefined && (!Number.isSafeInteger(c.meshCount) || Number(c.meshCount) < 0)) ||
+      (c.materialCount !== undefined && (!Number.isSafeInteger(c.materialCount) || Number(c.materialCount) < 0)) ||
+      (c.rigStatus !== undefined && !["articulated-wheels", "skinned-rig", "fused-single-mesh", "static-prop"].includes(String(c.rigStatus))) ||
       typeof c.pipelineVersion !== "string" ||
       !Array.isArray(c.warnings) || !c.warnings.every(w => typeof w === "string") ||
       !["skinCount", "jointCount"].every(k => Number.isSafeInteger(c[k]) && Number(c[k]) >= 0) ||
@@ -150,12 +166,170 @@ function cleanBoneToken(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9_]/g, "");
 }
 
+const WHEEL_EXCLUDE_SUBSTRINGS = [
+  "steering", "wheel_well", "wheelwell", "wheel_arch", "wheelarch", "wheelhouse", "fender", "spoiler", "trim",
+];
+const WHEEL_TOKEN_PATTERN = /^(?:wheel|wheels|tire|tires|tyre|tyres|rim|rims|whl)(?:fl|fr|rl|rr|lf|rf|lr|l|r|\d+)?$/;
+function isWheelNodeName(name: string): boolean {
+  const n = name.trim().toLowerCase();
+  if (!n || WHEEL_EXCLUDE_SUBSTRINGS.some(bad => n.includes(bad))) return false;
+  return n.split(/[^a-z0-9]+/).some(tok => tok.length > 0 && WHEEL_TOKEN_PATTERN.test(tok));
+}
+
+export interface GlbRigMetadata {
+  wheelNodes: string[];
+  wheelNodeIndices: number[];
+  meshCount: number;
+  materialCount: number;
+  rigStatus: ActorRigStatus;
+}
+
+function deriveRigStatus(params: {
+  role: ActorRole;
+  inspection: GlbInspectionReport;
+  wheelNodes: readonly string[];
+}): ActorRigStatus {
+  const { role, inspection, wheelNodes } = params;
+  if (inspection.skinCount > 0 && inspection.hasSkinningAttributes && inspection.jointCount > 0) {
+    return "skinned-rig";
+  }
+  if (wheelNodes.length === 4) {
+    return "articulated-wheels";
+  }
+  if (inspection.meshCount <= 1 && (role === "vehicle_prop" || role === "humanoid_actor")) {
+    return "fused-single-mesh";
+  }
+  return "static-prop";
+}
+
+type WheelBounds = { min: [number, number, number]; max: [number, number, number] };
+
+function findGlbWheelNodes(doc: Record<string, unknown>, inspection: GlbInspectionReport, role: ActorRole) {
+  if (!inspection.bounds) return [];
+  const meshBounds = new Map<number, WheelBounds>();
+  const nodes = collectGltfSceneNodes(doc);
+  const meshes = Array.isArray(doc.meshes) ? doc.meshes : [];
+  const accessors = Array.isArray(doc.accessors) ? doc.accessors : [];
+  const asset = doc.asset as { extras?: { pressmake?: { wheelNodes?: unknown; wheelNodeIndices?: unknown } } } | undefined;
+  const hints = asset?.extras?.pressmake;
+  const names = new Set(Array.isArray(hints?.wheelNodes) ? hints.wheelNodes : []);
+  const indices = new Set(Array.isArray(hints?.wheelNodeIndices) ? hints.wheelNodeIndices : []);
+
+  const emptyBox = (): WheelBounds => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+  // Assemble subtree bounds bottom-up, including ancestor scale and orientation.
+  for (const [index, { node, matrix, parentIndex }] of [...nodes].reverse()) {
+    const box = meshBounds.get(index) ?? emptyBox();
+    const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
+    for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
+      const acc = accessors[prim?.attributes?.POSITION];
+      if (![acc?.min, acc?.max].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite))) continue;
+      for (const x of [acc.min[0], acc.max[0]]) for (const y of [acc.min[1], acc.max[1]]) {
+        for (const z of [acc.min[2], acc.max[2]]) {
+          for (const axis of [0, 1, 2] as const) {
+            const value = transformGltfCoordinate(matrix, x, y, z, axis);
+            box.min[axis] = Math.min(box.min[axis], value);
+            box.max[axis] = Math.max(box.max[axis], value);
+          }
+        }
+      }
+    }
+    if (!Number.isFinite(box.min[0])) continue;
+    meshBounds.set(index, box);
+    if (parentIndex !== null) {
+      const parent = meshBounds.get(parentIndex) ?? emptyBox();
+      for (const axis of [0, 1, 2] as const) {
+        parent.min[axis] = Math.min(parent.min[axis], box.min[axis]);
+        parent.max[axis] = Math.max(parent.max[axis], box.max[axis]);
+      }
+      meshBounds.set(parentIndex, parent);
+    }
+  }
+
+  const { min, size: [width, height, length] } = inspection.bounds;
+  if (Math.min(width, height, length) <= 1e-4) return [];
+  type Hub = { index: number; name: string; z: number; height: number; priority: number };
+  const corners = new Map<number, Hub>();
+  const select = (geometric: boolean) => {
+    const hintsByNode = new Map<number, boolean>();
+    const selectedGroups = new Set<number>();
+    for (const [index, { node, parentIndex }] of nodes) {
+      if (parentIndex !== null && selectedGroups.has(parentIndex)) {
+        selectedGroups.add(index);
+        continue;
+      }
+      const box = meshBounds.get(index);
+      if (!box) continue;
+      const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
+      const nodeName = typeof node.name === "string" ? node.name.trim() : "";
+      const meshName = typeof mesh?.name === "string" ? mesh.name.trim() : "";
+      const explicit = indices.has(index) || (!indices.size && (names.has(nodeName) || names.has(meshName)));
+      const named = isWheelNodeName(nodeName) || isWheelNodeName(meshName);
+      const hinted = explicit || named || (parentIndex !== null && hintsByNode.get(parentIndex) === true);
+      hintsByNode.set(index, hinted);
+      if (!hinted && !(geometric && mesh)) continue;
+
+      const x = (box.min[0] + box.max[0] - width) * 0.5 - min[0];
+      const y = (box.min[1] + box.max[1] - height) * 0.5 - min[1];
+      const z = (box.min[2] + box.max[2] - length) * 0.5 - min[2];
+      const sx = box.max[0] - box.min[0], sy = box.max[1] - box.min[1], sz = box.max[2] - box.min[2];
+      if (sx > width * 0.52 || sz > length * 0.52 || sy < height * 0.10 || sy > height * 0.75 ||
+          box.min[1] > min[1] + height * 0.32 || y >= 0 ||
+          Math.abs(x) < width * 0.12 || Math.abs(z) < length * 0.12) continue;
+      const corner = (z < 0 ? 0 : 2) + (x < 0 ? 0 : 1);
+      const priority = explicit ? 3 : named ? 2 : hinted ? 1 : 0;
+      const previous = corners.get(corner);
+      if (!previous || priority > previous.priority || (priority === previous.priority && sy > previous.height)) {
+        corners.set(corner, { index, name: nodeName || meshName || `node_${index}`, z, height: sy, priority });
+      }
+      if (hinted && (!indices.size || explicit)) selectedGroups.add(index);
+    }
+  };
+  select(false);
+  if (corners.size < 4 && role === "vehicle_prop") select(true);
+  if (corners.size !== 4 ||
+      Math.abs(corners.get(0)!.z - corners.get(1)!.z) > length * 0.22 ||
+      Math.abs(corners.get(2)!.z - corners.get(3)!.z) > length * 0.22) return [];
+  return [...corners].sort(([a], [b]) => a - b).map(([, hub]) => hub);
+}
+
+export function inspectGlbRigMetadata(
+  bytes: Buffer,
+  role: ActorRole,
+  inspection: GlbInspectionReport,
+): GlbRigMetadata {
+  let wheels: ReturnType<typeof findGlbWheelNodes> = [];
+  if (bytes.length >= 20 && bytes.subarray(0, 4).toString("ascii") === "glTF") {
+    const jsonLen = bytes.readUInt32LE(12);
+    if (20 + jsonLen <= bytes.length) {
+      try {
+        const doc = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString("utf8")) as Record<string, unknown>;
+        wheels = findGlbWheelNodes(doc, inspection, role);
+      } catch {
+        // Derive static or skinned status from the validated GLB inspection.
+      }
+    }
+  }
+  const wheelNodes = wheels.map(wheel => wheel.name);
+  return {
+    wheelNodes,
+    wheelNodeIndices: wheels.map(wheel => wheel.index),
+    meshCount: inspection.meshCount,
+    materialCount: inspection.materialCount,
+    rigStatus: deriveRigStatus({ role, inspection, wheelNodes }),
+  };
+}
+
 export function buildActorContractFromInspection(params: {
   actorId: string;
   role: ActorRole;
   stylePreset: ActorStylePreset;
   styleMode?: ActorStyleMode;
   hasSmoothNormals?: boolean;
+  wheelNodes?: string[];
+  wheelNodeIndices?: number[];
+  meshCount?: number;
+  materialCount?: number;
+  rigStatus?: ActorRigStatus;
   sourceGlbPath: string;
   sourceGlbSha256: string;
   targetHeightMeters?: number;
@@ -205,9 +379,19 @@ export function buildActorContractFromInspection(params: {
       `Humanoid actor lacks animation-ready skinning (skins=${inspection.skinCount}, joints=${inspection.jointCount}, coverage=${Math.round(inspection.humanoidRigCoverage * 100)}%). Run with Blender autoRig=true or pair with a verified articulated rig.`,
     );
   }
+  const wheelNodes = params.wheelNodes ? [...params.wheelNodes] : [];
+  const meshCount = params.meshCount ?? inspection.meshCount;
+  const materialCount = params.materialCount ?? inspection.materialCount;
+  const rigStatus = params.rigStatus ?? deriveRigStatus({ role, inspection, wheelNodes });
+
   if (!inspection.pivotGrounded) {
     warnings.push(
       `Actor pivot is not grounded (minY=${minY.toFixed(3)}m); apply pivotOffsetY=${pivotOffsetY}m at runtime or normalize in Blender.`,
+    );
+  }
+  if (role === "vehicle_prop" && rigStatus === "fused-single-mesh") {
+    warnings.push(
+      `Vehicle actor is a fused single mesh with 0 separated wheel nodes (rigStatus=${rigStatus}); runtime should preserve PBR maps and enable wheelFallback/static-body presentation or use an articulated vehicle asset.`,
     );
   }
 
@@ -218,6 +402,11 @@ export function buildActorContractFromInspection(params: {
     stylePreset: params.stylePreset,
     ...(params.styleMode ? { styleMode: params.styleMode } : {}),
     ...(params.hasSmoothNormals !== undefined ? { hasSmoothNormals: params.hasSmoothNormals } : {}),
+    wheelNodes,
+    ...(params.wheelNodeIndices ? { wheelNodeIndices: [...params.wheelNodeIndices] } : {}),
+    meshCount,
+    materialCount,
+    rigStatus,
     sourceGlbPath: params.sourceGlbPath,
     sourceGlbSha256: params.sourceGlbSha256,
     heightMeters: Number(targetHeight.toFixed(4)),
@@ -416,12 +605,18 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   }
 
   const outputSha256 = sha256Hex(bytes);
+  const rigMeta = inspectGlbRigMetadata(bytes, role, inspection);
   const contract = buildActorContractFromInspection({
     actorId,
     role,
     stylePreset,
     styleMode,
     hasSmoothNormals,
+    wheelNodes: rigMeta.wheelNodes,
+    wheelNodeIndices: rigMeta.wheelNodeIndices,
+    meshCount: rigMeta.meshCount,
+    materialCount: rigMeta.materialCount,
+    rigStatus: rigMeta.rigStatus,
     sourceGlbPath: outputPath,
     sourceGlbSha256: outputSha256,
     targetHeightMeters: targetHeight,

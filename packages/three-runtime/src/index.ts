@@ -49,6 +49,9 @@ export {
   type Camera3CTelemetry,
   type CameraTargetState,
   type FollowCamera3C,
+  type FollowCamera3CHandle,
+  type FollowCamera3COptions,
+  type FollowCameraFraming,
   type FollowCameraOptions,
 } from "./camera-3c.js";
 
@@ -82,6 +85,7 @@ export {
 export {
   createOceanSurface,
   createRibbonWakeSystem,
+  type OceanShorelineFoamOptions,
   type OceanSurfaceHandle,
   type OceanSurfaceOptions,
   type RibbonWakeHandle,
@@ -99,12 +103,22 @@ export {
 
 export {
   blendAtmosphereStormMood,
+  createKitbashDressing,
   createProceduralTextureSet,
   createVolumetricBeacon,
   createWhirlpoolVortex,
   scatterInstancedOceanProps,
+  upgradeStylizedAssetMaterial,
   type InstancedSeaPropsHandle,
+  type KitbashDressingHandle,
+  type KitbashDressingOptions,
+  type KitbashExplicitPoint,
+  type KitbashGltfLoaderLike,
+  type KitbashPlacementCluster,
+  type KitbashPlacementRecord,
+  type KitbashPlacementZone,
   type ProceduralTextureSet,
+  type UpgradeStylizedAssetMaterialOptions,
   type VolumetricBeaconHandle,
   type WhirlpoolVortexHandle,
 } from "./scene-dressing.js";
@@ -192,9 +206,80 @@ export {
   createUnboundGraffitiVfx,
   type MergedCelSmokeHandle,
   type MergedCelSmokeOptions,
+  type MergedCelSmokeStyle,
   type UnboundExhaustLayout,
   type UnboundGraffitiState,
   type UnboundGraffitiVfxHandle,
   type UnboundGraffitiVfxOptions,
   type VfxVec3Like,
 } from "./stylized-vfx.js";
+
+export {
+  attachPressMakeSceneProbe,
+  getActiveSceneProbe,
+  registerSceneProbe,
+  unregisterSceneProbe,
+  type PressMakeSceneProbeEntry,
+} from "./scene-probe.js";
+
+export {
+  createCelSky,
+  createWorldPresentation,
+  type CelSkyHandle,
+  type CelSkyMood,
+  type CelSkyOptions,
+  type WorldPresentationAssets,
+  type WorldPresentationHandle,
+  type WorldPresentationOptions,
+  type WorldPresentationTelemetry,
+  type WorldPresentationUpdateParams,
+} from "./world-presentation.js";
+
+export {
+  createTerrainSurface,
+  type TerrainCorridorOptions,
+  type TerrainRegionPalette,
+  type TerrainSampleResult,
+  type TerrainSamplerFn,
+  type TerrainSurfaceHandle,
+  type TerrainSurfaceOptions,
+} from "./terrain-surface.js";
+
+export {
+  createPathSurface,
+  type PathCurveLike,
+  type PathCurvePointsSpec,
+  type PathSurfaceChevronsOptions,
+  type PathSurfaceGantryOptions,
+  type PathSurfaceHandle,
+  type PathSurfaceKerbsOptions,
+  type PathSurfaceMaps,
+  type PathSurfaceOptions,
+  type PathSurfaceParapetOptions,
+  type PathSurfaceTrackInput,
+  type PathSurfaceWetnessOptions,
+} from "./path-surface.js";
+
+export {
+  createWindowFacadeMaterial,
+  type WindowFacadeMaterialOptions,
+} from "./facade-material.js";
+
+export {
+  createHeroPresentation,
+  createSignatureEffects,
+  type HeroActorContract,
+  type HeroAssetKind,
+  type HeroLookMode,
+  type HeroMotionState,
+  type HeroPresentationHandle,
+  type HeroPresentationInfo,
+  type HeroPresentationOptions,
+  type HeroRigStatus,
+  type HeroWheelFallbackMode,
+  type HeroWheelRigInfo,
+  type SignatureEffectsHandle,
+  type SignatureEffectsHeroState,
+  type SignatureEffectsOptions,
+  type SignatureEffectsStats,
+} from "./hero-presentation.js";

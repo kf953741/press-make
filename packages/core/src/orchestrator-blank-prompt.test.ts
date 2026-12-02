@@ -1,0 +1,166 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  formatLookSpecPromptBlock,
+  getLookSpecForPreset,
+  getRecommendedArtKitMaterializeIds,
+  resolveLookSpecForPrompt,
+  type ProjectMeta,
+} from "@pressmake/protocol";
+import { buildSystemPrompt } from "./orchestrator.js";
+import { listAvailableSkills, resolveInvokedSkills } from "./skills.js";
+
+function makeProject(overrides: Partial<ProjectMeta>): ProjectMeta {
+  return {
+    projectId: "proj-test-1",
+    name: "Test Project",
+    engineId: "three-3d",
+    skeletonId: "blank",
+    archetypeId: "custom-3d-runtime",
+    servingProfile: "standard-static",
+    createdAt: "2026-12-02T12:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
+  it("injects Phase 4 Three.js world-craft guidance into fresh Three.js blank turns while preserving original blank & ExperienceProbe instructions", () => {
+    const prompt = buildSystemPrompt(
+      makeProject({ engineId: "three-3d", skeletonId: "blank", name: "Amalfi Sunset Drift" }),
+      "## Versioned Design Constraints (Amalfi Sunset Drift)",
+    );
+
+    // Phase 4 composable runtime modules
+    expect(prompt).toContain("createWorldPresentation");
+    expect(prompt).toContain("createTerrainSurface");
+    expect(prompt).toContain("createPathSurface");
+    expect(prompt).toContain("createKitbashDressing");
+    expect(prompt).toContain("createWindowFacadeMaterial");
+    expect(prompt).toContain("createHeroPresentation");
+    expect(prompt).toContain("createFollowCamera3C");
+    expect(prompt).toContain("low-three-quarter-drift");
+    expect(prompt).toContain("createSignatureEffects");
+
+    // Exact offline art-kit IDs + Voxa3D hero-first & wheel articulation check
+    expect(prompt).toContain("pressmake_materialize_art_kit");
+    expect(prompt).toContain("hdri/golden-coast");
+    expect(prompt).toContain("pbr/asphalt/diff");
+    expect(prompt).toContain("models/coastal_kit");
+    expect(prompt).toContain("hdri/night-city");
+    expect(prompt).toContain("models/city_kit");
+    expect(prompt).toContain("pressmake_generate_3d_model");
+    expect(prompt).toContain("pressmake_process_3d_actor");
+    expect(prompt).toContain("wheelNodes");
+
+    // Anti-slop bans
+    expect(prompt).toContain("SHADOWLESS_SUNLIT_WORLD");
+    expect(prompt).toContain("UNLIT_WORLD_MATERIALS");
+    expect(prompt).toContain("PRIMITIVE_DRESSING_SPAM");
+    expect(prompt).toContain("MeshBasicMaterial");
+    expect(prompt).toContain("IcosahedronGeometry");
+
+    // Original ca9e057 blank brief & ExperienceProbe instructions preserved 100%
+    expect(prompt).toContain("Develop an original game around the creator's idea.");
+    expect(prompt).toContain("Write design-constraints.json.experienceProbe");
+    expect(prompt).toContain("Call pressmake_playtest_candidate with both viewports after the core action works.");
+    expect(prompt).toContain("3D asset production:");
+    expect(prompt).toContain("## Versioned Design Constraints (Amalfi Sunset Drift)");
+  });
+
+  it.each([
+    ["phaser-2d", "custom-2d-runtime", "Pocket Pixel Bakery"],
+    ["godot-4", "godot-puzzle-3d", "Vault Clockwork 3D puzzle room"],
+  ])("assembles %s blank prompts with injected skills and no Three.js recipe", async (engineId, archetypeId, name) => {
+    const project = makeProject({ engineId, archetypeId, name });
+    const skills = await listAvailableSkills({
+      engineId,
+      engineSkillsDir: fileURLToPath(new URL(`../../engines/${engineId}/skills/`, import.meta.url)),
+      studioSkillsDir: fileURLToPath(new URL("../../agent/skills/", import.meta.url)),
+    });
+    const engineSkill = engineId === "godot-4" ? "godot-4-creator" : "phaser-2d";
+    const invoked = resolveInvokedSkills(`${name} $visual-juice-vfx $${engineSkill}`, skills, project);
+    const prompt = buildSystemPrompt(project, `## Versioned Design Constraints (${name})`, [invoked.block]);
+    expect(prompt).toContain("Develop an original game around the creator's idea.");
+    expect(prompt).toContain("design-constraints.json.experienceProbe");
+    expect(prompt).toContain("### $visual-juice-vfx");
+    expect(prompt).toContain(`### $${engineSkill}`);
+    expect(prompt).toContain("Inspect the action frame");
+    expect(prompt).not.toMatch(/@pressmake\/three-runtime|three\.js|createWorldPresentation|createHeroPresentation|createSignatureEffects|createFollowCamera3C|createLayeredAudioEngine|createHumanoidPoseController|createAtmosphericSkyRig|createSurfaceTrailSystem/i);
+    if (engineId === "godot-4") {
+      expect(prompt).toContain("__PRESSMAKE_GODOT__");
+      expect(prompt).toContain('preset="godot-forward-plus"');
+      expect(prompt).toContain("### $3d-asset-pipeline");
+    } else {
+      expect(prompt).not.toContain("3D asset production:");
+    }
+  });
+
+  it("preserves template Three.js runtime guidance on non-blank Three.js skeletons without blankGuidance", () => {
+    const templatePrompt = buildSystemPrompt(
+      makeProject({
+        engineId: "three-3d",
+        skeletonId: "sand-kite-rescue",
+        archetypeId: "sand-kite-rescue",
+      }),
+      "## Constraints",
+    );
+    expect(templatePrompt).toContain("High-Craft 3D Runtime & Studio Production Pipeline");
+    expect(templatePrompt).toContain("createWorldPresentation");
+    expect(templatePrompt).toContain("SlopeGlideController");
+    expect(templatePrompt).not.toContain("Develop an original game around the creator's idea.");
+  });
+
+  it("formats <pressmake-look-spec> with Phase 4 runtime modules and verified offline art-kit manifest IDs", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const manifestPath = path.resolve(here, "../assets/art-kit/manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+      entries: Array<{ id: string }>;
+    };
+    const validIds = new Set(manifest.entries.map((entry) => entry.id));
+
+    const coastalSpec = resolveLookSpecForPrompt("3D Mediterranean sunset coastal drift rally", "three-3d");
+    const coastalBlock = formatLookSpecPromptBlock(coastalSpec);
+    expect(coastalBlock).toContain("@pressmake/three-runtime/world-presentation");
+    expect(coastalBlock).toContain("@pressmake/three-runtime/terrain-surface");
+    expect(coastalBlock).toContain("@pressmake/three-runtime/path-surface");
+    expect(coastalBlock).toContain("@pressmake/three-runtime/facade-material");
+    expect(coastalBlock).toContain("@pressmake/three-runtime/hero-presentation");
+    expect(coastalBlock).toContain("pressmake_materialize_art_kit");
+    expect(coastalBlock).toContain("hdri/golden-coast");
+    expect(coastalBlock).toContain("pbr/asphalt/diff");
+    expect(coastalBlock).toContain("pbr/limestone/diff");
+    expect(coastalBlock).toContain("models/coastal_kit");
+
+    const neonSpec = resolveLookSpecForPrompt("Midnight rainy neon street drift racer", "three-3d");
+    const neonBlock = formatLookSpecPromptBlock(neonSpec);
+    expect(neonBlock).toContain("@pressmake/three-runtime/world-presentation");
+    expect(neonBlock).toContain("@pressmake/three-runtime/facade-material");
+    expect(neonBlock).toContain("hdri/night-city");
+    expect(neonBlock).toContain("pbr/asphalt/diff");
+    expect(neonBlock).toContain("pbr/dark_metal/diff");
+    expect(neonBlock).toContain("models/city_kit");
+
+    const godotSpec = getLookSpecForPreset("godot-forward-plus");
+    const godotBlock = formatLookSpecPromptBlock(godotSpec);
+    expect(godotBlock).not.toContain("@pressmake/three-runtime/");
+    expect(godotBlock).toContain("pressmake_materialize_art_kit");
+
+    // Every emitted art-kit ID across ALL presets & IBL variants must exist in manifest.json!
+    for (const spec of [
+      coastalSpec,
+      resolveLookSpecForPrompt("3D alpine snow ridge downhill", "three-3d"),
+      neonSpec,
+      getLookSpecForPreset("standard-pbr"),
+      godotSpec,
+      getLookSpecForPreset("godot-forward-plus", { iblPreset: "night-city" }),
+    ]) {
+      const ids = getRecommendedArtKitMaterializeIds(spec);
+      expect(ids.length).toBeGreaterThanOrEqual(4);
+      for (const id of ids) {
+        expect(validIds.has(id), `Expected manifest.json to contain art-kit ID ${id}`).toBe(true);
+      }
+    }
+  });
+});

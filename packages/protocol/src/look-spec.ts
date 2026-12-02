@@ -9,6 +9,12 @@ export const LookPresetIdSchema = z.enum([
 ]);
 export type LookPresetId = z.infer<typeof LookPresetIdSchema>;
 
+export const SceneAuditPolicySchema = z.object({
+  lighting: z.enum(["daylight", "nocturnal"]),
+  setting: z.enum(["land", "open-water"]),
+}).strict();
+export type SceneAuditPolicy = z.infer<typeof SceneAuditPolicySchema>;
+
 export const IblPresetIdSchema = z.enum(["golden-coast", "night-city", "alpine-day"]);
 export type IblPresetId = z.infer<typeof IblPresetIdSchema>;
 
@@ -56,6 +62,20 @@ const NEON_OR_STREET_CUE =
 
 const EXPLICIT_GODOT_3D_CUE = /\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*3d)?\b|\bgdscript\b/i;
 const EXPLICIT_2D_CUE = /\b(?:godot4?\s*)?2d\b|二维/i;
+const NOCTURNAL_CUE = /月光|月夜|夜幕|深夜|午夜|雨夜|夜晚|夜间|黑夜|\b(?:moonlit|moonlight|night(?:time)?|nocturnal|midnight)\b|\bafter dark\b/i;
+const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|water)|offshore (?:sailing|racing)|ocean skiff)\b/i;
+const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
+
+export function resolveSceneAuditPolicy(
+  prompt: string, lookPreset?: LookPresetId, archetypeId?: string,
+): SceneAuditPolicy {
+  const openWater = archetypeId === "ocean-skiff-3d" ||
+    ((!archetypeId || archetypeId === "custom-3d-runtime") && OPEN_WATER_CUE.test(prompt) && !LAND_ROUTE_CUE.test(prompt));
+  return {
+    lighting: lookPreset === "unbound-neon" || NOCTURNAL_CUE.test(prompt) ? "nocturnal" : "daylight",
+    setting: openWater ? "open-water" : "land",
+  };
+}
 
 function hasWetNeonCue(text: string): boolean {
   return DIRECT_WET_NEON_CUE.test(text) || (NIGHT_OR_RAIN_CUE.test(text) && NEON_OR_STREET_CUE.test(text));
@@ -206,11 +226,78 @@ export function resolveLookSpecForPrompt(prompt: string, engineId?: EngineId): L
   return getLookSpecForPreset("stylized-cel", { prompt: text });
 }
 
+export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
+  if (spec.presetId === "unbound-neon") {
+    return [
+      `hdri/${spec.iblPreset}`,
+      "pbr/asphalt/diff",
+      "pbr/asphalt/nor",
+      "pbr/asphalt/rough",
+      "pbr/dark_metal/diff",
+      "pbr/dark_metal/nor",
+      "pbr/dark_metal/rough",
+      "models/city_kit",
+    ];
+  }
+  if (spec.presetId === "godot-forward-plus") {
+    return spec.iblPreset === "night-city"
+      ? [
+          "hdri/night-city",
+          "pbr/asphalt/diff",
+          "pbr/asphalt/nor",
+          "pbr/asphalt/rough",
+          "models/city_kit",
+        ]
+      : [
+          `hdri/${spec.iblPreset}`,
+          "pbr/limestone/diff",
+          "pbr/concrete/diff",
+          "models/coastal_kit",
+        ];
+  }
+  if (spec.presetId === "standard-pbr") {
+    return [
+      `hdri/${spec.iblPreset}`,
+      "pbr/asphalt/diff",
+      "pbr/asphalt/nor",
+      "pbr/asphalt/rough",
+      "pbr/concrete/diff",
+      "pbr/dark_metal/diff",
+    ];
+  }
+  return [
+    `hdri/${spec.iblPreset}`,
+    "pbr/asphalt/diff",
+    "pbr/asphalt/nor",
+    "pbr/asphalt/rough",
+    "pbr/limestone/diff",
+    "pbr/limestone/nor",
+    "pbr/limestone/rough",
+    "models/coastal_kit",
+  ];
+}
+
 export function formatLookSpecPromptBlock(spec: LookSpec): string {
+  const materializeIds = getRecommendedArtKitMaterializeIds(spec);
+  const runtimeModules =
+    spec.presetId !== "godot-forward-plus"
+      ? [
+          "@pressmake/three-runtime/world-presentation (createWorldPresentation, createCelSky)",
+          "@pressmake/three-runtime/terrain-surface (createTerrainSurface)",
+          "@pressmake/three-runtime/path-surface (createPathSurface)",
+          "@pressmake/three-runtime/facade-material (createWindowFacadeMaterial)",
+          "@pressmake/three-runtime/hero-presentation (createHeroPresentation, createSignatureEffects)",
+          "@pressmake/three-runtime/scene-dressing (createKitbashDressing)",
+        ]
+      : [];
   return [
     `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}" grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
     `Director Brief: ${spec.directorBrief}`,
+    ...(runtimeModules.length > 0
+      ? [`Recommended Phase 4 Runtime Modules: ${runtimeModules.join(", ")}`]
+      : []),
     `Recommended Offline Art Kit: ${spec.recommendedArtKit.join(", ")}`,
+    `One-Call Materialize IDs (pressmake_materialize_art_kit): ${JSON.stringify(materializeIds)}`,
     `Signature VFX: ${spec.signatureVfx}`,
     `Camera Hint: ${spec.cameraHint}`,
     `Quality Gate Telemetry Required: publish postProcessActive, iblLoaded, lookPreset="${spec.presetId}", heroAssetKind ("glb" | "kitbash" | "procedural-hero"), and keep foregroundBoxCityRatio <= 0.35 in window.__PRESSMAKE__.getSnapshot().metrics.`,

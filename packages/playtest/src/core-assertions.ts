@@ -1,11 +1,13 @@
 import path from "node:path";
 export { decodeStandardPngRgba } from "./png.js";
+export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
 import { assessViewportQuality, assessVisualCraft, type ViewportQuality } from "./quality-gate.js";
 import {
   GameSnapshotSchema,
   PlaytestEvidenceSchema,
   canonicalJson,
   evaluatePromotionGate,
+  summarizeSceneAudits,
   type AssertionResult,
   type GameSnapshot,
   type GameplayMode,
@@ -968,6 +970,12 @@ export function finalizeGatedEvidence(params: {
   const qualityAssessment = assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
     params.environments, qualityRuns, verificationLevel === "gameplay_verified");
   const measuredVisual = assessVisualCraft(params.profile, qualityAssessment, qualityRuns);
+  const detectedSceneAudits = qualityRuns.flatMap((run) =>
+    run.runtime.sceneAudit?.probeDetected && run.runtime.sceneAudit.viewportId === run.viewport ? [run.runtime.sceneAudit] : [],
+  );
+  const sceneAuditSummary = detectedSceneAudits.length > 0
+    ? summarizeSceneAudits(detectedSceneAudits, params.profile.lookPreset, params.profile.sceneAuditPolicy)
+    : undefined;
   let visualAssessment = params.visualAssessment ?? measuredVisual;
   if (params.visualAssessment && measuredVisual) {
     const canonicalFrames = (assessment: VisualAssessment) =>
@@ -985,6 +993,7 @@ export function finalizeGatedEvidence(params: {
     ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
     qualityAssessment,
     ...(visualAssessment ? { visualAssessment } : {}),
+    ...(sceneAuditSummary ? { sceneAudit: sceneAuditSummary } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
@@ -1030,6 +1039,8 @@ export function finalizeGatedEvidence(params: {
 export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   const contexts = new WeakMap();
   const drawn = new WeakSet();
+  const visibleDraws = new WeakSet();
+  const framebuffers = new WeakMap();
   const adapters = new WeakMap();
   const configured = new WeakMap();
   const wrap = (proto, key, observe) => {
@@ -1051,8 +1062,14 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
     }
   });
   for (const proto of [window.WebGLRenderingContext?.prototype, window.WebGL2RenderingContext?.prototype]) {
+    wrap(proto, "bindFramebuffer", (gl, [target, framebuffer]) => {
+      if (target !== gl.READ_FRAMEBUFFER) framebuffers.set(gl, framebuffer);
+    });
     for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements"]) {
-      wrap(proto, method, gl => drawn.add(gl));
+      wrap(proto, method, gl => {
+        drawn.add(gl);
+        if (!framebuffers.get(gl)) visibleDraws.add(gl);
+      });
     }
   }
   wrap(window.GPUAdapter?.prototype, "requestDevice", (adapter, _, device) => {
@@ -1068,19 +1085,50 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   });
   wrap(window.GPUCanvasContext?.prototype, "getCurrentTexture", context => drawn.add(context));
 
+  const selectGameplayCanvas = () => {
+    let largest;
+    let area = 0;
+    for (const canvas of document.querySelectorAll("canvas")) {
+      if (canvas.width < 2 || canvas.height < 2 ||
+          (canvas.checkVisibility && !canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) continue;
+      const rect = canvas.getBoundingClientRect();
+      const visibleArea = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)) *
+        Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
+      if (visibleArea > area) { area = visibleArea; largest = canvas; }
+    }
+    return largest;
+  };
+  let capturedCanvas;
+  let capturedProbe;
+  Object.defineProperty(window, "__pmMarkGameplayCanvas", {
+    value: () => {
+      capturedCanvas = selectGameplayCanvas();
+      capturedProbe = undefined;
+      try {
+        const raw = window.__PRESSMAKE_SCENE_PROBE__;
+        const entry = typeof raw === "function" ? raw() : raw?.scene ? raw : raw?.active;
+        if (entry) capturedProbe = { renderer: entry.renderer, scene: entry.scene, camera: entry.camera };
+      } catch {}
+    },
+  });
+  Object.defineProperty(window, "__pmGetGameplayAuditContext", {
+    value: entry => {
+      const canvas = selectGameplayCanvas();
+      const { renderer, scene, camera } = entry;
+      if (!canvas || canvas !== capturedCanvas || renderer?.domElement !== canvas) return null;
+      if (!capturedProbe || renderer !== capturedProbe.renderer ||
+          scene !== capturedProbe.scene || camera !== capturedProbe.camera) return null;
+      const active = contexts.get(canvas);
+      if (!active || !["webgl2", "webgl"].includes(active.backend)) return null;
+      const { context } = active;
+      if (context.canvas !== canvas || !visibleDraws.has(context) || context.isContextLost() ||
+          renderer.getContext?.() !== context) return null;
+      return context;
+    },
+  });
   Object.defineProperty(window, "__pmReadGameplayCanvas", {
     value: () => {
-      let largest;
-      let area = 0;
-      for (const canvas of document.querySelectorAll("canvas")) {
-        if (canvas.width < 2 || canvas.height < 2 ||
-            (canvas.checkVisibility && !canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true }))) continue;
-        const rect = canvas.getBoundingClientRect();
-        const visibleArea = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)) *
-          Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
-        if (visibleArea > area) { area = visibleArea; largest = canvas; }
-      }
-      const active = contexts.get(largest);
+      const active = contexts.get(selectGameplayCanvas());
       if (!active) return null;
       const { backend, context } = active;
       if (backend === "canvas2d") return { backend, software: true };

@@ -22,7 +22,10 @@ import {
   DesignConstraintsSchema,
   GameConfigSchema,
   LookPresetIdSchema,
+  SceneAuditPolicySchema,
+  requiresVisualCraft,
   resolveLookSpecForPrompt,
+  resolveSceneAuditPolicy,
   resolvePromptStart,
   type AssetsManifest,
   type CodingSession,
@@ -109,14 +112,16 @@ const ProjectMetaFileSchema = z
     skeletonId: z.string().min(1),
     archetypeId: z.string().min(1).optional(),
     lookPreset: LookPresetIdSchema.optional(),
+    sceneAuditPolicy: SceneAuditPolicySchema.optional(),
     servingProfile: z.enum(["standard-static", "cross-origin-isolated"]),
     createdAt: z.string().datetime(),
   })
   .strict()
-  .transform(({ archetypeId, lookPreset, ...project }): ProjectMeta => ({
+  .transform(({ archetypeId, lookPreset, sceneAuditPolicy, ...project }): ProjectMeta => ({
     ...project,
     ...(archetypeId === undefined ? {} : { archetypeId }),
     ...(lookPreset === undefined ? {} : { lookPreset }),
+    ...(sceneAuditPolicy === undefined ? {} : { sceneAuditPolicy }),
   }));
 
 export function makeInitialEmptySessionSnapshot(): SessionSnapshot {
@@ -337,6 +342,9 @@ export async function initStudioProject(
       skeletonId: resolvedSkeletonId,
       ...(resolvedArchetypeId ? { archetypeId: resolvedArchetypeId } : {}),
       ...(resolvedLookPreset ? { lookPreset: resolvedLookPreset } : {}),
+      ...(is3dBlank && engine.id === "three-3d" && resolvedLookPreset && requiresVisualCraft({ lookPreset: resolvedLookPreset })
+        ? { sceneAuditPolicy: resolveSceneAuditPolicy(prompt ?? "", resolvedLookPreset, resolvedArchetypeId) }
+        : {}),
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };

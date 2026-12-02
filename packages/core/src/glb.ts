@@ -96,6 +96,27 @@ function multiplyMatrices(parent: Mat4, local: Mat4): Mat4 {
   });
 }
 
+export function collectGltfSceneNodes(root: Record<string, unknown>) {
+  const nodes = asArray(root.nodes);
+  const scene = asRecord(asArray(root.scenes)[Number(root.scene ?? 0)]);
+  const pending = asArray(scene?.nodes).map(index => ({ index, parentIndex: null as number | null }));
+  const result = new Map<number, { node: Record<string, unknown>; matrix: Mat4; parentIndex: number | null }>();
+  while (pending.length) {
+    const { index, parentIndex } = pending.pop()!;
+    if (typeof index !== "number" || result.has(index)) throw new Error("Invalid glTF scene hierarchy");
+    const node = asRecord(nodes[index]);
+    if (!node) throw new Error("Missing glTF scene node");
+    const matrix = multiplyMatrices(parentIndex === null ? IDENTITY : result.get(parentIndex)!.matrix, nodeMatrix(node));
+    result.set(index, { node, matrix, parentIndex });
+    for (const child of asArray(node.children)) pending.push({ index: child, parentIndex: index });
+  }
+  return result;
+}
+
+export function transformGltfCoordinate(m: Mat4, x: number, y: number, z: number, axis: number): number {
+  return m[axis]! * x + m[4+axis]! * y + m[8+axis]! * z + m[12+axis]!;
+}
+
 function parseDocument(json: Buffer): Record<string, unknown> {
   let root: Record<string, unknown>;
   try {
@@ -206,26 +227,12 @@ function parseGlbJsonChunk(
     minY = Math.min(minY, y); maxY = Math.max(maxY, y);
     minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
   }
-  function transform(m: Mat4, x: number, y: number, z: number, axis: number) {
-    return m[axis]! * x + m[4+axis]! * y + m[8+axis]! * z + m[12+axis]!;
-  }
+  const transform = transformGltfCoordinate;
 
   const jointIndices = new Set<number>();
   let invalidSkin = false;
-  const scene = asRecord(scenes[Number(root.scene ?? 0)]);
-  const pending = asArray(scene?.nodes).map(index => ({ index, parent: IDENTITY }));
-  const worlds = new Map<number, Mat4>();
-  while (pending.length) {
-    const { index, parent } = pending.pop()!;
-    if (typeof index !== "number" || worlds.has(index)) throw new Error("Invalid glTF scene hierarchy");
-    const node = asRecord(nodes[index]);
-    if (!node) throw new Error("Missing glTF scene node");
-    const matrix = multiplyMatrices(parent, nodeMatrix(node));
-    worlds.set(index, matrix);
-    for (const child of asArray(node.children)) pending.push({ index: child, parent: matrix });
-  }
-  for (const [nodeIndex, matrix] of worlds) {
-    const node = asRecord(nodes[nodeIndex])!;
+  const worlds = collectGltfSceneNodes(root);
+  for (const { node, matrix } of worlds.values()) {
     if (node.mesh === undefined) continue;
     const rawMesh = meshes[Number(node.mesh)];
     const skin = asRecord(skins[Number(node.skin)]);
@@ -249,7 +256,7 @@ function parseGlbJsonChunk(
         const bindValid = skin?.inverseBindMatrices === undefined || (inverseBind && inverseBind.count >= joints.length &&
           accessors[Number(skin?.inverseBindMatrices)]?.componentType === 5126);
         const jointMatrices = joints.map((j, i) => {
-          const world = typeof j === "number" ? worlds.get(j) : undefined;
+          const world = typeof j === "number" ? worlds.get(j)?.matrix : undefined;
           if (!world || !bindValid) return;
           return inverseBind ? multiplyMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
         });

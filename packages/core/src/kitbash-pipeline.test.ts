@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { processActorGlbInWorkspace, validateActorContractFile } from "./actor-pipeline.js";
+import { inspectGlbRigMetadata, processActorGlbInWorkspace, validateActorContractFile } from "./actor-pipeline.js";
 import { discoverBlenderCli } from "./blender-tools.js";
 import { inspectGlbBuffer } from "./glb.js";
 import { generateProceduralGlbBuffer } from "./glb-generator.js";
@@ -50,7 +50,79 @@ function readGlbJson(bytes: Buffer): Record<string, any> {
   return JSON.parse(bytes.subarray(20, 20 + jsonLen).toString("utf8")) as Record<string, any>;
 }
 
+function makeWheelLayoutGlb(layout: "overlap" | "grouped"): Buffer {
+  const bytes = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const doc = readGlbJson(bytes);
+  const box = inspectGlbBuffer(bytes).bounds!;
+  const cuboid = (name: string, mesh: number, center: number[], size: number[]) => {
+    const scale = size.map((value, axis) => value / box.size[axis]!);
+    const translation = center.map((value, axis) => value - (box.max[axis]! + box.min[axis]!) * 0.5 * scale[axis]!);
+    return { name, mesh, scale, translation };
+  };
+  doc.meshes.push({ ...doc.meshes[0], name: "HubPart" });
+  const body = cuboid("Chassis", 0, [0, 0.82, 0], [1.76, 0.86, 4]);
+  if (layout === "overlap") {
+    doc.nodes = [
+      body,
+      cuboid("Rim_FL", 1, [-0.9, 0.3, -1.2], [0.22, 0.6, 0.6]),
+      cuboid("Rim_FR", 1, [-0.9, 0.3, -1.2], [0.22, 0.6, 0.6]),
+    ];
+    doc.scenes[0].nodes = [0, 1, 2];
+    doc.asset.extras = { pressmake: { rigStatus: "articulated-wheels", wheelNodes: ["Rim_FL", "Rim_FR"] } };
+  } else {
+    doc.nodes = [
+      body,
+      { name: "Wheels", children: [2, 3, 4, 5], translation: [0.12, 0.06, -0.1] },
+      ...[-1.2, 1.2].flatMap((z, axle) => [-0.88, 0.88].map((x, side) =>
+        cuboid(`Part_${axle}_${side}`, 1, [x - 0.12, 0.24, z + 0.1], [0.24, 0.6, 0.6]))),
+    ];
+    doc.scenes[0].nodes = [0, 1];
+  }
+  const json = Buffer.from(JSON.stringify(doc));
+  const paddedJson = Buffer.concat([json, Buffer.alloc((4 - json.length % 4) % 4, 0x20)]);
+  const tail = bytes.subarray(20 + bytes.readUInt32LE(12));
+  const header = Buffer.from(bytes.subarray(0, 20));
+  header.writeUInt32LE(header.length + paddedJson.length + tail.length, 8);
+  header.writeUInt32LE(paddedJson.length, 12);
+  return Buffer.concat([header, paddedJson, tail]);
+}
+
 describe("Offline PressMake Art Kit & Parametric Blender Kitbash Pipeline", () => {
+  it("classifies overlapping rims, four nested wheel nodes and a fused GLB from transformed mesh bounds", () => {
+    const inspect = (bytes: Buffer) => inspectGlbRigMetadata(bytes, "vehicle_prop", inspectGlbBuffer(bytes));
+    expect(inspect(makeWheelLayoutGlb("overlap"))).toMatchObject({ rigStatus: "static-prop", wheelNodeIndices: [] });
+    expect(inspect(makeWheelLayoutGlb("grouped"))).toMatchObject({
+      rigStatus: "articulated-wheels", wheelNodeIndices: [2, 3, 4, 5],
+      wheelNodes: ["Part_0_0", "Part_0_1", "Part_1_0", "Part_1_1"],
+    });
+    expect(inspect(generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer))
+      .toMatchObject({ rigStatus: "fused-single-mesh", wheelNodeIndices: [] });
+  });
+
+  it("exports matching stable wheel identities from Blender for a grouped axle layout and overlapping rims", async (ctx) => {
+    const blender = await discoverBlenderCli();
+    if (!blender.compatible) return ctx.skip();
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-wheel-layout-"));
+    tempDirs.push(root);
+    for (const layout of ["grouped", "overlap"] as const) {
+      const inputRelPath = `${layout}.glb`;
+      await writeFile(path.join(root, inputRelPath), makeWheelLayoutGlb(layout));
+      const result = await processActorGlbInWorkspace({
+        workspaceDir: root, inputRelPath, outputRelPath: `${layout}-normalized.glb`,
+        role: "vehicle_prop", targetHeightMeters: 1.42,
+      });
+      expect(result.mode).toBe("blender-normalized");
+      const doc = readGlbJson(await readFile(path.join(root, result.outputPath)));
+      const embedded = doc.asset.extras.pressmake;
+      const rigStatus = layout === "grouped" ? "articulated-wheels" : "static-prop";
+      expect(embedded.rigStatus).toBe(rigStatus);
+      expect(result.contract.rigStatus).toBe(rigStatus);
+      expect(result.contract.wheelNodeIndices).toEqual(embedded.wheelNodeIndices);
+      expect(embedded.wheelNodeIndices).toHaveLength(layout === "grouped" ? 4 : 0);
+      expect(embedded.wheelNodeIndices.map((index: number) => doc.nodes[index].name)).toEqual(embedded.wheelNodes);
+    }
+  }, 90_000);
+
   it("validates offline art-kit manifest integrity, strict <= 8 MB total size, SHA-256 hashes, and starter GLB contracts", async () => {
     const artKitDir = resolveOfflineArtKitDir();
     const { manifest } = await loadOfflineArtKitManifest({ artKitDir });

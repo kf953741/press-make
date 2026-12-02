@@ -529,6 +529,7 @@ export function createDualTireSkidSystem(
   });
 
   const mesh = new THREE.Mesh(geo, mat);
+  mesh.userData.pressmakeRole = "vfx";
   mesh.frustumCulled = false;
   mesh.renderOrder = 3;
   scene.add(mesh);
@@ -703,6 +704,7 @@ export function createNitroExhaustSystem(
     group.add(n);
     nozzles.push(n);
   }
+  group.traverse(node => { node.userData.pressmakeRole = "vfx"; });
   parent.add(group);
 
   return {

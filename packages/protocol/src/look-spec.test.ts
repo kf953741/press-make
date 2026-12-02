@@ -12,12 +12,26 @@ import {
   formatPlaytestFailureDiagnosisZh,
   getLookSpecForPreset,
   resolveLookSpecForPrompt,
+  resolveSceneAuditPolicy,
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "./index.js";
 import { sha256Hex } from "./node-hash.js";
 
 describe("LookSpec schema & deterministic art-direction routing", () => {
+  it.each([
+    ["A moonlit cabin in the snowy woods", undefined, "nocturnal", "land"],
+    ["3D 月光下的木屋", undefined, "nocturnal", "land"],
+    ["A sunlit skiff that races through sea arches", "ocean-skiff-3d", "daylight", "open-water"],
+    ["A racer on a sunlit coastal road above the open ocean", "street-racer-3d", "daylight", "land"],
+    ["Alpine downhill boarding", "slope-glide-3d", "daylight", "land"],
+    ["A desert driving game", "street-racer-3d", "daylight", "land"],
+  ] as const)("resolves trusted scene policy for %s", (prompt, archetype, lighting, setting) => {
+    const spec = resolveLookSpecForPrompt(prompt, "three-3d");
+    expect(spec.presetId).toBe("stylized-cel");
+    expect(resolveSceneAuditPolicy(prompt, spec.presetId, archetype)).toEqual({ lighting, setting });
+  });
+
   it("keeps look-spec.ts browser-safe with zero node:* imports", async () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const src = await readFile(path.join(dir, "look-spec.ts"), "utf8");
