@@ -78,6 +78,41 @@ export interface ObjectiveGuidePoint {
   readonly directionY: number;
 }
 
+export type ObjectiveGuideLayout = Partial<Record<"top" | "bottom" | "left" | "right",
+  readonly Pick<Element, "getBoundingClientRect">[]>>;
+
+/**
+ * Read a canvas and real HUD/control bounds in CSS pixels, independently of DPR.
+ * Register visible overlays by the edge they reserve. Call after layout changes,
+ * not on every simulation frame; pass a new layout when overlays show or hide.
+ */
+export function measureObjectiveGuideViewport(
+  canvas: Pick<Element, "getBoundingClientRect">,
+  reserved: ObjectiveGuideLayout = {},
+  markerPadding: ObjectiveGuideViewport["insets"] = {},
+): ObjectiveGuideViewport {
+  const rect = canvas.getBoundingClientRect();
+  const edges = ["top", "bottom", "left", "right"] as const;
+  const insets = { top: 0, bottom: 0, left: 0, right: 0 };
+  for (const edge of edges) {
+    const padding = markerPadding[edge];
+    const markerExtent = typeof padding === "number" && Number.isFinite(padding) ? Math.max(0, padding) : 0;
+    let covered = 0;
+    for (const element of reserved[edge] ?? []) {
+      const bounds = element.getBoundingClientRect();
+      if (Math.min(bounds.right, rect.right) <= Math.max(bounds.left, rect.left)
+        || Math.min(bounds.bottom, rect.bottom) <= Math.max(bounds.top, rect.top)) continue;
+      const depth = edge === "top" ? Math.min(bounds.bottom, rect.bottom) - rect.top
+        : edge === "bottom" ? rect.bottom - Math.max(bounds.top, rect.top)
+          : edge === "left" ? Math.min(bounds.right, rect.right) - rect.left
+            : rect.right - Math.max(bounds.left, rect.left);
+      if (Number.isFinite(depth)) covered = Math.max(covered, depth);
+    }
+    insets[edge] = covered + markerExtent;
+  }
+  return { width: rect.width, height: rect.height, insets };
+}
+
 /** Keep a next-objective marker readable without overriding the chosen gameplay camera. */
 export function createObjectiveScreenGuide(camera: THREE.Camera) {
   const view = new THREE.Vector3();

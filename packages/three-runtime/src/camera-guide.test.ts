@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { createObjectiveScreenGuide } from "./camera-3c.js";
+import { createObjectiveScreenGuide, measureObjectiveGuideViewport } from "./camera-3c.js";
 
 describe("3D objective position and direction", () => {
   const view = { width: 390, height: 844, insets: { left: 30, right: 46, top: 118, bottom: 210 } };
@@ -46,5 +46,41 @@ describe("3D objective position and direction", () => {
     expect(guide(new THREE.Vector3(0, 0, -20), {
       ...view, insets: { left: 220, right: 170 },
     })).toBeNull();
+  });
+});
+
+describe("live objective guide layout measurement", () => {
+  function box(left: number, top: number, width: number, height: number) {
+    return { getBoundingClientRect: () => ({
+      left, top, width, height, x: left, y: top, right: left + width, bottom: top + height,
+      toJSON: () => ({}),
+    }) };
+  }
+
+  it("combines the current HUD, prompt and control coverage relative to an offset canvas", () => {
+    const canvas = box(40, 80, 360, 300);
+    const viewport = measureObjectiveGuideViewport(canvas, {
+      top: [box(50, 90, 340, 30)],
+      bottom: [box(46, 203, 348, 54), box(60, 301, 100, 90)],
+      left: [box(-200, 100, 220, 80)],
+    }, { top: 16, bottom: 16, left: 46, right: 46 });
+    expect(viewport).toEqual({ width: 360, height: 300, insets: { top: 56, bottom: 193, left: 46, right: 46 } });
+    const camera = new THREE.PerspectiveCamera(58, 360 / 300, 0.1, 200);
+    const result = createObjectiveScreenGuide(camera)(new THREE.Vector3(0, -9, -8), viewport);
+    expect(result).toMatchObject({ onScreen: false, y: 107 });
+    expect(80 + result!.y + 16).toBe(203);
+  });
+
+  it("ignores hidden/nonoverlapping overlays and leaves no marker when visible HUD consumes all available height", () => {
+    const canvas = box(0, 0, 360, 300);
+    const bottom = [box(0, 121, 360, 58), box(0, 0, 0, 0)];
+    const top = [box(0, 0, 360, 110), box(500, 0, 120, 300)];
+    const marker = { top: 16, bottom: 16 };
+    const camera = new THREE.PerspectiveCamera(58, 360 / 300, 0.1, 200);
+    const guide = createObjectiveScreenGuide(camera);
+    const target = new THREE.Vector3(0, 0, -10);
+    expect(guide(target, measureObjectiveGuideViewport(canvas, { top, bottom }, marker))).toBeNull();
+    const compactLayout = { top: [box(0, 0, 360, 60)], bottom };
+    expect(guide(target, measureObjectiveGuideViewport(canvas, compactLayout, marker))).toMatchObject({ y: 105 });
   });
 });

@@ -47,6 +47,7 @@ export {
 export {
   createFollowCamera3C,
   createObjectiveScreenGuide,
+  measureObjectiveGuideViewport,
   type Camera3CTelemetry,
   type CameraTargetState,
   type FollowCamera3C,
@@ -55,6 +56,7 @@ export {
   type FollowCameraFraming,
   type FollowCameraOptions,
   type ObjectiveGuidePoint,
+  type ObjectiveGuideLayout,
   type ObjectiveGuideViewport,
 } from "./camera-3c.js";
 
