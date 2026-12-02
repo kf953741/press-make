@@ -55,6 +55,7 @@ import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
   DEFAULT_MEDIA_GENERATION_SETTINGS,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   MediaOperationIdSchema,
   Model3dGenerationRequestSchema,
   MusicGenerationRequestSchema,
@@ -344,7 +345,8 @@ export class DesktopAiRuntime {
   private async persistMediaArtifact({
     job, bytes, mediaType, contentHash,
   }: { job: MediaJobRecord; bytes: Uint8Array; mediaType: string; contentHash: string }): Promise<string> {
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_FILE_BYTES || sha256Hex(bytes) !== contentHash) {
+    const maxBytes = job.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+    if (bytes.byteLength === 0 || bytes.byteLength > maxBytes || sha256Hex(bytes) !== contentHash) {
       throw new Error("Media artifact failed size or SHA-256 verification");
     }
     const root = this.artifactCacheRoot();
@@ -353,7 +355,7 @@ export class DesktopAiRuntime {
     if (createdRoot) await syncDir(path.dirname(root));
     await assertNoSymlinkPath(root, { leaf: "directory" });
     const filename = artifactFilename(job, contentHash, mediaType);
-    await createRestrictedWorkspaceOps(root).writeBytes(filename, bytes, { maxFileBytes: MAX_MEDIA_FILE_BYTES });
+    await createRestrictedWorkspaceOps(root).writeBytes(filename, bytes, { maxFileBytes: maxBytes });
     await syncDir(root);
     return path.join(root, filename);
   }
@@ -364,7 +366,8 @@ export class DesktopAiRuntime {
     const filename = artifactFilename(job, job.contentHash, job.mediaType);
     if (job.localPath !== path.join(root, filename)) throw new Error("The cached media artifact has an invalid path");
     await assertNoSymlinkPath(root, { leaf: "directory" });
-    const bytes = await createRestrictedWorkspaceOps(root).readBytes(filename, { maxFileBytes: MAX_MEDIA_FILE_BYTES });
+    const maxBytes = job.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+    const bytes = await createRestrictedWorkspaceOps(root).readBytes(filename, { maxFileBytes: maxBytes });
     if (!bytes.byteLength || sha256Hex(bytes) !== job.contentHash) {
       throw new Error("The cached media artifact failed SHA-256 verification");
     }

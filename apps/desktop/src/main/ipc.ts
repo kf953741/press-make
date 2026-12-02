@@ -96,6 +96,7 @@ import {
   ByokApiProtocolSchema,
   ByokPresetIdSchema,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   MediaOperationIdSchema,
   MediaOperationKindSchema,
   MusicGenerationRequestSchema,
@@ -1096,7 +1097,8 @@ export function registerDesktopIpc(params: {
         if (!kind || kind !== classifyLibraryAssetKind(req.targetRelPath)) {
           throw new Error("Workspace library import requires a tracked media file of the same kind");
         }
-        return createRestrictedWorkspaceOps(activeProject!.workspaceDir).readBytes(relPath, { maxFileBytes: MAX_MEDIA_FILE_BYTES });
+        const maxFileBytes = kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+        return createRestrictedWorkspaceOps(activeProject!.workspaceDir).readBytes(relPath, { maxFileBytes });
       });
       return importAssetToUserLibrary({ ...options, bytes });
     }

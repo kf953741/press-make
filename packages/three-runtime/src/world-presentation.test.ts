@@ -574,7 +574,7 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
       }
       expect(uv.getY((rows - 1) * 4)).toBeCloseTo(track.totalLength, 1);
 
-      // Verify optional assemblies cast & receive shadows.
+      // Verify optional assemblies cast & receive shadows and use zero raw primitive Box/PlaneGeometry spam.
       expect(path.kerbsGroup).not.toBeNull();
       expect(path.parapetGroup).not.toBeNull();
       expect(path.chevronsGroup).not.toBeNull();
@@ -583,6 +583,37 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
         if (o instanceof THREE.Mesh) {
           expect(o.castShadow).toBe(true);
           expect(o.receiveShadow).toBe(true);
+        }
+      });
+      const primitiveGeoRe = /^(Icosahedron|Sphere|Octahedron|Dodecahedron|Tetrahedron|Cone|Box|Polyhedron|Cylinder|Plane)(?:Buffer)?Geometry$/i;
+      let chevronMeshCount = 0;
+      path.chevronsGroup!.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          chevronMeshCount += 1;
+          expect(o.castShadow).toBe(true);
+          expect(o.receiveShadow).toBe(true);
+          expect(o.geometry.type).not.toMatch(primitiveGeoRe);
+        }
+      });
+      expect(chevronMeshCount).toBe(2); // ChevronBoardsMerged + ChevronPostsMerged
+      const mergedBoards = path.chevronsGroup!.getObjectByName("ChevronBoardsMerged") as THREE.Mesh;
+      expect(mergedBoards).toBeInstanceOf(THREE.Mesh);
+      expect(mergedBoards.geometry.getAttribute("uv")?.count).toBeGreaterThan(0);
+      expect(mergedBoards.geometry.getAttribute("normal")?.count).toBe(mergedBoards.geometry.getAttribute("position")?.count);
+
+      let gantryMeshCount = 0;
+      path.gantryGroup!.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          gantryMeshCount += 1;
+          expect(o.castShadow).toBe(true);
+          expect(o.receiveShadow).toBe(true);
+          expect(o.geometry.type).not.toMatch(primitiveGeoRe);
+        }
+      });
+      expect(gantryMeshCount).toBe(2); // RaceGantryBannersMerged + RaceGantryTrussMerged
+      path.group.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          expect(o.geometry.type, o.name).not.toMatch(primitiveGeoRe);
         }
       });
       // Banked track safely avoids coplanar planar mirror clipping.

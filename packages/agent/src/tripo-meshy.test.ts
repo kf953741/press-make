@@ -898,3 +898,32 @@ it("accepts detailed 3D prompts longer than 1024 chars and clamps safely per pro
   expect(meshySentPrompt.length).toBeGreaterThan(400);
   expect(meshySentPrompt.length).toBeLessThanOrEqual(600);
 });
+
+it("allows raw 3D GLB downloads up to 100 MiB and rejects responses above 100 MiB", async () => {
+  const { DEFAULT_MODEL3D_MAX_BYTES } = await import("./tripo-meshy.js");
+  expect(DEFAULT_MODEL3D_MAX_BYTES).toBe(100 * 1024 * 1024);
+
+  const tinyGlb = new Uint8Array(makeTinyGlb());
+  const fetchImpl = vi.fn<typeof fetch>();
+  // 38 MiB declared Content-Length (e.g. raw Voxa3D hero mesh) must not trip the old 16 MiB limit.
+  fetchImpl.mockResolvedValueOnce(
+    new Response(tinyGlb, {
+      status: 200,
+      headers: { "content-length": String(38 * 1024 * 1024) },
+    }),
+  );
+  await expect(
+    downloadModel3dArtifact({ apiKey: "mock-key", fetchImpl }, "https://cdn.example.test/hero-38mb.glb"),
+  ).resolves.toMatchObject({ mediaType: "model/gltf-binary" });
+
+  // Above 100 MiB must still be rejected cleanly via Content-Length before buffering.
+  fetchImpl.mockResolvedValueOnce(
+    new Response(tinyGlb, {
+      status: 200,
+      headers: { "content-length": String(101 * 1024 * 1024) },
+    }),
+  );
+  await expect(
+    downloadModel3dArtifact({ apiKey: "mock-key", fetchImpl }, "https://cdn.example.test/hero-101mb.glb"),
+  ).rejects.toThrow(`exceeds maximum allowed limit (${100 * 1024 * 1024}B)`);
+});

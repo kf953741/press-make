@@ -3,6 +3,7 @@ import {
   AssetsManifestSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   type AudioPresetId,
@@ -20,6 +21,7 @@ import { workspaceFileIdentity, type RestrictedWorkspaceOps } from "./sandbox.js
 export {
   AUDIO_PRESETS,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   type AudioPresetId,
   type PixelArtCheckExpectations,
   type PixelArtCheckItem,

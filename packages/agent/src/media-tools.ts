@@ -1,6 +1,7 @@
 export {
   AUDIO_PRESETS,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   checkPixelArtInWorkspace,
   checkPixelArtRgba,
   cropRgba,

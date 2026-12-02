@@ -226,6 +226,98 @@ function appendBeveledBlock(
   );
 }
 
+/**
+ * Appends a single flat-shaded oriented textured quad into merged BufferGeometry arrays.
+ */
+function appendTexturedQuad(
+  positions: number[],
+  normals: number[],
+  uvs: number[],
+  indices: number[],
+  center: THREE.Vector3,
+  right: THREE.Vector3,
+  up: THREE.Vector3,
+  normal: THREE.Vector3,
+  width: number,
+  height: number,
+): void {
+  const b = positions.length / 3;
+  const hw = width * 0.5;
+  const hh = height * 0.5;
+  const corners: ReadonlyArray<readonly [number, number, number, number]> = [
+    [-hw, -hh, 0, 0],
+    [hw, -hh, 1, 0],
+    [hw, hh, 1, 1],
+    [-hw, hh, 0, 1],
+  ];
+  for (const [lx, ly, u, v] of corners) {
+    positions.push(
+      center.x + right.x * lx + up.x * ly,
+      center.y + right.y * lx + up.y * ly,
+      center.z + right.z * lx + up.z * ly,
+    );
+    normals.push(normal.x, normal.y, normal.z);
+    uvs.push(u, v);
+  }
+  indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+}
+
+/**
+ * Appends an oriented 6-face flat-shaded textured panel box into merged BufferGeometry arrays
+ * so corner chevron signs batch into 1 architectural draw call with zero BoxGeometry primitive spam.
+ */
+function appendTexturedPanelBox(
+  positions: number[],
+  normals: number[],
+  uvs: number[],
+  indices: number[],
+  center: THREE.Vector3,
+  right: THREE.Vector3,
+  up: THREE.Vector3,
+  front: THREE.Vector3,
+  width: number,
+  height: number,
+  depth: number,
+): void {
+  const hw = width * 0.5;
+  const hh = height * 0.5;
+  const hd = depth * 0.5;
+  const pushFace = (
+    p0: readonly [number, number, number],
+    p1: readonly [number, number, number],
+    p2: readonly [number, number, number],
+    p3: readonly [number, number, number],
+    nx: number,
+    ny: number,
+    nz: number,
+    faceUvs: readonly [readonly [number, number], readonly [number, number], readonly [number, number], readonly [number, number]],
+  ) => {
+    const b = positions.length / 3;
+    const pts = [p0, p1, p2, p3] as const;
+    for (let i = 0; i < 4; i++) {
+      const [lx, ly, lz] = pts[i]!;
+      positions.push(
+        center.x + right.x * lx + up.x * ly + front.x * lz,
+        center.y + right.y * lx + up.y * ly + front.y * lz,
+        center.z + right.z * lx + up.z * ly + front.z * lz,
+      );
+      normals.push(nx, ny, nz);
+      uvs.push(faceUvs[i]![0], faceUvs[i]![1]);
+    }
+    indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  };
+  const fullUv = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
+  const rimUv = [[0.01, 0.01], [0.02, 0.01], [0.02, 0.02], [0.01, 0.02]] as const;
+  // Front (+front) & Back (-front) carry the full chevron artwork.
+  pushFace([-hw, -hh, hd], [hw, -hh, hd], [hw, hh, hd], [-hw, hh, hd], front.x, front.y, front.z, fullUv);
+  pushFace([hw, -hh, -hd], [-hw, -hh, -hd], [-hw, hh, -hd], [hw, hh, -hd], -front.x, -front.y, -front.z, fullUv);
+  // Thin metal bezel rims (+right, -right, +up, -up) sample the dark border frame cleanly.
+  pushFace([hw, -hh, hd], [hw, -hh, -hd], [hw, hh, -hd], [hw, hh, hd], right.x, right.y, right.z, rimUv);
+  pushFace([-hw, -hh, -hd], [-hw, -hh, hd], [-hw, hh, hd], [-hw, hh, -hd], -right.x, -right.y, -right.z, rimUv);
+  pushFace([-hw, hh, hd], [hw, hh, hd], [hw, hh, -hd], [-hw, hh, -hd], up.x, up.y, up.z, rimUv);
+  pushFace([-hw, -hh, -hd], [hw, -hh, -hd], [hw, -hh, hd], [-hw, -hh, hd], -up.x, -up.y, -up.z, rimUv);
+}
+
 function makeChevronTexture(boardHex: string, arrowHex: string): THREE.CanvasTexture | null {
   if (typeof document === "undefined") return null;
   const c = document.createElement("canvas");
@@ -820,9 +912,10 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
 
     const postPos: number[] = [];
     const postIdx: number[] = [];
-    const boardMeshes: THREE.Mesh[] = [];
-    const boardGeo = new THREE.BoxGeometry(1.85, 0.92, 0.12);
-    geometries.push(boardGeo);
+    const boardPos: number[] = [];
+    const boardNorm: number[] = [];
+    const boardUv: number[] = [];
+    const boardIdx: number[] = [];
     const boardMat = new THREE.MeshStandardMaterial({
       color: chevronTex ? "#ffffff" : boardHex,
       map: chevronTex,
@@ -847,23 +940,45 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
 
     chevronsGroup = new THREE.Group();
     chevronsGroup.name = "PressMakeChevronBoards";
-    const basisMat = new THREE.Matrix4();
     for (let i = 0; i < candidateStations.length; i++) {
       const st = candidateStations[i]!;
       const f = sampleFrameBasis(curve, st.s);
       const base = f.pos.clone().addScaledVector(f.right, st.side * (hw + 2.35));
       appendBeveledBlock(postPos, postIdx, base.clone().addScaledVector(f.up, -0.3), f.right, f.up, f.tangent, 0.08, 1.85, 0.08, 0.01);
-      const board = new THREE.Mesh(boardGeo, boardMat);
-      board.name = `ChevronBoard_${i}`;
-      board.position.copy(base).addScaledVector(f.up, 1.55);
-      basisMat.makeBasis(f.right, f.up, f.tangent.clone().negate());
-      board.quaternion.setFromRotationMatrix(basisMat);
-      board.rotateY(st.side * -0.35);
-      board.castShadow = true;
-      board.receiveShadow = true;
-      board.userData.pressmakeRole = "architecture";
-      boardMeshes.push(board);
-      chevronsGroup.add(board);
+      const boardCenter = base.clone().addScaledVector(f.up, 1.55);
+      const yaw = st.side * -0.35;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const frontBase = f.tangent.clone().negate();
+      const boardRight = f.right.clone().multiplyScalar(cosY).addScaledVector(frontBase, -sinY);
+      const boardFront = f.right.clone().multiplyScalar(sinY).addScaledVector(frontBase, cosY);
+      appendTexturedPanelBox(
+        boardPos,
+        boardNorm,
+        boardUv,
+        boardIdx,
+        boardCenter,
+        boardRight,
+        f.up,
+        boardFront,
+        1.85,
+        0.92,
+        0.12,
+      );
+    }
+    if (boardPos.length > 0) {
+      const boardGeo = new THREE.BufferGeometry();
+      boardGeo.setAttribute("position", new THREE.Float32BufferAttribute(boardPos, 3));
+      boardGeo.setAttribute("normal", new THREE.Float32BufferAttribute(boardNorm, 3));
+      boardGeo.setAttribute("uv", new THREE.Float32BufferAttribute(boardUv, 2));
+      boardGeo.setIndex(boardIdx);
+      geometries.push(boardGeo);
+      const boardsMesh = new THREE.Mesh(boardGeo, boardMat);
+      boardsMesh.name = "ChevronBoardsMerged";
+      boardsMesh.castShadow = true;
+      boardsMesh.receiveShadow = true;
+      boardsMesh.userData.pressmakeRole = "architecture";
+      chevronsGroup.add(boardsMesh);
     }
     if (postPos.length > 0) {
       const postGeo = new THREE.BufferGeometry();
@@ -921,10 +1036,11 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
 
     const trussPos: number[] = [];
     const trussIdx: number[] = [];
+    const bannerPos: number[] = [];
+    const bannerNorm: number[] = [];
+    const bannerUv: number[] = [];
+    const bannerIdx: number[] = [];
     const spanHalf = hw + 1.95;
-    const bannerGeo = new THREE.PlaneGeometry(spanHalf * 1.82, 1.55);
-    geometries.push(bannerGeo);
-    const basisMat = new THREE.Matrix4();
 
     for (let i = 0; i < stations.length; i++) {
       const f = sampleFrameBasis(curve, stations[i]!);
@@ -935,15 +1051,34 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
       const beamBase = f.pos.clone().addScaledVector(f.up, clearanceH);
       appendBeveledBlock(trussPos, trussIdx, beamBase, f.right, f.up, f.tangent, spanHalf + 0.5, 1.35, 0.52, 0.06);
 
-      const banner = new THREE.Mesh(bannerGeo, bannerMat);
-      banner.name = `GantryBanner_${i}`;
-      banner.position.copy(f.pos).addScaledVector(f.up, clearanceH + 0.68).addScaledVector(f.tangent, -0.58);
-      basisMat.makeBasis(f.right, f.up, f.tangent.clone().negate());
-      banner.quaternion.setFromRotationMatrix(basisMat);
-      banner.castShadow = true;
-      banner.receiveShadow = true;
-      banner.userData.pressmakeRole = "architecture";
-      gantryGroup.add(banner);
+      const bannerCenter = f.pos.clone().addScaledVector(f.up, clearanceH + 0.68).addScaledVector(f.tangent, -0.58);
+      appendTexturedQuad(
+        bannerPos,
+        bannerNorm,
+        bannerUv,
+        bannerIdx,
+        bannerCenter,
+        f.right,
+        f.up,
+        f.tangent.clone().negate(),
+        spanHalf * 1.82,
+        1.55,
+      );
+    }
+
+    if (bannerPos.length > 0) {
+      const bannerGeo = new THREE.BufferGeometry();
+      bannerGeo.setAttribute("position", new THREE.Float32BufferAttribute(bannerPos, 3));
+      bannerGeo.setAttribute("normal", new THREE.Float32BufferAttribute(bannerNorm, 3));
+      bannerGeo.setAttribute("uv", new THREE.Float32BufferAttribute(bannerUv, 2));
+      bannerGeo.setIndex(bannerIdx);
+      geometries.push(bannerGeo);
+      const bannersMesh = new THREE.Mesh(bannerGeo, bannerMat);
+      bannersMesh.name = "RaceGantryBannersMerged";
+      bannersMesh.castShadow = true;
+      bannersMesh.receiveShadow = true;
+      bannersMesh.userData.pressmakeRole = "architecture";
+      gantryGroup.add(bannersMesh);
     }
 
     const trussGeo = new THREE.BufferGeometry();

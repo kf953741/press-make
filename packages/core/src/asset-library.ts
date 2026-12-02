@@ -8,7 +8,7 @@ import {
   isValidSha256Hex,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { MAX_MEDIA_FILE_BYTES } from "./media-workshop.js";
+import { MAX_MEDIA_FILE_BYTES, MAX_MODEL3D_FILE_BYTES } from "./media-workshop.js";
 import {
   SandboxViolationError,
   assertLocalNonNetworkRoot,
@@ -23,7 +23,6 @@ import {
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 const MAX_CREDITS_BYTES = 1024 * 1024;
-const MEDIA_FILE_LIMIT = { maxFileBytes: MAX_MEDIA_FILE_BYTES };
 const LIBRARY_MANIFEST_FILENAME = "library.manifest.json";
 const CREDITS_FILENAME = "CREDITS.md";
 const CREDITS_START_MARKER = "<!-- pressmake:credits:start -->";
@@ -33,6 +32,10 @@ const ASSET_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ".wav", ".
 const VALID_KINDS = new Set<AssetLibraryKind>(["image", "audio", "model3d"]);
 
 export type AssetLibraryKind = "image" | "audio" | "model3d";
+
+function maxBytesForLibraryKind(kind: AssetLibraryKind): number {
+  return kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+}
 
 export interface AssetAttribution {
   license: string;
@@ -224,8 +227,9 @@ export const LibraryAssetMetadataSchema = makeSchema<LibraryAssetMetadata>((inpu
   if (blobRelPath !== `blobs/${rec.sha256}${ext}`) {
     throw new Error(`blobRelPath "${blobRelPath}" does not match content hash/extension "blobs/${rec.sha256}${ext}"`);
   }
-  if (typeof rec.bytes !== "number" || !Number.isSafeInteger(rec.bytes) || rec.bytes < 1 || rec.bytes > MAX_MEDIA_FILE_BYTES) {
-    throw new Error(`entry.bytes must be an integer in 1..${MAX_MEDIA_FILE_BYTES}`);
+  const maxBytes = maxBytesForLibraryKind(kind);
+  if (typeof rec.bytes !== "number" || !Number.isSafeInteger(rec.bytes) || rec.bytes < 1 || rec.bytes > maxBytes) {
+    throw new Error(`entry.bytes must be an integer in 1..${maxBytes}`);
   }
   const tags = normalizeTags(rec.tags);
   const createdAt = parseRequiredTrimmedString(rec.createdAt, "entry.createdAt", 64);
@@ -400,16 +404,17 @@ export async function importAssetToUserLibrary(opts: ImportAssetToUserLibraryOpt
   const tags = normalizeTags(opts.tags);
   const attribution = opts.attribution !== undefined ? AssetAttributionSchema.parse(opts.attribution) : undefined;
 
+  const maxBytes = maxBytesForLibraryKind(kind);
   let rawBytes: Uint8Array;
   if (opts.bytes !== undefined) {
-    if (opts.bytes.byteLength === 0 || opts.bytes.byteLength > MAX_MEDIA_FILE_BYTES) {
-      throw new Error(`Asset byte size (${opts.bytes.byteLength}) out of allowed bounds (1..${MAX_MEDIA_FILE_BYTES})`);
+    if (opts.bytes.byteLength === 0 || opts.bytes.byteLength > maxBytes) {
+      throw new Error(`Asset byte size (${opts.bytes.byteLength}) out of allowed bounds (1..${maxBytes})`);
     }
     rawBytes = opts.bytes;
   } else {
     const absSource = path.resolve(opts.sourcePath!);
     assertLocalNonNetworkRoot(absSource);
-    rawBytes = await readRegularFileBounded(absSource, MAX_MEDIA_FILE_BYTES, opts.signal);
+    rawBytes = await readRegularFileBounded(absSource, maxBytes, opts.signal);
     if (rawBytes.byteLength === 0) {
       throw new Error(`Source asset file is empty: ${opts.sourcePath}`);
     }
@@ -433,7 +438,7 @@ export async function importAssetToUserLibrary(opts: ImportAssetToUserLibraryOpt
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new SandboxViolationError(`Existing blob path is not a regular file: ${blobAbsPath}`);
       }
-      const existing = await readRegularFileBounded(blobAbsPath, MAX_MEDIA_FILE_BYTES, opts.signal);
+      const existing = await readRegularFileBounded(blobAbsPath, maxBytes, opts.signal);
       if (sha256Hex(existing) === sha256) {
         needWriteBlob = false;
       }
@@ -775,7 +780,9 @@ export async function useAssetFromLibrary(
 
   if (opts.assetId.startsWith("ws:")) {
     const rel = assertSafeRelativePosixPath(opts.assetId.slice(3));
-    bytes = await ops.readBytes(rel, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
+    const srcKind = classifyLibraryAssetKind(rel);
+    const readMaxBytes = srcKind ? maxBytesForLibraryKind(srcKind) : MAX_MEDIA_FILE_BYTES;
+    bytes = await ops.readBytes(rel, { maxFileBytes: readMaxBytes, ...(signal ? { signal } : {}) });
   } else {
     const m = /^lib(\d+):(.+)$/.exec(opts.assetId);
     if (!m) {
@@ -799,25 +806,28 @@ export async function useAssetFromLibrary(
       if (isOutsideRoot(path.relative(canonicalRoot, blobFull))) {
         throw new SandboxViolationError(`Library blob escapes root: ${safeBlobRel}`);
       }
-      bytes = await readRegularFileBounded(blobFull, MAX_MEDIA_FILE_BYTES, signal);
+      bytes = await readRegularFileBounded(blobFull, maxBytesForLibraryKind(manifestEntry.kind), signal);
       if (sha256Hex(bytes) !== manifestEntry.sha256) {
         throw new Error(`Library asset integrity mismatch for "${opts.assetId}" (SHA-256 verification failed)`);
       }
       attribution = manifestEntry.attribution;
     } else {
       const safe = assertSafeRelativePosixPath(key);
-      if (!classifyLibraryAssetKind(safe)) throw new Error(`Unsupported library asset: ${safe}`);
+      const srcKind = classifyLibraryAssetKind(safe);
+      if (!srcKind) throw new Error(`Unsupported library asset: ${safe}`);
       const full = path.resolve(canonicalRoot, safe);
       if (isOutsideRoot(path.relative(canonicalRoot, full))) {
         throw new SandboxViolationError(`Library path escapes root: ${safe}`);
       }
-      bytes = await readRegularFileBounded(full, MAX_MEDIA_FILE_BYTES, signal);
+      bytes = await readRegularFileBounded(full, maxBytesForLibraryKind(srcKind), signal);
     }
   }
 
   signal?.throwIfAborted();
+  const targetKind = classifyLibraryAssetKind(safeTargetPath);
+  const writeMaxBytes = targetKind ? maxBytesForLibraryKind(targetKind) : MAX_MEDIA_FILE_BYTES;
   const written = await ops.writeBytes(safeTargetPath, bytes, {
-    ...MEDIA_FILE_LIMIT,
+    maxFileBytes: writeMaxBytes,
     ...(signal ? { signal } : {}),
   });
 

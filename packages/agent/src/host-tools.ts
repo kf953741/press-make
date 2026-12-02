@@ -4,6 +4,7 @@ import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent
 import {
   KITBASH_RECIPES,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
   generateParametricKitbash,
   generateProceduralGlbBuffer,
@@ -284,8 +285,9 @@ async function finishMediaTool(
       throw new Error("Generated model must be a valid, self-contained GLB");
     }
     ctx.signal?.throwIfAborted();
+    const maxFileBytes = result.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
     await ctx.ops.writeBytes(outputPath, bytes, {
-      maxFileBytes: MAX_MEDIA_FILE_BYTES,
+      maxFileBytes,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
     const summary = {
@@ -1398,7 +1400,7 @@ export async function executeUnifiedHostTool(
         ...(seed !== undefined ? { seed } : {}),
       });
       const manifestPath = "src/assets.manifest.json";
-      const fileLimit = { maxFileBytes: MAX_MEDIA_FILE_BYTES, ...(abortSignal ? { signal: abortSignal } : {}) };
+      const fileLimit = { maxFileBytes: MAX_MODEL3D_FILE_BYTES, ...(abortSignal ? { signal: abortSignal } : {}) };
       const writeProp = () => {
         abortSignal?.throwIfAborted();
         return ctx.ops.writeBytes(safeOutputPath, prop.glbBuffer, fileLimit);

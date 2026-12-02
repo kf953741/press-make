@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { generateProceduralGlbBuffer, MediaJobJournal, synthesizeProceduralWavBuffer } from "@pressmake/core";
-import { MAX_MEDIA_FILE_BYTES } from "@pressmake/protocol";
+import { MAX_MEDIA_FILE_BYTES, MAX_MODEL3D_FILE_BYTES } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { DesktopAiRuntime } from "./ai-runtime.js";
@@ -105,15 +105,16 @@ it.each(["sfx", "music"] as const)("keeps timed-out paid %s pending reconciliati
   expect(fetchImpl).toHaveBeenCalledOnce();
 });
 
-it("caches and verifies a completed GLB larger than the former Workbench preview cap", async () => {
+it("caches and verifies a completed GLB larger than 16 MiB up to the 100 MiB 3D model budget", async () => {
   const { openRuntime, job } = await fixture();
   const base = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
-  const extensionChunk = Buffer.alloc(9 * 1024 * 1024);
+  const extensionChunk = Buffer.alloc(18 * 1024 * 1024);
   extensionChunk.writeUInt32LE(extensionChunk.length - 8, 0);
   extensionChunk.writeUInt32LE(0x4e4b4e55, 4); // Unknown GLB chunks may be skipped.
   const glb = Buffer.concat([base, extensionChunk]);
   glb.writeUInt32LE(glb.length, 8);
-  expect(glb.length).toBeLessThan(MAX_MEDIA_FILE_BYTES);
+  expect(glb.length).toBeGreaterThan(MAX_MEDIA_FILE_BYTES);
+  expect(glb.length).toBeLessThan(MAX_MODEL3D_FILE_BYTES);
   const hash = sha256Hex(glb);
   const operationId = "large-glb";
   const request = { projectId, idempotencyKey: operationId, providerId: "tripo", prompt: "Crate" };

@@ -1,5 +1,5 @@
 import {
-  MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
   type MediaJobKind,
@@ -26,10 +26,11 @@ export const DEFAULT_TRIPO_BASE_URL = "https://openapi.tripo3d.ai/v3";
 export const DEFAULT_TRIPO_MODEL = "v3.0-20250812";
 export const DEFAULT_MESHY_BASE_URL = "https://api.meshy.ai/openapi/v1";
 export const DEFAULT_MESHY_MODEL = "meshy-6";
-export const DEFAULT_MODEL3D_MAX_BYTES = MAX_MEDIA_FILE_BYTES;
+export const DEFAULT_MODEL3D_MAX_BYTES = MAX_MODEL3D_FILE_BYTES;
 
 const MAX_REFERENCE_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 const DEFAULT_HTTP_TIMEOUT_MS = 60_000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 180_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_500;
 const DEFAULT_MAX_WAIT_MS = 300_000;
 const DEFAULT_MAX_POLL_ATTEMPTS = 120;
@@ -1190,7 +1191,7 @@ export async function downloadModel3dArtifact(
 ): Promise<DownloadedModel3dArtifact> {
   let url = assertValidDownloadUrl(downloadUrl);
   const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
-  const signal = combineSignal(opts?.signal, opts?.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
+  const signal = combineSignal(opts?.signal, opts?.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS);
   const fetchFn = cfg.fetchImpl ?? fetch;
   let buf: Buffer;
   for (let redirects = 0; ; redirects++) {

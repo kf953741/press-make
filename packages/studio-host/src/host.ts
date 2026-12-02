@@ -11,6 +11,7 @@ import {
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
   ExternalCliSnapshotSchema,
   PiSessionSnapshotSchema,
   TtsGenerationResultSchema,
@@ -4489,8 +4490,8 @@ export class StudioHost {
         workspaceDir, inputRelPath, outputRelPath, signal,
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
       });
-      if (result.inspection.fileBytes > MAX_MEDIA_FILE_BYTES) {
-        throw new Error(`Converted GLB exceeds the ${MAX_MEDIA_FILE_BYTES}-byte workspace media limit`);
+      if (result.inspection.fileBytes > MAX_MODEL3D_FILE_BYTES) {
+        throw new Error(`Converted GLB exceeds the ${MAX_MODEL3D_FILE_BYTES}-byte 3D model limit`);
       }
       const ops = createRestrictedWorkspaceOps(workspaceDir);
       let credits: string | null = null;

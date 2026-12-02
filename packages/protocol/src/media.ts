@@ -276,8 +276,10 @@ export const PixelArtCheckReportSchema = z
   .strict();
 export type PixelArtCheckReport = z.infer<typeof PixelArtCheckReportSchema>;
 
-// Shared by downloads, workspace adoption and browser preview.
+// Shared by downloads, workspace adoption and browser preview (images, audio).
 export const MAX_MEDIA_FILE_BYTES = 16 * 1024 * 1024;
+// Raw 3D GLB generations (Voxa3D / Tripo / Meshy textured meshes before optimization).
+export const MAX_MODEL3D_FILE_BYTES = 100 * 1024 * 1024;
 export const MediaOperationIdSchema = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/);
 export const MediaOperationKindSchema = z.enum(["sfx", "music", "model3d"]);
 export type MediaOperationKind = z.infer<typeof MediaOperationKindSchema>;
