@@ -2,8 +2,8 @@ import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { chromium } from "playwright-core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { chromium, type Page } from "playwright-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   evaluatePromotionGate,
   type BuiltArtifact,
@@ -12,10 +12,12 @@ import {
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { assessExperienceResult, replayExperience } from "./experience-replay.js";
 import { resolveChromiumBinary } from "./browser.js";
+import { IN_PAGE_DRAIN_RECORDER_FN } from "./core-assertions.js";
 import {
   PlaywrightPlaytestRunner,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  recoverGenericControlCoverage,
   missingRequiredMetrics,
   parseDrainedTrajectory,
   runMultiSeedSimulation,
@@ -360,6 +362,50 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       passed: false, message: expect.stringMatching(/no comparable change/),
     });
   }, 45_000);
+
+  it("recovers skipped generic control evidence through a fresh Chromium idle replay", async () => {
+    const artifact = await buildArtifactFromHtml(path.join(tmpRoot, "coverage-fixture"), makeMiniHtmlGame({ includeHook: true }));
+    const profile: PlaytestProfile = { ...DUAL_PROFILE, viewports: [DUAL_PROFILE.viewports[0]!],
+      gameplayMode: "generic-interactive", experienceProbe: {
+        action: "Boost", expected: "Boost charge falls", desktop: [{ type: "key", code: "Space", holdMs: 160 }],
+        mobile: [{ type: "tap", at: { x: 0.6, y: 0.8 } }], settleMs: 100,
+      } };
+    const runner = new PlaywrightPlaytestRunner();
+    const inspectable = runner as unknown as { openObservedPage(params: unknown): Promise<Page> };
+    const open = inspectable.openObservedPage.bind(runner);
+    let pages = 0;
+    const hook = vi.spyOn(inspectable, "openObservedPage").mockImplementation(async params => {
+      const page = await open(params);
+      if (++pages === 1) {
+        // Drop control observations at the instrumentation seam, not in the game. Real browser
+        // input and game state remain untouched, and the fresh context must sample them itself.
+        const originalEvaluate = page.evaluate.bind(page);
+        page.evaluate = (async (script: string, argument?: unknown) => {
+          const value = await originalEvaluate(script, argument);
+          if (script !== IN_PAGE_DRAIN_RECORDER_FN) return value;
+          const result = value as { samples: unknown[]; errors: unknown[] };
+          return { ...result, samples: result.samples.slice(0, 1) };
+        }) as Page["evaluate"];
+      }
+      if (pages === 2) {
+        const screenshot = page.screenshot.bind(page);
+        page.screenshot = async options => {
+          if (String(options?.path).endsWith("before-input.png")) await page.waitForTimeout(200);
+          return screenshot(options);
+        };
+      }
+      return page;
+    });
+    try {
+      const evidence = await runner.run({ artifact, profile, seed: 42, startSceneId: "cove-main",
+        evidenceOutputDir: path.join(tmpRoot, "coverage-proof") });
+      const inputCheck = evidence.assertions.find(a => a.id === "real_input_moves_player");
+      expect(inputCheck).toMatchObject({ passed: true, message: expect.stringMatching(/independent idle replay/) });
+      expect(pages).toBe(3);
+    } finally {
+      hook.mockRestore();
+    }
+  }, 25_000);
 
   it.each([
     { mode: "working", movement: true, restart: true },
@@ -1643,6 +1689,44 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       "sandbox-pointer",
     );
     expect(dirtyCheck.ok).toBe(false);
+  });
+
+  it("recovers a generic-interactive sampling gap only with an agreeing independent exact-tick control", async () => {
+    const mode = "generic-interactive";
+    const snap = (tick: number, moves = 0) => ({
+      schemaVersion: 1 as const, phase: "playing" as const, sceneId: "test", seed: 42, tick,
+      metrics: { moves }, objects: [{ sceneId: "test", objectId: "actor", label: "Actor", kind: "actor" }],
+      recentEvents: [],
+    });
+    const trajectory = (...samples: ReturnType<typeof snap>[]) => parseDrainedTrajectory(samples, [], mode);
+    const start = snap(1);
+    const delivery = { tick: 13, recentEvents: [], snapshot: snap(13) };
+    const sparse = trajectory(start, snap(10), snap(14), snap(17), snap(20));
+    const active = trajectory(start, snap(10), snap(13), snap(17, 1), snap(20, 2));
+    const previous = evaluateSameTickDifferential(sparse, active, start, start, delivery, mode);
+    expect(previous.reason).toContain("No same-tick control observation");
+    const recovered = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery, async target => {
+      expect(target).toBe(20);
+      return { start, control: trajectory(start, snap(10), snap(13), snap(17), snap(20)) };
+    });
+    expect(recovered).toMatchObject({ ok: true });
+    const stillSparse = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
+      async () => ({ start, control: trajectory(start, snap(10), snap(12), snap(14), snap(17)) }));
+    expect(stillSparse.ok).toBe(false);
+    const mismatched = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
+      async () => ({ start, control: trajectory(start, snap(10, 9), snap(13), snap(17)) }));
+    expect(mismatched.reason).toContain("Independent idle replays disagreed");
+
+    const idleActive = trajectory(start, snap(10), snap(13), snap(17), snap(20));
+    const idlePrior = evaluateSameTickDifferential(sparse, idleActive, start, start, delivery, mode);
+    const disconnected = await recoverGenericControlCoverage(idlePrior, mode, sparse, idleActive, start, start, delivery,
+      async () => ({ start, control: trajectory(start, snap(10), snap(13), snap(17), snap(20)) }));
+    expect(disconnected.reason).toContain("zero observable");
+    const knownMismatch = evaluateSameTickDifferential(sparse, trajectory(start, snap(10, 9), snap(13), snap(17)), start, start, delivery, mode);
+    expect(knownMismatch.reason).toContain("diverged before input at tick 10");
+    const noRetry = await recoverGenericControlCoverage(knownMismatch, mode, sparse, active, start, start, delivery,
+      async () => { throw new Error("must not retry a demonstrated failure"); });
+    expect(noRetry).toEqual(knownMismatch);
   });
 
   it("verifies generic-interactive differential and restart cleanliness without boat/action metrics", () => {

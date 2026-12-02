@@ -36,6 +36,8 @@ import {
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  recoverGenericControlCoverage,
+  GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
   inPageInstallRecorder,
   inPageQualityInputTarget,
@@ -1019,6 +1021,7 @@ export class PlaywrightPlaytestRunner {
             gameplayMode,
           );
 
+      const inputAssertionIndex = assertions.length;
       assertions.push({
         id: "real_input_moves_player",
         viewportId: vp.id,
@@ -1144,6 +1147,52 @@ export class PlaywrightPlaytestRunner {
         },
       });
       await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
+      const recoveredInput = await recoverGenericControlCoverage(
+        inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
+        async targetTick => {
+          await inputContext.close().catch(() => {});
+          const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
+          const timeout = Math.min(params.profile.bootTimeoutMs, GENERIC_IDLE_REPLAY_BUDGET_MS);
+          try {
+            const context = await this.createHardenedContext({ browser: params.browser, viewport: vp, allowedOrigin, consoleErrors });
+            const onTimeout = () => { void context.close().catch(() => {}); };
+            budget.addEventListener("abort", onTimeout, { once: true });
+            try {
+              budget.throwIfAborted();
+              const idlePage = await this.openObservedPage({
+                context, viewport: vp, allowedOrigin, profile: params.profile, consoleErrors, waivedConsoleErrors, pageErrors,
+              });
+              await idlePage.goto(url, { waitUntil: "domcontentloaded", timeout });
+              await idlePage.waitForFunction(
+                () => {
+                  const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean } }).__PRESSMAKE__;
+                  return typeof hook?.getSnapshot === "function" && (hook.isReady?.() ?? true);
+                },
+                undefined, { timeout },
+              );
+              await idlePage.evaluate(inPageInstallRecorder(gameplayMode));
+              await triggerRealStart(context, idlePage, vp, []);
+              await idlePage.waitForTimeout(80);
+              const started = await readSnapshotSafe(idlePage);
+              if (!started.ok) return null;
+              await waitForRecordedTick(idlePage, targetTick, 2800);
+              return { start: started.snapshot, control: await drainRecordedTrajectory(idlePage, gameplayMode) };
+            } finally {
+              budget.removeEventListener("abort", onTimeout);
+              await context.close().catch(() => {});
+            }
+          } catch (err) {
+            if (params.signal?.aborted) throw err;
+            return null;
+          }
+        },
+      );
+      if (recoveredInput !== inputCheck) {
+        const inputAssertion = assertions[inputAssertionIndex]!;
+        inputAssertion.passed = recoveredInput.ok;
+        if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
+        else delete inputAssertion.message;
+      }
       return {
         env, quality,
         assertions,

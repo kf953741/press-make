@@ -246,6 +246,57 @@ function interactiveSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
   return metricsDiffer(a, b, gameplayKeys);
 }
 
+export const GENERIC_IDLE_REPLAY_BUDGET_MS = 4500;
+
+const MISSING_BOUNDARY_CONTROL = "No same-tick control observation at the trusted input boundary";
+const MISSING_POST_INPUT_CONTROL = "No same-tick control observations after trusted interactive input";
+
+function sameInteractiveBaseline(control: GameSnapshot, input: GameSnapshot): boolean {
+  return control.seed === input.seed && !interactiveSnapshotsDiffer(control, input) &&
+    control.recentEvents.length === input.recentEvents.length &&
+    control.recentEvents.every((event, index) => event === input.recentEvents[index]);
+}
+
+/** Recover sparse frame sampling without treating neighboring simulation ticks as evidence. */
+export async function recoverGenericControlCoverage(
+  result: { ok: boolean; reason?: string },
+  mode: GameplayVerificationMode,
+  control: DrainedTrajectory,
+  active: DrainedTrajectory,
+  controlStart: GameSnapshot | null,
+  activeStart: GameSnapshot | null,
+  delivery: InputDeliveryBoundary | null,
+  collect: (targetTick: number) => Promise<{ control: DrainedTrajectory; start: GameSnapshot | null } | null>,
+): Promise<{ ok: boolean; reason?: string }> {
+  if (mode !== "generic-interactive" || result.ok || !delivery || !controlStart || !activeStart ||
+      (result.reason !== MISSING_BOUNDARY_CONTROL && result.reason !== MISSING_POST_INPUT_CONTROL)) return result;
+
+  // Don't repeat a long session merely to obtain additional evidence.
+  const maxTick = 120;
+  const targetTick = Math.min(maxTick, delivery.tick + 24, active.points.at(-1)?.tick ?? 0);
+  if (targetTick <= delivery.tick) return result;
+  const retry = await collect(targetTick);
+  if (!retry?.start || retry.control.violations.length > 0) return result;
+
+  // Compare controls on every overlap, and require an overlap before input. This prevents
+  // selecting a different idle trajectory just because it makes the active run look responsive.
+  const original = new Map([[controlStart.tick, controlStart]]);
+  for (const point of control.points) original.set(point.tick, point.snapshot);
+  let confirmsEarlyBaseline = false;
+  for (const sample of [retry.start, ...retry.control.points.map(point => point.snapshot)]) {
+    const first = original.get(sample.tick);
+    if (!first) continue;
+    if (!sameInteractiveBaseline(first, sample)) {
+      return { ok: false, reason: "Independent idle replays disagreed at the same simulation tick" };
+    }
+    if (sample.tick <= delivery.tick && sample.phase === "playing") confirmsEarlyBaseline = true;
+  }
+  if (!confirmsEarlyBaseline) return result;
+
+  const recovered = evaluateSameTickDifferential(retry.control, active, retry.start, activeStart, delivery, mode);
+  return recovered.ok ? { ok: true, reason: "Exact same-tick input evidence confirmed by an independent idle replay" } : recovered;
+}
+
 function evaluateInteractiveDifferential(
   ctrlPoints: readonly TrajectoryPoint[],
   inputPoints: readonly TrajectoryPoint[],
@@ -260,19 +311,10 @@ function evaluateInteractiveDifferential(
     ? GameSnapshotSchema.safeParse(delivery.snapshot).data
     : inputPoints.find(pt => pt.tick === delivery.tick && pt.snapshot.phase === "playing")?.snapshot ??
       (inputStart.tick === delivery.tick ? inputStart : undefined);
-  const sameBaseline = (control: GameSnapshot, input: GameSnapshot) =>
-    !interactiveSnapshotsDiffer(control, input) &&
-    control.recentEvents.length === input.recentEvents.length &&
-    control.recentEvents.every((event, index) => event === input.recentEvents[index]);
-
   if (!beforeInput || beforeInput.tick !== delivery.tick || beforeInput.phase !== "playing") {
     return { ok: false, reason: "Missing pre-input state from the trusted input boundary" };
   }
 
-  const controlBeforeInput = controlByTick.get(delivery.tick);
-  if (!controlBeforeInput) {
-    return { ok: false, reason: "No same-tick control observation at the trusted input boundary" };
-  }
   const baselineObservations = [
     inputStart,
     ...inputPoints.filter(pt => pt.tick < delivery.tick).map(pt => pt.snapshot),
@@ -280,10 +322,12 @@ function evaluateInteractiveDifferential(
   ];
   for (const input of baselineObservations) {
     const control = controlByTick.get(input.tick);
-    if (control && !sameBaseline(control, input)) {
+    if (control && !sameInteractiveBaseline(control, input)) {
       return { ok: false, reason: `Cold-start baseline state diverged before input at tick ${input.tick}` };
     }
   }
+
+  if (!controlByTick.has(delivery.tick)) return { ok: false, reason: MISSING_BOUNDARY_CONTROL };
 
   const matchedTicks = new Set<number>();
   let previousInputEvents = delivery.recentEvents;
@@ -301,7 +345,7 @@ function evaluateInteractiveDifferential(
   return {
     ok: false,
     reason: matchedTicks.size === 0
-      ? "No same-tick control observations after trusted interactive input"
+      ? MISSING_POST_INPUT_CONTROL
       : `Real ${mode === "sandbox-pointer" ? "pointer/touch" : "interactive"} input produced zero observable phase, scene, object, metric, or event divergence across ${matchedTicks.size} matched post-input tick(s)`,
   };
 }

@@ -32,6 +32,8 @@ import {
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  recoverGenericControlCoverage,
+  GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
   assessExperienceResult, replayControlDuration, replayExperience,
   collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
@@ -1188,6 +1190,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
         : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery, gameplayMode);
 
+      const inputAssertionIndex = assertions.length;
       assertions.push({
         id: "real_input_moves_player",
         viewportId: vp.id,
@@ -1321,6 +1324,44 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         },
       });
       await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
+      const recoveredInput = await recoverGenericControlCoverage(
+        inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
+        async targetTick => {
+          await inputHandle.close();
+          const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
+          const retrySignal = params.signal ? AbortSignal.any([params.signal, budget]) : budget;
+          const timeout = Math.min(params.profile.bootTimeoutMs, GENERIC_IDLE_REPLAY_BUDGET_MS);
+          try {
+            const handle = await this.openIsolatedPage({
+              startMs: params.startMs, tag: vp.id + ":idle-retry", viewport: vp, allowedOrigin,
+              profile: params.profile, consoleErrors, waivedConsoleErrors, pageErrors, activeHandles: params.activeHandles,
+              signal: retrySignal,
+            });
+            try {
+              await navigateWithTimeout(handle, url, timeout, retrySignal);
+              await waitForBootReady(handle, timeout, retrySignal);
+              await evalVoid(handle, inPageInstallRecorder(gameplayMode), retrySignal);
+              await triggerRealStart(handle, vp, [], retrySignal);
+              await sleep(80, retrySignal);
+              const started = await readSnapshotSafe(handle, retrySignal);
+              if (!started.ok) return null;
+              await waitForRecordedTick(handle, targetTick, 2800, retrySignal);
+              return { start: started.snapshot, control: await drainRecordedTrajectory(handle, retrySignal, gameplayMode) };
+            } finally {
+              await handle.close();
+            }
+          } catch (err) {
+            if (params.signal?.aborted) throw err;
+            return null;
+          }
+        },
+      );
+      if (recoveredInput !== inputCheck) {
+        const inputAssertion = assertions[inputAssertionIndex]!;
+        inputAssertion.passed = recoveredInput.ok;
+        if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
+        else delete inputAssertion.message;
+      }
       return {
         env, quality,
         assertions,
