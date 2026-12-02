@@ -26,6 +26,29 @@ import { sha256Hex } from "./node-hash.js";
 
 describe("LookSpec schema & deterministic art-direction routing", () => {
   it.each([
+    ["3D 写实的海上救援，电影级光照，不要卡通。", undefined, "standard-pbr", undefined],
+    ["3D AAA 密室逃脱，金属与混凝土，清晰易读", undefined, "standard-pbr", undefined],
+    ["3D cyberpunk origami city puzzler with cinematic lighting", undefined, "standard-pbr", "paper"],
+    ["3A 画面的 3D 黏土冒险，角色要留下脚印", undefined, "standard-pbr", "clay"],
+    ["3D physics puzzle. No cel-shaded visuals, use photorealistic rendering.", undefined, "standard-pbr", undefined],
+    ["3D 光影解谜", "月光下的水墨风，不要海岸", "standard-pbr", "painterly"],
+    ["3D 卡通卡丁车，3A 画面", undefined, "stylized-cel", undefined],
+    ["3D NFS neon street racer with AAA polish", undefined, "unbound-neon", undefined],
+    ["3D rooftop platformer. Do not use papercraft. Keep the movement realistic.", undefined, "stylized-cel", undefined],
+  ] as const)("keeps cross-genre art intent for %s", (brief, hint, preset, medium) => {
+    const spec = resolveLookSpecForPrompt(brief, "three-3d", hint);
+    expect(spec.presetId).toBe(preset);
+    expect(spec.artMedium).toBe(medium);
+    if (preset === "standard-pbr") {
+      expect(spec.outlines).toBe("none");
+      expect(spec.postProcess.grade).toBe("aces-clean");
+      expect(getRecommendedArtKitMaterializeIds(spec)).toEqual([`hdri/${spec.iblPreset}`]);
+      expect(formatLookSpecPromptBlock(spec)).not.toMatch(/createCelSky|createKitbashDressing|hero_coupe/);
+      if (medium) expect(formatLookSpecPromptBlock(spec)).toContain(`artMedium="${medium}"`);
+    }
+  });
+
+  it.each([
     ["A moonlit cabin in the snowy woods", undefined, "nocturnal", "land"],
     ["3D 月光下的木屋", undefined, "nocturnal", "land"],
     ["A sunlit skiff that races through sea arches", "ocean-skiff-3d", "daylight", "open-water"],

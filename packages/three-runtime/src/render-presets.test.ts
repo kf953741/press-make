@@ -292,6 +292,23 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
   });
 
   describe("createCinemaPostPipeline", () => {
+    it("keeps standard PBR neutral with restrained bloom and no cel or neon grading pass", () => {
+      const { renderer } = createMockWebGL2Renderer();
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "high-desktop",
+      });
+      const initialBloom = pipeline.getTelemetry().bloomStrength;
+      expect(pipeline.getTelemetry().postProcessActive).toBe(true);
+      expect(initialBloom).toBeGreaterThan(0);
+      expect(initialBloom).toBeLessThan(0.2);
+      expect(pipeline.gradePass).toBeNull();
+      expect(pipeline.composer?.passes.at(-1)?.constructor.name).toBe("OutputPass");
+      pipeline.setActionIntensity(1);
+      expect(pipeline.getTelemetry().bloomStrength).toBe(initialBloom);
+      pipeline.dispose();
+    });
+
     it("falls back cleanly to direct renderer.render when WebGL2 float FBOs are unavailable", () => {
       const { renderer, renderCalls } = createMockWebGL2Renderer({ hasFloatFbo: false });
       const scene = new THREE.Scene();

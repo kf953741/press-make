@@ -291,7 +291,7 @@ function resolveSkyMood(
     return preset;
   }
   if (preset === "golden-coast") return "golden-hour";
-  return look === "unbound-neon" ? "night-city" : "golden-hour";
+  return look === "unbound-neon" ? "night-city" : look === "standard-pbr" ? "alpine-day" : "golden-hour";
 }
 
 /**
@@ -783,7 +783,7 @@ export function createWorldPresentation(
     const fogColor = new THREE.Color(opts.fogColor ?? pal.fogHex);
     scene.fog = new THREE.FogExp2(fogColor, opts.fogDensity ?? pal.fogDensity);
   }
-  if (!scene.background && look === "unbound-neon") {
+  if (!scene.background && look !== "stylized-cel") {
     scene.background = new THREE.Color(opts.fogColor ?? pal.fogHex);
   }
   const worldFog = scene.fog;

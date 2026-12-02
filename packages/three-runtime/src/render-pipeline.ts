@@ -6,7 +6,7 @@ import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { probeHalfFloatTargets } from "./half-float-targets.js";
 
-export type CinemaLookPreset = "stylized-cel" | "unbound-neon";
+export type CinemaLookPreset = "stylized-cel" | "unbound-neon" | "standard-pbr";
 
 export type RenderCapabilityTier =
   | "high-desktop"
@@ -145,6 +145,12 @@ const PRESET_DEFAULTS: Readonly<Record<CinemaLookPreset, PresetBloomDefaults>> =
     bloomStrength: 0.30,
     bloomRadius: 0.36,
     bloomThreshold: 1.34,
+  },
+  "standard-pbr": {
+    exposure: 1.0,
+    bloomStrength: 0.12,
+    bloomRadius: 0.36,
+    bloomThreshold: 1.65,
   },
 };
 
@@ -501,8 +507,10 @@ export function createCinemaPostPipeline(
     if (active && cfg.bloomEnabled) {
       if (preset === "unbound-neon") {
         targetBloom = (baseBloomStrength + boostAmount * 0.10 + driftAmount * 0.04) * cfg.bloomStrengthScale;
-      } else {
+      } else if (preset === "stylized-cel") {
         targetBloom = (baseBloomStrength + actionIntensity * 0.05) * cfg.bloomStrengthScale;
+      } else {
+        targetBloom = baseBloomStrength * cfg.bloomStrengthScale;
       }
     }
     currentBloomStrength = Number(targetBloom.toFixed(4));
@@ -671,8 +679,10 @@ export function createCinemaPostPipeline(
       );
       composer.addPass(bloomPass);
 
-      gradePass = preset === "unbound-neon" ? createUnboundNeonLensPass() : createStylizedCelGradePass();
-      composer.addPass(gradePass);
+      if (preset !== "standard-pbr") {
+        gradePass = preset === "unbound-neon" ? createUnboundNeonLensPass() : createStylizedCelGradePass();
+        composer.addPass(gradePass);
+      }
       outputPass = new OutputPass();
       composer.addPass(outputPass);
       applySizes();

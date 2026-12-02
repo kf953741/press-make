@@ -50,6 +50,7 @@ export const LookSpecSchema = z
   .object({
     schemaVersion: z.literal(1),
     presetId: LookPresetIdSchema,
+    artMedium: z.enum(["paper", "clay", "diorama", "painterly", "low-poly"]).optional(),
     iblPreset: IblPresetIdSchema,
     worldTheme: WorldThemeIdSchema.optional(),
     postProcess: z
@@ -103,11 +104,38 @@ const EXPLICIT_2D_CUE = /\b(?:godot4?\s*)?2d\b|二维/i;
 const NOCTURNAL_CUE = /月光|月夜|夜幕|深夜|午夜|雨夜|夜晚|夜间|黑夜|\b(?:moonlit|moonlight|night(?:time)?|nocturnal|midnight)\b|\bafter dark\b/i;
 const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|water)|offshore (?:sailing|racing)|ocean skiff)\b/i;
 const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
+const REALISTIC_ART_CUE = /写实|实拍感|逼真材质|照片级|摄影级|\b(?:photo[- ]?real(?:istic|ism)?|realistic (?:art|visuals|rendering|materials|lighting)|cinematic realism|physically based materials)\b/i;
+const CINEMATIC_QUALITY_CUE = /电影级|电影感|大片质感|(?:^|[^a-z0-9])(?:3a|aaa)(?![a-z0-9])|\b(?:film[- ]grade|cinematic (?:art|visuals|rendering|lighting))\b/i;
+const DISTINCT_MEDIA = [
+  ["paper", /剪纸|纸雕|纸艺|折纸|纸板风|\b(?:paper[- ]?craft|paper[- ]cut|cut[- ]paper|origami|paper sculpture)\b/i,
+    "Use layered cut edges, folds, visible thickness and soft contact shadows; paper bending, layering or unfolding should communicate the core mechanic."],
+  ["clay", /黏土|粘土|橡皮泥|\b(?:claymation|plasticine|clay (?:art|style|sculpture|stop motion))\b/i,
+    "Use rounded hand-sculpted forms, slight fingerprints, matte roughness and soft shadows; squash, dents or seams should give readable gameplay feedback."],
+  ["diorama", /微缩|沙盘微景|模型场景风|\b(?:diorama|miniature (?:set|world|scene)|scale model style)\b/i,
+    "Build a coherent miniature set with consistent scale cues and a readable cross-section or frame; keep interactive parts sharp, especially on portrait screens."],
+  ["painterly", /水墨|水彩|油画风|手绘风|\b(?:ink wash|watercolou?r|painterly|oil painting style)\b/i,
+    "Use a consistent painted edge, brush texture and value hierarchy; carry the requested medium into materials, UI framing and the core action response."],
+  ["low-poly", /低多边形|低模风|\blow[- ]poly\b/i,
+    "Use intentional silhouettes, grouped facets and a limited palette rather than unfinished primitives; give the target and hazards unique shapes and contrast."],
+] as const;
+type DistinctMedium = typeof DISTINCT_MEDIA[number];
+function findDistinctMedium(affirmative: string): DistinctMedium | undefined {
+  return DISTINCT_MEDIA
+    .map((entry) => ({ entry, index: affirmative.search(entry[1]) }))
+    .filter(({ index }) => index >= 0)
+    .sort((a, b) => a.index - b.index)[0]?.entry;
+}
 
 function stripNegatedClauses(text: string): string {
   return text
     .replace(/\b(?:avoid|without|exclude|never\s+use|no|not)\b[^.!?;|\n。！？；]{0,120}/gi, " ")
     .replace(/(?:不要做|不要|别做|避免|不含|排除)[^，,。！？；|\n的]{0,24}/g, " ");
+}
+
+function affirmativeArtDirection(text: string): string {
+  // Preserve a positive restatement after an explicit clause break ("no cel, use photorealism")
+  // without treating the tail of a list ("avoid cyberpunk, neon, wet night") as affirmative.
+  return stripNegatedClauses(text.replace(/[,，]\s*(?=(?:use|choose|prefer|make)\b|改用|选用|采用)/gi, "; "));
 }
 
 export function resolveSceneAuditPolicy(
@@ -194,6 +222,7 @@ export function resolveThemeArtKitMaterializeIds(
   iblPreset: IblPresetId,
   worldTheme?: WorldThemeId,
 ): string[] {
+  if (presetId === "standard-pbr") return [`hdri/${iblPreset}`];
   if (presetId === "unbound-neon" || worldTheme === "urban-neon") {
     return [
       `hdri/${iblPreset}`,
@@ -219,16 +248,6 @@ export function resolveThemeArtKitMaterializeIds(
     return worldTheme === "coastal"
       ? [`hdri/${iblPreset}`, "pbr/limestone/diff", "pbr/concrete/diff", "models/coastal_kit"]
       : [`hdri/${iblPreset}`, "pbr/concrete/diff"];
-  }
-  if (presetId === "standard-pbr") {
-    return [
-      `hdri/${iblPreset}`,
-      "pbr/asphalt/diff",
-      "pbr/asphalt/nor",
-      "pbr/asphalt/rough",
-      "pbr/concrete/diff",
-      "pbr/dark_metal/diff",
-    ];
   }
   if (worldTheme === "cartoon-circuit") {
     // Crisp cartoon daylight IBL only; pair with PathSurface surfaceStyle:"stylized-circuit" and cartoon-circuit dressing.
@@ -346,10 +365,14 @@ export function getLookSpecForPreset(
   }
 
   if (presetId === "standard-pbr") {
-    const iblPreset = opts?.iblPreset ?? inferIblForPrompt(text, "golden-coast");
+    const affirmative = affirmativeArtDirection(`${opts?.artDirectionHint ?? ""}\n${text}`);
+    const medium = findDistinctMedium(affirmative);
+    const iblPreset = opts?.iblPreset ?? (NOCTURNAL_CUE.test(affirmative)
+      ? "night-city" : worldTheme === "coastal" ? "golden-coast" : "alpine-day");
     return LookSpecSchema.parse({
       schemaVersion: 1,
       presetId: "standard-pbr",
+      ...(medium ? { artMedium: medium[0] } : {}),
       iblPreset,
       worldTheme,
       postProcess: { bloom: true, grade: "aces-clean" },
@@ -357,15 +380,15 @@ export function getLookSpecForPreset(
       wetReflections: "ibl-only",
       recommendedArtKit: [
         `hdri/${iblPreset}.hdr`,
-        "pbr/asphalt_diff.jpg",
-        "pbr/concrete_diff.jpg",
-        "pbr/dark_metal_diff.jpg",
-        "models/hero_coupe.glb",
       ],
-      signatureVfx: "Calibrated ACES emissive sparks, dust plumes, and soft feathered contact glow",
-      cameraHint: "Balanced physically framed camera with clear subject separation and readable horizon landmark",
-      directorBrief:
-        "Standard PBR: Use createCinemaPostPipeline + createStudioIblEnvironment + tactile PBR maps and sculpted GLB/kitbash hero silhouettes; never ship bare un-postprocessed primitive boxes.",
+      signatureVfx: medium ? "Use restrained, material-specific feedback tied to the core interaction; skip stock sparks, ink outlines and neon trails."
+        : "Use physically motivated action feedback (light, dust, water or contact), not permanent bloom, motion blur or screen shake.",
+      cameraHint: "Choose framing and camera response for the mechanic; keep the player, next objective and hazard readable during input, on desktop and in portrait.",
+      directorBrief: [
+        "Use createCinemaPostPipeline(renderer, scene, camera, { preset: 'standard-pbr' }) with neutral ACES/bloom and createStudioIblEnvironment. Retain the requested lighting, surfaces and silhouette instead of warm cel grading or preset vehicle/road/city assets.",
+        medium ? medium[2] : "Build coherent scale, physically grounded material response and motivated key/fill lighting. Use original or suitable detailed meshes for what the player sees up close.",
+        "Spend the budget on one polished playable loop: build a clear focal point, reveal the objective through the environment, and show the same craft during movement and action rather than only on the title screen.",
+      ].join(" "),
     });
   }
 
@@ -415,8 +438,9 @@ export function getLookSpecForPreset(
 /**
  * Deterministic art-direction resolver for 3D briefs:
  * - Explicit Godot 3D -> "godot-forward-plus" (Forward+ IBL + ACES + SSR/Volumetric preset)
- * - Strong wet-night / neon / midnight street / cyberpunk / NFS cues -> "unbound-neon" (Route A)
- * - Default for all other 3D briefs -> "stylized-cel" (Route B, highest cross-genre 75-85/100 hit rate)
+ * - Explicit medium or realism -> clean PBR base, with brief-specific art direction
+ * - Strong wet-night / neon / midnight street / cyberpunk / NFS cues -> "unbound-neon"
+ * - General cinematic polish request -> clean PBR; remaining briefs -> "stylized-cel"
  */
 export function resolveLookSpecForPrompt(
   prompt: string,
@@ -433,11 +457,12 @@ export function resolveLookSpecForPrompt(
     return getLookSpecForPreset("godot-forward-plus", { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
   }
 
-  if (hasWetNeonCue(combined)) {
-    return getLookSpecForPreset("unbound-neon", { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
-  }
-
-  return getLookSpecForPreset("stylized-cel", { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
+  const affirmative = affirmativeArtDirection(combined);
+  const presetId = findDistinctMedium(affirmative) || REALISTIC_ART_CUE.test(affirmative) ? "standard-pbr"
+    : hasWetNeonCue(combined) ? "unbound-neon"
+    : CINEMATIC_QUALITY_CUE.test(affirmative) && !/卡通|卡丁|赛璐璐|Q版|\b(?:cartoon|cel[- ]shad(?:ed|ing)|chibi|anime)\b/i.test(affirmative)
+      ? "standard-pbr" : "stylized-cel";
+  return getLookSpecForPreset(presetId, { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
 }
 
 export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
@@ -447,7 +472,11 @@ export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
 export function formatLookSpecPromptBlock(spec: LookSpec): string {
   const materializeIds = getRecommendedArtKitMaterializeIds(spec);
   const runtimeModules =
-    spec.presetId !== "godot-forward-plus"
+    spec.presetId === "standard-pbr" ? [
+      "@pressmake/three-runtime/render-pipeline (createCinemaPostPipeline)",
+      "@pressmake/three-runtime/studio-ibl (createStudioIblEnvironment)",
+      "@pressmake/three-runtime/world-presentation (createWorldPresentation, optional; supply lighting/background appropriate to the scene)",
+    ] : spec.presetId !== "godot-forward-plus"
       ? [
           "@pressmake/three-runtime/world-presentation (createWorldPresentation, createCelSky)",
           "@pressmake/three-runtime/terrain-surface (createTerrainSurface)",
@@ -461,7 +490,7 @@ export function formatLookSpecPromptBlock(spec: LookSpec): string {
         ]
       : [];
   return [
-    `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}"${spec.worldTheme ? ` theme="${spec.worldTheme}"` : ""} grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
+    `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}"${spec.worldTheme ? ` theme="${spec.worldTheme}"` : ""}${spec.artMedium ? ` artMedium="${spec.artMedium}"` : ""} grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
     `Director Brief: ${spec.directorBrief}`,
     ...(runtimeModules.length > 0
       ? [`Recommended Phase 4 Runtime Modules: ${runtimeModules.join(", ")}`]
