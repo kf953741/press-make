@@ -324,3 +324,5 @@ export async function verifyBuiltArtifactOnDisk(
 export function computeCanonicalFingerprint(payload: unknown): string {
   return sha256Hex(canonicalJson(payload));
 }
+
+export { decodeStandardPngRgba } from "./png.js";

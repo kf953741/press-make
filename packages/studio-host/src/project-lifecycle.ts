@@ -21,12 +21,15 @@ import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
+  LookPresetIdSchema,
+  resolveLookSpecForPrompt,
   resolvePromptStart,
   type AssetsManifest,
   type CodingSession,
   type DesignConstraints,
   type EngineAdapter,
   type GameConfig,
+  type LookPresetId,
   type ProjectMeta,
   type SessionSnapshot,
 } from "@pressmake/protocol";
@@ -105,12 +108,16 @@ const ProjectMetaFileSchema = z
     engineId: z.string().min(1),
     skeletonId: z.string().min(1),
     archetypeId: z.string().min(1).optional(),
+    lookPreset: LookPresetIdSchema.optional(),
     servingProfile: z.enum(["standard-static", "cross-origin-isolated"]),
     createdAt: z.string().datetime(),
   })
   .strict()
-  .transform(({ archetypeId, ...project }): ProjectMeta =>
-    archetypeId === undefined ? project : { ...project, archetypeId });
+  .transform(({ archetypeId, lookPreset, ...project }): ProjectMeta => ({
+    ...project,
+    ...(archetypeId === undefined ? {} : { archetypeId }),
+    ...(lookPreset === undefined ? {} : { lookPreset }),
+  }));
 
 export function makeInitialEmptySessionSnapshot(): SessionSnapshot {
   return {
@@ -166,6 +173,8 @@ export interface InitStudioProjectParams {
   skeletonId?: string;
   /** Optional one-sentence prompt used to auto-route to a matching gameplay archetype when skeletonId is omitted. */
   initialPrompt?: string;
+  /** Optional versioned 3D art-direction preset; inferred deterministically from initialPrompt for blank 3D briefs when omitted. */
+  lookPreset?: LookPresetId;
   engineOptions?: Phaser2DEngineOptions;
   enginesOptions?: StudioEnginesOptions;
   playtestSuiteVersion: string;
@@ -310,14 +319,24 @@ export async function initStudioProject(
     await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
     await rm(scaffoldTmp, { recursive: true, force: true });
 
+    const resolvedArchetypeId = resolvedSkeletonId === "blank"
+      ? (routed?.archetypeId ?? (engine.id === "three-3d" ? "custom-3d-runtime" : "custom-2d-runtime"))
+      : undefined;
+    const is3dBlank =
+      resolvedSkeletonId === "blank" &&
+      (engine.id === "three-3d" || (engine.id === "godot-4" && resolvedArchetypeId === "custom-3d-runtime"));
+    const resolvedLookPreset: LookPresetId | undefined =
+      params.lookPreset ??
+      (is3dBlank
+        ? (routed?.lookPreset ?? (prompt ? resolveLookSpecForPrompt(prompt, engine.id).presetId : undefined))
+        : undefined);
     const project: ProjectMeta = {
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,
       engineId: engine.id,
       skeletonId: resolvedSkeletonId,
-      ...(resolvedSkeletonId === "blank"
-        ? { archetypeId: routed?.archetypeId ?? (engine.id === "three-3d" ? "custom-3d-runtime" : "custom-2d-runtime") }
-        : {}),
+      ...(resolvedArchetypeId ? { archetypeId: resolvedArchetypeId } : {}),
+      ...(resolvedLookPreset ? { lookPreset: resolvedLookPreset } : {}),
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };
@@ -700,7 +719,10 @@ export async function openStudioProject(params: {
       repairReason = `Project record "${project.projectId}" missing from ledger.sqlite`;
     } else {
       if (projRow.name && projRow.name !== project.name) {
-        effectiveProject = { ...project, name: projRow.name };
+        effectiveProject = { ...effectiveProject, name: projRow.name };
+      }
+      if (projRow.lookPreset && !effectiveProject.lookPreset) {
+        effectiveProject = { ...effectiveProject, lookPreset: projRow.lookPreset };
       }
       const strictPolicy = project.engineId === "godot-4" ? {
         profile: engine.playtestProfile(effectiveProject),
@@ -715,7 +737,11 @@ export async function openStudioProject(params: {
         if (lease) {
           try {
             const current = ledger.getProject(project.projectId)!;
-            effectiveProject = { ...project, name: current.name };
+            effectiveProject = {
+              ...project,
+              name: current.name,
+              ...(current.lookPreset && !project.lookPreset ? { lookPreset: current.lookPreset } : {}),
+            };
             if (effectiveProject.name !== project.name) {
               const tmpMeta = `${projectJson}.sync-${randomUUID()}`;
               await writeFile(tmpMeta, `${JSON.stringify(effectiveProject, null, 2)}\n`, "utf8")

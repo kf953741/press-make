@@ -1,3 +1,5 @@
+import { resolveLookSpecForPrompt, type LookPresetId } from "./look-spec.js";
+
 export type StudioEngineId = "phaser-2d" | "three-3d" | "godot-4";
 
 export type ArchetypeId =
@@ -14,6 +16,7 @@ export type ArchetypeId =
   | "cozy-sandbox-2d"
   | "godot-action-2d"
   | "godot-puzzle-3d"
+  | "godot-forward-plus-3d"
   | "custom-3d-runtime"
   | "custom-2d-runtime";
 
@@ -37,6 +40,7 @@ export interface CanonicalTemplateSpec {
   readonly cameraStyle: string;
   readonly requiresSurfaceTrails?: boolean;
   readonly requiresAnimatedRig?: boolean;
+  readonly minimumGodotVersion?: string;
 }
 
 /**
@@ -315,12 +319,36 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
     coreVerbs: ["push", "activate", "solve"],
     cameraStyle: "isometric 3D room",
   },
+  {
+    skeletonId: "forward-plus-3d",
+    engineId: "godot-4",
+    archetypeId: "godot-forward-plus-3d",
+    name: "Forward+ High-Craft 3D",
+    nameZh: "霓虹夜行 3D",
+    genre: "Godot 4 3D 驾驶",
+    aspect: "16:9",
+    tagline: "Godot 4.7+ 雨夜驾驶，原生 Forward+ 渲染和 WebGL2 试玩",
+    defaultSceneId: "forward-plus-main",
+    minimumGodotVersion: "4.7",
+    palette: ["#081120", "#38BDF8", "#F59E0B"],
+    highlights: ["雨夜与金色海岸光照", "氮气加速与追车镜头", "原生 Forward+ 截帧"],
+    starterPromptRecipes: [
+      "给雨夜高速路加入弯道与计时赛",
+      "为氮气超车加入路段计时和奖励",
+      "加一段由霓虹灯标记的沿海捷径",
+    ],
+    runtimePackages: ["godot-4"],
+    recommendedSkills: ["game-studio", "godot-4-creator", "visual-juice-vfx", "game-playtest-qa"],
+    coreVerbs: ["steer", "drift", "boost"],
+    cameraStyle: "chase camera",
+  },
 ] as const;
 
 export interface PromptRouteDecision {
   readonly archetypeId: ArchetypeId;
   readonly engineId: StudioEngineId;
   readonly skeletonId: string;
+  readonly lookPreset?: LookPresetId;
   readonly confidence: number;
   readonly matchedCues: readonly string[];
   readonly runtimePackages: readonly string[];
@@ -357,11 +385,17 @@ export function findThreeRuntimeArchetype(archetypeId?: string) {
   return undefined;
 }
 
-function makeRuntimeRoute(archetype: NonNullable<ReturnType<typeof findThreeRuntimeArchetype>>, matchedCues: string[], confidence: number): PromptRouteDecision {
+function makeRuntimeRoute(
+  archetype: NonNullable<ReturnType<typeof findThreeRuntimeArchetype>>,
+  matchedCues: string[],
+  confidence: number,
+  lookPreset?: LookPresetId,
+): PromptRouteDecision {
   return {
     archetypeId: archetype.archetypeId,
     engineId: "three-3d",
     skeletonId: "blank",
+    ...(lookPreset ? { lookPreset } : {}),
     confidence,
     matchedCues,
     runtimePackages: ["three", "@pressmake/three-runtime"],
@@ -474,7 +508,12 @@ export function routePromptToArchetype(
       const supportingCue = corroboration.exec(text)?.[0];
       if (!strong.length && !(details.length && supportingCue)) return undefined;
       const cues = [...new Set([...strong, ...details, ...(supportingCue ? [supportingCue] : [])])];
-      return makeRuntimeRoute(THREE_RUNTIME_ROUTES[id], cues, Math.min(96, 72 + cues.length * 8) / 100);
+      return makeRuntimeRoute(
+        THREE_RUNTIME_ROUTES[id],
+        cues,
+        Math.min(96, 72 + cues.length * 8) / 100,
+        resolveLookSpecForPrompt(text, "three-3d").presetId,
+      );
     };
     const streetRoute = runtimeMatch("street-racer-3d", street, streetDetails, /漂移|\b(?:drift|drifting|racing|roadster)\b/i);
     const oceanRoute = runtimeMatch("ocean-skiff-3d", ocean, oceanDetails, /海浪|海上|快艇|\b(?:ocean|waves?|skiff|motorboat)\b/i);
@@ -518,6 +557,7 @@ export function routePromptToArchetype(
     const is3d = engineId === "three-3d" || (engineId === "godot-4" && dimension === 3);
     return {
       engineId, skeletonId: "blank", archetypeId: is3d ? "custom-3d-runtime" : "custom-2d-runtime",
+      ...(is3d ? { lookPreset: resolveLookSpecForPrompt(text, engineId).presetId } : {}),
       confidence: 0, matchedCues: [],
       runtimePackages: engineId === "three-3d" ? ["three", "@pressmake/three-runtime"] : engineId === "phaser-2d" ? ["phaser"] : [],
       recommendedSkills: ["game-studio", ...(engineId === "godot-4" ? ["godot-4-creator"] : []), is3d ? "3d-asset-pipeline" : "sprite-2d-pipeline", "game-playtest-qa"],
@@ -531,16 +571,25 @@ export function routePromptToArchetype(
     return match ? [match[0]] : [];
   });
   const confidence = Math.min(0.98, 0.55 + best.score * 0.1);
+  const is3dTemplate = tpl.engineId === "three-3d" || (tpl.engineId === "godot-4" && tpl.archetypeId.endsWith("3d"));
   return {
     archetypeId: tpl.archetypeId, engineId: tpl.engineId, skeletonId: tpl.skeletonId,
+    ...(is3dTemplate ? { lookPreset: resolveLookSpecForPrompt(text, tpl.engineId).presetId } : {}),
     confidence: Number(confidence.toFixed(2)),
     matchedCues, runtimePackages: tpl.runtimePackages,
     recommendedSkills: tpl.recommendedSkills, directorHint: rule.directorHint,
   };
 }
 
+export interface PromptStartDecision {
+  readonly engineId: StudioEngineId;
+  readonly skeletonId: string;
+  readonly archetypeId?: ArchetypeId;
+  readonly lookPreset?: LookPresetId;
+}
+
 /** A typed original brief borrows capabilities, never an example game's locked rules. */
-export function resolvePromptStart(prompt: string, preferredEngineId?: StudioEngineId) {
+export function resolvePromptStart(prompt: string, preferredEngineId?: StudioEngineId): PromptStartDecision {
   const route = routePromptToArchetype(prompt, preferredEngineId ? { preferredEngineId } : {});
   const text = prompt.trim().toLowerCase();
   const namedRemix = CANONICAL_TEMPLATE_CATALOG.find(template => {
@@ -562,7 +611,8 @@ export function resolvePromptStart(prompt: string, preferredEngineId?: StudioEng
     route.archetypeId === "custom-3d-runtime";
   const archetypeId = findThreeRuntimeArchetype(route.archetypeId)?.archetypeId ??
     (is3d ? "custom-3d-runtime" : "custom-2d-runtime");
-  return { engineId: route.engineId, skeletonId: "blank", archetypeId };
+  const lookPreset = is3d ? (route.lookPreset ?? resolveLookSpecForPrompt(prompt, route.engineId).presetId) : undefined;
+  return { engineId: route.engineId, skeletonId: "blank", archetypeId, ...(lookPreset ? { lookPreset } : {}) };
 }
 
 export interface SkillSelectionResult {
@@ -580,6 +630,7 @@ export function resolveArchetypeSkills(params: {
   engineId?: StudioEngineId;
   skeletonId?: string;
   archetypeId?: string;
+  lookPreset?: LookPresetId;
   explicitSkills?: readonly string[];
 }): SkillSelectionResult {
   const matchedTemplate = params.skeletonId
@@ -589,13 +640,24 @@ export function resolveArchetypeSkills(params: {
   const runtimeArchetype = params.engineId === undefined || params.engineId === "three-3d"
     ? findThreeRuntimeArchetype(params.archetypeId)
     : undefined;
+  const is3dTemplate = matchedTemplate
+    ? matchedTemplate.engineId === "three-3d" || (matchedTemplate.engineId === "godot-4" && matchedTemplate.archetypeId.endsWith("3d"))
+    : false;
   const route = runtimeArchetype
-    ? makeRuntimeRoute(runtimeArchetype, [runtimeArchetype.archetypeId], 1)
+    ? makeRuntimeRoute(
+        runtimeArchetype,
+        [runtimeArchetype.archetypeId],
+        1,
+        params.lookPreset ?? resolveLookSpecForPrompt(params.prompt ?? "", "three-3d").presetId,
+      )
     : matchedTemplate
     ? {
         archetypeId: matchedTemplate.archetypeId,
         engineId: matchedTemplate.engineId,
         skeletonId: matchedTemplate.skeletonId,
+        ...(is3dTemplate
+          ? { lookPreset: params.lookPreset ?? resolveLookSpecForPrompt(params.prompt ?? matchedTemplate.name, matchedTemplate.engineId).presetId }
+          : {}),
         confidence: 1,
         matchedCues: [matchedTemplate.skeletonId],
         runtimePackages: matchedTemplate.runtimePackages,
@@ -604,7 +666,6 @@ export function resolveArchetypeSkills(params: {
       }
     : routePromptToArchetype(params.prompt ?? "", {
         ...(params.engineId ? { preferredEngineId: params.engineId } : {}),
-
       });
 
   const merged = new Set<string>();
@@ -642,6 +703,17 @@ export function findStudioTemplate(skeletonId?: string): StudioTemplateCatalogIt
   return STUDIO_TEMPLATE_CATALOG.find((t) => t.skeletonId === skeletonId);
 }
 
+export function minimumGodotVersionForTemplate(skeletonId?: string): string {
+  return findStudioTemplate(skeletonId)?.minimumGodotVersion ?? "4.3";
+}
+
+export function meetsGodotMinimumVersion(version: string | undefined, minimum: string): boolean {
+  const installed = /^(\d+)\.(\d+)/.exec(version ?? "");
+  const [major, minor] = minimum.split(".").map(Number);
+  if (!installed || major === undefined || minor === undefined) return false;
+  return Number(installed[1]) > major || (Number(installed[1]) === major && Number(installed[2]) >= minor);
+}
+
 export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "phaser-2d",
@@ -670,7 +742,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "godot-4",
     displayName: "Godot 4",
-    tagline: "内置 2 款 Godot 4 模板（灯笼跳跃 2D / 符文密室 3D，需本机 Godot 4.3+ 与 17 MB Web 模板）",
+    tagline: "灯笼跳跃 2D、符文密室 3D（Godot 4.3+）及霓虹夜行 3D（Godot 4.7+），均需对应的单线程 Web 模板",
     defaultSkeletonId: "lantern-hopper",
     defaultProjectName: "Lantern Hopper",
     blankSkeletonId: "blank",

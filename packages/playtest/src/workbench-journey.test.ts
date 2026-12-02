@@ -422,14 +422,15 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(quickBounds!.y + quickBounds!.height).toBeLessThanOrEqual(
       Math.min(620, welcomeBounds!.y + welcomeBounds!.height),
     );
-    const gallery = welcome.getByRole("button", { name: "浏览全部 12 套可玩模板" });
+    const gallery = welcome.getByRole("button", { name: "浏览全部 13 套可玩模板" });
     expect(await gallery.isVisible()).toBe(true);
     await gallery.click();
     const templates = page.locator("#new-proj-template-grid .template-card");
-    await expect.poll(() => templates.count()).toBe(12);
-    await page.getByRole("button", { name: "Godot 4 (2)", exact: true }).click();
-    await expect.poll(() => templates.count()).toBe(2);
+    await expect.poll(() => templates.count()).toBe(13);
+    await page.getByRole("button", { name: "Godot 4 (3)", exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(3);
     await templates.filter({ hasText: "符文密室 3D" }).waitFor();
+    await templates.filter({ hasText: "霓虹夜行 3D" }).waitFor();
     await page.getByRole("button", { name: "Three.js 3D (5)", exact: true }).click();
     await expect.poll(() => templates.count()).toBe(5);
     await page.getByRole("button", { name: "Phaser 2D (5)", exact: true }).click();

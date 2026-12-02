@@ -256,7 +256,7 @@ export function createAtmosphericSkyRig(
         vec3 col = mix(uHorizon, uAir, smoothstep(-0.08, 0.45, altitude));
         col = mix(col, uZenith, smoothstep(0.20, 1.0, altitude));
         float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
-        col += uSunColor * (pow(sunDot, 24.0) * 0.45 + pow(sunDot, 220.0) * 1.15);
+        col += uSunColor * (pow(max(sunDot, 0.0), 24.0) * 0.45 + pow(max(sunDot, 0.0), 220.0) * 1.15);
         gl_FragColor = vec4(col, 1.0);
         #include <colorspace_fragment>
       }

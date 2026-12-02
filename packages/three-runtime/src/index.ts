@@ -128,3 +128,73 @@ export {
   type NitroExhaustHandle,
   type WetAsphaltRoadHandle,
 } from "./street-track.js";
+
+export {
+  RENDER_TIER_CONFIGS,
+  RENDER_TIER_ORDER,
+  createCinemaPostPipeline,
+  detectRenderCapabilityTier,
+  type ActionIntensityDetail,
+  type CinemaLookPreset,
+  type CinemaPostPipelineHandle,
+  type CinemaPostPipelineOptions,
+  type CinemaPostTelemetry,
+  type RenderCapabilityTier,
+  type RenderTierConfig,
+} from "./render-pipeline.js";
+
+export {
+  createStudioIblEnvironment,
+  type StudioIblHandle,
+  type StudioIblLoaderLike,
+  type StudioIblOptions,
+  type StudioIblPreset,
+  type StudioIblSource,
+} from "./studio-ibl.js";
+
+export {
+  DEFAULT_CEL_FOG_COOL,
+  DEFAULT_CEL_FOG_WARM,
+  DEFAULT_CEL_INK_COLOR,
+  DEFAULT_CEL_SHADOW_TINT,
+  DEFAULT_CEL_SUN_COLOR,
+  DEFAULT_CEL_SUN_DIR,
+  DEFAULT_CEL_SUN_INTENSITY,
+  attachSmoothOutline,
+  computeSmoothNormalsAttribute,
+  createCelLightingController,
+  createSmoothOutlineMaterial,
+  createStylizedCelMaterial,
+  getCelLightingController,
+  type CelLightingController,
+  type CelLightingOptions,
+  type CelLightingUniforms,
+  type ComputeSmoothNormalsOptions,
+  type SmoothOutlineHandle,
+  type SmoothOutlineOptions,
+  type StylizedCelMaterial,
+  type StylizedCelMaterialOptions,
+  type StylizedCelMaterialUniforms,
+  type Vec3Like,
+} from "./cel-material.js";
+
+export {
+  createPlanarWetRoad,
+  type PlanarWetRoadHandle,
+  type PlanarWetRoadMaps,
+  type PlanarWetRoadOptions,
+  type WetRoadHeroState,
+  type WetRoadVec3Like,
+} from "./planar-wet-road.js";
+
+export {
+  createMergedCelSmoke,
+  createUnboundGraffitiVfx,
+  type MergedCelSmokeHandle,
+  type MergedCelSmokeOptions,
+  type UnboundExhaustLayout,
+  type UnboundGraffitiState,
+  type UnboundGraffitiVfxHandle,
+  type UnboundGraffitiVfxOptions,
+  type VfxVec3Like,
+} from "./stylized-vfx.js";

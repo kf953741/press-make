@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Forward+ High-Craft 3D",
+  "engineId": "godot-4",
+  "coreFantasy": "Pilot a sculpted midnight GT coupe down a rain-slicked neon urban expressway powered by Godot 4.7 Forward+ SSR, SSAO, ACES Filmic tonemapping, volumetric fog, and reusable atmospheric shaders.",
+  "coreLoop": "Steer and drift across rain-slicked wet asphalt -> trigger cobalt Mach-diamond nitro overdrive -> swap between Night Neon and Golden Coast Forward+ lighting presets -> capture crisp native GPU verification frames",
+  "experienceProbe": {
+    "action": "Engage nitro on the expressway",
+    "expected": "The GT accelerates and blue nitro exhaust lights up behind the car.",
+    "metric": { "name": "nitroTriggered", "equals": true },
+    "desktop": [{ "type": "key", "code": "KeyX", "holdMs": 480 }],
+    "mobile": [{
+      "type": "drag",
+      "from": { "target": "touch-boost" },
+      "to": { "target": "touch-boost" }
+    }]
+  },
+  "keyChoices": [
+    "Dual-profile rendering: desktop Forward+ (Metal/Vulkan) paired with Web GL Compatibility fallback so browser export stays crash-free",
+    "Reusable procedural and PBR-capable shader kit (wet asphalt, mullioned architectural glass, volumetric headlight beams, Mach-diamond nitro plasma)"
+  ],
+  "lockedRules": [
+    {
+      "id": "lock-dual-renderer-profile",
+      "statement": "Keep desktop rendering_method=forward_plus alongside rendering_method.web=gl_compatibility and variant/thread_support=false so both native GPU showcase and WebGL2 preview work reliably.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    },
+    {
+      "id": "lock-zero-eval-web-bridge",
+      "statement": "Never call JavaScriptBridge.eval; communicate with Press Make Web preview exclusively through window.__PRESSMAKE_GODOT__.",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    },
+    {
+      "id": "lock-clean-native-restart",
+      "statement": "Restarting must cleanly reset hero vehicle position, yaw, boost charge, score, and active camera pose to the seeded baseline.",
+      "lockedAtRevision": 1,
+      "category": "feel"
+    }
+  ],
+  "visualDirection": {
+    "palette": ["#081120", "#1B2E4B", "#38BDF8", "#F59E0B", "#F43F5E"],
+    "camera": "Low cinematic chase Camera3D with instant showcase and nitro angles framing grounded hero car silhouettes and wet-road skyline reflections",
+    "readabilityHierarchy": [
+      "Clearcoat hero GT coupe with crimson LED taillight bar, twin headlight beams, and cobalt Mach-diamond nitro exhaust",
+      "Feathered rain-slicked wet asphalt puddles with planar/SSR skyline reflections and grounded chassis contact AO",
+      "Mullioned dark architectural glass skyscrapers with realistic warm/cool room occupancy (zero flat pastel cubes)"
+    ],
+    "uiSafeZones": "Keep central viewport open for high-speed driving readability and native GPU frame capture.",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "Rain-swept midnight synth pulse with turbo spool and wet tire hiss",
+    "eventCues": [
+      "game_start",
+      "drift_start",
+      "nitro_ignite",
+      "preset_switched",
+      "game_restart"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  }
+}

@@ -1,9 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   AssetCandidateSchema,
+  LookPresetIdSchema,
   PlaytestEvidenceSchema,
   RevisionRecordSchema,
   SessionSnapshotSchema,
@@ -26,7 +27,7 @@ import {
   type TurnCommand,
   type TurnStatus,
 } from "@pressmake/protocol";
-import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
+import { computeCanonicalFingerprint, decodeStandardPngRgba, sha256Hex } from "@pressmake/protocol/node";
 import { extractChatHistoryFromSnapshot } from "./chat-history.js";
 import { isProcessAlive } from "./lock.js";
 import { assertLocalNonNetworkRoot, assertNoSymlinkPathSync } from "./sandbox.js";
@@ -280,6 +281,7 @@ export class LocalLedger {
         engine_id TEXT NOT NULL,
         skeleton_id TEXT NOT NULL,
         archetype_id TEXT,
+        look_preset TEXT,
         serving_profile TEXT NOT NULL,
         preview_rev INTEGER,
         cas_version INTEGER NOT NULL DEFAULT 0,
@@ -455,6 +457,9 @@ export class LocalLedger {
       if (!projectCols.some((column) => column.name === "archetype_id")) {
         this.db.exec(`ALTER TABLE projects ADD COLUMN archetype_id TEXT`);
       }
+      if (!projectCols.some((column) => column.name === "look_preset")) {
+        this.db.exec(`ALTER TABLE projects ADD COLUMN look_preset TEXT`);
+      }
       const attemptCols = this.db.prepare(`PRAGMA table_info(attempts)`).all();
       if (!attemptCols.some((column) => column.name === "failure_base_source_rev")) {
         this.db.exec(`ALTER TABLE attempts ADD COLUMN failure_base_source_rev TEXT`);
@@ -541,12 +546,12 @@ export class LocalLedger {
     this.db
       .prepare(
         `INSERT INTO projects (
-          project_id, name, engine_id, skeleton_id, archetype_id, serving_profile,
+          project_id, name, engine_id, skeleton_id, archetype_id, look_preset, serving_profile,
           preview_rev, cas_version, synced_cas_version, pending_sync_source_rev,
           active_attempt_id, active_owner_pid, baseline_source_rev, baseline_session_json,
           playtest_profile_json, expected_suite_version,
           published_rev, published_digest_label, worker_epoch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
       )
       .run(
         meta.projectId,
@@ -554,6 +559,7 @@ export class LocalLedger {
         meta.engineId,
         meta.skeletonId,
         meta.archetypeId ?? null,
+        meta.lookPreset ?? null,
         meta.servingProfile,
         initialPolicy ? JSON.stringify(withExplicitGameplayMode(initialPolicy.profile)) : null,
         initialPolicy ? initialPolicy.expectedSuiteVersion : null,
@@ -592,6 +598,7 @@ export class LocalLedger {
         engineId: updated.engineId,
         skeletonId: updated.skeletonId,
         ...(updated.archetypeId ? { archetypeId: updated.archetypeId } : {}),
+        ...(updated.lookPreset ? { lookPreset: updated.lookPreset } : {}),
         servingProfile: updated.servingProfile,
         createdAt: updated.createdAt,
       };
@@ -901,6 +908,9 @@ export class LocalLedger {
       engineId: String(row.engine_id) as EngineId,
       skeletonId: String(row.skeleton_id),
       ...(typeof row.archetype_id === "string" ? { archetypeId: row.archetype_id } : {}),
+      ...(typeof row.look_preset === "string" && LookPresetIdSchema.safeParse(row.look_preset).success
+        ? { lookPreset: LookPresetIdSchema.parse(row.look_preset) }
+        : {}),
       servingProfile: String(row.serving_profile) as ServingProfile,
       createdAt: String(row.created_at),
       pointers: {
@@ -1483,6 +1493,44 @@ export class LocalLedger {
     });
   }
 
+  private verifyVisualAssessmentFiles(evidence: PlaytestEvidence, attemptId?: string): void {
+    const viewports = evidence.visualAssessment?.viewportEvidence;
+    if (!viewports?.length) return;
+    const root = path.join(path.dirname(this.dbPath), "cas");
+    for (const view of viewports) {
+      for (const frame of [view.playing, view.action]) {
+        const dir = frame && /^evidence\/([^/]+)\//.exec(frame.path)?.[1];
+        if (!frame || this.dbPath === ":memory:" || !dir) {
+          throw new PromotionGateError("Visual assessment screenshot is outside the project's evidence store");
+        }
+        if (attemptId && dir !== attemptId &&
+            (!dir.startsWith(attemptId + "-r") || !/^\d+$/.test(dir.slice(attemptId.length + 2)))) {
+          throw new PromotionGateError("Visual assessment screenshot is outside this attempt's evidence directory");
+        }
+        const file = path.join(root, frame.path);
+        try {
+          assertNoSymlinkPathSync(file, { leaf: "file" });
+          const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
+          try {
+            const stat = fstatSync(fd);
+            if (!stat.isFile() || stat.size <= 0 || stat.size > 64 * 1024 * 1024) {
+              throw new Error("Screenshot must be a nonempty, bounded regular file");
+            }
+            const png = readFileSync(fd);
+            if (sha256Hex(png) !== frame.sha256Hex) {
+              throw new Error("Screenshot content does not match its SHA-256 digest");
+            }
+            decodeStandardPngRgba(png);
+          } finally {
+            closeSync(fd);
+          }
+        } catch (error) {
+          throw new PromotionGateError(`Visual assessment screenshot verification failed for ${view.viewportId} (${frame.path}): ${String(error)}`);
+        }
+      }
+    }
+  }
+
   /**
    * Single authoritative SQLite WAL (`synchronous=FULL`) commit entry:
    * - Reads trusted `PlaytestProfile` & `expectedSuiteVersion` strictly from DB (`projects`)
@@ -1612,6 +1660,8 @@ export class LocalLedger {
           `Authoritative DB-policy promotion gate rejected commit: ${gate.reasons.join("; ")}`,
         );
       }
+
+      this.verifyVisualAssessmentFiles(evidence, params.reuseParentEvidence ? undefined : params.attemptId);
 
       const nextRev = this.getNextRevision(params.projectId);
       const storedSnapshot = alignSnapshotRevision(snapshot, nextRev);

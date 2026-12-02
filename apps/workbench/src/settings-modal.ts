@@ -1,5 +1,7 @@
 import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
+  meetsGodotMinimumVersion,
+  minimumGodotVersionForTemplate,
   type AiEngineMode,
   type AiSettings,
   type ByokApiProtocol,
@@ -665,6 +667,8 @@ export function createSettingsModal(context: SettingsModalContext) {
     // Stage setup overlay (only shown for Godot 4 project when no preview is mounted yet;
     // for a blank Godot 4 project, show it only when Godot runtime or Web templates still need setup!)
     const snap = projectState.snapshot;
+    const minimum = minimumGodotVersionForTemplate(snap?.project.skeletonId);
+    const versionReady = meetsGodotMinimumVersion(st?.version, minimum);
     const isBlankGodot = isBlankUninitializedProject(snap) && snap?.project.engineId === "godot-4";
     const showStageBanner = Boolean(
       snap &&
@@ -678,23 +682,24 @@ export function createSettingsModal(context: SettingsModalContext) {
       if (turnState.isBootstrapping) {
         dom.godotStageTitle.textContent = "正在通过本机 Godot 导出并自动试玩 v1…";
         dom.godotStageDesc.textContent = "首次导出会执行 60 帧无头检查与单线程 Web 构建，随后立即在右侧舞台呈现。";
-      } else if (!st?.found || st.problem !== null) {
-        dom.godotStageTitle.textContent = "请先关联本机 Godot 4.3+ 标准版";
-        dom.godotStageDesc.textContent =
-          st?.details ?? "未检测到本机 Godot 4.3+，请点击下方「配置 Godot 路径」指定应用或可执行文件。";
+      } else if (!st?.found || st.problem !== null || !versionReady) {
+        dom.godotStageTitle.textContent = `请先关联本机 Godot ${minimum}+ 标准版`;
+        dom.godotStageDesc.textContent = st?.version && !versionReady
+          ? `当前版本为 Godot ${st.version}。请点击「配置 Godot 路径」选择 Godot ${minimum}+。`
+          : st?.details ?? `未检测到本机 Godot ${minimum}+，请点击「配置 Godot 路径」指定应用或可执行文件。`;
       } else if (!st.webTemplatesInstalled) {
         dom.godotStageTitle.textContent = `已找到 Godot ${st.version ?? "4"} · 点击下载 17 MB Web 模板`;
         dom.godotStageDesc.textContent = isBlankGodot
           ? "下载约 17 MB 的单线程 Web 模板后，即可在 Press Make 舞台中自动导出与试玩你的 Godot 4 游戏。"
-          : "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后立即自动构建并试玩 Lantern Hopper。";
+          : "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后立即自动构建并试玩项目。";
       } else {
         dom.godotStageTitle.textContent = `Godot ${st.version ?? "4"} 与 Web 模板已就绪`;
         dom.godotStageDesc.textContent = "点击「构建并试玩 v1」运行 60 帧脚本检查与 Web 导出，即可在舞台中直接试玩与调参。";
       }
-      dom.btnGodotStageInstall.classList.toggle("hidden", !canInstall);
+      dom.btnGodotStageInstall.classList.toggle("hidden", !canInstall || !versionReady);
       dom.btnGodotStageCancel.classList.toggle("hidden", !isRunning);
       dom.btnGodotStageRebuild.classList.toggle("hidden", isBlankGodot);
-      dom.btnGodotStageRebuild.disabled = !st?.available || shell.isAnyWriteRunning();
+      dom.btnGodotStageRebuild.disabled = !st?.available || !versionReady || shell.isAnyWriteRunning();
     }
     context.projects.renderBlankStageBanner();
   }

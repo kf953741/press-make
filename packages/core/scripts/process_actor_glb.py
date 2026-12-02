@@ -2,16 +2,21 @@
 
 Usage (invoked by packages/core/src/actor-pipeline.ts):
   blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
-    --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset>
+    --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset> \
+    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals]
 """
 
 import json
-import struct
-import tempfile
 import math
+import struct
 import sys
+import tempfile
+
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
+
+VALID_STYLE_MODES = ("stylized-cel", "unbound-neon", "pbr")
 
 
 def parse_args():
@@ -19,15 +24,44 @@ def parse_args():
         raise RuntimeError("Missing '--' separator for process_actor_glb.py arguments")
     args = sys.argv[sys.argv.index("--") + 1 :]
     if len(args) < 6:
-        raise RuntimeError(f"Expected 6 arguments, received {len(args)}")
-    return (
-        args[0],
-        args[1],
-        args[2],
-        float(args[3]),
-        args[4] == "1",
-        args[5],
-    )
+        raise RuntimeError(f"Expected at least 6 arguments, received {len(args)}")
+    input_path = args[0]
+    output_path = args[1]
+    role = args[2]
+    target_height = float(args[3])
+    auto_rig = args[4] == "1"
+    style_preset = args[5]
+
+    style_mode = None
+    bake_smooth_normals = False
+    i = 6
+    while i < len(args):
+        flag = args[i]
+        if flag == "--style-mode":
+            if i + 1 >= len(args):
+                raise RuntimeError("Missing value for --style-mode")
+            style_mode = args[i + 1]
+            if style_mode not in VALID_STYLE_MODES:
+                raise RuntimeError(f"Unsupported --style-mode '{style_mode}' (expected {', '.join(VALID_STYLE_MODES)})")
+            i += 2
+        elif flag.startswith("--style-mode="):
+            style_mode = flag.split("=", 1)[1]
+            if style_mode not in VALID_STYLE_MODES:
+                raise RuntimeError(f"Unsupported --style-mode '{style_mode}' (expected {', '.join(VALID_STYLE_MODES)})")
+            i += 1
+        elif flag == "--bake-smooth-normals":
+            bake_smooth_normals = True
+            i += 1
+        else:
+            raise RuntimeError(f"Unknown option for process_actor_glb.py: {flag}")
+
+    if style_mode is None:
+        style_mode = "stylized-cel" if style_preset == "cel-stylized" else "pbr"
+    style_preset = "cel-stylized" if style_mode == "stylized-cel" else "pbr"
+    if style_mode == "stylized-cel":
+        bake_smooth_normals = True
+
+    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals
 
 
 def clear_scene():
@@ -102,21 +136,26 @@ def build_canonical_humanoid_armature(height):
         add_bone(f"toe_{sfx}", (side * 0.12 * s, -0.14 * s, 0.02 * s), (side * 0.12 * s, -0.22 * s, 0.02 * s), f"foot_{sfx}")
 
         def finger(name, parent, start, end):
-            add_bone(f"{name}_{sfx}", (side*start[0]*s, start[1]*s, start[2]*s),
-                     (side*end[0]*s, end[1]*s, end[2]*s), f"{parent}_{sfx}")
-        finger("index1", "hand", (.70, -.02, .98), (.75, -.03, .94))
-        finger("index2", "index1", (.75, -.03, .94), (.78, -.03, .92))
-        finger("thumb1", "hand", (.67, -.03, 1.02), (.70, -.08, 1.00))
-        finger("hand_item", "hand", (.68, 0, .99), (.68, -.08, .99))
+            add_bone(
+                f"{name}_{sfx}",
+                (side * start[0] * s, start[1] * s, start[2] * s),
+                (side * end[0] * s, end[1] * s, end[2] * s),
+                f"{parent}_{sfx}",
+            )
+
+        finger("index1", "hand", (0.70, -0.02, 0.98), (0.75, -0.03, 0.94))
+        finger("index2", "index1", (0.75, -0.03, 0.94), (0.78, -0.03, 0.92))
+        finger("thumb1", "hand", (0.67, -0.03, 1.02), (0.70, -0.08, 1.00))
+        finger("hand_item", "hand", (0.68, 0, 0.99), (0.68, -0.08, 0.99))
 
     for name, parent, start, end in [
-        ("board_socket", "root", (0,0,.02), (0,-.1,.02)),
-        ("backpack_socket", "spine2", (0,.13,1.40), (0,.20,1.40)),
-        ("cape_root", "spine2", (0,.12,1.45), (0,.19,1.28)),
-        ("cape_mid", "cape_root", (0,.19,1.28), (0,.23,1.10)),
-        ("cape_tip", "cape_mid", (0,.23,1.10), (0,.27,.95)),
+        ("board_socket", "root", (0, 0, 0.02), (0, -0.1, 0.02)),
+        ("backpack_socket", "spine2", (0, 0.13, 1.40), (0, 0.20, 1.40)),
+        ("cape_root", "spine2", (0, 0.12, 1.45), (0, 0.19, 1.28)),
+        ("cape_mid", "cape_root", (0, 0.19, 1.28), (0, 0.23, 1.10)),
+        ("cape_tip", "cape_mid", (0, 0.23, 1.10), (0, 0.27, 0.95)),
     ]:
-        add_bone(name, Vector(start)*s, Vector(end)*s, parent)
+        add_bone(name, Vector(start) * s, Vector(end) * s, parent)
 
     bpy.ops.object.mode_set(mode="OBJECT")
     return arm_obj
@@ -165,6 +204,279 @@ def assign_segment_weights(mesh_obj, arm_obj):
         child.matrix_world = world
 
 
+def _classify_material_role(mat_name: str, bsdf) -> str:
+    n = mat_name.lower()
+    if any(tok in n for tok in ("taillight", "headlight", "brake_light", "led", "emissive", "neon", "lamp", "glow", "beacon")):
+        return "emissive"
+    em_in = bsdf.inputs.get("Emission Strength")
+    if em_in is not None and (em_in.is_linked or em_in.default_value > 0.25):
+        return "emissive"
+    if any(tok in n for tok in ("glass", "windshield", "window", "canopy", "visor")):
+        return "glass"
+    if any(tok in n for tok in ("tire", "tyre", "rubber", "tread")):
+        return "rubber"
+    if any(tok in n for tok in ("chrome", "exhaust", "rim", "wheel", "alloy", "caliper", "metal")):
+        return "metal"
+    if any(tok in n for tok in ("paint", "body", "chassis", "livery", "fender", "hood")):
+        return "paint"
+    return "generic"
+
+
+def apply_material_styling(role: str, style_preset: str, style_mode: str):
+    for mat in bpy.data.materials:
+        if not mat.node_tree:
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type != "BSDF_PRINCIPLED":
+                continue
+            mat_role = _classify_material_role(mat.name, node)
+            rough_in = node.inputs.get("Roughness")
+            metal_in = node.inputs.get("Metallic")
+            coat_in = node.inputs.get("Coat Weight")
+            coat_rough_in = node.inputs.get("Coat Roughness")
+            em_str_in = node.inputs.get("Emission Strength")
+
+            if role == "vehicle_prop":
+                # Preserve & enhance dedicated vehicle material roles across every style mode!
+                if mat_role == "glass":
+                    if rough_in and not rough_in.is_linked:
+                        rough_in.default_value = min(rough_in.default_value, 0.10)
+                    if coat_in:
+                        coat_in.default_value = max(coat_in.default_value, 0.9)
+                    if coat_rough_in:
+                        coat_rough_in.default_value = min(coat_rough_in.default_value, 0.04)
+                elif mat_role == "rubber":
+                    if rough_in and not rough_in.is_linked:
+                        rough_in.default_value = max(0.78, min(0.92, rough_in.default_value))
+                    if metal_in and not metal_in.is_linked:
+                        metal_in.default_value = 0.0
+                    if coat_in:
+                        coat_in.default_value = 0.0
+                elif mat_role == "emissive":
+                    if rough_in and not rough_in.is_linked:
+                        rough_in.default_value = min(rough_in.default_value, 0.18)
+                    if em_str_in and not em_str_in.is_linked:
+                        floor_em = 4.5 if style_mode == "unbound-neon" else (2.5 if style_mode == "stylized-cel" else 1.5)
+                        if em_str_in.default_value > 0.0 or any(
+                            tok in mat.name.lower() for tok in ("taillight", "headlight", "led", "neon", "emissive")
+                        ):
+                            em_str_in.default_value = max(em_str_in.default_value, floor_em)
+                elif mat_role == "paint":
+                    if style_mode == "unbound-neon":
+                        if coat_in:
+                            coat_in.default_value = 1.0
+                        if coat_rough_in:
+                            coat_rough_in.default_value = 0.04
+                        if rough_in and not rough_in.is_linked:
+                            rough_in.default_value = min(rough_in.default_value, 0.22)
+                        if metal_in and not metal_in.is_linked:
+                            metal_in.default_value = max(metal_in.default_value, 0.55)
+                    elif style_mode == "stylized-cel":
+                        if coat_in:
+                            coat_in.default_value = max(coat_in.default_value, 0.65)
+                        if coat_rough_in:
+                            coat_rough_in.default_value = 0.08
+                        if rough_in and not rough_in.is_linked:
+                            rough_in.default_value = max(0.26, min(0.45, rough_in.default_value))
+                    else:
+                        if coat_in:
+                            coat_in.default_value = max(coat_in.default_value, 0.85)
+                elif mat_role == "metal":
+                    if style_mode == "unbound-neon" and rough_in and not rough_in.is_linked:
+                        rough_in.default_value = min(rough_in.default_value, 0.26)
+                elif style_mode == "stylized-cel" and rough_in and not rough_in.is_linked:
+                    rough_in.default_value = max(0.42, rough_in.default_value)
+            else:
+                if style_mode == "stylized-cel" or style_preset == "cel-stylized":
+                    if mat_role not in ("glass", "emissive") and rough_in and not rough_in.is_linked:
+                        rough_in.default_value = max(0.55, rough_in.default_value)
+                elif style_mode == "unbound-neon":
+                    if mat_role == "emissive" and em_str_in and not em_str_in.is_linked:
+                        em_str_in.default_value = max(em_str_in.default_value, 3.5)
+                    elif mat_role == "glass" and rough_in and not rough_in.is_linked:
+                        rough_in.default_value = min(rough_in.default_value, 0.12)
+
+
+COMPONENT_DTYPE = {
+    5120: np.int8,
+    5121: np.uint8,
+    5122: np.int16,
+    5123: np.uint16,
+    5125: np.uint32,
+    5126: np.float32,
+}
+TYPE_COMPONENTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+
+
+def _read_accessor(doc, bin_bytes, acc_idx):
+    acc = doc["accessors"][acc_idx]
+    bv = doc["bufferViews"][acc["bufferView"]]
+    dtype = np.dtype(COMPONENT_DTYPE[acc["componentType"]]).newbyteorder("<")
+    ncomp = TYPE_COMPONENTS[acc["type"]]
+    count = int(acc["count"])
+    offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    stride = bv.get("byteStride")
+    item_bytes = dtype.itemsize * ncomp
+    if not stride or stride == item_bytes:
+        arr = np.frombuffer(bin_bytes, dtype=dtype, count=count * ncomp, offset=offset)
+        return arr.reshape((count, ncomp)) if ncomp > 1 else arr
+    out = np.empty((count, ncomp), dtype=dtype)
+    for idx in range(count):
+        pos = offset + idx * stride
+        out[idx] = np.frombuffer(bin_bytes, dtype=dtype, count=ncomp, offset=pos)
+    return out if ncomp > 1 else out.reshape((count,))
+
+
+def bake_gltf_smooth_normals(glb_path: str, quant_scale: float = 2000.0) -> int:
+    """Bake angle-weighted position-averaged glTF-local `_SMOOTH_NORMAL` (VEC3 FLOAT)
+    into every triangle mesh primitive after scale/rig normalization.
+    """
+    with open(glb_path, "rb") as stream:
+        raw = stream.read()
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        raise ValueError("Invalid GLB file")
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    if json_type != 0x4E4F534A:
+        raise ValueError("First GLB chunk is not JSON")
+    doc = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+
+    bin_offset = 20 + json_len
+    if bin_offset + 8 <= len(raw):
+        bin_len, bin_type = struct.unpack_from("<II", raw, bin_offset)
+        if bin_type != 0x004E4942:
+            raise ValueError("Second GLB chunk is not BIN")
+        bin_buf = bytearray(raw[bin_offset + 8 : bin_offset + 8 + bin_len])
+    else:
+        bin_buf = bytearray()
+
+    patched = 0
+    accessors = doc.setdefault("accessors", [])
+    buffer_views = doc.setdefault("bufferViews", [])
+    buffers = doc.setdefault("buffers", [{"byteLength": len(bin_buf)}])
+
+    for mesh in doc.get("meshes", []):
+        prims = mesh.get("primitives", [])
+        prim_data = []
+        accum = {}
+
+        for prim in prims:
+            mode = prim.get("mode", 4)
+            attrs = prim.get("attributes", {})
+            if mode != 4 or "POSITION" not in attrs:
+                prim_data.append(None)
+                continue
+            pos = _read_accessor(doc, bin_buf, attrs["POSITION"]).astype(np.float64)
+            nrm = _read_accessor(doc, bin_buf, attrs["NORMAL"]).astype(np.float64) if "NORMAL" in attrs else None
+            if "indices" in prim:
+                idx = _read_accessor(doc, bin_buf, prim["indices"]).astype(np.int64).ravel()
+            else:
+                idx = np.arange(len(pos), dtype=np.int64)
+            n_tris = len(idx) // 3
+            tris = idx[: n_tris * 3].reshape((n_tris, 3))
+
+            qpos = np.rint(pos * quant_scale).astype(np.int64)
+            keys = [tuple(row) for row in qpos.tolist()]
+            prim_data.append((prim, pos, nrm, keys))
+
+            if n_tris > 0:
+                p0 = pos[tris[:, 0]]
+                p1 = pos[tris[:, 1]]
+                p2 = pos[tris[:, 2]]
+                e01 = p1 - p0
+                e02 = p2 - p0
+                e12 = p2 - p1
+                fn = np.cross(e01, e02)
+                fn_len = np.linalg.norm(fn, axis=1)
+                valid = fn_len > 1e-12
+                if np.any(valid):
+                    fn_u = fn[valid] / fn_len[valid, None]
+                    t_v = tris[valid]
+                    u01 = e01[valid] / np.maximum(np.linalg.norm(e01[valid], axis=1, keepdims=True), 1e-12)
+                    u02 = e02[valid] / np.maximum(np.linalg.norm(e02[valid], axis=1, keepdims=True), 1e-12)
+                    u12 = e12[valid] / np.maximum(np.linalg.norm(e12[valid], axis=1, keepdims=True), 1e-12)
+                    ang0 = np.arccos(np.clip(np.sum(u01 * u02, axis=1), -1.0, 1.0))
+                    ang1 = np.arccos(np.clip(np.sum((-u01) * u12, axis=1), -1.0, 1.0))
+                    ang2 = np.arccos(np.clip(np.sum((-u02) * (-u12), axis=1), -1.0, 1.0))
+
+                    w0 = fn_u * ang0[:, None]
+                    w1 = fn_u * ang1[:, None]
+                    w2 = fn_u * ang2[:, None]
+                    for ti in range(len(t_v)):
+                        a, b, c = int(t_v[ti, 0]), int(t_v[ti, 1]), int(t_v[ti, 2])
+                        ka, kb, kc = keys[a], keys[b], keys[c]
+                        va = accum.get(ka)
+                        accum[ka] = w0[ti].copy() if va is None else (va + w0[ti])
+                        vb = accum.get(kb)
+                        accum[kb] = w1[ti].copy() if vb is None else (vb + w1[ti])
+                        vc = accum.get(kc)
+                        accum[kc] = w2[ti].copy() if vc is None else (vc + w2[ti])
+
+        for item in prim_data:
+            if item is None:
+                continue
+            prim, pos, nrm, keys = item
+            n_verts = len(pos)
+            smooth = np.empty((n_verts, 3), dtype=np.float32)
+            for vi, k in enumerate(keys):
+                vec = accum.get(k)
+                if vec is not None:
+                    ln = float(np.linalg.norm(vec))
+                    if ln > 1e-8:
+                        smooth[vi] = (vec / ln).astype(np.float32)
+                        continue
+                if nrm is not None:
+                    nv = nrm[vi]
+                    ln = float(np.linalg.norm(nv))
+                    smooth[vi] = (nv / ln).astype(np.float32) if ln > 1e-8 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+                else:
+                    smooth[vi] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+            pad = (-len(bin_buf)) % 4
+            if pad:
+                bin_buf.extend(b"\x00" * pad)
+            bv_offset = len(bin_buf)
+            raw_bytes = smooth.astype("<f4").tobytes()
+            bin_buf.extend(raw_bytes)
+
+            bv_idx = len(buffer_views)
+            buffer_views.append({
+                "buffer": 0,
+                "byteOffset": bv_offset,
+                "byteLength": len(raw_bytes),
+                "target": 34962,
+            })
+            acc_idx = len(accessors)
+            accessors.append({
+                "bufferView": bv_idx,
+                "componentType": 5126,
+                "count": n_verts,
+                "type": "VEC3",
+                "min": [float(x) for x in smooth.min(axis=0).tolist()],
+                "max": [float(x) for x in smooth.max(axis=0).tolist()],
+            })
+            prim["attributes"]["_SMOOTH_NORMAL"] = acc_idx
+            patched += 1
+
+    bin_pad = (-len(bin_buf)) % 4
+    if bin_pad:
+        bin_buf.extend(b"\x00" * bin_pad)
+    buffers[0]["byteLength"] = len(bin_buf)
+
+    json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    json_pad = (-len(json_bytes)) % 4
+    if json_pad:
+        json_bytes += b" " * json_pad
+
+    out_total = 12 + 8 + len(json_bytes) + 8 + len(bin_buf)
+    with open(glb_path, "wb") as stream:
+        stream.write(struct.pack("<4sII", b"glTF", 2, out_total))
+        stream.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        stream.write(json_bytes)
+        stream.write(struct.pack("<II", len(bin_buf), 0x004E4942))
+        stream.write(bin_buf)
+    return patched
+
+
 def assert_embedded(path):
     with open(path, "rb") as stream:
         header = stream.read(20)
@@ -203,16 +515,17 @@ def import_actor_scene(path):
         chunks = stream.read()
     with tempfile.TemporaryDirectory() as directory:
         from pathlib import Path
+
         isolated = Path(directory) / "scene.glb"
         with isolated.open("xb") as out:
-            out.write(struct.pack("<4sIIII", b"glTF", 2, 20 + len(payload) + len(chunks), len(payload), 0x4e4f534a))
+            out.write(struct.pack("<4sIIII", b"glTF", 2, 20 + len(payload) + len(chunks), len(payload), 0x4E4F534A))
             out.write(payload)
             out.write(chunks)
         bpy.ops.import_scene.gltf(filepath=str(isolated), disable_bone_shape=True)
 
 
 def main():
-    input_path, output_path, role, target_height, auto_rig, style_preset = parse_args()
+    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals = parse_args()
     assert_embedded(input_path)
     clear_scene()
     import_actor_scene(input_path)
@@ -228,12 +541,7 @@ def main():
         for m in meshes:
             assign_segment_weights(m, arm_obj)
 
-    if style_preset == "cel-stylized":
-        for mat in bpy.data.materials:
-            if mat.use_nodes and mat.node_tree:
-                for node in mat.node_tree.nodes:
-                    if node.type == "BSDF_PRINCIPLED":
-                        node.inputs["Roughness"].default_value = max(0.55, node.inputs["Roughness"].default_value)
+    apply_material_styling(role, style_preset, style_mode)
 
     bpy.ops.export_scene.gltf(
         filepath=output_path,
@@ -242,6 +550,9 @@ def main():
         export_skins=True,
         export_apply=False,
     )
+
+    if bake_smooth_normals:
+        bake_gltf_smooth_normals(output_path)
 
     assert_embedded(output_path)
     clear_scene()

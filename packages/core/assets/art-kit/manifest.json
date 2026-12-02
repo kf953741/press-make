@@ -1,0 +1,393 @@
+{
+  "schemaVersion": 1,
+  "generator": "PressMake Offline Art Kit v1",
+  "maxBudgetBytes": 8388608,
+  "totalBytes": 4134522,
+  "entries": [
+    {
+      "id": "hdri/night-city",
+      "kind": "hdri",
+      "relativePath": "hdri/night-city.hdr",
+      "bytes": 418498,
+      "sha256": "7ceea17dc0649359e8becdccb877ed24f8df7f249514553d57bd045269a9735c",
+      "width": 512,
+      "height": 256,
+      "format": "rgbe-hdr",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "hdri/golden-coast",
+      "kind": "hdri",
+      "relativePath": "hdri/golden-coast.hdr",
+      "bytes": 346205,
+      "sha256": "79a1eb63e8f07d78621d9474848702730bcbb611fddd39227f486b87019df7e1",
+      "width": 512,
+      "height": 256,
+      "format": "rgbe-hdr",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "hdri/alpine-day",
+      "kind": "hdri",
+      "relativePath": "hdri/alpine-day.hdr",
+      "bytes": 379107,
+      "sha256": "128f3a349a66bb647ab0052df6fe591890662eddecfef2eabb6e9dc7a8a34962",
+      "width": 512,
+      "height": 256,
+      "format": "rgbe-hdr",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/asphalt/diff",
+      "kind": "pbr-texture",
+      "materialGroup": "asphalt",
+      "channel": "albedo",
+      "relativePath": "pbr/asphalt_diff.jpg",
+      "bytes": 363061,
+      "sha256": "c6c6d3f1d4a0da3d1938e0a3d82e2229ae766339dc6c0c3c7e1260041c098dcf",
+      "width": 1024,
+      "height": 1024,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/asphalt/nor",
+      "kind": "pbr-texture",
+      "materialGroup": "asphalt",
+      "channel": "normal",
+      "relativePath": "pbr/asphalt_nor.jpg",
+      "bytes": 330260,
+      "sha256": "d927d428ede4de35068735a53d81d487e6766cc0ea3a9712a3693b0aa21145d0",
+      "width": 1024,
+      "height": 1024,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/asphalt/rough",
+      "kind": "pbr-texture",
+      "materialGroup": "asphalt",
+      "channel": "roughness",
+      "relativePath": "pbr/asphalt_rough.jpg",
+      "bytes": 67620,
+      "sha256": "db1bbb9d552eebf47b840a43a2350e90d4ebe2c3debbd24c540e1f9740c111e6",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/limestone/diff",
+      "kind": "pbr-texture",
+      "materialGroup": "limestone",
+      "channel": "albedo",
+      "relativePath": "pbr/limestone_diff.jpg",
+      "bytes": 32388,
+      "sha256": "10d9152cdd99a5680f0a70002956e915c750a7de2f39e6fb14f04412c6f30495",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/limestone/nor",
+      "kind": "pbr-texture",
+      "materialGroup": "limestone",
+      "channel": "normal",
+      "relativePath": "pbr/limestone_nor.jpg",
+      "bytes": 39659,
+      "sha256": "7aef95008c723ae99cac40a497fb61f5308dbd73b44b8dbd47acfab8304cb657",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/limestone/rough",
+      "kind": "pbr-texture",
+      "materialGroup": "limestone",
+      "channel": "roughness",
+      "relativePath": "pbr/limestone_rough.jpg",
+      "bytes": 24437,
+      "sha256": "10cfbe10b878acf009264f8c28c4f49d55a532664583673cf4d286e41a7e057b",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/concrete/diff",
+      "kind": "pbr-texture",
+      "materialGroup": "concrete",
+      "channel": "albedo",
+      "relativePath": "pbr/concrete_diff.jpg",
+      "bytes": 25916,
+      "sha256": "5a742a46d86950f19e25f06b196b6f4d4fb2f490c6862f6c552665cb06f19482",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/concrete/nor",
+      "kind": "pbr-texture",
+      "materialGroup": "concrete",
+      "channel": "normal",
+      "relativePath": "pbr/concrete_nor.jpg",
+      "bytes": 36249,
+      "sha256": "e219e78a4081ff41fb656cc4ed16a4c4cd94a1a7602cca7e922c43a8061e3e75",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/concrete/rough",
+      "kind": "pbr-texture",
+      "materialGroup": "concrete",
+      "channel": "roughness",
+      "relativePath": "pbr/concrete_rough.jpg",
+      "bytes": 20220,
+      "sha256": "a41727e47d03cf39d2c818fad880bd60f499f8754a1d8bbe2bc50d388fa965d3",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/terracotta/diff",
+      "kind": "pbr-texture",
+      "materialGroup": "terracotta",
+      "channel": "albedo",
+      "relativePath": "pbr/terracotta_diff.jpg",
+      "bytes": 18438,
+      "sha256": "9dedb005f14d4eab05c3c1c0565745cc32619a201817539d2e2d591054e8aa37",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/terracotta/nor",
+      "kind": "pbr-texture",
+      "materialGroup": "terracotta",
+      "channel": "normal",
+      "relativePath": "pbr/terracotta_nor.jpg",
+      "bytes": 26956,
+      "sha256": "8bcf49d1e3323bf7323055a2bc475150db0f95b3cd97695d1c3db492e7c7259f",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/terracotta/rough",
+      "kind": "pbr-texture",
+      "materialGroup": "terracotta",
+      "channel": "roughness",
+      "relativePath": "pbr/terracotta_rough.jpg",
+      "bytes": 17840,
+      "sha256": "ec72a9f8fb00954822f0f35fda0be2bab8435ce209fde00c73da78596fc7e0f7",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/dark_metal/diff",
+      "kind": "pbr-texture",
+      "materialGroup": "dark_metal",
+      "channel": "albedo",
+      "relativePath": "pbr/dark_metal_diff.jpg",
+      "bytes": 11574,
+      "sha256": "42f7a0c94a45eef2ecef4c42d4498952e3c017357069f4bccc82c5c26bad601f",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/dark_metal/nor",
+      "kind": "pbr-texture",
+      "materialGroup": "dark_metal",
+      "channel": "normal",
+      "relativePath": "pbr/dark_metal_nor.jpg",
+      "bytes": 27930,
+      "sha256": "6f9d16c7adb173c34e585a41523aa5993ac638f5e1853c27ed1be387313f40f1",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "pbr/dark_metal/rough",
+      "kind": "pbr-texture",
+      "materialGroup": "dark_metal",
+      "channel": "roughness",
+      "relativePath": "pbr/dark_metal_rough.jpg",
+      "bytes": 17980,
+      "sha256": "0013ce176d8bf2bb9482fc9ca65de6df3c8aa1644d6456cd645d6ca062f24041",
+      "width": 512,
+      "height": 512,
+      "format": "jpeg",
+      "license": "CC0-1.0"
+    },
+    {
+      "id": "models/hero_coupe",
+      "kind": "model3d",
+      "relativePath": "models/hero_coupe.glb",
+      "bytes": 522740,
+      "sha256": "60c23c54c0913a2fecfde5a1e4412711ff1774ca2daf6f0d4eebd5dde5e62445",
+      "format": "glb",
+      "license": "PressMake-Original",
+      "triangles": 12848,
+      "vertices": 9708,
+      "materials": [
+        "body_paint",
+        "carbon_trim",
+        "taillight_led",
+        "headlight_led",
+        "brake_caliper",
+        "exhaust_chrome",
+        "glass_tinted",
+        "wheel_rim",
+        "tire_rubber"
+      ],
+      "nodes": [
+        "Coupe_Aero_Details",
+        "Coupe_Body_Shell",
+        "Coupe_Canopy",
+        "wheel_fl",
+        "wheel_fr",
+        "wheel_rl",
+        "wheel_rr",
+        "Hero_Coupe"
+      ],
+      "hasSmoothNormals": true,
+      "bounds": {
+        "min": [
+          -1.0502,
+          0.0,
+          -2.2748
+        ],
+        "max": [
+          1.0502,
+          1.19,
+          2.24
+        ],
+        "size": [
+          2.1004,
+          1.19,
+          4.5148
+        ]
+      }
+    },
+    {
+      "id": "models/city_kit",
+      "kind": "model3d",
+      "relativePath": "models/city_kit.glb",
+      "bytes": 795772,
+      "sha256": "d22bd0db2bf506d0ced1faa780b8aff7490a977fd59fabc4d64da2b18ebf095a",
+      "format": "glb",
+      "license": "PressMake-Original",
+      "triangles": 10552,
+      "vertices": 15292,
+      "materials": [
+        "mat_concrete_dark",
+        "mat_steel_dark",
+        "mat_steel_brushed",
+        "mat_neon_cyan",
+        "mat_neon_amber",
+        "mat_sign_gantry",
+        "mat_neon_magenta",
+        "mat_beacon_red",
+        "mat_lamp_emissive",
+        "mat_glass_dark",
+        "mat_window_cool",
+        "mat_window_warm"
+      ],
+      "nodes": [
+        "Gantry_Truss",
+        "Neon_Sign_Pylon",
+        "Streetlamp_Arc",
+        "Tower_Cyber_B",
+        "Tower_Glass_A"
+      ],
+      "hasSmoothNormals": true,
+      "bounds": {
+        "min": [
+          -12.31,
+          -12.1,
+          -12.22
+        ],
+        "max": [
+          12.31,
+          71.25,
+          12.22
+        ],
+        "size": [
+          24.62,
+          83.35,
+          24.44
+        ]
+      }
+    },
+    {
+      "id": "models/coastal_kit",
+      "kind": "model3d",
+      "relativePath": "models/coastal_kit.glb",
+      "bytes": 611672,
+      "sha256": "1f95952c00abb66ff17ab602251a6af28d8bb3054994c0b859430bdcfb41b03e",
+      "format": "glb",
+      "license": "PressMake-Original",
+      "triangles": 8746,
+      "vertices": 11550,
+      "materials": [
+        "mat_limestone_warm",
+        "mat_limestone_ochre",
+        "mat_limestone_shadow",
+        "mat_coastal_grass",
+        "mat_bougainvillea",
+        "mat_terracotta_roof",
+        "mat_stone_terrace",
+        "mat_villa_window",
+        "mat_rally_red",
+        "mat_rally_white",
+        "mat_rally_steel",
+        "mat_coastal_banner",
+        "mat_bark_warm",
+        "mat_foliage_cypress_mid",
+        "mat_foliage_cypress_deep",
+        "mat_stucco_cream",
+        "mat_shutter_blue",
+        "mat_foliage_pine_light",
+        "mat_foliage_pine_deep"
+      ],
+      "nodes": [
+        "Cliff_Voussoir_Arch",
+        "Coastal_Gantry_Arch",
+        "Cypress_Tall_B",
+        "Mediterranean_Villa",
+        "Pine_Cluster_A"
+      ],
+      "hasSmoothNormals": true,
+      "bounds": {
+        "min": [
+          -17.7133,
+          -6.0,
+          -5.1
+        ],
+        "max": [
+          16.2024,
+          16.2025,
+          6.915
+        ],
+        "size": [
+          33.9157,
+          22.2025,
+          12.015
+        ]
+      }
+    }
+  ]
+}

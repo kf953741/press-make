@@ -6,7 +6,11 @@ import {
   StartDesktopPreviewRequestSchema,
   WORKBENCH_ORIGIN,
 } from "./ipc-contract.js";
-import { resolveDesktopRuntimePaths } from "./runtime-paths.js";
+import {
+  resolveBundledArtKitDir,
+  resolveBundledKitbashScript,
+  resolveDesktopRuntimePaths,
+} from "./runtime-paths.js";
 
 describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
   it("resolves monorepo dev paths and packaged extraResources paths cleanly", () => {
@@ -16,6 +20,10 @@ describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
     expect(devPaths.workerEntryPath).toMatch(/dist[\\/]worker[\\/]studio-worker\.js$/);
     expect(devPaths.engineOptions.templatesDir).toMatch(/packages[\\/]engines[\\/]phaser-2d[\\/]templates$/);
     expect(devPaths.studioSkillsDir).toMatch(/packages[\\/]agent[\\/]skills$/);
+    expect(devPaths.artKitDir).toMatch(/packages[\\/]core[\\/]assets[\\/]art-kit$/);
+    expect(devPaths.kitbashScriptPath).toMatch(/packages[\\/]core[\\/]scripts[\\/]kitbash[\\/]build_kitbash\.py$/);
+    expect(resolveBundledArtKitDir({ isPackaged: false })).toBe(devPaths.artKitDir);
+    expect(resolveBundledKitbashScript({ isPackaged: false })).toBe(devPaths.kitbashScriptPath);
 
     const fakeAppRoot = path.resolve("/opt/pressmake/resources/app.asar");
     const fakeMainUrl = pathToFileURL(path.join(fakeAppRoot, "dist", "main.mjs")).href;
@@ -32,6 +40,22 @@ describe("@pressmake/desktop shared runtime paths & IPC schemas", () => {
     expect(packagedPaths.engineOptions.templatesDir).toMatch(/pressmake-runtime[\\/]templates$/);
     expect(packagedPaths.engineOptions.nodeModulesDir).toMatch(/pressmake-runtime[\\/]engine-libs$/);
     expect(packagedPaths.studioSkillsDir).toMatch(/pressmake-runtime[\\/]studio-skills$/);
+    expect(packagedPaths.artKitDir).toMatch(/pressmake-runtime[\\/]art-kit$/);
+    expect(packagedPaths.kitbashScriptPath).toMatch(/pressmake-runtime[\\/]kitbash[\\/]build_kitbash\.py$/);
+    expect(
+      resolveBundledArtKitDir({
+        moduleUrl: fakeMainUrl,
+        isPackaged: true,
+        resourcesPath: path.resolve("/opt/pressmake/resources"),
+      }),
+    ).toBe(packagedPaths.artKitDir);
+    expect(
+      resolveBundledKitbashScript({
+        moduleUrl: fakeMainUrl,
+        isPackaged: true,
+        resourcesPath: path.resolve("/opt/pressmake/resources"),
+      }),
+    ).toBe(packagedPaths.kitbashScriptPath);
   });
 
   it("enforces strict desktop IPC schemas and exact workbench origin", () => {

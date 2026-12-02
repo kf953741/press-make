@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CANONICAL_TEMPLATE_CATALOG, resolveArchetypeSkills, resolvePromptStart, routePromptToArchetype } from "./catalog.js";
+import { CANONICAL_TEMPLATE_CATALOG, STUDIO_ENGINE_CATALOG, findStudioTemplate, resolveArchetypeSkills, resolvePromptStart, routePromptToArchetype } from "./catalog.js";
 
 describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", () => {
   it("exposes unique skeletons with complete runtime and skill metadata", () => {
@@ -102,4 +102,59 @@ it("starts originals in their chosen medium and respects intentional named remix
   expect(resolvePromptStart("请使用《极雪御行》模板改成夜景").skeletonId).toBe("alpine-drift");
   expect(resolvePromptStart("Remix Alpine Drift into a night race").skeletonId).toBe("alpine-drift");
   expect(resolvePromptStart("a 3D pottery game", "godot-4").engineId).toBe("godot-4");
+});
+
+it("assigns deterministic 3D lookPreset across prompt routing, original starts, and skill resolution", () => {
+  const nfs = routePromptToArchetype("做一个类似极品飞车的午夜雨夜漂移氮气赛车游戏");
+  expect(nfs.lookPreset).toBe("unbound-neon");
+
+  const coastal = routePromptToArchetype("做一个 3D 水翼竞速游戏，冲过海蚀拱门点亮灯塔");
+  expect(coastal.lookPreset).toBe("stylized-cel");
+
+  const godot3d = routePromptToArchetype("Godot4.3 3D floating island");
+  expect(godot3d.lookPreset).toBe("godot-forward-plus");
+
+  const phaser2d = routePromptToArchetype("做一个赛博雨夜像素横版跳跃跑酷");
+  expect(phaser2d.lookPreset).toBeUndefined();
+
+  expect(resolvePromptStart("做一个类似极品飞车的午夜雨夜漂移氮气赛车游戏")).toMatchObject({
+    engineId: "three-3d",
+    skeletonId: "blank",
+    archetypeId: "street-racer-3d",
+    lookPreset: "unbound-neon",
+  });
+  expect(resolvePromptStart("3D clay pottery on a wheel")).toMatchObject({
+    engineId: "three-3d",
+    skeletonId: "blank",
+    archetypeId: "custom-3d-runtime",
+    lookPreset: "stylized-cel",
+  });
+  expect(resolvePromptStart("a 3D pottery game", "godot-4")).toMatchObject({
+    engineId: "godot-4",
+    skeletonId: "blank",
+    lookPreset: "godot-forward-plus",
+  });
+  expect(resolvePromptStart("水墨借阅室，对照书中的证词").lookPreset).toBeUndefined();
+
+  expect(
+    resolveArchetypeSkills({
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "street-racer-3d",
+      lookPreset: "unbound-neon",
+      prompt: "Tune drift grip",
+    }).route.lookPreset,
+  ).toBe("unbound-neon");
+});
+
+
+it("offers Forward+ as an explicit Godot starter while preserving existing prompt defaults", () => {
+  expect(findStudioTemplate("forward-plus-3d")).toMatchObject({ engineId: "godot-4", defaultSceneId: "forward-plus-main" });
+  const godot = STUDIO_ENGINE_CATALOG.find(engine => engine.engineId === "godot-4");
+  expect(godot?.defaultSkeletonId).toBe("lantern-hopper");
+  expect(godot?.templates.map(template => template.skeletonId)).toContain("forward-plus-3d");
+  expect(resolvePromptStart("Use the forward-plus-3d starter")).toEqual({ engineId: "godot-4", skeletonId: "forward-plus-3d" });
+  expect(resolvePromptStart("A 3D rainy racing game with Forward+ lighting", "godot-4").skeletonId).toBe("blank");
+  expect(resolvePromptStart("A 3D rainy racing game with nitro").engineId).toBe("three-3d");
+  expect(resolvePromptStart("A 2D lantern side-scroller").engineId).toBe("phaser-2d");
 });

@@ -1,9 +1,10 @@
 import path from "node:path";
 export { decodeStandardPngRgba } from "./png.js";
-import { assessViewportQuality, type ViewportQuality } from "./quality-gate.js";
+import { assessViewportQuality, assessVisualCraft, type ViewportQuality } from "./quality-gate.js";
 import {
   GameSnapshotSchema,
   PlaytestEvidenceSchema,
+  canonicalJson,
   evaluatePromotionGate,
   type AssertionResult,
   type GameSnapshot,
@@ -12,6 +13,7 @@ import {
   type PlaytestProfile,
   type RenderMode,
   type RuntimeEnvironmentInfo,
+  type VisualAssessment,
 } from "@pressmake/protocol";
 
 /**
@@ -142,6 +144,13 @@ export interface InputDeliveryBoundary {
   tick: number;
   recentEvents: readonly string[];
   snapshot?: GameSnapshot;
+}
+
+// Real input can arrive several frames after the start snapshot when the browser is busy.
+export const ACTION_CONTROL_END_TICK = 90;
+
+export function actionRecordingEndTick(startTick: number, deliveryTick?: number): number {
+  return Math.max(28, Math.max(startTick, deliveryTick ?? 0) + 18);
 }
 
 function appendedEvents(before: readonly string[], after: readonly string[]): readonly string[] {
@@ -924,6 +933,7 @@ export function finalizeGatedEvidence(params: {
   durationMs: number;
   evidenceBaseDir?: string;
   qualityRuns?: ViewportQuality[];
+  visualAssessment?: VisualAssessment;
 }): PlaytestEvidence {
   const hookDetected = params.allViewportsDetectedHook && params.environments.length > 0;
   const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
@@ -954,9 +964,27 @@ export function finalizeGatedEvidence(params: {
   );
   const storedTracePath = formatStoredEvidencePath(params.tracePath, params.evidenceBaseDir);
 
+  const qualityRuns = params.qualityRuns ?? [];
+  const qualityAssessment = assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
+    params.environments, qualityRuns, verificationLevel === "gameplay_verified");
+  const measuredVisual = assessVisualCraft(params.profile, qualityAssessment, qualityRuns);
+  let visualAssessment = params.visualAssessment ?? measuredVisual;
+  if (params.visualAssessment && measuredVisual) {
+    const canonicalFrames = (assessment: VisualAssessment) =>
+      canonicalJson(JSON.parse(JSON.stringify(assessment.viewportEvidence ?? [])));
+    if (canonicalFrames(params.visualAssessment) !== canonicalFrames(measuredVisual)) {
+      visualAssessment = {
+        ...params.visualAssessment,
+        verdict: "rejected",
+        blockingIssues: [...params.visualAssessment.blockingIssues, "Visual assessment does not match host-captured screenshots and telemetry"],
+      };
+    }
+  }
   const candidateEvidence: PlaytestEvidence = {
     evidenceId: params.evidenceId,
     ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
+    qualityAssessment,
+    ...(visualAssessment ? { visualAssessment } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
@@ -984,10 +1012,15 @@ export function finalizeGatedEvidence(params: {
     startSceneId: params.startSceneId,
   });
 
+  const { visualAssessment: rawVisualAssessment, ...baseCandidate } = candidateEvidence;
+  const boundVisualAssessment =
+    rawVisualAssessment && rawVisualAssessment.artifactDigestHex === params.artifactDigestHex
+      ? rawVisualAssessment
+      : undefined;
+
   return PlaytestEvidenceSchema.parse({
-    ...candidateEvidence,
-    qualityAssessment: assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
-      params.environments, params.qualityRuns ?? [], gate.promotable && verificationLevel === "gameplay_verified"),
+    ...baseCandidate,
+    ...(boundVisualAssessment ? { visualAssessment: boundVisualAssessment } : {}),
     promotable: gate.promotable,
     verificationLevel: gate.promotable ? candidateEvidence.verificationLevel : "failed",
   });

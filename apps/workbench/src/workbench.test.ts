@@ -1449,7 +1449,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
     expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue"]);
     const godotTemplates = resolveTemplatesForEngine([], "godot-4");
-    expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d"]);
+    expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
 
     expect(isPortraitSkeleton([], "gate-rush")).toBe(true);
     expect(isPortraitSkeleton([], "neon-survivor")).toBe(false);

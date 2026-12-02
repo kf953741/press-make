@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
-import { canonicalJson, isValidSha256Hex } from "./codec.js";
+import { assertSafeRelativePosixPath, canonicalJson, isValidSha256Hex } from "./codec.js";
 import { ExperienceProbeSchema, StableObjectRefSchema } from "./creative.js";
 import type { PlaytestProfile } from "./engine.js";
 import { FailedCandidateBaselineSchema } from "./turn.js";
@@ -23,6 +23,7 @@ export type QualityTier = z.infer<typeof QualityTierSchema>;
 export const QualityCheckResultSchema = z.object({
   id: z.enum([
     "visual_non_graybox_variance",
+    "visual_craft_pipeline",
     "runtime_backend_verified",
     "actor_animation_and_contact",
     "surface_feedback_and_trails",
@@ -56,11 +57,103 @@ export const QualityAssessmentSchema = z.object({
 });
 export type QualityAssessment = z.infer<typeof QualityAssessmentSchema>;
 
-export const RenderModeSchema = z.enum(["hardware", "software", "unknown"]);
-export type RenderMode = z.infer<typeof RenderModeSchema>;
+export const VISUAL_CRAFT_POLICY = Object.freeze({
+  rubricVersion: "visual-craft-v1",
+  minimumScore: 75,
+  maxForegroundBoxRatio: 0.35,
+});
+
+export function requiresVisualCraft(profile: Pick<PlaytestProfile, "lookPreset">): boolean {
+  return profile.lookPreset === "stylized-cel" || profile.lookPreset === "unbound-neon";
+}
+
+const VisualCraftTelemetrySchema = z.object({
+  lookPreset: z.string().optional(),
+  postProcessActive: z.boolean().optional(),
+  iblLoaded: z.boolean().optional(),
+  heroAssetKind: z.string().optional(),
+  foregroundBoxCityRatio: z.number().finite().optional(),
+  renderCapabilityTier: z.string().optional(),
+  degraded: z.boolean().optional(),
+}).strict();
+export type VisualCraftTelemetry = z.infer<typeof VisualCraftTelemetrySchema>;
+
+// Mobile and balanced tiers still run the authored post-processing pipeline.
+const CRAFT_RENDER_TIERS = new Set(["high-desktop", "balanced-laptop", "mobile-portrait"]);
+const CRAFT_HERO_KINDS = new Set(["glb", "kitbash", "procedural-hero"]);
+
+export function checkVisualCraftTelemetry(expectedPreset: string, telemetry: VisualCraftTelemetry) {
+  const missing: string[] = [];
+  const violations: string[] = [];
+  function check(key: keyof VisualCraftTelemetry, passes: boolean) {
+    const value = telemetry[key];
+    if (value === undefined || value === "") missing.push(key);
+    else if (!passes) violations.push(key + "=" + value);
+  }
+  check("lookPreset", telemetry.lookPreset === expectedPreset);
+  check("postProcessActive", telemetry.postProcessActive === true);
+  check("iblLoaded", telemetry.iblLoaded === true);
+  check("heroAssetKind", CRAFT_HERO_KINDS.has(telemetry.heroAssetKind ?? ""));
+  const ratio = telemetry.foregroundBoxCityRatio;
+  check("foregroundBoxCityRatio", ratio !== undefined && ratio >= 0 && ratio <= VISUAL_CRAFT_POLICY.maxForegroundBoxRatio);
+  check("renderCapabilityTier", CRAFT_RENDER_TIERS.has(telemetry.renderCapabilityTier ?? ""));
+  if (telemetry.degraded) violations.push("degraded=true");
+  return { missing, violations };
+}
+
+export const VisualAssessmentVerdictSchema = z.enum(["ship", "fix_first", "rejected"]);
+export type VisualAssessmentVerdict = z.infer<typeof VisualAssessmentVerdictSchema>;
+
+export const VisualAssessmentSubscoresSchema = z
+  .object({
+    heroSilhouette: z.number().min(0).max(100),
+    worldComposition: z.number().min(0).max(100),
+    lightingMaterials: z.number().min(0).max(100),
+    artCohesion: z.number().min(0).max(100),
+    motionEffects: z.number().min(0).max(100),
+    gameplayReadability: z.number().min(0).max(100),
+  })
+  .strict();
+export type VisualAssessmentSubscores = z.infer<typeof VisualAssessmentSubscoresSchema>;
 
 export const ViewportIdSchema = z.enum(["desktop", "mobile"]);
 export type ViewportId = z.infer<typeof ViewportIdSchema>;
+
+const VisualFrameEvidenceSchema = z.object({
+  path: z.string().refine(value => {
+    try { return assertSafeRelativePosixPath(value) === value && /\.png$/i.test(value); }
+    catch { return false; }
+  }, "Expected a relative PNG evidence path"),
+  sha256Hex: z.string().refine(isValidSha256Hex),
+  tick: SafeNonNegativeIntSchema,
+}).strict();
+
+export const VisualViewportEvidenceSchema = z.object({
+  viewportId: ViewportIdSchema,
+  telemetry: VisualCraftTelemetrySchema,
+  playing: VisualFrameEvidenceSchema.optional(),
+  action: VisualFrameEvidenceSchema.optional(),
+}).strict();
+export type VisualViewportEvidence = z.infer<typeof VisualViewportEvidenceSchema>;
+
+export const VisualAssessmentSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    artifactDigestHex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex"),
+    rubricVersion: z.string().min(1),
+    score0to100: z.number().min(0).max(100),
+    threshold0to100: z.number().min(0).max(100).default(VISUAL_CRAFT_POLICY.minimumScore),
+    verdict: VisualAssessmentVerdictSchema,
+    subscores: VisualAssessmentSubscoresSchema,
+    blockingIssues: z.array(z.string()),
+    viewportEvidence: z.array(VisualViewportEvidenceSchema).max(2).optional(),
+    createdAt: z.string().datetime(),
+  })
+  .strict();
+export type VisualAssessment = z.infer<typeof VisualAssessmentSchema>;
+
+export const RenderModeSchema = z.enum(["hardware", "software", "unknown"]);
+export type RenderMode = z.infer<typeof RenderModeSchema>;
 
 export const GameplayModeSchema = z.enum([
   "action",
@@ -199,6 +292,7 @@ export const PlaytestEvidenceSchema = z
     pageErrors: z.array(z.string()),
     durationMs: SafeNonNegativeIntSchema,
     qualityAssessment: QualityAssessmentSchema.optional(),
+    visualAssessment: VisualAssessmentSchema.optional(),
     /** The authored intent and replay instructions. Actual outcomes are recorded per viewport in assertions. */
     experienceProbe: ExperienceProbeSchema.optional(),
     createdAt: z.string().datetime(),
@@ -207,6 +301,9 @@ export const PlaytestEvidenceSchema = z
     if (ev.qualityAssessment && (ev.qualityAssessment.artifactDigestHex !== ev.artifactDigestHex ||
         ev.qualityAssessment.suiteVersion !== ev.testSuiteVersion)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Quality assessment does not match the artifact and suite" });
+    }
+    if (ev.visualAssessment && ev.visualAssessment.artifactDigestHex !== ev.artifactDigestHex) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Visual assessment artifactDigestHex does not match evidence" });
     }
     const seenAssertions = new Set<string>();
     const seenViewports = new Set<string>();
@@ -437,6 +534,69 @@ export function evaluatePromotionGate(
     }
   }
 
+  const craftRequired = requiresVisualCraft(profile);
+  const quality = ev.qualityAssessment;
+  if (craftRequired && !["visual_craft_pipeline", "visual_non_graybox_variance"].every(id => {
+    const checks = quality?.checks.filter(check => check.id === id);
+    return checks?.length === 1 && checks[0]?.required && checks[0].passed;
+  })) {
+    reasons.push("Visual assessment requires passing craft and gameplay frame quality checks");
+  }
+  if (quality?.tier === "graybox_rejected") {
+    reasons.push("Visual assessment rejected the graybox: " + quality.rejectionReasons.join("; "));
+  }
+
+  const va = ev.visualAssessment;
+  if (craftRequired && !va) reasons.push("Missing host visual assessment");
+  if (va) {
+    if (va.artifactDigestHex !== expected.artifactDigestHex) {
+      reasons.push(`Visual assessment artifactDigestHex mismatch: visual=${va.artifactDigestHex}, expected=${expected.artifactDigestHex}`);
+    }
+    if (va.rubricVersion !== VISUAL_CRAFT_POLICY.rubricVersion) {
+      reasons.push(`Visual assessment rubric mismatch: ${va.rubricVersion}`);
+    }
+    if (va.verdict !== "ship") {
+      reasons.push(`Visual assessment verdict "${va.verdict}" blocks promotion (requires "ship")`);
+    }
+    if (va.blockingIssues.length) {
+      reasons.push("Visual assessment blocking issues: " + va.blockingIssues.slice(0, 3).join("; "));
+    }
+    if (va.score0to100 < VISUAL_CRAFT_POLICY.minimumScore) {
+      reasons.push(
+        `Visual assessment score ${va.score0to100}/100 is below threshold ${VISUAL_CRAFT_POLICY.minimumScore}/100`,
+      );
+    }
+    if (craftRequired || va.viewportEvidence) {
+      const scores = Object.values(va.subscores);
+      if (va.score0to100 !== Math.round(scores.reduce((total, score) => total + score, 0) / scores.length)) {
+        reasons.push("Visual assessment score does not match its rubric subscores");
+      }
+      const samples = va.viewportEvidence ?? [];
+      const paths = new Set<string>();
+      if (samples.length !== profile.viewports.length) {
+        reasons.push("Visual assessment viewport coverage does not match the trusted profile");
+      }
+      for (const vp of profile.viewports) {
+        const matches = samples.filter(sample => sample.viewportId === vp.id);
+        const sample = matches[0];
+        if (matches.length !== 1 || !sample?.playing || !sample.action ||
+            sample.playing.tick >= sample.action.tick || sample.playing.sha256Hex === sample.action.sha256Hex ||
+            sample.playing.path === sample.action.path || paths.has(sample.playing.path) || paths.has(sample.action.path)) {
+          reasons.push(`Missing distinct, digest-bound visual assessment frames for viewport ${vp.id}`);
+          continue;
+        }
+        paths.add(sample.playing.path);
+        paths.add(sample.action.path);
+        if (craftRequired && profile.lookPreset) {
+          const { missing, violations } = checkVisualCraftTelemetry(profile.lookPreset, sample.telemetry);
+          if (missing.length || violations.length) {
+            reasons.push(`Visual assessment telemetry failed on ${vp.id}: ${[...missing.map(key => "missing " + key), ...violations].join(", ")}`);
+          }
+        }
+      }
+    }
+  }
+
   if (reasons.length === 0 && !ev.promotable) {
     reasons.push("Evidence marked itself non-promotable");
   }
@@ -539,6 +699,8 @@ function explainReasonZh(reason: string): string {
   if (/window\.__PRESSMAKE__/i.test(reason)) return "未检测到 Press Make 试玩诊断钩子（window.__PRESSMAKE__）。";
   if (/Missing contact sheet frame/i.test(reason)) return "缺少桌面端或移动端的有效试玩截图帧。";
   if (/Verification level is failed/i.test(reason)) return "自动试玩验证级别为失败（failed）。";
+  if (/Visual assessment artifactDigestHex mismatch/i.test(reason)) return "视觉美术评审报告与当前构建产物摘要不匹配。";
+  if (/Visual assessment (?:verdict|score)/i.test(reason)) return `视觉美术评审未达发布门槛：${reason}`;
   return reason;
 }
 

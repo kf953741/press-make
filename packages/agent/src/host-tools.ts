@@ -2,13 +2,18 @@ import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
+  KITBASH_RECIPES,
   MAX_MEDIA_FILE_BYTES,
   findModel3dSlotsAtPath,
+  generateParametricKitbash,
   generateProceduralGlbBuffer,
   inspectGlbInWorkspace,
   inspectGlbBuffer,
+  loadOfflineArtKitManifest,
+  materializeArtKitFiles,
   processActorGlbInWorkspace,
   proceduralGlbProvenance,
+  type KitbashRecipe,
   type RestrictedWorkspaceOps,
 } from "@pressmake/core";
 import {
@@ -209,6 +214,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "pressmake_check_pixel_art",
   "pressmake_inspect_glb",
   "pressmake_blender_status",
+  "pressmake_list_art_kit",
   "godot_status",
   "pressmake_ask_questionnaire",
   "pressmake_submit_plan",
@@ -371,6 +377,13 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
       name: "pressmake_blender_status",
       description:
         "Check if local Blender 4.0+ CLI is installed and available for headless .blend -> .glb conversion.",
+      inputSchema: { type: "object", properties: {} },
+    },
+    {
+      type: "function",
+      name: "pressmake_list_art_kit",
+      description:
+        "List Press Make's bundled offline Art Kit (512x256 RGBE HDRIs, CC0 PBR textures, and sculpted fallback starter GLBs) with IDs, sizes, and material metadata. Zero network required.",
       inputSchema: { type: "object", properties: {} },
     },
   ];
@@ -648,10 +661,52 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           actorId: { type: "string", description: "Semantic actor identifier (e.g. 'dune-surfer')" },
           role: { type: "string", enum: ["humanoid_actor", "vehicle_prop", "environment_prop"] },
           stylePreset: { type: "string", enum: ["pbr", "cel-stylized"] },
+          styleMode: { type: "string", enum: ["stylized-cel", "unbound-neon", "pbr"], description: "Visual look mode: stylized-cel bakes glTF-local _SMOOTH_NORMAL outlines; unbound-neon preserves vehicle clearcoat/glass/emissive roles" },
+          bakeSmoothNormals: { type: "boolean", description: "Bake position-averaged _SMOOTH_NORMAL vertex attribute for tear-free cel ink outlines" },
           targetHeightMeters: { type: "number", description: "Target metric height (default 1.75m for humanoid)" },
           autoRig: { type: "boolean", description: "Synthesize canonical humanoid armature & skinning weights when Blender 4.0+ is available" },
         },
         required: ["inputPath"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_materialize_art_kit",
+      description:
+        "Copy ONLY requested asset IDs from Press Make's verified offline Art Kit into assets/art-kit/ (HDRI environments, CC0 PBR textures, and background/fallback GLBs). When Voxa3D is available, generate original hero/landmark assets with Voxa3D first and use this tool for IBL, PBR maps, and scene dressing.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          assetIds: {
+            type: "array",
+            minItems: 1,
+            maxItems: 24,
+            items: { type: "string" },
+            description: "Exact asset IDs from pressmake_list_art_kit",
+          },
+          targetSubdir: {
+            type: "string",
+            description: "Optional workspace-relative target subdirectory (default 'assets/art-kit')",
+          },
+        },
+        required: ["assetIds"],
+      },
+    },
+    {
+      type: "function",
+      name: "pressmake_generate_kitbash",
+      description:
+        "Generate a custom-seeded multi-material Blender 4.0+ kitbash .glb (city-pack, coastal-pack, hero-coupe, landmark-arch) with baked _SMOOTH_NORMAL and grounded Y=0 / -Z forward pivot directly into the workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          recipe: { type: "string", enum: [...KITBASH_RECIPES] },
+          outputPath: { type: "string", description: "Workspace-relative tracked .glb output path (e.g. assets/models/city-kit.glb)" },
+          seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
+          palette: { type: "string", description: "Optional palette preset name (e.g. golden-coast, midnight-neon)" },
+          timeoutMs: { type: "number" },
+        },
+        required: ["recipe", "outputPath"],
       },
     },
   );
@@ -1405,6 +1460,64 @@ export async function executeUnifiedHostTool(
       return { ok: true, text: JSON.stringify(st, null, 2), details: st as unknown as Record<string, unknown> };
     }
 
+    if (toolName === "pressmake_list_art_kit") {
+      const manifest = await loadOfflineArtKitManifest();
+      return {
+        ok: true,
+        text: JSON.stringify(manifest, null, 2),
+        details: manifest as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (toolName === "pressmake_materialize_art_kit") {
+      const rawIds = Array.isArray(rawArgs.assetIds)
+        ? rawArgs.assetIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((s) => s.trim())
+        : [];
+      if (rawIds.length === 0) throw new Error("assetIds must be a non-empty array of art-kit asset IDs");
+      if (rawIds.length > 24) throw new Error("assetIds cannot exceed 24 items per call");
+      const targetSubdir =
+        typeof rawArgs.targetSubdir === "string" && rawArgs.targetSubdir.trim()
+          ? assertSafeRelativePosixPath(rawArgs.targetSubdir.trim())
+          : "assets/art-kit";
+      const res = await materializeArtKitFiles({
+        projectDir: ctx.workspaceDir,
+        assetIds: rawIds,
+        targetSubdir,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
+    }
+
+    if (toolName === "pressmake_generate_kitbash") {
+      const recipe = String(rawArgs.recipe ?? "").trim() as KitbashRecipe;
+      if (!KITBASH_RECIPES.includes(recipe)) {
+        throw new Error(`Unsupported kitbash recipe "${recipe}". Supported: ${KITBASH_RECIPES.join(", ")}`);
+      }
+      const rawOut = String(rawArgs.outputPath ?? "").trim();
+      if (!rawOut) throw new Error("outputPath is required");
+      const safeOut = assertTrackedSourcePath(assertSafeRelativePosixPath(rawOut));
+      if (!safeOut.toLowerCase().endsWith(".glb")) throw new Error("outputPath must end with .glb");
+      const seed =
+        typeof rawArgs.seed === "number" && Number.isFinite(rawArgs.seed)
+          ? Math.max(0, Math.min(1_000_000, Math.round(rawArgs.seed)))
+          : 42;
+      const palette = typeof rawArgs.palette === "string" && rawArgs.palette.trim() ? rawArgs.palette.trim() : undefined;
+      const timeoutMs =
+        typeof rawArgs.timeoutMs === "number" && Number.isFinite(rawArgs.timeoutMs)
+          ? Math.max(10_000, Math.min(300_000, Math.round(rawArgs.timeoutMs)))
+          : 120_000;
+      const res = await generateParametricKitbash({
+        recipe,
+        seed,
+        ...(palette ? { palette } : {}),
+        outputPath: safeOut,
+        workspaceDir: ctx.workspaceDir,
+        timeoutMs,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
+    }
+
     if (toolName === "pressmake_blend_to_glb") {
       const inputPath = String(rawArgs.inputPath ?? "").trim();
       const outputPath = String(rawArgs.outputPath ?? "").trim();
@@ -1432,7 +1545,12 @@ export async function executeUnifiedHostTool(
         rawArgs.role === "humanoid_actor" || rawArgs.role === "vehicle_prop" || rawArgs.role === "environment_prop"
           ? rawArgs.role
           : "humanoid_actor";
-      const stylePreset = rawArgs.stylePreset === "cel-stylized" ? "cel-stylized" : "pbr";
+      const stylePreset = rawArgs.stylePreset === "cel-stylized" || rawArgs.stylePreset === "pbr" ? rawArgs.stylePreset : undefined;
+      const styleMode =
+        rawArgs.styleMode === "stylized-cel" || rawArgs.styleMode === "unbound-neon" || rawArgs.styleMode === "pbr"
+          ? rawArgs.styleMode
+          : undefined;
+      const bakeSmoothNormals = typeof rawArgs.bakeSmoothNormals === "boolean" ? rawArgs.bakeSmoothNormals : undefined;
       const targetHeightMeters =
         typeof rawArgs.targetHeightMeters === "number" && Number.isFinite(rawArgs.targetHeightMeters) && rawArgs.targetHeightMeters > 0.05
           ? rawArgs.targetHeightMeters
@@ -1443,7 +1561,9 @@ export async function executeUnifiedHostTool(
         ...(outputPath ? { outputRelPath: outputPath } : {}),
         ...(actorId ? { actorId } : {}),
         role,
-        stylePreset,
+        ...(stylePreset ? { stylePreset } : {}),
+        ...(styleMode ? { styleMode } : {}),
+        ...(bakeSmoothNormals !== undefined ? { bakeSmoothNormals } : {}),
         ...(targetHeightMeters !== undefined ? { targetHeightMeters } : {}),
         autoRig: rawArgs.autoRig === true,
         ...(ctx.signal ? { signal: ctx.signal } : {}),

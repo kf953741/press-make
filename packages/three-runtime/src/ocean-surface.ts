@@ -197,7 +197,7 @@ export function createOceanSurface(
         waterCol += vec3(0.12, 0.52, 0.46) * sss * 0.52;
 
         // Schlick Fresnel sky reflection
-        float fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 4.2);
+        float fresnel = 0.04 + 0.96 * pow(max(1.0 - clamp(dot(N, V), 0.0, 1.0), 0.0), 4.2);
         waterCol = mix(waterCol, skyCol, clamp(fresnel * 0.72, 0.0, 0.82));
 
         // Crisp sun specular path
@@ -219,7 +219,8 @@ export function createOceanSurface(
 
         // Seamless distance mist + edge-radius horizon fade (eliminates razor-sharp sea/sky cutoff!)
         float dist = length(cameraPosition - vWorldPos);
-        float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+        float fogDepth = dist * uFogDensity;
+        float fogFactor = 1.0 - exp(-fogDepth * fogDepth);
         float horizonFade = smoothstep(uHorizonRadius * 0.62, uHorizonRadius * 0.99, dist);
         waterCol = mix(waterCol, uFogColor, clamp(max(fogFactor, horizonFade), 0.0, 1.0));
 

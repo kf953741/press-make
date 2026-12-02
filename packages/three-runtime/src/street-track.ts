@@ -142,7 +142,7 @@ export function createWetAsphaltRoad(
 
         // Crisp wet specular neon reflections from side rails & overhead gantries (no muddy banding!)
         vec3 V = normalize(cameraPosition - vWorldPos);
-        float fresnel = pow(1.0 - clamp(dot(vNormal, V), 0.0, 1.0), 3.2);
+        float fresnel = pow(max(1.0 - clamp(dot(vNormal, V), 0.0, 1.0), 0.0), 3.2);
         vec3 cyanGlow = vec3(0.06, 0.72, 0.96);
         vec3 magentaGlow = vec3(0.96, 0.16, 0.58);
         vec3 amberGlow = vec3(1.0, 0.72, 0.28);
@@ -183,7 +183,8 @@ export function createWetAsphaltRoad(
         }
 
         float dist = length(cameraPosition - vWorldPos);
-        float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+        float fogDepth = dist * uFogDensity;
+        float fogFactor = 1.0 - exp(-fogDepth * fogDepth);
         base = mix(base, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
         gl_FragColor = vec4(base, 1.0);

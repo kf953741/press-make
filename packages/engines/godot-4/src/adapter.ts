@@ -7,6 +7,8 @@ import {
   DesignConstraintsSchema,
   GameConfigSchema,
   inferArtifactContentType,
+  meetsGodotMinimumVersion,
+  minimumGodotVersionForTemplate,
   type ArtifactFileEntry,
   type BuiltArtifact,
   type EngineAdapter,
@@ -61,11 +63,12 @@ export interface GodotEnvironmentStatus extends EngineEnvironmentStatus {
   selfContained: boolean;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "lantern-hopper", "puzzle-room-3d"]);
+const ALLOWED_SKELETONS = new Set(["blank", "lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
   "lantern-hopper": "lantern-main",
   "puzzle-room-3d": "puzzle-room-main",
+  "forward-plus-3d": "forward-plus-main",
 };
 const REQUIRED_FILES = [
   "project.godot",
@@ -73,6 +76,17 @@ const REQUIRED_FILES = [
   "design-constraints.json",
   "src/assets.manifest.json",
 ] as const;
+
+async function forwardPlusVersionError(workspace: string, env: GodotEnvironmentStatus): Promise<string | undefined> {
+  const project = await readFile(path.join(workspace, "project.godot"), "utf8");
+  const features = /^config\/features\s*=\s*PackedStringArray\(([^\n]*)\)/m.exec(project)?.[1] ?? "";
+  // Legacy Forward+ projects are allowed on older Godot versions. The starter
+  // advertises its higher engine requirement in the project feature list.
+  const minimum = minimumGodotVersionForTemplate("forward-plus-3d");
+  if (!features.includes(`"${minimum}"`) || !features.includes('"Forward Plus"')) return undefined;
+  if (env.build && meetsGodotMinimumVersion(env.build.number, minimum)) return undefined;
+  return `forward-plus-3d requires Godot ${minimum}+ (detected ${env.version ?? "no compatible Godot executable"})`;
+}
 
 export async function probeGodotEnvironment(
   explicitPath?: string | null,
@@ -272,7 +286,10 @@ export class Godot4EngineAdapter implements EngineAdapter {
       limits.signal,
       this.templatesFolder ? { templatesFolder: this.templatesFolder } : undefined,
     );
-    if (env.found && env.executablePath && env.problem === null) {
+    const versionError = await forwardPlusVersionError(workspaceDir, env);
+    if (versionError) {
+      issues.push({ severity: "error", code: "GODOT_FORWARD_PLUS_VERSION", message: versionError, file: "project.godot" });
+    } else if (env.found && env.executablePath && env.problem === null) {
       const canonicalWs = await realpath(workspaceDir);
       const res = await runGodotHeadless(env.executablePath, canonicalWs, {
         frames: 60,
@@ -304,6 +321,8 @@ export class Godot4EngineAdapter implements EngineAdapter {
       limits.signal,
       this.templatesFolder ? { templatesFolder: this.templatesFolder } : undefined,
     );
+    const versionError = await forwardPlusVersionError(stagingDir, env);
+    if (versionError) throw new Error(versionError);
     if (!env.found || !env.executablePath) {
       throw new Error(
         "未检测到本机 Godot 4：请安装 Godot 4.3+ 标准版或在「设置 → Godot」中指定可执行文件路径。",
@@ -375,7 +394,8 @@ export class Godot4EngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       ...(project.skeletonId === "puzzle-room-3d" ? { gameplayMode: "sandbox-pointer" as const } : {}),
-      ...(project.skeletonId === "blank" && project.archetypeId ? { gameplayMode: "generic-interactive" as const } : {}),
+      ...(project.skeletonId === "forward-plus-3d" || (project.skeletonId === "blank" && project.archetypeId) ? { gameplayMode: "generic-interactive" as const } : {}),
+      ...(project.skeletonId === "forward-plus-3d" ? { requireAudioResponse: false } : {}),
       defaultSeed: 42,
       defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "lantern-main",
     };

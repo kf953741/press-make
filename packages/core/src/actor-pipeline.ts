@@ -13,6 +13,7 @@ import {
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
 import { DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, type GlbInspectionReport } from "./glb.js";
+import { inspectGlbSmoothNormals } from "./kitbash-pipeline.js";
 import {
   ensureParentDirsNoSymlink,
   assertNoSymlinkPathSync,
@@ -39,12 +40,15 @@ export function resolveActorScriptPath(configuredScriptPath?: string): string {
 
 export type ActorRole = "humanoid_actor" | "vehicle_prop" | "environment_prop";
 export type ActorStylePreset = "pbr" | "cel-stylized";
+export type ActorStyleMode = "stylized-cel" | "unbound-neon" | "pbr";
 
 export interface ActorContractFile {
   schemaVersion: 1;
   actorId: string;
   role: ActorRole;
   stylePreset: ActorStylePreset;
+  styleMode?: ActorStyleMode;
+  hasSmoothNormals?: boolean;
   sourceGlbPath: string;
   sourceGlbSha256: string;
   heightMeters: number;
@@ -106,7 +110,10 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
   }
   if (!c.boneMap || typeof c.boneMap !== "object" || Array.isArray(c.boneMap)) throw new Error("Invalid actor bone map");
   if (typeof c.sourceGlbPath !== "string" || !assertSafeRelativePosixPath(c.sourceGlbPath).toLowerCase().endsWith(".glb") ||
-      !["pbr", "cel-stylized"].includes(String(c.stylePreset)) || typeof c.pipelineVersion !== "string" ||
+      !["pbr", "cel-stylized"].includes(String(c.stylePreset)) ||
+      (c.styleMode !== undefined && !["stylized-cel", "unbound-neon", "pbr"].includes(String(c.styleMode))) ||
+      (c.hasSmoothNormals !== undefined && typeof c.hasSmoothNormals !== "boolean") ||
+      typeof c.pipelineVersion !== "string" ||
       !Array.isArray(c.warnings) || !c.warnings.every(w => typeof w === "string") ||
       !["skinCount", "jointCount"].every(k => Number.isSafeInteger(c[k]) && Number(c[k]) >= 0) ||
       !finite(c.humanoidRigCoverage) || c.humanoidRigCoverage < 0 || c.humanoidRigCoverage > 1 ||
@@ -147,6 +154,8 @@ export function buildActorContractFromInspection(params: {
   actorId: string;
   role: ActorRole;
   stylePreset: ActorStylePreset;
+  styleMode?: ActorStyleMode;
+  hasSmoothNormals?: boolean;
   sourceGlbPath: string;
   sourceGlbSha256: string;
   targetHeightMeters?: number;
@@ -207,6 +216,8 @@ export function buildActorContractFromInspection(params: {
     actorId: params.actorId,
     role,
     stylePreset: params.stylePreset,
+    ...(params.styleMode ? { styleMode: params.styleMode } : {}),
+    ...(params.hasSmoothNormals !== undefined ? { hasSmoothNormals: params.hasSmoothNormals } : {}),
     sourceGlbPath: params.sourceGlbPath,
     sourceGlbSha256: params.sourceGlbSha256,
     heightMeters: Number(targetHeight.toFixed(4)),
@@ -246,6 +257,8 @@ export interface ProcessActorGlbOptions {
   actorId?: string;
   role?: ActorRole;
   stylePreset?: ActorStylePreset;
+  styleMode?: ActorStyleMode;
+  bakeSmoothNormals?: boolean;
   targetHeightMeters?: number;
   autoRig?: boolean;
   configuredBlenderPath?: string;
@@ -343,7 +356,11 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const root = await realpath(options.workspaceDir);
   for (const rel of paths.slice(1)) validateDestination(await resolveWorkspacePath(root, rel, { allowMissingLeaf: true }));
   const role = options.role ?? "humanoid_actor";
-  const stylePreset = options.stylePreset ?? "pbr";
+  const styleMode = options.styleMode ?? (options.stylePreset === "cel-stylized" ? "stylized-cel" : "pbr");
+  if (!["stylized-cel", "unbound-neon", "pbr"].includes(styleMode)) {
+    throw new Error(`Invalid actor styleMode: ${String(styleMode)}`);
+  }
+  const stylePreset: ActorStylePreset = styleMode === "stylized-cel" ? "cel-stylized" : "pbr";
   const targetHeight = options.targetHeightMeters ?? (role === "humanoid_actor" ? 1.75 : 1.0);
   if (!Number.isFinite(targetHeight) || targetHeight <= 0) throw new Error("Invalid actor target height");
   const actorId = options.actorId?.trim() || path.basename(outputPath, path.extname(outputPath));
@@ -351,12 +368,19 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
   let bytes = input;
   let inspection = inspectActor(input, signal);
+  let hasSmoothNormals = inspectGlbSmoothNormals(input);
   let mode: ProcessActorGlbResult["mode"] = "contract-sidecar";
   let blenderVersion: string | null = null;
   const warnings: string[] = [];
+  const wantsSmoothNormals = Boolean(options.bakeSmoothNormals || styleMode === "stylized-cel");
+  const needsStylePass = Boolean(
+    (wantsSmoothNormals && !hasSmoothNormals) ||
+    styleMode !== "pbr",
+  );
   const needsBlender = options.autoRig || !inspection.pivotGrounded ||
     Math.abs((inspection.heightMeters ?? 0) - targetHeight) > 0.002 ||
-    (role === "humanoid_actor" && !inspection.hasSkinningAttributes);
+    (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
+    needsStylePass;
   if (needsBlender) {
     const blender = options.spawnSpec
       ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
@@ -371,13 +395,16 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         const source = path.join(temp, "source.glb"), output = path.join(temp, "actor.glb");
         await writeFile(source, input, { flag: "wx", mode: 0o600, signal });
         const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
-        const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset], {
+        const extraFlags = ["--style-mode", styleMode];
+        if (options.bakeSmoothNormals) extraFlags.push("--bake-smooth-normals");
+        const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
           cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
         });
         signal?.throwIfAborted();
         if (run.code !== 0 || run.timedOut) throw new Error("Blender actor normalization failed: " + (run.stderr || run.stdout).slice(-1200));
         bytes = await readRegularFileBounded(output, DEFAULT_MAX_GLB_FILE_BYTES, signal);
         inspection = inspectActor(bytes, signal);
+        hasSmoothNormals = inspectGlbSmoothNormals(bytes);
         const tolerance = Math.max(0.002, targetHeight * 0.005);
         if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1]-targetHeight) > tolerance) {
           throw new Error("Exported actor world bounds do not match the requested ground and height");
@@ -389,8 +416,17 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   }
 
   const outputSha256 = sha256Hex(bytes);
-  const contract = buildActorContractFromInspection({ actorId, role, stylePreset, sourceGlbPath: outputPath,
-    sourceGlbSha256: outputSha256, targetHeightMeters: targetHeight, inspection });
+  const contract = buildActorContractFromInspection({
+    actorId,
+    role,
+    stylePreset,
+    styleMode,
+    hasSmoothNormals,
+    sourceGlbPath: outputPath,
+    sourceGlbSha256: outputSha256,
+    targetHeightMeters: targetHeight,
+    inspection,
+  });
   contract.warnings.push(...warnings);
   validateActorContractFile(contract);
   await withWorkspaceFileLocks(root, paths, async () => {

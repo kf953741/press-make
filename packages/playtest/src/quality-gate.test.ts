@@ -1,10 +1,16 @@
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { VISUAL_CRAFT_POLICY } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { deflateSync } from "node:zlib";
 import { createContext, runInContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import type { GameSnapshot, PlaytestProfile, RuntimeEnvironmentInfo } from "@pressmake/protocol";
 import { chromiumRenderingArgs } from "./browser.js";
+import { ACTION_CONTROL_END_TICK, actionRecordingEndTick, finalizeGatedEvidence } from "./core-assertions.js";
 import {
-  analyzePngVisualMetrics, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality,
+  analyzePngVisualMetrics, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality, persistViewportQualityFrames,
   type ViewportQuality,
 } from "./quality-gate.js";
 
@@ -241,6 +247,13 @@ it("requires distinct same-viewport gameplay ticks and grounded telemetry even w
   expect(missing.tier).toBe("unverified");
 });
 
+it("keeps the idle and real-input recordings comparable even when input arrives after the old window", () => {
+  expect(actionRecordingEndTick(6, 10)).toBe(28);
+  const delayedEnd = actionRecordingEndTick(46, 56);
+  expect(delayedEnd).toBe(74);
+  expect(ACTION_CONTROL_END_TICK).toBeGreaterThanOrEqual(delayedEnd);
+});
+
 it("decodes RGB and RGBA identically and rejects mismatched motion captures", () => {
   const solid = () => [85, 190, 22] as [number, number, number];
   const rgb = encodeSyntheticPng(50, 31, solid, 3), rgba = encodeSyntheticPng(50, 31, solid);
@@ -398,4 +411,308 @@ it("leaves the GPU enabled for a hardware profile even with the fallback flag se
     expect(chromiumRenderingArgs(false)).toContain("--disable-webgl2");
     expect(chromiumRenderingArgs(false, true)).toEqual([]);
   } finally { vi.unstubAllEnvs(); }
+});
+
+describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finalizeGatedEvidence", () => {
+  const richFrames = { ...pair, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) };
+
+  it("REGRESSION: rejects a colorful plain-box city fixture with postProcessActive=false or foregroundBoxCityRatio=0.8 even when motion & color bins pass", () => {
+    // First prove the colorful frames themselves pass visual_non_graybox_variance & legacy gate without lookPreset
+    const legacyPass = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "street-racer-3d",
+      frames: richFrames,
+      runtime: BASE_RUNTIME,
+    });
+    expect(legacyPass.tier).toBe("deliverable");
+    expect(legacyPass.checks.find((c) => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+    expect(legacyPass.checks.find((c) => c.id === "visual_craft_pipeline")?.required).toBe(false);
+
+    // Now enforce unbound-neon lookPreset: postProcessActive=false -> graybox_rejected!
+    const noPostProcess = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "street-racer-3d",
+      lookPreset: "unbound-neon",
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        postProcessActive: false,
+        iblLoaded: true,
+        lookPreset: "unbound-neon",
+        heroAssetKind: "glb",
+        foregroundBoxCityRatio: 0.1,
+      },
+    });
+    expect(noPostProcess.checks.find((c) => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+    expect(noPostProcess.tier).toBe("graybox_rejected");
+    expect(noPostProcess.rejectionReasons.some((r) => r.startsWith("visual_craft_pipeline:"))).toBe(true);
+
+    // Colorful plain-box city (foregroundBoxCityRatio=0.8) -> graybox_rejected even when postProcessActive & iblLoaded are true!
+    const boxCity = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "street-racer-3d",
+      lookPreset: "unbound-neon",
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        postProcessActive: true,
+        iblLoaded: true,
+        lookPreset: "unbound-neon",
+        heroAssetKind: "glb",
+        foregroundBoxCityRatio: 0.8,
+      },
+    });
+    expect(boxCity.checks.find((c) => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+    expect(boxCity.tier).toBe("graybox_rejected");
+    expect(boxCity.rejectionReasons.join(" ")).toContain("foregroundBoxCityRatio=0.8");
+
+    // Primitive-box hero or missing IBL -> graybox_rejected!
+    const primitiveHero = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        postProcessActive: true,
+        iblLoaded: true,
+        heroAssetKind: "primitive-box",
+      },
+    });
+    expect(primitiveHero.tier).toBe("graybox_rejected");
+
+    const noIbl = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        postProcessActive: true,
+        iblLoaded: false,
+      },
+    });
+    expect(noIbl.tier).toBe("graybox_rejected");
+
+    // Missing visual craft telemetry on stylized-cel -> unverified (never deliverable)
+    const missingTelemetry = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      frames: richFrames,
+      runtime: BASE_RUNTIME,
+    });
+    expect(missingTelemetry.tier).toBe("unverified");
+
+    // Full compliant stylized-cel / unbound-neon pipeline -> deliverable!
+    const compliant = assessViewportQuality(
+      DIGEST,
+      "2.0.0",
+      { ...BLANK_PROFILE, viewports: BLANK_PROFILE.viewports.slice(0, 1), lookPreset: "stylized-cel" },
+      environments.slice(0, 1),
+      [
+        {
+          viewport: "desktop",
+          frames: richFrames,
+          runtime: {
+            ...BASE_RUNTIME,
+            postProcessActive: true,
+            iblLoaded: true,
+            lookPreset: "stylized-cel",
+            renderCapabilityTier: "high-desktop",
+            heroAssetKind: "glb",
+            foregroundBoxCityRatio: 0.12,
+          },
+        },
+      ],
+      true,
+    );
+    expect(compliant.tier).toBe("deliverable");
+    expect(compliant.score0to10).toBe(10);
+  });
+
+  it("collects visual craft telemetry fields from window.__PRESSMAKE__.getSnapshot().metrics", async () => {
+    let tick = 4;
+    const raf = new Map<number, () => void>();
+    let rafId = 0;
+    const context = createContext({
+      __PRESSMAKE__: {
+        step(ticks: number) {
+          tick += ticks;
+        },
+        getSnapshot(): GameSnapshot {
+          return {
+            schemaVersion: 1,
+            phase: "playing",
+            tick,
+            seed: 42,
+            sceneId: "main",
+            recentEvents: [],
+            objects: [],
+            metrics: {
+              audioContextState: "running",
+              audioMuted: false,
+              audioUnlocked: true,
+              audioOutputPeak: 0.15,
+              audioPeakDelta: 0.12,
+              audioCueCount: tick,
+              postProcessActive: true,
+              iblLoaded: true,
+              lookPreset: "stylized-cel",
+              renderCapabilityTier: "balanced-laptop",
+              foregroundBoxCityRatio: tick > 4 ? 0.18 : 0.12,
+              heroAssetKind: "kitbash",
+            },
+          };
+        },
+      },
+      requestAnimationFrame(cb: () => void) {
+        raf.set(++rafId, cb);
+        return rafId;
+      },
+      cancelAnimationFrame(id: number) {
+        raf.delete(id);
+      },
+      setTimeout(finish: () => void) {
+        for (const cb of [...raf.values()]) cb();
+        raf.clear();
+        finish();
+      },
+    });
+    context.window = context;
+
+    const run = await collectViewportQuality({
+      viewport: "desktop",
+      profile: { ...BLANK_PROFILE, lookPreset: "stylized-cel" },
+      seed: 42,
+      evaluate: async (script) => runInContext(script, context) as unknown,
+      capture: async (label) => makeRichScenePng(label === "playing" ? 0 : 10),
+    });
+    expect(run.runtime).toMatchObject({
+      postProcessActive: true,
+      iblLoaded: true,
+      lookPreset: "stylized-cel",
+      foregroundBoxCityRatio: 0.18,
+      renderCapabilityTier: "balanced-laptop",
+      heroAssetKind: "kitbash",
+    });
+  });
+
+  it("produces a deterministic, artifact-bound host visual assessment and gates both viewports before promotion", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-visual-assessment-"));
+    try {
+      const profile: PlaytestProfile = { ...BLANK_PROFILE, lookPreset: "stylized-cel", mandatoryAssertions: ["boot"] };
+      const screenshots = ["frames/desktop.png", "frames/mobile.png"];
+      const baseParams = {
+        evidenceId: "ev-craft-1",
+        artifactDigestHex: DIGEST,
+        suiteVersion: "2.0.0",
+        profile,
+        seed: 42,
+        startSceneId: "main",
+        environments,
+        assertions: profile.viewports.map((vp, i) => ({
+          id: "boot", viewportId: vp.id, name: "Boot", mandatory: true, passed: true, screenshotPath: screenshots[i]!,
+        })),
+        contactSheetPaths: screenshots,
+        tracePath: "trace.json",
+        consoleErrors: [],
+        waivedConsoleErrors: [],
+        pageErrors: [],
+        allViewportsDetectedHook: true,
+        durationMs: 900,
+      };
+      const qualityRuns: ViewportQuality[] = profile.viewports.map(({ id }) => ({
+        viewport: id,
+        frames: { ...richFrames, playingViewport: id, actionViewport: id },
+        runtime: {
+          ...BASE_RUNTIME,
+          lookPreset: "stylized-cel",
+          postProcessActive: true,
+          iblLoaded: true,
+          heroAssetKind: "glb",
+          foregroundBoxCityRatio: 0.1,
+          renderCapabilityTier: id === "desktop" ? "balanced-laptop" : "mobile-portrait",
+        },
+      }));
+      const framesDir = path.join(root, "frames");
+      await mkdir(framesDir);
+      for (const run of qualityRuns) await persistViewportQualityFrames(run, framesDir, root);
+      const shipped = finalizeGatedEvidence({ ...baseParams, qualityRuns });
+      expect(shipped.promotable).toBe(true);
+      expect(shipped.verificationLevel).toBe("gameplay_verified");
+      expect(shipped.qualityAssessment?.tier).toBe("deliverable");
+      expect(shipped.visualAssessment).toMatchObject({
+        artifactDigestHex: DIGEST,
+        rubricVersion: VISUAL_CRAFT_POLICY.rubricVersion,
+        verdict: "ship",
+        blockingIssues: [],
+      });
+      const visual = shipped.visualAssessment!;
+      expect(visual.score0to100).toBeGreaterThanOrEqual(VISUAL_CRAFT_POLICY.minimumScore);
+      const repeated = finalizeGatedEvidence({ ...baseParams, qualityRuns }).visualAssessment;
+      expect(repeated).toEqual({ ...visual, createdAt: repeated!.createdAt });
+      expect(visual.viewportEvidence?.map(vp => vp.viewportId)).toEqual(["desktop", "mobile"]);
+      for (const vp of visual.viewportEvidence!) {
+        for (const frame of [vp.playing!, vp.action!]) {
+          expect(sha256Hex(await readFile(path.join(root, frame.path)))).toBe(frame.sha256Hex);
+        }
+      }
+
+      const mobile = qualityRuns[1]!;
+      const { foregroundBoxCityRatio: _ratio, ...withoutForeground } = mobile.runtime;
+      for (const runtime of [
+        { ...mobile.runtime, lookPreset: "unbound-neon" }, { ...mobile.runtime, heroAssetKind: "" },
+        withoutForeground, { ...mobile.runtime, renderCapabilityTier: "low-capability" },
+        { ...mobile.runtime, postProcessActive: false }, { ...mobile.runtime, iblLoaded: false },
+      ]) {
+        const blocked = finalizeGatedEvidence({
+          ...baseParams, qualityRuns: [qualityRuns[0]!, { ...mobile, runtime }],
+        });
+        expect(blocked.promotable, JSON.stringify(runtime)).toBe(false);
+        expect(blocked.verificationLevel).toBe("failed");
+        expect(blocked.qualityAssessment?.tier).not.toBe("deliverable");
+        expect(blocked.visualAssessment?.blockingIssues.join(" ")).toContain("mobile");
+      }
+
+      const graybox = finalizeGatedEvidence({
+        ...baseParams, qualityRuns: [qualityRuns[0]!, {
+          ...mobile, runtime: { ...mobile.runtime, foregroundBoxCityRatio: 0.85 },
+        }],
+      });
+      expect(graybox.qualityAssessment?.tier).toBe("graybox_rejected");
+      expect(graybox.promotable).toBe(false);
+
+      const missingViewport = finalizeGatedEvidence({ ...baseParams, qualityRuns: qualityRuns.slice(0, 1) });
+      expect(missingViewport.promotable).toBe(false);
+      const wrongCapture = { ...mobile, capturedFrames: { ...mobile.capturedFrames!, playing: {
+        ...mobile.capturedFrames!.playing!, sha256Hex: "b".repeat(64),
+      } } };
+      expect(finalizeGatedEvidence({ ...baseParams, qualityRuns: [qualityRuns[0]!, wrongCapture] }).promotable).toBe(false);
+      const forgedFrame = finalizeGatedEvidence({ ...baseParams, qualityRuns, visualAssessment: {
+        ...visual, viewportEvidence: [
+          visual.viewportEvidence![0]!, { ...visual.viewportEvidence![1]!, ...wrongCapture.capturedFrames },
+        ],
+      } });
+      expect(forgedFrame.promotable).toBe(false);
+      expect(forgedFrame.visualAssessment?.blockingIssues).toContain("Visual assessment does not match host-captured screenshots and telemetry");
+      const staleDigest = finalizeGatedEvidence({ ...baseParams, qualityRuns, visualAssessment: {
+        ...visual, artifactDigestHex: "b".repeat(64),
+      } });
+      expect(staleDigest.promotable).toBe(false);
+      expect(staleDigest.verificationLevel).toBe("failed");
+
+      const legacy = finalizeGatedEvidence({ ...baseParams, profile: BLANK_PROFILE });
+      expect(legacy.promotable).toBe(true);
+      expect(legacy.visualAssessment).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

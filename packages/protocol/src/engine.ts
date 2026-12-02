@@ -1,5 +1,6 @@
 import type { ExperienceProbe } from "./creative.js";
 import type { BuiltArtifact, RunLimits, ServingProfile, ValidationReport } from "./artifact.js";
+import type { LookPresetId } from "./look-spec.js";
 
 export type EngineId = "phaser-2d" | "three-3d" | "godot-4" | (string & {});
 
@@ -16,6 +17,8 @@ export interface PlaytestProfile {
   skeletonId?: string;
   /** Gameplay identity when a prompt-routed runtime uses a shared scaffold. */
   archetypeId?: string;
+  /** Optional versioned 3D art-direction preset bound to this project/profile. */
+  lookPreset?: LookPresetId;
   requireHardware3D?: boolean;
   requiresAnimatedRig?: boolean;
   requiresSurfaceTrails?: boolean;
@@ -46,6 +49,7 @@ export interface ProjectMeta {
   engineId: EngineId;
   skeletonId: string;
   archetypeId?: string;
+  lookPreset?: LookPresetId;
   servingProfile: ServingProfile;
   createdAt: string;
 }

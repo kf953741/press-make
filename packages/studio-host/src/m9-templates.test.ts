@@ -1,10 +1,11 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { Godot4EngineAdapter, probeGodotEnvironment } from "@pressmake/engine-godot-4";
 import { LocalCasStore } from "@pressmake/core";
 import { PlaywrightPlaytestRunner, resolveChromiumBinary, startSealedArtifactServer } from "@pressmake/playtest";
-import { AssetsManifestSchema, type GameSnapshot } from "@pressmake/protocol";
+import { AssetsManifestSchema, DesignConstraintsSchema, type GameSnapshot } from "@pressmake/protocol";
 import { chromium, type Page } from "playwright-core";
 import {
   STUDIO_ENGINE_CATALOG,
@@ -209,6 +210,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "sand-kite-rescue",
       "lantern-hopper",
       "puzzle-room-3d",
+      "forward-plus-3d",
     ]);
 
     expect(inferEngineIdForSkeleton("neon-survivor")).toBe("phaser-2d");
@@ -222,6 +224,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     expect(inferEngineIdForSkeleton("skyward-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
     expect(inferEngineIdForSkeleton("puzzle-room-3d")).toBe("godot-4");
+    expect(inferEngineIdForSkeleton("forward-plus-3d")).toBe("godot-4");
 
     const gateRush = findStudioTemplate("gate-rush");
     expect(gateRush?.aspect).toBe("9:16");
@@ -244,7 +247,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
     expect(phaserCatalog?.templates.length).toBe(5);
     expect(threeCatalog?.templates.length).toBe(5);
-    expect(godotCatalog?.templates.length).toBe(2);
+    expect(godotCatalog?.templates.map(template => template.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);
       expect(tpl.palette.length).toBe(3);
@@ -435,3 +438,99 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     120_000,
   );
 });
+
+
+it("replays Forward+ nitro and verifies a clean restart in both real Web viewports", async ctx => {
+  const env = await probeGodotEnvironment();
+  if (!env.available || !env.executablePath || !env.templatesFolder || !env.build || env.build.major !== 4 || env.build.minor < 7) return ctx.skip();
+  const root = await makeTempDir("pm-forward-plus-web-");
+  const projectDir = path.join(root, "project");
+  const engine = new Godot4EngineAdapter({ godotPath: env.executablePath, templatesFolder: env.templatesFolder });
+  await engine.scaffold(projectDir, "forward-plus-3d", "Forward+ Web Replay");
+  const design = DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(projectDir, "design-constraints.json"), "utf8")));
+  const baseProfile = engine.playtestProfile({
+    projectId: "forward-plus", name: "Forward+ Web Replay", engineId: "godot-4", skeletonId: "forward-plus-3d",
+    servingProfile: "standard-static", createdAt: new Date().toISOString(),
+  });
+  const profile = { ...baseProfile, experienceProbe: design.experienceProbe! };
+  expect(profile.gameplayMode).toBe("generic-interactive");
+  expect(profile.experienceProbe.metric).toEqual({ name: "nitroTriggered", equals: true });
+  const artifact = await engine.build(projectDir, path.join(root, "web"), { timeoutMs: 45_000 });
+  const result = await new PlaywrightPlaytestRunner().run({
+    artifact, profile, seed: 42, startSceneId: profile.defaultSceneId, evidenceOutputDir: path.join(root, "evidence"),
+  });
+  expect(result.promotable, JSON.stringify({ assertions: result.assertions.filter(assertion => !assertion.passed),
+    console: result.consoleErrors, page: result.pageErrors, quality: result.qualityAssessment?.rejectionReasons })).toBe(true);
+  expect(result.assertions.filter(assertion => assertion.id === "representative_action_replayed"))
+    .toEqual(["desktop", "mobile"].map(viewportId => expect.objectContaining({ viewportId, passed: true })));
+  expect(result.assertions.filter(assertion => assertion.id === "restart_resets_state_cleanly"))
+    .toEqual(["desktop", "mobile"].map(viewportId => expect.objectContaining({ viewportId, passed: true })));
+}, 120_000);
+
+
+it("renders cel point and spot lights with real WebGL attenuation", async () => {
+  const root = await makeTempDir("pm-cel-lighting-");
+  const projectDir = path.join(root, "project");
+  const engine = createStudioEngineAdapter("three-3d");
+  await engine.scaffold(projectDir, "blank", "Cel light fixture");
+  await writeFile(path.join(projectDir, "src", "main.ts"), `
+    import * as THREE from "three";
+    import { createStylizedCelMaterial } from "@pressmake/three-runtime/cel-material";
+    const renderer = new THREE.WebGLRenderer({ preserveDrawingBuffer: true });
+    renderer.setSize(64, 64);
+    document.body.appendChild(renderer.domElement);
+    const scene = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 8);
+    camera.position.z = 4;
+    const material = createStylizedCelMaterial({ color: 0xffffff, scene });
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material));
+    const gl = renderer.getContext();
+    const pixel = new Uint8Array(4);
+    function red() {
+      renderer.render(scene, camera);
+      gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      return pixel[0];
+    }
+    function sample(light) {
+      scene.add(light);
+      light.position.z = 1;
+      const near = red();
+      light.position.z = 2.4;
+      const far = red();
+      light.distance = 0.25;
+      const outOfRange = red();
+      light.distance = 8;
+      light.intensity = 0;
+      const extinguished = red();
+      scene.remove(light);
+      return { near, far, outOfRange, extinguished };
+    }
+    window.__celLightResult = [
+      sample(new THREE.PointLight(0xffffff, 1.2, 8, 2)),
+      sample(new THREE.SpotLight(0xffffff, 1.2, 8, Math.PI / 4, 0.2, 2)),
+    ];
+  `);
+  const artifact = await engine.build(projectDir, path.join(root, "web"), { timeoutMs: 30_000 });
+  const server = await startSealedArtifactServer(artifact);
+  try {
+    const { executablePath } = await resolveChromiumBinary();
+    const browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), chromiumSandbox: true });
+    try {
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+      await page.goto(server.baseUrl);
+      const readout = await page.evaluate("window.__celLightResult") as
+        Array<{ near: number; far: number; outOfRange: number; extinguished: number }> | undefined;
+      expect(errors).toEqual([]);
+      expect(readout).toHaveLength(2);
+      for (const light of readout!) {
+        expect(light.near).toBeGreaterThan(light.far + 10);
+        expect(light.far).toBeGreaterThan(0);
+        expect(light.outOfRange).toBe(0);
+        expect(light.extinguished).toBe(0);
+      }
+    } finally { await browser.close(); }
+  } finally { await server.close(); }
+}, 45_000);

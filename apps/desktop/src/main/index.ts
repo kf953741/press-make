@@ -2268,6 +2268,12 @@ async function runPackagedSmokeVerification(params: {
 
 async function bootstrapDesktopApp(): Promise<void> {
   const paths = resolveDesktopRuntimePaths({ moduleUrl: import.meta.url });
+  if (paths.artKitDir && !process.env.PRESSMAKE_ART_KIT_DIR) {
+    process.env.PRESSMAKE_ART_KIT_DIR = paths.artKitDir;
+  }
+  if (paths.kitbashScriptPath && !process.env.PRESSMAKE_KITBASH_SCRIPT) {
+    process.env.PRESSMAKE_KITBASH_SCRIPT = paths.kitbashScriptPath;
+  }
 
   const workbenchPartition =
     IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE

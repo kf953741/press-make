@@ -76,6 +76,11 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/scene-dressing`,
   `${THREE_RUNTIME_PACKAGE}/arcade-car-physics`,
   `${THREE_RUNTIME_PACKAGE}/street-track`,
+  `${THREE_RUNTIME_PACKAGE}/render-pipeline`,
+  `${THREE_RUNTIME_PACKAGE}/studio-ibl`,
+  `${THREE_RUNTIME_PACKAGE}/cel-material`,
+  `${THREE_RUNTIME_PACKAGE}/planar-wet-road`,
+  `${THREE_RUNTIME_PACKAGE}/stylized-vfx`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -553,6 +558,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       engineId: this.id,
       skeletonId: project.skeletonId,
       ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
+      ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },

@@ -980,6 +980,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     // 2. Touch viewport + default arcade config: hidden on menu (display:none), visible on playing
     const arcade = runBridge({ config: baseCfg, coarsePointer: true, maxTouchPoints: 5 });
     const arcadeTouch = arcade.byId.get("pm-touch-controls")!;
+    expect(arcade.byId.get("touch-boost")!.dataset.pmAction).toBe("touch-boost");
     expect(arcadeTouch.hidden).toBe(true);
     expect(arcadeTouch.style.display).toBe("none");
     arcade.bridge.publishSnapshot(JSON.stringify({ phase: "menu", tick: 1 }));

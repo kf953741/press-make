@@ -1,10 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { sha256Hex } from "@pressmake/protocol/node";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   checkForAppUpdates,
   compareSemver,
+  MAX_STAGED_ART_KIT_BYTES,
   runDesktopReleaseCheck,
 } from "./release-check.js";
 
@@ -179,9 +181,9 @@ describe("checkForAppUpdates", () => {
 });
 
 describe("runDesktopReleaseCheck", () => {
-  it("audits version parity, required build & staged artifacts, smoke flag hygiene, and signing readiness", async () => {
+  it("audits version parity, required build & staged artifacts, art-kit parity & 12 MB budget, smoke flag hygiene, and signing readiness", async () => {
     const root = await makeTempDir();
-    const desktopDir = path.join(root, "desktop");
+    const desktopDir = path.join(root, "apps", "desktop");
     const stageDir = path.join(root, "stage");
 
     await mkdir(path.join(desktopDir, "dist", "main"), { recursive: true });
@@ -194,6 +196,27 @@ describe("runDesktopReleaseCheck", () => {
       await mkdir(path.dirname(staged), { recursive: true });
       await writeFile(staged, "fixture");
     }
+    const payloadBytes = Buffer.from("Verified offline art-kit fixture");
+    const relativePath = "hdri/fixture.hdr";
+    const manifestFixture = JSON.stringify({
+      schemaVersion: 1, generator: "fixture", totalBytes: payloadBytes.length, maxBudgetBytes: 2 * payloadBytes.length,
+      entries: [{ id: "fixture", kind: "hdri", relativePath, bytes: payloadBytes.length, sha256: sha256Hex(payloadBytes), format: "hdr" }],
+    }, null, 2) + "\n";
+    const kitbashFixture = "# PressMake parametric kitbash builder\nprint('ok')\n";
+    await mkdir(path.join(root, "packages", "core", "assets", "art-kit"), { recursive: true });
+    await mkdir(path.join(root, "packages", "core", "scripts", "kitbash"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "art-kit"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "kitbash"), { recursive: true });
+    const sourceArtKit = path.join(root, "packages", "core", "assets", "art-kit");
+    const stagedArtKit = path.join(stageDir, "extra-runtime", "art-kit");
+    for (const dir of [sourceArtKit, stagedArtKit]) {
+      await mkdir(path.join(dir, "hdri"));
+      await writeFile(path.join(dir, "manifest.json"), manifestFixture);
+      await writeFile(path.join(dir, relativePath), payloadBytes);
+    }
+    await writeFile(path.join(root, "packages", "core", "scripts", "kitbash", "build_kitbash.py"), kitbashFixture);
+    await writeFile(path.join(stageDir, "extra-runtime", "kitbash", "build_kitbash.py"), kitbashFixture);
+
     await mkdir(sdkDir, { recursive: true });
     await writeFile(path.join(sdkDir, "index.js"), "// SDK");
     await writeFile(path.join(stageDir, "dist", "main.mjs"), "// staged main");
@@ -212,19 +235,49 @@ describe("runDesktopReleaseCheck", () => {
     const okReport = await runDesktopReleaseCheck({
       appVersion: "1.0.0",
       desktopDir,
+      repoRoot: root,
       stageDir,
       platform: "darwin",
       env: {},
     });
-    expect(okReport.ok).toBe(true);
+    expect(okReport.ok, JSON.stringify(okReport.errors)).toBe(true);
     expect(okReport.errors).toEqual([]);
     expect(okReport.warnings.length).toBeGreaterThan(0); // missing signing creds advisory
 
+    const stagedPayload = path.join(stagedArtKit, relativePath);
+    async function auditPayloadFailure(message: RegExp) {
+      const report = await runDesktopReleaseCheck({
+        appVersion: "1.0.0", desktopDir, repoRoot: root, stageDir, platform: "darwin", env: {},
+      });
+      expect(report.ok).toBe(false);
+      expect(report.checks.find(check => check.id === "staged_integrity:art-kit")).toMatchObject({
+        status: "fail", message: expect.stringMatching(message),
+      });
+      expect(report.checks.find(check => check.id === "staged_parity:art-kit/manifest.json")?.status).toBe("pass");
+    }
+    await rm(stagedPayload);
+    await auditPayloadFailure(/ENOENT/);
+    const wrong = Buffer.from(payloadBytes);
+    wrong[0] = 0;
+    await writeFile(stagedPayload, wrong);
+    await auditPayloadFailure(/integrity check failed.*sha256/);
+    if (process.platform !== "win32") {
+      await rm(stagedPayload);
+      await symlink(path.join(sourceArtKit, relativePath), stagedPayload);
+      await auditPayloadFailure(/symlink/i);
+      await rm(stagedPayload);
+    }
+    await writeFile(stagedPayload, payloadBytes);
+
+    // Tampered manifest / kitbash script and over-budget art-kit must fail release check
+    await writeFile(path.join(stageDir, "extra-runtime", "art-kit", "manifest.json"), "{\"tampered\":true}\n");
+    await writeFile(path.join(stageDir, "extra-runtime", "art-kit", "oversized.bin"), Buffer.alloc(MAX_STAGED_ART_KIT_BYTES + 1024));
     await rm(path.join(stageDir, "extra-runtime/scripts/process_actor_glb.py"));
     await rm(path.join(stageDir, "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js"));
     const badReport = await runDesktopReleaseCheck({
       appVersion: "2.0.0",
       desktopDir,
+      repoRoot: root,
       stageDir,
       platform: "darwin",
       env: { PRESSMAKE_SMOKE_TEST: "1" },
@@ -233,6 +286,8 @@ describe("runDesktopReleaseCheck", () => {
     expect(badReport.ok).toBe(false);
     expect(badReport.errors.join(" ")).toContain("process_actor_glb.py");
     expect(badReport.errors.join(" ")).toContain("three-runtime/dist/index.js");
+    expect(badReport.errors.join(" ")).toContain("differs from source");
+    expect(badReport.errors.join(" ")).toContain("exceeds 12.00 MB budget");
     expect(badReport.errors.some((e) => e.includes("does not match"))).toBe(true);
     expect(badReport.errors.some((e) => e.includes("Smoke test"))).toBe(true);
     expect(badReport.errors.some((e) => e.includes("Code signing"))).toBe(true);

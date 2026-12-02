@@ -15,5 +15,6 @@ export * from "./asset-library.js";
 export * from "./skills.js";
 
 export * from "./blender-tools.js";
+export * from "./kitbash-pipeline.js";
 export { assertBlendHasNoLinkedLibraries } from "./blend-preflight.js";
 export * from "./plugin-manifest.js";

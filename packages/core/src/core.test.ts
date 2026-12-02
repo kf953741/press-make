@@ -67,7 +67,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
 }
 
 /** Builds a genuinely valid, CRC-32 verified, zlib-compressed RGBA PNG for real decoder tests! */
-function makeRealValidPng(width: number, height: number): Buffer {
+function makeRealValidPng(width: number, height: number, red = 240): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -78,7 +78,7 @@ function makeRealValidPng(width: number, height: number): Buffer {
     const row = y * (width * 4 + 1);
     raw[row] = 0;
     for (let x = 0; x < width; x++) {
-      raw[row + 1 + x * 4] = 240;
+      raw[row + 1 + x * 4] = red;
       raw[row + 1 + x * 4 + 1] = 190;
       raw[row + 1 + x * 4 + 2] = 95;
       raw[row + 1 + x * 4 + 3] = 255;
@@ -297,6 +297,86 @@ function makeEvidence(
     createdAt: new Date().toISOString(),
   };
 }
+
+it("seals visual craft promotion against the ledger policy and stored screenshot SHA-256", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pm-ledger-craft-"));
+  const ledger = new LocalLedger(path.join(root, "ledger.sqlite"));
+  try {
+    const project: ProjectMeta = {
+      projectId: "visual-craft", name: "Visual Craft", engineId: "three-3d",
+      skeletonId: "blank", servingProfile: "standard-static", createdAt: new Date().toISOString(),
+    };
+    const digest = sha256Hex("visual artifact");
+    const evidence = makeEvidence(digest, true);
+    ledger.createProject(project);
+    const profile = { ...makeFakeEngine().playtestProfile(project), engineId: project.engineId, lookPreset: "stylized-cel" as const };
+    ledger.registerProjectPolicy(project.projectId, profile, evidence.testSuiteVersion);
+    const epoch = ledger.bumpWorkerEpoch(project.projectId);
+    const command = {
+      commandId: "craft-command", projectId: project.projectId, kind: "create" as const, prompt: "Verify visual evidence",
+      expectedRevision: 0 as const, expectedCasVersion: 0, workerEpoch: epoch,
+      expiresAt: "2099-01-01T00:00:00.000Z", createdAt: new Date().toISOString(),
+    };
+    const { attempt } = ledger.beginOrReplayAttempt(command, "craft-attempt");
+    const sourceRev = sha256Hex("visual source");
+    ledger.recordAttemptBuildCandidate({
+      projectId: project.projectId, attemptId: attempt.attemptId, expectedWorkerEpoch: epoch,
+      sourceRev, artifactDigestHex: digest, seed: evidence.seed, startSceneId: evidence.startSceneId,
+    });
+    const commit = (ev: PlaytestEvidence) => ledger.commitVerifiedRevision({
+      projectId: project.projectId, attemptId: attempt.attemptId, commandId: command.commandId,
+      expectedRevision: 0, expectedCasVersion: 0, expectedWorkerEpoch: epoch, sourceRev,
+      evidence: ev, artifactDigestHex: digest, artifactDigestLabel: sha256Base32("visual artifact"),
+      sessionSnapshot: {
+        formatVersion: 1, adapterKind: "mock", provider: "mock", modelId: "mock-v1",
+        headerJson: "{}", entriesJson: "[]", activeLeafId: null, savedAt: evidence.createdAt,
+      }, summary: "Craft check",
+    });
+    const check = (id: "visual_craft_pipeline" | "visual_non_graybox_variance", passed = true) => ({
+      id, required: true, passed, score: Number(passed), name: id, detail: "Runtime frames",
+    });
+    const qualityAssessment = {
+      schemaVersion: 1 as const, artifactDigestHex: digest, suiteVersion: evidence.testSuiteVersion,
+      archetypeId: "custom-3d-runtime", renderBackend: "webgl2",
+      score0to10: 10, tier: "deliverable" as const, createdAt: evidence.createdAt, rejectionReasons: [],
+      checks: [check("visual_craft_pipeline"), check("visual_non_graybox_variance")],
+    };
+    expect(() => commit(evidence)).toThrow(/passing craft/);
+    expect(() => commit({
+      ...evidence,
+      qualityAssessment: { ...qualityAssessment, tier: "graybox_rejected", score0to10: 5,
+        checks: [check("visual_craft_pipeline", false), check("visual_non_graybox_variance")] },
+    })).toThrow(/graybox/);
+
+    const framesDir = path.join(root, "cas", "evidence", attempt.attemptId, "frames");
+    await mkdir(framesDir, { recursive: true });
+    const first = makeRealValidPng(10, 10), second = makeRealValidPng(10, 10, 40);
+    await writeFile(path.join(framesDir, "playing.png"), first);
+    await writeFile(path.join(framesDir, "action.png"), "tampered screenshot");
+    const assessed: PlaytestEvidence = {
+      ...evidence, qualityAssessment,
+      visualAssessment: {
+        schemaVersion: 1, artifactDigestHex: digest, rubricVersion: "visual-craft-v1",
+        verdict: "ship", score0to100: 90, threshold0to100: 75, blockingIssues: [], createdAt: evidence.createdAt,
+        subscores: { heroSilhouette: 90, worldComposition: 90, lightingMaterials: 90,
+          artCohesion: 90, motionEffects: 90, gameplayReadability: 90 },
+        viewportEvidence: [{
+          viewportId: "desktop",
+          playing: { path: `evidence/${attempt.attemptId}/frames/playing.png`, sha256Hex: sha256Hex(first), tick: 10 },
+          action: { path: `evidence/${attempt.attemptId}/frames/action.png`, sha256Hex: sha256Hex(second), tick: 25 },
+          telemetry: { lookPreset: "stylized-cel", postProcessActive: true, iblLoaded: true,
+            heroAssetKind: "kitbash", foregroundBoxCityRatio: 0, renderCapabilityTier: "balanced-laptop" },
+        }],
+      },
+    };
+    expect(() => commit(assessed)).toThrow(/screenshot verification failed.*SHA-256/);
+    await writeFile(path.join(framesDir, "action.png"), second);
+    expect(commit(assessed).revision.revision).toBe(1);
+  } finally {
+    ledger.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it.runIf(process.platform === "win32")("queries fixed drives with the built native helper and rechecks a changed SUBST mapping", async () => {
   const exe = fileURLToPath(new URL("../dist/bin/pressmake-drive-type.exe", import.meta.url));

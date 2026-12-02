@@ -16,6 +16,8 @@ import {
 } from "@pressmake/protocol";
 import type { PlaytestExecutor } from "@pressmake/core";
 import {
+  ACTION_CONTROL_END_TICK,
+  actionRecordingEndTick,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
   IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
@@ -29,7 +31,7 @@ import {
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
   assessExperienceResult, replayControlDuration, replayExperience,
-  collectViewportQuality, type ViewportQuality,
+  collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
   inPageInstallRecorder,
   inPageQualityInputTarget,
   missingRequiredMetrics,
@@ -203,6 +205,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
+          ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
           activeHandles,
           signal: effectiveSignal,
         });
@@ -577,6 +580,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     seed: number;
     startSceneId: string;
     framesDir: string;
+    evidenceBaseDir?: string;
     activeHandles: Set<ElectronPlaytestPageHandle>;
     signal?: AbortSignal;
   }): Promise<{
@@ -799,7 +803,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if (params.profile.experienceProbe) {
           await sleep(replayControlDuration(params.profile.experienceProbe, vp), params.signal);
         }
-        const reached = await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
+        const controlEnd = gameplayMode === "action" && !params.profile.experienceProbe ? ACTION_CONTROL_END_TICK : 36;
+        const reached = await waitForRecordedTick(ctrlHandle, controlEnd, 3500, params.signal);
         const drained = await drainRecordedTrajectory(ctrlHandle, params.signal, gameplayMode);
         tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
         ctrlDrained = {
@@ -1001,7 +1006,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                 );
               }
             }
-            const reachedIn = await waitForRecordedTick(inputHandle, 28, 3000, params.signal);
+            const delivery = gameplayMode === "action"
+              ? await evalJson<InputDeliveryBoundary | null>(inputHandle, IN_PAGE_READ_INPUT_DELIVERY_FN, params.signal) : null;
+            const endTick = delivery ? actionRecordingEndTick(startTick, delivery.tick) : 28;
+            const reachedIn = await waitForRecordedTick(inputHandle, endTick, 3000, params.signal);
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             tracePt(params.startMs, inputTag, `mobile input trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
             inputDrained = {
@@ -1094,9 +1102,15 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
             await cdpKeyEvent(inputHandle, "rawKeyDown", "Space", params.signal);
             await cdpKeyEvent(inputHandle, "rawKeyDown", "ArrowRight", params.signal);
-            const reachedIn = await waitForRecordedTick(inputHandle, 28, 3500, params.signal);
-            await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight", params.signal);
-            await cdpKeyEvent(inputHandle, "keyUp", "Space", params.signal);
+            let reachedIn: number;
+            try {
+              const delivery = await evalJson<InputDeliveryBoundary | null>(inputHandle, IN_PAGE_READ_INPUT_DELIVERY_FN, params.signal);
+              const endTick = actionRecordingEndTick(snapInputStart?.tick ?? 0, delivery?.tick);
+              reachedIn = await waitForRecordedTick(inputHandle, endTick, 3500, params.signal);
+            } finally {
+              await cdpKeyEvent(inputHandle, "keyUp", "ArrowRight", params.signal).catch(() => {});
+              await cdpKeyEvent(inputHandle, "keyUp", "Space", params.signal).catch(() => {});
+            }
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             tracePt(params.startMs, inputTag, `desktop input trajectory reachedTick=${reachedIn} samples=${drained.points.length}`);
             inputDrained = {
@@ -1287,9 +1301,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             target, vp.hasTouch, observe);
         },
       });
-      for (const [label, png] of [["playing", quality.frames.playingPng], ["action", quality.frames.actionPng]] as const) {
-        if (png) await writeFile(path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png"), png, { signal: params.signal });
-      }
+      await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
       return {
         env, quality,
         assertions,

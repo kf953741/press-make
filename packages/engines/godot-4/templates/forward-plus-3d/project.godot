@@ -1,0 +1,47 @@
+; Engine configuration file.
+; Press Make Godot 4.7 Forward+ Native High-Craft 3D Starter (Dual Desktop Forward+ / Web GL Compatibility)
+
+config_version=5
+
+[application]
+
+config/name="Forward+ High-Craft 3D"
+run/main_scene="res://scenes/Main.tscn"
+config/features=PackedStringArray("4.7", "Forward Plus")
+config/icon="res://icon.svg"
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/size/resizable=true
+window/dpi/allow_hidpi=false
+window/stretch/mode="canvas_items"
+window/stretch/aspect="expand"
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.web="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+rendering_device/driver.macos="metal"
+anti_aliasing/quality/msaa_3d=2
+anti_aliasing/quality/use_taa=true
+anti_aliasing/quality/use_taa.web=false
+anti_aliasing/quality/use_taa.mobile=false
+anti_aliasing/quality/use_debanding=true
+textures/default_filters/anisotropic_filtering_level=4
+lights_and_shadows/directional_shadow/size=4096
+lights_and_shadows/directional_shadow/soft_shadow_filter_quality=4
+lights_and_shadows/positional_shadow/atlas_size=4096
+lights_and_shadows/positional_shadow/soft_shadow_filter_quality=4
+environment/screen_space_reflection/roughness_quality=2
+environment/ssao/quality=3
+environment/ssil/quality=3
+environment/volumetric_fog/volume_size=128
+environment/volumetric_fog/volume_depth=128
+environment/volumetric_fog/use_filter=1
+environment/glow/upscale_mode=1
+global_illumination/sdfgi/probe_ray_count=3
+global_illumination/sdfgi/frames_to_converge=3
+global_illumination/sdfgi/frames_to_update_lights=1

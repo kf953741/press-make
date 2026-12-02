@@ -4,6 +4,12 @@ import { fileURLToPath } from "node:url";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import type { StudioEnginesOptions } from "@pressmake/studio-host/main";
 
+export interface ResolveDesktopPathOptions {
+  moduleUrl?: string;
+  isPackaged?: boolean;
+  resourcesPath?: string;
+}
+
 export interface DesktopRuntimePaths {
   isPackaged: boolean;
   appRootDir: string;
@@ -12,6 +18,8 @@ export interface DesktopRuntimePaths {
   workerEntryPath: string;
   driveHelperPath?: string;
   studioSkillsDir?: string;
+  artKitDir: string;
+  kitbashScriptPath: string;
   mcpCliPath?: string;
   engineOptions: Phaser2DEngineOptions;
   enginesOptions: StudioEnginesOptions;
@@ -26,11 +34,7 @@ export interface DesktopRuntimePaths {
  * `resources/pressmake-runtime/` when packaged so `esbuild` and scaffold file copies work
  * identically on macOS arm64/x64 and Windows x64/arm64 with zero symlink or ASAR traps.
  */
-export function resolveDesktopRuntimePaths(opts?: {
-  moduleUrl?: string;
-  isPackaged?: boolean;
-  resourcesPath?: string;
-}): DesktopRuntimePaths {
+export function resolveDesktopRuntimePaths(opts?: ResolveDesktopPathOptions): DesktopRuntimePaths {
   const currentFile = fileURLToPath(opts?.moduleUrl ?? import.meta.url);
   const currentDir = path.dirname(currentFile);
   // In dist/main/*.js or dist/shared/*.js, `..` is `dist`, `../..` is app root.
@@ -72,6 +76,8 @@ export function resolveDesktopRuntimePaths(opts?: {
         driveHelperPath: path.join(runtimeRoot, "bin", "pressmake-drive-type.exe"),
       } : {}),
       studioSkillsDir: path.join(runtimeRoot, "studio-skills"),
+      artKitDir: path.join(runtimeRoot, "art-kit"),
+      kitbashScriptPath: path.join(runtimeRoot, "kitbash", "build_kitbash.py"),
       ...(hasPackagedMcp ? { mcpCliPath: packagedMcpPath } : {}),
       engineOptions: {
         templatesDir: path.join(runtimeRoot, "templates"),
@@ -124,6 +130,8 @@ export function resolveDesktopRuntimePaths(opts?: {
       driveHelperPath: path.join(repoRoot, "packages", "core", "dist", "bin", "pressmake-drive-type.exe"),
     } : {}),
     studioSkillsDir: path.join(repoRoot, "packages", "agent", "skills"),
+    artKitDir: path.join(repoRoot, "packages", "core", "assets", "art-kit"),
+    kitbashScriptPath: path.join(repoRoot, "packages", "core", "scripts", "kitbash", "build_kitbash.py"),
     ...(hasCliEntry ? { mcpCliPath: cliEntryPath } : {}),
     engineOptions: {
       templatesDir: path.join(phaserPkgRoot, "templates"),
@@ -147,4 +155,14 @@ export function resolveDesktopRuntimePaths(opts?: {
       },
     },
   };
+}
+
+/** Resolves the bundled offline Art Kit directory (dev monorepo or packaged `pressmake-runtime/art-kit/`). */
+export function resolveBundledArtKitDir(opts?: ResolveDesktopPathOptions): string {
+  return resolveDesktopRuntimePaths(opts).artKitDir;
+}
+
+/** Resolves the bundled Blender kitbash builder script (`build_kitbash.py`). */
+export function resolveBundledKitbashScript(opts?: ResolveDesktopPathOptions): string {
+  return resolveDesktopRuntimePaths(opts).kitbashScriptPath;
 }

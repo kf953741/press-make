@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { GameConfigSchema, isIgnoredSourceEntry } from "@pressmake/protocol";
-import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
+import { computeTrackedSourceDigest, decodeStandardPngRgba } from "@pressmake/protocol/node";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,33 @@ export interface GodotProcessResult {
   durationMs: number;
 }
 
+export interface GodotNativeGpuInfo {
+  rendererMethod: string | null;
+  driverName: string | null;
+  adapterName: string | null;
+  adapterVendor: string | null;
+  godotVersion: string | null;
+  preset: string | null;
+  displayServer: string | null;
+  forwardPlusActive: boolean;
+  rawLine: string | null;
+}
+
+export interface GodotNativeGpuCaptureOptions {
+  godotPath: string;
+  projectDir: string;
+  outputDir: string;
+  args?: string[];
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (line: string) => void;
+}
+
+export interface GodotNativeGpuCaptureResult extends GodotProcessResult {
+  pngPaths: string[];
+  gpuInfo: GodotNativeGpuInfo;
+}
+
 export interface GodotEditorHandle {
   pid: number | undefined;
   stop: () => Promise<void>;
@@ -54,21 +81,36 @@ const UNSAFE_GDSCRIPT_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }
  */
 export async function scanGodotScriptsForUnsafeApis(
   projectDir: string,
+  options?: { signal?: AbortSignal; strict?: boolean },
 ): Promise<Array<{ file: string; message: string }>> {
   const findings: Array<{ file: string; message: string }> = [];
   const ignored = new Set([".git", ".godot", ".pressmake", "node_modules", "build", "dist", "out"]);
   async function walk(dir: string, depth: number): Promise<void> {
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    options?.signal?.throwIfAborted();
+    const entries = await readdir(dir, { withFileTypes: true }).catch(err => {
+      if (options?.strict) throw err;
+      return [];
+    });
     for (const ent of entries) {
+      options?.signal?.throwIfAborted();
       if (depth === 0 && ignored.has(ent.name.toLowerCase())) continue;
       const full = path.join(dir, ent.name);
-      const st = await lstat(full).catch(() => null);
-      if (!st || st.isSymbolicLink()) continue;
+      const st = await lstat(full).catch(err => {
+        if (options?.strict) throw err;
+        return null;
+      });
+      if (!st || st.isSymbolicLink()) {
+        if (options?.strict) throw new Error(`Unexpected symlink in staged Godot project: ${full}`);
+        continue;
+      }
       if (st.isDirectory()) {
         await walk(full, depth + 1);
       } else if (st.isFile() && ent.name.toLowerCase().endsWith(".gd")) {
         const rel = path.relative(projectDir, full).split(path.sep).join("/");
-        const content = await readFile(full, "utf8").catch(() => "");
+        const content = await readFile(full, { encoding: "utf8", signal: options?.signal }).catch(err => {
+          if (options?.strict) throw err;
+          return "";
+        });
         const stripped = content
           .split(/\r?\n/)
           .map((line) => line.replace(/#.*$/, ""))
@@ -335,6 +377,8 @@ export async function runGodotProcess(
     executablePin?: GodotExecutablePin;
     /** Defaults to true when `sandbox` is provided: refuses unsandboxed execution if OS sandbox is unavailable! */
     requireOsSandbox?: boolean;
+    /** Override `windowsHide` for child spawn (defaults to true for headless/CLI invocations). */
+    windowsHide?: boolean;
   } = {},
 ): Promise<GodotProcessResult> {
   const startedAt = Date.now();
@@ -484,7 +528,7 @@ export async function runGodotProcess(
         env,
         detached: useDetachedGroup,
         stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
+        windowsHide: opts.windowsHide ?? true,
       });
       let output = "";
       const errors: string[] = [];
@@ -587,6 +631,7 @@ async function assertNoSymlinkSegments(projectDir: string, relPath: string): Pro
 
 export async function copyWorkspaceNoSymlinks(src: string, dest: string, signal?: AbortSignal): Promise<void> {
   async function walk(curSrc: string, curDest: string, depth: number): Promise<void> {
+    signal?.throwIfAborted();
     await mkdir(curDest, { recursive: true });
     const entries = await readdir(curSrc, { withFileTypes: true });
     for (const ent of entries) {
@@ -1001,6 +1046,7 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
 
     var btnBoost = document.createElement("button");
     btnBoost.id = "touch-boost";
+    btnBoost.dataset.pmAction = "touch-boost";
     btnBoost.type = "button";
     btnBoost.textContent = "▲";
     btnBoost.style.cssText = "width:58px;height:52px;border-radius:12px;border:none;background:#f0ac00;color:#14151a;font-weight:700;font-size:18px;pointer-events:auto;touch-action:none;";
@@ -1439,6 +1485,327 @@ export async function upgradeLegacyGodotBridgeIfNeeded(
     await rm(tmpPath, { force: true }).catch(() => {});
   }
   return true;
+}
+
+function createEmptyGodotGpuInfo(): GodotNativeGpuInfo {
+  return {
+    rendererMethod: null,
+    driverName: null,
+    adapterName: null,
+    adapterVendor: null,
+    godotVersion: null,
+    preset: null,
+    displayServer: null,
+    forwardPlusActive: false,
+    rawLine: null,
+  };
+}
+
+/**
+ * Parses GPU / renderer telemetry from Godot 4 native stdout:
+ * - Prefers structured `[PRESSMAKE_GPU] {...}` JSON emitted by `forward-plus-3d` scenes.
+ * - Falls back to standard Godot 4 startup banner lines (Metal / Vulkan / OpenGL / D3D12).
+ */
+export function parseGodotGpuInfoFromOutput(output: string): GodotNativeGpuInfo {
+  const info = createEmptyGodotGpuInfo();
+  const clean = stripVTControlCharacters(output);
+  const lines = clean.split(/\r?\n/);
+  let reportedForwardPlus = false;
+  let structuredLineCount = 0;
+  let conflictingBanner = false;
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+
+    const verMatch = /Godot Engine v(\d+\.\d+(?:\.\d+)?(?:\.[A-Za-z0-9_-]+)*)/.exec(line);
+    if (verMatch?.[1] && !info.godotVersion) {
+      info.godotVersion = verMatch[1];
+    }
+
+    const bannerMatch =
+      /^(Metal|Vulkan|D3D12|OpenGL(?:\s+(?:API|ES))?)\s+[^-\n]*?(?:\(([^)]+)\)|-\s*(Forward\+|Mobile|Compatibility))\s*-\s*Using Device(?:#\d+|\s+#\d+)?:\s*(.+)$/i.exec(
+        line,
+      );
+    if (bannerMatch) {
+      const rawDriver = bannerMatch[1]?.trim() ?? null;
+      const rawMethod = (bannerMatch[2] ?? bannerMatch[3] ?? "").trim().toLowerCase();
+      const deviceTail = bannerMatch[4]?.trim() ?? "";
+      if (rawMethod && !rawMethod.includes("forward")) conflictingBanner = true;
+      if (rawDriver && !info.driverName) info.driverName = rawDriver;
+      if (rawMethod && !info.rendererMethod) {
+        if (rawMethod.includes("forward")) info.rendererMethod = "forward_plus";
+        else if (rawMethod.includes("compat")) info.rendererMethod = "gl_compatibility";
+        else if (rawMethod.includes("mobile")) info.rendererMethod = "mobile";
+        else info.rendererMethod = rawMethod;
+      }
+      if (deviceTail) {
+        const parts = deviceTail.split(/\s+-\s+/);
+        if (parts.length >= 2) {
+          if (!info.adapterVendor) info.adapterVendor = parts[0]!.trim();
+          if (!info.adapterName) info.adapterName = parts.slice(1).join(" - ").trim();
+        } else if (!info.adapterName) {
+          info.adapterName = deviceTail;
+        }
+      }
+      if (!info.rawLine) info.rawLine = line;
+    }
+
+    if (line.startsWith("[PRESSMAKE_GPU]")) {
+      structuredLineCount++;
+      const jsonCandidate = line.slice("[PRESSMAKE_GPU]".length).trim();
+      info.rawLine = line;
+      try {
+        const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
+        if (typeof parsed.rendererMethod === "string" && parsed.rendererMethod) {
+          info.rendererMethod = parsed.rendererMethod;
+        }
+        if (typeof parsed.driverName === "string" && parsed.driverName) {
+          info.driverName = parsed.driverName;
+        }
+        if (typeof parsed.adapterName === "string" && parsed.adapterName) {
+          info.adapterName = parsed.adapterName;
+        }
+        if (typeof parsed.adapterVendor === "string" && parsed.adapterVendor) {
+          info.adapterVendor = parsed.adapterVendor;
+        }
+        if (typeof parsed.godotVersion === "string" && parsed.godotVersion) {
+          info.godotVersion = parsed.godotVersion;
+        }
+        if (typeof parsed.preset === "string" && parsed.preset) {
+          info.preset = parsed.preset;
+        }
+        if (typeof parsed.displayServer === "string" && parsed.displayServer) {
+          info.displayServer = parsed.displayServer;
+        }
+        reportedForwardPlus = parsed.forwardPlusActive === true && parsed.rendererMethod === "forward_plus" &&
+          typeof parsed.displayServer === "string" && parsed.displayServer.trim() !== "" &&
+          !/headless|dummy/i.test(parsed.displayServer) &&
+          typeof parsed.driverName === "string" && /^(metal|vulkan|d3d12)$/i.test(parsed.driverName) &&
+          typeof parsed.adapterName === "string" && parsed.adapterName.trim() !== "" &&
+          !/swiftshader|llvmpipe|lavapipe|software|basic render/i.test(parsed.adapterName);
+      } catch {
+        // Keep regex-parsed fields if JSON payload is malformed.
+      }
+    }
+  }
+
+  info.forwardPlusActive = structuredLineCount === 1 && reportedForwardPlus && !conflictingBanner;
+  return info;
+}
+
+/** Builds the CLI argv list for real-GPU native frame capture (never includes `--headless`). */
+export function buildGodotNativeGpuCaptureArgs(
+  projectDir: string,
+  outputDir: string,
+  extraArgs: readonly string[] = [],
+): string[] {
+  if (!projectDir.trim()) {
+    throw new Error("projectDir is required for runGodotNativeGpuCapture");
+  }
+  if (!outputDir.trim()) {
+    throw new Error("outputDir is required for runGodotNativeGpuCapture");
+  }
+  const cleanExtra: string[] = [];
+  for (const arg of extraArgs) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new Error("Invalid argument passed to runGodotNativeGpuCapture");
+    }
+    if (arg === "--headless" || arg.startsWith("--headless=")) {
+      throw new Error("runGodotNativeGpuCapture requires a real GPU driver and forbids --headless");
+    }
+    if (arg === "--capture-native-frames" || arg.startsWith("--capture-native-frames=")) {
+      throw new Error("The native capture output directory is assigned by the host");
+    }
+    cleanExtra.push(arg);
+  }
+  return [
+    "--path",
+    projectDir,
+    "--audio-driver",
+    "Dummy",
+    "--",
+    "--capture-native-frames",
+    outputDir,
+    ...cleanExtra,
+  ];
+}
+
+function directoryContains(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
+}
+
+async function resolveProspectivePath(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const parent = path.dirname(target);
+    if (parent === target) throw error;
+    return path.join(await resolveProspectivePath(parent), path.basename(target));
+  }
+}
+
+async function verifyNativeCaptureFrames(directory: string, output: string, signal: AbortSignal): Promise<string[]> {
+  const expected = new Map<string, { width: number; height: number }>();
+  for (const line of stripVTControlCharacters(output).split(/\r?\n/)) {
+    signal.throwIfAborted();
+    const prefix = "[PRESSMAKE_CAPTURE] ";
+    if (!line.startsWith(prefix)) continue;
+    const frame = JSON.parse(line.slice(prefix.length)) as { file?: string; width?: number; height?: number };
+    if (typeof frame.file !== "string" || !/^[a-z0-9_-]+\.png$/i.test(frame.file) || expected.has(frame.file) ||
+        typeof frame.width !== "number" || typeof frame.height !== "number" ||
+        !Number.isSafeInteger(frame.width) || !Number.isSafeInteger(frame.height) ||
+        frame.width < 1 || frame.height < 1) throw new Error("Invalid native capture frame telemetry");
+    expected.set(frame.file, { width: frame.width, height: frame.height });
+  }
+  const pngNames = (await readdir(directory, { withFileTypes: true }))
+    .filter(entry => /\.png$/i.test(entry.name)).map(entry => entry.name).sort();
+  if (expected.size === 0 || pngNames.length !== expected.size) {
+    throw new Error("Native capture PNGs do not match the reported frame list");
+  }
+  const paths: string[] = [];
+  for (const name of pngNames) {
+    signal.throwIfAborted();
+    const frame = expected.get(name);
+    const file = path.join(directory, name);
+    const st = await lstat(file);
+    if (!frame || !st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024 * 1024) {
+      throw new Error(`Unexpected native capture PNG: ${name}`);
+    }
+    const image = decodeStandardPngRgba(await readFile(file, { signal }));
+    if (image.width !== frame.width || image.height !== frame.height) {
+      throw new Error(`Native capture PNG dimensions differ from the viewport: ${name}`);
+    }
+    paths.push(file);
+  }
+  return paths;
+}
+
+/** Captures native Forward+ frames from a staged project in a fresh, host-owned output directory. */
+export async function runGodotNativeGpuCapture(
+  opts: GodotNativeGpuCaptureOptions,
+): Promise<GodotNativeGpuCaptureResult> {
+  const startedAt = Date.now();
+  const timeoutMs = opts.timeoutMs ?? 90_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+    throw new Error("Invalid native GPU capture timeoutMs");
+  }
+  const deadline = startedAt + timeoutMs;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
+  const remaining = () => {
+    opts.signal?.throwIfAborted();
+    const ms = deadline - Date.now();
+    if (timeout.aborted || ms <= 0) throw new Error(`Native Godot GPU capture timed out after ${timeoutMs}ms`);
+    return ms;
+  };
+
+  const godotPath = opts.godotPath?.trim() ?? "";
+  const projectDir = opts.projectDir?.trim() ?? "";
+  const outputDir = opts.outputDir?.trim() ?? "";
+  if (!godotPath) throw new Error("godotPath is required for runGodotNativeGpuCapture");
+  buildGodotNativeGpuCaptureArgs(projectDir, outputDir, opts.args ?? []);
+  remaining();
+
+  const projectPath = path.resolve(projectDir);
+  const outputPath = path.resolve(outputDir);
+  const assertDisjoint = (project: string, output: string) => {
+    if (directoryContains(project, output) || directoryContains(output, project)) {
+      throw new Error("Native GPU capture outputDir must be disjoint from projectDir");
+    }
+  };
+  assertDisjoint(projectPath, outputPath);
+  const [canonicalProject, prospectiveOutput] = await Promise.all([
+    realpath(projectPath), resolveProspectivePath(outputPath),
+  ]);
+  assertDisjoint(canonicalProject, prospectiveOutput);
+  remaining();
+
+  const ephemeralDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-gpu-"));
+  let captureDir: string | undefined;
+  let succeeded = false;
+  const failed = (result: GodotProcessResult, message?: string): GodotNativeGpuCaptureResult => ({
+    ...result,
+    exitCode: result.exitCode || 1,
+    errors: message ? [...result.errors, "ERROR: " + message] : result.errors,
+    durationMs: Date.now() - startedAt,
+    pngPaths: [],
+    gpuInfo: parseGodotGpuInfoFromOutput(result.output),
+  });
+  try {
+    if (directoryContains(canonicalProject, await realpath(ephemeralDir))) {
+      throw new Error("Native capture staging directory must be outside the project");
+    }
+    await copyWorkspaceNoSymlinks(canonicalProject, ephemeralDir, signal);
+    remaining();
+    opts.onProgress?.("Scanning staged Godot project before native capture...");
+    const unsafe = await scanGodotScriptsForUnsafeApis(ephemeralDir, { signal, strict: true });
+    remaining();
+    if (unsafe.length) {
+      const errors = unsafe.map(u => `ERROR: ${u.file}: ${u.message}`);
+      return failed({ exitCode: 1, output: errors.join("\n"), errors, durationMs: 0 });
+    }
+
+    const importRes = await runIsolatedGodotImport(godotPath, ephemeralDir, {
+      writableDirs: [ephemeralDir],
+      signal,
+      timeoutMs: remaining(),
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+    });
+    remaining();
+    if (importRes.exitCode !== 0 || importRes.errors.length) {
+      return failed(importRes, importRes.errors.length ? undefined : `Godot --import failed with exit code ${importRes.exitCode}`);
+    }
+
+    await mkdir(prospectiveOutput, { recursive: true });
+    const outStat = await lstat(prospectiveOutput);
+    const canonicalOutput = await realpath(prospectiveOutput);
+    if (!outStat.isDirectory() || outStat.isSymbolicLink() || canonicalOutput !== prospectiveOutput) {
+      throw new Error(`Invalid native GPU capture outputDir: ${outputDir}`);
+    }
+    assertDisjoint(canonicalProject, canonicalOutput);
+    captureDir = await mkdtemp(path.join(canonicalOutput, "capture-"));
+    const captureArgs = buildGodotNativeGpuCaptureArgs(ephemeralDir, captureDir, opts.args ?? []);
+    const runRes = await runGodotProcess(godotPath, captureArgs, {
+      cwd: ephemeralDir,
+      signal,
+      timeoutMs: remaining(),
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+      sandbox: { writableDirs: [ephemeralDir, captureDir] },
+      keepUserAppData: false,
+      requireOsSandbox: true,
+      windowsHide: false,
+    });
+    remaining();
+    const gpuInfo = parseGodotGpuInfoFromOutput(runRes.output);
+    if (runRes.exitCode !== 0 || runRes.errors.length) {
+      return failed(runRes, runRes.errors.length ? undefined : `Native Godot capture exited with code ${runRes.exitCode}`);
+    }
+    if (!gpuInfo.forwardPlusActive) {
+      return failed(runRes, "Native Forward+ rendering was not confirmed");
+    }
+    opts.onProgress?.(
+      `[Godot Native GPU] renderer=${gpuInfo.rendererMethod} driver=${gpuInfo.driverName} device=${gpuInfo.adapterName}`,
+    );
+    let pngPaths: string[];
+    try {
+      pngPaths = await verifyNativeCaptureFrames(captureDir, runRes.output, signal);
+    } catch (err) {
+      remaining();
+      return failed(runRes, err instanceof Error ? err.message : String(err));
+    }
+    remaining();
+    succeeded = true;
+    return { ...runRes, durationMs: Date.now() - startedAt, pngPaths, gpuInfo };
+  } catch (error) {
+    remaining();
+    throw error;
+  } finally {
+    await rm(ephemeralDir, { recursive: true, force: true }).catch(() => {});
+    if (captureDir && !succeeded) await rm(captureDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function launchGodotEditor(

@@ -1,9 +1,13 @@
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CANONICAL_TEMPLATE_CATALOG, findThreeRuntimeArchetype, GameSnapshotSchema, QualityAssessmentSchema,
-  type GameSnapshot, type PlaytestProfile, type RuntimeEnvironmentInfo, type ViewportId,
+  VISUAL_CRAFT_POLICY, checkVisualCraftTelemetry, requiresVisualCraft,
+  type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo, type ViewportId,
   type QualityAssessment,
   type QualityCheckResult,
-  type QualityTier,
+  type QualityTier, type VisualAssessment, type VisualAssessmentSubscores, type VisualCraftTelemetry, type VisualViewportEvidence,
 } from "@pressmake/protocol";
 import { decodeStandardPngRgba } from "./png.js";
 
@@ -15,6 +19,8 @@ export interface VisualFrameMetrics {
   readonly verticalHorizonContrast: number;
   readonly nonBlackRatio: number;
 }
+
+export type HeroAssetKind = "glb" | "kitbash" | "procedural-hero" | "primitive-box";
 
 export interface RuntimeQualitySignal {
   readonly rendererBackend: string;
@@ -39,6 +45,12 @@ export interface RuntimeQualitySignal {
   readonly audioWindLevel?: number;
   readonly frameTimeP95Ms?: number;
   readonly tuningDeltaMagnitude?: number;
+  readonly postProcessActive?: boolean;
+  readonly iblLoaded?: boolean;
+  readonly lookPreset?: string;
+  readonly foregroundBoxCityRatio?: number;
+  readonly heroAssetKind?: string;
+  readonly renderCapabilityTier?: string;
 }
 
 interface GameplayFrames {
@@ -57,6 +69,7 @@ export interface QualityGateInput {
   readonly suiteVersion: string;
   readonly archetypeId: string;
   readonly skeletonId?: string;
+  readonly lookPreset?: LookPresetId;
   readonly gameplayVerified?: boolean;
   readonly requiresAnimatedRig?: boolean;
   readonly requiresSurfaceTrails?: boolean;
@@ -198,6 +211,7 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
     audio: contract.requireAudioResponse ?? true,
     controls: slope ? slopeControls(contract.skeletonId) : [],
     tuning: slope || Boolean(contract.requireTuningSensitivity),
+    requiresVisualCraftPipeline: requiresVisualCraft(contract),
   };
 }
 
@@ -229,10 +243,18 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
       frameEvidence = true;
       visual = motion >= 0.012 && metrics.every(m => m.distinctColorBins >= 18 && m.lumaStdDev >= 0.085 && m.nonBlackRatio >= 0.25);
       visualDetail = frames.playingViewport + " ticks " + frames.playingTick + "/" + frames.actionTick +
-        ", motion=" + motion + ", color bins=" + metrics.map(m => m.distinctColorBins).join("/");
+        ", motion=" + motion + ", color bins=" + metrics.map(m => m.distinctColorBins).join("/") +
+        ", luminance spread=" + metrics.map(m => m.lumaStdDev).join("/") +
+        ", nonblack=" + metrics.map(m => m.nonBlackRatio).join("/");
     } catch (err) { visualDetail = String(err); }
   }
   check("visual_non_graybox_variance", "Gameplay frame richness and motion", true, frameEvidence, visual, visualDetail);
+  const craft = checkVisualCraftTelemetry(input.lookPreset ?? "", rt);
+  check("visual_craft_pipeline", "Stylized/neon post-process, IBL, and non-box craft pipeline",
+    requirements.requiresVisualCraftPipeline, craft.missing.length === 0 || craft.violations.length > 0,
+    craft.missing.length === 0 && craft.violations.length === 0,
+    [...craft.missing.map(key => "missing " + key), ...craft.violations].join(", ") ||
+      [rt.lookPreset, rt.renderCapabilityTier, rt.heroAssetKind, "foreground ratio=" + rt.foregroundBoxCityRatio].join(", "));
   const backend = rt.rendererBackend ?? "unknown";
   const isGpu = /^(webgl2|webgpu)$/i.test(backend) && rt.renderMode === "hardware" && !rt.degraded &&
     !/swiftshader|software|llvmpipe|lavapipe|basic render|fallback/i.test(rt.gpuRenderer ?? "");
@@ -267,8 +289,12 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   const reasons = failed.map(c => c.id + ": " + c.detail);
   if (!trustedProfile) reasons.push("Unknown trusted template or archetype");
   if (input.gameplayVerified === false) reasons.push("Functional gameplay verification did not pass");
-  const tier: QualityTier = incomplete || input.gameplayVerified === false ? "unverified" : !failed.length ? "deliverable"
-    : failed.some(c => c.id === "visual_non_graybox_variance" || c.id === "runtime_backend_verified") ? "graybox_rejected" : "playable_needs_polish";
+  const visualFailure = failed.some(c =>
+    (c.id === "visual_non_graybox_variance" || c.id === "visual_craft_pipeline" || c.id === "runtime_backend_verified") &&
+    !c.detail.startsWith("Missing evidence."));
+  const tier: QualityTier = visualFailure && (requirements.requiresVisualCraftPipeline || (!incomplete && input.gameplayVerified !== false))
+    ? "graybox_rejected" : incomplete || input.gameplayVerified === false ? "unverified"
+    : !failed.length ? "deliverable" : "playable_needs_polish";
   return QualityAssessmentSchema.parse({ schemaVersion: 1, archetypeId: requirements.archetypeId,
     artifactDigestHex: input.artifactDigestHex, suiteVersion: input.suiteVersion, renderBackend: backend,
     tier, score0to10, checks, rejectionReasons: reasons, createdAt: new Date().toISOString() });
@@ -278,6 +304,112 @@ export interface ViewportQuality {
   viewport: ViewportId;
   frames: QualityGateInput["frames"];
   runtime: RuntimeQualitySignal;
+  capturedFrames?: Pick<VisualViewportEvidence, "playing" | "action">;
+}
+
+/** Write the exact selected PNG bytes used for scoring, with stable paths relative to the evidence store. */
+export async function persistViewportQualityFrames(
+  run: ViewportQuality, framesDir: string, evidenceBaseDir = path.dirname(framesDir), signal?: AbortSignal,
+): Promise<void> {
+  run.capturedFrames = {};
+  for (const label of ["playing", "action"] as const) {
+    const png = label === "playing" ? run.frames.playingPng : run.frames.actionPng;
+    const tick = label === "playing" ? run.frames.playingTick : run.frames.actionTick;
+    if (!png || tick === undefined) continue;
+    const file = path.join(framesDir, `quality-${run.viewport}-${label}.png`);
+    await writeFile(file, png, { signal });
+    run.capturedFrames[label] = {
+      path: path.relative(evidenceBaseDir, file).split(path.sep).join("/"),
+      sha256Hex: sha256Hex(png),
+      tick,
+    };
+  }
+}
+
+function craftTelemetry(runtime: RuntimeQualitySignal): VisualCraftTelemetry {
+  const { lookPreset, postProcessActive, iblLoaded, heroAssetKind, foregroundBoxCityRatio, renderCapabilityTier, degraded } = runtime;
+  return Object.fromEntries(Object.entries({
+    lookPreset, postProcessActive, iblLoaded, heroAssetKind, foregroundBoxCityRatio, renderCapabilityTier, degraded,
+  }).filter(([, value]) => value !== undefined));
+}
+
+function scoreVisualViewport(
+  run: ViewportQuality | undefined, sample: VisualViewportEvidence, lookPreset: LookPresetId,
+): { scores: VisualAssessmentSubscores; issues: string[] } {
+  const rt = sample.telemetry;
+  const craft = checkVisualCraftTelemetry(lookPreset, rt);
+  const issues = [...craft.missing.map(key => "missing " + key), ...craft.violations];
+  const { playingPng, actionPng } = run?.frames ?? {};
+  let contrast = 0, colors = 0, coverage = 0, motion = 0;
+  if (!run || !playingPng || !actionPng || !sample.playing || !sample.action ||
+      sample.playing.sha256Hex !== sha256Hex(playingPng) || sample.action.sha256Hex !== sha256Hex(actionPng) ||
+      sample.playing.tick !== run?.frames.playingTick || sample.action.tick !== run?.frames.actionTick ||
+      sample.playing.tick >= sample.action.tick ||
+      run.frames.playingViewport !== sample.viewportId || run.frames.actionViewport !== sample.viewportId) {
+    issues.push("missing matching captured frame pair");
+  } else {
+    try {
+      const [playing, action] = [playingPng, actionPng].map(analyzePngVisualMetrics) as [VisualFrameMetrics, VisualFrameMetrics];
+      contrast = Math.min(playing.lumaStdDev, action.lumaStdDev);
+      colors = Math.min(playing.distinctColorBins, action.distinctColorBins);
+      coverage = Math.min(playing.nonBlackRatio, action.nonBlackRatio);
+      motion = computePngMotionDelta(playingPng, actionPng);
+    } catch (err) {
+      issues.push(String(err));
+    }
+  }
+  // Frame measurements are reproducible proxies for readability, motion, and lighting.
+  // The authored pipeline contract supplies hero, foreground, and art-direction evidence.
+  const score = (observed: number, baseline: number) => Math.round(Math.min(100, VISUAL_CRAFT_POLICY.minimumScore * observed / baseline));
+  const ratio = rt.foregroundBoxCityRatio;
+  const colorScore = score(colors, 18);
+  return { issues, scores: {
+    heroSilhouette: !rt.heroAssetKind || rt.heroAssetKind === "primitive-box" ? 0 : score(coverage, 0.25),
+    worldComposition: ratio === undefined || ratio < 0 || ratio > 1 ? 0 : score(1 - ratio, 1 - VISUAL_CRAFT_POLICY.maxForegroundBoxRatio),
+    lightingMaterials: rt.postProcessActive && rt.iblLoaded ? score(contrast, 0.085) : 0,
+    artCohesion: craft.missing.length || craft.violations.length ? 0 : colorScore,
+    motionEffects: score(motion, 0.012),
+    gameplayReadability: Math.min(colorScore, score(coverage, 0.25), score(contrast, 0.085)),
+  } };
+}
+
+/** Host-only rubric shared by the Electron and Playwright runners. */
+export function assessVisualCraft(
+  profile: PlaytestProfile, quality: QualityAssessment, runs: readonly ViewportQuality[],
+): VisualAssessment | undefined {
+  const lookPreset = profile.lookPreset;
+  if (!lookPreset || !requiresVisualCraft(profile)) return undefined;
+  const viewportEvidence: VisualViewportEvidence[] = [];
+  const subscores: VisualAssessmentSubscores = {
+    heroSilhouette: 100, worldComposition: 100, lightingMaterials: 100,
+    artCohesion: 100, motionEffects: 100, gameplayReadability: 100,
+  };
+  const blockingIssues = quality.checks.filter(check => check.required && !check.passed &&
+    ["visual_non_graybox_variance", "visual_craft_pipeline", "runtime_backend_verified"].includes(check.id))
+    .map(check => check.name + ": " + check.detail);
+  for (const vp of profile.viewports) {
+    const run = runs.find(entry => entry.viewport === vp.id);
+    const sample = { viewportId: vp.id, telemetry: run ? craftTelemetry(run.runtime) : {}, ...run?.capturedFrames };
+    viewportEvidence.push(sample);
+    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset);
+    for (const key of Object.keys(scores) as (keyof VisualAssessmentSubscores)[]) {
+      subscores[key] = Math.min(subscores[key], scores[key]);
+    }
+    blockingIssues.push(...issues.map(issue => vp.id + ": " + issue));
+  }
+  if (!viewportEvidence.length) blockingIssues.push("No required visual assessment viewports");
+  const score0to100 = viewportEvidence.length
+    ? Math.round(Object.values(subscores).reduce((total, value) => total + value, 0) / Object.keys(subscores).length)
+    : 0;
+  const threshold0to100 = VISUAL_CRAFT_POLICY.minimumScore;
+  return {
+    schemaVersion: 1,
+    artifactDigestHex: quality.artifactDigestHex,
+    rubricVersion: VISUAL_CRAFT_POLICY.rubricVersion,
+    score0to100, threshold0to100, subscores, blockingIssues, viewportEvidence,
+    verdict: blockingIssues.length ? "rejected" : score0to100 < threshold0to100 ? "fix_first" : "ship",
+    createdAt: quality.createdAt,
+  };
 }
 
 function profileTemplate(profile: PlaytestProfile) {
@@ -293,6 +425,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
   const contract: QualityContract = {
     archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? (profile.engineId === "three-3d" ? "custom-3d-runtime" : "unknown"),
     ...(template ? { skeletonId: template.skeletonId } : {}),
+    ...(profile.lookPreset ? { lookPreset: profile.lookPreset } : {}),
     ...(profile.requiresAnimatedRig ? { requiresAnimatedRig: true } : {}),
     ...(profile.requiresSurfaceTrails ? { requiresSurfaceTrails: true } : {}),
     ...(profile.actorContact ? { actorContact: profile.actorContact } : {}),
@@ -384,7 +517,7 @@ function recordQualityWindow() {
 }
 
 function summarizeQualityWindow(
-  playing: GameSnapshot, lastPlaying: GameSnapshot, samples: readonly QualitySample[],
+  playing: GameSnapshot, lastPlaying: GameSnapshot, samples: readonly QualitySample[], expectedLookPreset?: LookPresetId,
 ): RuntimeQualitySignal {
   const start = playing.metrics;
   const metrics = lastPlaying.metrics;
@@ -403,9 +536,32 @@ function summarizeQualityWindow(
   const footSlips = [start, ...window].filter(sample => sample.grounded !== false).map(s => s.footSlipMeters).filter(finite);
   const attachments = [start, ...window].map(s => s.attachmentErrorMeters).filter(finite);
   const worstResidual = (errors: number[]) => Math.min(...errors) < 0 ? Math.min(...errors) : Math.max(...errors);
+  const timeline = [start, ...window, metrics];
+  // All observed playing snapshots must support the craft claims. A later healthy
+  // frame cannot erase a missing or degraded sample from the capture window.
+  const windowFlag = (key: string) => {
+    const values = timeline.map(sample => sample[key]);
+    return values.includes(false) ? false : values.every(value => value === true) ? true : undefined;
+  };
+  const windowString = (key: string, accept: (value: string) => boolean) => {
+    const values = timeline.map(sample => sample[key]);
+    const violation = values.find(value => typeof value === "string" && value.trim() && !accept(value));
+    if (typeof violation === "string") return violation;
+    return values.every(value => typeof value === "string" && value.trim()) ? values[0] as string : undefined;
+  };
+  const postProcessActive = windowFlag("postProcessActive");
+  const iblLoaded = windowFlag("iblLoaded");
+  const lookPreset = windowString("lookPreset", value => value === expectedLookPreset);
+  const heroAssetKind = windowString("heroAssetKind", value =>
+    !checkVisualCraftTelemetry("", { heroAssetKind: value }).violations.length);
+  const renderCapabilityTier = windowString("renderCapabilityTier", value =>
+    !checkVisualCraftTelemetry("", { renderCapabilityTier: value }).violations.length);
+  const boxRatios = timeline.map(sample => sample.foregroundBoxCityRatio);
+  const badRatio = boxRatios.find(value => finite(value) && (value < 0 || value > 1));
+  const foregroundBoxCityRatio = finite(badRatio) ? badRatio : boxRatios.every(finite) ? Math.max(...boxRatios) : undefined;
   return {
     rendererBackend: String(metrics.renderer ?? metrics.rendererBackend ?? "unknown"),
-    degraded: [start, ...window].some(s => s.degraded === true || s.degraded === 1),
+    degraded: timeline.some(s => s.degraded === true || s.degraded === 1),
     ...(finite(metrics.activeBoneCount) ? { activeBoneCount: metrics.activeBoneCount } : {}),
     ...(finite(metrics.animatedBoneDelta) ? { animatedBoneDelta: metrics.animatedBoneDelta } : {}),
     ...(finite(metrics.surfaceTrailPoints) ? { surfaceTrailPoints: metrics.surfaceTrailPoints } : {}),
@@ -417,6 +573,12 @@ function summarizeQualityWindow(
     ...(typeof metrics.audioContextState === "string" ? { audioContextState: metrics.audioContextState } : {}),
     ...(cueCounts.length ? { audioCueCount: Math.max(0, ...cueCounts) } : {}),
     ...(peakChanges.length ? { audioPeakDelta: Math.max(0, ...peakChanges) } : {}),
+    ...(postProcessActive !== undefined ? { postProcessActive } : {}),
+    ...(iblLoaded !== undefined ? { iblLoaded } : {}),
+    ...(lookPreset !== undefined ? { lookPreset } : {}),
+    ...(foregroundBoxCityRatio !== undefined ? { foregroundBoxCityRatio } : {}),
+    ...(renderCapabilityTier !== undefined ? { renderCapabilityTier } : {}),
+    ...(heroAssetKind !== undefined ? { heroAssetKind } : {}),
   };
 }
 
@@ -515,7 +677,7 @@ export async function collectViewportQuality(options: {
     } finally {
       const observations = await evaluate("window.__pmStopQualityWindow?.() ?? []");
       if (Array.isArray(observations)) samples.push(...observations as QualitySample[]);
-      Object.assign(runtime, summarizeQualityWindow(baseline, lastPlaying, samples));
+      Object.assign(runtime, summarizeQualityWindow(baseline, lastPlaying, samples, profile.lookPreset));
     }
     if (replay) {
       runtime.tuningDeltas = {};

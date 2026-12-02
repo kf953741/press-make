@@ -1,4 +1,4 @@
-import { STUDIO_ENGINE_CATALOG, resolvePromptStart } from "@pressmake/protocol";
+import { STUDIO_ENGINE_CATALOG, meetsGodotMinimumVersion, minimumGodotVersionForTemplate, resolvePromptStart } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import {
@@ -651,8 +651,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         meta.className = "template-card-meta";
         const engineTag = document.createElement("span");
         engineTag.className = "template-aspect-pill";
-        engineTag.textContent = tpl.engineId === "godot-4" && !settingsState.godotStatus?.available
-          ? "需本机 Godot 4.3+ 与 Web 模板"
+        const minimum = minimumGodotVersionForTemplate(tpl.skeletonId);
+        const godotStatus = settingsState.godotStatus;
+        engineTag.textContent = tpl.engineId === "godot-4" &&
+          (!godotStatus?.available || !meetsGodotMinimumVersion(godotStatus.version, minimum))
+          ? `需本机 Godot ${minimum}+ 与 Web 模板`
           : engineDisplayName(tpl.engineId);
         const dots = document.createElement("span");
         dots.className = "template-palette-dots";
@@ -697,7 +700,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           ? "用对话或代码从零创作。"
           : "空白项目可用代码编辑。首次体验推荐选择演示模板，开玩和调参都无需连接 AI。"
       : localState.newProjEngineId === "godot-4"
-        ? "Lantern Hopper 需要本机 Godot 4.3+。创建后可在应用内下载 Web 模板。"
+        ? `${activeTpl?.name ?? "此模板"}需要本机 Godot ${minimumGodotVersionForTemplate(activeTpl?.skeletonId)}+。创建后可在应用内下载 Web 模板。`
         : activeTpl?.aspect === "9:16"
           ? `已选「${activeTpl.nameZh}」（9:16 竖屏），创建后自动切换竖屏舞台并支持单文件试玩导出`
           : `已选「${activeTpl?.nameZh ?? "演示模板"}」，创建后即可立刻开玩并实时调手感`;
@@ -1021,16 +1024,17 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       turnState.activeTurnPhase = null;
       shell.updateStatusChrome();
       context.settings.renderGodotUi();
-      if (st?.available) {
+      const minimum = minimumGodotVersionForTemplate(snap.project.skeletonId);
+      if (st?.available && meetsGodotMinimumVersion(st.version, minimum)) {
         context.stream.addNote(
           "agent",
-          `已创建 Godot 4 项目「${snap.project.name}」（Lantern Hopper）。本机 Godot ${st.version ?? "4"} 与 Web 模板已就绪，正在后台构建并验收 v1…`,
+          `已创建 Godot 4 项目「${snap.project.name}」。本机 Godot ${st.version ?? "4"} 与 Web 模板已就绪，正在后台构建并验收 v1…`,
         );
         await runBackgroundV1Bootstrap(snap);
       } else {
         context.stream.addNote(
           "agent",
-          `已创建 Godot 4 项目「${snap.project.name}」。请按右侧引导完成本机 Godot 4.3+ 路径关联或下载 17 MB Web 导出模板，完成后即可自动构建试玩。`,
+          `已创建 Godot 4 项目「${snap.project.name}」。请按右侧引导完成本机 Godot ${minimum}+ 路径关联或下载 17 MB Web 导出模板，完成后即可自动构建试玩。`,
         );
       }
       return;

@@ -408,6 +408,7 @@ export async function readRegularFileBounded(
 export async function ensureParentDirsNoSymlink(
   canonicalRoot: string,
   segments: string[],
+  createdParents?: string[],
 ): Promise<string> {
   let cur = canonicalRoot;
   for (let i = 0; i < segments.length - 1; i++) {
@@ -425,9 +426,12 @@ export async function ensureParentDirsNoSymlink(
       if (err instanceof SandboxViolationError) throw err;
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") {
-        await mkdir(cur).catch((err: NodeJS.ErrnoException) => {
-          if (err.code !== "EEXIST") throw err;
-        });
+        try {
+          await mkdir(cur);
+          createdParents?.push(cur);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
         const st = await lstat(cur);
         if (st.isSymbolicLink() || !st.isDirectory()) {
           throw new SandboxViolationError(`Created parent "${seg}" failed directory check`);

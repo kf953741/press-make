@@ -893,4 +893,32 @@ rl.on("line", (line) => {
     expect(streamed).toBe("Inspecting project first.\n\nBuilt the clean final answer.");
     expect(res.finalText).toBe("Built the clean final answer.");
   });
+
+  it("exposes pressmake_list_art_kit in Plan Mode and blocks/allows pressmake_materialize_art_kit by mode", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const planList = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "plan" },
+      "pressmake_list_art_kit",
+      {},
+    );
+    expect(planList.ok).toBe(true);
+    expect(planList.text).toContain("hdri/golden-coast.hdr");
+
+    const planBlocked = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "plan" },
+      "pressmake_materialize_art_kit",
+      { assetIds: ["hdri/golden-coast"] },
+    );
+    expect(planBlocked.ok).toBe(false);
+    expect(planBlocked.text).toContain("blocked in Plan Mode");
+
+    const execCopy = await executeUnifiedHostTool(
+      { workspaceDir, ops, mode: "execute" },
+      "pressmake_materialize_art_kit",
+      { assetIds: ["hdri/golden-coast"] },
+    );
+    expect(execCopy.ok, execCopy.text).toBe(true);
+    const copiedBytes = await readFile(path.join(workspaceDir, "assets/art-kit/hdri/golden-coast.hdr"));
+    expect(copiedBytes.byteLength).toBeGreaterThan(10_000);
+  });
 });

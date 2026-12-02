@@ -1,10 +1,12 @@
+import { verifyOfflineArtKit } from "@pressmake/core";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export const DEFAULT_GITHUB_REPO_SLUG = "whitetowerai/pressmake";
 export const DEFAULT_UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_UPDATE_TIMEOUT_MS = 8_000;
+export const MAX_STAGED_ART_KIT_BYTES = 12 * 1024 * 1024;
 
 const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,38}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
 
@@ -413,7 +415,9 @@ export interface ReleaseReadinessCheck {
 export interface DesktopReleaseCheckOptions {
   appVersion: string;
   desktopDir: string;
+  repoRoot?: string;
   stageDir?: string;
+  maxArtKitBytes?: number;
   requiredFiles?: readonly string[];
   platform?: NodeJS.Platform;
   env?: Readonly<Record<string, string | undefined>>;
@@ -430,10 +434,44 @@ export interface DesktopReleaseCheckReport {
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
-    return (await lstat(filePath)).isFile();
+    const st = await lstat(filePath);
+    return !st.isSymbolicLink() && st.isFile();
   } catch {
     return false;
   }
+}
+
+async function measureDirectoryBytesNoSymlinks(rootDir: string): Promise<{ ok: true; totalBytes: number } | { ok: false; error: string }> {
+  let totalBytes = 0;
+  async function walk(dir: string): Promise<string | null> {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      return `Unable to read staged directory ${dir}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) {
+        return `Symlink forbidden inside staged art-kit: ${full}`;
+      }
+      if (st.isDirectory()) {
+        const err = await walk(full);
+        if (err) return err;
+      } else if (st.isFile()) {
+        totalBytes += st.size;
+      }
+    }
+    return null;
+  }
+  const rootStat = await lstat(rootDir).catch(() => null);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return { ok: false, error: `Missing staged directory: ${rootDir}` };
+  }
+  const walkErr = await walk(rootDir);
+  if (walkErr) return { ok: false, error: walkErr };
+  return { ok: true, totalBytes };
 }
 
 /**
@@ -515,6 +553,7 @@ export async function runDesktopReleaseCheck(
 
   // Optional staged app verification
   if (options.stageDir) {
+    const repoRoot = options.repoRoot ?? path.resolve(options.desktopDir, "../..");
     const stagedRequired = [
       "dist/main.mjs",
       "dist/preload.cjs",
@@ -526,6 +565,8 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
       "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
       "extra-runtime/scripts/process_actor_glb.py",
+      "extra-runtime/art-kit/manifest.json",
+      "extra-runtime/kitbash/build_kitbash.py",
     ];
     for (const rel of stagedRequired) {
       const abs = path.join(options.stageDir, rel);
@@ -534,6 +575,82 @@ export async function runDesktopReleaseCheck(
         id: `staged:${rel}`,
         status: present ? "pass" : "fail",
         message: present ? `Found staged file ${rel}` : `Missing staged file: ${rel}`,
+      });
+    }
+
+    // Byte-for-byte parity between source and staged offline Art Kit manifest & Kitbash builder
+    const parityPairs: ReadonlyArray<{ id: string; sourceRel: string; stagedRel: string }> = [
+      {
+        id: "staged_parity:art-kit/manifest.json",
+        sourceRel: "packages/core/assets/art-kit/manifest.json",
+        stagedRel: "extra-runtime/art-kit/manifest.json",
+      },
+      {
+        id: "staged_parity:kitbash/build_kitbash.py",
+        sourceRel: "packages/core/scripts/kitbash/build_kitbash.py",
+        stagedRel: "extra-runtime/kitbash/build_kitbash.py",
+      },
+    ];
+    for (const pair of parityPairs) {
+      const srcPath = path.join(repoRoot, pair.sourceRel);
+      const stagedPath = path.join(options.stageDir, pair.stagedRel);
+      const [srcOk, stagedOk] = await Promise.all([fileExists(srcPath), fileExists(stagedPath)]);
+      if (!srcOk || !stagedOk) {
+        checks.push({
+          id: pair.id,
+          status: "fail",
+          message: !srcOk
+            ? `Missing source file for parity check: ${pair.sourceRel}`
+            : `Missing staged file for parity check: ${pair.stagedRel}`,
+        });
+        continue;
+      }
+      const [srcBuf, stagedBuf] = await Promise.all([readFile(srcPath), readFile(stagedPath)]);
+      const identical = srcBuf.equals(stagedBuf);
+      checks.push({
+        id: pair.id,
+        status: identical ? "pass" : "fail",
+        message: identical
+          ? `Staged ${pair.stagedRel} matches ${pair.sourceRel} byte-for-byte (${stagedBuf.byteLength} bytes)`
+          : `Staged ${pair.stagedRel} differs from source ${pair.sourceRel}`,
+      });
+    }
+
+    // Enforce strict <= 12 MB size budget for staged offline art-kit
+    const maxArtKitBytes = options.maxArtKitBytes ?? MAX_STAGED_ART_KIT_BYTES;
+    const artKitDir = path.join(options.stageDir, "extra-runtime", "art-kit");
+    try {
+      const manifest = await verifyOfflineArtKit(artKitDir);
+      checks.push({
+        id: "staged_integrity:art-kit",
+        status: "pass",
+        message: `Verified size and SHA-256 for all ${manifest.entries.length} staged art-kit payloads`,
+      });
+    } catch (error) {
+      checks.push({
+        id: "staged_integrity:art-kit",
+        status: "fail",
+        message: `Staged art-kit manifest or payload verification failed: ${String(error)}`,
+      });
+    }
+    const measured = await measureDirectoryBytesNoSymlinks(artKitDir);
+    if (!measured.ok) {
+      checks.push({
+        id: "staged_budget:art-kit",
+        status: "fail",
+        message: measured.error,
+      });
+    } else if (measured.totalBytes > maxArtKitBytes) {
+      checks.push({
+        id: "staged_budget:art-kit",
+        status: "fail",
+        message: `Staged art-kit size (${(measured.totalBytes / (1024 * 1024)).toFixed(2)} MB) exceeds ${(maxArtKitBytes / (1024 * 1024)).toFixed(2)} MB budget`,
+      });
+    } else {
+      checks.push({
+        id: "staged_budget:art-kit",
+        status: "pass",
+        message: `Staged art-kit size (${(measured.totalBytes / (1024 * 1024)).toFixed(2)} MB) is within ${(maxArtKitBytes / (1024 * 1024)).toFixed(2)} MB budget`,
       });
     }
   }

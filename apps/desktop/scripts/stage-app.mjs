@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -281,6 +281,49 @@ const actorScriptsDir = path.join(extraRuntimeDir, "scripts");
 await mkdir(actorScriptsDir, { recursive: true });
 await cp(path.join(repoRoot, "packages/core/scripts/process_actor_glb.py"), path.join(actorScriptsDir, "process_actor_glb.py"));
 
+async function assertRegularPayloadTree(root) {
+  const entry = await lstat(root);
+  if (entry.isSymbolicLink()) throw new Error(`Symlink forbidden in staged runtime payload: ${root}`);
+  if (entry.isDirectory()) {
+    for (const name of await readdir(root)) await assertRegularPayloadTree(path.join(root, name));
+  } else if (!entry.isFile()) {
+    throw new Error(`Expected a regular runtime payload file: ${root}`);
+  }
+}
+
+async function stagePayloadTree(source, destination) {
+  await assertRegularPayloadTree(source);
+  await cp(source, destination, {
+    recursive: true,
+    dereference: false,
+    filter: async (file) => {
+      if ((await lstat(file)).isSymbolicLink()) {
+        throw new Error(`Symlink forbidden in staged runtime payload: ${file}`);
+      }
+      return true;
+    },
+  });
+  await assertRegularPayloadTree(destination);
+}
+
+const artKitSrcDir = path.join(repoRoot, "packages", "core", "assets", "art-kit");
+const artKitManifestSrc = path.join(artKitSrcDir, "manifest.json");
+if (!existsSync(artKitManifestSrc)) {
+  throw new Error(
+    `Missing offline art-kit manifest at ${artKitManifestSrc}; ensure packages/core/assets/art-kit is built`,
+  );
+}
+await stagePayloadTree(artKitSrcDir, path.join(extraRuntimeDir, "art-kit"));
+
+const kitbashSrcDir = path.join(repoRoot, "packages", "core", "scripts", "kitbash");
+const kitbashScriptSrc = path.join(kitbashSrcDir, "build_kitbash.py");
+if (!existsSync(kitbashScriptSrc)) {
+  throw new Error(
+    `Missing Blender kitbash script at ${kitbashScriptSrc}; ensure packages/core/scripts/kitbash is present`,
+  );
+}
+await stagePayloadTree(kitbashSrcDir, path.join(extraRuntimeDir, "kitbash"));
+
 // 4. Write clean self-contained package.json + copy electron-builder.yml into `build-stage/`
 //    so `electron-builder` runs with `cwd: build-stage` and NEVER pulls workspace dev deps / playwright-core!
 const rootDesktopPkg = JSON.parse(await readFile(path.join(desktopDir, "package.json"), "utf8"));
@@ -327,6 +370,7 @@ await cp(
 const releaseCheck = await runDesktopReleaseCheck({
   appVersion: stagedPkg.version,
   desktopDir,
+  repoRoot,
   stageDir,
   platform: targetPlatform,
 });

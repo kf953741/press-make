@@ -60,6 +60,26 @@
     "./street-track": {
       "types": "./dist/street-track.d.ts",
       "import": "./dist/street-track.js"
+    },
+    "./render-pipeline": {
+      "types": "./dist/render-pipeline.d.ts",
+      "import": "./dist/render-pipeline.js"
+    },
+    "./studio-ibl": {
+      "types": "./dist/studio-ibl.d.ts",
+      "import": "./dist/studio-ibl.js"
+    },
+    "./cel-material": {
+      "types": "./dist/cel-material.d.ts",
+      "import": "./dist/cel-material.js"
+    },
+    "./planar-wet-road": {
+      "types": "./dist/planar-wet-road.d.ts",
+      "import": "./dist/planar-wet-road.js"
+    },
+    "./stylized-vfx": {
+      "types": "./dist/stylized-vfx.d.ts",
+      "import": "./dist/stylized-vfx.js"
     }
   },
   "scripts": {

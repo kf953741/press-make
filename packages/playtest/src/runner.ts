@@ -1,5 +1,5 @@
 import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
-import { collectViewportQuality, type ViewportQuality } from "./quality-gate.js";
+import { collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -20,6 +20,8 @@ import {
 import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import {
+  ACTION_CONTROL_END_TICK,
+  actionRecordingEndTick,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
@@ -181,6 +183,7 @@ export class PlaywrightPlaytestRunner {
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
+          ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
 
@@ -353,6 +356,7 @@ export class PlaywrightPlaytestRunner {
     seed: number;
     startSceneId: string;
     framesDir: string;
+    evidenceBaseDir?: string;
     signal?: AbortSignal;
   }): Promise<{
     env: RuntimeEnvironmentInfo;
@@ -619,7 +623,8 @@ export class PlaywrightPlaytestRunner {
         if (params.profile.experienceProbe) {
           await page.waitForTimeout(replayControlDuration(params.profile.experienceProbe, vp));
         }
-        await waitForRecordedTick(page, 36, 3500);
+        const controlEnd = gameplayMode === "action" && !params.profile.experienceProbe ? ACTION_CONTROL_END_TICK : 36;
+        await waitForRecordedTick(page, controlEnd, 3500);
         const drained = await drainRecordedTrajectory(page, gameplayMode);
         ctrlDrained = {
           points: drained.points,
@@ -808,7 +813,9 @@ export class PlaywrightPlaytestRunner {
                 );
               }
             }
-            await waitForRecordedTick(page, 28, 3000);
+            const delivery = gameplayMode === "action"
+              ? await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN) : null;
+            await waitForRecordedTick(page, delivery ? actionRecordingEndTick(startTick, delivery.tick) : 28, 3000);
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained = {
               points: drained.points,
@@ -886,9 +893,13 @@ export class PlaywrightPlaytestRunner {
             trace.push({ tick: snapInputStart?.tick ?? 1, action: "key_down", key: "ArrowRight" });
             await page.keyboard.down("Space");
             await page.keyboard.down("ArrowRight");
-            await waitForRecordedTick(page, 28, 3500);
-            await page.keyboard.up("ArrowRight");
-            await page.keyboard.up("Space");
+            try {
+              const delivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
+              await waitForRecordedTick(page, actionRecordingEndTick(snapInputStart?.tick ?? 0, delivery?.tick), 3500);
+            } finally {
+              await page.keyboard.up("ArrowRight").catch(() => {});
+              await page.keyboard.up("Space").catch(() => {});
+            }
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained = {
               points: drained.points,
@@ -1070,9 +1081,7 @@ export class PlaywrightPlaytestRunner {
           }
         },
       });
-      for (const [label, png] of [["playing", quality.frames.playingPng], ["action", quality.frames.actionPng]] as const) {
-        if (png) await writeFile(path.join(params.framesDir, "quality-" + vp.id + "-" + label + ".png"), png);
-      }
+      await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
       return {
         env, quality,
         assertions,
