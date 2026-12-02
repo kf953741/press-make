@@ -1,6 +1,37 @@
 import type { RevisionEvidenceResponse } from "./types.js";
 
 const MAX_EVIDENCE_CACHE_BYTES = 32 * 1024 * 1024;
+const QUALITY_CHECK_LABELS: Record<NonNullable<RevisionEvidenceResponse["evidence"]["qualityAssessment"]>["checks"][number]["id"], string> = {
+  visual_non_graybox_variance: "实玩画面与动作",
+  visual_craft_pipeline: "3D 材质、灯光与后期",
+  visual_scene_craft_audit: "操作时的真实场景",
+  runtime_backend_verified: "硬件渲染",
+  actor_animation_and_contact: "角色动画与接触",
+  surface_feedback_and_trails: "地面痕迹与反馈",
+  audio_responsiveness: "交互音效",
+  tuning_slider_sensitivity: "手感参数的实际变化",
+};
+
+/** Boot checks, gameplay, and measured quality are different claims. */
+export function summarizeRevisionEvidence(evidence: RevisionEvidenceResponse["evidence"] | undefined): {
+  label: string;
+  qualityGaps: string[];
+} {
+  if (!evidence) return { label: "查看试玩记录", qualityGaps: [] };
+  if (evidence.verificationLevel === "boot_smoke_only") return { label: "只验证了能启动", qualityGaps: [] };
+  if (evidence.verificationLevel !== "gameplay_verified") return { label: "自动试玩未通过", qualityGaps: [] };
+  const quality = evidence.qualityAssessment?.artifactDigestHex === evidence.artifactDigestHex &&
+    evidence.qualityAssessment?.suiteVersion === evidence.testSuiteVersion
+    ? evidence.qualityAssessment : undefined;
+  if (quality?.tier === "deliverable") return { label: "玩法与自动质量检查通过", qualityGaps: [] };
+  const qualityGaps = quality?.checks.filter(c => c.required && !c.passed).slice(0, 3)
+    .map(c => QUALITY_CHECK_LABELS[c.id] ?? c.name) ?? [];
+  return {
+    label: quality?.tier === "graybox_rejected" ? "玩法通过 · 画面检查未通过"
+      : quality?.tier === "playable_needs_polish" ? "玩法通过 · 还需打磨" : "玩法通过 · 成品质量未验收",
+    qualityGaps,
+  };
+}
 
 function estimateEvidenceBytes(payload: RevisionEvidenceResponse): number {
   // Budget up to two bytes per JS string character, including the base64 data URLs.

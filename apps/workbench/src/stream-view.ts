@@ -8,7 +8,7 @@ import {
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
-import { evidenceFrameLabel, selectPlayableEvidenceFrames } from "./evidence.js";
+import { evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
@@ -1004,7 +1004,8 @@ export function createStreamView(context: StreamViewContext) {
       vtag.className = "vtag";
       vtag.textContent = `v${rev.revision}`;
       const label = document.createElement("span");
-      const evidenceLabel = rev.artifactSourceRev ? "沿用试玩结果" : "已自动试玩通过";
+      const proof = summarizeRevisionEvidence(evidence?.evidence);
+      const evidenceLabel = rev.artifactSourceRev && evidence ? `沿用：${proof.label}` : proof.label;
       label.textContent = `${evidenceLabel} · 截图详情 ${isOpen ? "▾" : "›"}`;
       proofBtn.append(dot, vtag, label);
       proofBtn.addEventListener("click", () => {
@@ -1088,8 +1089,14 @@ export function createStreamView(context: StreamViewContext) {
           const passed = cached.evidence.assertions.filter((a) => a.passed).length;
           const total = cached.evidence.assertions.length;
           const leftTxt = document.createElement("span");
-          leftTxt.textContent = `检查通过 ${passed}/${total} · ${cached.frames.length} 帧`;
+          leftTxt.textContent = `自动断言 ${passed}/${total} · ${cached.frames.length} 帧（手机为尺寸与触控模拟）`;
           meta.append(leftTxt);
+          if (proof.qualityGaps.length) {
+            const gaps = document.createElement("p");
+            gaps.className = "agent-muted";
+            gaps.textContent = "待验证：" + proof.qualityGaps.join("、");
+            drawer.appendChild(gaps);
+          }
           const probe = cached.evidence.experienceProbe;
           if (probe) {
             const intent = document.createElement("p");

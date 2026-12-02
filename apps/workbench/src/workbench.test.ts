@@ -20,7 +20,7 @@ import {
   detectCodeLanguage,
   getCodeLanguageLabel,
 } from "./code-editor.js";
-import { RevisionEvidenceCache, evidenceFrameLabel } from "./evidence.js";
+import { RevisionEvidenceCache, evidenceFrameLabel, summarizeRevisionEvidence } from "./evidence.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { decodeGlbDataUrl, parseGlbTrianglesForViewer } from "./glb-viewer.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
@@ -1571,6 +1571,28 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(["04-desktop-restarted.png", "02-mobile-playing.png", "01-desktop-menu.png",
       "03-desktop-action.png", "desktop-input.png", "mobile.png", "custom-proof.png"].map(evidenceFrameLabel))
       .toEqual(["桌面 · 重开", "手机 · 游戏中", "桌面 · 菜单", "桌面 · 动作", "桌面 · 输入", "手机", "custom-proof"]);
+  });
+
+  it("distinguishes startup, gameplay, and quality evidence without trusting the wrong artifact", () => {
+    const evidence = { ...revisionEvidenceFixture(1, 1).evidence, artifactDigestHex: "f".repeat(64), testSuiteVersion: "test" };
+    expect(summarizeRevisionEvidence(undefined).label).toBe("查看试玩记录");
+    expect(summarizeRevisionEvidence({ ...evidence, verificationLevel: "boot_smoke_only" }).label).toBe("只验证了能启动");
+    const playable = { ...evidence, verificationLevel: "gameplay_verified" as const };
+    expect(summarizeRevisionEvidence(playable).label).toBe("玩法通过 · 成品质量未验收");
+    const quality = {
+      schemaVersion: 1 as const, artifactDigestHex: playable.artifactDigestHex, suiteVersion: playable.testSuiteVersion,
+      archetypeId: "custom-3d-runtime", renderBackend: "webgl2",
+      tier: "playable_needs_polish" as const, score0to10: 7, createdAt: "2026-12-02T00:00:00Z",
+      rejectionReasons: [], checks: [{ id: "audio_responsiveness" as const, name: "Audio", required: true, passed: false, score: 0, detail: "No cue" }],
+    };
+    expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: quality })).toEqual({
+      label: "玩法通过 · 还需打磨", qualityGaps: ["交互音效"],
+    });
+    const passed = { ...quality, tier: "deliverable" as const, score0to10: 10,
+      checks: quality.checks.map(c => ({ ...c, passed: true, score: 1 })) };
+    expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: passed }).label).toBe("玩法与自动质量检查通过");
+    expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: { ...passed, artifactDigestHex: "a".repeat(64) } }).label)
+      .toBe("玩法通过 · 成品质量未验收");
   });
 
   it("M11: evicts the oldest evidence by bytes and returns oversized reads without retaining them", async () => {
