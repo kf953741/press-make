@@ -342,6 +342,33 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
       managed.dispose();
     });
 
+    it("does not churn HDR/bloom targets when a layout observer repeats the same effective viewport", () => {
+      const { renderer } = createMockWebGL2Renderer({ width: 300, height: 150 });
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr", tier: "mobile-portrait",
+      });
+      pipeline.resize(390, 560, 2);
+      const composer = pipeline.composer!;
+      const hdr = vi.spyOn(composer, "setSize");
+      const ratio = vi.spyOn(composer, "setPixelRatio");
+      const bloom = vi.spyOn(pipeline.bloomPass!, "setSize");
+      const backingBefore = composer.readBuffer.width;
+      for (let repeat = 0; repeat < 10; repeat++) pipeline.resize(390, 560, repeat % 2 ? 3 : 2);
+      expect(hdr).not.toHaveBeenCalled();
+      expect(ratio).not.toHaveBeenCalled();
+      expect(bloom).not.toHaveBeenCalled();
+
+      pipeline.resize(420, 560, 2);
+      expect(hdr).toHaveBeenCalledTimes(1);
+      expect(ratio).not.toHaveBeenCalled();
+      expect(composer.readBuffer.width).toBeGreaterThan(backingBefore);
+      const widthAfterResize = composer.readBuffer.width;
+      pipeline.resize(420, 560, 1);
+      expect(ratio).toHaveBeenCalledTimes(1);
+      expect(composer.readBuffer.width).toBeLessThan(widthAfterResize);
+      pipeline.dispose();
+    });
+
     it("keeps standard PBR neutral with restrained bloom and no cel or neon grading pass", () => {
       const { renderer } = createMockWebGL2Renderer();
       const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {

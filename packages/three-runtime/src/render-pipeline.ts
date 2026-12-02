@@ -475,6 +475,8 @@ export function createCinemaPostPipeline(
   let contextLost = false;
 
   let composer: EffectComposer | null = null;
+  let composerDpr = 1;
+  let appliedPostSize: { width: number; height: number; dpr: number; bloomScale: number } | null = null;
   const composerTargets = new WeakSet<THREE.WebGLRenderTarget>();
   let renderPass: RenderPass | null = null;
   let bloomPass: UnrealBloomPass | null = null;
@@ -569,8 +571,17 @@ export function createCinemaPostPipeline(
 
     resizeOutput();
     if (composer) {
-      composer.setPixelRatio(effDpr);
-      composer.setSize(scaledW, scaledH);
+      const last = appliedPostSize;
+      if (last?.width === scaledW && last.height === scaledH && last.dpr === effDpr &&
+          last.bloomScale === cfg.bloomScale) return;
+      // EffectComposer.setPixelRatio internally calls setSize, so never call it
+      // for duplicate layout notifications or when only viewport dimensions changed.
+      const ratioChanged = composerDpr !== effDpr;
+      if (ratioChanged) {
+        composer.setPixelRatio(effDpr);
+        composerDpr = effDpr;
+      }
+      if (last?.width !== scaledW || last.height !== scaledH) composer.setSize(scaledW, scaledH);
       if (bloomPass) {
         const bloomW = Math.max(1, Math.floor(scaledW * effDpr * cfg.bloomScale));
         const bloomH = Math.max(1, Math.floor(scaledH * effDpr * cfg.bloomScale));
@@ -584,6 +595,7 @@ export function createCinemaPostPipeline(
           uRes.value.set(scaledW * effDpr, scaledH * effDpr);
         }
       }
+      appliedPostSize = { width: scaledW, height: scaledH, dpr: effDpr, bloomScale: cfg.bloomScale };
     }
   };
 
@@ -643,6 +655,7 @@ export function createCinemaPostPipeline(
       }
       composer = null;
     }
+    appliedPostSize = null;
     return screenRestored;
   };
 
@@ -681,6 +694,7 @@ export function createCinemaPostPipeline(
       );
 
       try {
+        composerDpr = renderer.getPixelRatio();
         composer = new EffectComposer(renderer, rt);
         composerTargets.add(composer.renderTarget1).add(composer.renderTarget2);
       } catch (error) {
