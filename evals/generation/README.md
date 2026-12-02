@@ -14,6 +14,8 @@ Run each side in a separate clean worktree and build it first. `--expect-source-
 
 The 3D dev cases `floodgate-rescue` and `foldlight-island` target different failure modes: realistic lighting and ordered rescue interactions versus a distinctive modeled paper medium and a spatial puzzle. Try incorrect order/folds, complete the real loop, then restart on desktop and portrait touch. Compare style fidelity, action readability, hand feel and performance separately. One successful probe or a 10/10 automatic quality score is not evidence of AAA production quality.
 
+For a separate style-only edit regression, start from a copy of a verified existing project at the same saved revision. Request a material or lighting change with no gameplay changes. Keep the baseline untouched and use normal input to compare the first controllable view, a deliberately blocked move, a valid action and result, completion, and restart on both viewports. Pair the screenshots by game state, not timestamp. Compare changes to simulation and control sources separately from visual changes; an unchanged protocol or passing auto-score cannot prove unchanged collision or gameplay.
+
 Open only `review.html` while judging. It embeds the actual playing/action frames for both viewports and anonymizes build order. Record a choice and the decisive observation, then open `key.json`. A timed-out turn supplies no finished candidate. Assess controls, sound and timing in the preserved playable project. Report functional completions, visual preference and failures separately.
 
 For a reproducible performance diagnostic on a playable generated project, run
