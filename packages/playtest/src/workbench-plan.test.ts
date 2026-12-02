@@ -691,7 +691,7 @@ it("keeps the Diff filmstrip in sync and closes an evicted proof drawer", async 
       m6.holdEvidenceRevision = 2;
     });
     await page.locator('[data-tab="diff"]').click();
-    await filmstripMeta.filter({ hasText: "v3 实机验收帧" }).waitFor();
+    await filmstripMeta.filter({ hasText: "v3 自动试玩帧" }).waitFor();
     await target.selectOption("2");
     await from.selectOption("1");
     await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.releaseEvidence));
@@ -703,10 +703,20 @@ it("keeps the Diff filmstrip in sync and closes an evicted proof drawer", async 
     await filmstripMeta.filter({ hasText: "v1 ↔ v2" }).waitFor();
     await page.locator(".proof-thumbs").waitFor();
     expect(await readsOfV2()).toBe(1);
+    const proofFrame = page.locator("button.pthumb").first();
+    expect(await proofFrame.locator("img").evaluate((img) => getComputedStyle(img).objectFit)).toBe("contain");
+    await proofFrame.focus();
+    await page.keyboard.press("Enter");
+    const lightbox = page.locator("#asset-lightbox-modal");
+    expect(await lightbox.getAttribute("aria-hidden")).toBe("false");
+    expect(await page.locator("#lightbox-mode-row").isVisible()).toBe(false);
+    await page.keyboard.press("Escape");
+    expect(await lightbox.getAttribute("aria-hidden")).toBe("true");
+    expect(await proofFrame.evaluate((frame) => document.activeElement === frame)).toBe(true);
 
     const targetColumn = filmstrip.locator(".diff-filmstrip-col").filter({ hasText: "目标 v2" });
     expect(await targetColumn.locator("button span").allTextContents())
-      .toEqual(["桌面 · 重开", "桌面 · 游戏中", "桌面 · 动作", "手机 · 菜单"]);
+      .toEqual(["桌面 · 重开", "桌面 · 游戏中", "桌面 · 动作", "模拟触屏 · 菜单"]);
     const pill = targetColumn.locator(".diff-filmstrip-pill");
     expect(await pill.getAttribute("class")).toBe("diff-filmstrip-pill ok");
     expect(await pill.textContent()).toBe("验收通过 1/2");

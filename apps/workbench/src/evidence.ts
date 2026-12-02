@@ -148,7 +148,7 @@ const FRAME_PHASE_LABELS: ReadonlyMap<string, string> = new Map([
 export function evidenceFrameLabel(name: string): string {
   const stem = name.replace(/\.[^.]+$/, "");
   const viewport = evidenceFrameViewport(stem);
-  const viewportLabel = viewport === "desktop" ? "桌面" : viewport === "mobile" ? "手机" : undefined;
+  const viewportLabel = viewport === "desktop" ? "桌面" : viewport === "mobile" ? "模拟触屏" : undefined;
   if (viewportLabel && stem.endsWith("-before-input")) return viewportLabel + " · 操作前";
   for (const token of stem.toLowerCase().split(/[^a-z0-9]+/)) {
     const phase = FRAME_PHASE_LABELS.get(token);

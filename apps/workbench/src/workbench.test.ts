@@ -1570,7 +1570,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
   it("M11: labels evidence images from viewport and phase tokens in their filenames", () => {
     expect(["04-desktop-restarted.png", "02-mobile-playing.png", "01-desktop-menu.png",
       "03-desktop-action.png", "desktop-input.png", "mobile.png", "custom-proof.png"].map(evidenceFrameLabel))
-      .toEqual(["桌面 · 重开", "手机 · 游戏中", "桌面 · 菜单", "桌面 · 动作", "桌面 · 输入", "手机", "custom-proof"]);
+      .toEqual(["桌面 · 重开", "模拟触屏 · 游戏中", "桌面 · 菜单", "桌面 · 动作", "桌面 · 输入", "模拟触屏", "custom-proof"]);
   });
 
   it("distinguishes startup, gameplay, and quality evidence without trusting the wrong artifact", () => {

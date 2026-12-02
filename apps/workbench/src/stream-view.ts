@@ -1072,14 +1072,19 @@ export function createStreamView(context: StreamViewContext) {
             ? playableFrames.map(f => ({ label: evidenceFrameLabel(f.name), dataUrl: f.dataUrl }))
             : context.revisions.selectFourEvidenceFrames(cached.frames);
           for (const frame of [...displayed, ...auditedActionEvidenceFrames(cached)]) {
-            const box = document.createElement("div");
+            const box = document.createElement("button");
+            box.type = "button";
             box.className = "pthumb";
+            box.setAttribute("aria-label", "放大 " + frame.label);
             const img = document.createElement("img");
             img.src = frame.dataUrl;
-            img.alt = frame.label;
+            img.alt = "";
             const cap = document.createElement("span");
             cap.textContent = frame.label;
             box.append(img, cap);
+            box.addEventListener("click", () => {
+              context.assets.openInspectionLightbox(`v${rev.revision} · ${frame.label}`, "自动试玩原图 · 手机为模拟触控", frame.dataUrl, box);
+            });
             thumbs.appendChild(box);
           }
           drawer.appendChild(thumbs);
@@ -1089,7 +1094,7 @@ export function createStreamView(context: StreamViewContext) {
           const passed = cached.evidence.assertions.filter((a) => a.passed).length;
           const total = cached.evidence.assertions.length;
           const leftTxt = document.createElement("span");
-          leftTxt.textContent = `自动断言 ${passed}/${total} · ${cached.frames.length} 帧（手机为尺寸与触控模拟）`;
+          leftTxt.textContent = `自动断言 ${passed}/${total} · ${cached.frames.length} 帧 · 点击看原图`;
           meta.append(leftTxt);
           if (proof.qualityGaps.length) {
             const gaps = document.createElement("p");

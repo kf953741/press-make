@@ -226,10 +226,19 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.lightboxModeRow.classList.remove("hidden");
     dom.lightboxTitle.textContent = title;
     dom.lightboxMeta.textContent = meta;
+    dom.lightboxImg.alt = title;
     setLightboxMode("static");
     dom.lightboxImg.src = dataUrl;
     dom.assetLightboxModal.classList.add("open");
     dom.assetLightboxModal.setAttribute("aria-hidden", "false");
+  }
+
+  let inspectionTrigger: HTMLElement | null = null;
+  function openInspectionLightbox(title: string, meta: string, dataUrl: string, trigger: HTMLElement): void {
+    openAssetLightbox(title, meta, dataUrl);
+    inspectionTrigger = trigger;
+    dom.lightboxModeRow.classList.add("hidden");
+    dom.btnCloseLightbox.focus();
   }
 
   function openGlbLightbox(title: string, meta: string, glbDataUrl: string): void {
@@ -270,6 +279,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.assetLightboxModal.classList.remove("open");
     dom.assetLightboxModal.setAttribute("aria-hidden", "true");
     dom.lightboxImg.removeAttribute("src");
+    const trigger = inspectionTrigger;
+    inspectionTrigger = null;
+    if (trigger?.isConnected) trigger.focus();
   }
 
   function mediaCacheKey(snap: StudioProjectSnapshot, relPath: string): string {
@@ -2890,6 +2902,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     initializeViewers,
     isVisualSlotKind,
     openAssetLightbox,
+    openInspectionLightbox,
     refreshWorkspaceMediaSection,
     renderArtBibleCard,
     renderAssetsPanel,
