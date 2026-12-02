@@ -185,6 +185,9 @@ export async function replayExperience(
             else await driver.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...pos, button: "left", buttons: 1 });
             await driver.pause(16);
           }
+          // A real virtual stick stays deflected until the finger comes up.
+          // Hold the end of the same native gesture, without re-sending events.
+          if (input.holdMs) await driver.pause(input.holdMs);
         }
       } finally {
         if (view.hasTouch) await driver.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });

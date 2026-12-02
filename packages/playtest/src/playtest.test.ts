@@ -315,6 +315,44 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(nativeEvents).toBe(4);
   });
 
+  it("holds the same native touch at the final drag position and always releases it", async () => {
+    const probe = {
+      action: "Hold a virtual stick", expected: "Sustained driving", metric: { name: "moving", equals: true },
+      desktop: [{ type: "key" as const, code: "KeyW" }],
+      mobile: [{ type: "drag" as const, from: { x: 0.20, y: 0.82 }, to: { x: 0.20, y: 0.70 }, holdMs: 600 }],
+    };
+    const mobile = DUAL_PROFILE.viewports.find((view) => view.id === "mobile")!;
+    const events: Array<{ type: string; points: unknown; elapsed: number }> = [];
+    let elapsed = 0;
+    let moving = false;
+    let interrupted = false;
+    const driver = {
+      send: async (_method: string, params: { type: string; touchPoints?: unknown }) => {
+        events.push({ type: params.type, points: params.touchPoints, elapsed });
+      },
+      evaluate: async () => null,
+      pause: async (ms: number) => {
+        if (ms === 600) {
+          expect(events.at(-1)).toMatchObject({type: "touchMove", points: [{ id: 1 }] });
+          if (interrupted) throw new Error("Gesture aborted while held");
+          moving = true;
+        }
+        elapsed += ms;
+      },
+      readSnapshot: async () => ({ schemaVersion: 1 as const, phase: "playing" as const, seed: 42,
+        sceneId: "main", tick: Math.floor(elapsed / 30), metrics: { moving }, objects: [], recentEvents: [] }),
+    };
+    await expect(replayExperience(probe, mobile, driver, [])).resolves.toContain("Observed moving");
+    expect(events.map((event) => event.type)).toEqual(["touchStart", ...Array(8).fill("touchMove"), "touchEnd"]);
+    expect(events.at(-1)?.elapsed).toBe(728);
+    events.length = 0;
+    elapsed = 0;
+    moving = false;
+    interrupted = true;
+    await expect(replayExperience(probe, mobile, driver, [])).rejects.toThrow("Gesture aborted while held");
+    expect(events.at(-1)).toMatchObject({ type: "touchEnd", points: [], elapsed: 128 });
+  });
+
   it("replays a game-specific keyboard and touch gesture with a visible result from the same run", async () => {
     const fixture = makeMiniHtmlGame({ includeHook: true, disconnectControls: true }).replace("</body>", `<script>
       let opened = false, startX = 0;

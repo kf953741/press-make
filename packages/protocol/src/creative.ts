@@ -326,7 +326,10 @@ const replayKeyCode = z.string().regex(
 );
 const replayInput = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tap"), at: replayPoint }).strict(),
-  z.object({ type: z.literal("drag"), from: replayPoint, to: replayPoint }).strict(),
+  z.object({
+    type: z.literal("drag"), from: replayPoint, to: replayPoint,
+    holdMs: z.number().int().min(0).max(1500).optional(),
+  }).strict(),
   z.object({
     type: z.literal("key"),
     code: replayKeyCode,
