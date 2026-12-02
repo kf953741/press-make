@@ -64,7 +64,7 @@ export type FollowCamera3CHandle = FollowCamera3C;
 export interface ObjectiveGuideViewport {
   readonly width: number;
   readonly height: number;
-  /** CSS pixels reserved around controls, HUD and device safe areas. */
+  /** CSS pixels reserved around controls, HUD and device safe areas, including marker half-size. */
   readonly insets?: { left?: number; top?: number; right?: number; bottom?: number };
 }
 
@@ -85,10 +85,13 @@ export function createObjectiveScreenGuide(camera: THREE.Camera) {
   return (target: THREE.Vector3, viewport: ObjectiveGuideViewport): ObjectiveGuidePoint | null => {
     const { width, height, insets } = viewport;
     if (![width, height, target.x, target.y, target.z].every(Number.isFinite) || width < 1 || height < 1) return null;
-    const pad = (value: number | undefined, extent: number) =>
-      typeof value === "number" && Number.isFinite(value) ? clamp(value, 0, (extent - 1) / 2) : 0;
-    const left = pad(insets?.left, width), right = width - pad(insets?.right, width);
-    const top = pad(insets?.top, height), bottom = height - pad(insets?.bottom, height);
+    const pad = (value: number | undefined) =>
+      typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
+    const left = pad(insets?.left), right = width - pad(insets?.right);
+    const top = pad(insets?.top), bottom = height - pad(insets?.bottom);
+    // A short embedded canvas can have controls taking over half its height.
+    // Never clamp individual insets and silently put the guide onto those controls.
+    if (right - left < 1 || bottom - top < 1) return null;
     const centerX = (left + right) / 2, centerY = (top + bottom) / 2;
     camera.updateWorldMatrix(true, false);
     view.copy(target).applyMatrix4(camera.matrixWorldInverse);

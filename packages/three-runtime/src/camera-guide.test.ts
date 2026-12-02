@@ -30,4 +30,21 @@ describe("3D objective position and direction", () => {
       camera.position.z = 0;
     }
   });
+
+  it("honors a large one-sided control inset in a short embedded portrait canvas", () => {
+    const short = { ...view, height: 300, insets: { top: 46, bottom: 180 } };
+    expect(guide(new THREE.Vector3(0, -9, -8), short)).toMatchObject({
+      y: 120, onScreen: false, directionY: 1,
+    });
+    expect(guide(new THREE.Vector3(0, 0, -20), short)).toMatchObject({ y: 120, onScreen: false });
+  });
+
+  it("does not place an arrow where opposing controls leave no usable space", () => {
+    expect(guide(new THREE.Vector3(0, 0, -20), {
+      ...view, height: 240, insets: { top: 54, bottom: 188 },
+    })).toBeNull();
+    expect(guide(new THREE.Vector3(0, 0, -20), {
+      ...view, insets: { left: 220, right: 170 },
+    })).toBeNull();
+  });
 });
