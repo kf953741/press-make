@@ -1271,26 +1271,33 @@ interface QualityInputTarget {
   y: number;
   endX: number;
   endY: number;
+  heldMovement?: boolean;
 }
 
 export function inPageQualityInputTarget(hasTouch: boolean): string {
   return `(() => {
-    const targets = document.querySelectorAll(${JSON.stringify(hasTouch
-      ? "#touch-boost, #touch-right, #touch-forward, [data-control=boost], [data-control=right], canvas"
-      : "canvas")});
-    let result = null;
-    for (const el of targets) {
-      const r = el.getBoundingClientRect();
-      if (r.width < 2 || r.height < 2) continue;
-      const canvas = el instanceof HTMLCanvasElement;
-      const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
-      const y = Math.round(r.top + r.height * .55);
-      const hit = document.elementFromPoint(x, y);
-      if (!hit || !el.contains(hit)) continue;
-      if (!canvas) return { x, y, endX: x, endY: y };
-      result ??= { x, y, endX: Math.min(innerWidth - 1, x + Math.round(r.width * .15)), endY: y };
+    const groups = ${JSON.stringify(hasTouch
+      ? [
+          ["[data-pm-action=move-forward], [data-control=forward], [data-dir=up], #touch-forward", true],
+          ["[data-pm-action=move-right], [data-control=right], [data-dir=right], #touch-right", true],
+          ["#touch-boost, [data-control=boost]", false],
+          ["canvas", false],
+        ]
+      : [["canvas", false]])};
+    for (const [selector, heldMovement] of groups) {
+      for (const el of document.querySelectorAll(selector)) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) continue;
+        const canvas = el instanceof HTMLCanvasElement;
+        const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
+        const y = Math.round(r.top + r.height * .55);
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !el.contains(hit)) continue;
+        if (!canvas) return { x, y, endX: x, endY: y, heldMovement };
+        return { x, y, endX: Math.min(innerWidth - 1, x + Math.round(r.width * .15)), endY: y };
+      }
     }
-    return result;
+    return null;
   })()`;
 }
 
@@ -1303,7 +1310,8 @@ export async function withQualityGameplayInput(
   send: (...command: QualityInputCommand) => Promise<unknown>,
   target: QualityInputTarget | null, hasTouch: boolean, observe: () => Promise<void>,
 ): Promise<void> {
-  if (hasTouch && target) {
+  if (hasTouch) {
+    if (!target) return;
     const { x, y, endX, endY } = target;
     await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
     let release: Promise<unknown> | undefined;
@@ -1312,7 +1320,7 @@ export async function withQualityGameplayInput(
       if (x !== endX || y !== endY) {
         await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
       }
-      release = new Promise<void>(resolve => setTimeout(resolve, 100)).then(endTouch);
+      release = new Promise<void>(resolve => setTimeout(resolve, target.heldMovement ? 340 : 100)).then(endTouch);
       await observe();
     } finally {
       await (release ?? endTouch());

@@ -8,11 +8,53 @@ import { createContext, runInContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import type { GameSnapshot, PlaytestProfile, RuntimeEnvironmentInfo } from "@pressmake/protocol";
 import { chromiumRenderingArgs } from "./browser.js";
-import { ACTION_CONTROL_END_TICK, actionRecordingEndTick, finalizeGatedEvidence } from "./core-assertions.js";
+import {
+  ACTION_CONTROL_END_TICK, actionRecordingEndTick, finalizeGatedEvidence,
+  inPageQualityInputTarget, withQualityGameplayInput,
+} from "./core-assertions.js";
 import {
   analyzePngVisualMetrics, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality, persistViewportQualityFrames,
   type ViewportQuality,
 } from "./quality-gate.js";
+
+it("exercises a visible author-defined touch movement control instead of an inert canvas", async () => {
+  class Canvas {}
+  const button = {
+    getBoundingClientRect: () => ({ left: 60, top: 600, width: 40, height: 40 }),
+    contains: (hit: unknown) => hit === button,
+  };
+  const context = createContext({
+    HTMLCanvasElement: Canvas,
+    innerWidth: 390,
+    document: {
+      querySelectorAll: (selector: string) => selector.includes("move-forward") ? [button] : [],
+      elementFromPoint: () => button,
+    },
+  });
+  const target = runInContext(inPageQualityInputTarget(true), context);
+  expect(target).toEqual({ x: 80, y: 622, endX: 80, endY: 622, heldMovement: true });
+  vi.useFakeTimers();
+  try {
+    const send = vi.fn(async () => {});
+    const observe = vi.fn(async () => {});
+    const probe = withQualityGameplayInput(send, target, true, observe);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(observe).toHaveBeenCalledOnce();
+    expect(send.mock.calls).toEqual([["Input.dispatchTouchEvent", {
+      type: "touchStart", touchPoints: [{ x: 80, y: 622, id: 1 }],
+    }]]);
+    await vi.advanceTimersByTimeAsync(240);
+    await probe;
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    send.mockClear();
+    observe.mockClear();
+    await withQualityGameplayInput(send, null, true, observe);
+    expect(send).not.toHaveBeenCalled();
+    expect(observe).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
