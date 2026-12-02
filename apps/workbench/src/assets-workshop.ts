@@ -277,7 +277,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   }
 
   function isVisualSlotKind(kind: string): boolean {
-    return kind === "sprite" || kind === "spritesheet" || kind === "poster";
+    return kind === "sprite" || kind === "spritesheet" || kind === "background" || kind === "poster";
   }
 
   function populateImageSwatch(
@@ -1662,6 +1662,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         promptInput.setAttribute("aria-label", "描述候选贴图");
         promptInput.placeholder = slot.kind === "poster"
           ? `描述想要的「${slot.label}」（已自动带上游戏主题与配色，无需手写标题文字）…`
+          : slot.kind === "background" ? "描述玩家视角中的环境、光线和交互区域…"
           : `描述想要的新「${slot.label}」（如：发光的蒸汽朋克飞艇，俯视角透明底）…`;
         promptInput.addEventListener("input", () => {
           draft.prompt = promptInput.value;

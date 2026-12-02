@@ -25,7 +25,9 @@ import {
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
+  buildSlotImagePrompt,
   enrichImagePrompt,
+  inferSlotAspectRatio,
   type ArtDirection,
   type AudioAssetGenerationOutcome,
   type MediaAssetOperationResult,
@@ -56,6 +58,10 @@ import {
 import type { GodotControlledToolsCallbacks } from "./tools.js";
 
 export interface CandidatePlaytestToolOutput {
+  reviewContext?: {
+    creatorRequest?: string; signatureMoment?: string; intendedResult?: string; frames: string[];
+    observedActions: Array<{ viewport: string; passed: boolean; detail: string }>;
+  };
   qualityAssessment?: import("@pressmake/protocol").QualityAssessment;
   ok: boolean;
   promotable: boolean;
@@ -660,6 +666,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
         type: "object",
         properties: {
           prompt: { type: "string", description: "Detailed visual description of the image to generate" },
+          slotId: { type: "string", description: "Existing manifest slot. Its purpose and dimensions guide generation." },
+          assetKind: { type: "string", enum: ["sprite", "spritesheet", "background", "poster"], description: "Image role for a new asset without a manifest slot." },
           outputPath: {
             type: "string",
             description: "Workspace-relative image path ending in .png, .jpg, .jpeg, or .webp",
@@ -935,6 +943,8 @@ export async function executeUnifiedHostTool(
         gateReasons: out.gateReasons ?? [],
         summary: out.summary,
         qualityAssessment: out.qualityAssessment ?? null,
+        ...(out.reviewContext ? { reviewContext: out.reviewContext } : {}),
+        assessmentScope: "Engineering checks. Inspect attached playing and action frames against the creator brief.",
         attachedScreenshots: images.length,
       };
       return {
@@ -1046,20 +1056,40 @@ export async function executeUnifiedHostTool(
         dataBase64: string;
         mediaType?: "image/png" | "image/jpeg" | "image/webp";
       }> = [];
-      if (Array.isArray(rawArgs.referencePaths)) {
-        for (const item of rawArgs.referencePaths.slice(0, 6)) {
-          if (typeof item !== "string" || !item.trim()) continue;
-          const safeRef = assertSafeRelativePosixPath(item.trim());
-          const refBytes = await ctx.ops.readBytes(safeRef, { maxFileBytes: 16 * 1024 * 1024 });
-          const sniffed = sniffImageMediaType(refBytes);
-          if (!sniffed) {
-            throw new Error(`Reference image "${safeRef}" is not a valid PNG, JPEG, or WebP file`);
-          }
-          referenceImages.push({
-            dataBase64: refBytes.toString("base64"),
-            mediaType: sniffed,
-          });
+      const ignoreArtDirection = rawArgs.ignoreArtDirection === true;
+      let design: import("@pressmake/protocol").DesignConstraints | undefined;
+      if (!ignoreArtDirection) {
+        const raw = await ctx.ops.readText("design-constraints.json").catch(() => undefined);
+        if (raw) design = DesignConstraintsSchema.safeParse(JSON.parse(raw)).data;
+      }
+      const slotId = typeof rawArgs.slotId === "string" ? rawArgs.slotId.trim() : "";
+      const referenceHashes = design?.visualDirection.referenceAssetHashes ?? [];
+      const manifest = slotId || (!Array.isArray(rawArgs.referencePaths) && referenceHashes.length)
+        ? AssetsManifestSchema.parse(JSON.parse(await ctx.ops.readText("src/assets.manifest.json"))) : undefined;
+      const imageKinds = ["sprite", "spritesheet", "background", "poster"];
+      const slot = slotId ? manifest?.slots.find(entry => entry.slotId === slotId) : undefined;
+      if (slotId && (!slot || !imageKinds.includes(slot.kind))) throw new Error("Unknown image slot: " + slotId);
+      const kind = typeof rawArgs.assetKind === "string" && imageKinds.includes(rawArgs.assetKind) ? rawArgs.assetKind : undefined;
+      const target = slot ?? (kind ? { slotId: safeOutputPath, kind } : undefined);
+      const requestedRefs = Array.isArray(rawArgs.referencePaths)
+        ? rawArgs.referencePaths.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+        : undefined;
+      const references = new Map<string, string | undefined>();
+      if (requestedRefs) {
+        for (const item of requestedRefs.slice(0, 6)) references.set(assertSafeRelativePosixPath(item.trim()), undefined);
+      } else if (manifest && referenceHashes.length) {
+        for (const hash of referenceHashes) {
+          const reference = manifest.slots.find(entry => entry.adoptedHash === hash && imageKinds.includes(entry.kind));
+          if (reference) references.set(reference.adoptedPath, hash);
+          if (references.size === 6) break;
         }
+      }
+      for (const [safeRef, hash] of references) {
+        const bytes = await ctx.ops.readBytes(safeRef, { maxFileBytes: 16 * 1024 * 1024 });
+        if (hash && sha256Hex(bytes) !== hash) throw new Error("Selected art reference changed: " + safeRef);
+        const mediaType = sniffImageMediaType(bytes);
+        if (!mediaType) throw new Error("Invalid PNG, JPEG or WebP reference: " + safeRef);
+        referenceImages.push({ dataBase64: bytes.toString("base64"), mediaType });
       }
 
       const providerId =
@@ -1071,23 +1101,23 @@ export async function executeUnifiedHostTool(
           ? rawArgs.modelId.trim()
           : undefined;
 
-      const ignoreArtDirection = rawArgs.ignoreArtDirection === true;
-      let artDirection = ignoreArtDirection ? null : ctx.baselineArtDirection;
-      if (artDirection === undefined) {
-        try {
-          const dcRaw = await ctx.ops.readText("design-constraints.json");
-          artDirection = DesignConstraintsSchema.parse(JSON.parse(dcRaw)).artDirection;
-        } catch {
-          // Standalone sessions may have no design-constraints.json.
-        }
+      const artDirection = ignoreArtDirection ? null
+        : ctx.baselineArtDirection === undefined ? design?.artDirection : ctx.baselineArtDirection;
+      const { prompt: styledPrompt, appliedArtDirection } = enrichImagePrompt(prompt, artDirection);
+      // A creator-owned style override always wins. Add authored scene context only to originals.
+      let effectivePrompt = styledPrompt;
+      if (target || design?.creatorRequest || design?.experienceProbe) {
+        const context = design ? { ...design, artDirection: undefined } : null;
+        const productionPrompt = buildSlotImagePrompt({ basePrompt: prompt, constraints: context, ...(target ? { slot: target } : {}) });
+        effectivePrompt = enrichImagePrompt(productionPrompt, artDirection).prompt;
       }
-      const { prompt: effectivePrompt, appliedArtDirection } = enrichImagePrompt(prompt, artDirection);
+      const targetAspect = aspectRatio ?? (target ? inferSlotAspectRatio(target) : undefined);
 
       const generated = await ctx.callbacks.generateImage({
         prompt: effectivePrompt,
         ...(providerId ? { providerId } : {}),
         ...(modelId ? { modelId } : {}),
-        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(targetAspect ? { aspectRatio: targetAspect } : {}),
         ...(transparentBackground !== undefined ? { transparentBackground } : {}),
         ...(referenceImages.length ? { referenceImages } : {}),
         ...(ctx.signal ? { signal: ctx.signal } : {}),

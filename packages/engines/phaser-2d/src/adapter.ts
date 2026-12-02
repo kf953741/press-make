@@ -542,6 +542,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       ...(project.skeletonId === "cozy-garden" ? { gameplayMode: "sandbox-pointer" as const } : {}),
+      ...(project.skeletonId === "blank" && project.archetypeId ? { gameplayMode: "generic-interactive" as const } : {}),
       defaultSeed: 42,
       defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "cove-main",
     };

@@ -1,3 +1,4 @@
+import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
 import { collectViewportQuality, type ViewportQuality } from "./quality-gate.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -564,7 +565,7 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError && probe.hasHook) {
-        await page.evaluate(inPageInstallRecorder(gameplayMode));
+        await page.evaluate(inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)));
       }
 
       let startInteractionError: string | undefined;
@@ -613,6 +614,9 @@ export class PlaywrightPlaytestRunner {
       startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
 
       if (startOk && probe.hasHook) {
+        if (params.profile.experienceProbe) {
+          await page.waitForTimeout(replayControlDuration(params.profile.experienceProbe, vp));
+        }
         await waitForRecordedTick(page, 36, 3500);
         const drained = await drainRecordedTrajectory(page, gameplayMode);
         ctrlDrained = {
@@ -679,6 +683,8 @@ export class PlaywrightPlaytestRunner {
 
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
       let inputInteractionError: string | undefined;
+      let probeResult: string | undefined;
+      let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
       let snapInputEnd: GameSnapshot | null = null;
@@ -707,7 +713,7 @@ export class PlaywrightPlaytestRunner {
             )
             .catch(() => {});
           await page.waitForTimeout(160);
-          await page.evaluate(inPageInstallRecorder(gameplayMode));
+          await page.evaluate(inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)));
 
           // Start via the EXACT same `#btn-start` cold path as Phase A!
           await triggerRealStart(inputContext, page, vp, trace);
@@ -728,7 +734,26 @@ export class PlaywrightPlaytestRunner {
 
           await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
           const firstInputTraceIndex = trace.length;
-          if (vp.hasTouch) {
+          if (params.profile.experienceProbe) {
+            const probe = params.profile.experienceProbe;
+            const before = path.join(params.framesDir, "02-" + vp.id + "-before-input.png");
+            decodeStandardPngRgba(await page.screenshot({ path: before }));
+            beforeInputFrame = before;
+            frames.push(before);
+
+            const cdp = await inputContext.newCDPSession(page);
+            try {
+              probeResult = await replayExperience(probe, vp, {
+                send: (method, args) => cdp.send(method, args),
+                evaluate: script => page.evaluate(script),
+                readSnapshot: async () => { const r = await readSnapshotSafe(page); return r.ok ? r.snapshot : null; },
+                pause: ms => page.waitForTimeout(ms),
+              }, trace);
+            } finally { await cdp.detach().catch(() => {}); }
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
+            inputDrained.points.push(...drained.points);
+            inputDrained.violations.push(...drained.violations);
+          } else if (vp.hasTouch) {
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
             const startTick = snapInputStart?.tick ?? 1;
@@ -889,6 +914,19 @@ export class PlaywrightPlaytestRunner {
       }
 
       // Assertion 5: real_input_moves_player (identical cold-start baseline + zero missing telemetry + exact same-tick!)
+      if (params.profile.experienceProbe) {
+        const outcome = await assessExperienceResult({
+          probe: params.profile.experienceProbe, result: probeResult, error: inputInteractionError,
+          control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
+          before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
+        });
+        assertions.push({
+          id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
+          mandatory: true, ...outcome,
+          ...(capturedAction ? { screenshotPath: frameAction } : {}),
+        });
+      }
+
       const inputCheck = inputInteractionError
         ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
         : evaluateSameTickDifferential(

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
-import { isValidSha256Hex } from "./codec.js";
-import { StableObjectRefSchema } from "./creative.js";
+import { canonicalJson, isValidSha256Hex } from "./codec.js";
+import { ExperienceProbeSchema, StableObjectRefSchema } from "./creative.js";
 import type { PlaytestProfile } from "./engine.js";
 import { FailedCandidateBaselineSchema } from "./turn.js";
 
@@ -53,9 +53,7 @@ export const QualityAssessmentSchema = z.object({
       a.checks.some(c => c.required && !c.passed))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Deliverable requires all applicable quality checks to pass" });
   }
-}).transform(a => ({
-  ...a, ...(a.tier === "deliverable" ? { productionStage: "critic-verified" as const } : {}),
-}));
+});
 export type QualityAssessment = z.infer<typeof QualityAssessmentSchema>;
 
 export const RenderModeSchema = z.enum(["hardware", "software", "unknown"]);
@@ -135,6 +133,11 @@ export type RuntimeEnvironmentInfo = z.infer<typeof RuntimeEnvironmentInfoSchema
 
 export const InputTraceStepSchema = z.discriminatedUnion("action", [
   z.object({
+    tick: SafeNonNegativeIntSchema, action: z.literal("pointer_drag"),
+    xRatio: z.number().min(0).max(1), yRatio: z.number().min(0).max(1),
+    toXRatio: z.number().min(0).max(1), toYRatio: z.number().min(0).max(1),
+  }),
+  z.object({
     tick: SafeNonNegativeIntSchema,
     action: z.literal("key_down"),
     key: z.string().min(1),
@@ -196,6 +199,8 @@ export const PlaytestEvidenceSchema = z
     pageErrors: z.array(z.string()),
     durationMs: SafeNonNegativeIntSchema,
     qualityAssessment: QualityAssessmentSchema.optional(),
+    /** The authored intent and replay instructions. Actual outcomes are recorded per viewport in assertions. */
+    experienceProbe: ExperienceProbeSchema.optional(),
     createdAt: z.string().datetime(),
   })
   .superRefine((ev, ctx) => {
@@ -384,6 +389,14 @@ export function evaluatePromotionGate(
   // Older evidence remains readable. New promotions require a listed frame associated
   // with each required viewport and cannot use the same frame to cover two viewports.
   const listedFrames = new Set(ev.contactSheetPaths.filter((frame) => /\.png$/i.test(frame.trim())));
+  if (profile.experienceProbe) {
+    const expectedProbe = ExperienceProbeSchema.safeParse(profile.experienceProbe);
+    if (!expectedProbe.success || !ev.experienceProbe || canonicalJson(expectedProbe.data) !== canonicalJson(ev.experienceProbe)) {
+      reasons.push("Evidence does not match the representative action in the sealed design");
+    }
+  }
+  const requiredAssertions = new Set(profile.mandatoryAssertions);
+  if (profile.experienceProbe || ev.experienceProbe) requiredAssertions.add("representative_action_replayed");
   const frameOwners = new Map<string, Set<string>>();
   for (const assertion of ev.assertions) {
     const frame = assertion.screenshotPath;
@@ -410,10 +423,12 @@ export function evaluatePromotionGate(
     if (profile.requiresWebGL && !env.webgl2Available) {
       reasons.push(`WebGL2 unavailable on required viewport: ${vp.id}`);
     }
-    for (const mandatoryId of profile.mandatoryAssertions) {
+    for (const mandatoryId of requiredAssertions) {
       const result = assertionByKey.get(`${vp.id}:${mandatoryId}`);
       if (!result) {
         reasons.push(`Missing mandatory assertion "${mandatoryId}" on viewport "${vp.id}"`);
+      } else if (mandatoryId === "representative_action_replayed" && (!result.screenshotPath || !listedFrames.has(result.screenshotPath) || frameOwners.get(result.screenshotPath)?.size !== 1)) {
+        reasons.push(`Missing representative action frame on viewport ${vp.id}`);
       } else if (!result.passed) {
         reasons.push(
           `Failed mandatory assertion "${mandatoryId}" on viewport "${vp.id}"${result.message ? `: ${result.message}` : ""}`,

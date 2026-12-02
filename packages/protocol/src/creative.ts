@@ -189,7 +189,7 @@ export function buildSlotImagePrompt(params: {
 
   const c = params.constraints;
   const gameTitle = c?.gameTitle?.trim() || params.projectName?.trim() || "";
-  const isBackdrop = params.slot?.kind === "poster" || params.slot?.kind === "background";
+  const isPoster = params.slot?.kind === "poster";
 
   const contextParts: string[] = [];
   if (gameTitle) contextParts.push(`Game title: ${gameTitle}`);
@@ -206,7 +206,7 @@ export function buildSlotImagePrompt(params: {
     if (c.visualDirection.camera.trim()) {
       contextParts.push(`Visual perspective: ${c.visualDirection.camera.trim()}`);
     }
-    if (isBackdrop && c.visualDirection.uiSafeZones.trim()) {
+    if (isPoster && c.visualDirection.uiSafeZones.trim()) {
       contextParts.push(`Title/UI safe zones: ${c.visualDirection.uiSafeZones.trim()}`);
     }
   }
@@ -218,10 +218,17 @@ export function buildSlotImagePrompt(params: {
     const slotParts: string[] = [];
     const label = params.slot.label?.trim() || params.slot.slotId;
     slotParts.push(`Slot: ${label} (${params.slot.kind})`);
-    if (isBackdrop) {
+    if (params.slot.expectedWidth && params.slot.expectedHeight) {
+      slotParts.push("Asset dimensions: " + params.slot.expectedWidth + " × " + params.slot.expectedHeight);
+    }
+    if (isPoster) {
       slotParts.push(
-        "Full-bleed widescreen key art filling the entire frame to the edges; match the game's theme, vehicles/characters, and atmosphere faithfully; do NOT render any text, title letters, logos, UI buttons, or watermarks",
+        "Full-bleed title artwork filling the requested aspect ratio to the edges; match the game's theme, vehicles/characters, and atmosphere faithfully; do NOT render any text, title letters, logos, UI buttons, or watermarks",
       );
+    } else if (params.slot.kind === "background") {
+      slotParts.push("In-game scenery at the player camera angle. Keep interactive objects separate and leave clear space behind them; match the playfield proportions and layer depth.");
+    } else if (params.slot.kind === "spritesheet") {
+      slotParts.push("Keep a consistent camera, scale, anchor and lighting across animation frames and match the specified grid.");
     } else if (params.slot.kind === "sprite") {
       slotParts.push("Single centered game sprite matching the game's theme and art style, clean silhouette, no text");
     }
@@ -309,11 +316,33 @@ export function parseSkillMentions(
   return found;
 }
 
+const replayRatio = z.number().finite().min(0).max(1);
+const replayPoint = z.union([
+  z.object({ x: replayRatio, y: replayRatio }).strict(),
+  z.object({ target: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/) }).strict(),
+]);
+const replayInput = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("tap"), at: replayPoint }).strict(),
+  z.object({ type: z.literal("drag"), from: replayPoint, to: replayPoint }).strict(),
+  z.object({ type: z.literal("key"), code: z.string().regex(/^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|Space|Enter)$/),
+    holdMs: z.number().int().min(0).max(1200).optional() }).strict(),
+]);
+export const ExperienceProbeSchema = z.object({
+  action: z.string().trim().min(1).max(320),
+  expected: z.string().trim().min(1).max(500),
+  metric: z.object({ name: z.string().trim().min(1).max(80), equals: z.union([z.string().max(120), z.boolean(), z.number().finite()]) }).strict().optional(),
+  settleMs: z.number().int().min(0).max(1500).optional(),
+  desktop: z.array(replayInput).min(1).max(6),
+  mobile: z.array(replayInput).min(1).max(6).refine(inputs => inputs.every(input => input.type !== "key"), "Mobile replay requires touch inputs"),
+}).strict();
+export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
+
 export const DesignConstraintsSchema = z
   .object({
     schemaVersion: z.literal(1),
     gameTitle: z.string().min(1),
     engineId: z.string().min(1),
+    creatorRequest: z.string().trim().min(1).max(12_000).optional(),
     coreFantasy: z.string().min(1),
     coreLoop: z.string().min(1),
     keyChoices: z.array(z.string().min(1)).min(1),
@@ -343,6 +372,7 @@ export const DesignConstraintsSchema = z
     archetypeId: z.string().min(1).max(64).optional(),
     /** Optional signature player moment locked during Director Specification stage. */
     signatureMoment: z.string().max(400).optional(),
+    experienceProbe: ExperienceProbeSchema.optional(),
     /** A source file records progress. Verification belongs to digest-bound playtest evidence. */
     productionStage: z.enum(["director", "art-bible", "assets", "runtime", "vertical-slice", "critic-verified"])
       .transform(stage => stage === "critic-verified" ? "vertical-slice" : stage).optional(),
@@ -571,6 +601,7 @@ export type StableObjectRef = z.infer<typeof StableObjectRefSchema>;
 export const AssetKindSchema = z.enum([
   "sprite",
   "spritesheet",
+  "background",
   "poster",
   "audio",
   "model3d",

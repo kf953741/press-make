@@ -46,8 +46,13 @@ it.each([
   await initStudioProject({ targetDir: projectDir, name: "Vehicle", initialPrompt: prompt, playtestSuiteVersion: playtest.suiteVersion });
   const opened = await openStudioProject({ projectDir, playtest });
   try {
-    expect(opened.project).toMatchObject({ engineId: "three-3d", skeletonId: "sand-kite-rescue", archetypeId });
-    expect(opened.ledger.getProjectPolicy(opened.project.projectId)?.profile).toMatchObject({ archetypeId });
+    expect(opened.project).toMatchObject({ engineId: "three-3d", skeletonId: "blank", archetypeId });
+    expect(opened.ledger.getProjectPolicy(opened.project.projectId)?.profile).toMatchObject({
+      archetypeId, gameplayMode: "generic-interactive", defaultSceneId: "main",
+    });
+    const design = JSON.parse(await readFile(path.join(projectDir, "design-constraints.json"), "utf8"));
+    expect(design.creatorRequest).toBe(prompt);
+    expect(design.lockedRules).toEqual([]);
     expect(opened.engine.playtestProfile(opened.project)).toMatchObject({ archetypeId });
     expect(opened.ledger.renameProject(opened.project.projectId, "Renamed").archetypeId).toBe(archetypeId);
   } finally { opened.ledger.close(); }
@@ -367,7 +372,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
   );
 
   it(
-    "routes a one-sentence 3D desert rescue prompt to @pressmake/three-runtime (zero Frostburn files) and passes Deliverable Quality Gate",
+    "builds and gates the explicitly requested Sand Kite Rescue template without Frostburn files",
     async () => {
       const playtest = new PlaywrightPlaytestRunner();
       const root = await makeTempDir("pm-one-sentence-kite-");
@@ -375,7 +380,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       const { project, canonicalWorkspaceDir } = await initStudioProject({
         targetDir: projectDir,
         name: "沙海风筝救援",
-        initialPrompt: "做一个在沙海里用风筝滑沙救人的 3D 游戏",
+        initialPrompt: "使用沙海风筝救援模板",
         playtestSuiteVersion: playtest.suiteVersion,
       });
 

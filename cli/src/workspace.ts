@@ -1,12 +1,10 @@
-import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   buildPlayOriginUrl,
-  findThreeRuntimeArchetype,
+  resolvePromptStart,
   QualityTierSchema,
-  routePromptToArchetype,
   type CodingSession,
   type EngineAdapter,
   type ProjectMeta,
@@ -15,6 +13,7 @@ import {
 import {
   LocalCasStore,
   LocalLedger,
+  readDesignConstraintsFromSourceRev,
   TurnOrchestrator,
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
@@ -31,7 +30,7 @@ import {
   criticalPublishAssetPaths,
   createStudioEngineAdapter,
   findStudioTemplate,
-  inferEngineIdForSkeleton,
+  initStudioProject,
   redactSecrets,
   type DeployProviderId,
   type DeployReceipt,
@@ -57,178 +56,18 @@ export async function initLocalProject(params: {
   targetDir: string;
   name: string;
   skeletonId?: string;
-  archetypeId?: string;
+  initialPrompt?: string;
 }): Promise<{ project: ProjectMeta; workspaceDir: string }> {
-  const resolvedSkeletonId = params.skeletonId?.trim() ?? "sunlit-cove";
-  if (!resolvedSkeletonId) throw new Error("--skeleton requires a non-empty template ID");
-  if (resolvedSkeletonId !== "blank" && !findStudioTemplate(resolvedSkeletonId)) {
-    throw new Error(`Unknown skeleton "${resolvedSkeletonId}". Run pressmake --help for available templates.`);
+  const skeletonId = params.skeletonId?.trim();
+  if (skeletonId === "") throw new Error("--skeleton requires a non-empty template ID");
+  if (skeletonId && skeletonId !== "blank" && !findStudioTemplate(skeletonId)) {
+    throw new Error('Unknown skeleton "' + skeletonId + '". Run pressmake --help for available templates.');
   }
-  const engine = createStudioEngineAdapter(inferEngineIdForSkeleton(resolvedSkeletonId));
-  const playtest = new PlaywrightPlaytestRunner();
-
-  const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir);
-  await assertNoSymlinkPath(workspaceDir, { leaf: "directory", allowMissing: true });
-  const metaDir = path.join(workspaceDir, META_DIR_NAME);
-
-  let createdWorkspaceDir = false;
-  try {
-    const st = await lstat(workspaceDir);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refusing to initialize symlink target directory: ${params.targetDir}`);
-    }
-    if (!st.isDirectory()) {
-      throw new Error(`Init target exists and is not a directory: ${params.targetDir}`);
-    }
-    const entries = (await readdir(workspaceDir)).filter((e) => e !== ".DS_Store");
-    if (entries.includes(META_DIR_NAME)) {
-      throw new Error(
-        `Directory "${workspaceDir}" is already an initialized Press Make project; refusing to overwrite`,
-      );
-    }
-    if (entries.length > 0) {
-      throw new Error(
-        `Directory "${workspaceDir}" is not empty (${entries.length} existing entry/entries); refusing to overwrite`,
-      );
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      await mkdir(workspaceDir, { recursive: true });
-      createdWorkspaceDir = true;
-    } else {
-      throw err;
-    }
-  }
-
-  // Atomic OS-kernel exclusive claim: concurrent `init` on same empty dir fails immediately with EEXIST!
-  try {
-    await mkdir(metaDir, { recursive: false });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new Error(
-        `Directory "${workspaceDir}" is already an initialized Press Make project (or concurrent init in progress)`,
-      );
-    }
-    throw err;
-  }
-
-  const createdFiles: string[] = [];
-  const createdDirs: string[] = [];
-  const scaffoldTmp = path.join(metaDir, ".scaffold-tmp");
-
-  async function promoteScaffoldExclusively(srcDir: string, dstDir: string): Promise<void> {
-    const entries = await readdir(srcDir, { withFileTypes: true });
-    for (const ent of entries) {
-      const srcChild = path.join(srcDir, ent.name);
-      const dstChild = path.join(dstDir, ent.name);
-      if (ent.isDirectory()) {
-        // Atomic kernel-enforced mkdir(recursive:false) -> EEXIST if user created dir/file concurrently!
-        await mkdir(dstChild, { recursive: false });
-        createdDirs.push(dstChild);
-        await promoteScaffoldExclusively(srcChild, dstChild);
-      } else {
-        const bytes = await readFile(srcChild);
-        // Atomic kernel-enforced O_CREAT | O_EXCL -> EEXIST if user created file concurrently (NEVER overwrites)!
-        const fh = await open(
-          dstChild,
-          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-          0o644,
-        );
-        // Register immediately after exclusive create succeeds so even a mid-write ENOSPC/I/O error unlinks the partial file!
-        createdFiles.push(dstChild);
-        try {
-          await fh.writeFile(bytes);
-        } finally {
-          await fh.close();
-        }
-      }
-    }
-  }
-
-  try {
-    const postClaimEntries = (await readdir(workspaceDir)).filter(
-      (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
-    );
-    if (postClaimEntries.length > 0) {
-      throw new Error(
-        `Directory "${workspaceDir}" is not empty (${postClaimEntries.length} existing entry/entries); refusing to overwrite`,
-      );
-    }
-
-    // P0-2: Scaffold into private staging inside `.pressmake/.scaffold-tmp` FIRST, then promote every
-    // directory via atomic `mkdir(recursive:false)` and every file via atomic `O_CREAT | O_EXCL`!
-    await mkdir(scaffoldTmp, { recursive: false });
-    await engine.scaffold(scaffoldTmp, resolvedSkeletonId, params.name);
-
-    const prePromoteEntries = (await readdir(workspaceDir)).filter(
-      (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
-    );
-    if (prePromoteEntries.length > 0) {
-      throw new Error(
-        `Directory "${workspaceDir}" is not empty (${prePromoteEntries.length} existing entry/entries); refusing to overwrite`,
-      );
-    }
-
-    await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
-    await rm(scaffoldTmp, { recursive: true, force: true });
-
-    const project: ProjectMeta = {
-      projectId: `pm-${randomUUID().slice(0, 8)}`,
-      name: params.name,
-      engineId: engine.id,
-      skeletonId: resolvedSkeletonId,
-      ...(params.archetypeId ? { archetypeId: params.archetypeId } : {}),
-      servingProfile: "standard-static",
-      createdAt: new Date().toISOString(),
-    };
-
-    const projectJsonPath = path.join(metaDir, PROJECT_JSON);
-    const fh = await open(
-      projectJsonPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-      0o644,
-    );
-    try {
-      await fh.writeFile(`${JSON.stringify(project, null, 2)}\n`, "utf8");
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-
-    const canonicalWorkspaceDir = await realpath(workspaceDir);
-    assertLocalNonNetworkRoot(canonicalWorkspaceDir);
-    const canonicalMetaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
-    const ledger = new LocalLedger(path.join(canonicalMetaDir, "ledger.sqlite"));
-    const store = new LocalCasStore(path.join(canonicalMetaDir, "cas"));
-    try {
-      await store.init();
-      const policy = {
-        profile: engine.playtestProfile(project),
-        expectedSuiteVersion: playtest.suiteVersion,
-      };
-      ledger.createProject(project, policy);
-      const snap = await store.snapshotSource(workspaceDir);
-      ledger.setProjectBaseline(project.projectId, snap.sourceRev, makeIdleSnapshot());
-    } finally {
-      ledger.close();
-    }
-
-    return { project, workspaceDir };
-  } catch (err) {
-    // Delete ONLY the exact files we created (`unlink`) and ONLY empty dirs we created (`rmdir` — fails
-    // with ENOTEMPTY if any user file was added inside e.g. `src/`!), NEVER recursive `rm` on workspace!
-    for (let i = createdFiles.length - 1; i >= 0; i--) {
-      await unlink(createdFiles[i]!).catch(() => {});
-    }
-    for (let i = createdDirs.length - 1; i >= 0; i--) {
-      await rmdir(createdDirs[i]!).catch(() => {});
-    }
-    await rm(metaDir, { recursive: true, force: true }).catch(() => {});
-    if (createdWorkspaceDir) {
-      await rmdir(workspaceDir).catch(() => {});
-    }
-    throw err;
-  }
+  return initStudioProject({
+    ...params,
+    ...(skeletonId ? { skeletonId } : {}),
+    playtestSuiteVersion: new PlaywrightPlaytestRunner().suiteVersion,
+  });
 }
 
 export async function openLocalProject(
@@ -381,22 +220,22 @@ export async function runCliCommand(
       const { dir: targetDir, values } = parseProjectArgs(rest, ["--skeleton", "--prompt", "--name"]);
       const explicitSkeleton = values.get("--skeleton");
       const promptArg = values.get("--prompt");
-      const route = !explicitSkeleton && promptArg ? routePromptToArchetype(promptArg, { preferThreeRuntime: true }) : null;
+      const route = !explicitSkeleton && promptArg ? resolvePromptStart(promptArg) : null;
       const skeletonId = explicitSkeleton ?? route?.skeletonId;
       const templateMeta = findStudioTemplate(skeletonId);
-      const name = values.get("--name") ?? templateMeta?.name ?? "Sunlit Cove";
+      const name = values.get("--name") ?? templateMeta?.name ?? (promptArg ? "Original Game" : "Sunlit Cove");
       const { project, workspaceDir } = await initLocalProject({
         targetDir,
         name,
-        ...(skeletonId !== undefined ? { skeletonId } : {}),
-        ...(route && findThreeRuntimeArchetype(route.archetypeId) ? { archetypeId: route.archetypeId } : {}),
+        ...(explicitSkeleton ? { skeletonId: explicitSkeleton } : {}),
+        ...(promptArg ? { initialPrompt: promptArg } : {}),
       });
       return {
         exitCode: 0,
         stdout: [
           `Initialized Press Make project "${project.name}" (${project.projectId}) at ${workspaceDir}`,
           `Engine: ${project.engineId} | Skeleton: ${project.skeletonId}`,
-          ...(route ? [`Routed archetype: ${route.archetypeId} (confidence=${route.confidence})`] : []),
+          ...(project.archetypeId ? [`Routed archetype: ${project.archetypeId}`] : []),
         ].join("\n"),
         stderr: "",
       };
@@ -536,7 +375,9 @@ export async function runCliCommand(
         const needs3DQuality = minimumTier !== undefined &&
           (policy.profile.engineId === "three-3d" || policy.profile.skeletonId === "puzzle-room-3d" ||
             (policy.profile.engineId === "godot-4" && policy.profile.defaultSceneId === "puzzle-room-main"));
-        const profile = needs3DQuality ? { ...policy.profile, requireHardware3D: true } : policy.profile;
+        const design = await readDesignConstraintsFromSourceRev(ctx.store, sourceRev);
+        const profile = { ...policy.profile, ...(needs3DQuality ? { requireHardware3D: true } : {}),
+          ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}) };
         const evDir = path.join(ctx.store.evidenceDir, `cli-${Date.now()}`);
         const evidence = await ctx.playtest.run({
           artifact: sealed,
@@ -563,6 +404,7 @@ export async function runCliCommand(
                 assertionsPassed: passed,
                 assertionsTotal: evidence.assertions.length,
                 qualityAssessment: qa ?? null,
+                experienceProbe: evidence.experienceProbe ?? null,
                 evidenceDir: evDir,
               },
               null,
@@ -577,7 +419,7 @@ export async function runCliCommand(
             `Playtest ${ok ? "PASSED" : "FAILED"} (${evidence.verificationLevel}) in ${evidence.durationMs}ms`,
             `  artifactLabel: ${sealed.artifactDigestLabel}`,
             `  assertions:    ${passed}/${evidence.assertions.length}`,
-            ...(qa ? [`  quality:       ${qa.tier} (${qa.score0to10}/10, backend=${qa.renderBackend})`] : []),
+            ...(qa ? [`  engineering:   ${qa.tier} (${qa.score0to10}/10, backend=${qa.renderBackend})`] : []),
             `  frames:        ${evidence.contactSheetPaths.length} PNG(s) in ${evDir}/frames`,
             ...evidence.assertions
               .filter((a) => !a.passed)

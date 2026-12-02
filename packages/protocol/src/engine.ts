@@ -1,3 +1,4 @@
+import type { ExperienceProbe } from "./creative.js";
 import type { BuiltArtifact, RunLimits, ServingProfile, ValidationReport } from "./artifact.js";
 
 export type EngineId = "phaser-2d" | "three-3d" | "godot-4" | (string & {});
@@ -33,6 +34,8 @@ export interface PlaytestProfile {
   waivedConsolePatterns?: readonly string[];
   /** Gameplay verification contract (`"action"` default; `"sandbox-pointer"` for click/drag builders & puzzles; `"generic-interactive"` for any interactive game without action-specific metrics). */
   gameplayMode?: "action" | "sandbox-pointer" | "generic-interactive";
+  /** Per-build diagnostic inputs, derived from the sealed design, separate from trusted policy. */
+  experienceProbe?: ExperienceProbe;
   defaultSeed: number;
   defaultSceneId: string;
 }

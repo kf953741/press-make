@@ -654,7 +654,7 @@ export function registerDesktopIpc(params: {
       name: req.name,
       ...(req.initialPrompt && !req.skeletonId
         ? { initialPrompt: req.initialPrompt, ...(req.engineId ? { engineId: req.engineId } : {}) }
-        : { engineId: resolvedEngine, skeletonId: resolvedSkeleton }),
+        : { engineId: resolvedEngine, skeletonId: resolvedSkeleton, ...(req.initialPrompt ? { initialPrompt: req.initialPrompt } : {}) }),
       autoBootstrapV1: resolvedSkeleton === "blank" ? false : req.autoBootstrapV1,
     }));
   }));

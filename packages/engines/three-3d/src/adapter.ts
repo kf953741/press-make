@@ -569,6 +569,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         "restart_resets_state_cleanly",
         "no_horizontal_overflow",
       ],
+      ...(project.skeletonId === "blank" && project.archetypeId ? { gameplayMode: "generic-interactive" as const } : {}),
       defaultSeed: 42,
       defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "sky-archipelago",
     };

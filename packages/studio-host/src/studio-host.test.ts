@@ -148,6 +148,7 @@ function makePassingPlaytestExecutor(hooks?: {
         seed: params.seed,
         startSceneId: params.startSceneId,
         gameplayMode: params.profile.gameplayMode ?? "action",
+        ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
         hookDetected: true,
         smokePromotionAuthorized: false,
         verificationLevel: "gameplay_verified",
@@ -163,7 +164,7 @@ function makePassingPlaytestExecutor(hooks?: {
           viewportHeight: vp.height,
         })),
         assertions: params.profile.viewports.flatMap((vp) =>
-          params.profile.mandatoryAssertions.map((id) => ({
+          [...params.profile.mandatoryAssertions, ...(params.profile.experienceProbe ? ["representative_action_replayed"] : [])].map((id) => ({
             id,
             viewportId: vp.id,
             name: id,
@@ -3803,7 +3804,13 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               };
             }
             attempts.push(req);
-            return attempts.length === 1 ? { ...result, errorMessage: "HTTP 503 unavailable" } : result;
+            if (attempts.length === 1) return { ...result, errorMessage: "HTTP 503 unavailable" };
+            const file = path.join(req.workspaceDir, "design-constraints.json");
+            const design = JSON.parse(await readFile(file, "utf8"));
+            design.experienceProbe = { action: "Draw", expected: "The chosen pixel changes color",
+              desktop: [{ type: "tap", at: { x: 0.5, y: 0.5 } }], mobile: [{ type: "tap", at: { x: 0.5, y: 0.5 } }] };
+            await writeFile(file, JSON.stringify(design));
+            return result;
           },
         };
       },
@@ -3848,6 +3855,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const retry = await host.submitAgentTurn(approval);
       expect(retry.committed, retry.errorMessage).toBe(true);
       expect(retry.revision?.revision).toBe(1);
+      expect((await host.getProjectState()).constraints?.creatorRequest).toBe("Plan again");
       expect(attempts).toHaveLength(2);
       expect(attempts[0]?.userPrompt).toContain("Plan again\n\nImplement this creator-approved plan.");
       expect(attempts[1]?.userPrompt).toBe(attempts[0]?.userPrompt);

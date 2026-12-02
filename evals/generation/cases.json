@@ -1,0 +1,170 @@
+[
+  {
+    "id": "evidence-desk",
+    "split": "dev",
+    "family": "deduction",
+    "prompt": "做一款 2D 水墨借阅室推理小游戏。玩家翻看两本账册，点选相互矛盾的两条记录来找回错放的书。做出一宗可以从头解到结尾的案子，手机上能读清线索。",
+    "watchFor": "可自行读出两条证据的矛盾，提交正确组合揭示解释。"
+  },
+  {
+    "id": "clay-wheel",
+    "split": "dev",
+    "family": "craft",
+    "prompt": "做一个 3D 黏土陶艺小游戏，固定在转盘前。拖动坯体改变轮廓，选择釉色并烧制，看见自己刚捏的陶器，再做下一件。",
+    "watchFor": "形变和釉色共同出现在出窑成品上。"
+  },
+  {
+    "id": "paper-jelly",
+    "split": "dev",
+    "family": "rhythm",
+    "prompt": "做一个竖屏剪纸海底节奏游戏，水母沿剪纸波浪游近，玩家在它经过节拍线时点击。完成一首短曲能看到准确度。",
+    "watchFor": "命中与错拍可区分，点击时视觉和声音反馈同步。"
+  },
+  {
+    "id": "rooftop-post",
+    "split": "dev",
+    "family": "action",
+    "prompt": "做一款雨后屋顶送信的 3D 动作小游戏。玩家助跑跳过屋顶空隙，落地后把信送进亮灯的窗口。",
+    "watchFor": "起跳及落地可控，窗口是辨认得出的目的地。"
+  },
+  {
+    "id": "orchard-orders",
+    "split": "dev",
+    "family": "management",
+    "prompt": "做一款暖色版画风的果园订单游戏，选择成熟果子搭配装箱，把一箱符合要求的水果交给客人。",
+    "watchFor": "果子状态易读，交付会改变订单与库存。"
+  },
+  {
+    "id": "tidal-bridges",
+    "split": "dev",
+    "family": "puzzle",
+    "prompt": "做一款 Godot 俯视潮汐桥梁谜题。转动两截木桥趁退潮让邮差走到对岸。",
+    "watchFor": "桥的方向与通行结果一致，潮位可辨。"
+  },
+  {
+    "id": "kite-paper",
+    "split": "dev",
+    "family": "action",
+    "prompt": "做一个侧视纸雕滑翔游戏，压低机头穿过峡谷，再借上升气流越过纸拱门。",
+    "watchFor": "俯冲和抬升的操作因果清晰。"
+  },
+  {
+    "id": "seed-ledger",
+    "split": "dev",
+    "family": "management",
+    "prompt": "做一个极简像素种子商店。一天只有三个货架位，玩家在进货、摆放和结账之间权衡。",
+    "watchFor": "库存守恒，交易改变资金，能玩完一天。"
+  },
+  {
+    "id": "glass-clock",
+    "split": "dev",
+    "family": "puzzle",
+    "prompt": "做一个 3D 黄铜座钟修复游戏，选择齿轮放到轴上，转动发条检验啮合。",
+    "watchFor": "齿轮安装位置能改变连动结果。"
+  },
+  {
+    "id": "ink-dialogue",
+    "split": "dev",
+    "family": "narrative",
+    "prompt": "做一款书信互动小说，用墨迹浓淡和纸张折痕表现回忆。玩家选两次回信方式，最后读到与选择一致的结局。",
+    "watchFor": "两次选择在结局中均能找到依据。"
+  },
+  {
+    "id": "tile-scale",
+    "split": "dev",
+    "family": "strategy",
+    "prompt": "做一个双人轮流操作的天平棋盘游戏，放置不同重量的瓷片，达到目标差值的一方得分。",
+    "watchFor": "落子权、重量和分数均可从桌面读出。"
+  },
+  {
+    "id": "lantern-score",
+    "split": "dev",
+    "family": "rhythm",
+    "prompt": "做一款键盘节奏游戏，按左右两键交替点亮夜市灯笼，让一条街按曲子逐渐亮起。",
+    "watchFor": "时机好坏有反馈并在结束时统计。"
+  },
+  {
+    "id": "silk-screen",
+    "split": "holdout",
+    "family": "craft",
+    "prompt": "做一款丝网套印小作坊，拖动两张色版对齐再刮墨，揭开时看到自己的套色海报。",
+    "watchFor": "对位误差在成品上可见。"
+  },
+  {
+    "id": "moon-rover",
+    "split": "holdout",
+    "family": "action",
+    "prompt": "做一款月面小车快递 3D 游戏，在低重力坡面运易碎玻璃球抵达气闸。",
+    "watchFor": "坡道抛起再接地，货物状态与驾驶动作有关。"
+  },
+  {
+    "id": "signal-box",
+    "split": "holdout",
+    "family": "strategy",
+    "prompt": "做一个玩具铁路调度台，拨动道岔把两列不同颜色的火车开到指定站台。",
+    "watchFor": "路径、到站与时间冲突在画面上可判断。"
+  },
+  {
+    "id": "museum-tags",
+    "split": "holdout",
+    "family": "deduction",
+    "prompt": "做一个展签被换错的美术馆推理小游戏。比较画作与馆员手记，把展签移回正确的两幅画。",
+    "watchFor": "玩家只看画面和手记就能推出配对。"
+  },
+  {
+    "id": "moss-glass",
+    "split": "holdout",
+    "family": "management",
+    "prompt": "用 Godot 做 3D 玻璃温室经营游戏。接水管给发蔫的植物浇水，观察新叶展开并收获一批种子。",
+    "watchFor": "水路方向影响灌溉，植物与库存真实变化。"
+  },
+  {
+    "id": "train-windows",
+    "split": "holdout",
+    "family": "narrative",
+    "prompt": "做一个黄昏列车的横向图像小说，翻看车窗和乘客留言，选择在哪一站下车，得到不同的告别。",
+    "watchFor": "对话线索关联车站，结尾反映选择。"
+  },
+  {
+    "id": "shadow-fold",
+    "split": "holdout",
+    "family": "puzzle",
+    "prompt": "做一个剪影折纸谜题，折叠两片纸，让灯光下的影子拼成目标小鸟。",
+    "watchFor": "影子跟随折叠变化且可与目标对照。"
+  },
+  {
+    "id": "puddle-conductor",
+    "split": "holdout",
+    "family": "rhythm",
+    "prompt": "做一个用雨滴敲击水盆的节奏游戏，切换三个盆接雨，演奏完夜雨的小节。",
+    "watchFor": "落点、音高和时机可以辨认。"
+  },
+  {
+    "id": "boardwalk-delivery",
+    "split": "holdout",
+    "family": "action",
+    "prompt": "做一款彩铅画风的俯视自行车送花游戏，在海滨步道拐弯，保护车篮里的花束。",
+    "watchFor": "拐弯有惯性，花束晃动和交付结果可见。"
+  },
+  {
+    "id": "harbor-market",
+    "split": "holdout",
+    "family": "management",
+    "prompt": "做一个渔港早市小游戏，按当天的客单给鱼分级并称重，结束一轮交易。",
+    "watchFor": "称重与结账有关，数字和秤面均易读。"
+  },
+  {
+    "id": "tape-mystery",
+    "split": "holdout",
+    "family": "deduction",
+    "prompt": "做一个磁带档案推理游戏，对照三段转写和日期，标出被剪接的证词并解释原因。",
+    "watchFor": "信息足以定位剪接，选择后说明证据。"
+  },
+  {
+    "id": "comet-orchard",
+    "split": "holdout",
+    "family": "puzzle",
+    "prompt": "做一个 3D 星轨苗圃，旋转两层轨道将光引到种子，使目标种子开花。",
+    "watchFor": "轨道与光的空间关系可读，开花由操作触发。"
+  }
+]

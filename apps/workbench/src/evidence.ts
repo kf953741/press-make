@@ -94,9 +94,18 @@ export function evidenceFrameLabel(name: string): string {
   const stem = name.replace(/\.[^.]+$/, "");
   const viewport = evidenceFrameViewport(stem);
   const viewportLabel = viewport === "desktop" ? "桌面" : viewport === "mobile" ? "手机" : undefined;
+  if (viewportLabel && stem.endsWith("-before-input")) return viewportLabel + " · 操作前";
   for (const token of stem.toLowerCase().split(/[^a-z0-9]+/)) {
     const phase = FRAME_PHASE_LABELS.get(token);
     if (phase) return viewportLabel ? `${viewportLabel} · ${phase}` : phase;
   }
   return viewportLabel ?? stem;
+}
+
+/** A menu, restart or poster cannot substitute for the scene the player actually interacts with. */
+export function selectPlayableEvidenceFrames(frames: RevisionEvidenceResponse["frames"]) {
+  return (["desktop", "mobile"] as const).flatMap(viewport => {
+    const pick = (phase: string) => frames.find(f => f.name.endsWith(viewport + "-" + phase + ".png"));
+    return [pick("before-input") ?? pick("playing"), pick("action")].flatMap(f => f ? [f] : []);
+  });
 }

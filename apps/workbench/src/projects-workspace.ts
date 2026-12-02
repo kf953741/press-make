@@ -1,4 +1,4 @@
-import { STUDIO_ENGINE_CATALOG, routePromptToArchetype } from "@pressmake/protocol";
+import { STUDIO_ENGINE_CATALOG, resolvePromptStart } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import {
@@ -41,6 +41,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     newProjStarterMode: "blank" as "blank" | "template",
     newProjStarterModeUserLocked: false,
     newProjTemplatePicked: false,
+    newProjEnginePicked: false,
     newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
     newProjTemplateFilter: "all" as "all" | StudioEngineCatalogItem["engineId"],
     newProjSkeletonId: "sunlit-cove",
@@ -523,7 +524,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
     const isBlank = localState.newProjStarterMode === "blank";
     const engineTemplates = resolveTemplatesForEngine(catalog, localState.newProjEngineId);
-    if (!engineTemplates.some((t) => t.skeletonId === localState.newProjSkeletonId)) {
+    if (!isBlank && !engineTemplates.some((t) => t.skeletonId === localState.newProjSkeletonId)) {
       localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
     }
 
@@ -591,6 +592,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       descSpan.textContent = item.blankTagline ?? item.tagline;
       btn.append(head, descSpan);
       btn.addEventListener("click", () => {
+        localState.newProjEnginePicked = true;
         if (localState.newProjEngineId === item.engineId) return;
         localState.newProjEngineId = item.engineId;
         localState.newProjSkeletonId = item.defaultSkeletonId;
@@ -685,6 +687,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       }
     }
 
+    dom.btnConfirmNewProj.textContent = isBlank && dom.inpNewProjPrompt.value.trim() && context.settings.isAiReady()
+      ? "创建并开始创作" : "创建项目";
     const activeTpl = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
     dom.newProjFootHint.textContent = isBlank
       ? localState.newProjEngineId === "godot-4"
@@ -733,6 +737,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     localState.newProjStarterMode = initialMode;
     localState.newProjStarterModeUserLocked = lockStarterMode;
     localState.newProjTemplatePicked = false;
+    localState.newProjEnginePicked = initialEngine !== undefined;
     localState.newProjEngineId = initialEngine ?? "phaser-2d";
     localState.newProjTemplateFilter = initialEngine ?? "all";
     localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
@@ -997,14 +1002,15 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       }
       shell.updateStatusChrome();
       context.settings.renderGodotUi();
-      context.stream.addNote(
-        "agent",
-        `已创建空白 ${engineDisplayName(snap.project.engineId)} 项目「${snap.project.name}」（无预设玩法、素材与锁定规则）。`,
-        {
-          subtext:
-            "直接在下方告诉 AI 你想做什么游戏（推荐先切到「规划」模式出方案），或点上方「代码」页查看和编写初始文件；首版通过自动试玩后会保存为 v1。",
-        },
-      );
+      if (initialPrompt && context.settings.isAiReady() &&
+          projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+          (snap.project.engineId !== "godot-4" || settingsState.godotStatus?.available)) {
+        await context.turns.handleComposerSubmit();
+      } else {
+        context.stream.addNote("agent", `已创建 ${engineDisplayName(snap.project.engineId)} 项目「${snap.project.name}」。`, {
+          subtext: initialPrompt ? "创意已保存在项目中。配置好创作环境后即可发送。" : "在下方输入游戏创意，或打开代码开始制作。",
+        });
+      }
       return;
     }
 
@@ -1103,9 +1109,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         ? "blank"
         : selectedTemplate?.skeletonId ?? defaultSkeleton(engineId);
     const initialPrompt = dom.inpNewProjPrompt.value.trim();
-    const selection = skeletonId !== "blank" && !localState.newProjTemplatePicked && initialPrompt
-      ? { initialPrompt, ...(localState.newProjTemplateFilter !== "all" ? { engineId } : {}) }
-      : { engineId, skeletonId };
+    const selection = { engineId, skeletonId, ...(initialPrompt && skeletonId === "blank" ? { initialPrompt } : {}) };
     if (localState.newProjUseCustomDir && !localState.newProjCustomDir) {
       shell.showToast("请先选择自定义空文件夹");
       return;
@@ -1316,15 +1320,19 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.inpNewProjPrompt.addEventListener("input", () => {
       const prompt = dom.inpNewProjPrompt.value.trim();
       if (!prompt || localState.newProjTemplatePicked ||
-          (localState.newProjStarterModeUserLocked && localState.newProjStarterMode === "blank")) return;
-      const filter = localState.newProjTemplateFilter;
-      const route = routePromptToArchetype(prompt, {
-        ...(filter === "all" ? {} : { preferredEngineId: filter }), preferIndependent3DRuntime: true,
-      });
-      localState.newProjStarterMode = "template";
+          (localState.newProjStarterModeUserLocked && localState.newProjStarterMode === "template")) {
+        renderNewProjectEngineCards();
+        return;
+      }
+      const route = resolvePromptStart(prompt, localState.newProjEnginePicked ? localState.newProjEngineId : undefined);
+      if (!localState.newProjStarterModeUserLocked) {
+        localState.newProjStarterMode = route.skeletonId === "blank" ? "blank" : "template";
+      }
       localState.newProjEngineId = route.engineId;
-      localState.newProjSkeletonId = route.skeletonId;
-      if (!localState.newProjNameEdited) dom.inpNewProjName.value = getDefaultNewProjectName(route.engineId, "template", route.skeletonId);
+      localState.newProjSkeletonId = localState.newProjStarterMode === "blank" ? "blank" : route.skeletonId;
+      if (!localState.newProjNameEdited) {
+        dom.inpNewProjName.value = getDefaultNewProjectName(route.engineId, localState.newProjStarterMode, route.skeletonId);
+      }
       renderNewProjectEngineCards();
     });
     dom.inpNewProjName.addEventListener("input", () => {
@@ -1335,6 +1343,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         const mode = btn.dataset.starterMode === "template" ? "template" : "blank";
         localState.newProjStarterMode = mode;
         localState.newProjStarterModeUserLocked = true;
+        localState.newProjTemplatePicked = false;
         if (mode === "template") localState.newProjTemplateFilter = "all";
         if (!localState.newProjNameEdited) {
           dom.inpNewProjName.value = getDefaultNewProjectName(

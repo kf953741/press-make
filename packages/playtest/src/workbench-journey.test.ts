@@ -168,7 +168,7 @@ function gameScript(preview: Extract<Activity, { kind: "preview" }>): string {
 }
 
 /** Test double for preload/host I/O only. Workbench decisions are driven by the DOM and the preview bridge. */
-async function installFixtureHost(page: Page, activity: Activity[], waitForBootstrap: () => Promise<void> = async () => {}): Promise<void> {
+async function installFixtureHost(page: Page, activity: Activity[], waitForBootstrap: () => Promise<void> = async () => {}, connected = false): Promise<void> {
   await page.exposeFunction("recordCreatorActivity", (call: Activity) => { activity.push(call); });
   await page.exposeFunction("waitForFixtureBootstrap", waitForBootstrap);
   await page.addInitScript((fixture) => {
@@ -240,7 +240,7 @@ async function installFixtureHost(page: Page, activity: Activity[], waitForBoots
       getAiSettings: async () => settings,
       saveAiSettings: async (patch: Partial<AiSettings>) => (settings = { ...settings, ...patch }),
       getByokPresets: async () => [],
-      listConfiguredProviders: async () => [],
+      listConfiguredProviders: async () => fixture.connected ? ["openai"] : [],
       probeCodexStatus: async () => ({
         found: true, compatible: true, signedIn: true, binaryPath: "/fixture/bin/codex",
         models: [{ id: "fixture-model", displayName: "Fixture model" }], discoveredMcpServers: [],
@@ -259,6 +259,11 @@ async function installFixtureHost(page: Page, activity: Activity[], waitForBoots
         created = request;
         return snapshot();
       },
+      getRevisionEvidence: async ({ revision }: { revision: number }) => ({
+        revision: revisions[revision - 1], evidence: { assertions: [] },
+        frames: ["01-desktop-menu", "02-desktop-before-input", "03-desktop-action", "04-mobile-restart",
+          "02-mobile-before-input", "03-mobile-action"].map(name => ({ name: name + ".png", dataUrl: fixture.png })),
+      }),
       ensureV1Bootstrapped: async () => {
         await (window as unknown as { waitForFixtureBootstrap(): Promise<void> }).waitForFixtureBootstrap();
         return commit("Template ready");
@@ -331,7 +336,7 @@ async function installFixtureHost(page: Page, activity: Activity[], waitForBoots
         exportRevision(req.playableAdMode, req),
     } });
   }, {
-    workbenchOrigin: WORKBENCH_ORIGIN, stageOrigin: STAGE_ORIGIN, specs: SPECS,
+    workbenchOrigin: WORKBENCH_ORIGIN, stageOrigin: STAGE_ORIGIN, specs: SPECS, connected,
     png: "data:image/png;base64," + REFERENCE_PNG.toString("base64"), seed: SEED, scene: SCENE,
     diagnosis: DIAGNOSIS, completion: COMPLETION,
   });
@@ -431,7 +436,7 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await expect.poll(() => templates.count()).toBe(5);
     await templates.filter({ hasText: "疗愈庭院" }).waitFor();
     await templates.filter({ hasText: "阳光海湾 · Sunlit Cove" }).click();
-    await page.getByRole("button", { name: "创建并开始", exact: true }).click();
+    await page.locator("#btn-confirm-new-proj").click();
     const stage = page.frameLocator("#stage-frame");
     const revisionLabel = page.locator("#verBtnLabel");
     const turnRate = page.locator('#quick-sliders input[data-quick-key="turnRate"]');
@@ -645,7 +650,7 @@ it("completes a creator journey through the built Workbench using Chromium UI an
   }
 }, 60_000);
 
-it("previews the prompt-matched template and sends the original sentence through preload without a default skeleton", async () => {
+it("keeps a new 3D brief original and sends it to project storage through preload", async () => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -656,10 +661,10 @@ it("previews the prompt-matched template and sends the original sentence through
     await page.locator("#btn-welcome-start").click();
     const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
     await page.locator("#inp-new-proj-prompt").fill(prompt);
-    expect(await page.locator('[data-skeleton-id="sand-kite-rescue"]').getAttribute("aria-pressed")).toBe("true");
-    await page.getByRole("button", { name:"创建并开始", exact:true }).click();
+    expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
+    await page.locator("#btn-confirm-new-proj").click();
     await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
-      name: "Sand Kite Rescue", initialPrompt: prompt, autoBootstrapV1: false,
+      name: "My 3D Game", engineId: "three-3d", skeletonId: "blank", initialPrompt: prompt, autoBootstrapV1: false,
     });
   } finally { await browser.close(); }
 });
@@ -679,6 +684,7 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
     await idea.fill(prompt);
     if (mode === "template") {
+      await page.locator('[data-starter-mode="template"]').click();
       await page.locator('[data-skeleton-id="sunlit-cove"]').click();
       await idea.fill(prompt + "，加上风筝");
       expect(await page.locator('[data-skeleton-id="sunlit-cove"]').getAttribute("aria-pressed")).toBe("true");
@@ -686,10 +692,12 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
       expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
     }
     const expectedDraft = await idea.inputValue();
-    await page.getByRole("button", { name: "创建并开始", exact: true }).click();
+    await page.locator("#btn-confirm-new-proj").click();
     await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
-      name: mode === "blank" ? "My 2D Game" : "Sunlit Cove",
-      engineId: "phaser-2d", skeletonId: mode === "blank" ? "blank" : "sunlit-cove", autoBootstrapV1: false,
+      name: mode === "blank" ? "My 3D Game" : "Sunlit Cove",
+      engineId: mode === "blank" ? "three-3d" : "phaser-2d",
+      skeletonId: mode === "blank" ? "blank" : "sunlit-cove", autoBootstrapV1: false,
+      ...(mode === "blank" ? { initialPrompt: expectedDraft } : {}),
     });
     const composer = page.locator("#composer-input");
     await expect.poll(() => composer.inputValue()).toBe(expectedDraft);
@@ -703,4 +711,26 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     resolve();
     await browser.close();
   }
+});
+
+it("starts the original AI turn once when a connected creator submits a brief", async () => {
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  try {
+    const page = await browser.newPage();
+    const activity: Activity[] = [];
+    await Promise.all([routeBuiltWorkbench(page, activity), installFixtureHost(page, activity, undefined, true)]);
+    await page.goto(WORKBENCH_ORIGIN);
+    await page.locator("#btn-welcome-new").click();
+    const prompt = "做一个小型 3D 雕塑工作室";
+    await page.locator("#inp-new-proj-prompt").fill(prompt);
+    await page.getByRole("button", { name: "创建并开始创作", exact: true }).click();
+    await expect.poll(() => activity.filter(c => c.kind === "turn").map(c => c.request.prompt)).toEqual([prompt]);
+    expect(activity.find(c => c.kind === "create")?.request).toMatchObject({ engineId: "three-3d", skeletonId: "blank", initialPrompt: prompt });
+    await page.locator(".proof-line:not(.rev-diff-btn)").first().click();
+    await page.getByRole("button", { name: "用试玩画面打磨" }).click();
+    await expect.poll(() => activity.filter(c => c.kind === "turn").at(1)?.request.userAttachments?.map(a => a.name)).toEqual([
+      "02-desktop-before-input.png", "03-desktop-action.png", "02-mobile-before-input.png", "03-mobile-action.png",
+    ]);
+  } finally { await browser.close(); }
 });

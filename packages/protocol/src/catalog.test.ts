@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CANONICAL_TEMPLATE_CATALOG, resolveArchetypeSkills, routePromptToArchetype } from "./catalog.js";
+import { CANONICAL_TEMPLATE_CATALOG, resolveArchetypeSkills, resolvePromptStart, routePromptToArchetype } from "./catalog.js";
 
 describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", () => {
   it("exposes unique skeletons with complete runtime and skill metadata", () => {
@@ -25,7 +25,7 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
       preferIndependent3DRuntime: true,
     });
     expect(aurora.engineId).toBe("three-3d");
-    expect(aurora.skeletonId).toBe("sand-kite-rescue");
+    expect(aurora.skeletonId).toBe("alpine-drift");
 
     const ski = routePromptToArchetype("做一款 3D 雪山粉雪滑雪速降动作游戏");
     expect(ski.engineId).toBe("three-3d");
@@ -50,13 +50,10 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
 it("retains engine and dimension intent, selects whole-word cues, and uses the final template metadata", () => {
   expect(routePromptToArchetype("A skill tree").engineId).toBe("phaser-2d");
   expect(routePromptToArchetype("3D downhill skiing").skeletonId).toBe("alpine-drift");
-  const sand = routePromptToArchetype("3D downhill skiing", { preferThreeRuntime: true });
-  expect(sand.skeletonId).toBe("sand-kite-rescue");
-  expect(sand.matchedCues).toEqual(["3D"]);
-  expect(sand.directorHint).toBe(routePromptToArchetype("desert kite rescue").directorHint);
+  expect(routePromptToArchetype("3D downhill skiing", { preferThreeRuntime: true }).skeletonId).toBe("alpine-drift");
   expect(routePromptToArchetype("a 2D downhill skiing game").engineId).toBe("phaser-2d");
-  expect(routePromptToArchetype("ski in Godot 3D").skeletonId).toBe("puzzle-room-3d");
-  expect(routePromptToArchetype("Godot 2D sand rescue").skeletonId).toBe("lantern-hopper");
+  expect(routePromptToArchetype("ski in Godot 3D").skeletonId).toBe("blank");
+  expect(routePromptToArchetype("Godot 2D sand rescue").skeletonId).toBe("blank");
   expect(routePromptToArchetype("a Three.js skill tree").engineId).toBe("three-3d");
 
   const ocean = routePromptToArchetype("做一个 3D 水翼竞速游戏，冲过海蚀拱门点亮灯塔");
@@ -72,7 +69,7 @@ it("retains engine and dimension intent, selects whole-word cues, and uses the f
   expect(nfs.directorHint).toContain("ArcadeCarController");
 
   for (const route of [ocean, nfs]) {
-    expect(CANONICAL_TEMPLATE_CATALOG.some(t => t.skeletonId === route.skeletonId)).toBe(true);
+    expect(route.skeletonId).toBe("blank");
     const selected = resolveArchetypeSkills({ ...route, prompt: "Tune the camera and the controls", explicitSkills: ["my-skill"] });
     expect(selected.route.archetypeId).toBe(route.archetypeId);
     expect(selected.route.directorHint).toBe(route.directorHint);
@@ -88,8 +85,21 @@ it.each([
   ["A lighthouse garden with planting and irrigation", "phaser-2d", "cozy-garden"],
   ["A snowboarding course with an NFS billboard", "three-3d", "alpine-drift"],
   ["Godot4 platformer on rooftops", "godot-4", "lantern-hopper"],
-  ["Godot3D snowboarding", "godot-4", "puzzle-room-3d"],
-  ["Godot4.3 3D floating island", "godot-4", "puzzle-room-3d"],
+  ["Godot3D snowboarding", "godot-4", "blank"],
+  ["Godot4.3 3D floating island", "godot-4", "blank"],
 ] as const)("routes %s with its intended dimension and engine", (prompt, engineId, skeletonId) => {
   expect(routePromptToArchetype(prompt)).toMatchObject({ engineId, skeletonId });
+});
+
+
+it("starts originals in their chosen medium and respects intentional named remixes", () => {
+  expect(resolvePromptStart("水墨借阅室，对照书中的证词")).toMatchObject({ engineId: "phaser-2d", skeletonId: "blank" });
+  expect(resolvePromptStart("沙漠救援主题的卡牌推理，比较两份日记")).toMatchObject({ engineId: "phaser-2d", skeletonId: "blank" });
+  expect(resolvePromptStart("a rescue shelter visual novel by the sea")).toMatchObject({ engineId: "phaser-2d", skeletonId: "blank" });
+  expect(resolvePromptStart("3D clay pottery on a wheel")).toMatchObject({ engineId: "three-3d", skeletonId: "blank" });
+  expect(resolvePromptStart("3D Alpine Drift quality for a pottery game").skeletonId).toBe("blank");
+  expect(resolvePromptStart("不要用极雪御行模板，做一个水墨推理游戏").skeletonId).toBe("blank");
+  expect(resolvePromptStart("请使用《极雪御行》模板改成夜景").skeletonId).toBe("alpine-drift");
+  expect(resolvePromptStart("Remix Alpine Drift into a night race").skeletonId).toBe("alpine-drift");
+  expect(resolvePromptStart("a 3D pottery game", "godot-4").engineId).toBe("godot-4");
 });

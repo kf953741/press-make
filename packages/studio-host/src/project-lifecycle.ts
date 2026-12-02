@@ -21,7 +21,7 @@ import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
-  findThreeRuntimeArchetype,
+  resolvePromptStart,
   type AssetsManifest,
   type CodingSession,
   type DesignConstraints,
@@ -231,15 +231,11 @@ export async function initStudioProject(
     throw err;
   }
 
-  const routed =
-    !params.skeletonId && params.initialPrompt?.trim()
-      ? routePromptToArchetype(params.initialPrompt, {
-          ...(params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
-            ? { preferredEngineId: params.engineId }
-            : {}),
-          preferIndependent3DRuntime: true,
-        })
-      : null;
+  const prompt = params.initialPrompt?.trim();
+  const preferred = params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
+    ? params.engineId : undefined;
+  const routed = prompt && (!params.skeletonId || params.skeletonId === "blank")
+    ? resolvePromptStart(prompt, preferred) : undefined;
   const resolvedEngineId = params.engineId ?? routed?.engineId ?? inferEngineIdForSkeleton(params.skeletonId);
   const resolvedSkeletonId = params.skeletonId ?? routed?.skeletonId ?? defaultSkeletonForEngine(resolvedEngineId);
   const engine = createStudioEngineAdapter(resolvedEngineId, {
@@ -288,6 +284,19 @@ export async function initStudioProject(
 
     await mkdir(scaffoldTmp, { recursive: false });
     await engine.scaffold(scaffoldTmp, resolvedSkeletonId, params.name);
+    if (resolvedSkeletonId === "blank") {
+      if (prompt) {
+        const designPath = path.join(scaffoldTmp, "design-constraints.json");
+        const design = DesignConstraintsSchema.parse(JSON.parse(await readFile(designPath, "utf8")));
+        design.creatorRequest = prompt;
+        design.coreFantasy = prompt;
+        await writeFile(designPath, JSON.stringify(DesignConstraintsSchema.parse(design), null, 2) + "\n");
+      }
+      const configPath = path.join(scaffoldTmp, "src/config.json");
+      const config = GameConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
+      config.playtestMode = "generic-interactive";
+      await writeFile(configPath, JSON.stringify(config, null, 2) + "\n");
+    }
 
     const prePromoteEntries = (await readdir(workspaceDir)).filter(
       (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
@@ -306,7 +315,9 @@ export async function initStudioProject(
       name: params.name,
       engineId: engine.id,
       skeletonId: resolvedSkeletonId,
-      ...(routed && findThreeRuntimeArchetype(routed.archetypeId) ? { archetypeId: routed.archetypeId } : {}),
+      ...(resolvedSkeletonId === "blank"
+        ? { archetypeId: routed?.archetypeId ?? (engine.id === "three-3d" ? "custom-3d-runtime" : "custom-2d-runtime") }
+        : {}),
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };

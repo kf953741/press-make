@@ -307,6 +307,37 @@ describe("M5 unified media host tools, userAttachments forwarding & enriched tim
     expect(generateImage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "single icon" }));
   });
 
+  it("uses the game's camera, target slot and verified reference bytes for an original scene", async () => {
+    const art = makeSpriteWithSolidBackground(16, 16);
+    const base = JSON.parse(await readFile(new URL("../../engines/phaser-2d/templates/blank/design-constraints.json", import.meta.url), "utf8"));
+    base.creatorRequest = "Make a portrait puppet theatre";
+    base.visualDirection.camera = "fixed audience eye line";
+    base.visualDirection.referenceAssetHashes = [sha256Hex(art)];
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    await ops.writeText("design-constraints.json", JSON.stringify(base));
+    await ops.writeBytes("assets/set.png", art);
+    await ops.writeText("src/assets.manifest.json", JSON.stringify({ schemaVersion: 1, slots: [{
+      slotId: "stage", label: "Stage flats", kind: "background", adoptedHash: sha256Hex(art),
+      adoptedPath: "assets/set.png", expectedWidth: 390, expectedHeight: 844,
+      provenance: { source: "user-upload", license: "creator-owned" },
+    }] }));
+    const generateImage = vi.fn(async (_req: unknown) => ({
+      bytesBase64: art.toString("base64"), mediaType: "image/png" as const, provider: "test", model: "fixture",
+    }));
+    const ctx = { workspaceDir, ops, mode: "execute" as const, callbacks: { generateImage } };
+    const args = { slotId: "stage", prompt: "Painted stage flats", outputPath: "assets/revised.png" };
+    const generated = await executeUnifiedHostTool(ctx, "pressmake_generate_image", args);
+    expect(generated.ok, generated.text).toBe(true);
+    const first = generateImage.mock.calls[0]?.[0];
+    expect(first).toMatchObject({ aspectRatio: "9:16", prompt: expect.stringContaining("fixed audience eye line"),
+      referenceImages: [{ mediaType: "image/png", dataBase64: art.toString("base64") }] });
+    expect(first).toMatchObject({ prompt: expect.stringContaining("In-game scenery") });
+    await ops.writeBytes("assets/set.png", makeSpriteWithSolidBackground(20, 20));
+    const changed = await executeUnifiedHostTool(ctx, "pressmake_generate_image", args);
+    expect(changed).toMatchObject({ ok: false, text: expect.stringContaining("Selected art reference changed") });
+    expect(generateImage).toHaveBeenCalledTimes(1);
+  });
+
   it("forwards userAttachments into PiCodingSession and emits thinkingSnippet & tool_finished summary", async () => {
     const faux = fauxProvider({
       provider: "faux-m5",

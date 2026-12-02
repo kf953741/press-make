@@ -375,6 +375,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
         "no_horizontal_overflow",
       ],
       ...(project.skeletonId === "puzzle-room-3d" ? { gameplayMode: "sandbox-pointer" as const } : {}),
+      ...(project.skeletonId === "blank" && project.archetypeId ? { gameplayMode: "generic-interactive" as const } : {}),
       defaultSeed: 42,
       defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "lantern-main",
     };

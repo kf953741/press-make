@@ -8,6 +8,7 @@ import {
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
+import { evidenceFrameLabel, selectPlayableEvidenceFrames } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
@@ -1065,7 +1066,11 @@ export function createStreamView(context: StreamViewContext) {
         } else {
           const thumbs = document.createElement("div");
           thumbs.className = "proof-thumbs";
-          for (const frame of context.revisions.selectFourEvidenceFrames(cached.frames)) {
+          const playableFrames = selectPlayableEvidenceFrames(cached.frames);
+          const displayed = playableFrames.length
+            ? playableFrames.map(f => ({ label: evidenceFrameLabel(f.name), dataUrl: f.dataUrl }))
+            : context.revisions.selectFourEvidenceFrames(cached.frames);
+          for (const frame of displayed) {
             const box = document.createElement("div");
             box.className = "pthumb";
             const img = document.createElement("img");
@@ -1085,6 +1090,33 @@ export function createStreamView(context: StreamViewContext) {
           const leftTxt = document.createElement("span");
           leftTxt.textContent = `检查通过 ${passed}/${total} · ${cached.frames.length} 帧`;
           meta.append(leftTxt);
+          const probe = cached.evidence.experienceProbe;
+          if (probe) {
+            const intent = document.createElement("p");
+            intent.textContent = probe.action + " · " + probe.expected;
+            drawer.appendChild(intent);
+          }
+          if (playableFrames.length && rev.revision === snap.pointers.previewRev) {
+            const polish = document.createElement("button");
+            polish.className = "outline-btn";
+            polish.textContent = "用试玩画面打磨";
+            polish.disabled = shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap);
+            polish.addEventListener("click", () => {
+              if (!shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning()) return;
+              const userAttachments = playableFrames.map((frame, index) => ({
+                id: "proof-v" + rev.revision + "-" + index, name: frame.name, mediaType: "image/png" as const, dataUrl: frame.dataUrl,
+              }));
+              const prompt = [
+                "请按这款游戏自己的题意，打磨当前可玩场景。附件依次是 " + playableFrames.map(f => evidenceFrameLabel(f.name)).join("、") + "。",
+                probe ? "代表动作：" + probe.action + "。预期可见结果：" + probe.expected : "",
+                "从截图找出对构图、可读性或操作反馈影响最大的具体缺陷，改进实际游戏，在桌面和触屏复验。保留已有规则、素材授权和可玩进度。",
+              ].filter(Boolean).join("\n");
+              void context.turns.runAiAgentTurn(prompt, {
+                userAttachments, onStarted: () => addNote("user", "用试玩画面打磨 v" + rev.revision, { userAttachments }),
+              });
+            });
+            meta.append(polish);
+          }
           drawer.appendChild(meta);
         }
       }

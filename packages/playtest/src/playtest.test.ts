@@ -10,6 +10,7 @@ import {
   type PlaytestProfile,
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import { assessExperienceResult } from "./experience-replay.js";
 import { resolveChromiumBinary } from "./browser.js";
 import {
   PlaywrightPlaytestRunner,
@@ -289,6 +290,54 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
   afterEach(async () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
+
+  it("replays a game-specific keyboard and touch gesture with a visible result from the same run", async () => {
+    const fixture = makeMiniHtmlGame({ includeHook: true, disconnectControls: true }).replace("</body>", `<script>
+      let opened = false, startX = 0;
+      const paper = document.querySelector("canvas");
+      paper.style.touchAction = "none";
+      const render = () => {
+        paper.style.background = opened ? "#ac4e30" : "#efe6cf";
+        paper.getContext("2d").fillText(opened ? "Second page" : "First page", 60, 120);
+      };
+      render();
+      addEventListener("keydown", e => { if (e.isTrusted && e.code === "KeyE") { opened = true; render(); } });
+      paper.addEventListener("pointerdown", e => { startX = e.clientX; });
+      paper.addEventListener("pointerup", e => { if (e.isTrusted && e.clientX > startX + 50) { opened = true; render(); } });
+      document.querySelector("#btn-hud-restart").addEventListener("click", () => { opened = false; render(); });
+      const snapshot = window.__PRESSMAKE__.getSnapshot;
+      window.__PRESSMAKE__.getSnapshot = () => {
+        const s = snapshot();
+        return { ...s, metrics: { page: opened ? 2 : 1 } };
+      };
+    </script></body>`);
+    const artifact = await buildArtifactFromHtml(path.join(tmpRoot, "page-turn"), fixture);
+    const profile: PlaytestProfile = { ...DUAL_PROFILE, gameplayMode: "generic-interactive", experienceProbe: {
+      action: "Turn a page", expected: "The second page appears", metric: { name: "page", equals: 2 },
+      desktop: [{ type: "key", code: "KeyE" }],
+      mobile: [{ type: "drag", from: { x: 0.3, y: 0.5 }, to: { x: 0.7, y: 0.5 } }],
+    } };
+    const runner = new PlaywrightPlaytestRunner();
+    const evidence = await runner.run({ artifact, profile, seed: 0, startSceneId: "cove-main", evidenceOutputDir: path.join(tmpRoot, "proof") });
+    expect(evidence.assertions.filter(a => !a.passed)).toEqual([]);
+    expect(evidence.experienceProbe).toEqual(profile.experienceProbe);
+    expect(evidence.assertions.filter(a => a.id === "representative_action_replayed" && a.passed)).toHaveLength(2);
+    expect(evidence.contactSheetPaths.filter(p => p.endsWith("before-input.png"))).toHaveLength(2);
+    const expected = { artifactDigestHex: artifact.artifactDigestHex, testSuiteVersion: runner.suiteVersion, seed: 0, startSceneId: "cove-main" };
+    expect(evaluatePromotionGate(evidence, profile, expected).promotable).toBe(true);
+    const missing = { ...evidence, assertions: evidence.assertions.filter(a => a.id !== "representative_action_replayed") };
+    expect(evaluatePromotionGate(missing, profile, expected).promotable).toBe(false);
+    expect(evaluatePromotionGate({ ...evidence, experienceProbe: { ...profile.experienceProbe!, expected: "unrelated" } }, profile, expected).promotable).toBe(false);
+    const frame = evidence.contactSheetPaths.find(p => p.endsWith("desktop-before-input.png"))!;
+    const idle = { points: [], violations: [] };
+    const observation = { probe: profile.experienceProbe!, result: "Delivered", deliveryTick: 4,
+      control: idle, active: idle, before: frame, after: frame };
+    expect(await assessExperienceResult(observation)).toMatchObject({ passed: false, message: expect.stringMatching(/idle run/) });
+    const { metric: _noMetric, ...visualOnly } = profile.experienceProbe!;
+    expect(await assessExperienceResult({ ...observation, probe: visualOnly })).toMatchObject({
+      passed: false, message: expect.stringMatching(/no comparable change/),
+    });
+  }, 45_000);
 
   it("runs the desktop preview guard before game script despite comments, doctype, and decoy text", async () => {
     const guard = '<script src="/__pm_preview_guard.js"></script>';

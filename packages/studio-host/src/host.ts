@@ -93,7 +93,7 @@ import {
   processImageInWorkspace,
   pruneOrphanedExternalStaging,
   readDesignConstraintsFromSourceRev,
-  readPlaytestScreenshotDataUrls,
+  readPlaytestFailedFrames,
   renameWithWindowsRetry,
   resolveWorkspacePath,
   saveProjectCustomSkill,
@@ -354,6 +354,13 @@ export interface StudioCandidatePlaytestResult {
   summary: string;
   screenshotDataUrls: string[];
   qualityAssessment?: PlaytestEvidence["qualityAssessment"];
+  reviewContext?: {
+    creatorRequest?: string;
+    signatureMoment?: string;
+    intendedResult?: string;
+    frames: string[];
+    observedActions: Array<{ viewport: string; passed: boolean; detail: string }>;
+  };
 }
 
 export interface StudioPlanTurnResult {
@@ -3372,7 +3379,7 @@ export class StudioHost {
     candidateWorkspaceDir: string,
     tmpBase: string,
     signal?: AbortSignal,
-  ): Promise<{ artifact: BuiltArtifact } | { errors: string[] }> {
+  ): Promise<{ artifact: BuiltArtifact; design: DesignConstraints } | { errors: string[] }> {
     const workCopy = path.join(tmpBase, "work");
     await copyTrackedWorkspace(candidateWorkspaceDir, workCopy, signal);
     await ctx.engine.prepareCandidateWorkspace?.(workCopy);
@@ -3385,6 +3392,7 @@ export class StudioHost {
       };
     }
     return {
+      design: DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(workCopy, "design-constraints.json"), "utf8"))),
       artifact: await ctx.engine.build(workCopy, path.join(tmpBase, "out"), { timeoutMs: 120_000, ...limits }),
     };
   }
@@ -3462,6 +3470,7 @@ export class StudioHost {
           : baseProfile.viewports;
       const profile = {
         ...baseProfile,
+        ...(candidate.design.experienceProbe ? { experienceProbe: candidate.design.experienceProbe } : {}),
         gameplayMode: baseProfile.gameplayMode ?? "action",
         viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
       };
@@ -3499,7 +3508,7 @@ export class StudioHost {
         ...consoleErrors.map((e) => `consoleError: ${e}`),
       ];
 
-      const screenshotDataUrls = await readPlaytestScreenshotDataUrls(evidence, evDir, tmpBase);
+      const frames = await readPlaytestFailedFrames(evidence, evDir, tmpBase);
       params.signal?.throwIfAborted();
 
       return {
@@ -3516,7 +3525,15 @@ export class StudioHost {
         summary: promotable
           ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
           : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`,
-        screenshotDataUrls,
+        screenshotDataUrls: frames.map(frame => frame.dataUrl),
+        reviewContext: {
+          ...(candidate.design.creatorRequest ? { creatorRequest: candidate.design.creatorRequest } : {}),
+          ...(candidate.design.signatureMoment ? { signatureMoment: candidate.design.signatureMoment } : {}),
+          ...(profile.experienceProbe ? { intendedResult: profile.experienceProbe.expected } : {}),
+          frames: frames.map(frame => frame.name),
+          observedActions: evidence.assertions.filter(a => a.id === "representative_action_replayed")
+            .map(a => ({ viewport: a.viewportId, passed: a.passed, detail: a.message ?? a.name })),
+        },
       };
     } catch (err) {
       return {
@@ -3805,6 +3822,8 @@ export class StudioHost {
         abortController,
         sessionOverride: session,
         recordVisibleChat: true,
+        ...(isInitialCreate && ctx.project.skeletonId === "blank" && ctx.project.archetypeId
+          ? { originalRequest: turnPrompt } : {}),
         skills: toCodingSkills(skills),
         ...(invoked.block ? { extraSystemPromptBlocks: [invoked.block] } : {}),
         ...(approvedPlanContext ? { approvedPlanContext } : {}),
@@ -4994,7 +5013,7 @@ export class StudioHost {
         let op = existingOp;
         const recoverOnlyFingerprint = candidate && !op?.generationInput ? candidate.requestFingerprint : undefined;
         const slotAspectRatio = inferSlotAspectRatio(slot);
-        const slotTransparentBackground = slot.kind !== "poster";
+        const slotTransparentBackground = slot.kind !== "poster" && slot.kind !== "background";
         if (!op?.generationInput && !recoverOnlyFingerprint) {
           const constraints = await readDesignConstraintsFromSourceRev(ctx.store, sourceRev);
           const sourceReference = !explicitRefClean && req.useCurrentSlotAsReference && slot.adoptedPath
@@ -5501,6 +5520,7 @@ export class StudioHost {
     skills?: readonly CodingSkill[];
     extraSystemPromptBlocks?: readonly string[];
     recordVisibleChat?: boolean;
+    originalRequest?: string;
     stageScreenshotDataUrl?: string;
     userAttachments?: readonly UserPromptImageAttachment[];
     resumeFromCandidateSourceRev?: string;
@@ -5605,6 +5625,7 @@ export class StudioHost {
           ...(params.extraSystemPromptBlocks?.length
             ? { extraSystemPromptBlocks: params.extraSystemPromptBlocks }
             : {}),
+          ...(params.originalRequest ? { originalRequest: params.originalRequest } : {}),
           ...(params.recordVisibleChat ? { recordVisibleChat: true } : {}),
           ...(params.stageScreenshotDataUrl
             ? { stageScreenshotDataUrl: params.stageScreenshotDataUrl }

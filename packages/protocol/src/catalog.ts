@@ -341,14 +341,14 @@ const THREE_RUNTIME_ROUTES = {
     requiresAnimatedRig: false,
     requiresSurfaceTrails: true,
     directorHint:
-      "Build a Need-for-Speed-style 3D midnight street drift racer on @pressmake/three-runtime (SplineRoadTrack + ArcadeCarController + createWetAsphaltRoad with shader underglow + createDualTireSkidSystem + createNitroExhaustSystem + FollowCamera3C + ContactVfx + LayeredAudio) with 3 AI rival supercars, drift-to-charge nitro, twin cobalt flames, and real live tuning sliders.",
+      "For driving, consider SplineRoadTrack and ArcadeCarController from @pressmake/three-runtime. Choose camera, road surface, vehicle type, rivals and feedback from the creator’s request.",
   },
   "ocean-skiff-3d": {
     archetypeId: "ocean-skiff-3d",
     requiresAnimatedRig: true,
     requiresSurfaceTrails: true,
     directorHint:
-      "Build a 3D stylized ocean hydrofoil wave-riding game on @pressmake/three-runtime (OceanWaveField + HydrofoilSkiffController + createOceanSurface + createRibbonWakeSystem + createVolumetricBeacon + createWhirlpoolVortex + scatterInstancedOceanProps + blendAtmosphereStormMood + loadActorWithContract) with trim-charge crest launches and storm-clearing lighthouses.",
+      "For watercraft, consider OceanWaveField, HydrofoilSkiffController, createOceanSurface and createRibbonWakeSystem from @pressmake/three-runtime. Design the environment, craft and objectives for this brief.",
   },
 } as const;
 
@@ -361,7 +361,7 @@ function makeRuntimeRoute(archetype: NonNullable<ReturnType<typeof findThreeRunt
   return {
     archetypeId: archetype.archetypeId,
     engineId: "three-3d",
-    skeletonId: "sand-kite-rescue",
+    skeletonId: "blank",
     confidence,
     matchedCues,
     runtimePackages: ["three", "@pressmake/three-runtime"],
@@ -374,8 +374,8 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
   {
     skeletonId: "sand-kite-rescue",
     patterns: [
-      /沙海|滑沙|沙漠|沙丘|风筝|救援|救人|营救|冲沙|\bdunes?\b|\bsand\s*surf\b|\bkites?\b|\brescue\b/i,
-      /极光.*雪|雪场.*计时|计时.*滑雪|独立.*滑行|\bslope.*glide\b|\bsandboard\b/i,
+      /风筝.*沙|沙.*风筝|滑沙|冲沙|\bdunes?\b|\bsand\s*surf\b|\bdesert\s+kite\b|\bkite\s+rescue\b/i,
+      /独立.*滑沙|\bsandboard\b/i,
     ],
     bonusPatterns: [/\b3d\b|立体|牵引|绳索|沙暴|旅人/i],
     directorHint:
@@ -383,21 +383,21 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
   },
   {
     skeletonId: "alpine-drift",
-    patterns: [/滑雪|雪山|粉雪|单板|速降|雪岭|\bsnowboard(?:ing|s)?\b|\bski(?:ing|s)?\b|\balpine\b|\bdownhill\b/i],
+    patterns: [/滑雪|雪场计时赛|雪山速降|粉雪|单板|速降|雪岭|\bsnowboard(?:ing|s)?\b|\bski(?:ing|s)?\b|\balpine\b|\bdownhill\b/i],
     bonusPatterns: [/喷气|英雄|切换|\b3d\b|\bwebgpu\b/i],
     directorHint:
       "Use Alpine Drift's high-speed snow-carving & jetpack archetype; keep rings, tuning sliders, and real telemetry live.",
   },
   {
     skeletonId: "reedlight-post",
-    patterns: [/划船|摆渡|水豚|小河|河流|漂流|船夫|灯笼.*船|\bferry\b|\bcapybara\b|\briver.*boat\b|\bcanoe\b/i],
+    patterns: [/划船|摆渡|漂流|船夫|灯笼.*船|\bferry\b|\bcapybara\b|\briver.*boat\b|\bcanoe\b/i],
     bonusPatterns: [/治愈|堆叠|水面|\b3d\b|邮站/i],
     directorHint:
       "Use the 3D river-ferry & inertia-stacking archetype with stylized water reflections and warm lighting.",
   },
   {
     skeletonId: "skyward-drift",
-    patterns: [/滑翔翼|滑翔|浮空岛|飞跃|空战|飞行.*环|\bglider\b|\bsky\s*flight\b|\barchipelago\b|\bwingsuit\b/i],
+    patterns: [/滑翔翼|滑翔|空战|飞行.*环|\bglider\b|\bsky\s*flight\b|\barchipelago\b|\bwingsuit\b/i],
     bonusPatterns: [/\b3d\b|云端|气流|圣殿/i],
     directorHint:
       "Use the 3D aerial flight archetype enhanced with @pressmake/three-runtime speed camera, wind mixer, and boost feedback.",
@@ -411,17 +411,17 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
   },
   {
     skeletonId: "puzzle-room-3d",
-    patterns: [/\bgodot.*3d\b|密室.*解谜|\b3d.*推箱|推箱子.*3d\b|符文.*密室|\bsokoban.*3d\b|\bpuzzle.*room\b/i],
+    patterns: [/密室.*解谜|\b3d.*推箱|推箱子.*3d\b|符文.*密室|\bsokoban.*3d\b|\bpuzzle.*room\b/i],
     directorHint: "Use the Godot 4 3D isometric puzzle room archetype.",
   },
   {
     skeletonId: "lantern-hopper",
-    patterns: [/\bgodot\b|灯笼.*跳跃|\bgdscript\b/i],
+    patterns: [/平台跳跃|横版跳跃|灯笼.*跳跃|\bplatformer\b/i],
     directorHint: "Use the native Godot 4 2D action platformer archetype.",
   },
   {
     skeletonId: "gate-rush",
-    patterns: [/\b9:16\b|竖屏|试玩广告|买量|算术门|军团.*跑酷|单指.*滑动|\bplayable\s*ad\b|\bgate\s*rush\b|\bcrowd\s*runner\b/i],
+    patterns: [/试玩广告|买量|算术门|军团.*跑酷|单指.*滑动|\bplayable\s*ad\b|\bgate\s*rush\b|\bcrowd\s*runner\b/i],
     directorHint: "Use the 9:16 portrait mobile runner archetype optimized for single-file playable ad budgets.",
   },
   {
@@ -448,21 +448,19 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
 
 /**
  * Deterministic one-sentence prompt router: maps a creator's natural-language prompt
- * onto the highest-craft matching gameplay archetype & runtime stack instead of dumping
- * 3D/action prompts into an empty bare-WebGL blank canvas.
+ * to a potentially useful mechanic and engine. Project initialization independently resolves original versus remix.
  */
 export function routePromptToArchetype(
   prompt: string,
   opts?: { preferredEngineId?: StudioEngineId; preferIndependent3DRuntime?: boolean; preferThreeRuntime?: boolean },
 ): PromptRouteDecision {
   const text = prompt.trim();
-  const preferRuntime = opts?.preferIndependent3DRuntime ?? opts?.preferThreeRuntime;
   const dimension = /\b(?:godot4?\s*)?2d\b|二维/i.test(text) ? 2 : /\b(?:godot4?\s*)?3d\b|三维|立体/i.test(text) ? 3 : undefined;
-  const implicit2D = /像素|横版|竖屏|肉鸽|\bpixel(?:[ -]art)?\b|\bplatformer\b|\bside[ -]?scroll|\broguelike\b|\bbullet\s*heaven\b/i.test(text);
+  const implicit2D = /像素|横版|肉鸽|文字冒险|图像小说|卡牌|棋盘|账簿|解谜绘本|\b(?:visual novels?|card games?|text adventures?|board games?)\b|\bpixel(?:[ -]art)?\b|\bplatformer\b|\bside[ -]?scroll|\broguelike\b|\bbullet\s*heaven\b/i.test(text);
   const engine = opts?.preferredEngineId ?? (/\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?\b|\bgdscript\b/i.test(text) ? "godot-4"
     : /\bphaser\b/i.test(text) ? "phaser-2d" : /\bthree(?:\.js)?\b|\bwebgpu\b/i.test(text) ? "three-3d"
     : dimension === 3 ? "three-3d" : dimension === 2 || implicit2D ? "phaser-2d" : undefined);
-  const wants3D = dimension === 3 || /雪山|滑雪|滑沙|沙海|滑翔|赛车|飙车|漂移|超跑|极品飞车|水翼|灯塔|海浪|卡丁|第三人称|开放世界|追尾|机甲|海岛|地形/i.test(text);
+  const wants3D = dimension === 3 || /滑雪|滑沙|滑翔|赛车|飙车|超跑|极品飞车|水翼竞速|卡丁|第一人称|第三人称|开放世界|追尾视角/i.test(text);
   const wantsPortrait = /9:16|竖屏|试玩广告|单指/i.test(text);
 
   if ((!engine || engine === "three-3d") && dimension !== 2) {
@@ -490,6 +488,7 @@ export function routePromptToArchetype(
     const tpl = CANONICAL_TEMPLATE_CATALOG.find((t) => t.skeletonId === rule.skeletonId);
     if (!tpl) continue;
     if (engine && tpl.engineId !== engine) continue;
+    if (!engine && tpl.engineId === "godot-4") continue;
     if (engine === "godot-4" && dimension && !tpl.archetypeId.endsWith(dimension + "d")) continue;
 
     let score = 0;
@@ -508,34 +507,62 @@ export function routePromptToArchetype(
     }
     if (wants3D && tpl.engineId === "three-3d") score += 1.5;
     if (wantsPortrait && tpl.aspect === "9:16") score += 2;
-    if (preferRuntime && tpl.skeletonId === "sand-kite-rescue") score += 1.5;
-    if (preferRuntime && tpl.skeletonId === "alpine-drift") score -= 1;
 
     if (!best || score > best.score) {
       best = { tpl, score };
     }
   }
 
-  const fallbackId = engine === "godot-4" ? (dimension === 3 ? "puzzle-room-3d" : "lantern-hopper")
-    : engine === "three-3d" || (!engine && wants3D) ? "sand-kite-rescue"
-    : wantsPortrait ? "gate-rush" : "sunlit-cove";
-  const selectedId = preferRuntime && best?.tpl.skeletonId === "alpine-drift" ? "sand-kite-rescue"
-    : best?.tpl.skeletonId ?? fallbackId;
-  const tpl = CANONICAL_TEMPLATE_CATALOG.find(t => t.skeletonId === selectedId)!;
-  const rule = PROMPT_ROUTE_RULES.find(rule => rule.skeletonId === selectedId)!;
+  if (!best) {
+    const engineId = engine ?? (wants3D ? "three-3d" : "phaser-2d");
+    const is3d = engineId === "three-3d" || (engineId === "godot-4" && dimension === 3);
+    return {
+      engineId, skeletonId: "blank", archetypeId: is3d ? "custom-3d-runtime" : "custom-2d-runtime",
+      confidence: 0, matchedCues: [],
+      runtimePackages: engineId === "three-3d" ? ["three", "@pressmake/three-runtime"] : engineId === "phaser-2d" ? ["phaser"] : [],
+      recommendedSkills: ["game-studio", ...(engineId === "godot-4" ? ["godot-4-creator"] : []), is3d ? "3d-asset-pipeline" : "sprite-2d-pipeline", "game-playtest-qa"],
+      directorHint: "Derive the player interaction, camera, art and acceptance criteria from the creator’s brief.",
+    };
+  }
+  const tpl = best.tpl;
+  const rule = PROMPT_ROUTE_RULES.find(item => item.skeletonId === tpl.skeletonId)!;
   const matchedCues = [...rule.patterns, ...(rule.bonusPatterns ?? [])].flatMap(pattern => {
     const match = pattern.exec(text);
     return match ? [match[0]] : [];
   });
-  const confidence = best?.tpl.skeletonId === selectedId
-    ? Math.min(0.98, 0.55 + best.score * 0.1)
-    : best ? 0.55 + Math.min(0.2, matchedCues.length * 0.05) : 0.4;
+  const confidence = Math.min(0.98, 0.55 + best.score * 0.1);
   return {
     archetypeId: tpl.archetypeId, engineId: tpl.engineId, skeletonId: tpl.skeletonId,
     confidence: Number(confidence.toFixed(2)),
     matchedCues, runtimePackages: tpl.runtimePackages,
     recommendedSkills: tpl.recommendedSkills, directorHint: rule.directorHint,
   };
+}
+
+/** A typed original brief borrows capabilities, never an example game's locked rules. */
+export function resolvePromptStart(prompt: string, preferredEngineId?: StudioEngineId) {
+  const route = routePromptToArchetype(prompt, preferredEngineId ? { preferredEngineId } : {});
+  const text = prompt.trim().toLowerCase();
+  const namedRemix = CANONICAL_TEMPLATE_CATALOG.find(template => {
+    if (preferredEngineId && template.engineId !== preferredEngineId) return false;
+    return [template.skeletonId, template.name.toLowerCase(), template.nameZh].some(name => {
+      const index = text.indexOf(name);
+      if (index < 0) return false;
+      const prefix = text.slice(0, index).trimEnd();
+      const suffix = text.slice(index + name.length).trimStart();
+      return text === name || /^(?:请)?(?:使用|选用|改编|基于|从|在)\s*[《「【]?$/u.test(prefix) &&
+        /^(?:[》」】]?\s*(?:模板|示例|二创|改编|的基础上))/u.test(suffix) ||
+        /^(?:(?:please )?(?:remix|adapt)|(?:please )?(?:use|start from|build on)(?: the)?)\s*$/.test(prefix) &&
+          (!suffix || /^(?:template\b|starter\b|and\b|into\b|[,，.])/i.test(suffix)) ||
+        !prefix && /^(?:模板| template)\s*(?:$|[，,。])/i.test(text.slice(index + name.length));
+    });
+  });
+  if (namedRemix) return { engineId: namedRemix.engineId, skeletonId: namedRemix.skeletonId };
+  const is3d = route.engineId === "three-3d" || (route.engineId === "godot-4" && route.archetypeId.endsWith("3d")) ||
+    route.archetypeId === "custom-3d-runtime";
+  const archetypeId = findThreeRuntimeArchetype(route.archetypeId)?.archetypeId ??
+    (is3d ? "custom-3d-runtime" : "custom-2d-runtime");
+  return { engineId: route.engineId, skeletonId: "blank", archetypeId };
 }
 
 export interface SkillSelectionResult {
@@ -577,7 +604,7 @@ export function resolveArchetypeSkills(params: {
       }
     : routePromptToArchetype(params.prompt ?? "", {
         ...(params.engineId ? { preferredEngineId: params.engineId } : {}),
-        preferIndependent3DRuntime: true,
+
       });
 
   const merged = new Set<string>();

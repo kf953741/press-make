@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, open, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
@@ -257,9 +257,11 @@ export async function readPlaytestFailedFrames(
   for (const a of evidence.assertions) {
     if (!a.passed && a.screenshotPath) pushCandidate(a.screenshotPath, true, a.viewportId);
   }
-  for (const vp of ["desktop", "mobile"] as const) for (const phase of ["playing", "action"]) {
-    const match = evidence.contactSheetPaths.find(file => path.basename(file).endsWith(vp + "-" + phase + ".png"));
-    pushCandidate(match, false, vp);
+  for (const phase of evidence.experienceProbe ? ["before-input", "action", "playing"] : ["playing", "action"]) {
+    for (const vp of ["desktop", "mobile"] as const) {
+      const match = evidence.contactSheetPaths.find(file => path.basename(file).endsWith(vp + "-" + phase + ".png"));
+      pushCandidate(match, false, vp);
+    }
   }
   for (const a of evidence.assertions) {
     if (a.passed && a.screenshotPath) pushCandidate(a.screenshotPath, false, a.viewportId);
@@ -359,6 +361,8 @@ export interface TurnOrchestratorDeps {
 }
 
 export interface ExecuteTurnOptions {
+  /** Initial creator submission on a newly initialized original project. */
+  originalRequest?: string;
   /** Explicit app-layer authorization allowing specific locked rule IDs to be modified/removed. */
   authorizedRuleChangeIds?: readonly string[];
   /** Set only for a creator's project-instructions save. */
@@ -766,6 +770,13 @@ export class TurnOrchestrator {
           baselineSourceRev,
         );
 
+        if (options?.originalRequest && baselineConstraints && !baselineConstraints.creatorRequest) {
+          const resumed = resumeSourceRev ? await readDesignConstraintsFromSourceRev(this.deps.store, resumeSourceRev) : null;
+          baselineConstraints.creatorRequest = resumed?.creatorRequest ?? options.originalRequest.trim();
+          const design = { ...(resumed ?? baselineConstraints), creatorRequest: baselineConstraints.creatorRequest };
+          await writeFile(path.join(workDir, "design-constraints.json"), JSON.stringify(design, null, 2) + "\n");
+        }
+
         const nextRevision = this.deps.ledger.getNextRevision(command.projectId);
         let summary = `${command.kind} update`;
         let nextSessionSnapshot: SessionSnapshot;
@@ -968,7 +979,7 @@ export class TurnOrchestrator {
           // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
           // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
           sourceRev = (await this.deps.store.snapshotSource(workDir)).sourceRev;
-          await verifyDesignConstraintsPreserved({
+          const candidateDesign = await verifyDesignConstraintsPreserved({
             store: this.deps.store,
             sourceRev,
             baseline: baselineConstraints,
@@ -979,7 +990,7 @@ export class TurnOrchestrator {
             allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
           });
 
-          if (metadataEdit && priorRev) {
+          if (metadataEdit && priorRev && JSON.stringify(candidateDesign?.experienceProbe) === JSON.stringify(baselineConstraints?.experienceProbe)) {
             const parentEvidence = this.deps.ledger.getEvidence(priorRev.evidenceId);
             if (parentEvidence && evaluatePromotionGate(parentEvidence, profile, {
               artifactDigestHex: priorRev.artifactDigestHex,
@@ -1006,8 +1017,11 @@ export class TurnOrchestrator {
           }
 
           const candidatePlaytestMode = await readPlaytestModeFromSourceRev(this.deps.store, sourceRev);
-          if (candidatePlaytestMode !== undefined && candidatePlaytestMode !== profile.gameplayMode) {
-            const modeErr = `Unauthorized playtestMode change in src/config.json: candidate requested "${candidatePlaytestMode}", but project policy requires "${profile.gameplayMode}"`;
+          const missingProbe = (options?.originalRequest || (options?.recordVisibleChat && baselineConstraints?.experienceProbe)) && !candidateDesign?.experienceProbe;
+          if (missingProbe || (candidatePlaytestMode !== undefined && candidatePlaytestMode !== profile.gameplayMode)) {
+            const modeErr = missingProbe
+              ? "Define design-constraints.json.experienceProbe with the player's representative action and real desktop/touch controls, then verify its result."
+              : `Unauthorized playtestMode change in src/config.json: candidate requested "${candidatePlaytestMode}", but project policy requires "${profile.gameplayMode}"`;
             if (round < maxAiRepairRounds && !options?.signal?.aborted) {
               repairAttempts = round + 1;
               repairFeedback = {
@@ -1179,9 +1193,10 @@ export class TurnOrchestrator {
             round === 0 ? attemptId : `${attemptId}-r${round}`,
           );
 
+          const candidateProfile = candidateDesign?.experienceProbe ? { ...profile, experienceProbe: candidateDesign.experienceProbe } : profile;
           evidence = await this.deps.playtest.run({
             artifact: sealedArtifact,
-            profile,
+            profile: candidateProfile,
             seed,
             startSceneId,
             evidenceOutputDir: evidenceOutDir,
@@ -1189,7 +1204,7 @@ export class TurnOrchestrator {
             ...(options?.signal ? { signal: options.signal } : {}),
           });
 
-          const gate = evaluatePromotionGate(evidence, profile, {
+          const gate = evaluatePromotionGate(evidence, candidateProfile, {
             artifactDigestHex: sealedArtifact.artifactDigestHex,
             testSuiteVersion: policy.expectedSuiteVersion,
             seed,
@@ -1536,7 +1551,7 @@ async function verifyDesignConstraintsPreserved(params: {
   authorizedRuleChangeIds?: readonly string[];
   allowCustomInstructionsChange: boolean;
   allowArtDirectionChange: boolean;
-}): Promise<void> {
+}): Promise<DesignConstraints | undefined> {
   const source = await params.store.openSourceSnapshot(params.sourceRev);
   const candidateRaw = await source.readFile("design-constraints.json", 1024 * 1024);
 
@@ -1560,6 +1575,9 @@ async function verifyDesignConstraintsPreserved(params: {
     );
   }
 
+  if (candidate.creatorRequest !== params.baseline?.creatorRequest) {
+    throw new LockedRuleViolationError("Preserve the original creatorRequest; put evolving design decisions in coreLoop, visualDirection and signatureMoment.");
+  }
   if (!params.allowCustomInstructionsChange && candidate.customInstructions !== params.baseline?.customInstructions) {
     throw new LockedRuleViolationError("Project customInstructions can only be changed by the creator in project settings");
   }
@@ -1571,7 +1589,7 @@ async function verifyDesignConstraintsPreserved(params: {
   }
 
   if (!params.baseline) {
-    return;
+    return candidate;
   }
 
   const authorized = new Set(params.authorizedRuleChangeIds ?? []);
@@ -1613,6 +1631,7 @@ async function verifyDesignConstraintsPreserved(params: {
   if (violatedIds.length > 0) {
     throw new LockedRuleViolationError(messages.join("; "), [...new Set(violatedIds)]);
   }
+  return candidate;
 }
 
 export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): string {
@@ -1638,9 +1657,13 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
     : "";
   return [
     `## Versioned Design Constraints (${parsed.gameTitle})`,
+    parsed.creatorRequest ? `Original creator request (preserve this record; apply later requested changes): ${parsed.creatorRequest}` : "",
     `Core Fantasy: ${parsed.coreFantasy}`,
     `Core Loop: ${parsed.coreLoop}`,
     `Key Player Choices: ${parsed.keyChoices.join(" | ")}`,
+    `Player camera: ${parsed.visualDirection.camera}`,
+    `Scene palette: ${parsed.visualDirection.palette.join(", ")}`,
+    parsed.signatureMoment ? `Signature player action and visible result: ${parsed.signatureMoment}` : "",
     `Visual Hierarchy: ${parsed.visualDirection.readabilityHierarchy.join(" > ")}`,
     `UI Safe Zones: ${parsed.visualDirection.uiSafeZones}`,
     artBible,
@@ -1672,21 +1695,22 @@ const THREE_RUNTIME_GUIDANCE = [
 function buildSystemPrompt(project: ProjectMeta, constraintsBlock: string): string {
   const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
   const isThree3d = project.engineId === "three-3d";
-  const blankGuidance =
-    project.skeletonId === "blank"
-      ? [
-          "This project starts from a clean blank skeleton with no pre-built gameplay yet. Build a complete, responsive, playable game matching the creator's request:",
-          "- Update the game design in design-constraints.json and expose 2-5 meaningful sliders in src/config.json (schemaVersion: 1; EVERY spec MUST set `category` to one of `\"feel\" | \"difficulty\" | \"presentation\" | \"accessibility\"`, and `values` MUST define each spec's initial value).",
-          "- Keep modules clean and ALWAYS finish writing `src/main.ts` so the entry point imports your modules, renders the real game, and registers `window.__PRESSMAKE__`.",
-          "- Place ALL static images, audio, and 3D models under root `assets/` (NEVER `src/assets/`), served at `./assets/<name>`.",
-          "- When an image generation tool (such as `image_gen__imagegen`) is available, proactively generate cohesive key art for the title/start screen (`assets/title-backdrop.png`) plus key hero/decal textures when appropriate, register visual slots with `expectedWidth`/`expectedHeight` in `src/assets.manifest.json`, and render them in the title screen/game.",
-          "- Wire `window.__PRESSMAKE__` cleanly: `phase` MUST strictly be one of `\"menu\" | \"playing\" | \"paused\" | \"victory\" | \"gameover\"` (never custom values like `\"ready\"`), expose deterministic `seed`, `sceneId`, `start()`, `restart()`, `getSnapshot()` (with finite `metrics.playerX` and `metrics.playerY` reflecting real player movement), `setConfig()`, and `pickAt()`.",
-        ].join("\n")
-      : "";
+  const blankGuidance = project.skeletonId === "blank"
+    ? [
+        "Develop an original game around the creator's idea. Define the player's verb, decision, consequence and a complete playable loop in design-constraints.json. Use visualDirection for agent-authored art decisions; preserve creatorRequest, customInstructions and the creator-owned artDirection override.",
+        "Identify the hardest thing this particular game must do well. Choose or write the missing production method (e.g. a clue graph, timing map, material, layout tool or animation). Build and inspect that interaction at the player camera before expanding content. Use project-specific modules when the library has no fit.",
+        "Create the assets visible during play first. Share a visual reference across compatible assets where available; preserve intentional differences among scenery, interactive props and UI. Respect the requested scope and media budget.",
+        project.archetypeId ? "The trusted playtest mode is generic-interactive and the initial scene is main. Read seed and scene from the launch URL (?seed=0&scene=main); report scene as sceneId and start in menu. Provide a real #btn-start, a reachable #btn-hud-restart or #btn-restart on touch and desktop, and restart to the same initial state. window.__PRESSMAKE__.getSnapshot() returns {schemaVersion:1,phase,sceneId,tick,seed,metrics,recentEvents,objects}. Phases are menu, playing, paused, upgrade, cleared or failed. metrics is a flat map of numbers/strings/booleans; recentEvents contains strings; each object has sceneId,objectId,kind,label and optional normalized screenBounds {x,y,w,h}. Render the game on a canvas. Respect src/config.json.playtestMode." : "",
+        project.engineId === "godot-4" ? "The Godot export already provides the web hook and start/restart buttons. In GDScript, use JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__'), getInitialSeedStr(), consumePendingCommand() and publishSnapshot(JSON.stringify(snapshot)) per physics tick. Keep native callbacks and actual game state authoritative." : "",
+        "Write design-constraints.json.experienceProbe for a meaningful turn from a fresh playing state. Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Both arrays have 1..6 native inputs. Examples of input syntax: {type:'tap',at:{target:'select-item'}}, {type:'drag',from:{x:0.36,y:0.55},to:{x:0.62,y:0.4}}, {type:'key',code:'Space',holdMs:100} (desktop only). Coordinates are normalized to the viewport. DOM targets are visible elements with data-pm-action IDs. Choose your game's real controls and a persistent, gameplay-relevant metric transition. Capture what actually changes on screen. Omit a metric only if the result genuinely needs visual inspection.",
+        "Call pressmake_playtest_candidate with both viewports after the core action works. Compare before/after frames to the creator's request. Identify the most damaging visible defect, correct it in the playable scene and verify that exact interaction again. Do not equate an engineering score or a poster with visual acceptance.",
+        "Use stable object IDs, deterministic restart and a working start control. Preserve the engine's native entry point, the existing Press Make hook contract and src/config.json. Place shipped media under assets/.",
+      ].filter(Boolean).join("\n")
+    : "";
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
     blankGuidance,
-    isThree3d ? THREE_RUNTIME_GUIDANCE : "",
+    isThree3d && project.skeletonId !== "blank" ? THREE_RUNTIME_GUIDANCE : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Preserve customInstructions, artDirection, and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",

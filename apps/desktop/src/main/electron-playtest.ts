@@ -28,6 +28,7 @@ import {
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
   finalizeGatedEvidence,
+  assessExperienceResult, replayControlDuration, replayExperience,
   collectViewportQuality, type ViewportQuality,
   inPageInstallRecorder,
   inPageQualityInputTarget,
@@ -743,7 +744,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError && probe.hasHook) {
-        await evalVoid(ctrlHandle, inPageInstallRecorder(gameplayMode), params.signal);
+        await evalVoid(ctrlHandle, inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)), params.signal);
       }
 
       let startInteractionError: string | undefined;
@@ -795,6 +796,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       if (startOk && probe.hasHook) {
         ctrlHandle.resetPaintCache();
+        if (params.profile.experienceProbe) {
+          await sleep(replayControlDuration(params.profile.experienceProbe, vp), params.signal);
+        }
         const reached = await waitForRecordedTick(ctrlHandle, 36, 3500, params.signal);
         const drained = await drainRecordedTrajectory(ctrlHandle, params.signal, gameplayMode);
         tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
@@ -860,6 +864,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     try {
       let inputDrained: DrainedTrajectory = { points: [], violations: [] };
       let inputInteractionError: string | undefined;
+      let probeResult: string | undefined;
+      let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
       let snapInputEnd: GameSnapshot | null = null;
@@ -874,7 +880,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           await navigateWithTimeout(inputHandle, url, params.profile.bootTimeoutMs, params.signal);
           await waitForBootReady(inputHandle, params.profile.bootTimeoutMs, params.signal);
           await sleep(160, params.signal);
-          await evalVoid(inputHandle, inPageInstallRecorder(gameplayMode), params.signal);
+          await evalVoid(inputHandle, inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)), params.signal);
 
           await triggerRealStart(inputHandle, vp, trace, params.signal);
           await sleep(60, params.signal);
@@ -895,7 +901,24 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           inputHandle.resetPaintCache();
           await evalVoid(inputHandle, IN_PAGE_ARM_INPUT_DELIVERY_FN, params.signal);
           const firstInputTraceIndex = trace.length;
-          if (vp.hasTouch) {
+          if (params.profile.experienceProbe) {
+            const probe = params.profile.experienceProbe;
+            const before = path.join(params.framesDir, "02-" + vp.id + "-before-input.png");
+            if (await capturePng(inputHandle, before, params.startMs, "before-input", params.signal)) {
+              beforeInputFrame = before;
+              frames.push(before);
+            }
+
+            probeResult = await replayExperience(probe, vp, {
+              send: (method, args) => cdpSendWithTimeout(inputHandle, method, args, 8_000, params.signal),
+              evaluate: script => evalJson(inputHandle, script, params.signal),
+              readSnapshot: async () => { const r = await readSnapshotSafe(inputHandle, params.signal); return r.ok ? r.snapshot : null; },
+              pause: ms => sleep(ms, params.signal),
+            }, trace);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
+            inputDrained.points.push(...drained.points);
+            inputDrained.violations.push(...drained.violations);
+          } else if (vp.hasTouch) {
             const startTick = snapInputStart?.tick ?? 1;
             let sentCanonicalTouch = false;
             const boostEl = await locateElementCenter(inputHandle, "#touch-boost", params.signal);
@@ -1107,6 +1130,19 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         frames.push(frameAction);
       } else if (reachedAction) {
         pageErrors.push(`[${vp.id}] Failed to capture valid action evidence screenshot (03-action)`);
+      }
+
+      if (params.profile.experienceProbe) {
+        const outcome = await assessExperienceResult({
+          probe: params.profile.experienceProbe, result: probeResult, error: inputInteractionError,
+          control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
+          before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
+        });
+        assertions.push({
+          id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
+          mandatory: true, ...outcome,
+          ...(capturedAction ? { screenshotPath: frameAction } : {}),
+        });
       }
 
       const inputCheck = inputInteractionError

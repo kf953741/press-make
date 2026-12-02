@@ -63,7 +63,7 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     expect(init.status, init.stderr).toBe(0);
     const ctx = await openLocalProject(dir);
     try {
-      expect(ctx.project).toMatchObject({ engineId: "three-3d", skeletonId: "sand-kite-rescue", archetypeId });
+      expect(ctx.project).toMatchObject({ engineId: "three-3d", skeletonId: "blank", archetypeId });
       expect(ctx.ledger.getProjectPolicy(ctx.project.projectId)?.profile).toMatchObject({ archetypeId });
     } finally { ctx.ledger.close(); }
   });

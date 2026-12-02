@@ -956,6 +956,7 @@ export function finalizeGatedEvidence(params: {
 
   const candidateEvidence: PlaytestEvidence = {
     evidenceId: params.evidenceId,
+    ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
@@ -1101,7 +1102,7 @@ export function inPageQualityInputTarget(hasTouch: boolean): string {
   })()`;
 }
 
-type QualityInputCommand =
+export type QualityInputCommand =
   | [method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown" | "keyUp"; key: string; code: string; windowsVirtualKeyCode: number }]
   | [method: "Input.dispatchMouseEvent", params: { type: "mousePressed" | "mouseMoved" | "mouseReleased"; x: number; y: number; button: "left"; buttons?: number; clickCount?: number }]
   | [method: "Input.dispatchTouchEvent", params: { type: "touchStart" | "touchMove" | "touchEnd"; touchPoints: { x: number; y: number; id: number }[] }];
@@ -1204,7 +1205,7 @@ export const IN_PAGE_ARM_INPUT_DELIVERY_FN = `(() => {
 
 export const IN_PAGE_READ_INPUT_DELIVERY_FN = "window.__pmInputDelivery ?? null";
 
-export function inPageInstallRecorder(gameplayMode: GameplayVerificationMode): string {
+export function inPageInstallRecorder(gameplayMode: GameplayVerificationMode, extendedReplay = false): string {
   return `(() => {
   if (window.__pmRecActive) return;
   const recordPhaseChanges = ${gameplayMode !== "action"};
@@ -1233,7 +1234,7 @@ export function inPageInstallRecorder(gameplayMode: GameplayVerificationMode): s
           const prev = arr.length > 0 ? arr[arr.length - 1] : null;
           if (!prev || prev.tick !== s.tick || prev.phase !== s.phase) {
             arr.push(structuredClone(s));
-            if (arr.length > 400) arr.shift();
+            if (arr.length > ${extendedReplay ? 1800 : 400}) arr.shift();
           }
         }
       }

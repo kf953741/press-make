@@ -249,7 +249,7 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       const initial = await host.createProject({
         targetDir: projectDir,
         name: "M10 Craft Studio",
-        initialPrompt: "Make a 2D sailing race",
+        initialPrompt: "Use the Sunlit Cove template",
         autoBootstrapV1: false,
       });
       expect(initial.project.skeletonId).toBe("sunlit-cove");

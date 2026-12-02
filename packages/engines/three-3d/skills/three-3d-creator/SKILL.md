@@ -9,7 +9,7 @@ description: Production manual for Press Make Three.js 3D games powered by @pres
 Import ONLY relative `./` files, `three`, `three/addons/*`, `@pressmake/three-runtime` (and its subpaths), and `@pressmake/game-sdk`. Never import `node:*` or arbitrary npm packages.
 
 ## 2. Composable `@pressmake/three-runtime` Architecture (Avoid 1/10 Bare Graybox)
-Always compose 3D games from `@pressmake/three-runtime` instead of hand-coding flat unlit boxes or naive kinematics:
+Choose components that fit the player’s action. A workshop, diorama or board game can use its own geometry, materials, lighting and camera. Use these modules when their behavior serves the brief:
 
 - **Slopes / Gliding / Surfing**: `ProceduralHeightfield`, `SlopeGlideController`, `createSurfaceTrailSystem`
 - **Ocean / Hydrofoil / Boats**: `OceanWaveField` (deterministic 4-wave Gerstner physics + shared shader params), `HydrofoilSkiffController` (trim-charge -> crest-release launch), `createOceanSurface` (translucent jade-turquoise animated ocean shader + crisp lacy crest foam), `createRibbonWakeSystem` (continuous ocean wake ribbon that breaks cleanly when airborne), `createVolumetricBeacon`, `scatterInstancedOceanProps`, `blendAtmosphereStormMood`
