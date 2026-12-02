@@ -234,11 +234,11 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
     nameZh: "极雪御行",
     genre: "3D 雪山滑雪动作",
     aspect: "16:9",
-    tagline: "6 位原创 3D 英雄踩上巨剑/浮板/磁带极速速降，喷气跃起穿越雪岭光环",
+    tagline: "六位滑手驾驭巨剑、浮板和磁带，从积雪山脊一路滑向开阔草甸与沙坡",
     defaultSceneId: "alpine-ridge",
     coverImage: "./media/tpl-alpine-drift.webp",
     palette: ["#E8F4FF", "#1A2236", "#FF2244"],
-    highlights: ["6 位原创 3D 英雄实时切换", "专属创意载具与喷气背包", "角色定制粒子与粉雪滑行"],
+    highlights: ["六位原创 3D 滑手与专属载具", "草甸、雪脊与沙坡自由走线", "喷气飞跃与空中特技"],
     starterPromptRecipes: [
       "加入雪崩追逐与连续跳台空翻加分机制，落地连击越高喷气充能越快",
       "新增极光夜滑天气模式，让雪面反射角色能量光晕并点亮沿途雪岭灯塔",
@@ -420,7 +420,7 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
     patterns: [/滑雪|雪场计时赛|雪山速降|粉雪|单板|速降|雪岭|\bsnowboard(?:ing|s)?\b|\bski(?:ing|s)?\b|\balpine\b|\bdownhill\b/i],
     bonusPatterns: [/喷气|英雄|切换|\b3d\b|\bwebgpu\b/i],
     directorHint:
-      "Use Alpine Drift's high-speed snow-carving & jetpack archetype; keep rings, tuning sliders, and real telemetry live.",
+      "Use Alpine Drift's high-speed carving and jetpack archetype. Keep terrain transitions, tuning sliders, and live telemetry.",
   },
   {
     skeletonId: "reedlight-post",
