@@ -21,6 +21,9 @@ import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import {
   ACTION_CONTROL_END_TICK,
+  SANDBOX_CONTROL_END_TICK,
+  canvasTouchDragTrace,
+  type CanvasTouchDrag,
   actionRecordingEndTick,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_CLEAR_RECORDER_FN,
@@ -623,7 +626,9 @@ export class PlaywrightPlaytestRunner {
         if (params.profile.experienceProbe) {
           await page.waitForTimeout(replayControlDuration(params.profile.experienceProbe, vp));
         }
-        const controlEnd = gameplayMode === "action" && !params.profile.experienceProbe ? ACTION_CONTROL_END_TICK : 36;
+        const controlEnd = params.profile.experienceProbe ? 36 :
+          gameplayMode === "action" ? ACTION_CONTROL_END_TICK :
+            gameplayMode === "sandbox-pointer" ? SANDBOX_CONTROL_END_TICK : 36;
         await waitForRecordedTick(page, controlEnd, 3500);
         const drained = await drainRecordedTrajectory(page, gameplayMode);
         ctrlDrained = {
@@ -766,6 +771,18 @@ export class PlaywrightPlaytestRunner {
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
+          } else if (vp.hasTouch && gameplayMode === "sandbox-pointer") {
+            // Illustrative or secondary action buttons must not steal input from a pointer sandbox.
+            const startTick = snapInputStart?.tick ?? 1;
+            const drag = await nativeTouchDragHoldUntilTick(inputContext, page, Math.max(startTick + 16, 28), 2800);
+            trace.push(canvasTouchDragTrace(startTick, drag, vp.width, vp.height));
+            const delivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
+            await waitForRecordedTick(page, actionRecordingEndTick(startTick, delivery?.tick), 3000);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
           } else if (vp.hasTouch) {
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
@@ -1200,7 +1217,7 @@ async function nativeTouchDragHoldUntilTick(
   page: Page,
   targetTick: number,
   maxMs: number,
-): Promise<void> {
+): Promise<CanvasTouchDrag> {
   const canvas = page.locator("canvas").first();
   const box = (await canvas.count().catch(() => 0)) > 0
     ? await canvas.boundingBox({ timeout: 4_000 }).catch(() => null)
@@ -1212,11 +1229,13 @@ async function nativeTouchDragHoldUntilTick(
   const endY = Math.max(40, startY - 26);
 
   const cdp = await context.newCDPSession(page);
+  let started = false;
   try {
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchStart",
       touchPoints: [{ x: startX, y: startY, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
     });
+    started = true;
     const steps = 6;
     for (let s = 1; s <= steps; s += 1) {
       const frac = s / steps;
@@ -1237,13 +1256,13 @@ async function nativeTouchDragHoldUntilTick(
       }
       await page.waitForTimeout(25);
     }
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchEnd",
-      touchPoints: [],
-    });
   } finally {
+    if (started) await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd", touchPoints: [],
+    }).catch(() => {});
     await cdp.detach().catch(() => {});
   }
+  return { startX, startY, endX, endY };
 }
 
 async function isLocatorUnobscured(locator: Locator): Promise<boolean> {

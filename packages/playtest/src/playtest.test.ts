@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -359,6 +359,47 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(await assessExperienceResult({ ...observation, probe: visualOnly })).toMatchObject({
       passed: false, message: expect.stringMatching(/no comparable change/),
     });
+  }, 45_000);
+
+  it.each([
+    { mode: "working", movement: true, restart: true },
+    { mode: "disconnected", movement: false, restart: true },
+    { mode: "leaked-inventory", movement: true, restart: false },
+  ])("sandbox pointer gate measures real desktop/touch input and clean reset ($mode)", async ({ mode, movement, restart }) => {
+    const fixture = makeMiniHtmlGame({ includeHook: true, disconnectControls: true }).replace("</body>", `<script>
+      let tokens = 0, started = performance.now();
+      const canvas = document.querySelector("canvas");
+      canvas.style.touchAction = "none";
+      canvas.addEventListener("pointerdown", event => {
+        if (event.isTrusted && state.phase === "playing" && ${mode !== "disconnected"}) tokens++;
+      });
+      // The fixture intentionally keeps the secondary action buttons visible.
+      // Only a gesture delivered to the canvas can change the sandbox state.
+      btnStart.addEventListener("click", () => { started = performance.now(); });
+      btnRestart.addEventListener("click", () => {
+        if (${mode !== "leaked-inventory"}) tokens = 0;
+        started = performance.now();
+      });
+      const snapshot = window.__PRESSMAKE__.getSnapshot;
+      window.__PRESSMAKE__.getSnapshot = () => {
+        const s = snapshot();
+        return { ...s, metrics: { tokens, elapsedMs: performance.now() - started, ambientProgress: s.tick } };
+      };
+    </script></body>`);
+    const artifact = await buildArtifactFromHtml(path.join(tmpRoot, "sandbox"), fixture);
+    const profile: PlaytestProfile = { ...DUAL_PROFILE, gameplayMode: "sandbox-pointer" };
+    const runner = new PlaywrightPlaytestRunner();
+    const evidence = await runner.run({ artifact, profile, seed: 0, startSceneId: "cove-main", evidenceOutputDir: path.join(tmpRoot, "proof") });
+    expect(evidence.pageErrors).toEqual([]);
+    const inputChecks = evidence.assertions.filter(a => a.id === "real_input_moves_player");
+    const restartChecks = evidence.assertions.filter(a => a.id === "restart_resets_state_cleanly");
+    expect(inputChecks.map(a => a.passed), JSON.stringify(inputChecks)).toEqual([movement, movement]);
+    expect(restartChecks.map(a => a.passed), JSON.stringify(restartChecks)).toEqual([restart, restart]);
+    expect(evidence.promotable).toBe(movement && restart);
+    const { traceSteps } = JSON.parse(await readFile(path.join(tmpRoot, "proof", "trace.json"), "utf8"));
+    expect(traceSteps.find((visit: { viewportId: string }) => visit.viewportId === "mobile")?.steps).toEqual(
+      expect.arrayContaining([expect.objectContaining({ action: "pointer_drag" })]),
+    );
   }, 45_000);
 
   it("runs the desktop preview guard before game script despite comments, doctype, and decoy text", async () => {
@@ -1558,6 +1599,21 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       "sandbox-pointer",
     );
     expect(noDiff.ok).toBe(false);
+
+    const sandboxWithMetrics = (tick: number, elapsedMs: number) => ({
+      ...makeSandboxSnap(tick, 0), metrics: { wallCount: 0, ambientProgress: tick, elapsedMs },
+    });
+    const clockControl = parseDrainedTrajectory([sandboxWithMetrics(2, 32), sandboxWithMetrics(10, 160)], [], "sandbox-pointer");
+    const clockInput = parseDrainedTrajectory([sandboxWithMetrics(2, 35), sandboxWithMetrics(10, 175), sandboxWithMetrics(30, 520)], [], "sandbox-pointer");
+    expect(evaluateSameTickDifferential(
+      clockControl, clockInput, sandboxWithMetrics(1, 16), sandboxWithMetrics(1, 16),
+      { tick: 2, recentEvents: [], snapshot: sandboxWithMetrics(2, 35) }, "sandbox-pointer",
+    )).toMatchObject({ ok: false, reason: expect.stringContaining("zero observable") });
+    expect(evaluateSameTickDifferential(
+      clockControl, { ...clockInput, points: clockInput.points.filter(point => point.tick !== 10) },
+      sandboxWithMetrics(1, 16), sandboxWithMetrics(1, 16),
+      { tick: 2, recentEvents: [], snapshot: sandboxWithMetrics(2, 35) }, "sandbox-pointer",
+    )).toMatchObject({ ok: false, reason: expect.stringContaining("No same-tick control observations") });
 
     // Clean restart resets walls back to 0 -> PASS
     const cleanPostRestart = parseDrainedTrajectory([makeSandboxSnap(2, 0), makeSandboxSnap(8, 0)], [], "sandbox-pointer");

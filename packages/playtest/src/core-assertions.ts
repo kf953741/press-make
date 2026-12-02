@@ -10,6 +10,7 @@ import {
   summarizeSceneAudits,
   type AssertionResult,
   type GameSnapshot,
+  type InputTraceStep,
   type GameplayMode,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -151,6 +152,29 @@ export interface InputDeliveryBoundary {
 // Real input can arrive several frames after the start snapshot when the browser is busy.
 export const ACTION_CONTROL_END_TICK = 90;
 
+// Keep the independent idle run alive beyond a native mobile drag and CDP scheduling.
+export const SANDBOX_CONTROL_END_TICK = 64;
+
+export interface CanvasTouchDrag {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+}
+
+export function canvasTouchDragTrace(tick: number, drag: CanvasTouchDrag, width: number, height: number): InputTraceStep {
+  const fraction = (value: number, size: number) => Math.max(0, Math.min(1, value / size));
+  return {
+    tick,
+    action: "pointer_drag",
+    xRatio: fraction(drag.startX, width),
+    yRatio: fraction(drag.startY, height),
+    toXRatio: fraction(drag.endX, width),
+    toYRatio: fraction(drag.endY, height),
+  };
+}
+
+
 export function actionRecordingEndTick(startTick: number, deliveryTick?: number): number {
   return Math.max(28, Math.max(startTick, deliveryTick ?? 0) + 18);
 }
@@ -213,12 +237,8 @@ function metricsDiffer(
   return false;
 }
 
-function sandboxSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  return objectsDiffer(a, b) || metricsDiffer(a, b);
-}
-
-function genericSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  if (a.phase !== b.phase || objectsDiffer(a, b)) return true;
+function interactiveSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  if (a.phase !== b.phase || a.sceneId !== b.sceneId || objectsDiffer(a, b)) return true;
   // Rendering clocks can disagree even at the same simulation tick.
   const clockMetric = /^(?:tick|fps|frames?|framecount|timestamp|(?:(?:elapsed|delta|wall|wallclock|game|sim|simulation|play|total)?time|elapsed|clock|deltatime)(?:ms|s|sec|seconds)?)$/i;
   const gameplayKeys = new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]
@@ -226,12 +246,13 @@ function genericSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
   return metricsDiffer(a, b, gameplayKeys);
 }
 
-function evaluateGenericDifferential(
+function evaluateInteractiveDifferential(
   ctrlPoints: readonly TrajectoryPoint[],
   inputPoints: readonly TrajectoryPoint[],
   ctrlStart: GameSnapshot,
   inputStart: GameSnapshot,
   delivery: InputDeliveryBoundary,
+  mode: "sandbox-pointer" | "generic-interactive",
 ): { ok: boolean; reason?: string } {
   const controlByTick = new Map([[ctrlStart.tick, ctrlStart]]);
   for (const pt of ctrlPoints) controlByTick.set(pt.tick, pt.snapshot);
@@ -240,7 +261,7 @@ function evaluateGenericDifferential(
     : inputPoints.find(pt => pt.tick === delivery.tick && pt.snapshot.phase === "playing")?.snapshot ??
       (inputStart.tick === delivery.tick ? inputStart : undefined);
   const sameBaseline = (control: GameSnapshot, input: GameSnapshot) =>
-    !genericSnapshotsDiffer(control, input) &&
+    !interactiveSnapshotsDiffer(control, input) &&
     control.recentEvents.length === input.recentEvents.length &&
     control.recentEvents.every((event, index) => event === input.recentEvents[index]);
 
@@ -264,7 +285,7 @@ function evaluateGenericDifferential(
     }
   }
 
-  let matchedCount = 0;
+  const matchedTicks = new Set<number>();
   let previousInputEvents = delivery.recentEvents;
   for (const { snapshot, tick, recentEvents } of inputPoints) {
     if (tick < delivery.tick || (tick === delivery.tick && snapshot.phase === "playing")) continue;
@@ -272,16 +293,16 @@ function evaluateGenericDifferential(
     if (!control) continue;
     const added = appendedEvents(previousInputEvents, recentEvents);
     previousInputEvents = recentEvents;
-    matchedCount++;
-    if (genericSnapshotsDiffer(snapshot, control) || added.some(event =>
+    matchedTicks.add(tick);
+    if (interactiveSnapshotsDiffer(snapshot, control) || added.some(event =>
       countOccurrences(recentEvents, event) > countOccurrences(control.recentEvents, event),
     )) return { ok: true };
   }
   return {
     ok: false,
-    reason: matchedCount === 0
+    reason: matchedTicks.size === 0
       ? "No same-tick control observations after trusted interactive input"
-      : `Real interactive input produced zero observable phase, object, metric, or event divergence across ${matchedCount} matched post-input snapshot(s)`,
+      : `Real ${mode === "sandbox-pointer" ? "pointer/touch" : "interactive"} input produced zero observable phase, scene, object, metric, or event divergence across ${matchedTicks.size} matched post-input tick(s)`,
   };
 }
 
@@ -381,51 +402,11 @@ export function evaluateSameTickDifferential(
     };
   }
 
-  if (gameplayMode === "sandbox-pointer") {
-    if (ctrl.points.length < 2 || input.points.length < 2) {
-      return {
-        ok: false,
-        reason: `Insufficient sandbox telemetry samples for differential check (ctrl=${ctrl.points.length}, input=${input.points.length})`,
-      };
-    }
-    const ctrlByTick = new Map<number, TrajectoryPoint>();
-    for (const pt of ctrl.points) {
-      if (!ctrlByTick.has(pt.tick)) ctrlByTick.set(pt.tick, pt);
-    }
-    let previousInputEvents = inputDelivery.recentEvents;
-    let matchedCount = 0;
-    let diverged = false;
-    for (const pt of input.points) {
-      if (pt.tick <= effectiveInputStartTick) {
-        if (pt.tick >= inputDelivery.tick) previousInputEvents = pt.recentEvents;
-        continue;
-      }
-      const added = appendedEvents(previousInputEvents, pt.recentEvents);
-      previousInputEvents = pt.recentEvents;
-      const baseline = ctrlByTick.get(pt.tick) ?? ctrl.points[ctrl.points.length - 1]!;
-      matchedCount++;
-      if (
-        sandboxSnapshotsDiffer(pt.snapshot, baseline.snapshot) ||
-        added.some((e) => !baseline.recentEvents.includes(e))
-      ) {
-        diverged = true;
-      }
-    }
-    if (matchedCount < 1) {
-      return {
-        ok: false,
-        reason: "No post-input sandbox snapshots recorded after trusted pointer/touch input",
-      };
-    }
-    if (diverged) return { ok: true };
-    return {
-      ok: false,
-      reason: `Real pointer/touch input produced zero observable scene, object, metric, or event divergence in sandbox-pointer mode across ${matchedCount} post-input snapshot(s)`,
-    };
-  }
-
-  if (gameplayMode === "generic-interactive") {
-    return evaluateGenericDifferential(ctrl.points, input.points, snapCtrlStart, snapInputStart, inputDelivery);
+  if (gameplayMode === "sandbox-pointer" || gameplayMode === "generic-interactive") {
+    // Pointer sandboxes have the same evidentiary requirements as any interactive game.
+    // Comparing a late active tick with the idle run's final (earlier) tick makes idle
+    // simulation progress look like controls work even if every input is ignored.
+    return evaluateInteractiveDifferential(ctrl.points, input.points, snapCtrlStart, snapInputStart, inputDelivery, gameplayMode);
   }
 
   const missingCtrlStart = missingRequiredMetrics(snapCtrlStart);
@@ -706,10 +687,19 @@ export function evaluateRestartCleanliness(
         };
       }
     }
-    const baselineEnd = ctrlPoints[ctrlPoints.length - 1]!.snapshot;
-    const postEnd = postRestartDrained.points[postRestartDrained.points.length - 1]!.snapshot;
-    if (objectsDiffer(baselineEnd, postEnd)) {
-      return { ok: false, reason: "Post-restart object identities or state diverged from clean baseline" };
+    const controlByTick = new Map(ctrlPoints.map(point => [point.tick, point.snapshot]));
+    let compared = 0;
+    for (const point of postRestartDrained.points) {
+      if (point.snapshot.phase !== "playing") continue;
+      const clean = controlByTick.get(point.tick);
+      if (!clean) continue;
+      compared++;
+      if (interactiveSnapshotsDiffer(clean, point.snapshot)) {
+        return { ok: false, reason: `Post-restart gameplay state diverged from clean baseline at tick ${point.tick}` };
+      }
+    }
+    if (!compared) {
+      return { ok: false, reason: "No same-tick control observations in playing phase after sandbox restart" };
     }
     return { ok: true };
   }

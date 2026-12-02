@@ -17,6 +17,9 @@ import {
 import type { PlaytestExecutor } from "@pressmake/core";
 import {
   ACTION_CONTROL_END_TICK,
+  SANDBOX_CONTROL_END_TICK,
+  canvasTouchDragTrace,
+  type CanvasTouchDrag,
   actionRecordingEndTick,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
@@ -803,7 +806,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if (params.profile.experienceProbe) {
           await sleep(replayControlDuration(params.profile.experienceProbe, vp), params.signal);
         }
-        const controlEnd = gameplayMode === "action" && !params.profile.experienceProbe ? ACTION_CONTROL_END_TICK : 36;
+        const controlEnd = params.profile.experienceProbe ? 36 :
+          gameplayMode === "action" ? ACTION_CONTROL_END_TICK :
+            gameplayMode === "sandbox-pointer" ? SANDBOX_CONTROL_END_TICK : 36;
         const reached = await waitForRecordedTick(ctrlHandle, controlEnd, 3500, params.signal);
         const drained = await drainRecordedTrajectory(ctrlHandle, params.signal, gameplayMode);
         tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
@@ -929,6 +934,20 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
+          } else if (vp.hasTouch && gameplayMode === "sandbox-pointer") {
+            const startTick = snapInputStart?.tick ?? 1;
+            const drag = await cdpTouchDragHoldUntilTick(
+              inputHandle, vp, Math.max(startTick + 16, 28), 2800, params.signal,
+            );
+            trace.push(canvasTouchDragTrace(startTick, drag, vp.width, vp.height));
+            const delivery = await evalJson<InputDeliveryBoundary | null>(inputHandle, IN_PAGE_READ_INPUT_DELIVERY_FN, params.signal);
+            const reachedIn = await waitForRecordedTick(inputHandle, actionRecordingEndTick(startTick, delivery?.tick), 3000, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
+            tracePt(params.startMs, inputTag, `mobile sandbox drag reachedTick=${reachedIn} samples=${drained.points.length}`);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
           } else if (vp.hasTouch) {
             const startTick = snapInputStart?.tick ?? 1;
             let sentCanonicalTouch = false;
@@ -1685,7 +1704,7 @@ async function cdpTouchDragHoldUntilTick(
   targetTick: number,
   maxMs: number,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<CanvasTouchDrag> {
   const canvasBox = await evalJson<{ x: number; y: number; width: number; height: number } | null>(
     handle,
     `(() => {
@@ -1744,6 +1763,7 @@ async function cdpTouchDragHoldUntilTick(
       signal,
     ).catch(() => {});
   }
+  return { startX, startY, endX, endY };
 }
 
 async function cdpKeyEvent(
