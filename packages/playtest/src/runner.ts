@@ -1,3 +1,4 @@
+import { measurePlayingAnimationFrames, summarizeFrameCadence } from "./frame-cadence.js";
 import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
 import { collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -73,6 +74,7 @@ export interface PlaytestRunParams {
   evidenceOutputDir: string;
   /** Optional base directory (e.g. project `.pressmake`) to store portable relative POSIX evidence paths. */
   evidenceBaseDir?: string;
+  measureFrameCadence?: boolean;
   signal?: AbortSignal;
 }
 
@@ -190,6 +192,12 @@ export class PlaywrightPlaytestRunner {
           ...(params.signal ? { signal: params.signal } : {}),
         });
 
+        if (params.measureFrameCadence && vpResult.hookDetected && vpResult.assertions.some(
+          result => result.id === "start_transitions_to_playing" && result.passed,
+        )) {
+          const frameCadence = await this.measureViewportCadence(params, browser, vp, server.baseUrl);
+          if (frameCadence) vpResult.env.frameCadence = frameCadence;
+        }
         environments.push(vpResult.env);
         if (vpResult.quality) qualityRuns.push(vpResult.quality);
         assertions.push(...vpResult.assertions);
@@ -250,6 +258,43 @@ export class PlaywrightPlaytestRunner {
       params.signal?.removeEventListener("abort", onAbort);
       await browser?.close().catch(() => {});
       await server?.close().catch(() => {});
+    }
+  }
+
+  private async measureViewportCadence(
+    params: PlaytestRunParams, browser: Browser, viewport: ViewportPreset, baseUrl: string,
+  ) {
+    const allowedOrigin = new URL(baseUrl).origin;
+    const consoleErrors: string[] = [];
+    let context: BrowserContext | undefined;
+    try {
+      context = await this.createHardenedContext({ browser, viewport, allowedOrigin, consoleErrors });
+      const page = await this.openObservedPage({
+        context, viewport, allowedOrigin, profile: params.profile,
+        consoleErrors, waivedConsoleErrors: [], pageErrors: [],
+      });
+      const url = `${baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
+      await page.waitForFunction(() => {
+        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
+        return Boolean(hook && (typeof hook.isReady !== "function" || hook.isReady()));
+      }, undefined, { timeout: params.profile.bootTimeoutMs });
+      const beforeStart = await readSnapshotSafe(page);
+      if (!beforeStart.ok || beforeStart.snapshot.phase !== "playing") {
+        await triggerRealStart(context, page, viewport, []);
+      }
+      await page.waitForFunction(() => {
+        const hook = (window as typeof window & { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } } }).__PRESSMAKE__;
+        return hook?.getSnapshot?.().phase === "playing";
+      }, undefined, { timeout: 2500 });
+      await page.waitForTimeout(350);
+      const cadence = await page.evaluate(measurePlayingAnimationFrames, 1500);
+      return cadence ? summarizeFrameCadence(cadence) : undefined;
+    } catch (err) {
+      if (params.signal?.aborted) throw err;
+      return undefined;
+    } finally {
+      await context?.close().catch(() => {});
     }
   }
 

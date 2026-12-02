@@ -235,6 +235,14 @@ export const RuntimeEnvironmentInfoSchema = z.object({
   viewportId: ViewportIdSchema,
   viewportWidth: z.number().int().positive(),
   viewportHeight: z.number().int().positive(),
+  frameCadence: z.object({
+    mode: z.literal("idle-playing-raf"),
+    intervals: z.number().int().min(10),
+    measuredMs: z.number().finite().positive(),
+    medianFrameIntervalMs: z.number().finite().positive(),
+    p95FrameIntervalMs: z.number().finite().positive(),
+    over33ms: z.number().int().nonnegative(),
+  }).optional(),
 });
 export type RuntimeEnvironmentInfo = z.infer<typeof RuntimeEnvironmentInfoSchema>;
 
