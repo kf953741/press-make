@@ -6,7 +6,14 @@ describe("opt-in frame cadence diagnostic", () => {
     for (const gap of [...Array(18).fill(16), 40, 70]) times.push(times.at(-1)! + gap);
     expect(summarizeFrameCadence(times)).toEqual({
       mode: "idle-playing-raf", intervals: 20, measuredMs: 398,
-      medianFrameIntervalMs: 16, p95FrameIntervalMs: 40, over33ms: 2,
+      medianFrameIntervalMs: 16, p95FrameIntervalMs: 40, worstFrameIntervalMs: 70, over33ms: 2, over50ms: 1,
+    });
+  });
+  it("exposes rare meaningful hitches hidden by a good-looking p95", () => {
+    const times = [0];
+    for (let i = 0; i < 1800; i++) times.push(times.at(-1)! + (i % 150 === 0 ? 100 : 16.67));
+    expect(summarizeFrameCadence(times)).toMatchObject({
+      intervals: 1800, p95FrameIntervalMs: 16.67, worstFrameIntervalMs: 100, over33ms: 12, over50ms: 12,
     });
   });
   it("does not fabricate cadence from insufficient or invalid measurements", () => {

@@ -26,6 +26,7 @@ it also measures a separate window from the first trusted input through its obse
 result, including short waits between actions. This second sample is omitted when
 the action was not verified or there were not enough frames. Compare only the same
 script, starting state, machine, browser, renderer and viewport; repeat with competing
-work closed. Both numbers are browser animation-callback cadence (median, p95 and
-long intervals), **not** GPU FPS, end-to-end input latency, or a real phone measurement.
+work closed. The numbers are browser animation-callback cadence (median, p95,
+worst interval, and counts over 33.33 ms and 50 ms), **not** GPU FPS, end-to-end input
+latency, or a real phone measurement.
 Neither sample affects promotion or the normal creation path.

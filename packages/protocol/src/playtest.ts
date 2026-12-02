@@ -229,7 +229,9 @@ const FrameCadenceStatsSchema = z.object({
   measuredMs: z.number().finite().positive(),
   medianFrameIntervalMs: z.number().finite().positive(),
   p95FrameIntervalMs: z.number().finite().positive(),
+  worstFrameIntervalMs: z.number().finite().positive().optional(),
   over33ms: z.number().int().nonnegative(),
+  over50ms: z.number().int().nonnegative().optional(),
 });
 
 export const RuntimeEnvironmentInfoSchema = z.object({

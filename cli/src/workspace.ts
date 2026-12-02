@@ -430,7 +430,10 @@ export async function runCliCommand(
             ...(qa ? [`  engineering:   ${qa.tier} (${qa.score0to10}/10, backend=${qa.renderBackend})`] : []),
             ...(measureFrameCadence ? evidence.environments.map(e => {
               const format = (f: typeof e.frameCadence | typeof e.actionFrameCadence) =>
-                f ? `rAF p50=${f.medianFrameIntervalMs}ms p95=${f.p95FrameIntervalMs}ms; >33ms ${f.over33ms}/${f.intervals}` : "unavailable";
+                f ? `rAF p50=${f.medianFrameIntervalMs}ms p95=${f.p95FrameIntervalMs}ms` +
+                  (f.worstFrameIntervalMs !== undefined ? `, worst=${f.worstFrameIntervalMs}ms` : "") +
+                  `; >33ms ${f.over33ms}/${f.intervals}` +
+                  (f.over50ms !== undefined ? `, >50ms ${f.over50ms}/${f.intervals}` : "") : "unavailable";
               return `  cadence [${e.viewportId}]: idle-playing ${format(e.frameCadence)}; representative action ${format(e.actionFrameCadence)}`;
             }) : []),
             `  frames:        ${evidence.contactSheetPaths.length} PNG(s) in ${evDir}/frames`,

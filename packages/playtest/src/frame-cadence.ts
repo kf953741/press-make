@@ -12,7 +12,9 @@ export function summarizeFrameCadence(stamps: readonly number[]) {
     measuredMs: ms(stamps.at(-1)! - stamps[0]!),
     medianFrameIntervalMs: ms(nth(0.5)),
     p95FrameIntervalMs: ms(nth(0.95)),
+    worstFrameIntervalMs: ms(sorted.at(-1)!),
     over33ms: gaps.filter(gap => gap > 1000 / 30).length,
+    over50ms: gaps.filter(gap => gap > 50).length,
   };
 }
 
