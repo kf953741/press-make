@@ -770,6 +770,21 @@ export async function collectViewportQuality(options: {
   const step = (ticks: number, boost: boolean) => hook + ".step?.(" + ticks + "," + JSON.stringify({ ...inputs, boost }) + ")";
   const reset = hook + ".restart?.(" + seed + ",true);";
   const waitFrame = () => evaluate("new Promise(resolve => setTimeout(resolve, 16))");
+  const captureAuditFrame = async (includeAudit: boolean) => {
+    if (profile.engineId !== "three-3d") return undefined;
+    const atom = await evaluate("window.__pmCaptureGameplayAuditFrame?.(" +
+      (includeAudit ? "() => " + IN_PAGE_RUN_SCENE_AUDIT_FN : "") + ") ?? null") as {
+      phase?: unknown; tick?: number; seed?: unknown; sceneId?: unknown; png?: string; audit?: unknown;
+    } | null | undefined;
+    if (atom?.phase !== "playing" || !Number.isSafeInteger(atom.tick) || typeof atom.png !== "string" ||
+        !atom.png.startsWith("data:image/png;base64,")) return undefined;
+    const png = Buffer.from(atom.png.slice("data:image/png;base64,".length), "base64");
+    // A transparent/cleared buffer is not part of the visible gameplay. Apart from rejecting
+    // it, do not substitute screenshots from a second render or a different simulation tick.
+    const metrics = analyzePngVisualMetrics(png);
+    if (metrics.nonBlackRatio === 0) return undefined;
+    return { ...atom, tick: atom.tick!, png };
+  };
   try {
     if (replay) await evaluate(hook + ".setAutomaticStep?.(false);" + reset + step(32, false));
     let playing = await read();
@@ -789,8 +804,11 @@ export async function collectViewportQuality(options: {
         "typeof " + hook + ".setAutomaticStep === 'function' && (" + hook + ".setAutomaticStep(false), true)",
       ) === true;
     }
-    const first = await capture("playing");
-    if (first) { frames.playingPng = first; frames.playingTick = playing.tick; }
+    const canvasStart = await captureAuditFrame(false);
+    const canvasCapture = canvasStart?.seed === playing.seed && canvasStart?.sceneId === playing.sceneId &&
+      canvasStart.tick >= playing.tick ? canvasStart : undefined;
+    const first = canvasCapture?.png ?? await capture("playing");
+    if (first) { frames.playingPng = first; frames.playingTick = canvasCapture?.tick ?? playing.tick; }
     const baseline = playing;
     const samples: QualitySample[] = [];
     let lastPlaying = baseline;
@@ -805,28 +823,24 @@ export async function collectViewportQuality(options: {
       samples.push(action);
       if (inputExercised) frames.inputExercised = true;
       if (captureFrame) {
-        if (profile.engineId === "three-3d") await evaluate("window.__pmMarkGameplayCanvas?.()");
-        const second = await capture("action");
+        const atomic = canvasCapture ? await captureAuditFrame(true) : undefined;
+        if (canvasCapture && (!atomic || atomic.seed !== action.seed || atomic.sceneId !== action.sceneId || atomic.tick < action.tick)) return true;
+        const second = atomic?.png ?? await capture("action");
         const afterCapture = await read();
         if (!samePlayingRun(afterCapture)) return false;
         if (!second) return true;
         const motion = first ? computePngMotionDelta(first, second) : 0;
         if (motion >= bestMotion) {
           delete runtime.sceneAudit;
-          if (profile.engineId === "three-3d" && (!automaticStepDisabled || afterCapture.tick === action.tick)) {
-            try {
-              const audit = parseSceneAuditViewportReport(await evaluate(IN_PAGE_RUN_SCENE_AUDIT_FN),
-                viewport, profile.lookPreset, profile.sceneAuditPolicy);
-              if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
-                runtime.sceneAudit = { ...audit, actionFrame: { tick: action.tick, sha256Hex: sha256Hex(second) } };
-              }
-            } catch (err) {
-              if ((err as Error).name === "AbortError") throw err;
+          if (atomic) {
+            const audit = parseSceneAuditViewportReport(atomic.audit, viewport, profile.lookPreset, profile.sceneAuditPolicy);
+            if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
+              runtime.sceneAudit = { ...audit, actionFrame: { tick: atomic.tick, sha256Hex: sha256Hex(second) } };
             }
           }
           await options.observeGameplayCanvas?.();
           frames.actionPng = second;
-          frames.actionTick = action.tick;
+          frames.actionTick = atomic?.tick ?? action.tick;
           bestMotion = motion;
         }
       }

@@ -916,6 +916,11 @@ describe("Visual Craft Audit V2 — Scene-Graph & Pixel Anti-Slop Gate", () => {
     const context = createContext({
       __PRESSMAKE_SCENE_PROBE__: { scene: liveScene, camera: makePerspectiveCamera(), renderer, createAuditRenderTarget: mockTarget },
       __pmGetGameplayAuditContext: () => renderer.getContext(),
+      __pmCaptureGameplayAuditFrame(runAudit?: () => unknown) {
+        return { phase: "playing", tick, sceneId: "main", seed: 42,
+          png: "data:image/png;base64," + makeRichScenePng(runAudit ? 10 : 0).toString("base64"),
+          audit: runAudit?.() };
+      },
       __PRESSMAKE__: {
         step(ticks: number) {
           tick += ticks;
@@ -1200,6 +1205,44 @@ describe("Three.js r174 scene audit in Chromium WebGL2", () => {
     expect(report.defects.map(f => f.code)).not.toContain("SHADOWLESS_SUNLIT_WORLD");
     expect(await page.evaluate(frame)).toBe(before);
     expect((await audit()).shadowReceiverDeltaRatio).toBe(report.shadowReceiverDeltaRatio);
+  });
+
+  it("atomically captures a fresh visible WebGL gameplay draw and rejects a changed tick or hidden canvas", async () => {
+    const start = `(() => {
+      const { renderer, scene, camera } = window.fixture;
+      let tick = 5;
+      window.__PRESSMAKE__ = { getSnapshot() { return { phase: "playing", tick, seed: 42, sceneId: "main" }; } };
+      window.fixture.bumpTick = () => { tick++; };
+      const loop = () => {
+        tick++;
+        renderer.render(scene, camera);
+        if (window.fixture.advanceAfterDraw) tick++;
+        window.fixture.frame = requestAnimationFrame(loop);
+      };
+      window.fixture.frame = requestAnimationFrame(loop);
+    })()`;
+    await page.evaluate(start);
+    const frame = await page.evaluate<{tick:number;png:string;audit:{probeDetected:boolean}}>(
+      `window.__pmCaptureGameplayAuditFrame(() => ${IN_PAGE_RUN_SCENE_AUDIT_FN})`);
+    expect(frame.tick).toBeGreaterThan(5);
+    expect(frame.audit.probeDetected).toBe(true);
+    const image = Buffer.from(frame.png.slice("data:image/png;base64,".length), "base64");
+    expect(analyzePngVisualMetrics(image).nonBlackRatio).toBeGreaterThan(0.9);
+
+    const wrongTick = await page.evaluate(`window.__pmCaptureGameplayAuditFrame(() => {
+      window.fixture.bumpTick(); return ${IN_PAGE_RUN_SCENE_AUDIT_FN};
+    })`);
+    expect(wrongTick).toBeNull();
+    await page.evaluate("window.fixture.advanceAfterDraw = true");
+    await expect(page.evaluate("window.__pmCaptureGameplayAuditFrame()")).resolves.toBeNull();
+    await page.evaluate("window.fixture.advanceAfterDraw = false");
+    const hidden = await page.evaluate(`window.__pmCaptureGameplayAuditFrame(() => {
+      window.fixture.renderer.domElement.style.display = "none"; return ${IN_PAGE_RUN_SCENE_AUDIT_FN};
+    })`);
+    expect(hidden).toBeNull();
+    await page.evaluate(`window.fixture.renderer.domElement.style.display = "block";
+      cancelAnimationFrame(window.fixture.frame)`);
+    await expect(page.evaluate("window.__pmCaptureGameplayAuditFrame()")).resolves.toBeNull();
   });
 
   it("reads real geometry bounds for coastal assets and drivers without counting off-screen meshes", async () => {

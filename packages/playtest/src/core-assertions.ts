@@ -1074,6 +1074,20 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   const contexts = new WeakMap();
   const drawn = new WeakSet();
   const visibleDraws = new WeakSet();
+  const drawSequence = new WeakMap();
+  const pendingCaptures = new WeakMap();
+  const captureIdentity = () => {
+    const s = window.__PRESSMAKE__?.getSnapshot?.();
+    return s && { phase: s.phase, seed: s.seed, sceneId: s.sceneId, tick: s.tick };
+  };
+  const sameIdentity = (a, b) => Boolean(a && b &&
+    a.tick === b.tick && a.phase === b.phase && a.seed === b.seed && a.sceneId === b.sceneId);
+  const nativeRequestFrame = window.requestAnimationFrame.bind(window);
+  const nativeCancelFrame = window.cancelAnimationFrame.bind(window);
+  const nativeSetTimeout = window.setTimeout.bind(window);
+  const nativeClearTimeout = window.clearTimeout.bind(window);
+  const nativeToDataURL = HTMLCanvasElement.prototype.toDataURL;
+  const nativeApply = Reflect.apply;
   const framebuffers = new WeakMap();
   const adapters = new WeakMap();
   const configured = new WeakMap();
@@ -1102,7 +1116,17 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
     for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements"]) {
       wrap(proto, method, gl => {
         drawn.add(gl);
-        if (!framebuffers.get(gl)) visibleDraws.add(gl);
+        if (!framebuffers.get(gl)) {
+          visibleDraws.add(gl);
+          drawSequence.set(gl, (drawSequence.get(gl) ?? 0) + 1);
+          const pending = pendingCaptures.get(gl);
+          if (pending && !pending.observed) {
+            // Bind identity while the first fresh default-buffer draw is executed, not merely
+            // later during rAF; a game could otherwise advance its tick after painting.
+            pending.observed = true;
+            try { pending.identity = captureIdentity(); } catch {}
+          }
+        }
       });
     }
   }
@@ -1134,31 +1158,71 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   };
   let capturedCanvas;
   let capturedProbe;
-  Object.defineProperty(window, "__pmMarkGameplayCanvas", {
-    value: () => {
-      capturedCanvas = selectGameplayCanvas();
-      capturedProbe = undefined;
-      try {
-        const raw = window.__PRESSMAKE_SCENE_PROBE__;
-        const entry = typeof raw === "function" ? raw() : raw?.scene ? raw : raw?.active;
-        if (entry) capturedProbe = { renderer: entry.renderer, scene: entry.scene, camera: entry.camera };
-      } catch {}
-    },
-  });
-  Object.defineProperty(window, "__pmGetGameplayAuditContext", {
-    value: entry => {
-      const canvas = selectGameplayCanvas();
-      const { renderer, scene, camera } = entry;
-      if (!canvas || canvas !== capturedCanvas || renderer?.domElement !== canvas) return null;
-      if (!capturedProbe || renderer !== capturedProbe.renderer ||
-          scene !== capturedProbe.scene || camera !== capturedProbe.camera) return null;
-      const active = contexts.get(canvas);
-      if (!active || !["webgl2", "webgl"].includes(active.backend)) return null;
-      const { context } = active;
-      if (context.canvas !== canvas || !visibleDraws.has(context) || context.isContextLost() ||
-          renderer.getContext?.() !== context) return null;
-      return context;
-    },
+  const resolveSceneProbe = () => {
+    try {
+      const raw = window.__PRESSMAKE_SCENE_PROBE__;
+      return typeof raw === "function" ? raw() : raw?.scene ? raw : raw?.active;
+    } catch { return null; }
+  };
+  const markGameplayCanvas = () => {
+    capturedCanvas = selectGameplayCanvas();
+    const entry = resolveSceneProbe();
+    capturedProbe = entry ? { renderer: entry.renderer, scene: entry.scene, camera: entry.camera } : undefined;
+  };
+  const getGameplayAuditContext = entry => {
+    const canvas = selectGameplayCanvas();
+    const { renderer, scene, camera } = entry;
+    if (!canvas || canvas !== capturedCanvas || renderer?.domElement !== canvas) return null;
+    if (!capturedProbe || renderer !== capturedProbe.renderer ||
+        scene !== capturedProbe.scene || camera !== capturedProbe.camera) return null;
+    const active = contexts.get(canvas);
+    if (!active || !["webgl2", "webgl"].includes(active.backend)) return null;
+    const { context } = active;
+    if (context.canvas !== canvas || !visibleDraws.has(context) || context.isContextLost() ||
+        renderer.getContext?.() !== context) return null;
+    return context;
+  };
+  Object.defineProperty(window, "__pmMarkGameplayCanvas", { value: markGameplayCanvas });
+  Object.defineProperty(window, "__pmGetGameplayAuditContext", { value: getGameplayAuditContext });
+  Object.defineProperty(window, "__pmCaptureGameplayAuditFrame", {
+    value: (runAudit) => new Promise(resolve => {
+      const active = contexts.get(selectGameplayCanvas());
+      if (!active || !["webgl", "webgl2"].includes(active.backend) || !resolveSceneProbe()) return resolve(null);
+      if (pendingCaptures.has(active.context)) return resolve(null);
+      const initialSequence = drawSequence.get(active.context) ?? 0;
+      const pending = { observed: false, identity: null };
+      pendingCaptures.set(active.context, pending);
+      let frameId = 0;
+      const finish = result => {
+        pendingCaptures.delete(active.context);
+        nativeClearTimeout(deadline);
+        resolve(result);
+      };
+      const deadline = nativeSetTimeout(() => { nativeCancelFrame(frameId); finish(null); }, 450);
+      const observe = () => {
+        try {
+          markGameplayCanvas();
+          const entry = resolveSceneProbe();
+          const context = entry && getGameplayAuditContext(entry);
+          if (!context || context !== active.context) return finish(null);
+          const sequence = drawSequence.get(context) ?? 0;
+          // Wait for real default-buffer drawing, never reuse an old frame or audit offscreen draw.
+          if (sequence <= initialSequence) { frameId = nativeRequestFrame(observe); return; }
+          const identity = captureIdentity();
+          if (identity?.phase !== "playing" || !Number.isSafeInteger(identity.tick) ||
+              !sameIdentity(identity, pending.identity)) return finish(null);
+          const png = nativeApply(nativeToDataURL, capturedCanvas, ["image/png"]);
+          const audit = typeof runAudit === "function" ? runAudit() : null;
+          const end = captureIdentity();
+          if (!sameIdentity(identity, end) ||
+              drawSequence.get(context) !== sequence || getGameplayAuditContext(resolveSceneProbe() ?? {}) !== context) {
+            return finish(null);
+          }
+          finish({ ...identity, png, audit });
+        } catch { finish(null); }
+      };
+      frameId = nativeRequestFrame(observe);
+    }),
   });
   Object.defineProperty(window, "__pmReadGameplayCanvas", {
     value: () => {
