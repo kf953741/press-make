@@ -30,6 +30,7 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
     ["3D AAA 密室逃脱，金属与混凝土，清晰易读", undefined, "standard-pbr", undefined],
     ["3D cyberpunk origami city puzzler with cinematic lighting", undefined, "standard-pbr", "paper"],
     ["3A 画面的 3D 黏土冒险，角色要留下脚印", undefined, "standard-pbr", "clay"],
+    ["A PS1-style 3D dungeon puzzler with readable touch controls", undefined, "standard-pbr", "low-poly"],
     ["3D physics puzzle. No cel-shaded visuals, use photorealistic rendering.", undefined, "standard-pbr", undefined],
     ["3D 光影解谜", "月光下的水墨风，不要海岸", "standard-pbr", "painterly"],
     ["3D 卡通卡丁车，3A 画面", undefined, "stylized-cel", undefined],
@@ -46,6 +47,15 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
       expect(formatLookSpecPromptBlock(spec)).not.toMatch(/createCelSky|createKitbashDressing|hero_coupe/);
       if (medium) expect(formatLookSpecPromptBlock(spec)).toContain(`artMedium="${medium}"`);
     }
+  });
+
+  it("keeps the same affirmative lighting in the renderer and persisted audit", () => {
+    const prompt = "3D papercraft observatory. No cyberpunk, use moonlit windows and warm task lights.";
+    const spec = resolveLookSpecForPrompt(prompt, "three-3d");
+    expect(spec).toMatchObject({ presetId: "standard-pbr", artMedium: "paper", iblPreset: "night-city" });
+    expect(resolveProjectSceneAuditPolicy(prompt, spec.presetId)).toMatchObject({ artMedium: "paper", lighting: "nocturnal" });
+    const noNight = "3D paper sculpture puzzle. Avoid cyberpunk, neon, wet night.";
+    expect(resolveProjectSceneAuditPolicy(noNight, "standard-pbr").lighting).toBe("daylight");
   });
 
   it.each([

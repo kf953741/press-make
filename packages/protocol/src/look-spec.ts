@@ -118,8 +118,8 @@ const DISTINCT_MEDIA = [
     "Build a coherent miniature set with consistent scale cues and a readable cross-section or frame; keep interactive parts sharp, especially on portrait screens."],
   ["painterly", /水墨|水彩|油画风|手绘风|\b(?:ink wash|watercolou?r|painterly|oil painting style)\b/i,
     "Use a consistent painted edge, brush texture and value hierarchy; carry the requested medium into materials, UI framing and the core action response."],
-  ["low-poly", /低多边形|低模风|\blow[- ]poly\b/i,
-    "Use intentional silhouettes, grouped facets and a limited palette rather than unfinished primitives; give the target and hazards unique shapes and contrast."],
+  ["low-poly", /低多边形|低模风|\b(?:low[- ]poly|PS1[- ](?:era|style|inspired)|retro polygonal)\b/i,
+    "Use intentional silhouettes, grouped facets and a limited palette rather than unfinished primitives; give the target and hazards unique shapes and contrast. If period effects are requested, apply them to the 3D world selectively; keep controls and text crisp and offer reduced motion."],
 ] as const;
 type DistinctMedium = typeof DISTINCT_MEDIA[number];
 function findDistinctMedium(affirmative: string): DistinctMedium | undefined {
@@ -148,10 +148,10 @@ export function resolveSceneAuditPolicy(
   artDirectionHint?: string,
 ): SceneAuditPolicy {
   const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
-  const affirmative = stripNegatedClauses(combined);
+  const affirmative = affirmativeArtDirection(combined);
   const openWater = archetypeId === "ocean-skiff-3d" ||
     ((!archetypeId || archetypeId === "custom-3d-runtime") && OPEN_WATER_CUE.test(affirmative) && !LAND_ROUTE_CUE.test(affirmative));
-  const medium = lookPreset === "standard-pbr" ? findDistinctMedium(affirmativeArtDirection(combined)) : undefined;
+  const medium = lookPreset === "standard-pbr" ? findDistinctMedium(affirmative) : undefined;
   return {
     lighting: lookPreset === "unbound-neon" || NOCTURNAL_CUE.test(affirmative) ? "nocturnal" : "daylight",
     setting: openWater ? "open-water" : "land",
@@ -160,7 +160,7 @@ export function resolveSceneAuditPolicy(
 }
 
 function hasWetNeonCue(text: string): boolean {
-  const affirmative = stripNegatedClauses(text);
+  const affirmative = affirmativeArtDirection(text);
   if (!affirmative.trim()) return false;
   if (EXPLICIT_NO_NEON_OR_NIGHT_CUE.test(text) && !DIRECT_WET_NEON_CUE.test(affirmative) && !(NIGHT_OR_RAIN_CUE.test(affirmative) && NEON_OR_STREET_CUE.test(affirmative))) {
     return false;
