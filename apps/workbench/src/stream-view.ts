@@ -8,7 +8,7 @@ import {
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
-import { evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
+import { buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
@@ -1113,11 +1113,7 @@ export function createStreamView(context: StreamViewContext) {
               const userAttachments = playableFrames.map((frame, index) => ({
                 id: "proof-v" + rev.revision + "-" + index, name: frame.name, mediaType: "image/png" as const, dataUrl: frame.dataUrl,
               }));
-              const prompt = [
-                "请按这款游戏自己的题意，打磨当前可玩场景。附件依次是 " + playableFrames.map(f => evidenceFrameLabel(f.name)).join("、") + "。",
-                probe ? "代表动作：" + probe.action + "。预期可见结果：" + probe.expected : "",
-                "从截图找出对构图、可读性或操作反馈影响最大的具体缺陷，改进实际游戏，在桌面和触屏复验。保留已有规则、素材授权和可玩进度。",
-              ].filter(Boolean).join("\n");
+              const prompt = buildPlaytestPolishPrompt(cached.evidence, playableFrames);
               void context.turns.runAiAgentTurn(prompt, {
                 userAttachments, onStarted: () => addNote("user", "用试玩画面打磨 v" + rev.revision, { userAttachments }),
               });

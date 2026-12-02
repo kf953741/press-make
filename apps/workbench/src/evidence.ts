@@ -33,6 +33,30 @@ export function summarizeRevisionEvidence(evidence: RevisionEvidenceResponse["ev
   };
 }
 
+/** Keep one-click polish tied to the exact viewed revision, actual input, and missing evidence. */
+export function buildPlaytestPolishPrompt(
+  evidence: RevisionEvidenceResponse["evidence"],
+  frames: RevisionEvidenceResponse["frames"],
+): string {
+  const probe = evidence.experienceProbe;
+  const { qualityGaps } = summarizeRevisionEvidence(evidence);
+  const sizes = (evidence.environments ?? []).flatMap(env => {
+    const size = env.gameplayCanvasSize;
+    if (!size) return [];
+    const target = env.viewportId === "desktop" ? "桌面" : "模拟触屏";
+    return [`${target}：实渲染 ${size.widthPx}×${size.heightPx}，画布显示 ${Math.round(size.cssWidth)}×${Math.round(size.cssHeight)} CSS 像素`];
+  });
+  return [
+    "请按这款游戏自己的题意，打磨当前可玩场景。附件依次是 " + frames.map(f => evidenceFrameLabel(f.name)).join("、") + "。",
+    probe ? "代表动作：" + probe.action + "。预期可见结果：" + probe.expected + "。复验时尽量重放同一动作。" : "",
+    qualityGaps.length
+      ? "自动试玩未确认：" + qualityGaps.join("、") + "。请先区分测试没采到证据，还是实际效果不达标；不要为过检查改报分数或伪造证据。"
+      : "",
+    sizes.length ? "本次试玩实际尺寸：" + sizes.join("；") + "。" : "",
+    "从实玩中找出对构图、可读性或操作反馈影响最大的具体缺陷，改进后在桌面和触屏复验。保留原有规则、作者的美术方向、素材授权和可玩进度。",
+  ].filter(Boolean).join("\n");
+}
+
 function estimateEvidenceBytes(payload: RevisionEvidenceResponse): number {
   // Budget up to two bytes per JS string character, including the base64 data URLs.
   let bytes = 256 + 2 * JSON.stringify([payload.revision, payload.evidence]).length;

@@ -20,7 +20,7 @@ import {
   detectCodeLanguage,
   getCodeLanguageLabel,
 } from "./code-editor.js";
-import { RevisionEvidenceCache, evidenceFrameLabel, summarizeRevisionEvidence } from "./evidence.js";
+import { RevisionEvidenceCache, buildPlaytestPolishPrompt, evidenceFrameLabel, summarizeRevisionEvidence } from "./evidence.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { decodeGlbDataUrl, parseGlbTrianglesForViewer } from "./glb-viewer.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
@@ -1588,6 +1588,12 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: quality })).toEqual({
       label: "玩法通过 · 还需打磨", qualityGaps: ["交互音效"],
     });
+    const prompt = buildPlaytestPolishPrompt({ ...playable, qualityAssessment: quality }, revisionEvidenceFixture(1, 1).frames);
+    expect(prompt).toContain("桌面 · 动作");
+    expect(prompt).toContain("自动试玩未确认：交互音效");
+    expect(prompt).toContain("作者的美术方向");
+    expect(buildPlaytestPolishPrompt({ ...playable, qualityAssessment: { ...quality, artifactDigestHex: "0".repeat(64) } }, []))
+      .not.toContain("自动试玩未确认");
     const passed = { ...quality, tier: "deliverable" as const, score0to10: 10,
       checks: quality.checks.map(c => ({ ...c, passed: true, score: 1 })) };
     expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: passed }).label).toBe("玩法与自动质量检查通过");
