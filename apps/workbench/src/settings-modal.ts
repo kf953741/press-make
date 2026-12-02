@@ -629,6 +629,11 @@ export function createSettingsModal(context: SettingsModalContext) {
       dom.godotStatusTitle.textContent = "未检测到本机 Godot 4.3+";
       dom.godotStatusDetail.textContent = st.details ?? "请安装标准版 Godot 4.3+ 或点击「浏览」指定可执行文件。";
       dom.godotTplBadge.textContent = "未安装 Godot";
+    } else if (st.problem === "unknown") {
+      dom.godotStatusTitle.textContent = "已找到 Godot · 无法读取版本";
+      dom.godotStatusDetail.textContent = st.details ?? "请确认 Godot 可启动后重新检测。";
+      dom.godotTplBadge.textContent = "模板未检测";
+      dom.godotTplDetail.textContent = "";
     } else if (st.problem !== null) {
       dom.godotStatusTitle.textContent = `检测到不兼容版本 · Godot ${st.version ?? ""}`;
       dom.godotStatusDetail.textContent = st.details ?? "请使用 Godot 4.3+ 标准版（非 .NET/Mono）。";
@@ -682,6 +687,9 @@ export function createSettingsModal(context: SettingsModalContext) {
       if (turnState.isBootstrapping) {
         dom.godotStageTitle.textContent = "正在通过本机 Godot 导出并自动试玩 v1…";
         dom.godotStageDesc.textContent = "首次导出会执行 60 帧无头检查与单线程 Web 构建，随后立即在右侧舞台呈现。";
+      } else if (st?.problem === "unknown") {
+        dom.godotStageTitle.textContent = "Godot 尚未完成环境检测";
+        dom.godotStageDesc.textContent = st.details ?? "请确认 Godot 可启动后重新检测。";
       } else if (!st?.found || st.problem !== null || !versionReady) {
         dom.godotStageTitle.textContent = `请先关联本机 Godot ${minimum}+ 标准版`;
         dom.godotStageDesc.textContent = st?.version && !versionReady

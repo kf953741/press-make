@@ -29,6 +29,7 @@ import {
   type ParsedGodotBuild,
 } from "./discovery.js";
 import {
+  GodotSandboxUnavailableError,
   ensureWebExportPreset,
   exportGodotWeb,
   readGodotExecutableVersion,
@@ -104,8 +105,16 @@ export async function probeGodotEnvironment(
       details: "未检测到本机 Godot 4。请安装 Godot 4.3+ 标准版，或在设置中指定 Godot 可执行文件路径。",
     };
   }
-  const version = await readGodotExecutableVersion(executablePath, signal).catch(() => null);
-  if (!version) {
+  let version: string | null = null;
+  let sandboxBlocked = false;
+  try {
+    version = await readGodotExecutableVersion(executablePath, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    sandboxBlocked = error instanceof GodotSandboxUnavailableError;
+  }
+  const build = parseGodotVersion(version);
+  if (!version || !build) {
     return {
       available: false,
       found: true,
@@ -113,10 +122,11 @@ export async function probeGodotEnvironment(
       problem: "unknown",
       webTemplatesInstalled: false,
       selfContained: false,
-      details: `${executablePath} 未返回有效 Godot 版本号，请确认指向标准版 Godot 4.3+ 可执行文件。`,
+      details: sandboxBlocked
+        ? "已找到 Godot，但当前环境无法启动 macOS 隔离检查（sandbox_apply）。尚未检查 Web 模板；请在常规桌面环境中重新检测。"
+        : "已找到 Godot，但未能读取有效版本号。请确认可执行文件能正常启动，再重新检测；尚未检查 Web 模板。",
     };
   }
-  const build = parseGodotVersion(version);
   const problem = diagnoseGodotBuild(build);
   const selfContained = await isSelfContainedGodot(executablePath);
   const templatesFolder =
