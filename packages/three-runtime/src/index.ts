@@ -62,6 +62,7 @@ export {
   type ContactVfxHandle,
   type ContactVfxPalette,
   type LayeredAudioEngine,
+  type LayeredAudioEngineOptions,
 } from "./vfx-audio.js";
 
 export {
@@ -249,6 +250,8 @@ export {
   createPathSurface,
   type PathCurveLike,
   type PathCurvePointsSpec,
+  type PathSurfaceBoostPadSpec,
+  type PathSurfaceBoostPadsOptions,
   type PathSurfaceChevronsOptions,
   type PathSurfaceGantryOptions,
   type PathSurfaceHandle,
@@ -256,6 +259,7 @@ export {
   type PathSurfaceMaps,
   type PathSurfaceOptions,
   type PathSurfaceParapetOptions,
+  type PathSurfaceStyle,
   type PathSurfaceTrackInput,
   type PathSurfaceWetnessOptions,
 } from "./path-surface.js";
@@ -266,8 +270,13 @@ export {
 } from "./facade-material.js";
 
 export {
+  cloneHeroAssetForOpponent,
   createHeroPresentation,
   createSignatureEffects,
+  createStylizedChibiDriver,
+  disposeClonedOpponent,
+  mountSeatedDriver,
+  type ChibiDriverOptions,
   type HeroActorContract,
   type HeroAssetKind,
   type HeroLookMode,
@@ -278,8 +287,28 @@ export {
   type HeroRigStatus,
   type HeroWheelFallbackMode,
   type HeroWheelRigInfo,
+  type OpponentLiveryOptions,
+  type SeatedDriverHandle,
+  type SeatedDriverMountOptions,
+  type SeatedDriverOptions,
   type SignatureEffectsHandle,
   type SignatureEffectsHeroState,
   type SignatureEffectsOptions,
   type SignatureEffectsStats,
 } from "./hero-presentation.js";
+
+export {
+  DEFAULT_KART_DRIFT_TUNING,
+  KART_DEFAULT_KEY_BINDINGS,
+  KartDriftController,
+  createKartInputState,
+  type KartBoostPad,
+  type KartBoostSource,
+  type KartDriftControllerOptions,
+  type KartDriftInput,
+  type KartDriftPhase,
+  type KartDriftState,
+  type KartDriftTuning,
+  type KartInputStateHandle,
+  type KartKeyBindings,
+} from "./kart-drift-physics.js";

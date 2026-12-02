@@ -23,18 +23,25 @@ import {
   GameConfigSchema,
   LookPresetIdSchema,
   SceneAuditPolicySchema,
+  WorldThemeIdSchema,
+  findThreeRuntimeArchetype,
   requiresVisualCraft,
   resolveLookSpecForPrompt,
-  resolveSceneAuditPolicy,
+  resolveProjectSceneAuditPolicy,
   resolvePromptStart,
+  resolveWorldThemeForPrompt,
+  type ArtDirection,
   type AssetsManifest,
   type CodingSession,
+  type PlaytestProfile,
   type DesignConstraints,
   type EngineAdapter,
   type GameConfig,
   type LookPresetId,
   type ProjectMeta,
+  type SceneAuditPolicy,
   type SessionSnapshot,
+  type WorldThemeId,
 } from "@pressmake/protocol";
 import {
   LocalCasStore,
@@ -112,17 +119,129 @@ const ProjectMetaFileSchema = z
     skeletonId: z.string().min(1),
     archetypeId: z.string().min(1).optional(),
     lookPreset: LookPresetIdSchema.optional(),
+    worldTheme: WorldThemeIdSchema.optional(),
     sceneAuditPolicy: SceneAuditPolicySchema.optional(),
     servingProfile: z.enum(["standard-static", "cross-origin-isolated"]),
     createdAt: z.string().datetime(),
   })
   .strict()
-  .transform(({ archetypeId, lookPreset, sceneAuditPolicy, ...project }): ProjectMeta => ({
+  .transform(({ archetypeId, lookPreset, worldTheme, sceneAuditPolicy, ...project }): ProjectMeta => ({
     ...project,
     ...(archetypeId === undefined ? {} : { archetypeId }),
     ...(lookPreset === undefined ? {} : { lookPreset }),
+    ...(worldTheme === undefined ? {} : { worldTheme }),
     ...(sceneAuditPolicy === undefined ? {} : { sceneAuditPolicy }),
   }));
+
+export function formatArtDirectionHint(artDirection?: ArtDirection | null): string | undefined {
+  if (!artDirection) return undefined;
+  const parts = [
+    artDirection.presetId && artDirection.presetId !== "custom" ? artDirection.presetId : "",
+    artDirection.stylePrompt,
+    artDirection.lighting,
+    artDirection.cameraStyle,
+    artDirection.avoidList?.length ? `avoid ${artDirection.avoidList.join(", ")}` : "",
+  ]
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join(" | ") : undefined;
+}
+
+export interface Blank3dProjectPolicyBinding {
+  archetypeId?: string;
+  lookPreset?: LookPresetId;
+  worldTheme?: WorldThemeId;
+  sceneAuditPolicy?: SceneAuditPolicy;
+}
+
+/**
+ * Unified host policy resolver shared by BOTH create-with-prompt (`initStudioProject`) and
+ * blank-project first turn (`submitAgentTurn`) so lookPreset, worldTheme, and briefFidelity
+ * sceneAuditPolicy are identical regardless of how the project started.
+ */
+export function resolveBlank3dProjectPolicyBinding(params: {
+  project: Pick<ProjectMeta, "engineId" | "skeletonId" | "archetypeId" | "lookPreset" | "worldTheme" | "sceneAuditPolicy">;
+  prompt?: string;
+  artDirectionHint?: string;
+  explicitLookPreset?: LookPresetId;
+}): Blank3dProjectPolicyBinding {
+  const { project, explicitLookPreset } = params;
+  const prompt = params.prompt?.trim() ?? "";
+  const artDirectionHint = params.artDirectionHint?.trim() || undefined;
+  if (project.skeletonId !== "blank") {
+    const lookPreset = explicitLookPreset ?? project.lookPreset;
+    return {
+      ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
+      ...(lookPreset ? { lookPreset } : {}),
+      ...(project.worldTheme ? { worldTheme: project.worldTheme } : {}),
+      ...(project.sceneAuditPolicy ? { sceneAuditPolicy: project.sceneAuditPolicy } : {}),
+    };
+  }
+
+  const preferredEngineId: "three-3d" | "godot-4" | "phaser-2d" | undefined =
+    project.engineId === "three-3d"
+      ? "three-3d"
+      : project.engineId === "godot-4"
+        ? "godot-4"
+        : project.engineId === "phaser-2d"
+          ? "phaser-2d"
+          : undefined;
+  const routed = prompt
+    ? routePromptToArchetype(prompt, preferredEngineId ? { preferredEngineId } : {})
+    : undefined;
+  const routedRuntimeArchetype = routed ? findThreeRuntimeArchetype(routed.archetypeId)?.archetypeId : undefined;
+
+  const is3dBlank =
+    project.engineId === "three-3d" ||
+    (project.engineId === "godot-4" &&
+      (project.archetypeId === "custom-3d-runtime" ||
+        routed?.archetypeId === "custom-3d-runtime" ||
+        Boolean(routed?.archetypeId.endsWith("3d"))));
+
+  const archetypeId =
+    routedRuntimeArchetype ??
+    (is3dBlank && project.archetypeId === "custom-2d-runtime" ? "custom-3d-runtime" : project.archetypeId) ??
+    (is3dBlank ? "custom-3d-runtime" : "custom-2d-runtime");
+
+  if (!is3dBlank) {
+    const lookPreset = explicitLookPreset ?? project.lookPreset;
+    return {
+      ...(archetypeId ? { archetypeId } : {}),
+      ...(lookPreset ? { lookPreset } : {}),
+    };
+  }
+
+  const hasCue = Boolean(prompt || artDirectionHint);
+  const resolvedSpec = hasCue
+    ? resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
+    : undefined;
+  const lookPreset: LookPresetId | undefined =
+    explicitLookPreset ??
+    project.lookPreset ??
+    (hasCue ? (resolvedSpec?.presetId ?? routed?.lookPreset) : undefined);
+
+  if (!lookPreset) {
+    return {
+      ...(archetypeId ? { archetypeId } : {}),
+    };
+  }
+
+  const sceneAuditPolicy: SceneAuditPolicy | undefined =
+    project.engineId === "three-3d" && requiresVisualCraft({ lookPreset })
+      ? resolveProjectSceneAuditPolicy(prompt, lookPreset, archetypeId, artDirectionHint)
+      : undefined;
+
+  const worldTheme: WorldThemeId | undefined =
+    sceneAuditPolicy?.worldTheme ??
+    (hasCue ? resolveWorldThemeForPrompt(prompt, lookPreset, artDirectionHint) : undefined);
+
+  return {
+    ...(archetypeId ? { archetypeId } : {}),
+    lookPreset,
+    ...(worldTheme ? { worldTheme } : {}),
+    ...(sceneAuditPolicy ? { sceneAuditPolicy } : {}),
+  };
+}
 
 export function makeInitialEmptySessionSnapshot(): SessionSnapshot {
   return {
@@ -327,24 +446,24 @@ export async function initStudioProject(
     const resolvedArchetypeId = resolvedSkeletonId === "blank"
       ? (routed?.archetypeId ?? (engine.id === "three-3d" ? "custom-3d-runtime" : "custom-2d-runtime"))
       : undefined;
-    const is3dBlank =
-      resolvedSkeletonId === "blank" &&
-      (engine.id === "three-3d" || (engine.id === "godot-4" && resolvedArchetypeId === "custom-3d-runtime"));
-    const resolvedLookPreset: LookPresetId | undefined =
-      params.lookPreset ??
-      (is3dBlank
-        ? (routed?.lookPreset ?? (prompt ? resolveLookSpecForPrompt(prompt, engine.id).presetId : undefined))
-        : undefined);
+    const binding = resolveBlank3dProjectPolicyBinding({
+      project: {
+        engineId: engine.id,
+        skeletonId: resolvedSkeletonId,
+        ...(resolvedArchetypeId ? { archetypeId: resolvedArchetypeId } : {}),
+      },
+      ...(prompt ? { prompt } : {}),
+      ...(params.lookPreset ? { explicitLookPreset: params.lookPreset } : {}),
+    });
     const project: ProjectMeta = {
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,
       engineId: engine.id,
       skeletonId: resolvedSkeletonId,
-      ...(resolvedArchetypeId ? { archetypeId: resolvedArchetypeId } : {}),
-      ...(resolvedLookPreset ? { lookPreset: resolvedLookPreset } : {}),
-      ...(is3dBlank && engine.id === "three-3d" && resolvedLookPreset && requiresVisualCraft({ lookPreset: resolvedLookPreset })
-        ? { sceneAuditPolicy: resolveSceneAuditPolicy(prompt ?? "", resolvedLookPreset, resolvedArchetypeId) }
-        : {}),
+      ...(binding.archetypeId ? { archetypeId: binding.archetypeId } : {}),
+      ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
+      ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
+      ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };
@@ -537,9 +656,20 @@ export async function duplicateStudioProject(
     const srcStore = new LocalCasStore(srcCasPath);
     const srcLedger = new LocalLedger(srcLedgerPath);
     let clonedSourceRev: string;
+    let authoritativeSrcProject: ProjectMeta = srcProject;
+    let srcPolicy: { profile: PlaytestProfile; expectedSuiteVersion: string } | null = null;
     try {
       const srcLease = srcLedger.acquireMaintenanceLease(srcProject.projectId, `maint-dup-${randomUUID()}`);
       try {
+        const srcRow = srcLedger.getProject(srcProject.projectId);
+        if (srcRow) {
+          const { pointers: _srcPointers, ...ledgerMeta } = srcRow;
+          authoritativeSrcProject = {
+            ...srcProject,
+            ...ledgerMeta,
+          };
+        }
+        srcPolicy = srcLedger.getProjectPolicy(srcProject.projectId);
         const sync = srcLedger.getProjectSyncState(srcProject.projectId);
         if (!sync) throw new Error("Source project sync state missing from ledger");
         const chosenRev = sync.previewRev === null
@@ -556,7 +686,11 @@ export async function duplicateStudioProject(
     }
 
     const newProject: ProjectMeta = {
-      ...srcProject,
+      ...authoritativeSrcProject,
+      ...(srcPolicy?.profile.archetypeId ? { archetypeId: srcPolicy.profile.archetypeId } : {}),
+      ...(srcPolicy?.profile.lookPreset ? { lookPreset: srcPolicy.profile.lookPreset } : {}),
+      ...(srcPolicy?.profile.worldTheme ? { worldTheme: srcPolicy.profile.worldTheme } : {}),
+      ...(srcPolicy?.profile.sceneAuditPolicy ? { sceneAuditPolicy: srcPolicy.profile.sceneAuditPolicy } : {}),
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.newName.trim(),
       createdAt: new Date().toISOString(),
@@ -579,8 +713,8 @@ export async function duplicateStudioProject(
     let newSourceRev: string;
     try {
       ledger.createProject(newProject, {
-        profile: engine.playtestProfile(newProject),
-        expectedSuiteVersion: params.playtestSuiteVersion,
+        profile: srcPolicy?.profile ?? engine.playtestProfile(newProject),
+        expectedSuiteVersion: srcPolicy?.expectedSuiteVersion ?? params.playtestSuiteVersion,
       });
       const initLease = ledger.acquireMaintenanceLease(newProject.projectId, `maint-dup-init-${randomUUID()}`);
       try {
@@ -729,16 +863,34 @@ export async function openStudioProject(params: {
       if (projRow.name && projRow.name !== project.name) {
         effectiveProject = { ...effectiveProject, name: projRow.name };
       }
-      if (projRow.lookPreset && !effectiveProject.lookPreset) {
+      if (projRow.archetypeId && projRow.archetypeId !== effectiveProject.archetypeId) {
+        effectiveProject = { ...effectiveProject, archetypeId: projRow.archetypeId };
+      }
+      if (projRow.lookPreset && projRow.lookPreset !== effectiveProject.lookPreset) {
         effectiveProject = { ...effectiveProject, lookPreset: projRow.lookPreset };
       }
+      if (projRow.worldTheme && projRow.worldTheme !== effectiveProject.worldTheme) {
+        effectiveProject = { ...effectiveProject, worldTheme: projRow.worldTheme };
+      }
+      if (
+        projRow.sceneAuditPolicy &&
+        JSON.stringify(projRow.sceneAuditPolicy) !== JSON.stringify(effectiveProject.sceneAuditPolicy ?? null)
+      ) {
+        effectiveProject = { ...effectiveProject, sceneAuditPolicy: projRow.sceneAuditPolicy };
+      }
+      const projectMetaDiffers =
+        effectiveProject.name !== project.name ||
+        effectiveProject.archetypeId !== project.archetypeId ||
+        effectiveProject.lookPreset !== project.lookPreset ||
+        effectiveProject.worldTheme !== project.worldTheme ||
+        JSON.stringify(effectiveProject.sceneAuditPolicy ?? null) !== JSON.stringify(project.sceneAuditPolicy ?? null);
       const strictPolicy = project.engineId === "godot-4" ? {
         profile: engine.playtestProfile(effectiveProject),
         expectedSuiteVersion: params.playtest.suiteVersion,
       } : null;
       const existingPolicy = strictPolicy && ledger.getProjectPolicy(project.projectId);
       if (
-        effectiveProject.name !== project.name ||
+        projectMetaDiffers ||
         (existingPolicy && strictPolicy && isMonotonicGodotUpgrade(existingPolicy, strictPolicy))
       ) {
         const lease = acquireMaintenance();
@@ -748,9 +900,18 @@ export async function openStudioProject(params: {
             effectiveProject = {
               ...project,
               name: current.name,
-              ...(current.lookPreset && !project.lookPreset ? { lookPreset: current.lookPreset } : {}),
+              ...(current.archetypeId ? { archetypeId: current.archetypeId } : {}),
+              ...(current.lookPreset ? { lookPreset: current.lookPreset } : {}),
+              ...(current.worldTheme ? { worldTheme: current.worldTheme } : {}),
+              ...(current.sceneAuditPolicy ? { sceneAuditPolicy: current.sceneAuditPolicy } : {}),
             };
-            if (effectiveProject.name !== project.name) {
+            const needsDiskSync =
+              effectiveProject.name !== project.name ||
+              effectiveProject.archetypeId !== project.archetypeId ||
+              effectiveProject.lookPreset !== project.lookPreset ||
+              effectiveProject.worldTheme !== project.worldTheme ||
+              JSON.stringify(effectiveProject.sceneAuditPolicy ?? null) !== JSON.stringify(project.sceneAuditPolicy ?? null);
+            if (needsDiskSync) {
               const tmpMeta = `${projectJson}.sync-${randomUUID()}`;
               await writeFile(tmpMeta, `${JSON.stringify(effectiveProject, null, 2)}\n`, "utf8")
                 .then(() => rename(tmpMeta, projectJson))

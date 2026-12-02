@@ -9,9 +9,28 @@ export const LookPresetIdSchema = z.enum([
 ]);
 export type LookPresetId = z.infer<typeof LookPresetIdSchema>;
 
+export const WorldThemeIdSchema = z.enum([
+  "coastal",
+  "cartoon-circuit",
+  "alpine",
+  "urban-neon",
+  "daylight-general",
+]);
+export type WorldThemeId = z.infer<typeof WorldThemeIdSchema>;
+
+export const BriefFidelityPolicySchema = z.object({
+  worldTheme: WorldThemeIdSchema,
+  excludeCoastalKit: z.boolean().default(false),
+  requiresVisibleDriver: z.boolean().default(false),
+  requiresCohesiveFleet: z.boolean().default(false),
+}).strict();
+export type BriefFidelityPolicy = z.infer<typeof BriefFidelityPolicySchema>;
+
 export const SceneAuditPolicySchema = z.object({
   lighting: z.enum(["daylight", "nocturnal"]),
   setting: z.enum(["land", "open-water"]),
+  worldTheme: WorldThemeIdSchema.optional(),
+  briefFidelity: BriefFidelityPolicySchema.optional(),
 }).strict();
 export type SceneAuditPolicy = z.infer<typeof SceneAuditPolicySchema>;
 
@@ -32,6 +51,7 @@ export const LookSpecSchema = z
     schemaVersion: z.literal(1),
     presetId: LookPresetIdSchema,
     iblPreset: IblPresetIdSchema,
+    worldTheme: WorldThemeIdSchema.optional(),
     postProcess: z
       .object({
         bloom: z.boolean(),
@@ -51,6 +71,24 @@ export type LookSpec = z.infer<typeof LookSpecSchema>;
 const ALPINE_CUE =
   /雪|雪山|极光|滑雪|冰川|阿尔卑斯|冬日|冰雪|\balpine\b|\bsnow(?:board(?:ing|s)?|y|fall)?\b|\bski(?:ing|s)?\b|\bglacier\b|\bwinter\b|\baurora\b|\bmountain\s+peak\b/i;
 
+const EXPLICIT_NO_COASTAL_CUE =
+  /不要(?:海边|海岸|海滨|沙滩|大海|地中海)|非海滨|别做(?:海边|海岸|海滨)|\b(?:no|not|without|avoid)\s+(?:beach|coast(?:al)?|seaside|ocean|mediterranean)\b|\bnon[- ]coastal\b/i;
+
+const EXPLICIT_NO_NEON_OR_NIGHT_CUE =
+  /(?:不要|别做|避免|不含|非)[^，,。！？；\n]{0,40}(?:赛博|霓虹|雨夜|午夜|夜景|黑夜|夜晚)|\b(?:avoid|no|not|without|never|exclude)\b[^.!?;。\n]{0,80}(?:\bcyberpunk\b|\bneon\b|\bwet\s*night\b|\bmidnight\b|\bunbound\b|\bnight(?:time)?\b|\bnocturnal\b)/i;
+
+const EXPLICIT_COASTAL_CUE =
+  /海边|海滨|海岸|海湾|沙滩|海岛|地中海|悬崖海|海蚀拱门|水翼|\bcoastal\b|\bbeach\b|\bseaside\b|\bmediterranean\b|\bharbor\b|\bharbour\b|\bisland\b|\bamalfi\b|\briviera\b|\bcove\b|\bsea\s*arch\b|\bhydrofoil\b|\bocean\s*(?:skiff|surf|road|coast)\b/i;
+
+const CARTOON_CIRCUIT_CUE =
+  /跑跑卡丁车|卡丁车|卡丁|马里奥赛车|马车|糖果赛道|卡通赛道|游乐园赛道|玩具赛车|Q版.*赛车|赛车.*Q版|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\bcartoon\s+(?:rac(?:e[rs]?|ing)|circuit|track|drift)\b|\btoy\s+rac(?:e[rs]?|ing)\b/i;
+
+const VISIBLE_DRIVER_CUE =
+  /跑跑卡丁车|卡丁车|卡丁|车手|驾驶员|角色.*(?:赛车|卡丁)|(?:赛车|卡丁).*角色|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\bchibi\s+(?:driver|racer|pilot)\b|\bkart\s+(?:driver|racer|pilot)\b/i;
+
+const RACING_FLEET_CUE =
+  /跑跑卡丁车|卡丁车|卡丁|赛车|竞速|飙车|漂移|对手|车手|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\b(?:street|drift|car|arcade)\s*rac(?:e[rs]?|ing)\b/i;
+
 const DIRECT_WET_NEON_CUE =
   /赛博朋克|霓虹.*(?:夜|雨|都市|街道|赛车|漂移)|(?:雨夜|午夜|暴雨夜).*(?:飙车|赛车|漂移|霓虹|街头|都市|超跑)|极品飞车|街头飙车|午夜赛车|夜雨街头|\bcyberpunk\b|\bunbound\b|\bneed\s*for\s*speed\b|\bnfs\b|\bmidnight\s+(?:street|rac(?:e|er|ing)|drift|club|city|highway)\b|\bneon\s+(?:street|night|city|rain|drift|rac(?:e|er|ing)|highway|cyber|metropolis)\b|\b(?:wet|rainy?)\s+(?:night|neon|street|asphalt|city)\b|\bnight\s+(?:street|city|neon)\s*(?:rac(?:e|er|ing)|drift)?\b/i;
 
@@ -66,19 +104,163 @@ const NOCTURNAL_CUE = /月光|月夜|夜幕|深夜|午夜|雨夜|夜晚|夜间|�
 const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|water)|offshore (?:sailing|racing)|ocean skiff)\b/i;
 const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
 
+function stripNegatedClauses(text: string): string {
+  return text
+    .replace(/\b(?:avoid|without|exclude|never\s+use|no|not)\b[^.!?;|\n。！？；]{0,120}/gi, " ")
+    .replace(/(?:不要做|不要|别做|避免|不含|排除)[^，,。！？；|\n的]{0,24}/g, " ");
+}
+
 export function resolveSceneAuditPolicy(
-  prompt: string, lookPreset?: LookPresetId, archetypeId?: string,
+  prompt: string,
+  lookPreset?: LookPresetId,
+  archetypeId?: string,
+  artDirectionHint?: string,
 ): SceneAuditPolicy {
+  const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
+  const affirmative = stripNegatedClauses(combined);
   const openWater = archetypeId === "ocean-skiff-3d" ||
-    ((!archetypeId || archetypeId === "custom-3d-runtime") && OPEN_WATER_CUE.test(prompt) && !LAND_ROUTE_CUE.test(prompt));
+    ((!archetypeId || archetypeId === "custom-3d-runtime") && OPEN_WATER_CUE.test(affirmative) && !LAND_ROUTE_CUE.test(affirmative));
   return {
-    lighting: lookPreset === "unbound-neon" || NOCTURNAL_CUE.test(prompt) ? "nocturnal" : "daylight",
+    lighting: lookPreset === "unbound-neon" || NOCTURNAL_CUE.test(affirmative) ? "nocturnal" : "daylight",
     setting: openWater ? "open-water" : "land",
   };
 }
 
 function hasWetNeonCue(text: string): boolean {
-  return DIRECT_WET_NEON_CUE.test(text) || (NIGHT_OR_RAIN_CUE.test(text) && NEON_OR_STREET_CUE.test(text));
+  const affirmative = stripNegatedClauses(text);
+  if (!affirmative.trim()) return false;
+  if (EXPLICIT_NO_NEON_OR_NIGHT_CUE.test(text) && !DIRECT_WET_NEON_CUE.test(affirmative) && !(NIGHT_OR_RAIN_CUE.test(affirmative) && NEON_OR_STREET_CUE.test(affirmative))) {
+    return false;
+  }
+  return DIRECT_WET_NEON_CUE.test(affirmative) || (NIGHT_OR_RAIN_CUE.test(affirmative) && NEON_OR_STREET_CUE.test(affirmative));
+}
+
+export function resolveWorldThemeForPrompt(
+  prompt: string,
+  lookPreset?: LookPresetId,
+  artDirectionHint?: string,
+): WorldThemeId {
+  const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
+  const affirmative = stripNegatedClauses(combined);
+  const explicitNoCoastal = EXPLICIT_NO_COASTAL_CUE.test(combined);
+  if (lookPreset === "unbound-neon" || hasWetNeonCue(combined)) return "urban-neon";
+  if (ALPINE_CUE.test(affirmative)) return "alpine";
+  // Explicit user location/art-direction coastal cues win (e.g. "海边卡丁车" / "海滨卡丁车") unless negated ("不要海边").
+  if (!explicitNoCoastal && EXPLICIT_COASTAL_CUE.test(affirmative)) return "coastal";
+  if (CARTOON_CIRCUIT_CUE.test(affirmative)) return "cartoon-circuit";
+  return "daylight-general";
+}
+
+export function resolveBriefFidelityPolicy(
+  prompt: string,
+  lookPreset?: LookPresetId,
+  artDirectionHint?: string,
+): BriefFidelityPolicy {
+  const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
+  const affirmative = stripNegatedClauses(combined);
+  const worldTheme = resolveWorldThemeForPrompt(prompt, lookPreset, artDirectionHint);
+  const excludeCoastalKit =
+    EXPLICIT_NO_COASTAL_CUE.test(combined) ||
+    worldTheme === "cartoon-circuit" ||
+    worldTheme === "alpine" ||
+    worldTheme === "urban-neon";
+  return BriefFidelityPolicySchema.parse({
+    worldTheme,
+    excludeCoastalKit,
+    requiresVisibleDriver: VISIBLE_DRIVER_CUE.test(affirmative),
+    requiresCohesiveFleet: RACING_FLEET_CUE.test(affirmative),
+  });
+}
+
+export function resolveProjectSceneAuditPolicy(
+  prompt: string,
+  lookPreset?: LookPresetId,
+  archetypeId?: string,
+  artDirectionHint?: string,
+): SceneAuditPolicy {
+  const base = resolveSceneAuditPolicy(prompt, lookPreset, archetypeId, artDirectionHint);
+  const trimmed = `${prompt ?? ""}${artDirectionHint ?? ""}`.trim();
+  if (!trimmed) return base;
+  const briefFidelity = resolveBriefFidelityPolicy(prompt, lookPreset, artDirectionHint);
+  return {
+    ...base,
+    worldTheme: briefFidelity.worldTheme,
+    briefFidelity,
+  };
+}
+
+export function resolveThemeArtKitMaterializeIds(
+  presetId: LookPresetId,
+  iblPreset: IblPresetId,
+  worldTheme?: WorldThemeId,
+): string[] {
+  if (presetId === "unbound-neon" || worldTheme === "urban-neon") {
+    return [
+      `hdri/${iblPreset}`,
+      "pbr/asphalt/diff",
+      "pbr/asphalt/nor",
+      "pbr/asphalt/rough",
+      "pbr/dark_metal/diff",
+      "pbr/dark_metal/nor",
+      "pbr/dark_metal/rough",
+      "models/city_kit",
+    ];
+  }
+  if (presetId === "godot-forward-plus") {
+    if (iblPreset === "night-city") {
+      return [
+        "hdri/night-city",
+        "pbr/asphalt/diff",
+        "pbr/asphalt/nor",
+        "pbr/asphalt/rough",
+        "models/city_kit",
+      ];
+    }
+    return worldTheme === "coastal"
+      ? [`hdri/${iblPreset}`, "pbr/limestone/diff", "pbr/concrete/diff", "models/coastal_kit"]
+      : [`hdri/${iblPreset}`, "pbr/concrete/diff"];
+  }
+  if (presetId === "standard-pbr") {
+    return [
+      `hdri/${iblPreset}`,
+      "pbr/asphalt/diff",
+      "pbr/asphalt/nor",
+      "pbr/asphalt/rough",
+      "pbr/concrete/diff",
+      "pbr/dark_metal/diff",
+    ];
+  }
+  if (worldTheme === "cartoon-circuit") {
+    // Crisp cartoon daylight IBL only; pair with PathSurface surfaceStyle:"stylized-circuit" and cartoon-circuit dressing.
+    return [`hdri/${iblPreset}`];
+  }
+  if (worldTheme === "alpine") {
+    return [
+      `hdri/${iblPreset}`,
+      "pbr/limestone/diff",
+      "pbr/limestone/nor",
+      "pbr/limestone/rough",
+    ];
+  }
+  if (worldTheme === "coastal") {
+    return [
+      `hdri/${iblPreset}`,
+      "pbr/asphalt/diff",
+      "pbr/asphalt/nor",
+      "pbr/asphalt/rough",
+      "pbr/limestone/diff",
+      "pbr/limestone/nor",
+      "pbr/limestone/rough",
+      "models/coastal_kit",
+    ];
+  }
+  // Neutral daylight-general: NEVER force Mediterranean coastal_kit onto non-coastal prompts.
+  return [
+    `hdri/${iblPreset}`,
+    "pbr/concrete/diff",
+    "pbr/concrete/nor",
+    "pbr/concrete/rough",
+  ];
 }
 
 function inferIblForPrompt(text: string, fallback: IblPresetId): IblPresetId {
@@ -89,9 +271,10 @@ function inferIblForPrompt(text: string, fallback: IblPresetId): IblPresetId {
 
 export function getLookSpecForPreset(
   presetId: LookPresetId,
-  opts?: { prompt?: string; iblPreset?: IblPresetId },
+  opts?: { prompt?: string; iblPreset?: IblPresetId; worldTheme?: WorldThemeId; artDirectionHint?: string },
 ): LookSpec {
   const text = (opts?.prompt ?? "").trim();
+  const worldTheme = opts?.worldTheme ?? resolveWorldThemeForPrompt(text, presetId, opts?.artDirectionHint);
 
   if (presetId === "godot-forward-plus") {
     const iblPreset = opts?.iblPreset ?? inferIblForPrompt(text, "golden-coast");
@@ -100,6 +283,7 @@ export function getLookSpecForPreset(
       schemaVersion: 1,
       presetId: "godot-forward-plus",
       iblPreset,
+      worldTheme,
       postProcess: { bloom: true, grade: "aces-clean" },
       outlines: "none",
       wetReflections: isNight ? "ssr-hybrid" : "ibl-only",
@@ -112,13 +296,18 @@ export function getLookSpecForPreset(
             "models/hero_coupe.glb",
             "models/city_kit.glb",
           ]
-        : [
-            `hdri/${iblPreset}.hdr`,
-            "pbr/limestone_diff.jpg",
-            "pbr/concrete_diff.jpg",
-            "models/coastal_kit.glb",
-            "models/hero_coupe.glb",
-          ],
+        : worldTheme === "coastal"
+          ? [
+              `hdri/${iblPreset}.hdr`,
+              "pbr/limestone_diff.jpg",
+              "pbr/concrete_diff.jpg",
+              "models/coastal_kit.glb",
+              "models/hero_coupe.glb",
+            ]
+          : [
+              `hdri/${iblPreset}.hdr`,
+              "pbr/concrete_diff.jpg",
+            ],
       signatureVfx: isNight
         ? "Godot Forward+ volumetric headlight cones + HDR plasma exhaust + collision-bouncing GPU sparks"
         : "Godot Forward+ volumetric sun shafts + ACES specular highlights + crisp GPU surface particles",
@@ -135,6 +324,7 @@ export function getLookSpecForPreset(
       schemaVersion: 1,
       presetId: "unbound-neon",
       iblPreset,
+      worldTheme: "urban-neon",
       postProcess: { bloom: true, grade: "unbound-lens" },
       outlines: "none",
       wetReflections: "planar-coplanar",
@@ -161,6 +351,7 @@ export function getLookSpecForPreset(
       schemaVersion: 1,
       presetId: "standard-pbr",
       iblPreset,
+      worldTheme,
       postProcess: { bloom: true, grade: "aces-clean" },
       outlines: "none",
       wetReflections: "ibl-only",
@@ -178,28 +369,46 @@ export function getLookSpecForPreset(
     });
   }
 
-  // Default Route B: stylized-cel (highest 75-85/100 cross-genre hit rate!)
-  const iblPreset = opts?.iblPreset ?? (ALPINE_CUE.test(text) ? "alpine-day" : "golden-coast");
+  // Default Route B: stylized-cel (theme-decoupled — NEVER force coastal_kit onto non-coastal worlds!)
+  const iblPreset =
+    opts?.iblPreset ??
+    (worldTheme === "alpine" || worldTheme === "cartoon-circuit" ? "alpine-day" : "golden-coast");
+  const recommendedArtKit =
+    worldTheme === "coastal"
+      ? [
+          `hdri/${iblPreset}.hdr`,
+          "pbr/asphalt_diff.jpg",
+          "pbr/limestone_diff.jpg",
+          "pbr/terracotta_diff.jpg",
+          "models/coastal_kit.glb",
+        ]
+      : worldTheme === "cartoon-circuit"
+        ? [`hdri/${iblPreset}.hdr`]
+        : worldTheme === "alpine"
+          ? [`hdri/${iblPreset}.hdr`, "pbr/limestone_diff.jpg"]
+          : [`hdri/${iblPreset}.hdr`, "pbr/concrete_diff.jpg"];
+
+  const directorBrief =
+    worldTheme === "cartoon-circuit"
+      ? "Route B (Stylized Cel — Cartoon Circuit): Pair createWorldPresentation('stylized-cel', preset:'alpine-day') + createPathSurface({ surfaceStyle:'stylized-circuit', boostPads:true }) + createKitbashDressing({ style:'cartoon-circuit' }) + KartDriftController + open-cockpit kart with visible seated chibi human driver (mountSeatedDriver) and shared-asset cohesive opponent fleet. NEVER import coastal_kit or dark realistic cracked asphalt."
+      : worldTheme === "coastal"
+        ? "Route B (Stylized Cel — Coastal): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke + coastal_kit."
+        : "Route B (Stylized Cel): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows, never muddy black) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke. Match scenery and materials to the creator's exact theme — do NOT default to Mediterranean coastal villas or gritty dark asphalt unless requested.";
+
   return LookSpecSchema.parse({
     schemaVersion: 1,
     presetId: "stylized-cel",
     iblPreset,
+    worldTheme,
     postProcess: { bloom: true, grade: "warm-anime" },
     outlines: "hero-and-landmarks",
     wetReflections: "ibl-only",
-    recommendedArtKit: [
-      `hdri/${iblPreset}.hdr`,
-      "pbr/limestone_diff.jpg",
-      "pbr/terracotta_diff.jpg",
-      "models/coastal_kit.glb",
-      "models/hero_coupe.glb",
-    ],
+    recommendedArtKit,
     signatureVfx:
       "Two-pass merged-silhouette cel smoke (zero internal seams) + 3-step cel fire/spray ribbons + smooth inverted-hull ink outlines (createMergedCelSmoke, attachSmoothOutline)",
     cameraHint:
       "Hero-flattering 3/4 or dynamic chase camera anchoring a sculpted north-star landmark on the horizon; widen framing ~15% on portrait 9:16 mobile",
-    directorBrief:
-      "Route B (Stylized Cel Default): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows, never muddy black) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke. Never ship un-postprocessed bare BoxGeometry cities.",
+    directorBrief,
   });
 }
 
@@ -209,72 +418,30 @@ export function getLookSpecForPreset(
  * - Strong wet-night / neon / midnight street / cyberpunk / NFS cues -> "unbound-neon" (Route A)
  * - Default for all other 3D briefs -> "stylized-cel" (Route B, highest cross-genre 75-85/100 hit rate)
  */
-export function resolveLookSpecForPrompt(prompt: string, engineId?: EngineId): LookSpec {
+export function resolveLookSpecForPrompt(
+  prompt: string,
+  engineId?: EngineId,
+  artDirectionHint?: string,
+): LookSpec {
   const text = prompt.trim();
+  const combined = `${artDirectionHint ?? ""}\n${text}`.trim();
 
   if (
     engineId === "godot-4" ||
-    (!engineId && EXPLICIT_GODOT_3D_CUE.test(text) && !EXPLICIT_2D_CUE.test(text))
+    (!engineId && EXPLICIT_GODOT_3D_CUE.test(combined) && !EXPLICIT_2D_CUE.test(combined))
   ) {
-    return getLookSpecForPreset("godot-forward-plus", { prompt: text });
+    return getLookSpecForPreset("godot-forward-plus", { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
   }
 
-  if (hasWetNeonCue(text)) {
-    return getLookSpecForPreset("unbound-neon", { prompt: text });
+  if (hasWetNeonCue(combined)) {
+    return getLookSpecForPreset("unbound-neon", { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
   }
 
-  return getLookSpecForPreset("stylized-cel", { prompt: text });
+  return getLookSpecForPreset("stylized-cel", { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
 }
 
 export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
-  if (spec.presetId === "unbound-neon") {
-    return [
-      `hdri/${spec.iblPreset}`,
-      "pbr/asphalt/diff",
-      "pbr/asphalt/nor",
-      "pbr/asphalt/rough",
-      "pbr/dark_metal/diff",
-      "pbr/dark_metal/nor",
-      "pbr/dark_metal/rough",
-      "models/city_kit",
-    ];
-  }
-  if (spec.presetId === "godot-forward-plus") {
-    return spec.iblPreset === "night-city"
-      ? [
-          "hdri/night-city",
-          "pbr/asphalt/diff",
-          "pbr/asphalt/nor",
-          "pbr/asphalt/rough",
-          "models/city_kit",
-        ]
-      : [
-          `hdri/${spec.iblPreset}`,
-          "pbr/limestone/diff",
-          "pbr/concrete/diff",
-          "models/coastal_kit",
-        ];
-  }
-  if (spec.presetId === "standard-pbr") {
-    return [
-      `hdri/${spec.iblPreset}`,
-      "pbr/asphalt/diff",
-      "pbr/asphalt/nor",
-      "pbr/asphalt/rough",
-      "pbr/concrete/diff",
-      "pbr/dark_metal/diff",
-    ];
-  }
-  return [
-    `hdri/${spec.iblPreset}`,
-    "pbr/asphalt/diff",
-    "pbr/asphalt/nor",
-    "pbr/asphalt/rough",
-    "pbr/limestone/diff",
-    "pbr/limestone/nor",
-    "pbr/limestone/rough",
-    "models/coastal_kit",
-  ];
+  return resolveThemeArtKitMaterializeIds(spec.presetId, spec.iblPreset, spec.worldTheme);
 }
 
 export function formatLookSpecPromptBlock(spec: LookSpec): string {
@@ -286,12 +453,15 @@ export function formatLookSpecPromptBlock(spec: LookSpec): string {
           "@pressmake/three-runtime/terrain-surface (createTerrainSurface)",
           "@pressmake/three-runtime/path-surface (createPathSurface)",
           "@pressmake/three-runtime/facade-material (createWindowFacadeMaterial)",
-          "@pressmake/three-runtime/hero-presentation (createHeroPresentation, createSignatureEffects)",
+          "@pressmake/three-runtime/hero-presentation (createHeroPresentation, mountSeatedDriver, createSignatureEffects)",
           "@pressmake/three-runtime/scene-dressing (createKitbashDressing)",
+          ...(spec.worldTheme === "cartoon-circuit"
+            ? ["@pressmake/three-runtime/kart-drift-physics (KartDriftController)"]
+            : []),
         ]
       : [];
   return [
-    `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}" grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
+    `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}"${spec.worldTheme ? ` theme="${spec.worldTheme}"` : ""} grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
     `Director Brief: ${spec.directorBrief}`,
     ...(runtimeModules.length > 0
       ? [`Recommended Phase 4 Runtime Modules: ${runtimeModules.join(", ")}`]

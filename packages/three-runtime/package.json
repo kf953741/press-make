@@ -104,6 +104,10 @@
     "./hero-presentation": {
       "types": "./dist/hero-presentation.d.ts",
       "import": "./dist/hero-presentation.js"
+    },
+    "./kart-drift-physics": {
+      "types": "./dist/kart-drift-physics.d.ts",
+      "import": "./dist/kart-drift-physics.js"
     }
   },
   "scripts": {

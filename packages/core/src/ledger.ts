@@ -7,8 +7,10 @@ import {
   LookPresetIdSchema,
   PlaytestEvidenceSchema,
   RevisionRecordSchema,
+  SceneAuditPolicySchema,
   SessionSnapshotSchema,
   TurnCommandSchema,
+  WorldThemeIdSchema,
   canonicalJson,
   evaluatePromotionGate,
   type AssetCandidate,
@@ -17,15 +19,18 @@ import {
   type CostLedgerEntry,
   type EngineId,
   type FailedCandidateBaseline,
+  type LookPresetId,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
   type ProjectPointers,
   type RevisionRecord,
+  type SceneAuditPolicy,
   type ServingProfile,
   type SessionSnapshot,
   type TurnCommand,
   type TurnStatus,
+  type WorldThemeId,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, decodeStandardPngRgba, sha256Hex } from "@pressmake/protocol/node";
 import { extractChatHistoryFromSnapshot } from "./chat-history.js";
@@ -108,6 +113,57 @@ export interface ProjectPlaytestPolicy {
 
 function withExplicitGameplayMode(profile: PlaytestProfile): PlaytestProfile {
   return { ...profile, gameplayMode: profile.gameplayMode ?? "action" };
+}
+
+function isMonotonicInitialBlankPolicyUpgrade(
+  current: ProjectPlaytestPolicy,
+  next: ProjectPlaytestPolicy,
+): boolean {
+  const { profile: from } = current;
+  const { profile: to } = next;
+  if (
+    current.expectedSuiteVersion !== next.expectedSuiteVersion ||
+    from.engineId !== to.engineId ||
+    from.skeletonId !== "blank" ||
+    to.skeletonId !== "blank" ||
+    from.lookPreset !== undefined ||
+    from.sceneAuditPolicy !== undefined ||
+    (from.requiresWebGL && !to.requiresWebGL) ||
+    (from.requiresPressMakeHook && !to.requiresPressMakeHook) ||
+    (from.requireHardware3D && !to.requireHardware3D) ||
+    (from.requiresAnimatedRig && !to.requiresAnimatedRig) ||
+    (from.requiresSurfaceTrails && !to.requiresSurfaceTrails) ||
+    (from.requireAudioResponse && !to.requireAudioResponse) ||
+    (from.actorContact !== undefined && from.actorContact !== to.actorContact) ||
+    (!from.allowSmokePromotion && to.allowSmokePromotion) ||
+    to.bootTimeoutMs > from.bootTimeoutMs ||
+    from.defaultSeed !== to.defaultSeed ||
+    from.defaultSceneId !== to.defaultSceneId ||
+    (from.gameplayMode ?? "action") !== (to.gameplayMode ?? "action")
+  ) {
+    return false;
+  }
+  const fromWaivers = new Set(from.waivedConsolePatterns);
+  const toWaivers = new Set(to.waivedConsolePatterns);
+  if ([...toWaivers].some((waiver) => !fromWaivers.has(waiver))) return false;
+  const fromAssertions = new Set(from.mandatoryAssertions);
+  const toAssertions = new Set(to.mandatoryAssertions);
+  if ([...fromAssertions].some((assertion) => !toAssertions.has(assertion))) return false;
+  const nextViewports = new Map(to.viewports.map((viewport) => [viewport.id, viewport]));
+  if (nextViewports.size !== to.viewports.length) return false;
+  for (const previous of from.viewports) {
+    const proposed = nextViewports.get(previous.id);
+    if (
+      !proposed ||
+      previous.width !== proposed.width ||
+      previous.height !== proposed.height ||
+      (previous.isMobile && !proposed.isMobile) ||
+      (previous.hasTouch && !proposed.hasTouch)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isMonotonicGodotUpgrade(
@@ -282,6 +338,8 @@ export class LocalLedger {
         skeleton_id TEXT NOT NULL,
         archetype_id TEXT,
         look_preset TEXT,
+        world_theme TEXT,
+        scene_audit_policy_json TEXT,
         serving_profile TEXT NOT NULL,
         preview_rev INTEGER,
         cas_version INTEGER NOT NULL DEFAULT 0,
@@ -460,6 +518,12 @@ export class LocalLedger {
       if (!projectCols.some((column) => column.name === "look_preset")) {
         this.db.exec(`ALTER TABLE projects ADD COLUMN look_preset TEXT`);
       }
+      if (!projectCols.some((column) => column.name === "world_theme")) {
+        this.db.exec(`ALTER TABLE projects ADD COLUMN world_theme TEXT`);
+      }
+      if (!projectCols.some((column) => column.name === "scene_audit_policy_json")) {
+        this.db.exec(`ALTER TABLE projects ADD COLUMN scene_audit_policy_json TEXT`);
+      }
       const attemptCols = this.db.prepare(`PRAGMA table_info(attempts)`).all();
       if (!attemptCols.some((column) => column.name === "failure_base_source_rev")) {
         this.db.exec(`ALTER TABLE attempts ADD COLUMN failure_base_source_rev TEXT`);
@@ -546,12 +610,12 @@ export class LocalLedger {
     this.db
       .prepare(
         `INSERT INTO projects (
-          project_id, name, engine_id, skeleton_id, archetype_id, look_preset, serving_profile,
+          project_id, name, engine_id, skeleton_id, archetype_id, look_preset, world_theme, scene_audit_policy_json, serving_profile,
           preview_rev, cas_version, synced_cas_version, pending_sync_source_rev,
           active_attempt_id, active_owner_pid, baseline_source_rev, baseline_session_json,
           playtest_profile_json, expected_suite_version,
           published_rev, published_digest_label, worker_epoch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
       )
       .run(
         meta.projectId,
@@ -560,6 +624,8 @@ export class LocalLedger {
         meta.skeletonId,
         meta.archetypeId ?? null,
         meta.lookPreset ?? null,
+        meta.worldTheme ?? null,
+        meta.sceneAuditPolicy ? JSON.stringify(SceneAuditPolicySchema.parse(meta.sceneAuditPolicy)) : null,
         meta.servingProfile,
         initialPolicy ? JSON.stringify(withExplicitGameplayMode(initialPolicy.profile)) : null,
         initialPolicy ? initialPolicy.expectedSuiteVersion : null,
@@ -599,6 +665,8 @@ export class LocalLedger {
         skeletonId: updated.skeletonId,
         ...(updated.archetypeId ? { archetypeId: updated.archetypeId } : {}),
         ...(updated.lookPreset ? { lookPreset: updated.lookPreset } : {}),
+        ...(updated.worldTheme ? { worldTheme: updated.worldTheme } : {}),
+        ...(updated.sceneAuditPolicy ? { sceneAuditPolicy: updated.sceneAuditPolicy } : {}),
         servingProfile: updated.servingProfile,
         createdAt: updated.createdAt,
       };
@@ -852,6 +920,138 @@ export class LocalLedger {
     });
   }
 
+  /**
+   * Monotonically binds initial art-direction & V2 scene-audit policy on an uncommitted blank project
+   * (created without an initial prompt) when its first prompt arrives. Refuses to alter non-blank,
+   * already-committed (`previewRev !== null`), or already-bound projects.
+   */
+  bindInitialBlankProjectPolicy(params: {
+    projectId: string;
+    projectPatch: {
+      archetypeId?: string;
+      lookPreset?: LookPresetId;
+      worldTheme?: WorldThemeId;
+      sceneAuditPolicy?: SceneAuditPolicy;
+    };
+    policy: ProjectPlaytestPolicy;
+    lease: { leaseId: string; workerEpoch: number };
+  }): ProjectMeta & { pointers: ProjectPointers } {
+    const { projectId, projectPatch, policy, lease } = params;
+    if (!policy.expectedSuiteVersion.trim()) {
+      throw new Error("expectedSuiteVersion must be non-empty");
+    }
+    const validatedLookPreset =
+      projectPatch.lookPreset !== undefined ? LookPresetIdSchema.parse(projectPatch.lookPreset) : undefined;
+    const validatedWorldTheme =
+      projectPatch.worldTheme !== undefined ? WorldThemeIdSchema.parse(projectPatch.worldTheme) : undefined;
+    const validatedSceneAuditPolicy =
+      projectPatch.sceneAuditPolicy !== undefined
+        ? SceneAuditPolicySchema.parse(projectPatch.sceneAuditPolicy)
+        : undefined;
+    const profileLookPreset =
+      policy.profile.lookPreset !== undefined ? LookPresetIdSchema.parse(policy.profile.lookPreset) : undefined;
+    const profileWorldTheme =
+      policy.profile.worldTheme !== undefined ? WorldThemeIdSchema.parse(policy.profile.worldTheme) : undefined;
+    const profileSceneAuditPolicy =
+      policy.profile.sceneAuditPolicy !== undefined
+        ? SceneAuditPolicySchema.parse(policy.profile.sceneAuditPolicy)
+        : undefined;
+    if (validatedLookPreset !== profileLookPreset) {
+      throw new PromotionGateError(
+        `Refusing inconsistent lookPreset binding on project "${projectId}" (patch=${String(validatedLookPreset)}, profile=${String(profileLookPreset)})`,
+      );
+    }
+    if (validatedWorldTheme !== profileWorldTheme) {
+      throw new PromotionGateError(
+        `Refusing inconsistent worldTheme binding on project "${projectId}" (patch=${String(validatedWorldTheme)}, profile=${String(profileWorldTheme)})`,
+      );
+    }
+    if (
+      canonicalJson(stripUndefinedForJson(validatedSceneAuditPolicy ?? null)) !==
+      canonicalJson(stripUndefinedForJson(profileSceneAuditPolicy ?? null))
+    ) {
+      throw new PromotionGateError(
+        `Refusing inconsistent sceneAuditPolicy binding on project "${projectId}"`,
+      );
+    }
+    if (
+      projectPatch.archetypeId !== undefined &&
+      policy.profile.archetypeId !== projectPatch.archetypeId
+    ) {
+      throw new PromotionGateError(
+        `Refusing inconsistent archetypeId binding on project "${projectId}" (patch=${projectPatch.archetypeId}, profile=${String(policy.profile.archetypeId)})`,
+      );
+    }
+    const bindingLookPreset = validatedLookPreset;
+    const bindingSceneAuditPolicy = validatedSceneAuditPolicy;
+    const bindingWorldTheme = validatedWorldTheme ?? bindingSceneAuditPolicy?.worldTheme;
+    if (bindingLookPreset === undefined && bindingSceneAuditPolicy === undefined) {
+      throw new PromotionGateError(
+        `Refusing no-op initial blank policy binding on project "${projectId}"`,
+      );
+    }
+
+    return this.runTransaction(() => {
+      this.assertActiveLease(projectId, lease.leaseId, lease.workerEpoch);
+      const project = this.getProject(projectId);
+      if (!project) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      const existing = this.getProjectPolicy(projectId);
+      const hasAnyRevision = Boolean(
+        this.db.prepare(`SELECT 1 FROM revisions WHERE project_id = ? LIMIT 1`).get(projectId),
+      );
+      if (
+        project.skeletonId !== "blank" ||
+        project.pointers.previewRev !== null ||
+        hasAnyRevision ||
+        project.lookPreset !== undefined ||
+        project.sceneAuditPolicy !== undefined ||
+        (existing !== null && !isMonotonicInitialBlankPolicyUpgrade(existing, policy))
+      ) {
+        throw new PromotionGateError(
+          `Refusing to bind or overwrite PlaytestPolicy on project "${projectId}"`,
+        );
+      }
+      const explicitProfile = withExplicitGameplayMode(policy.profile);
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET archetype_id = COALESCE(?, archetype_id),
+               look_preset = COALESCE(?, look_preset),
+               world_theme = COALESCE(?, world_theme),
+               scene_audit_policy_json = COALESCE(?, scene_audit_policy_json),
+               playtest_profile_json = ?,
+               expected_suite_version = ?,
+               updated_at = ?
+           WHERE project_id = ?
+             AND skeleton_id = 'blank'
+             AND preview_rev IS NULL
+             AND look_preset IS NULL
+             AND scene_audit_policy_json IS NULL`,
+        )
+        .run(
+          projectPatch.archetypeId ?? null,
+          bindingLookPreset ?? null,
+          bindingWorldTheme ?? null,
+          bindingSceneAuditPolicy ? JSON.stringify(bindingSceneAuditPolicy) : null,
+          JSON.stringify(explicitProfile),
+          policy.expectedSuiteVersion,
+          now,
+          projectId,
+        );
+      if (res.changes !== 1) {
+        throw new PromotionGateError(
+          `Refusing to bind or overwrite PlaytestPolicy on project "${projectId}"`,
+        );
+      }
+      const updated = this.getProject(projectId);
+      if (!updated) throw new Error(`Project missing after policy binding: ${projectId}`);
+      return updated;
+    });
+  }
+
   /** Publishes a verified legacy Godot policy upgrade and the sealed pre-v1 baseline together. */
   upgradeLegacyGodotPolicy(params: {
     projectId: string;
@@ -902,6 +1102,41 @@ export class LocalLedger {
       .prepare(`SELECT * FROM projects WHERE project_id = ?`)
       .get(projectId) as Record<string, unknown> | undefined;
     if (!row) return null;
+    let parsedPolicy: SceneAuditPolicy | undefined;
+    if (typeof row.scene_audit_policy_json === "string") {
+      try {
+        const parsed = SceneAuditPolicySchema.safeParse(JSON.parse(row.scene_audit_policy_json));
+        if (parsed.success) parsedPolicy = parsed.data;
+      } catch {
+        // ignore malformed optional JSON
+      }
+    }
+    let parsedWorldTheme: WorldThemeId | undefined;
+    if (typeof row.world_theme === "string") {
+      const parsed = WorldThemeIdSchema.safeParse(row.world_theme);
+      if (parsed.success) parsedWorldTheme = parsed.data;
+    }
+    if ((!parsedPolicy || !parsedWorldTheme) && typeof row.playtest_profile_json === "string") {
+      try {
+        const prof = JSON.parse(row.playtest_profile_json) as {
+          sceneAuditPolicy?: unknown;
+          worldTheme?: unknown;
+        };
+        if (!parsedPolicy && prof.sceneAuditPolicy !== undefined) {
+          const parsed = SceneAuditPolicySchema.safeParse(prof.sceneAuditPolicy);
+          if (parsed.success) parsedPolicy = parsed.data;
+        }
+        if (!parsedWorldTheme && prof.worldTheme !== undefined) {
+          const parsed = WorldThemeIdSchema.safeParse(prof.worldTheme);
+          if (parsed.success) parsedWorldTheme = parsed.data;
+        }
+      } catch {
+        // ignore malformed optional JSON
+      }
+    }
+    if (!parsedWorldTheme && parsedPolicy?.worldTheme) {
+      parsedWorldTheme = parsedPolicy.worldTheme;
+    }
     return {
       projectId: String(row.project_id),
       name: String(row.name),
@@ -911,6 +1146,8 @@ export class LocalLedger {
       ...(typeof row.look_preset === "string" && LookPresetIdSchema.safeParse(row.look_preset).success
         ? { lookPreset: LookPresetIdSchema.parse(row.look_preset) }
         : {}),
+      ...(parsedWorldTheme ? { worldTheme: parsedWorldTheme } : {}),
+      ...(parsedPolicy ? { sceneAuditPolicy: parsedPolicy } : {}),
       servingProfile: String(row.serving_profile) as ServingProfile,
       createdAt: String(row.created_at),
       pointers: {

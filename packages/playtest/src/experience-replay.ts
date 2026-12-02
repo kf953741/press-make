@@ -27,11 +27,55 @@ async function locate(point: Point, view: ViewportPreset, driver: ReplayDriver) 
   return { x: target.x, y: target.y };
 }
 
-const keyNumbers: Record<string, number> = { Space: 32, Enter: 13, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
-function keyEvent(code: string) {
+const keyNumbers: Record<string, number> = {
+  Space: 32,
+  Enter: 13,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  ShiftLeft: 16,
+  ShiftRight: 16,
+  ControlLeft: 17,
+  ControlRight: 17,
+  AltLeft: 18,
+  AltRight: 18,
+};
+const keyNames: Record<string, string> = {
+  Space: " ",
+  ShiftLeft: "Shift",
+  ShiftRight: "Shift",
+  ControlLeft: "Control",
+  ControlRight: "Control",
+  AltLeft: "Alt",
+  AltRight: "Alt",
+};
+const keyModifierBits: Record<string, number> = {
+  AltLeft: 1,
+  AltRight: 1,
+  ControlLeft: 2,
+  ControlRight: 2,
+  ShiftLeft: 8,
+  ShiftRight: 8,
+};
+const keyLocations: Record<string, number> = {
+  ShiftLeft: 1,
+  ShiftRight: 2,
+  ControlLeft: 1,
+  ControlRight: 2,
+  AltLeft: 1,
+  AltRight: 2,
+};
+function keyEvent(code: string, modifiers?: number) {
   const char = code.replace(/^(Key|Digit)/, "");
-  return { code, key: code === "Space" ? " " : char.length === 1 ? char.toLowerCase() : char,
-    windowsVirtualKeyCode: keyNumbers[code] ?? char.charCodeAt(0) };
+  const location = keyLocations[code];
+  return {
+    code,
+    key: keyNames[code] ?? (char.length === 1 ? char.toLowerCase() : char),
+    windowsVirtualKeyCode: keyNumbers[code] ?? char.charCodeAt(0),
+    ...(location !== undefined ? { location } : {}),
+    ...(modifiers !== undefined ? { modifiers } : {}),
+  };
 }
 
 /** Send real, bounded browser inputs. The project supplies data only, never an evaluation script. */
@@ -43,14 +87,87 @@ export async function replayExperience(
   for (const input of probe[view.id]) {
     const tick = (await driver.readSnapshot())?.tick ?? before.tick;
     if (input.type === "key") {
-      const key = keyEvent(input.code);
+      const key = keyEvent(input.code, keyModifierBits[input.code]);
       await driver.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
       trace.push({ tick, action: "key_down", key: key.code });
       try {
         await driver.pause(input.holdMs ?? 90);
       } finally {
-        await driver.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+        await driver.send("Input.dispatchKeyEvent", { type: "keyUp", ...keyEvent(input.code) });
         trace.push({ tick: (await driver.readSnapshot())?.tick ?? tick, action: "key_up", key: key.code });
+      }
+    } else if (input.type === "chord") {
+      // Press modifier keys first so non-modifier keys receive active Shift/Ctrl/Alt bits regardless of input array order.
+      const deduped = [...new Set(input.codes)];
+      const codes = [
+        ...deduped.filter((code) => (keyModifierBits[code] ?? 0) !== 0),
+        ...deduped.filter((code) => (keyModifierBits[code] ?? 0) === 0),
+      ];
+      const pressed: string[] = [];
+      const computeModifiers = (held: readonly string[]): number => {
+        let bits = 0;
+        for (const heldCode of held) bits |= keyModifierBits[heldCode] ?? 0;
+        return bits;
+      };
+      let releaseError: unknown;
+      try {
+        for (const code of codes) {
+          pressed.push(code);
+          const key = keyEvent(code, computeModifiers(pressed));
+          await driver.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+          trace.push({ tick: (await driver.readSnapshot())?.tick ?? tick, action: "key_down", key: key.code });
+        }
+        await driver.pause(input.holdMs ?? 120);
+      } finally {
+        while (pressed.length > 0) {
+          const code = pressed.pop()!;
+          const key = keyEvent(code, computeModifiers(pressed));
+          try {
+            await driver.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+            trace.push({ tick: (await driver.readSnapshot())?.tick ?? tick, action: "key_up", key: key.code });
+          } catch (err) {
+            releaseError ??= err;
+          }
+        }
+      }
+      if (releaseError !== undefined) throw releaseError;
+    } else if (input.type === "multiTap") {
+      const coords: Array<{ x: number; y: number }> = [];
+      for (const pt of input.points) {
+        coords.push(await locate(pt, view, driver));
+      }
+      for (const pos of coords) {
+        trace.push({
+          tick,
+          action: "pointer_tap",
+          xRatio: Math.max(0, Math.min(1, pos.x / view.width)),
+          yRatio: Math.max(0, Math.min(1, pos.y / view.height)),
+        });
+      }
+      if (view.hasTouch || coords.length > 1) {
+        // Chromium CDP Input.dispatchTouchEvent starts all simultaneous touches in ONE touchStart
+        // and cleanly releases all active fingers with an empty touchPoints array in touchEnd.
+        const touchPoints = coords.map((pt, i) => ({ ...pt, id: i + 1 }));
+        await driver.send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints,
+        });
+        try {
+          await driver.pause(input.holdMs ?? 120);
+        } finally {
+          await driver.send("Input.dispatchTouchEvent", {
+            type: "touchEnd",
+            touchPoints: [],
+          });
+        }
+      } else if (coords.length === 1) {
+        const pos = coords[0]!;
+        await driver.send("Input.dispatchMouseEvent", { type: "mousePressed", ...pos, button: "left", buttons: 1, clickCount: 1 });
+        try {
+          await driver.pause(input.holdMs ?? 120);
+        } finally {
+          await driver.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...pos, button: "left", buttons: 0, clickCount: 1 });
+        }
       }
     } else {
       const start = await locate(input.type === "drag" ? input.from : input.at, view, driver);
@@ -107,7 +224,15 @@ function outcomeWaitAllowance(probe: ExperienceProbe): number {
 /** Leave room for the same sequence in an independent idle run, including compositor and CDP latency. */
 export function replayControlDuration(probe: ExperienceProbe, view: ViewportPreset): number {
   const gestures = probe[view.id].reduce((ms, input) =>
-    ms + 150 + (input.type === "key" ? input.holdMs ?? 90 : input.type === "drag" ? 280 : 0), 0);
+    ms + 150 + (
+      input.type === "key"
+        ? input.holdMs ?? 90
+        : input.type === "chord" || input.type === "multiTap"
+          ? input.holdMs ?? 120
+          : input.type === "drag"
+            ? 280
+            : 0
+    ), 0);
   return gestures + (probe.settleMs ?? 100) + outcomeWaitAllowance(probe) + 600;
 }
 

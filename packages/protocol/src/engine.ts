@@ -1,6 +1,6 @@
 import type { ExperienceProbe } from "./creative.js";
 import type { BuiltArtifact, RunLimits, ServingProfile, ValidationReport } from "./artifact.js";
-import type { LookPresetId, SceneAuditPolicy } from "./look-spec.js";
+import type { LookPresetId, SceneAuditPolicy, WorldThemeId } from "./look-spec.js";
 
 export type EngineId = "phaser-2d" | "three-3d" | "godot-4" | (string & {});
 
@@ -19,6 +19,8 @@ export interface PlaytestProfile {
   archetypeId?: string;
   /** Optional versioned 3D art-direction preset bound to this project/profile. */
   lookPreset?: LookPresetId;
+  /** Optional decoupled world theme bound alongside lookPreset. */
+  worldTheme?: WorldThemeId;
   /** Host-owned V2 scene audit requirements. An absent policy preserves legacy V1. */
   sceneAuditPolicy?: SceneAuditPolicy;
   requireHardware3D?: boolean;
@@ -52,6 +54,7 @@ export interface ProjectMeta {
   skeletonId: string;
   archetypeId?: string;
   lookPreset?: LookPresetId;
+  worldTheme?: WorldThemeId;
   sceneAuditPolicy?: SceneAuditPolicy;
   servingProfile: ServingProfile;
   createdAt: string;

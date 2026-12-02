@@ -25,6 +25,7 @@ import {
   formatQuestionnaireAnswers,
   type ArtDirection,
   type AssetCandidate,
+  type BriefFidelityPolicy,
   type AssetsManifest,
   type AudioPresetId,
   type MultiSeedSimulationReport,
@@ -56,6 +57,7 @@ import {
   type TurnCommandKind,
   type TurnQuestionnaire,
   type UserPromptImageAttachment,
+  type WorldThemeId,
 } from "@pressmake/protocol";
 import {
   CommandPayloadMismatchError,
@@ -133,10 +135,12 @@ import {
   createDeterministicStudioSession,
   createStudioEngineAdapter,
   duplicateStudioProject,
+  formatArtDirectionHint,
   initStudioProject,
   makeInitialEmptySessionSnapshot,
   openStudioProject,
   readWorkspaceMetadataFiles,
+  resolveBlank3dProjectPolicyBinding,
   type OpenedStudioProject,
   type StudioEnginesOptions,
 } from "./project-lifecycle.js";
@@ -356,9 +360,51 @@ export interface StudioCandidatePlaytestResult {
     creatorRequest?: string;
     signatureMoment?: string;
     intendedResult?: string;
+    worldTheme?: WorldThemeId;
+    briefFidelityPolicy?: BriefFidelityPolicy;
+    briefFidelityChecklist?: string[];
     frames: string[];
     observedActions: Array<{ viewport: string; passed: boolean; detail: string }>;
   };
+}
+
+function buildBriefFidelityChecklist(params: {
+  creatorRequest?: string;
+  engineId?: ProjectMeta["engineId"];
+  worldTheme?: WorldThemeId;
+  briefFidelityPolicy?: BriefFidelityPolicy;
+}): string[] {
+  if (!params.creatorRequest && !params.worldTheme && !params.briefFidelityPolicy) return [];
+  const briefExcerpt = params.creatorRequest
+    ? ` (${params.creatorRequest.trim().slice(0, 140)})`
+    : "";
+  const items: string[] = [];
+  if (params.briefFidelityPolicy?.requiresVisibleDriver) {
+    items.push(
+      `Visible driver/character match${briefExcerpt}: verify menu & gameplay chase view show the requested driver cleanly (no unwanted species swap or occluded driver).`,
+    );
+  } else if (params.creatorRequest) {
+    items.push(
+      `Primary subject & fantasy match${briefExcerpt}: verify the main player subject and visual style match the creator's request.`,
+    );
+  }
+  if (params.worldTheme) {
+    const coastalNote = params.briefFidelityPolicy?.excludeCoastalKit
+      ? " (no off-brief coastal villas or gritty dark asphalt on non-coastal circuits)"
+      : "";
+    items.push(
+      `World theme & surface match ("${params.worldTheme}"): verify scenery & surface materials match the brief${coastalNote}.`,
+    );
+  }
+  if (params.briefFidelityPolicy?.requiresCohesiveFleet) {
+    items.push(
+      "Player-vs-opponent visual cohesion: verify player and rivals share GLB/material craft with distinct livery readability (no primitive-blob rivals).",
+    );
+  }
+  items.push(
+    "Core mechanic/feel & HUD readability: verify real controls, responsive gameplay feedback, and clean framing without overlapping HUD text or clipped subjects.",
+  );
+  return items.map((line, index) => `${index + 1}. ${line}`);
 }
 
 export interface StudioPlanTurnResult {
@@ -3412,6 +3458,7 @@ export class StudioHost {
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
     turnToken?: string;
+    trustedCreatorRequest?: string;
     signal?: AbortSignal;
     playtestOverride?: PlaytestExecutor;
   }): Promise<StudioCandidatePlaytestResult> {
@@ -3485,6 +3532,21 @@ export class StudioHost {
 
       const frames = await readPlaytestFailedFrames(evidence, evDir, tmpBase);
       params.signal?.throwIfAborted();
+      const worldTheme = profile.sceneAuditPolicy?.worldTheme ?? profile.worldTheme ?? ctx.project.worldTheme;
+      const briefFidelityPolicy = profile.sceneAuditPolicy?.briefFidelity;
+      const sealedBase = this.resolveCurrentSourceRev(ctx);
+      const sealedDesign = await readDesignConstraintsFromSourceRev(ctx.store, sealedBase.sourceRev);
+      const trustedCreatorRequest =
+        params.trustedCreatorRequest?.trim() ||
+        sealedDesign?.creatorRequest?.trim() ||
+        candidate.design.creatorRequest?.trim() ||
+        undefined;
+      const briefFidelityChecklist = buildBriefFidelityChecklist({
+        ...(trustedCreatorRequest ? { creatorRequest: trustedCreatorRequest } : {}),
+        engineId: ctx.project.engineId,
+        ...(worldTheme ? { worldTheme } : {}),
+        ...(briefFidelityPolicy ? { briefFidelityPolicy } : {}),
+      });
 
       return {
         ok: true,
@@ -3502,9 +3564,12 @@ export class StudioHost {
           : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`,
         screenshotDataUrls: frames.map(frame => frame.dataUrl),
         reviewContext: {
-          ...(candidate.design.creatorRequest ? { creatorRequest: candidate.design.creatorRequest } : {}),
+          ...(trustedCreatorRequest ? { creatorRequest: trustedCreatorRequest } : {}),
           ...(candidate.design.signatureMoment ? { signatureMoment: candidate.design.signatureMoment } : {}),
           ...(profile.experienceProbe ? { intendedResult: profile.experienceProbe.expected } : {}),
+          ...(worldTheme ? { worldTheme } : {}),
+          ...(briefFidelityPolicy ? { briefFidelityPolicy } : {}),
+          ...(briefFidelityChecklist.length > 0 ? { briefFidelityChecklist } : {}),
           frames: frames.map(frame => frame.name),
           observedActions: evidence.assertions.filter(a => a.id === "representative_action_replayed")
             .map(a => ({ viewport: a.viewportId, passed: a.passed, detail: a.message ?? a.name })),
@@ -3579,8 +3644,14 @@ export class StudioHost {
       );
       const attemptId = `plan-${randomUUID().slice(0, 8)}`;
       const constraints = await readDesignConstraintsFromSourceRev(ctx.store, baseSourceRev);
+      const artDirectionHint = formatArtDirectionHint(constraints?.artDirection);
       const skills = await this.listSkillsForProject(ctx);
-      const invoked = resolveInvokedSkills(req.prompt, skills, ctx.project);
+      const invoked = resolveInvokedSkills(
+        req.prompt,
+        skills,
+        ctx.project,
+        artDirectionHint ? { artDirectionHint } : undefined,
+      );
 
       const staging = await ctx.store.createIsolatedStagingFromSourceRev(
         baseSourceRev,
@@ -3744,10 +3815,46 @@ export class StudioHost {
           ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
           : undefined;
       const turnPrompt = initialApproved?.plan.prompt ?? req.prompt;
+      const currentBase = this.resolveCurrentSourceRev(ctx);
+      const sealedConstraints = await readDesignConstraintsFromSourceRev(ctx.store, currentBase.sourceRev);
+      const artDirectionHint = formatArtDirectionHint(sealedConstraints?.artDirection);
       let skills = await this.listSkillsForProject(ctx);
-      let invoked = resolveInvokedSkills(turnPrompt, skills, ctx.project);
+      let invoked = resolveInvokedSkills(
+        turnPrompt,
+        skills,
+        ctx.project,
+        artDirectionHint ? { artDirectionHint } : undefined,
+      );
       if (initialApproved && initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) {
         throw new PlanStaleError();
+      }
+      const revisionMatches = sync !== null && (sync.previewRev ?? 0) === req.expectedRevision;
+      const casMatches = sync !== null && sync.casVersion === req.expectedCasVersion;
+      abortController.signal.throwIfAborted();
+      if (
+        revisionMatches &&
+        casMatches &&
+        ctx.project.skeletonId === "blank" &&
+        (ctx.project.engineId === "three-3d" || ctx.project.engineId === "godot-4") &&
+        !ctx.project.lookPreset &&
+        !ctx.project.sceneAuditPolicy &&
+        sync?.previewRev === null &&
+        turnPrompt.trim().length > 0
+      ) {
+        const bound = await this.bindInitialBlankProjectPolicyForTurn(
+          ctx,
+          turnPrompt,
+          artDirectionHint,
+          { expectedCasVersion: req.expectedCasVersion, signal: abortController.signal },
+        );
+        if (bound) {
+          invoked = resolveInvokedSkills(
+            turnPrompt,
+            skills,
+            ctx.project,
+            artDirectionHint ? { artDirectionHint } : undefined,
+          );
+        }
       }
       const session = await this.codingSessionFactory!({
         project: ctx.project,
@@ -3767,13 +3874,20 @@ export class StudioHost {
             ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
             ...(opts?.viewports ? { viewports: opts.viewports } : {}),
             ...(turnToken ? { turnToken } : {}),
+            trustedCreatorRequest: sealedConstraints?.creatorRequest ?? turnPrompt,
             signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
           }),
       });
       if (initialApproved) {
         skills = await this.listSkillsForProject(ctx);
-        invoked = resolveInvokedSkills(turnPrompt, skills, ctx.project);
-        if (initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) throw new PlanStaleError();
+        const rechecked = resolveInvokedSkills(
+          turnPrompt,
+          skills,
+          ctx.project,
+          artDirectionHint ? { artDirectionHint } : undefined,
+        );
+        if (rechecked.fingerprint !== invoked.fingerprint) throw new PlanStaleError();
+        invoked = rechecked;
       }
       abortController.signal.throwIfAborted();
       this.assertNotClosing(ctx);
@@ -5475,6 +5589,86 @@ export class StudioHost {
       return { attemptId: leaseId, committed: true, keptRevision: null, workspaceSyncPending: true };
     } finally {
       this.safeReleaseMaintenanceLease(ctx, leaseId);
+    }
+  }
+
+  /**
+   * Atomically binds lookPreset, worldTheme, and briefFidelity sceneAuditPolicy for a blank 3D
+   * project created without an initial prompt on its first prompt turn so candidate playtest,
+   * `<pressmake-look-spec>`, `project.json`, and `ledger.commitVerifiedRevision` share one trusted policy.
+   */
+  private async bindInitialBlankProjectPolicyForTurn(
+    ctx: OpenProjectSession,
+    prompt: string,
+    artDirectionHint?: string,
+    opts?: { expectedCasVersion?: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    opts?.signal?.throwIfAborted();
+    const binding = resolveBlank3dProjectPolicyBinding({
+      project: ctx.project,
+      prompt,
+      ...(artDirectionHint ? { artDirectionHint } : {}),
+    });
+    if (!binding.lookPreset && !binding.sceneAuditPolicy) return false;
+
+    const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+    const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+    const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+    try {
+      opts?.signal?.throwIfAborted();
+      const current = ctx.ledger.getProject(ctx.project.projectId);
+      const existingPolicy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+      if (
+        !current ||
+        current.skeletonId !== "blank" ||
+        current.pointers.previewRev !== null ||
+        (opts?.expectedCasVersion !== undefined && current.pointers.casVersion !== opts.expectedCasVersion) ||
+        current.lookPreset !== undefined ||
+        current.sceneAuditPolicy !== undefined ||
+        existingPolicy?.profile.lookPreset !== undefined ||
+        existingPolicy?.profile.sceneAuditPolicy !== undefined
+      ) {
+        return false;
+      }
+      const { pointers: _pointers, ...baseMeta } = current;
+      const nextMeta: ProjectMeta = {
+        ...baseMeta,
+        ...(binding.archetypeId ? { archetypeId: binding.archetypeId } : {}),
+        ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
+        ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
+        ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
+      };
+      const expectedSuiteVersion = existingPolicy?.expectedSuiteVersion ?? this.playtest.suiteVersion;
+      const nextPolicy = {
+        profile: ctx.engine.playtestProfile(nextMeta),
+        expectedSuiteVersion,
+      };
+      await writeFile(tmpPath, `${JSON.stringify(nextMeta, null, 2)}\n`, {
+        encoding: "utf8",
+        flag: "wx",
+      });
+      opts?.signal?.throwIfAborted();
+      this.assertNotClosing(ctx);
+      const updated = ctx.ledger.bindInitialBlankProjectPolicy({
+        projectId: ctx.project.projectId,
+        projectPatch: {
+          ...(binding.archetypeId ? { archetypeId: binding.archetypeId } : {}),
+          ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
+          ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
+          ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
+        },
+        policy: nextPolicy,
+        lease,
+      });
+      const { pointers: _updatedPointers, ...updatedMeta } = updated;
+      ctx.project = updatedMeta;
+      renameSync(tmpPath, projectJsonPath);
+      return true;
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    } finally {
+      this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
     }
   }
 

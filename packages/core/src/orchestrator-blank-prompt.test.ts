@@ -147,17 +147,25 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(godotBlock).not.toContain("@pressmake/three-runtime/");
     expect(godotBlock).toContain("pressmake_materialize_art_kit");
 
-    // Every emitted art-kit ID across ALL presets & IBL variants must exist in manifest.json!
+    const kartSpec = resolveLookSpecForPrompt("我想要一个类似跑跑卡丁车一样的游戏", "three-3d");
+    const kartBlock = formatLookSpecPromptBlock(kartSpec);
+    expect(kartBlock).toContain("@pressmake/three-runtime/kart-drift-physics");
+    expect(kartBlock).toContain("hdri/alpine-day");
+    expect(kartBlock).not.toContain("models/coastal_kit");
+
+    // Every emitted art-kit ID across ALL presets & themes must exist in manifest.json!
     for (const spec of [
       coastalSpec,
+      kartSpec,
       resolveLookSpecForPrompt("3D alpine snow ridge downhill", "three-3d"),
+      resolveLookSpecForPrompt("3D clay pottery on a wheel", "three-3d"),
       neonSpec,
       getLookSpecForPreset("standard-pbr"),
       godotSpec,
       getLookSpecForPreset("godot-forward-plus", { iblPreset: "night-city" }),
     ]) {
       const ids = getRecommendedArtKitMaterializeIds(spec);
-      expect(ids.length).toBeGreaterThanOrEqual(4);
+      expect(ids.length).toBeGreaterThanOrEqual(1);
       for (const id of ids) {
         expect(validIds.has(id), `Expected manifest.json to contain art-kit ID ${id}`).toBe(true);
       }

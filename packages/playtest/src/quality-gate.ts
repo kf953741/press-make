@@ -294,6 +294,11 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
             `unlitTris=${rawSceneAudit.unlitOpaqueWorldTriangleRatio}`,
             `primSpam=${rawSceneAudit.repeatedPrimitiveDressingInstances}`,
             `textured=${rawSceneAudit.texturedWorldSurfaceCount}`,
+            ...(rawSceneAudit.detectedCoastalKitInstances ? [`coastalKit=${rawSceneAudit.detectedCoastalKitInstances}`] : []),
+            ...(rawSceneAudit.visibleDriverDetected !== undefined ? [`driver=${rawSceneAudit.visibleDriverDetected ? "visible" : "missing"}`] : []),
+            ...(rawSceneAudit.rivalGlbCount !== undefined || rawSceneAudit.rivalPrimitiveBlobCount !== undefined
+              ? [`rivals=${rawSceneAudit.rivalGlbCount ?? 0}glb/${rawSceneAudit.rivalPrimitiveBlobCount ?? 0}prim`]
+              : []),
             ...(sceneAuditWarnings.length ? [`warnings=${sceneAuditWarnings.map(w => w.code).join(",")}`] : []),
           ].join(", ")
       : input.sceneAuditPolicy ? "No scene audit bound to the gameplay frame" : "No live scene audit",
@@ -482,6 +487,26 @@ function scoreVisualViewport(
       } else {
         lightingMaterials = Math.min(lightingMaterials, 60);
         gameplayReadability = Math.min(gameplayReadability, 60);
+      }
+    }
+    const offBriefKit = audit.defects.filter(d => d.code === "OFF_BRIEF_THEME_KIT");
+    if (offBriefKit.length > 0) {
+      if (offBriefKit.some(d => d.severity === "blocking")) {
+        worldComposition = Math.min(worldComposition, 30);
+        artCohesion = Math.min(artCohesion, 25);
+      } else {
+        worldComposition = Math.max(0, worldComposition - 12);
+        artCohesion = Math.max(0, artCohesion - 12);
+      }
+    }
+    const cohesionDefects = audit.defects.filter(d => d.code === "HERO_OR_FLEET_COHESION");
+    if (cohesionDefects.length > 0) {
+      if (cohesionDefects.some(d => d.severity === "blocking")) {
+        heroSilhouette = Math.min(heroSilhouette, 30);
+        artCohesion = Math.min(artCohesion, 35);
+      }
+      if (cohesionDefects.some(d => d.severity === "warning")) {
+        artCohesion = Math.max(0, artCohesion - 12);
       }
     }
   }

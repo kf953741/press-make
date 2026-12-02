@@ -746,6 +746,16 @@ export function upgradeStylizedAssetMaterial(
     shadowTint = "#282644";
     specStrength = 0.42;
     rimStrength = 0.48;
+  } else if (name.includes("balloon") || name.includes("candy_cap") || name.includes("canopy")) {
+    shadowTint = "#4b4384";
+    specStrength = 0.56;
+    rimStrength = 0.58;
+    highlightLift = 0.3;
+  } else if (name.includes("windmill_sail") || name.includes("bleacher") || name.includes("cartoon_trim") || name.includes("candy_tower")) {
+    shadowTint = "#4d457c";
+    specStrength = 0.2;
+    rimStrength = 0.48;
+    highlightLift = 0.25;
   }
 
   return createStylizedCelMaterial({
@@ -830,7 +840,7 @@ export interface KitbashGltfLoaderLike {
 
 export interface KitbashDressingOptions {
   readonly look?: CinemaLookPreset;
-  readonly style?: "coastal" | "urban-canyon" | "custom";
+  readonly style?: "coastal" | "urban-canyon" | "cartoon-circuit" | "custom";
   readonly lighting?: CelLightingController;
   readonly prefabs?: Readonly<Record<string, THREE.Object3D>>;
   readonly glbUrl?: string;
@@ -1085,6 +1095,607 @@ function buildSculptedTowerPrefab(name: string, warm: boolean): THREE.Object3D {
   return root;
 }
 
+/** Builds a custom outward-CCW lathed BufferGeometry from (radius, y) profile rings with optional organic wobble. */
+function buildLatheProfileGeo(
+  profile: ReadonlyArray<readonly [number, number]>,
+  radialSegs: number,
+  wobble?: (ang: number, ringIdx: number) => readonly [number, number],
+  scaleXZ: readonly [number, number] = [1, 1],
+): THREE.BufferGeometry {
+  const rings = profile.length - 1;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  for (let r = 0; r <= rings; r++) {
+    const [radBase, yBase] = profile[r]!;
+    const isCap = radBase <= 1e-4;
+    for (let s = 0; s < radialSegs; s++) {
+      const ang = (s / radialSegs) * Math.PI * 2;
+      const [rMul, yOff] = !isCap && wobble ? wobble(ang, r) : ([1, 0] as const);
+      const rad = radBase * rMul;
+      positions.push(Math.cos(ang) * rad * scaleXZ[0], yBase + yOff, Math.sin(ang) * rad * scaleXZ[1]);
+      uvs.push(s / radialSegs, rings > 0 ? r / rings : 0);
+    }
+  }
+  for (let r = 0; r < rings; r++) {
+    for (let s = 0; s < radialSegs; s++) {
+      const sn = (s + 1) % radialSegs;
+      const a = r * radialSegs + s;
+      const b = r * radialSegs + sn;
+      const c = (r + 1) * radialSegs + s;
+      const d = (r + 1) * radialSegs + sn;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Extrudes a 2D CCW convex/star-shaped polygon outline along Z with outward CCW winding. */
+function buildExtrudedPolygonGeo(
+  outline: ReadonlyArray<readonly [number, number]>,
+  depth: number,
+): THREE.BufferGeometry {
+  const n = outline.length;
+  const hd = depth * 0.5;
+  let cx = 0;
+  let cy = 0;
+  for (const [x, y] of outline) {
+    cx += x;
+    cy += y;
+  }
+  cx /= Math.max(1, n);
+  cy /= Math.max(1, n);
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  // Front cap (+Z)
+  const frontCenter = 0;
+  positions.push(cx, cy, hd);
+  uvs.push(0.5, 0.5);
+  for (let i = 0; i < n; i++) {
+    const [x, y] = outline[i]!;
+    positions.push(x, y, hd);
+    uvs.push(0.5 + x * 0.25, 0.5 + y * 0.25);
+  }
+  for (let i = 0; i < n; i++) {
+    const next = (i + 1) % n;
+    indices.push(frontCenter, 1 + i, 1 + next);
+  }
+
+  // Back cap (-Z)
+  const backCenter = positions.length / 3;
+  positions.push(cx, cy, -hd);
+  uvs.push(0.5, 0.5);
+  const backStart = backCenter + 1;
+  for (let i = 0; i < n; i++) {
+    const [x, y] = outline[i]!;
+    positions.push(x, y, -hd);
+    uvs.push(0.5 + x * 0.25, 0.5 + y * 0.25);
+  }
+  for (let i = 0; i < n; i++) {
+    const next = (i + 1) % n;
+    indices.push(backCenter, backStart + next, backStart + i);
+  }
+
+  // Perimeter side quads (outward CCW = T x +Z)
+  for (let i = 0; i < n; i++) {
+    const next = (i + 1) % n;
+    const [x0, y0] = outline[i]!;
+    const [x1, y1] = outline[next]!;
+    const base = positions.length / 3;
+    positions.push(x0, y0, -hd, x1, y1, -hd, x1, y1, hd, x0, y0, hd);
+    uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+    indices.push(base, base + 2, base + 3, base, base + 1, base + 2);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** Sculpted arched door/panel geometry (rectangular base + semicircular arch top). */
+function buildArchedPanelGeo(width: number, rectHeight: number, depth: number, archSegs = 10): THREE.BufferGeometry {
+  const hw = width * 0.5;
+  const pts: Array<readonly [number, number]> = [[-hw, 0], [hw, 0]];
+  for (let i = 0; i <= archSegs; i++) {
+    const ang = (i / archSegs) * Math.PI;
+    pts.push([Math.cos(ang) * hw, rectHeight + Math.sin(ang) * hw]);
+  }
+  return buildExtrudedPolygonGeo(pts, depth);
+}
+
+/** Sculpted triangular gable wall matching pitched cottage roof slopes. */
+function buildPitchedGableGeo(width: number, height: number, depth: number): THREE.BufferGeometry {
+  const hw = width * 0.5;
+  return buildExtrudedPolygonGeo([[-hw, 0], [hw, 0], [0, height]], depth);
+}
+
+/** Sculpted teardrop faceted festive balloon geometry (zero SphereGeometry primitives). */
+function buildSculptedBalloonGeo(radius: number, height: number, radialSegs = 10): THREE.BufferGeometry {
+  const profile: ReadonlyArray<readonly [number, number]> = [
+    [0.0, 0.0],
+    [radius * 0.24, height * 0.02],
+    [radius * 0.14, height * 0.09],
+    [radius * 0.44, height * 0.26],
+    [radius * 0.84, height * 0.46],
+    [radius * 1.0, height * 0.64],
+    [radius * 0.92, height * 0.80],
+    [radius * 0.60, height * 0.93],
+    [0.0, height],
+  ];
+  return buildLatheProfileGeo(profile, radialSegs);
+}
+
+/** Sculpted multi-lobe rounded cel foliage puff (non-primitive organic cloud lobe). */
+function buildPuffyFoliageLobeGeo(
+  rx: number,
+  ry: number,
+  rz: number,
+  radialSegs: number,
+  phase: number,
+): THREE.BufferGeometry {
+  const profile: ReadonlyArray<readonly [number, number]> = [
+    [0.0, 0.0],
+    [0.58, ry * 0.08],
+    [0.94, ry * 0.28],
+    [1.04, ry * 0.52],
+    [0.90, ry * 0.76],
+    [0.54, ry * 0.93],
+    [0.0, ry],
+  ];
+  return buildLatheProfileGeo(
+    profile,
+    radialSegs,
+    (ang, ring) => {
+      const lobe = 1.0 + Math.sin(ang * 5.0 + phase) * 0.09 + Math.cos(ang * 3.0 - phase * 1.3) * 0.06;
+      const yWave = ring > 0 && ring < 6 ? Math.sin(ang * 4.0 + phase) * ry * 0.045 : 0;
+      return [lobe, yWave] as const;
+    },
+    [rx, rz],
+  );
+}
+
+/** Sculpted pastel cartoon circuit townhouse cottage prefab (zero primitive spam). */
+function buildCartoonTownHousePrefab(): THREE.Object3D {
+  const root = new THREE.Group();
+  root.name = "Cartoon_Town_House";
+
+  const stuccoParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    // Deep hill foundation + main pastel stucco body + side alcove
+    { geo: new THREE.BoxGeometry(6.8, 1.5, 5.8), matrix: new THREE.Matrix4().makeTranslation(0, -0.7, 0) },
+    { geo: new THREE.BoxGeometry(6.4, 4.3, 5.4), matrix: new THREE.Matrix4().makeTranslation(0, 2.15, 0) },
+    { geo: new THREE.BoxGeometry(2.1, 3.1, 3.0), matrix: new THREE.Matrix4().makeTranslation(3.8, 1.55, -0.3) },
+    // Front & back pitched gable pediments
+    { geo: buildPitchedGableGeo(6.4, 2.35, 5.36), matrix: new THREE.Matrix4().makeTranslation(0, 4.3, 0) },
+    // Tapered chimney stack
+    { geo: new THREE.BoxGeometry(0.95, 3.1, 0.95), matrix: new THREE.Matrix4().makeTranslation(-1.95, 5.95, -1.35) },
+    // Projecting recessed-doorway porch jambs
+    { geo: new THREE.BoxGeometry(0.36, 1.8, 0.56), matrix: new THREE.Matrix4().makeTranslation(-0.88, 0.9, 2.74) },
+    { geo: new THREE.BoxGeometry(0.36, 1.8, 0.56), matrix: new THREE.Matrix4().makeTranslation(0.88, 0.9, 2.74) },
+  ];
+  // Sculpted curved porch arch voussoirs framing the recessed doorway
+  for (let i = 0; i < 7; i++) {
+    const ang = ((i + 0.5) / 7) * Math.PI;
+    const ax = Math.cos(ang) * 0.88;
+    const ay = 1.72 + Math.sin(ang) * 0.88;
+    stuccoParts.push({
+      geo: new THREE.BoxGeometry(0.42, 0.32, 0.6),
+      matrix: new THREE.Matrix4().makeTranslation(ax, ay, 2.74).multiply(new THREE.Matrix4().makeRotationZ(ang - Math.PI * 0.5)),
+    });
+  }
+  const stuccoGeo = mergePartGeometries(stuccoParts);
+  root.add(new THREE.Mesh(stuccoGeo, new THREE.MeshStandardMaterial({ color: "#fff3dc", name: "mat_cartoon_stucco" })));
+
+  // Pitched coral-red tiled roof with generous eaves overhang + scalloped tile ribs + porch canopy + chimney cap
+  const roofSlopeAngle = Math.atan2(2.35, 3.2);
+  const roofParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    {
+      geo: new THREE.BoxGeometry(4.65, 0.28, 6.75),
+      matrix: new THREE.Matrix4().makeTranslation(-1.82, 5.32, 0).multiply(new THREE.Matrix4().makeRotationZ(roofSlopeAngle)),
+    },
+    {
+      geo: new THREE.BoxGeometry(4.65, 0.28, 6.75),
+      matrix: new THREE.Matrix4().makeTranslation(1.82, 5.32, 0).multiply(new THREE.Matrix4().makeRotationZ(-roofSlopeAngle)),
+    },
+    { geo: new THREE.BoxGeometry(0.46, 0.42, 6.9), matrix: new THREE.Matrix4().makeTranslation(0, 6.68, 0) },
+    // Side alcove pitched overhang
+    {
+      geo: new THREE.BoxGeometry(2.6, 0.24, 3.7),
+      matrix: new THREE.Matrix4().makeTranslation(3.9, 3.32, -0.3).multiply(new THREE.Matrix4().makeRotationZ(-0.32)),
+    },
+    // Front porch overhang eave
+    {
+      geo: new THREE.BoxGeometry(2.55, 0.22, 1.15),
+      matrix: new THREE.Matrix4().makeTranslation(0, 2.84, 3.05).multiply(new THREE.Matrix4().makeRotationX(0.26)),
+    },
+    // Chimney crown cap
+    { geo: new THREE.BoxGeometry(1.22, 0.28, 1.22), matrix: new THREE.Matrix4().makeTranslation(-1.95, 7.58, -1.35) },
+  ];
+  for (let r = -3; r <= 3; r++) {
+    const rz = r * 0.94;
+    roofParts.push(
+      {
+        geo: new THREE.BoxGeometry(4.55, 0.14, 0.16),
+        matrix: new THREE.Matrix4().makeTranslation(-1.82, 5.46, rz).multiply(new THREE.Matrix4().makeRotationZ(roofSlopeAngle)),
+      },
+      {
+        geo: new THREE.BoxGeometry(4.55, 0.14, 0.16),
+        matrix: new THREE.Matrix4().makeTranslation(1.82, 5.46, rz).multiply(new THREE.Matrix4().makeRotationZ(-roofSlopeAngle)),
+      },
+    );
+  }
+  const roofGeo = mergePartGeometries(roofParts);
+  root.add(new THREE.Mesh(roofGeo, new THREE.MeshStandardMaterial({ color: "#f25444", name: "mat_cartoon_roof" })));
+
+  // Teal recessed arched wooden door, open shutters, sills, doorstep, and corner trim
+  const trimParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    { geo: buildArchedPanelGeo(1.42, 1.65, 0.18, 10), matrix: new THREE.Matrix4().makeTranslation(0, 0.08, 2.66) },
+    { geo: new THREE.BoxGeometry(2.1, 0.18, 0.85), matrix: new THREE.Matrix4().makeTranslation(0, 0.09, 2.95) },
+  ];
+  for (const wx of [-2.12, 2.12]) {
+    // Window sill + angled open shutters on both sides of front windows
+    trimParts.push(
+      { geo: new THREE.BoxGeometry(1.38, 0.16, 0.28), matrix: new THREE.Matrix4().makeTranslation(wx, 1.72, 2.78) },
+      {
+        geo: new THREE.BoxGeometry(0.42, 1.26, 0.12),
+        matrix: new THREE.Matrix4().makeTranslation(wx - 0.72, 2.4, 2.78).multiply(new THREE.Matrix4().makeRotationY(0.28)),
+      },
+      {
+        geo: new THREE.BoxGeometry(0.42, 1.26, 0.12),
+        matrix: new THREE.Matrix4().makeTranslation(wx + 0.72, 2.4, 2.78).multiply(new THREE.Matrix4().makeRotationY(-0.28)),
+      },
+    );
+  }
+  // Corner timber pilasters
+  for (const cx of [-3.18, 3.18]) {
+    for (const cz of [-2.68, 2.68]) {
+      trimParts.push({ geo: new THREE.BoxGeometry(0.28, 4.3, 0.28), matrix: new THREE.Matrix4().makeTranslation(cx, 2.15, cz) });
+    }
+  }
+  const trimGeo = mergePartGeometries(trimParts);
+  root.add(new THREE.Mesh(trimGeo, new THREE.MeshStandardMaterial({ color: "#24a8a0", name: "mat_cartoon_trim" })));
+
+  // Warm glowing cottage windows (front ground, attic arch, and side windows)
+  const winGeo = mergePartGeometries([
+    { geo: new THREE.BoxGeometry(1.06, 1.24, 0.14), matrix: new THREE.Matrix4().makeTranslation(-2.12, 2.4, 2.72) },
+    { geo: new THREE.BoxGeometry(1.06, 1.24, 0.14), matrix: new THREE.Matrix4().makeTranslation(2.12, 2.4, 2.72) },
+    { geo: buildArchedPanelGeo(1.04, 0.78, 0.16, 8), matrix: new THREE.Matrix4().makeTranslation(0, 4.65, 2.72) },
+    { geo: new THREE.BoxGeometry(0.14, 1.2, 1.1), matrix: new THREE.Matrix4().makeTranslation(-3.22, 2.4, 0.2) },
+    { geo: new THREE.BoxGeometry(0.14, 1.1, 1.05), matrix: new THREE.Matrix4().makeTranslation(4.86, 1.85, -0.3) },
+  ]);
+  root.add(new THREE.Mesh(winGeo, new THREE.MeshStandardMaterial({ color: "#ffe28a", name: "mat_cartoon_window" })));
+  return root;
+}
+
+/** Sculpted iconic candy windmill landmark (tapered tower + domed cap + 4 chamfered colorful sails). */
+function buildCandyWindmillPrefab(): THREE.Object3D {
+  const root = new THREE.Group();
+  root.name = "Candy_Windmill";
+
+  // Tapered bright tower + deep plinth + upper observation gallery ledge & balusters
+  const towerParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    { geo: new THREE.CylinderGeometry(3.25, 3.55, 1.6, 12, 2), matrix: new THREE.Matrix4().makeTranslation(0, -0.7, 0) },
+    { geo: new THREE.CylinderGeometry(1.88, 3.15, 10.6, 12, 6), matrix: new THREE.Matrix4().makeTranslation(0, 5.3, 0) },
+    { geo: new THREE.CylinderGeometry(2.68, 2.42, 0.36, 12, 1), matrix: new THREE.Matrix4().makeTranslation(0, 7.65, 0) },
+    { geo: new THREE.CylinderGeometry(2.62, 2.62, 0.14, 12, 1), matrix: new THREE.Matrix4().makeTranslation(0, 8.45, 0) },
+  ];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    towerParts.push({
+      geo: new THREE.BoxGeometry(0.18, 0.78, 0.18),
+      matrix: new THREE.Matrix4().makeTranslation(Math.cos(a) * 2.5, 8.06, Math.sin(a) * 2.5),
+    });
+  }
+  const towerGeo = mergePartGeometries(towerParts);
+  root.add(new THREE.Mesh(towerGeo, new THREE.MeshStandardMaterial({ color: "#fff7ea", name: "mat_candy_tower" })));
+
+  // Sculpted onion-domed cap + finial + festive candy stripes + rotor nose cone
+  const domeProfile: ReadonlyArray<readonly [number, number]> = [
+    [2.28, 10.35],
+    [2.45, 10.62],
+    [2.24, 11.25],
+    [1.82, 11.95],
+    [1.18, 12.62],
+    [0.44, 13.12],
+    [0.14, 13.55],
+    [0.0, 14.05],
+  ];
+  const capGeo = mergePartGeometries([
+    { geo: buildLatheProfileGeo(domeProfile, 12) },
+    { geo: new THREE.CylinderGeometry(2.84, 2.94, 0.58, 12, 1), matrix: new THREE.Matrix4().makeTranslation(0, 2.4, 0) },
+    { geo: new THREE.CylinderGeometry(2.42, 2.52, 0.54, 12, 1), matrix: new THREE.Matrix4().makeTranslation(0, 5.4, 0) },
+    // Forward rotor hub shaft & nose cone facing +Z (clears gallery balcony cleanly)
+    {
+      geo: new THREE.CylinderGeometry(0.34, 0.68, 1.65, 10, 2),
+      matrix: new THREE.Matrix4().makeTranslation(0, 9.25, 2.48).multiply(new THREE.Matrix4().makeRotationX(Math.PI * 0.5)),
+    },
+  ]);
+  root.add(new THREE.Mesh(capGeo, new THREE.MeshStandardMaterial({ color: "#ff5b6e", name: "mat_candy_cap" })));
+
+  // Build 4 chamfered colorful sails (2 opposing cyan + 2 perpendicular sunshine gold)
+  const buildSailPair = (angles: readonly number[]): THREE.BufferGeometry => {
+    const parts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [];
+    const hubZ = 2.96;
+    const hubY = 9.25;
+    for (const rot of angles) {
+      const bladeRoot = new THREE.Matrix4()
+        .makeTranslation(0, hubY, hubZ)
+        .multiply(new THREE.Matrix4().makeRotationZ(rot));
+      // Tapered radial main spar
+      parts.push({
+        geo: new THREE.BoxGeometry(0.24, 5.3, 0.2),
+        matrix: bladeRoot.clone().multiply(new THREE.Matrix4().makeTranslation(0, 2.75, 0)),
+      });
+      // Chamfered tapered colorful sail slats (aerodynamically pitched around spar)
+      const slatSpecs: ReadonlyArray<readonly [number, number, number]> = [
+        [1.55, 1.15, 0.85],
+        [2.55, 1.38, 0.92],
+        [3.6, 1.56, 0.96],
+        [4.65, 1.32, 0.88],
+      ];
+      for (const [sy, sw, sh] of slatSpecs) {
+        parts.push({
+          geo: new THREE.BoxGeometry(sw, sh, 0.1),
+          matrix: bladeRoot
+            .clone()
+            .multiply(new THREE.Matrix4().makeTranslation(sw * 0.48 + 0.08, sy, 0.08))
+            .multiply(new THREE.Matrix4().makeRotationY(0.2)),
+        });
+      }
+      // Outer beveled sail tip rail
+      parts.push({
+        geo: new THREE.BoxGeometry(0.14, 4.1, 0.14),
+        matrix: bladeRoot
+          .clone()
+          .multiply(new THREE.Matrix4().makeTranslation(1.32, 3.15, 0.16))
+          .multiply(new THREE.Matrix4().makeRotationZ(-0.04)),
+      });
+    }
+    return mergePartGeometries(parts);
+  };
+  root.add(
+    new THREE.Mesh(
+      buildSailPair([Math.PI * 0.25, Math.PI * 1.25]),
+      new THREE.MeshStandardMaterial({ color: "#29c5f6", name: "mat_windmill_sail_cyan" }),
+    ),
+    new THREE.Mesh(
+      buildSailPair([Math.PI * 0.75, Math.PI * 1.75]),
+      new THREE.MeshStandardMaterial({ color: "#ffcf33", name: "mat_windmill_sail_gold" }),
+    ),
+  );
+
+  // Glowing arched doorway & spiral tower windows
+  const winGeo = mergePartGeometries([
+    { geo: buildArchedPanelGeo(1.26, 1.55, 0.26, 8), matrix: new THREE.Matrix4().makeTranslation(0, 0.08, 3.06) },
+    { geo: buildArchedPanelGeo(0.86, 0.75, 0.24, 8), matrix: new THREE.Matrix4().makeTranslation(0, 4.0, 2.66) },
+    {
+      geo: buildArchedPanelGeo(0.82, 0.7, 0.24, 8),
+      matrix: new THREE.Matrix4().makeTranslation(2.42, 6.2, 0).multiply(new THREE.Matrix4().makeRotationY(Math.PI * 0.5)),
+    },
+    {
+      geo: buildArchedPanelGeo(0.82, 0.7, 0.24, 8),
+      matrix: new THREE.Matrix4().makeTranslation(-2.42, 6.2, 0).multiply(new THREE.Matrix4().makeRotationY(-Math.PI * 0.5)),
+    },
+  ]);
+  root.add(new THREE.Mesh(winGeo, new THREE.MeshStandardMaterial({ color: "#ffd972", name: "mat_cartoon_window" })));
+  return root;
+}
+
+/** Sculpted festive trackside balloon cluster (tether pole + 3 faceted yellow/coral/cyan floating balloons). */
+function buildTrackBalloonClusterPrefab(): THREE.Object3D {
+  const root = new THREE.Group();
+  root.name = "Track_Balloon_Cluster";
+
+  const poleTop = new THREE.Vector3(0, 3.65, 0);
+  const balloonSpecs: ReadonlyArray<{ readonly pos: [number, number, number]; readonly tilt: [number, number]; readonly r: number; readonly h: number; readonly color: string; readonly matName: string }> = [
+    { pos: [-1.05, 6.45, 0.35], tilt: [0.08, 0.16], r: 1.02, h: 2.38, color: "#ffd82b", matName: "mat_balloon_yellow" },
+    { pos: [0.22, 7.65, -0.22], tilt: [-0.05, -0.06], r: 1.18, h: 2.72, color: "#ff5768", matName: "mat_balloon_coral" },
+    { pos: [1.08, 6.1, 0.45], tilt: [0.1, -0.18], r: 0.96, h: 2.24, color: "#22d3ee", matName: "mat_balloon_cyan" },
+  ];
+
+  // Weighted base plinth + tapered tether pole + collar + 3 slender angled tether cords
+  const poleParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    { geo: new THREE.CylinderGeometry(0.52, 0.76, 0.9, 10, 1), matrix: new THREE.Matrix4().makeTranslation(0, -0.35, 0) },
+    { geo: new THREE.CylinderGeometry(0.36, 0.54, 0.32, 10, 1), matrix: new THREE.Matrix4().makeTranslation(0, 0.24, 0) },
+    { geo: new THREE.CylinderGeometry(0.085, 0.14, 3.6, 8, 2), matrix: new THREE.Matrix4().makeTranslation(0, 1.9, 0) },
+    { geo: new THREE.CylinderGeometry(0.24, 0.24, 0.16, 10, 1), matrix: new THREE.Matrix4().makeTranslation(0, 3.62, 0) },
+  ];
+  const upAxis = new THREE.Vector3(0, 1, 0);
+  for (const b of balloonSpecs) {
+    const target = new THREE.Vector3(b.pos[0], b.pos[1] + 0.08, b.pos[2]);
+    const delta = target.clone().sub(poleTop);
+    const len = delta.length();
+    const mid = poleTop.clone().addScaledVector(delta, 0.5);
+    const quat = new THREE.Quaternion().setFromUnitVectors(upAxis, delta.clone().normalize());
+    const m = new THREE.Matrix4().compose(mid, quat, new THREE.Vector3(1, 1, 1));
+    poleParts.push({ geo: new THREE.CylinderGeometry(0.028, 0.032, len, 6, 1), matrix: m });
+  }
+  root.add(
+    new THREE.Mesh(
+      mergePartGeometries(poleParts),
+      new THREE.MeshStandardMaterial({ color: "#f4f7fc", name: "mat_cartoon_trim" }),
+    ),
+  );
+
+  // 3 sculpted faceted floating balloons
+  for (const b of balloonSpecs) {
+    const m = new THREE.Matrix4()
+      .makeTranslation(b.pos[0], b.pos[1], b.pos[2])
+      .multiply(new THREE.Matrix4().makeRotationX(b.tilt[0]))
+      .multiply(new THREE.Matrix4().makeRotationZ(b.tilt[1]));
+    const balloonGeo = mergePartGeometries([
+      { geo: buildSculptedBalloonGeo(b.r, b.h, 10), matrix: m },
+    ]);
+    root.add(new THREE.Mesh(balloonGeo, new THREE.MeshStandardMaterial({ color: b.color, name: b.matName })));
+  }
+  return root;
+}
+
+/** Sculpted tiered colorful racing grandstand with striped overhead canopy & support pillars. */
+function buildCircuitGrandstandPrefab(): THREE.Object3D {
+  const root = new THREE.Group();
+  root.name = "Circuit_Grandstand";
+
+  // Stepped concrete foundation, 5 riser decks, back wall, side walls, and front curb (faces +Z)
+  const baseParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    { geo: new THREE.BoxGeometry(12.8, 1.5, 6.4), matrix: new THREE.Matrix4().makeTranslation(0, -0.7, 0) },
+    { geo: new THREE.BoxGeometry(12.6, 4.1, 0.42), matrix: new THREE.Matrix4().makeTranslation(0, 2.05, -2.85) },
+    { geo: new THREE.BoxGeometry(0.42, 3.6, 5.9), matrix: new THREE.Matrix4().makeTranslation(-6.15, 1.8, 0) },
+    { geo: new THREE.BoxGeometry(0.42, 3.6, 5.9), matrix: new THREE.Matrix4().makeTranslation(6.15, 1.8, 0) },
+    { geo: new THREE.BoxGeometry(12.6, 0.85, 0.28), matrix: new THREE.Matrix4().makeTranslation(0, 0.42, 2.86) },
+  ];
+  for (let tier = 0; tier < 5; tier++) {
+    const tz = 2.15 - tier * 1.05;
+    const th = 0.62 + tier * 0.56;
+    baseParts.push({
+      geo: new THREE.BoxGeometry(11.9, th, 1.08),
+      matrix: new THREE.Matrix4().makeTranslation(0, th * 0.5, tz),
+    });
+  }
+  root.add(
+    new THREE.Mesh(
+      mergePartGeometries(baseParts),
+      new THREE.MeshStandardMaterial({ color: "#f2f5fb", name: "mat_cartoon_stucco" }),
+    ),
+  );
+
+  // Alternating bright blue and sunshine gold bleacher seats & backrests
+  const blueSeats: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [];
+  const goldSeats: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [];
+  for (let tier = 0; tier < 5; tier++) {
+    const tz = 2.15 - tier * 1.05;
+    const topY = 0.62 + tier * 0.56;
+    const target = tier % 2 === 0 ? blueSeats : goldSeats;
+    target.push(
+      { geo: new THREE.BoxGeometry(11.5, 0.16, 0.56), matrix: new THREE.Matrix4().makeTranslation(0, topY + 0.12, tz + 0.1) },
+      { geo: new THREE.BoxGeometry(11.5, 0.34, 0.12), matrix: new THREE.Matrix4().makeTranslation(0, topY + 0.34, tz - 0.18) },
+    );
+  }
+  // Add decorative end divider rails so both seat meshes are rich & detailed
+  for (const dx of [-3.6, 0, 3.6]) {
+    goldSeats.push({ geo: new THREE.BoxGeometry(0.18, 0.48, 4.9), matrix: new THREE.Matrix4().makeTranslation(dx, 2.25, 0.1) });
+  }
+  root.add(
+    new THREE.Mesh(mergePartGeometries(blueSeats), new THREE.MeshStandardMaterial({ color: "#2e8bff", name: "mat_bleacher_blue" })),
+    new THREE.Mesh(mergePartGeometries(goldSeats), new THREE.MeshStandardMaterial({ color: "#ffbe2e", name: "mat_bleacher_gold" })),
+  );
+
+  // Support pillars, cantilevered roof struts, cross-beams & front safety rail
+  const steelParts: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [
+    { geo: new THREE.BoxGeometry(12.8, 0.24, 0.24), matrix: new THREE.Matrix4().makeTranslation(0, 5.75, -2.75) },
+    { geo: new THREE.BoxGeometry(12.8, 0.22, 0.22), matrix: new THREE.Matrix4().makeTranslation(0, 6.45, 2.55) },
+    { geo: new THREE.BoxGeometry(12.4, 0.12, 0.12), matrix: new THREE.Matrix4().makeTranslation(0, 1.38, 2.86) },
+  ];
+  for (const px of [-5.8, -1.95, 1.95, 5.8]) {
+    steelParts.push(
+      { geo: new THREE.CylinderGeometry(0.18, 0.22, 6.0, 8, 2), matrix: new THREE.Matrix4().makeTranslation(px, 3.0, -2.75) },
+      {
+        geo: new THREE.BoxGeometry(0.18, 0.22, 6.1),
+        matrix: new THREE.Matrix4().makeTranslation(px, 6.12, -0.05).multiply(new THREE.Matrix4().makeRotationX(-0.13)),
+      },
+      {
+        geo: new THREE.BoxGeometry(0.14, 2.6, 0.14),
+        matrix: new THREE.Matrix4().makeTranslation(px, 5.0, -1.75).multiply(new THREE.Matrix4().makeRotationX(0.62)),
+      },
+    );
+  }
+  for (const hx of [-5.6, -2.8, 0, 2.8, 5.6]) {
+    steelParts.push({ geo: new THREE.BoxGeometry(0.1, 0.62, 0.1), matrix: new THREE.Matrix4().makeTranslation(hx, 1.08, 2.86) });
+  }
+  root.add(
+    new THREE.Mesh(
+      mergePartGeometries(steelParts),
+      new THREE.MeshStandardMaterial({ color: "#475575", name: "mat_rally_steel" }),
+    ),
+  );
+
+  // Striped cantilevered overhead race canopy (7 alternating vivid red & crisp white strips + valance)
+  const redStrips: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [];
+  const whiteStrips: Array<{ readonly geo: THREE.BufferGeometry; readonly matrix?: THREE.Matrix4 }> = [];
+  const stripCount = 7;
+  const totalCanopyW = 13.4;
+  const stripW = totalCanopyW / stripCount;
+  for (let i = 0; i < stripCount; i++) {
+    const sx = -totalCanopyW * 0.5 + (i + 0.5) * stripW;
+    const list = i % 2 === 0 ? redStrips : whiteStrips;
+    list.push(
+      {
+        geo: new THREE.BoxGeometry(stripW - 0.04, 0.2, 6.55),
+        matrix: new THREE.Matrix4().makeTranslation(sx, 6.32, 0.02).multiply(new THREE.Matrix4().makeRotationX(-0.13)),
+      },
+      {
+        geo: new THREE.BoxGeometry(stripW - 0.04, 0.56, 0.16),
+        matrix: new THREE.Matrix4().makeTranslation(sx, 6.42, 3.24),
+      },
+    );
+  }
+  root.add(
+    new THREE.Mesh(mergePartGeometries(redStrips), new THREE.MeshStandardMaterial({ color: "#ff4757", name: "mat_canopy_red" })),
+    new THREE.Mesh(mergePartGeometries(whiteStrips), new THREE.MeshStandardMaterial({ color: "#ffffff", name: "mat_canopy_white" })),
+  );
+  return root;
+}
+
+/** Sculpted multi-lobe stylized rounded cel foliage tree cluster + tapered trunks (zero primitive spam). */
+function buildPuffyTreeClusterPrefab(): THREE.Object3D {
+  const root = new THREE.Group();
+  root.name = "Puffy_Tree_Cluster";
+
+  // Tapered hero trunk + root flare + Y-branches + companion trunk
+  const trunkGeo = mergePartGeometries([
+    { geo: new THREE.CylinderGeometry(0.46, 0.72, 1.4, 9, 2), matrix: new THREE.Matrix4().makeTranslation(-0.35, -0.45, 0.1) },
+    {
+      geo: new THREE.CylinderGeometry(0.28, 0.52, 4.1, 9, 3),
+      matrix: new THREE.Matrix4().makeTranslation(-0.35, 2.0, 0.1).multiply(new THREE.Matrix4().makeRotationZ(-0.05)),
+    },
+    {
+      geo: new THREE.CylinderGeometry(0.16, 0.28, 2.1, 7, 2),
+      matrix: new THREE.Matrix4().makeTranslation(-0.98, 3.7, 0.35).multiply(new THREE.Matrix4().makeRotationZ(0.46)),
+    },
+    {
+      geo: new THREE.CylinderGeometry(0.16, 0.26, 1.9, 7, 2),
+      matrix: new THREE.Matrix4().makeTranslation(0.25, 3.55, -0.25).multiply(new THREE.Matrix4().makeRotationZ(-0.42)),
+    },
+    // Companion smaller tree trunk
+    { geo: new THREE.CylinderGeometry(0.32, 0.52, 1.2, 8, 1), matrix: new THREE.Matrix4().makeTranslation(1.55, -0.4, -0.55) },
+    {
+      geo: new THREE.CylinderGeometry(0.2, 0.36, 3.05, 8, 2),
+      matrix: new THREE.Matrix4().makeTranslation(1.55, 1.5, -0.55).multiply(new THREE.Matrix4().makeRotationZ(0.08)),
+    },
+  ]);
+  root.add(new THREE.Mesh(trunkGeo, new THREE.MeshStandardMaterial({ color: "#8a5a3c", name: "mat_puffy_bark" })));
+
+  // Lush multi-lobe stylized rounded cel foliage crown
+  const mainCrownGeo = mergePartGeometries([
+    { geo: buildPuffyFoliageLobeGeo(2.35, 2.55, 2.25, 10, 0.3), matrix: new THREE.Matrix4().makeTranslation(-0.4, 3.45, 0.1) },
+    { geo: buildPuffyFoliageLobeGeo(1.75, 1.95, 1.7, 10, 1.4), matrix: new THREE.Matrix4().makeTranslation(-1.75, 3.65, 0.65) },
+    { geo: buildPuffyFoliageLobeGeo(1.68, 1.88, 1.65, 10, 2.7), matrix: new THREE.Matrix4().makeTranslation(0.65, 3.5, -0.65) },
+    { geo: buildPuffyFoliageLobeGeo(1.52, 1.75, 1.5, 9, 4.1), matrix: new THREE.Matrix4().makeTranslation(-0.95, 3.3, -1.1) },
+    // Companion tree lower puffy lobes
+    { geo: buildPuffyFoliageLobeGeo(1.62, 1.82, 1.58, 10, 0.9), matrix: new THREE.Matrix4().makeTranslation(1.68, 2.55, -0.55) },
+    { geo: buildPuffyFoliageLobeGeo(1.22, 1.42, 1.18, 9, 3.2), matrix: new THREE.Matrix4().makeTranslation(2.45, 2.4, 0.1) },
+  ]);
+  root.add(new THREE.Mesh(mainCrownGeo, new THREE.MeshStandardMaterial({ color: "#34bd52", name: "mat_puffy_foliage" })));
+
+  // Sunlit bright upper crown tufts
+  const brightTuftGeo = mergePartGeometries([
+    { geo: buildPuffyFoliageLobeGeo(1.68, 1.75, 1.62, 10, 1.9), matrix: new THREE.Matrix4().makeTranslation(-0.32, 4.95, 0.18) },
+    { geo: buildPuffyFoliageLobeGeo(1.18, 1.28, 1.15, 9, 3.8), matrix: new THREE.Matrix4().makeTranslation(1.65, 3.55, -0.45) },
+  ]);
+  root.add(new THREE.Mesh(brightTuftGeo, new THREE.MeshStandardMaterial({ color: "#64db58", name: "mat_puffy_foliage_bright" })));
+  return root;
+}
+
 function createDistantSkylineRingMesh(): { mesh: THREE.Mesh; texture: THREE.CanvasTexture | null } {
   let tex: THREE.CanvasTexture | null = null;
   if (typeof document !== "undefined") {
@@ -1252,6 +1863,19 @@ export function createKitbashDressing(
       const tB = buildSculptedTowerPrefab("Tower_Cyber_B", true);
       return { Tower_Glass_A: tA, Tower_Cyber_B: tB };
     }
+    if (style === "cartoon-circuit") {
+      return {
+        Cartoon_Town_House: buildCartoonTownHousePrefab(),
+        Candy_Windmill: buildCandyWindmillPrefab(),
+        Track_Balloon_Cluster: buildTrackBalloonClusterPrefab(),
+        Circuit_Grandstand: buildCircuitGrandstandPrefab(),
+        Puffy_Tree_Cluster: buildPuffyTreeClusterPrefab(),
+      };
+    }
+    if (style === "custom") {
+      // Never silently inject Mediterranean villas/pines when caller requested custom dressing.
+      return {};
+    }
     const villa = buildSculptedVillaPrefab();
     const pine = buildSculptedPinePrefab();
     const cypress = buildSculptedCypressPrefab();
@@ -1320,6 +1944,168 @@ export function createKitbashDressing(
           sink: 0.2,
           yawMode: "cardinal",
           windowQuality: "near",
+        },
+      ];
+    }
+
+    if (style === "cartoon-circuit") {
+      const pickBy = (needle: string): readonly string[] => {
+        const matched = availableNames.filter((n) => n.toLowerCase().includes(needle));
+        return matched.length > 0 ? matched : availableNames;
+      };
+      const grandstands = pickBy("grandstand");
+      const windmills = pickBy("windmill");
+      const houses = pickBy("house");
+      const balloons = pickBy("balloon");
+      const trees = pickBy("tree");
+
+      if (track) {
+        const hw = track.roadHalfWidth;
+        return [
+          {
+            name: "CartoonCircuitGrandstands",
+            kind: "corridor",
+            prefabs: grandstands,
+            side: -1,
+            stepS: 68,
+            lateralMin: hw + 11.5,
+            lateralMax: hw + 15.0,
+            minSpacing: 16,
+            footprintRadius: 5.5,
+            scaleRange: [0.96, 1.08],
+            sink: 0.65,
+            yawMode: "face-road",
+            castShadow: defaultCastShadow,
+            receiveShadow: defaultReceiveShadow,
+            outline: defaultOutline,
+          },
+          {
+            name: "CartoonCircuitWindmills",
+            kind: "corridor",
+            prefabs: windmills,
+            side: 1,
+            stepS: 82,
+            lateralMin: hw + 16.0,
+            lateralMax: hw + 21.5,
+            minSpacing: 14,
+            footprintRadius: 5.2,
+            scaleRange: [0.95, 1.12],
+            sink: 0.7,
+            yawMode: "face-road",
+            castShadow: defaultCastShadow,
+            receiveShadow: defaultReceiveShadow,
+            outline: defaultOutline,
+          },
+          {
+            name: "CartoonCircuitTownHouses",
+            kind: "corridor",
+            prefabs: houses,
+            side: "both",
+            stepS: 44,
+            lateralMin: hw + 12.5,
+            lateralMax: hw + 20.5,
+            density: 0.85,
+            minSpacing: 11.5,
+            footprintRadius: 4.8,
+            scaleRange: [0.94, 1.12],
+            sink: 0.65,
+            yawMode: "face-road",
+            castShadow: defaultCastShadow,
+            receiveShadow: defaultReceiveShadow,
+            outline: defaultOutline,
+          },
+          {
+            name: "CartoonCircuitBalloons",
+            kind: "corridor",
+            prefabs: balloons,
+            side: "both",
+            stepS: 30,
+            lateralMin: hw + 6.5,
+            lateralMax: hw + 10.5,
+            density: 0.85,
+            minSpacing: 7.5,
+            footprintRadius: 3.0,
+            scaleRange: [0.92, 1.16],
+            sink: 0.3,
+            yawMode: "random",
+            castShadow: defaultCastShadow,
+            receiveShadow: defaultReceiveShadow,
+            outline: defaultOutline,
+          },
+          {
+            name: "CartoonCircuitPuffyGroves",
+            kind: "corridor",
+            prefabs: trees,
+            side: "both",
+            stepS: 17,
+            lateralMin: hw + 7.2,
+            lateralMax: hw + 21.0,
+            density: 0.85,
+            minSpacing: 7.2,
+            footprintRadius: 3.8,
+            scaleRange: [0.88, 1.22],
+            sink: 0.6,
+            yawMode: "random",
+            castShadow: defaultCastShadow,
+            receiveShadow: defaultReceiveShadow,
+            outline: defaultOutline,
+          },
+        ];
+      }
+      return [
+        {
+          name: "CartoonCircuitRing",
+          kind: "ring",
+          prefabs: availableNames,
+          innerRadius: 20,
+          outerRadius: 85,
+          count: 28,
+          minSpacing: 9.5,
+          scaleRange: [0.9, 1.16],
+          sink: 0.6,
+          yawMode: "random",
+          castShadow: defaultCastShadow,
+          receiveShadow: defaultReceiveShadow,
+          outline: defaultOutline,
+        },
+      ];
+    }
+
+    if (style === "custom") {
+      if (track) {
+        const hw = track.roadHalfWidth;
+        return [
+          {
+            name: "CustomCorridorDressing",
+            kind: "corridor",
+            prefabs: availableNames,
+            side: "both",
+            stepS: 24,
+            lateralMin: hw + 8,
+            lateralMax: hw + 22,
+            scaleRange: [0.92, 1.16],
+            sink: 0.6,
+            yawMode: "face-road",
+            castShadow: defaultCastShadow,
+            receiveShadow: defaultReceiveShadow,
+            outline: defaultOutline,
+          },
+        ];
+      }
+      return [
+        {
+          name: "CustomScenicRing",
+          kind: "ring",
+          prefabs: availableNames,
+          innerRadius: 20,
+          outerRadius: 90,
+          count: 24,
+          scaleRange: [0.9, 1.2],
+          sink: 0.6,
+          yawMode: "random",
+          castShadow: defaultCastShadow,
+          receiveShadow: defaultReceiveShadow,
+          outline: defaultOutline,
         },
       ];
     }
@@ -1418,7 +2204,7 @@ export function createKitbashDressing(
       }
       if (track) {
         const proj = track.projectPoint(x, z);
-        if (Math.abs(proj.lateral) < track.roadHalfWidth + 1.8) return true;
+        if (Math.abs(proj.lateral) < track.roadHalfWidth + Math.max(1.8, pad)) return true;
       }
       return false;
     };
@@ -1547,7 +2333,11 @@ export function createKitbashDressing(
             const lat = latMin + rng() * (latMax - latMin);
             const wx = sample.centerX + sample.rightX * (side * lat);
             const wz = sample.centerZ + sample.rightZ * (side * lat);
-            if (isExcluded(wx, wz, 1.5)) continue;
+            const trackClearance = zone.footprintRadius !== undefined ? Math.max(1.5, zone.footprintRadius) : 1.5;
+            if (isExcluded(wx, wz, trackClearance)) continue;
+            if (zone.minSpacing && zone.minSpacing > 0 && pending.some((p) => Math.hypot(p.x - wx, p.z - wz) < zone.minSpacing!)) {
+              continue;
+            }
 
             const [sx, sy, sz] = pickScale(zone);
             let yaw = rng() * Math.PI * 2;
@@ -1770,15 +2560,19 @@ export function createKitbashDressing(
       } catch {
         if (!disposed) {
           const fallback = buildDefaultPrefabMap();
-          populateFromPrefabs(fallback);
-          disposePrefabMap(fallback);
+          if (Object.keys(fallback).length > 0) {
+            populateFromPrefabs(fallback);
+            disposePrefabMap(fallback);
+          }
         }
       }
     })();
   } else {
     const fallback = buildDefaultPrefabMap();
-    populateFromPrefabs(fallback);
-    disposePrefabMap(fallback);
+    if (Object.keys(fallback).length > 0) {
+      populateFromPrefabs(fallback);
+      disposePrefabMap(fallback);
+    }
     ready = Promise.resolve();
   }
 

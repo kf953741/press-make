@@ -12,8 +12,11 @@ import * as codexImages from "./codex/images.js";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   BYOK_PRESETS,
+  CODEX_ISOLATION_CONFIG,
+  CODEX_MEMORY_ISOLATION_VERSION,
   CodexCodingSession,
   CodexServerPool,
+  buildCodexPoolFingerprint,
   codexProjectPoolKey,
   PiCodingSession,
   StreamingSecretRedactor,
@@ -153,6 +156,9 @@ rl.on("line", (line) => {
       // Assert dangerous tools were disabled & external MCP disabled & reference image received
       const cfg = lastStartParams?.config || {};
       const ok =
+        cfg["features.memories"] === false &&
+        cfg["memories.use_memories"] === false &&
+        cfg["memories.generate_memories"] === false &&
         cfg["features.image_generation"] === true &&
         cfg["features.shell_tool"] === false &&
         cfg["features.unified_exec"] === false &&
@@ -1184,6 +1190,11 @@ const inspected = () => ({
   studioEnabled: lastConfig?.["mcp_servers.pressmake_studio.enabled"],
   pressmakeEnabled: lastConfig?.["mcp_servers.pressmake.enabled"],
   webSearch: lastConfig?.web_search,
+  memoryIsolation: {
+    featuresMemories: lastConfig?.["features.memories"],
+    useMemories: lastConfig?.["memories.use_memories"],
+    generateMemories: lastConfig?.["memories.generate_memories"],
+  },
   toolNames: lastToolNames,
   threadServiceTier: lastThreadServiceTier,
   turnServiceTier: lastTurnServiceTier,
@@ -1538,6 +1549,11 @@ rl.on("line", (line) => {
       const meta = (res: CodingRunResult) => JSON.parse(res.finalText.slice(res.finalText.indexOf(":") + 1));
       const m1 = meta(r1);
       expect(m1.method).toBe("thread/start");
+      expect(m1.memoryIsolation).toEqual({
+        featuresMemories: false,
+        useMemories: false,
+        generateMemories: false,
+      });
       expect(m1.extraRoots).toHaveLength(1);
       expect(m1.skillsList).toEqual({ cwds: [cand1.workspaceDir], forceReload: true });
       expect(m1.stagedSkillFiles).toEqual([
@@ -1594,6 +1610,11 @@ rl.on("line", (line) => {
       expect(m2.candidate).toBe(cand2.workspaceDir);
       expect(await readFile(path.join(cand2.workspaceDir, "src", "edited.txt"), "utf8")).toBe("edited by warm Codex");
       expect(m2.method).toBe("thread/fork");
+      expect(m2.memoryIsolation).toEqual({
+        featuresMemories: false,
+        useMemories: false,
+        generateMemories: false,
+      });
       expect(m2.forkParams).toEqual({ threadId: m1.threadId, lastTurnId: m1.turnId });
       expect(pool.getStats().hits).toBeGreaterThanOrEqual(1);
 
@@ -1678,9 +1699,276 @@ rl.on("line", (line) => {
       expect(rFast.settled, rFast.errorMessage).toBe(true);
       expect(meta(rFast).threadServiceTier).toBe("ultrafast");
       expect(meta(rFast).turnServiceTier).toBe("ultrafast");
+      expect(meta(rFast).memoryIsolation).toEqual({
+        featuresMemories: false,
+        useMemories: false,
+        generateMemories: false,
+      });
     } finally {
       await pool.disposeAll();
       await rm(nonTmpBase, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it("enforces cross-project memory isolation on thread/start, thread/fork, probe, image-provider, poolFingerprint, and stale snapshots", async () => {
+    expect(CODEX_MEMORY_ISOLATION_VERSION).toBe(1);
+    expect(CODEX_ISOLATION_CONFIG).toEqual({
+      "features.memories": false,
+      "memories.use_memories": false,
+      "memories.generate_memories": false,
+    });
+
+    // 1. poolFingerprint changes when memoryIsolationVersion changes (never reuses pre-isolation warm server)
+    const fpV0 = buildCodexPoolFingerprint({
+      executable: "/usr/local/bin/codex",
+      mode: "execute",
+      memoryIsolationVersion: 0,
+    });
+    const fpV1 = buildCodexPoolFingerprint({
+      executable: "/usr/local/bin/codex",
+      mode: "execute",
+      memoryIsolationVersion: CODEX_MEMORY_ISOLATION_VERSION,
+    });
+    expect(fpV1).not.toBe(fpV0);
+    expect(buildCodexPoolFingerprint({ executable: "/usr/local/bin/codex", mode: "execute" })).toBe(fpV1);
+
+    const png = makeRealPng();
+    const pngB64 = png.toString("base64");
+    const captureLog = path.join(tempDir, "isolation-rpc.jsonl");
+    const serverScript = path.join(tempDir, "fake-codex-isolation.mjs");
+    await writeFile(
+      serverScript,
+      `
+import readline from "node:readline";
+import { appendFileSync } from "node:fs";
+
+const logPath = process.env.CAPTURE_LOG;
+const pngB64 = process.env.FAKE_CODEX_PNG_B64 || "";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let threadSeq = 0;
+let turnSeq = 0;
+let lastThreadId = "";
+let lastMethod = "";
+let lastPermissions = "";
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "fake-codex/0.172.0" } });
+    return;
+  }
+  if (msg.method === "config/read") {
+    send({ id: msg.id, result: { config: { mcp_servers: {} } } });
+    return;
+  }
+  if (msg.method === "model/list") {
+    send({ id: msg.id, result: { data: [{ id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }] } });
+    return;
+  }
+  if (msg.method === "account/read") {
+    send({ id: msg.id, result: { account: { email: "iso@example.com" } } });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/fork") {
+    lastMethod = msg.method;
+    lastPermissions = msg.params?.permissions || "";
+    lastThreadId = "thr_iso_" + (++threadSeq);
+    appendFileSync(logPath, JSON.stringify({
+      method: msg.method,
+      permissions: lastPermissions,
+      threadId: msg.params?.threadId ?? null,
+      config: msg.params?.config ?? {},
+    }) + "\\n");
+    const profile = msg.params?.config?.permissions?.[lastPermissions];
+    const sandbox = lastPermissions === "pressmake-workspace"
+      ? {
+          type: "workspaceWrite",
+          writableRoots: Object.keys(profile?.filesystem ?? {}).filter((d) => profile.filesystem[d] === "write"),
+          networkAccess: Boolean(profile?.network?.enabled),
+          excludeTmpdirEnvVar: true,
+          excludeSlashTmp: true,
+        }
+      : { type: "readOnly", networkAccess: false };
+    send({ id: msg.id, result: { thread: { id: lastThreadId }, activePermissionProfile: { id: lastPermissions }, sandbox } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const tid = msg.params.threadId;
+    const turnId = "turn_iso_" + (++turnSeq);
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    if (lastPermissions === "pressmake-image") {
+      send({ method: "item/completed", params: { threadId: tid, turnId, item: { id: "img_1", type: "imageGeneration", status: "completed", result: pngB64 } } });
+      send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+      return;
+    }
+    const promptText = (msg.params.input || []).filter((i) => i.type === "text").map((i) => i.text).join("\\n");
+    send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, delta: JSON.stringify({ method: lastMethod, promptText }) } });
+    send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const env = { ...buildCodexChildEnv(), CAPTURE_LOG: captureLog, FAKE_CODEX_PNG_B64: pngB64 };
+    const spawnSpec = { command: process.execPath, args: [serverScript] };
+
+    // 2. Compatibility probe thread disables memories
+    const probe = await probeCodexStatus({ env, spawnSpec });
+    expect(probe.compatible).toBe(true);
+
+    // 3. Ephemeral image-provider thread disables memories
+    const img = await generateImageWithCodex({ prompt: "Cartoon kart icon", env, spawnSpec });
+    expect(img.mediaType).toBe("image/png");
+
+    // 4. Fresh execute turn + isolated follow-up thread/fork + stale/pre-isolation snapshot fork guard
+    const ws = path.join(tempDir, "iso-ws");
+    await mkdir(path.join(ws, "src"), { recursive: true });
+    await writeFile(path.join(ws, "src", "config.json"), JSON.stringify({ schemaVersion: 1, specs: [], values: {} }));
+    const sandboxBaseDir = path.join(tempDir, "iso-sandbox");
+    const cmd: TurnCommand = {
+      commandId: "cmd-iso-1",
+      projectId: "proj-iso",
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      workerEpoch: 1,
+      kind: "edit",
+      prompt: "Build cartoon kart circuit",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      createdAt: "2026-12-02T10:00:00.000Z",
+    };
+
+    const s1 = new CodexCodingSession({ modelId: "gpt-6.2-sol", sandboxBaseDir, projectDir: tempDir, env, spawnSpec });
+    const r1 = await s1.run({
+      attemptId: "att-iso-1",
+      mode: "execute",
+      baseRevision: 1,
+      nextRevision: 2,
+      command: cmd,
+      workspaceDir: ws,
+      systemPrompt: "Studio",
+      userPrompt: "Build cartoon kart circuit",
+    });
+    expect(r1.settled, r1.errorMessage).toBe(true);
+    expect(r1.snapshot.adapterKind).toBe("codex-cli");
+    if (r1.snapshot.adapterKind !== "codex-cli") throw new Error("Expected codex-cli snapshot");
+    expect(r1.snapshot.restoreCapability).toBe("full");
+    const r1Payload = JSON.parse(r1.snapshot.payloadJson) as Record<string, unknown>;
+    expect(r1Payload.memoryIsolationVersion).toBe(CODEX_MEMORY_ISOLATION_VERSION);
+
+    // Isolated follow-up turn forks cleanly
+    const s2 = new CodexCodingSession({
+      modelId: "gpt-6.2-sol",
+      sandboxBaseDir,
+      projectDir: tempDir,
+      initialSnapshot: r1.snapshot,
+      env,
+      spawnSpec,
+    });
+    const r2 = await s2.run({
+      attemptId: "att-iso-2",
+      mode: "execute",
+      baseRevision: 2,
+      nextRevision: 3,
+      command: { ...cmd, commandId: "cmd-iso-2" },
+      workspaceDir: ws,
+      systemPrompt: "Studio",
+      userPrompt: "Tune drift mini-turbo",
+    });
+    expect(r2.settled, r2.errorMessage).toBe(true);
+    expect(JSON.parse(r2.finalText).method).toBe("thread/fork");
+
+    // Legacy pre-isolation snapshot (missing memoryIsolationVersion) MUST NOT fork contaminated thread
+    // AND must strip pre-isolation assistant replies from its handoff summary!
+    const { memoryIsolationVersion: _dropped, ...legacyPayload } = r1Payload;
+    const poisonedTranscript = [
+      { role: "user", text: "Build cartoon kart circuit" },
+      { role: "assistant", text: "PRE_ISOLATION_COASTAL_MEMORY_POISON_MUST_NOT_LEAK" },
+    ];
+    const legacySnapshot: typeof r1.snapshot = {
+      ...r1.snapshot,
+      payloadJson: JSON.stringify({ ...legacyPayload, transcript: poisonedTranscript }),
+    };
+    const sLegacy = new CodexCodingSession({
+      modelId: "gpt-6.2-sol",
+      sandboxBaseDir,
+      projectDir: tempDir,
+      initialSnapshot: legacySnapshot,
+      env,
+      spawnSpec,
+    });
+    const preRunExport = await sLegacy.exportSnapshot();
+    expect(preRunExport.adapterKind).toBe("codex-cli");
+    if (preRunExport.adapterKind === "codex-cli") {
+      expect(preRunExport.restoreCapability).toBe("transcript-only");
+      expect(JSON.parse(preRunExport.payloadJson).memoryIsolationVersion).toBeUndefined();
+    }
+    const rLegacy = await sLegacy.run({
+      attemptId: "att-iso-legacy",
+      mode: "execute",
+      baseRevision: 2,
+      nextRevision: 4,
+      command: { ...cmd, commandId: "cmd-iso-legacy" },
+      workspaceDir: ws,
+      systemPrompt: "Studio",
+      userPrompt: "Fresh turn from legacy snapshot",
+    });
+    expect(rLegacy.settled, rLegacy.errorMessage).toBe(true);
+    const legacyOut = JSON.parse(rLegacy.finalText) as { method: string; promptText: string };
+    expect(legacyOut.method).toBe("thread/start");
+    expect(legacyOut.promptText).toContain("Recent verified project conversation summary");
+    expect(legacyOut.promptText).toContain("Build cartoon kart circuit");
+    expect(legacyOut.promptText).not.toContain("PRE_ISOLATION_COASTAL_MEMORY_POISON_MUST_NOT_LEAK");
+    expect(rLegacy.snapshot.adapterKind).toBe("codex-cli");
+    if (rLegacy.snapshot.adapterKind === "codex-cli") {
+      expect(rLegacy.snapshot.restoreCapability).toBe("full");
+      expect(JSON.parse(rLegacy.snapshot.payloadJson).memoryIsolationVersion).toBe(CODEX_MEMORY_ISOLATION_VERSION);
+    }
+
+    // Old memoryIsolationVersion: 0 snapshot restored via restore() also refuses fork
+    const staleSession = new CodexCodingSession({ modelId: "gpt-6.2-sol", sandboxBaseDir, projectDir: tempDir, env, spawnSpec });
+    await staleSession.restore({
+      ...r1.snapshot,
+      payloadJson: JSON.stringify({ ...legacyPayload, memoryIsolationVersion: 0 }),
+    });
+    const rStale = await staleSession.run({
+      attemptId: "att-iso-stale",
+      mode: "execute",
+      baseRevision: 2,
+      nextRevision: 5,
+      command: { ...cmd, commandId: "cmd-iso-stale" },
+      workspaceDir: ws,
+      systemPrompt: "Studio",
+      userPrompt: "Fresh turn from v0 snapshot",
+    });
+    expect(rStale.settled, rStale.errorMessage).toBe(true);
+    expect(JSON.parse(rStale.finalText).method).toBe("thread/start");
+
+    // Verify EVERY single thread/start and thread/fork across probe, image-provider, and sessions sent CODEX_ISOLATION_CONFIG!
+    const entries = (await readFile(captureLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { method: string; permissions: string; config: Record<string, unknown> });
+    expect(entries.some((e) => e.permissions === ":read-only" && e.method === "thread/start")).toBe(true);
+    expect(entries.some((e) => e.permissions === "pressmake-image" && e.method === "thread/start")).toBe(true);
+    expect(entries.some((e) => e.permissions === "pressmake-workspace" && e.method === "thread/start")).toBe(true);
+    expect(entries.some((e) => e.permissions === "pressmake-workspace" && e.method === "thread/fork")).toBe(true);
+    for (const entry of entries) {
+      expect(entry.config["features.memories"], `${entry.method} (${entry.permissions})`).toBe(false);
+      expect(entry.config["memories.use_memories"], `${entry.method} (${entry.permissions})`).toBe(false);
+      expect(entry.config["memories.generate_memories"], `${entry.method} (${entry.permissions})`).toBe(false);
+      if (entry.permissions === "pressmake-workspace") {
+        const fsPerm = (entry.config.permissions as Record<string, { filesystem?: Record<string, string> }> | undefined)
+          ?.["pressmake-workspace"]?.filesystem ?? {};
+        const deniedKeys = Object.entries(fsPerm)
+          .filter(([, mode]) => mode === "none")
+          .map(([p]) => path.basename(p));
+        expect(deniedKeys).toEqual(
+          expect.arrayContaining(["memories", "memories_v2", "memories_extensions", "memories_1.sqlite", "memories_v2_1.sqlite"]),
+        );
+      }
+    }
+  }, 30_000);
 });

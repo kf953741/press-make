@@ -36,6 +36,7 @@ import {
   inferSlotAspectRatio,
   type ArtDirection,
   type AudioAssetGenerationOutcome,
+  type BriefFidelityPolicy,
   type MediaAssetOperationResult,
   type MediaOperationKind,
   type ExecutionPlanProposal,
@@ -46,6 +47,7 @@ import {
   type TtsGenerationResult,
   type TtsSpeakerSpec,
   type TurnQuestionnaire,
+  type WorldThemeId,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
@@ -65,7 +67,13 @@ import type { GodotControlledToolsCallbacks } from "./tools.js";
 
 export interface CandidatePlaytestToolOutput {
   reviewContext?: {
-    creatorRequest?: string; signatureMoment?: string; intendedResult?: string; frames: string[];
+    creatorRequest?: string;
+    signatureMoment?: string;
+    intendedResult?: string;
+    worldTheme?: WorldThemeId;
+    briefFidelityPolicy?: BriefFidelityPolicy;
+    briefFidelityChecklist?: string[];
+    frames: string[];
     observedActions: Array<{ viewport: string; passed: boolean; detail: string }>;
   };
   qualityAssessment?: import("@pressmake/protocol").QualityAssessment;
@@ -1001,7 +1009,9 @@ export async function executeUnifiedHostTool(
         summary: out.summary,
         qualityAssessment: out.qualityAssessment ?? null,
         ...(out.reviewContext ? { reviewContext: out.reviewContext } : {}),
-        assessmentScope: "Engineering checks. Inspect attached playing and action frames against the creator brief.",
+        assessmentScope: out.reviewContext?.briefFidelityChecklist?.length
+          ? "Engineering checks. Inspect attached playing and action frames against every item in reviewContext.briefFidelityChecklist and the creator brief."
+          : "Engineering checks. Inspect attached playing and action frames against the creator brief.",
         attachedScreenshots: images.length,
       };
       return {

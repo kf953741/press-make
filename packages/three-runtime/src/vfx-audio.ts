@@ -283,11 +283,20 @@ const SURFACE_FILTER_HZ: Readonly<Record<SurfaceMaterial, number>> = {
   asphalt: 1550,
 };
 
+export interface LayeredAudioEngineOptions {
+  /** Optional player objectId filter so opponent ContactBus boosts/laps never trigger player audio cues. */
+  readonly objectId?: string;
+}
+
 /**
  * Pure offline procedural WebAudio layered mixer (velocity wind + material-filtered carve noise +
  * boost hum + impact/objective/rescue transients) with dynamics clipping guard and live telemetry.
  */
-export function createLayeredAudioEngine(bus: ContactBus): LayeredAudioEngine {
+export function createLayeredAudioEngine(
+  bus: ContactBus,
+  opts: LayeredAudioEngineOptions = {},
+): LayeredAudioEngine {
+  const targetObjectId = opts.objectId?.trim() || undefined;
   let ctx: AudioContext | null = null;
   let master: GainNode | null = null;
   let windGain: GainNode | null = null;
@@ -423,6 +432,11 @@ export function createLayeredAudioEngine(bus: ContactBus): LayeredAudioEngine {
   }
 
   const unsubscribe = bus.subscribe((ev) => {
+    if (targetObjectId) {
+      if (ev.objectId && ev.objectId !== targetObjectId) return;
+    } else if (typeof ev.objectId === "string" && /^(?:rival|opponent)/i.test(ev.objectId.trim())) {
+      return;
+    }
     if (ev.kind === "land") {
       playTransient(150 + ev.intensity * 60, 58, 0.16, Math.min(0.4, 0.16 + ev.intensity * 0.2));
     } else if (ev.kind === "air_takeoff") {

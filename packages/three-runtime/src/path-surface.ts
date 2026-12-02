@@ -73,6 +73,25 @@ export interface PathSurfaceWetnessOptions {
   readonly fogDensity?: number;
 }
 
+export type PathSurfaceStyle = "pbr-asphalt" | "stylized-circuit";
+
+export interface PathSurfaceBoostPadsOptions {
+  readonly stations?: readonly number[];
+  readonly lateral?: number;
+  readonly width?: number;
+  readonly length?: number;
+  readonly color?: THREE.ColorRepresentation;
+  readonly count?: number;
+}
+
+export interface PathSurfaceBoostPadSpec {
+  readonly s: number;
+  readonly lateral: number;
+  readonly length: number;
+  readonly width: number;
+  readonly position: [number, number, number];
+}
+
 export interface PathCurveLike {
   readonly totalLength: number;
   readonly roadHalfWidth: number;
@@ -91,6 +110,7 @@ export type PathSurfaceTrackInput = SplineRoadTrack | PathCurveLike | PathCurveP
 
 export interface PathSurfaceOptions {
   readonly look?: CinemaLookPreset;
+  readonly surfaceStyle?: PathSurfaceStyle;
   readonly materialMode?: "cel" | "pbr";
   readonly lighting?: CelLightingController;
   readonly stepMeters?: number;
@@ -107,6 +127,7 @@ export interface PathSurfaceOptions {
   readonly dashedMarkings?: boolean;
   readonly chevrons?: boolean | PathSurfaceChevronsOptions;
   readonly gantry?: boolean | PathSurfaceGantryOptions;
+  readonly boostPads?: boolean | PathSurfaceBoostPadsOptions;
   readonly wetness?: boolean | number | PathSurfaceWetnessOptions;
 }
 
@@ -120,6 +141,8 @@ export interface PathSurfaceHandle {
   readonly markingsMesh: THREE.Mesh | null;
   readonly chevronsGroup: THREE.Group | null;
   readonly gantryGroup: THREE.Group | null;
+  readonly boostPadsMesh: THREE.Mesh | null;
+  readonly boostPads: readonly PathSurfaceBoostPadSpec[];
   readonly wetRoad: PlanarWetRoadHandle | null;
   update(time: number, heroState?: WetRoadHeroState): void;
   dispose(): void;
@@ -372,6 +395,151 @@ function makeGantryBannerTexture(label: string, accent: string): THREE.CanvasTex
 }
 
 /**
+ * Procedural vibrant cartoon-circuit tarmac CanvasTexture: clean daylight slate-blue pavement,
+ * subtle stylized micro-grain (never dark cracked realistic asphalt), crisp bright white/cream
+ * road-edge border lines, and optional center/lane dash markings.
+ */
+function makeStylizedCircuitTarmacTexture(dashedMarkings: boolean): THREE.CanvasTexture | null {
+  if (typeof document === "undefined") return null;
+  const w = 512;
+  const h = 512;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+
+  // Clean, bright cartoon circuit pavement gradient across road width.
+  const across = ctx.createLinearGradient(0, 0, w, 0);
+  across.addColorStop(0.0, "#556682");
+  across.addColorStop(0.12, "#5f6f8a");
+  across.addColorStop(0.5, "#6a7c99");
+  across.addColorStop(0.88, "#5f6f8a");
+  across.addColorStop(1.0, "#556682");
+  ctx.fillStyle = across;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle stylized racing-line sheen bands.
+  ctx.fillStyle = "rgba(255, 252, 245, 0.045)";
+  ctx.fillRect(w * 0.24, 0, w * 0.14, h);
+  ctx.fillRect(w * 0.62, 0, w * 0.14, h);
+
+  // Deterministic subtle stylized grain speckles (clean cel feel, zero gritty cracks).
+  let seed = 0x1a2b3c4d;
+  const nextRand = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 900; i++) {
+    const x = nextRand() * w;
+    const y = nextRand() * h;
+    const sw = 2 + nextRand() * 4;
+    const sh = 6 + nextRand() * 14;
+    ctx.fillStyle = nextRand() > 0.5 ? "rgba(186, 206, 236, 0.06)" : "rgba(44, 56, 82, 0.065)";
+    ctx.fillRect(x, y, sw, sh);
+  }
+
+  // Crisp bright white/cream road-edge border lines with subtle outer shoulder trim.
+  ctx.fillStyle = "#7285a3";
+  ctx.fillRect(0, 0, 22, h);
+  ctx.fillRect(w - 22, 0, 22, h);
+
+  ctx.fillStyle = "#fffaf0";
+  ctx.fillRect(24, 0, 16, h);
+  ctx.fillRect(w - 40, 0, 16, h);
+
+  // Subtle sky-blue racing accent pinstripe inside borders.
+  ctx.fillStyle = "rgba(155, 218, 255, 0.42)";
+  ctx.fillRect(43, 0, 4, h);
+  ctx.fillRect(w - 47, 0, 4, h);
+
+  if (dashedMarkings) {
+    // Crisp center dashed stripes (2 evenly spaced dashes per repeating tile).
+    ctx.fillStyle = "#fffaf0";
+    for (const dy of [36, 292]) {
+      ctx.fillRect(w * 0.5 - 6, dy, 12, 160);
+    }
+    // Subtle secondary lane guide dashes.
+    ctx.fillStyle = "rgba(255, 250, 240, 0.34)";
+    for (const lx of [Math.round(w * 0.28), Math.round(w * 0.72)]) {
+      for (const dy of [52, 308]) {
+        ctx.fillRect(lx - 3, dy, 6, 124);
+      }
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Procedural seamlessly tiling emissive boost-pad chevron CanvasTexture.
+ * Arrows point upward (toward y = 0 / v = 1 = forward along +s) so decreasing offset.y
+ * scrolls the glowing cyan/gold chevrons forward along the racing direction.
+ */
+function makeBoostPadTexture(accentColor: THREE.Color): THREE.CanvasTexture | null {
+  if (typeof document === "undefined") return null;
+  const w = 256;
+  const h = 512;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  if (!ctx) return null;
+
+  const accentHex = `#${accentColor.getHexString()}`;
+  const goldHex = "#ffd426";
+
+  // Deep luminous circuit-pad trough backdrop.
+  const bg = ctx.createLinearGradient(0, 0, w, 0);
+  bg.addColorStop(0.0, "#0b2244");
+  bg.addColorStop(0.18, "#103766");
+  bg.addColorStop(0.5, "#174d82");
+  bg.addColorStop(0.82, "#103766");
+  bg.addColorStop(1.0, "#0b2244");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  // Bright glowing side guide rails.
+  ctx.fillStyle = accentHex;
+  ctx.fillRect(10, 0, 14, h);
+  ctx.fillRect(w - 24, 0, 14, h);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(14, 0, 5, h);
+  ctx.fillRect(w - 19, 0, 5, h);
+
+  // 4 evenly spaced forward-pointing glowing chevrons (periodic over h = 512 -> seamless tile).
+  const drawChevron = (cy: number, fill: string, thickness: number, insetX: number) => {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.moveTo(w * 0.5, cy - 38);
+    ctx.lineTo(w - insetX, cy + 16);
+    ctx.lineTo(w - insetX, cy + 16 + thickness);
+    ctx.lineTo(w * 0.5, cy - 38 + thickness);
+    ctx.lineTo(insetX, cy + 16 + thickness);
+    ctx.lineTo(insetX, cy + 16);
+    ctx.closePath();
+    ctx.fill();
+  };
+
+  for (let i = 0; i < 4; i++) {
+    const cy = 64 + i * 128;
+    const isGold = i % 2 === 1;
+    drawChevron(cy, isGold ? goldHex : accentHex, 38, 34);
+    drawChevron(cy + 7, "#f4ffff", 16, 48);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
  * Builds a high-craft road/path corridor along a `SplineRoadTrack` or custom sample curve:
  * - Meter-scaled continuous UVs (`u` across road, `v` in exact arc-length meters)
  * - Upward CCW winding, `receiveShadow = true`, `side: THREE.DoubleSide`
@@ -387,6 +555,8 @@ export function createPathSurface(
 ): PathSurfaceHandle {
   const curve = resolveCurve(trackInput);
   const look: CinemaLookPreset = opts.look ?? "stylized-cel";
+  const surfaceStyle: PathSurfaceStyle = opts.surfaceStyle ?? "pbr-asphalt";
+  const isStylizedCircuit = surfaceStyle === "stylized-circuit";
   const materialMode = opts.materialMode ?? (look === "unbound-neon" ? "pbr" : "cel");
   const lighting = opts.lighting ?? getCelLightingController(scene);
   const hw = curve.roadHalfWidth;
@@ -494,6 +664,27 @@ export function createPathSurface(
   if (initialNormal) configureRoadTexture(initialNormal, false, repeatU, repeatVPerMeter, maxAnisotropy);
   if (initialRoughness) configureRoadTexture(initialRoughness, false, repeatU, repeatVPerMeter, maxAnisotropy);
 
+  const hasCustomAlbedo = Boolean(initialAlbedo || opts.maps?.albedoUrl);
+  let circuitTex: THREE.CanvasTexture | null = null;
+  if (isStylizedCircuit && !initialAlbedo) {
+    // When async albedoUrl will replace circuitTex, avoid baking duplicate dashes into the temporary canvas texture;
+    // the 3D dashed markings mesh overlay preserves dashedMarkings cleanly across both sync and async custom albedo maps.
+    circuitTex = makeStylizedCircuitTarmacTexture(dashedMarkings && !hasCustomAlbedo);
+    if (circuitTex) {
+      const circuitTileMeters = 12.0;
+      const circuitRepeatV = curve.closed && curve.totalLength > 0
+        ? Math.max(1, Math.round(curve.totalLength / circuitTileMeters)) / curve.totalLength
+        : 1 / circuitTileMeters;
+      circuitTex.wrapS = THREE.ClampToEdgeWrapping;
+      circuitTex.wrapT = THREE.RepeatWrapping;
+      circuitTex.repeat.set(1, circuitRepeatV);
+      circuitTex.anisotropy = maxAnisotropy;
+      circuitTex.needsUpdate = true;
+      ownedTextures.push(circuitTex);
+    }
+  }
+  const resolvedAlbedo = initialAlbedo ?? circuitTex;
+
   const smoothness = THREE.MathUtils.clamp(1.0 - effectiveRoughness, 0.05, 0.95);
   const celRoughUniforms = {
     uRoadRoughnessMap: { value: initialRoughness as THREE.Texture | null },
@@ -505,8 +696,8 @@ export function createPathSurface(
   let roadMaterial: THREE.Material;
   if (materialMode === "pbr") {
     const pbrMat = new THREE.MeshPhysicalMaterial({
-      color: opts.baseColor ?? (look === "unbound-neon" ? "#222836" : "#4a4552"),
-      map: initialAlbedo,
+      color: opts.baseColor ?? (isStylizedCircuit ? (resolvedAlbedo ? "#ffffff" : "#5f6f8a") : look === "unbound-neon" ? "#222836" : "#4a4552"),
+      map: resolvedAlbedo,
       normalMap: initialNormal,
       normalScale: new THREE.Vector2(opts.normalScale ?? 0.65, opts.normalScale ?? 0.65),
       roughnessMap: initialRoughness,
@@ -518,30 +709,34 @@ export function createPathSurface(
       side: THREE.DoubleSide,
     });
     pbrMat.userData.pressmakeRoadRoughness = effectiveRoughness;
+    pbrMat.userData.pressmakeSurfaceStyle = surfaceStyle;
     roadMaterial = pbrMat;
   } else {
-    const specStrength = (0.14 + smoothness * smoothness * 0.62) * (1.0 + wetnessAmount * 0.85);
-    const specPower = 14.0 + smoothness * smoothness * 68.0;
+    const specStrength = isStylizedCircuit
+      ? (0.10 + smoothness * smoothness * 0.34) * (1.0 + wetnessAmount * 0.75)
+      : (0.14 + smoothness * smoothness * 0.62) * (1.0 + wetnessAmount * 0.85);
+    const specPower = isStylizedCircuit ? 18.0 + smoothness * smoothness * 44.0 : 14.0 + smoothness * smoothness * 68.0;
+    const celSurfaceMode: 0 | 3 = isStylizedCircuit ? 0 : (dashedMarkings ? 3 : 0);
     const celMat = createStylizedCelMaterial({
-      color: opts.baseColor ?? "#ffffff",
+      color: opts.baseColor ?? (isStylizedCircuit ? (resolvedAlbedo ? "#ffffff" : "#5f6f8a") : "#ffffff"),
       scene,
       lighting,
-      map: initialAlbedo,
+      map: resolvedAlbedo,
       normalMap: initialNormal,
       normalScale: new THREE.Vector2(opts.normalScale ?? 0.55, opts.normalScale ?? 0.55),
-      shadowTint: "#59508d",
-      midTint: "#fff5e8",
-      highlightTint: "#ffe8c6",
-      sunWarmColor: "#ffdba2",
-      shadowThreshold: -0.05,
-      highlightThreshold: 0.62,
-      highlightLift: 0.22,
+      shadowTint: isStylizedCircuit ? "#5a6799" : "#59508d",
+      midTint: isStylizedCircuit ? "#f7f9ff" : "#fff5e8",
+      highlightTint: isStylizedCircuit ? "#ffffff" : "#ffe8c6",
+      sunWarmColor: isStylizedCircuit ? "#fff0d2" : "#ffdba2",
+      shadowThreshold: isStylizedCircuit ? -0.1 : -0.05,
+      highlightThreshold: isStylizedCircuit ? 0.64 : 0.62,
+      highlightLift: isStylizedCircuit ? 0.16 : 0.22,
       specStrength,
       specPower,
       specThreshold: wetnessAmount > 0 ? 0.42 : 0.58,
-      specColor: "#ffdfa8",
-      rimStrength: 0.12 + wetnessAmount * 0.14,
-      surfaceMode: dashedMarkings ? 3 : 0,
+      specColor: isStylizedCircuit ? "#fff4dc" : "#ffdfa8",
+      rimStrength: (isStylizedCircuit ? 0.10 : 0.12) + wetnessAmount * 0.14,
+      surfaceMode: celSurfaceMode,
       side: THREE.DoubleSide,
     });
     const baseOnBeforeCompile = celMat.onBeforeCompile.bind(celMat);
@@ -565,11 +760,12 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
         );
     };
     celMat.customProgramCacheKey = () =>
-      `pressmake-path-cel-v1-mode-${dashedMarkings ? 3 : 0}-wet-${wetnessAmount > 0 ? 1 : 0}`;
+      `pressmake-path-cel-v1-style-${surfaceStyle}-mode-${celSurfaceMode}-wet-${wetnessAmount > 0 ? 1 : 0}`;
     celMat.userData.pressmakeRoadRoughness = effectiveRoughness;
     celMat.userData.pressmakeRoadRoughnessUniforms = celRoughUniforms;
     celMat.userData.shaderUniforms = celRoughUniforms;
     celMat.userData.roughnessMap = initialRoughness;
+    celMat.userData.pressmakeSurfaceStyle = surfaceStyle;
     roadMaterial = celMat;
   }
   materials.push(roadMaterial);
@@ -640,9 +836,15 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
     roadMaterial.needsUpdate = true;
   })();
 
-  // 4. Optional dashed markings overlay for PBR road mode (cel mode already renders markings in surfaceMode: 3).
+  // 4. Optional dashed markings overlay for PBR road mode or stylized-circuit with custom/async albedo maps
+  // (classic cel asphalt renders markings in surfaceMode: 3; default stylized-circuit without custom albedo bakes them into circuitTex).
   let markingsMesh: THREE.Mesh | null = null;
-  if (dashedMarkings && materialMode === "pbr") {
+  const markingsBakedIntoCircuitTex = Boolean(circuitTex && !hasCustomAlbedo);
+  const needsMarkingsOverlay =
+    dashedMarkings &&
+    !markingsBakedIntoCircuitTex &&
+    (materialMode === "pbr" || (isStylizedCircuit && hasCustomAlbedo));
+  if (needsMarkingsOverlay) {
     const mPos: number[] = [];
     const mIdx: number[] = [];
     const addStripeSegment = (sStart: number, sEnd: number, latCenter: number, halfW: number) => {
@@ -740,28 +942,30 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
     if (posA.length > 0 || posB.length > 0) {
       kerbsGroup = new THREE.Group();
       kerbsGroup.name = "PressMakeRacingApexKerbs";
+      const defaultKerbA = isStylizedCircuit ? "#f23c3c" : "#e8372b";
+      const defaultKerbB = isStylizedCircuit ? "#ffffff" : "#fff4df";
       const matA =
         materialMode === "cel"
           ? createStylizedCelMaterial({
-              color: kOpts.colorA ?? "#e8372b",
+              color: kOpts.colorA ?? defaultKerbA,
               scene,
               lighting,
               shadowTint: "#483464",
               highlightLift: 0.25,
               rimStrength: 0.35,
             })
-          : new THREE.MeshStandardMaterial({ color: kOpts.colorA ?? "#e8372b", roughness: 0.52, metalness: 0.06 });
+          : new THREE.MeshStandardMaterial({ color: kOpts.colorA ?? defaultKerbA, roughness: 0.52, metalness: 0.06 });
       const matB =
         materialMode === "cel"
           ? createStylizedCelMaterial({
-              color: kOpts.colorB ?? "#fff4df",
+              color: kOpts.colorB ?? defaultKerbB,
               scene,
               lighting,
               shadowTint: "#595085",
               highlightLift: 0.2,
               rimStrength: 0.28,
             })
-          : new THREE.MeshStandardMaterial({ color: kOpts.colorB ?? "#fff4df", roughness: 0.52, metalness: 0.04 });
+          : new THREE.MeshStandardMaterial({ color: kOpts.colorB ?? defaultKerbB, roughness: 0.52, metalness: 0.04 });
       materials.push(matA, matB);
 
       const makeKerbMesh = (name: string, pos: number[], idx: number[], mat: THREE.Material) => {
@@ -795,24 +999,24 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
     const stuccoMat =
       materialMode === "cel"
         ? createStylizedCelMaterial({
-            color: pOpts.stuccoColor ?? "#f5e6cf",
+            color: pOpts.stuccoColor ?? (isStylizedCircuit ? "#f4f7fc" : "#f5e6cf"),
             scene,
             lighting,
-            shadowTint: "#55497e",
-            midTint: "#fff4e3",
-            highlightTint: "#ffefcf",
+            shadowTint: isStylizedCircuit ? "#5b6896" : "#55497e",
+            midTint: isStylizedCircuit ? "#ffffff" : "#fff4e3",
+            highlightTint: isStylizedCircuit ? "#ffffff" : "#ffefcf",
             highlightLift: 0.26,
-            rimColor: "#ffd48a",
+            rimColor: isStylizedCircuit ? "#d9f0ff" : "#ffd48a",
             rimStrength: 0.45,
           })
         : new THREE.MeshStandardMaterial({ color: pOpts.stuccoColor ?? "#2a3142", roughness: 0.65, metalness: 0.22 });
     const capMat =
       materialMode === "cel"
         ? createStylizedCelMaterial({
-            color: pOpts.capColor ?? "#d89b72",
+            color: pOpts.capColor ?? (isStylizedCircuit ? "#3898ff" : "#d89b72"),
             scene,
             lighting,
-            shadowTint: "#483b6e",
+            shadowTint: isStylizedCircuit ? "#2f4a8c" : "#483b6e",
             highlightLift: 0.24,
             rimStrength: 0.38,
           })
@@ -1003,8 +1207,8 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
     const stations = gOpts.stations ?? [Math.min(curve.totalLength * 0.15, 24)];
     const clearanceH = Math.max(5.0, gOpts.clearanceHeight ?? 6.8);
     const bannerTex = makeGantryBannerTexture(
-      gOpts.label ?? (look === "unbound-neon" ? "APEX NIGHTLINE // SECTOR 01" : "COSTA DORADA // STAGE 01"),
-      gOpts.accentColor ?? (look === "unbound-neon" ? "#00e5ff" : "#f04030"),
+      gOpts.label ?? (look === "unbound-neon" ? "APEX NIGHTLINE // SECTOR 01" : isStylizedCircuit ? "STARLIGHT CIRCUIT // LAP 01" : "COSTA DORADA // STAGE 01"),
+      gOpts.accentColor ?? (look === "unbound-neon" || isStylizedCircuit ? "#00d4ff" : "#f04030"),
     );
     if (bannerTex) ownedTextures.push(bannerTex);
 
@@ -1095,6 +1299,167 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
     group.add(gantryGroup);
   }
 
+  // 8b. Optional track boost pads (shared specs for physics + ONE merged animated BufferGeometry).
+  const boostPads: PathSurfaceBoostPadSpec[] = [];
+  let boostPadsMesh: THREE.Mesh | null = null;
+  let boostPadTex: THREE.CanvasTexture | null = null;
+  let boostPadMat: THREE.MeshStandardMaterial | null = null;
+  if (opts.boostPads) {
+    const bpOpts: PathSurfaceBoostPadsOptions = typeof opts.boostPads === "object" ? opts.boostPads : {};
+    const padWidth = Math.max(1.2, Math.min(roadWidth * 0.72, bpOpts.width ?? Math.min(3.6, hw * 0.62)));
+    const padLength = Math.max(2.5, bpOpts.length ?? 6.8);
+    const maxLat = Math.max(0, hw - padWidth * 0.58 - 0.55);
+
+    const wrapSampleS = (rawS: number): number => {
+      if (curve.totalLength <= 0) return 0;
+      if (curve.closed) {
+        const m = rawS % curve.totalLength;
+        return m < 0 ? m + curve.totalLength : m;
+      }
+      return THREE.MathUtils.clamp(rawS, 0, curve.totalLength);
+    };
+
+    const clampStationS = (rawS: number): number => {
+      if (curve.totalLength <= 0) return 0;
+      if (curve.closed) {
+        const m = rawS % curve.totalLength;
+        return m < 0 ? m + curve.totalLength : m;
+      }
+      const halfPad = Math.min(curve.totalLength * 0.5, padLength * 0.5);
+      return THREE.MathUtils.clamp(rawS, halfPad, Math.max(halfPad, curve.totalLength - halfPad));
+    };
+
+    const stationList: number[] = [];
+    if (bpOpts.stations && bpOpts.stations.length > 0) {
+      for (const sVal of bpOpts.stations) {
+        if (Number.isFinite(sVal)) stationList.push(clampStationS(sVal));
+      }
+    } else {
+      const defaultCount = Math.max(3, Math.min(8, Math.round(curve.totalLength / 65)));
+      const count = Math.max(1, Math.floor(bpOpts.count ?? defaultCount));
+      for (let i = 0; i < count; i++) {
+        const sVal = ((i + 0.5) / count) * curve.totalLength;
+        stationList.push(clampStationS(sVal));
+      }
+    }
+
+    const crownAtLateral = (lat: number): number => {
+      const absLat = Math.abs(lat);
+      const crownT = absLat <= hw * 0.35
+        ? 1.0
+        : Math.max(0, 1.0 - (absLat - hw * 0.35) / Math.max(1e-4, hw * 0.65));
+      return crownHeight * crownT;
+    };
+
+    const lateralPattern = [0, -0.28, 0.28, 0, 0.24, -0.24] as const;
+    const bpPositions: number[] = [];
+    const bpUvs: number[] = [];
+    const bpIndices: number[] = [];
+    const padCols = 4;
+    const uCols = [0.0, 0.14, 0.86, 1.0] as const;
+    const bevelLift = [0.014, 0.048, 0.048, 0.014] as const;
+    const padSegs = 6;
+
+    for (let i = 0; i < stationList.length; i++) {
+      const rawCenter = stationList[i]!;
+      const rawLat = bpOpts.lateral !== undefined && Number.isFinite(bpOpts.lateral)
+        ? bpOpts.lateral
+        : lateralPattern[i % lateralPattern.length]! * maxLat;
+      const lateral = THREE.MathUtils.clamp(rawLat, -maxLat, maxLat);
+
+      const sStart = curve.closed
+        ? rawCenter - Math.min(padLength, curve.totalLength) * 0.5
+        : THREE.MathUtils.clamp(rawCenter - padLength * 0.5, 0, curve.totalLength);
+      const sEnd = curve.closed
+        ? rawCenter + Math.min(padLength, curve.totalLength) * 0.5
+        : THREE.MathUtils.clamp(rawCenter + padLength * 0.5, 0, curve.totalLength);
+      const actualLength = Math.max(0.01, sEnd - sStart);
+      const actualCenter = curve.closed ? rawCenter : (sStart + sEnd) * 0.5;
+
+      const centerFrame = sampleFrameBasis(curve, actualCenter);
+      const centerPos = centerFrame.pos
+        .clone()
+        .addScaledVector(centerFrame.right, lateral)
+        .addScaledVector(centerFrame.up, crownAtLateral(lateral) + 0.048);
+
+      boostPads.push({
+        s: actualCenter,
+        lateral,
+        length: actualLength,
+        width: padWidth,
+        position: [centerPos.x, centerPos.y, centerPos.z],
+      });
+
+      const baseVert = bpPositions.length / 3;
+      for (let r = 0; r <= padSegs; r++) {
+        const t = r / padSegs;
+        const sampleS = wrapSampleS(sStart + t * actualLength);
+        const f = sampleFrameBasis(curve, sampleS);
+        for (let c = 0; c < padCols; c++) {
+          const u = uCols[c]!;
+          const lat = lateral + (u - 0.5) * padWidth;
+          const lift = crownAtLateral(lat) + bevelLift[c]!;
+          bpPositions.push(
+            f.pos.x + f.right.x * lat + f.up.x * lift,
+            f.pos.y + f.right.y * lat + f.up.y * lift,
+            f.pos.z + f.right.z * lat + f.up.z * lift,
+          );
+          bpUvs.push(u, t);
+        }
+        if (r < padSegs) {
+          for (let c = 0; c < padCols - 1; c++) {
+            const a = baseVert + r * padCols + c;
+            const b = a + 1;
+            const d = baseVert + (r + 1) * padCols + c;
+            const e = d + 1;
+            bpIndices.push(a, b, d, b, e, d);
+          }
+        }
+      }
+    }
+
+    if (bpPositions.length > 0) {
+      const bpGeo = new THREE.BufferGeometry();
+      bpGeo.setAttribute("position", new THREE.Float32BufferAttribute(bpPositions, 3));
+      bpGeo.setAttribute("uv", new THREE.Float32BufferAttribute(bpUvs, 2));
+      bpGeo.setIndex(bpIndices);
+      bpGeo.computeVertexNormals();
+      geometries.push(bpGeo);
+
+      const accentColor = new THREE.Color(bpOpts.color ?? "#00e5ff");
+      boostPadTex = makeBoostPadTexture(accentColor);
+      if (boostPadTex) {
+        boostPadTex.anisotropy = maxAnisotropy;
+        ownedTextures.push(boostPadTex);
+      }
+
+      boostPadMat = new THREE.MeshStandardMaterial({
+        color: boostPadTex ? "#ffffff" : accentColor,
+        map: boostPadTex,
+        emissive: boostPadTex
+          ? new THREE.Color("#ffffff")
+          : accentColor.clone().lerp(new THREE.Color("#ffd426"), 0.35),
+        emissiveMap: boostPadTex,
+        emissiveIntensity: 1.45,
+        roughness: 0.24,
+        metalness: 0.14,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        side: THREE.DoubleSide,
+      });
+      boostPadMat.userData.pressmakeBoostScrollPhase = 0;
+      materials.push(boostPadMat);
+
+      boostPadsMesh = new THREE.Mesh(bpGeo, boostPadMat);
+      boostPadsMesh.name = "RaceBoostPadsMerged";
+      boostPadsMesh.castShadow = false;
+      boostPadsMesh.receiveShadow = true;
+      boostPadsMesh.userData.pressmakeRole = "road";
+      group.add(boostPadsMesh);
+    }
+  }
+
   // 9. Optional coplanar planar wet-road mirror integration (falls back cleanly to banked env wetness).
   let wetRoad: PlanarWetRoadHandle | null = null;
   if (wetnessSpec?.renderer && wetnessSpec.coplanar !== false && isCoplanarWetRoadGeometry(roadGeo)) {
@@ -1143,9 +1508,19 @@ vec3 specContrib = uSpecColor * specBand * uSpecStrength * ( 0.30 + 1.25 * roadG
     markingsMesh,
     chevronsGroup,
     gantryGroup,
+    boostPadsMesh,
+    boostPads,
     wetRoad,
     update(time: number, heroState?: WetRoadHeroState): void {
       if (disposed) return;
+      if (boostPadMat && Number.isFinite(time)) {
+        const phase = (((time * 1.6) % 1) + 1) % 1;
+        boostPadMat.userData.pressmakeBoostScrollPhase = phase;
+        boostPadMat.emissiveIntensity = 1.25 + 0.45 * (0.5 + 0.5 * Math.sin(time * 5.2));
+        if (boostPadTex) {
+          boostPadTex.offset.y = -phase;
+        }
+      }
       wetRoad?.update(time, heroState);
     },
     dispose(): void {

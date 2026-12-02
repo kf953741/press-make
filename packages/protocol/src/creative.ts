@@ -321,11 +321,27 @@ const replayPoint = z.union([
   z.object({ x: replayRatio, y: replayRatio }).strict(),
   z.object({ target: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/) }).strict(),
 ]);
+const replayKeyCode = z.string().regex(
+  /^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|Shift(Left|Right)|Control(Left|Right)|Alt(Left|Right)|Space|Enter)$/,
+);
 const replayInput = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tap"), at: replayPoint }).strict(),
   z.object({ type: z.literal("drag"), from: replayPoint, to: replayPoint }).strict(),
-  z.object({ type: z.literal("key"), code: z.string().regex(/^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|Space|Enter)$/),
-    holdMs: z.number().int().min(0).max(1200).optional() }).strict(),
+  z.object({
+    type: z.literal("key"),
+    code: replayKeyCode,
+    holdMs: z.number().int().min(0).max(1500).optional(),
+  }).strict(),
+  z.object({
+    type: z.literal("chord"),
+    codes: z.array(replayKeyCode).min(1).max(4),
+    holdMs: z.number().int().min(0).max(1500).optional(),
+  }).strict(),
+  z.object({
+    type: z.literal("multiTap"),
+    points: z.array(replayPoint).min(1).max(3),
+    holdMs: z.number().int().min(0).max(1500).optional(),
+  }).strict(),
 ]);
 export const ExperienceProbeSchema = z.object({
   action: z.string().trim().min(1).max(320),
@@ -333,7 +349,10 @@ export const ExperienceProbeSchema = z.object({
   metric: z.object({ name: z.string().trim().min(1).max(80), equals: z.union([z.string().max(120), z.boolean(), z.number().finite()]) }).strict().optional(),
   settleMs: z.number().int().min(0).max(1500).optional(),
   desktop: z.array(replayInput).min(1).max(6),
-  mobile: z.array(replayInput).min(1).max(6).refine(inputs => inputs.every(input => input.type !== "key"), "Mobile replay requires touch inputs"),
+  mobile: z.array(replayInput).min(1).max(6).refine(
+    inputs => inputs.every(input => input.type !== "key" && input.type !== "chord"),
+    "Mobile replay requires touch inputs",
+  ),
 }).strict();
 export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
 

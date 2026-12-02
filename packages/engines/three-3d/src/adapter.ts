@@ -87,6 +87,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/path-surface`,
   `${THREE_RUNTIME_PACKAGE}/facade-material`,
   `${THREE_RUNTIME_PACKAGE}/hero-presentation`,
+  `${THREE_RUNTIME_PACKAGE}/kart-drift-physics`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 
@@ -565,6 +566,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       skeletonId: project.skeletonId,
       ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
       ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
+      ...(project.worldTheme ? { worldTheme: project.worldTheme } : {}),
       ...(project.sceneAuditPolicy ? { sceneAuditPolicy: project.sceneAuditPolicy } : {}),
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },

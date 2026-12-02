@@ -77,6 +77,18 @@ export function parseSceneAuditViewportReport(
     ...(typeof record.heroLuminanceSpreadP95P10 === "number" && Number.isFinite(record.heroLuminanceSpreadP95P10)
       ? { heroLuminanceSpreadP95P10: Math.max(0, Math.min(1, record.heroLuminanceSpreadP95P10)) }
       : {}),
+    ...(typeof record.detectedCoastalKitInstances === "number" && Number.isFinite(record.detectedCoastalKitInstances)
+      ? { detectedCoastalKitInstances: Math.max(0, Math.round(record.detectedCoastalKitInstances)) }
+      : {}),
+    ...(typeof record.visibleDriverDetected === "boolean"
+      ? { visibleDriverDetected: record.visibleDriverDetected }
+      : {}),
+    ...(typeof record.rivalPrimitiveBlobCount === "number" && Number.isFinite(record.rivalPrimitiveBlobCount)
+      ? { rivalPrimitiveBlobCount: Math.max(0, Math.round(record.rivalPrimitiveBlobCount)) }
+      : {}),
+    ...(typeof record.rivalGlbCount === "number" && Number.isFinite(record.rivalGlbCount)
+      ? { rivalGlbCount: Math.max(0, Math.round(record.rivalGlbCount)) }
+      : {}),
     defects: [],
   });
   if (!parsed.success) return undefined;
@@ -145,15 +157,20 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return false;
   };
 
+  const getOwnRoleTag = (obj) => {
+    if (!obj || typeof obj !== "object") return "";
+    let tag = undefined;
+    try {
+      if (roleTags && typeof roleTags.get === "function") tag = roleTags.get(obj);
+    } catch {}
+    if (!tag && obj.userData) tag = obj.userData.pressmakeRole || obj.userData.role;
+    return typeof tag === "string" && tag.trim() ? tag.trim().toLowerCase() : "";
+  };
   const getRoleTag = (obj) => {
     let cur = obj;
     while (cur) {
-      let tag = undefined;
-      try {
-        if (roleTags && typeof roleTags.get === "function") tag = roleTags.get(cur);
-      } catch {}
-      if (!tag && cur.userData) tag = cur.userData.pressmakeRole || cur.userData.role;
-      if (typeof tag === "string" && tag.trim()) return tag.trim().toLowerCase();
+      const tag = getOwnRoleTag(cur);
+      if (tag) return tag;
       cur = cur.parent;
     }
     return "";
@@ -313,6 +330,99 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     /outline|ink[_-]?shell|silhouette[_-]?hull/i.test(obj.name || "");
   const LAMP_ROLE_SET = new Set(["lamp", "emissive", "headlight", "taillight", "beacon", "sign-bulb", "emissive-lamp"]);
   const WORLD_STRUCT_ROLE_SET = new Set(["hero", "road", "terrain", "ocean", "water"]);
+  const COASTAL_KIT_NAME_RE = /(?:Mediterranean_Villa|Cliff_Voussoir_Arch|Coastal_Gantry_Arch|Pine_Cluster_A|Cypress_Tall_B|coastal[_-]?kit)/i;
+  const COASTAL_KIT_MAT_RE = /(?:mat_bougainvillea|mat_coastal_banner|mat_terracotta_roof|mat_foliage_cypress|mat_foliage_pine|mat_shutter_blue)/i;
+  const DRIVER_NODE_NAME_RE = /(?:driver|pilot|rider|racer)/i;
+  const VEHICLE_HERO_RE = /(?:kart|car|coupe|vehicle|buggy|racer|chassis|wheel|tire|cockpit|seat|skiff|boat|ship|bike|moto|hovercraft|PressMakeHeroRoot)/i;
+  const RIVAL_ID_RE = /^(?:rival|opponent)/i;
+  const RIVAL_EXCLUDE_RE = /(?:wheel|tire|rim|vfx|particle|smoke|spark|flame|trail|lod[_-]?(?:far|distant|2|3)|distant[_-]?lod)/i;
+  const isMeshNode = (node) =>
+    Boolean(
+      node &&
+      (node.isMesh === true ||
+        node.isInstancedMesh === true ||
+        node.isSkinnedMesh === true ||
+        /^(Mesh|InstancedMesh|SkinnedMesh)$/i.test(node.type || "")),
+    );
+  const isObjectInCameraFrustum = (obj, localBox) => {
+    if (!camera || !localBox) return true;
+    const proj = camera.projectionMatrix && camera.projectionMatrix.elements;
+    const inv = camera.matrixWorldInverse && camera.matrixWorldInverse.elements;
+    const mw = obj.matrixWorld && obj.matrixWorld.elements;
+    if (!proj || proj.length !== 16 || !inv || inv.length !== 16 || !mw || mw.length !== 16) return true;
+    const bx = [localBox.min.x, localBox.max.x];
+    const by = [localBox.min.y, localBox.max.y];
+    const bz = [localBox.min.z, localBox.max.z];
+    let minNdcX = Infinity, maxNdcX = -Infinity;
+    let minNdcY = Infinity, maxNdcY = -Infinity;
+    let anyFront = false;
+    for (let ix = 0; ix < 2; ix++) {
+      for (let iy = 0; iy < 2; iy++) {
+        for (let iz = 0; iz < 2; iz++) {
+          const lx = bx[ix], ly = by[iy], lz = bz[iz];
+          const wx = mw[0] * lx + mw[4] * ly + mw[8] * lz + mw[12];
+          const wy = mw[1] * lx + mw[5] * ly + mw[9] * lz + mw[13];
+          const wz = mw[2] * lx + mw[6] * ly + mw[10] * lz + mw[14];
+          const vx = inv[0] * wx + inv[4] * wy + inv[8] * wz + inv[12];
+          const vy = inv[1] * wx + inv[5] * wy + inv[9] * wz + inv[13];
+          const vz = inv[2] * wx + inv[6] * wy + inv[10] * wz + inv[14];
+          const cx = proj[0] * vx + proj[4] * vy + proj[8] * vz + proj[12];
+          const cy = proj[1] * vx + proj[5] * vy + proj[9] * vz + proj[13];
+          const cz = proj[2] * vx + proj[6] * vy + proj[10] * vz + proj[14];
+          const cw = proj[3] * vx + proj[7] * vy + proj[11] * vz + proj[15];
+          if (cw > 1e-4) {
+            const nz = cz / cw;
+            if (nz >= -1.05 && nz <= 1.05) anyFront = true;
+            const nx = cx / cw;
+            const ny = cy / cw;
+            if (nx < minNdcX) minNdcX = nx;
+            if (nx > maxNdcX) maxNdcX = nx;
+            if (ny < minNdcY) minNdcY = ny;
+            if (ny > maxNdcY) maxNdcY = ny;
+          }
+        }
+      }
+    }
+    if (!anyFront) return false;
+    return maxNdcX >= -1.05 && minNdcX <= 1.05 && maxNdcY >= -1.05 && minNdcY <= 1.05;
+  };
+  const hasCoastalKitAncestry = (obj, mats) => {
+    if (Array.isArray(mats) && mats.some((m) => m && typeof m.name === "string" && COASTAL_KIT_MAT_RE.test(m.name))) {
+      return true;
+    }
+    let cur = obj;
+    while (cur) {
+      if (typeof cur.name === "string" && COASTAL_KIT_NAME_RE.test(cur.name)) return true;
+      if (
+        cur.userData &&
+        ((typeof cur.userData.pressmakeKit === "string" && /coastal[_-]?kit/i.test(cur.userData.pressmakeKit)) ||
+          (typeof cur.userData.pressmakeAssetId === "string" && /coastal[_-]?kit/i.test(cur.userData.pressmakeAssetId)))
+      ) {
+        return true;
+      }
+      if (cur === scene) break;
+      cur = cur.parent;
+    }
+    return false;
+  };
+  const hasNonEmptyVisibleGeometry = (node) => {
+    if (!node || !isVisible(node) || isVfx(node) || isOutline(node)) return false;
+    if (isMeshNode(node) && node.geometry) {
+      const isInst = node.isInstancedMesh === true || node.type === "InstancedMesh";
+      const instCount = isInst ? (typeof node.count === "number" ? Math.max(0, Math.floor(node.count)) : 0) : 1;
+      if (instCount > 0) {
+        const pos = node.geometry.attributes && node.geometry.attributes.position;
+        const vCount = pos && typeof pos.count === "number" ? pos.count : 0;
+        if (vCount > 0 || getLocalBox(node.geometry) !== null) return true;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (hasNonEmptyVisibleGeometry(child)) return true;
+      }
+    }
+    return false;
+  };
 
   const heroObject = (() => {
     try {
@@ -409,6 +519,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   let totalOpaqueWorldTris = 0;
   let unlitOpaqueWorldTris = 0;
   let texturedWorldSurfaceCount = 0;
+  let detectedCoastalKitInstances = 0;
   const primitiveCounts = new Map();
   const litMaterials = new Set();
 
@@ -444,6 +555,9 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
         for (const mat of mats) if (!isNonShadowMaterial(mat)) litMaterials.add(mat);
         const outline = isOutline(obj) || (mats.length > 0 && mats.every((m) => m.name === "PressMakeSmoothOutline"));
+        if (!outline && hasCoastalKitAncestry(obj, mats) && isObjectInCameraFrustum(obj, localBox)) {
+          detectedCoastalKitInstances += instances;
+        }
 
         const isSkyOrCloud =
           SKY_ROLE_SET.has(role) ||
@@ -514,6 +628,151 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   let repeatedPrimitiveDressingInstances = 0;
   for (const count of primitiveCounts.values()) {
     if (count >= 4) repeatedPrimitiveDressingInstances += count;
+  }
+
+  // Inspect hero vehicle for visible seated driver & textured/GLB hero craft.
+  let visibleDriverDetected = undefined;
+  let heroUsesTexturesOrGlb = false;
+  if (heroObject && isAncestryVisible(heroObject)) {
+    let heroIsVehicle = false;
+    let driverFound = false;
+    const inspectHeroBrief = (node) => {
+      if (!node || !isVisible(node) || isVfx(node) || isOutline(node)) return;
+      const ud = node.userData || {};
+      const name = typeof node.name === "string" ? node.name : "";
+      const ownRole = getOwnRoleTag(node);
+      if (
+        ud.pressmakeVehicle === true ||
+        ud.pressmakeHeroKind === "vehicle" ||
+        (typeof ud.pressmakeObjectId === "string" && VEHICLE_HERO_RE.test(ud.pressmakeObjectId)) ||
+        VEHICLE_HERO_RE.test(name)
+      ) {
+        heroIsVehicle = true;
+      }
+      if (
+        ud.pressmakeAssetSource === "shared-glb" ||
+        ud.pressmakeAssetSource === "glb" ||
+        typeof ud.pressmakeGlbNodeName === "string" ||
+        typeof ud.pressmakeGlbNodeIndex === "number"
+      ) {
+        heroUsesTexturesOrGlb = true;
+      }
+      if (isMeshNode(node) && node.geometry) {
+        const mats = (Array.isArray(node.material) ? node.material : node.material ? [node.material] : []).filter(Boolean);
+        if (mats.some((m) => !isBasicMaterial(m) && (isTextureLike(m.map) || hasActiveTexture(m)))) {
+          heroUsesTexturesOrGlb = true;
+        }
+      }
+      const isDriverCandidate =
+        ud.pressmakeVisibleDriver === true ||
+        ownRole === "driver" ||
+        (node !== heroObject && DRIVER_NODE_NAME_RE.test(name));
+      if (isDriverCandidate && hasNonEmptyVisibleGeometry(node)) {
+        // Verify at least one visible driver mesh projects inside the camera frustum (rejecting hidden/off-screen dummy nodes).
+        let driverMeshInView = false;
+        const checkDriverMesh = (dn) => {
+          if (driverMeshInView || !dn || !isVisible(dn) || isVfx(dn) || isOutline(dn)) return;
+          if (isMeshNode(dn) && dn.geometry) {
+            const dBox = getLocalBox(dn.geometry);
+            if (!dBox || isObjectInCameraFrustum(dn, dBox)) driverMeshInView = true;
+          }
+          if (Array.isArray(dn.children)) {
+            for (const c of dn.children) checkDriverMesh(c);
+          }
+        };
+        checkDriverMesh(node);
+        if (driverMeshInView) driverFound = true;
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) inspectHeroBrief(child);
+      }
+    };
+    inspectHeroBrief(heroObject);
+    if (driverFound) {
+      visibleDriverDetected = true;
+    } else if (heroIsVehicle) {
+      visibleDriverDetected = false;
+    }
+  }
+
+  // Inspect visible top-level rival/opponent roots for shared GLB / textured fleet cohesion vs primitive blobs.
+  let rivalPrimitiveBlobCount = undefined;
+  let rivalGlbCount = undefined;
+  const rivalRoots = [];
+  const isRivalRootCandidate = (node) => {
+    if (!node || node === scene || heroNodes.has(node)) return false;
+    if (!isVisible(node) || isVfx(node) || isOutline(node)) return false;
+    const name = typeof node.name === "string" ? node.name : "";
+    if (RIVAL_EXCLUDE_RE.test(name)) return false;
+    if (node.userData && node.userData.pressmakeLod === "distant") return false;
+    const ownRole = getOwnRoleTag(node);
+    if (ownRole === "opponent" || ownRole === "rival") return true;
+    const objId = node.userData && typeof node.userData.pressmakeObjectId === "string" ? node.userData.pressmakeObjectId.trim() : "";
+    if (objId && RIVAL_ID_RE.test(objId)) return true;
+    return false;
+  };
+  const findRivalRoots = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (!isVisible(node) || isVfx(node) || isOutline(node)) return;
+    if (isRivalRootCandidate(node)) {
+      rivalRoots.push(node);
+      return;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) findRivalRoots(child);
+    }
+  };
+  findRivalRoots(scene);
+  if (rivalRoots.length > 0) {
+    let glbRivals = 0;
+    let primRivals = 0;
+    for (const root of rivalRoots) {
+      let hasSharedGlb = false;
+      let hasTexturedBodyMesh = false;
+      let hasGeometry = false;
+      const inspectRival = (node) => {
+        if (!node || !isVisible(node) || isVfx(node) || isOutline(node)) return;
+        const ud = node.userData || {};
+        if (
+          ud.pressmakeAssetSource === "shared-glb" ||
+          ud.pressmakeAssetSource === "glb" ||
+          typeof ud.pressmakeGlbNodeName === "string" ||
+          typeof ud.pressmakeGlbNodeIndex === "number"
+        ) {
+          hasSharedGlb = true;
+        }
+        if (isMeshNode(node) && node.geometry) {
+          const isInst = node.isInstancedMesh === true || node.type === "InstancedMesh";
+          const instCount = isInst ? (typeof node.count === "number" ? Math.max(0, Math.floor(node.count)) : 0) : 1;
+          const pos = node.geometry.attributes && node.geometry.attributes.position;
+          const vCount = pos && typeof pos.count === "number" ? pos.count : 0;
+          const localBox = getLocalBox(node.geometry);
+          if (instCount > 0 && (vCount > 0 || localBox !== null)) {
+            hasGeometry = true;
+            const mats = (Array.isArray(node.material) ? node.material : node.material ? [node.material] : []).filter(Boolean);
+            const r = getWorldRadius(node, localBox);
+            const isSmallDecalPlate =
+              /(?:plate|badge|decal|number|sticker)/i.test(node.name || "") ||
+              (r > 0 && r < 0.35 && vCount < 64);
+            if (!isSmallDecalPlate && mats.some((m) => !isBasicMaterial(m) && (isTextureLike(m.map) || hasActiveTexture(m)))) {
+              hasTexturedBodyMesh = true;
+            }
+          }
+        }
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) inspectRival(child);
+        }
+      };
+      inspectRival(root);
+      if (!hasGeometry) continue;
+      if (hasSharedGlb || hasTexturedBodyMesh) {
+        glbRivals += 1;
+      } else if (heroUsesTexturesOrGlb) {
+        primRivals += 1;
+      }
+    }
+    rivalGlbCount = glbRivals;
+    rivalPrimitiveBlobCount = primRivals;
   }
 
   const shadowMapEnabled = Boolean(renderer && renderer.shadowMap && renderer.shadowMap.enabled === true);
@@ -777,6 +1036,10 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     ...(heroClipped !== undefined ? { heroClipped } : {}),
     ...(worldLuminanceSpreadP95P10 !== undefined ? { worldLuminanceSpreadP95P10 } : {}),
     ...(heroLuminanceSpreadP95P10 !== undefined ? { heroLuminanceSpreadP95P10 } : {}),
+    detectedCoastalKitInstances,
+    ...(visibleDriverDetected !== undefined ? { visibleDriverDetected } : {}),
+    ...(rivalPrimitiveBlobCount !== undefined ? { rivalPrimitiveBlobCount } : {}),
+    ...(rivalGlbCount !== undefined ? { rivalGlbCount } : {}),
     defects: [],
   };
 })()`;

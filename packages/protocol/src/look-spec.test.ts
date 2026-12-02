@@ -7,12 +7,18 @@ import {
   LookSpecSchema,
   PlaytestEvidenceSchema,
   VisualAssessmentSchema,
+  ExperienceProbeSchema,
   evaluatePromotionGate,
+  evaluateSceneAuditFindings,
   formatLookSpecPromptBlock,
   formatPlaytestFailureDiagnosisZh,
   getLookSpecForPreset,
+  getRecommendedArtKitMaterializeIds,
+  resolveBriefFidelityPolicy,
   resolveLookSpecForPrompt,
+  resolveProjectSceneAuditPolicy,
   resolveSceneAuditPolicy,
+  resolveWorldThemeForPrompt,
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "./index.js";
@@ -269,5 +275,127 @@ describe("Authoritative Visual Craft Gate in evaluatePromotionGate", () => {
       evidence: { ...baseEvidence, promotable: false, verificationLevel: "failed" },
     });
     expect(diagnosis.itemsZh.some((line) => line.includes("视觉美术评审"))).toBe(true);
+  });
+});
+
+describe("Theme decoupling, BriefFidelityPolicy, and KartRider ExperienceProbe", () => {
+  it("decouples non-coastal stylized-cel worlds from coastal_kit and honors explicit coastal & negation cues", () => {
+    const kartZh = resolveLookSpecForPrompt("我想要一个类似跑跑卡丁车一样的游戏，画面角色和漂移手感都要一样", "three-3d");
+    expect(kartZh.presetId).toBe("stylized-cel");
+    expect(kartZh.worldTheme).toBe("cartoon-circuit");
+    expect(kartZh.iblPreset).toBe("alpine-day");
+    expect(getRecommendedArtKitMaterializeIds(kartZh)).not.toContain("models/coastal_kit");
+    expect(getRecommendedArtKitMaterializeIds(kartZh)).not.toContain("pbr/asphalt/diff");
+
+    const kartEn = resolveLookSpecForPrompt("A race like KartRider", "three-3d");
+    expect(kartEn.worldTheme).toBe("cartoon-circuit");
+
+    const coastalKart = resolveLookSpecForPrompt("海滨卡丁车漂移赛，沿着地中海海湾跑", "three-3d");
+    expect(coastalKart.worldTheme).toBe("coastal");
+    expect(getRecommendedArtKitMaterializeIds(coastalKart)).toContain("models/coastal_kit");
+    const coastalKartFidelity = resolveBriefFidelityPolicy("海滨卡丁车漂移赛，沿着地中海海湾跑", "stylized-cel");
+    expect(coastalKartFidelity.excludeCoastalKit).toBe(false);
+    expect(coastalKartFidelity.requiresVisibleDriver).toBe(true);
+
+    const beachKart = resolveLookSpecForPrompt("海边卡丁车", "three-3d");
+    expect(beachKart.worldTheme).toBe("coastal");
+    expect(resolveBriefFidelityPolicy("海边卡丁车", "stylized-cel").excludeCoastalKit).toBe(false);
+
+    const avoidNeonKart = resolveLookSpecForPrompt(
+      "A bright kart racing game. Avoid cyberpunk, neon city and wet night.",
+      "three-3d",
+    );
+    expect(avoidNeonKart.presetId).toBe("stylized-cel");
+    expect(avoidNeonKart.worldTheme).toBe("cartoon-circuit");
+
+    const hintNight = resolveLookSpecForPrompt("A calm forest exploration game", "three-3d", "rainy neon night street");
+    expect(hintNight.presetId).toBe("unbound-neon");
+    const hintNightAudit = resolveProjectSceneAuditPolicy("A calm forest exploration game", hintNight.presetId, "custom-3d-runtime", "moonlit nocturnal forest");
+    expect(hintNightAudit.lighting).toBe("nocturnal");
+
+    const noBeachKart = resolveLookSpecForPrompt("不要海边的跑跑卡丁车，做卡通城镇赛道", "three-3d");
+    expect(noBeachKart.worldTheme).toBe("cartoon-circuit");
+    expect(resolveBriefFidelityPolicy("不要海边的跑跑卡丁车，做卡通城镇赛道", "stylized-cel").excludeCoastalKit).toBe(true);
+
+    const pottery = resolveLookSpecForPrompt("3D clay pottery on a wheel", "three-3d");
+    expect(pottery.worldTheme).toBe("daylight-general");
+    expect(getRecommendedArtKitMaterializeIds(pottery)).not.toContain("models/coastal_kit");
+
+    expect(resolveWorldThemeForPrompt("A cartoon race", "stylized-cel", "Mediterranean coastal cliffs")).toBe("coastal");
+  });
+
+  it("evaluates OFF_BRIEF_THEME_KIT and HERO_OR_FLEET_COHESION with policy-aware severities", () => {
+    const policy = resolveProjectSceneAuditPolicy("我想要一个类似跑跑卡丁车一样的游戏", "stylized-cel", "street-racer-3d");
+    expect(policy.worldTheme).toBe("cartoon-circuit");
+    expect(policy.briefFidelity?.excludeCoastalKit).toBe(true);
+    expect(policy.briefFidelity?.requiresVisibleDriver).toBe(true);
+
+    const findings = evaluateSceneAuditFindings(
+      {
+        probeDetected: true,
+        shadowMapEnabled: true,
+        activeShadowLightCount: 1,
+        visibleShadowCasterCount: 4,
+        visibleShadowReceiverCount: 4,
+        shadowReceiverDeltaRatio: 0.08,
+        unlitOpaqueWorldMeshRatio: 0,
+        unlitOpaqueWorldTriangleRatio: 0,
+        repeatedPrimitiveDressingInstances: 0,
+        texturedWorldSurfaceCount: 4,
+        heroViewportWidthRatio: 0.22,
+        worldLuminanceSpreadP95P10: 0.4,
+        detectedCoastalKitInstances: 6,
+        visibleDriverDetected: false,
+        rivalPrimitiveBlobCount: 3,
+        rivalGlbCount: 0,
+      },
+      "stylized-cel",
+      policy,
+    );
+    expect(findings.find((f) => f.code === "OFF_BRIEF_THEME_KIT")?.severity).toBe("blocking");
+    const driverBlocking = findings.filter((f) => f.code === "HERO_OR_FLEET_COHESION" && f.severity === "blocking");
+    expect(driverBlocking).toHaveLength(2); // missing visible driver + primitive rivals under requiresCohesiveFleet
+
+    // Fail-closed when required driver or coastal observation is omitted, and mixed primitive+GLB rivals still block when cohesive fleet is required.
+    const omittedFindings = evaluateSceneAuditFindings(
+      {
+        probeDetected: true,
+        shadowMapEnabled: true,
+        activeShadowLightCount: 1,
+        visibleShadowCasterCount: 4,
+        visibleShadowReceiverCount: 4,
+        shadowReceiverDeltaRatio: 0.08,
+        unlitOpaqueWorldMeshRatio: 0,
+        unlitOpaqueWorldTriangleRatio: 0,
+        repeatedPrimitiveDressingInstances: 0,
+        texturedWorldSurfaceCount: 4,
+        heroViewportWidthRatio: 0.22,
+        worldLuminanceSpreadP95P10: 0.4,
+        rivalPrimitiveBlobCount: 1,
+        rivalGlbCount: 2,
+      },
+      "stylized-cel",
+      policy,
+    );
+    expect(omittedFindings.some((f) => f.code === "OFF_BRIEF_THEME_KIT" && f.severity === "blocking")).toBe(true);
+    expect(omittedFindings.filter((f) => f.code === "HERO_OR_FLEET_COHESION" && f.severity === "blocking")).toHaveLength(2);
+  });
+
+  it("accepts Shift/Control keys, desktop chords, and mobile multiTap in ExperienceProbeSchema", () => {
+    const parsed = ExperienceProbeSchema.parse({
+      action: "Hold throttle + steer + ShiftLeft to tap-drift, then tap ArrowUp for mini-turbo",
+      expected: "Kart drifts cleanly and triggers mini-turbo",
+      desktop: [
+        { type: "chord", codes: ["ArrowUp", "ArrowRight", "ShiftLeft"], holdMs: 180 },
+        { type: "key", code: "ArrowUp", holdMs: 250 },
+        { type: "key", code: "ControlLeft", holdMs: 120 },
+      ],
+      mobile: [
+        { type: "multiTap", points: [{ target: "steer-right" }, { target: "drift" }], holdMs: 200 },
+        { type: "tap", at: { target: "boost" } },
+      ],
+    });
+    expect(parsed.desktop).toHaveLength(3);
+    expect(parsed.mobile).toHaveLength(2);
   });
 });

@@ -13,6 +13,13 @@ import {
 
 const DEFAULT_RPC_TIMEOUT_MS = 45_000;
 
+export const CODEX_MEMORY_ISOLATION_VERSION = 1;
+export const CODEX_ISOLATION_CONFIG = {
+  "features.memories": false,
+  "memories.use_memories": false,
+  "memories.generate_memories": false,
+} as const;
+
 export class CodexCompatibilityError extends Error {
   readonly code = "CODEX_INCOMPATIBLE" as const;
   constructor(message: string) {
@@ -409,7 +416,10 @@ export async function checkCodexCompatibility(
     { cwd: probeDir },
     timeoutMs,
   );
-  const config: Record<string, unknown> = { notify: [] };
+  const config: Record<string, unknown> = {
+    notify: [],
+    ...CODEX_ISOLATION_CONFIG,
+  };
   const allMcpServers = Object.keys(asRecord(read?.config?.mcp_servers) ?? {}).sort();
   for (const name of allMcpServers) {
     config[`mcp_servers.${name}.enabled`] = false;

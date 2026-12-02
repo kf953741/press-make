@@ -494,12 +494,12 @@ export function routePromptToArchetype(
   const engine = opts?.preferredEngineId ?? (/\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?\b|\bgdscript\b/i.test(text) ? "godot-4"
     : /\bphaser\b/i.test(text) ? "phaser-2d" : /\bthree(?:\.js)?\b|\bwebgpu\b/i.test(text) ? "three-3d"
     : dimension === 3 ? "three-3d" : dimension === 2 || implicit2D ? "phaser-2d" : undefined);
-  const wants3D = dimension === 3 || /滑雪|滑沙|滑翔|赛车|飙车|超跑|极品飞车|水翼竞速|卡丁|第一人称|第三人称|开放世界|追尾视角/i.test(text);
+  const wants3D = dimension === 3 || /滑雪|滑沙|滑翔|赛车|飙车|超跑|极品飞车|水翼竞速|卡丁|跑跑卡丁车|马里奥赛车|第一人称|第三人称|开放世界|追尾视角|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b/i.test(text);
   const wantsPortrait = /9:16|竖屏|试玩广告|单指/i.test(text);
 
   if ((!engine || engine === "three-3d") && dimension !== 2) {
-    const street = text.match(/极品飞车|赛车|飙车|漂移.*氮气|氮气.*漂移|\bneed\s*for\s*speed\b|\b(?:street|drift|car)\s*rac(?:e[rs]?|ing)\b|\brace\s*cars?\b/gi) ?? [];
-    const streetDetails = text.match(/超跑|卡丁|\bnfs\b|\bsupercars?\b|\bnitro\b|\basphalt\b/gi) ?? [];
+    const street = text.match(/跑跑卡丁车|卡丁车|马里奥赛车|极品飞车|赛车|飙车|漂移.*氮气|氮气.*漂移|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\s*(?:rac(?:e[rs]?|ing)|drift|game)?\b|\bneed\s*for\s*speed\b|\b(?:street|drift|car)\s*rac(?:e[rs]?|ing)\b|\brace\s*cars?\b/gi) ?? [];
+    const streetDetails = text.match(/超跑|卡丁|\bnfs\b|\bsupercars?\b|\bnitro\b|\basphalt\b|\bkarts?\b/gi) ?? [];
     const ocean = text.match(/水翼(?:艇|竞速)?|海上.*冲浪|\bhydrofoils?\b|\btidebreaker\b|\bocean\s*surf(?:ing)?\b|\bwave[ -]rid(?:e[rs]?|ing)\b/gi) ?? [];
     const oceanDetails = text.match(/海蚀拱门|点亮灯塔|灯塔|\bsea\s*arch\b|\blighthouses?\b/gi) ?? [];
     const runtimeMatch = (

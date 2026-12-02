@@ -1184,7 +1184,7 @@ export function inPageQualityInputTarget(hasTouch: boolean): string {
 }
 
 export type QualityInputCommand =
-  | [method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown" | "keyUp"; key: string; code: string; windowsVirtualKeyCode: number }]
+  | [method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown" | "keyUp"; key: string; code: string; windowsVirtualKeyCode: number; modifiers?: number; location?: number }]
   | [method: "Input.dispatchMouseEvent", params: { type: "mousePressed" | "mouseMoved" | "mouseReleased"; x: number; y: number; button: "left"; buttons?: number; clickCount?: number }]
   | [method: "Input.dispatchTouchEvent", params: { type: "touchStart" | "touchMove" | "touchEnd"; touchPoints: { x: number; y: number; id: number }[] }];
 

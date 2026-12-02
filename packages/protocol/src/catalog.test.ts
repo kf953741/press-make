@@ -158,3 +158,18 @@ it("offers Forward+ as an explicit Godot starter while preserving existing promp
   expect(resolvePromptStart("A 3D rainy racing game with nitro").engineId).toBe("three-3d");
   expect(resolvePromptStart("A 2D lantern side-scroller").engineId).toBe("phaser-2d");
 });
+
+it("routes both Chinese and English KartRider / kart racing prompts to three-3d street-racer-3d", () => {
+  for (const prompt of [
+    "我想要一个类似跑跑卡丁车一样的游戏。画面、画风，还有角色，都和跑跑卡丁车一样。还有赛车的漂移手感。",
+    "卡丁车",
+    "A race like KartRider",
+    "Make a Mario Kart style drift game",
+    "A colorful go-kart racing game with boost pads",
+  ]) {
+    const routed = routePromptToArchetype(prompt);
+    expect(routed.engineId, prompt).toBe("three-3d");
+    expect(routed.archetypeId, prompt).toBe("street-racer-3d");
+    expect(routed.lookPreset, prompt).toBe("stylized-cel");
+  }
+});

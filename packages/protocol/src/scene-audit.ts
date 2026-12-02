@@ -21,6 +21,8 @@ export const SceneAuditDefectCodeSchema = z.enum([
   "UNTEXTURED_WORLD_SURFACES",
   "HERO_FRAMING_OFF",
   "LOW_WORLD_CONTRAST",
+  "OFF_BRIEF_THEME_KIT",
+  "HERO_OR_FLEET_COHESION",
 ]);
 export type SceneAuditDefectCode = z.infer<typeof SceneAuditDefectCodeSchema>;
 
@@ -59,6 +61,10 @@ export const SceneAuditViewportReportSchema = z
     heroClipped: z.boolean().optional(),
     worldLuminanceSpreadP95P10: z.number().finite().min(0).max(1).optional(),
     heroLuminanceSpreadP95P10: z.number().finite().min(0).max(1).optional(),
+    detectedCoastalKitInstances: z.number().int().min(0).optional(),
+    visibleDriverDetected: z.boolean().optional(),
+    rivalPrimitiveBlobCount: z.number().int().min(0).optional(),
+    rivalGlbCount: z.number().int().min(0).optional(),
     defects: z.array(SceneAuditFindingSchema).default([]),
   })
   .strict();
@@ -232,6 +238,58 @@ export function evaluateSceneAuditFindings(
     });
   }
 
+  // 7. Off-brief coastal kit check (fail-closed when trusted briefFidelity excludes coastal kit).
+  if (policy?.briefFidelity?.excludeCoastalKit && audit.detectedCoastalKitInstances === undefined) {
+    findings.push({
+      code: "OFF_BRIEF_THEME_KIT",
+      severity: "blocking",
+      message: `Non-coastal "${policy.briefFidelity.worldTheme}" policy requires coastal-kit audit verification, but detectedCoastalKitInstances was omitted`,
+      metric: 0,
+    });
+  } else {
+    const coastalCount = audit.detectedCoastalKitInstances ?? 0;
+    if (coastalCount > 0) {
+      if (policy?.briefFidelity?.excludeCoastalKit) {
+        findings.push({
+          code: "OFF_BRIEF_THEME_KIT",
+          severity: "blocking",
+          message: `Off-brief Mediterranean coastal_kit assets (${coastalCount}) detected in non-coastal "${policy.briefFidelity.worldTheme}" project`,
+          metric: coastalCount,
+        });
+      } else if (policy?.worldTheme && policy.worldTheme !== "coastal") {
+        findings.push({
+          code: "OFF_BRIEF_THEME_KIT",
+          severity: "warning",
+          message: `Coastal kit assets (${coastalCount}) detected in "${policy.worldTheme}" scene; verify scenery matches creator brief`,
+          metric: coastalCount,
+        });
+      }
+    }
+  }
+
+  // 8. Visible seated driver (fail-closed when required) & player/opponent fleet visual cohesion.
+  if (policy?.briefFidelity?.requiresVisibleDriver && audit.visibleDriverDetected !== true) {
+    findings.push({
+      code: "HERO_OR_FLEET_COHESION",
+      severity: "blocking",
+      message:
+        audit.visibleDriverDetected === false
+          ? "Creator brief requires a visible driver/character, but no mounted visible driver was detected on the hero vehicle"
+          : "Creator brief requires a visible driver/character, but live scene audit did not confirm a visible mounted driver",
+      metric: 0,
+    });
+  }
+  const rivalPrimitiveBlobs = audit.rivalPrimitiveBlobCount ?? 0;
+  if (rivalPrimitiveBlobs > 0) {
+    const blocking = Boolean(policy?.briefFidelity?.requiresCohesiveFleet);
+    findings.push({
+      code: "HERO_OR_FLEET_COHESION",
+      severity: blocking ? "blocking" : "warning",
+      message: `Detected ${rivalPrimitiveBlobs} untextured primitive-style rival vehicle(s); clone the shared vehicle asset with distinct livery so fleet art stays cohesive`,
+      metric: rivalPrimitiveBlobs,
+    });
+  }
+
   return findings;
 }
 
@@ -269,6 +327,18 @@ export function normalizeSceneAuditViewportReport(
       : {}),
     ...(audit.heroLuminanceSpreadP95P10 !== undefined
       ? { heroLuminanceSpreadP95P10: audit.heroLuminanceSpreadP95P10 }
+      : {}),
+    ...(audit.detectedCoastalKitInstances !== undefined
+      ? { detectedCoastalKitInstances: audit.detectedCoastalKitInstances }
+      : {}),
+    ...(audit.visibleDriverDetected !== undefined
+      ? { visibleDriverDetected: audit.visibleDriverDetected }
+      : {}),
+    ...(audit.rivalPrimitiveBlobCount !== undefined
+      ? { rivalPrimitiveBlobCount: audit.rivalPrimitiveBlobCount }
+      : {}),
+    ...(audit.rivalGlbCount !== undefined
+      ? { rivalGlbCount: audit.rivalGlbCount }
       : {}),
     defects,
   });

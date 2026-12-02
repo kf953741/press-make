@@ -423,7 +423,12 @@ export function formatInvokedSkillsPromptBlock(skills: readonly LoadedSkillEntry
   return sections.join("\n").trim();
 }
 
-export function resolveInvokedSkills(prompt: string, skills: readonly LoadedSkillEntry[], project: ProjectMeta) {
+export function resolveInvokedSkills(
+  prompt: string,
+  skills: readonly LoadedSkillEntry[],
+  project: ProjectMeta,
+  opts?: { artDirectionHint?: string },
+) {
   const bySlug = new Map(skills.map((skill) => [skill.slug, skill]));
   const explicitSkills = parseSkillMentions(prompt, [...bySlug.keys()]);
   const engineId = project.engineId;
@@ -449,12 +454,22 @@ export function resolveInvokedSkills(prompt: string, skills: readonly LoadedSkil
         project.lookPreset === "godot-forward-plus" ||
         route.archetypeId.endsWith("3d") ||
         route.archetypeId === "custom-3d-runtime"));
+  const worldTheme = project.worldTheme ?? project.sceneAuditPolicy?.worldTheme;
+  const artDirectionHint = opts?.artDirectionHint?.trim() || undefined;
   const lookSpec = is3dProject
     ? project.engineId === "godot-4"
-      ? getLookSpecForPreset("godot-forward-plus", { prompt })
+      ? getLookSpecForPreset("godot-forward-plus", {
+          prompt,
+          ...(worldTheme ? { worldTheme } : {}),
+          ...(artDirectionHint ? { artDirectionHint } : {}),
+        })
       : project.lookPreset
-        ? getLookSpecForPreset(project.lookPreset, { prompt })
-        : resolveLookSpecForPrompt(prompt, project.engineId)
+        ? getLookSpecForPreset(project.lookPreset, {
+            prompt,
+            ...(worldTheme ? { worldTheme } : {}),
+            ...(artDirectionHint ? { artDirectionHint } : {}),
+          })
+        : resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
     : undefined;
   const lookSpecBlock = lookSpec ? formatLookSpecPromptBlock(lookSpec) : "";
   const fingerprints = invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]);

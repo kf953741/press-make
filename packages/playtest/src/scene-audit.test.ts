@@ -9,11 +9,15 @@ import {
   VISUAL_CRAFT_POLICY,
   evaluatePromotionGate,
   evaluateSceneAuditFindings,
+  resolveProjectSceneAuditPolicy,
   resolveSceneAuditPolicy,
+  type ExperienceProbe,
   type GameSnapshot,
+  type InputTraceStep,
   type LookPresetId,
   type PlaytestProfile,
   type RuntimeEnvironmentInfo,
+  type SceneAuditPolicy,
   type SceneAuditViewportReport,
 } from "@pressmake/protocol";
 import { chromium, type Browser, type Page } from "playwright-core";
@@ -28,6 +32,7 @@ import {
   persistViewportQualityFrames,
   type ViewportQuality,
 } from "./quality-gate.js";
+import { replayControlDuration, replayExperience } from "./experience-replay.js";
 import { IN_PAGE_RUN_SCENE_AUDIT_FN, parseSceneAuditViewportReport } from "./scene-audit.js";
 
 function crc32(buf: Buffer): number {
@@ -234,14 +239,18 @@ function makeSphericalVertices(radius: number, count = 24): Float32Array {
   return arr;
 }
 
-function runInPageAudit(probe: unknown, lookPreset?: LookPresetId): SceneAuditViewportReport {
+function runInPageAudit(
+  probe: unknown,
+  lookPreset?: LookPresetId,
+  policy?: SceneAuditPolicy,
+): SceneAuditViewportReport {
   const ctx = createContext({
     __PRESSMAKE_SCENE_PROBE__: probe && { ...(probe as object), createAuditRenderTarget: mockTarget },
     __pmGetGameplayAuditContext: ({ renderer }: { renderer?: ReturnType<typeof makeMockRenderer> }) => renderer?.getContext() ?? {},
   });
   ctx.window = ctx;
   const raw = runInContext(IN_PAGE_RUN_SCENE_AUDIT_FN, ctx);
-  const parsed = parseSceneAuditViewportReport(raw, "desktop", lookPreset);
+  const parsed = parseSceneAuditViewportReport(raw, "desktop", lookPreset, policy);
   expect(parsed).toBeDefined();
   return parsed!;
 }
@@ -1348,5 +1357,524 @@ describe("Three.js r174 scene audit in Chromium WebGL2", () => {
     })()`) as number[][];
     for (const pixel of pixels) expect(Math.max(...pixel.slice(0, 3))).toBeGreaterThan(40);
     expect(pixels[0]).toEqual(pixels[1]);
+  });
+
+  it("replays desktop ShiftLeft chord and mobile multiTap on real Chromium buttons with trusted events", async () => {
+    const mobilePage = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    try {
+      await mobilePage.setContent(`
+        <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>
+        <style>
+          body { margin: 0; }
+          button { position: fixed; width: 120px; height: 80px; touch-action: none; }
+          #steer { left: 20px; bottom: 40px; }
+          #drift { right: 20px; bottom: 40px; }
+        </style>
+        <button id="steer" data-pm-action="steer-right">RIGHT</button>
+        <button id="drift" data-pm-action="drift">DRIFT</button>
+        <script>
+          const heldKeys = new Set();
+          const heldTouches = new Set();
+          let chordActive = false;
+          let multiTouchActive = false;
+          let tick = 1;
+          setInterval(() => { tick += 1; }, 16);
+          window.addEventListener("keydown", (e) => {
+            if (!e.isTrusted) return;
+            heldKeys.add(e.code);
+            if (heldKeys.has("ArrowUp") && heldKeys.has("ArrowRight") && heldKeys.has("ShiftLeft")) {
+              chordActive = true;
+            }
+          });
+          window.addEventListener("keyup", (e) => { heldKeys.delete(e.code); });
+          for (const id of ["steer", "drift"]) {
+            const el = document.getElementById(id);
+            el.addEventListener("pointerdown", (e) => {
+              if (!e.isTrusted) return;
+              heldTouches.add(id);
+              if (heldTouches.has("steer") && heldTouches.has("drift")) multiTouchActive = true;
+            });
+            el.addEventListener("pointerup", () => { heldTouches.delete(id); });
+            el.addEventListener("touchstart", (e) => {
+              if (!e.isTrusted) return;
+              heldTouches.add(id);
+              if (heldTouches.has("steer") && heldTouches.has("drift")) multiTouchActive = true;
+            });
+            el.addEventListener("touchend", () => { heldTouches.delete(id); });
+          }
+          window.__PRESSMAKE__ = {
+            getSnapshot: () => ({
+              schemaVersion: 1,
+              phase: "playing",
+              seed: 42,
+              sceneId: "main",
+              tick,
+              metrics: {
+                chordActive,
+                multiTouchActive,
+                heldKeyCount: heldKeys.size,
+                heldTouchCount: heldTouches.size,
+              },
+              objects: [],
+              recentEvents: [],
+            }),
+          };
+        </script>
+      `);
+      const cdp = await mobilePage.context().newCDPSession(mobilePage);
+      try {
+        const driver = {
+          send: (method: any, args: any) => cdp.send(method, args),
+          evaluate: (script: string) => mobilePage.evaluate(script),
+          readSnapshot: () => mobilePage.evaluate(() => (window as any).__PRESSMAKE__.getSnapshot()),
+          pause: (ms: number) => mobilePage.waitForTimeout(ms),
+        };
+        const chordProbe: ExperienceProbe = {
+          action: "Hold throttle + steer + ShiftLeft drift chord",
+          expected: "Kart enters drift while holding ArrowUp+ArrowRight+ShiftLeft",
+          metric: { name: "chordActive", equals: true },
+          desktop: [{ type: "chord", codes: ["ArrowUp", "ArrowRight", "ShiftLeft"], holdMs: 140 }],
+          mobile: [{ type: "multiTap", points: [{ target: "steer-right" }, { target: "drift" }], holdMs: 140 }],
+        };
+        const desktopTrace: InputTraceStep[] = [];
+        const chordSummary = await replayExperience(
+          chordProbe,
+          { id: "desktop", width: 390, height: 844, isMobile: false, hasTouch: false },
+          driver,
+          desktopTrace,
+        );
+        expect(chordSummary).toContain("Observed chordActive");
+        expect((await driver.readSnapshot()).metrics.heldKeyCount).toBe(0);
+
+        const mobileProbe: ExperienceProbe = {
+          ...chordProbe,
+          metric: { name: "multiTouchActive", equals: true },
+        };
+        const mobileTrace: InputTraceStep[] = [];
+        const touchSummary = await replayExperience(
+          mobileProbe,
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+          driver,
+          mobileTrace,
+        );
+        expect(touchSummary).toContain("Observed multiTouchActive");
+        expect((await driver.readSnapshot()).metrics.heldTouchCount).toBe(0);
+      } finally {
+        await cdp.detach().catch(() => {});
+      }
+    } finally {
+      await mobilePage.close();
+    }
+  });
+});
+
+describe("Phase 5 brief-fidelity observers & ExperienceProbe chord/multiTap replay", () => {
+  const makeLitKartScene = (opts: {
+    includeCoastalKit?: boolean;
+    includeVisibleDriver?: boolean;
+    driverHidden?: boolean;
+    rivals?: "none" | "primitive-blobs" | "shared-glb";
+    nonVehicleHero?: boolean;
+  }) => {
+    const camera = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 10);
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.6 };
+    const road = {
+      type: "Mesh",
+      name: "StylizedCircuitRoad",
+      visible: true,
+      receiveShadow: true,
+      userData: { pressmakeRole: "road" },
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 2400 } }, index: { count: 7200 } },
+      material: { type: "MeshToonMaterial", map: { isTexture: true } },
+    };
+    const heroChildren: any[] = [
+      {
+        type: "Mesh",
+        name: opts.nonVehicleHero ? "CrystalCore" : "KartChassis",
+        visible: true,
+        castShadow: true,
+        receiveShadow: true,
+        matrixWorld: makeIdentityMatrix4(0, 0, 0),
+        geometry: {
+          type: "BufferGeometry",
+          attributes: { position: { count: 2800 } },
+          index: { count: 8400 },
+          boundingBox: { min: { x: -1.6, y: 0, z: -2.0 }, max: { x: 1.6, y: 1.2, z: 2.0 } },
+        },
+        material: { type: "MeshToonMaterial", map: { isTexture: true } },
+      },
+    ];
+    if (opts.includeVisibleDriver) {
+      heroChildren.push({
+        type: "Group",
+        name: "ChibiDriver",
+        visible: !opts.driverHidden,
+        userData: { pressmakeRole: "driver", pressmakeVisibleDriver: true },
+        children: [
+          {
+            type: "Mesh",
+            name: "DriverMergedBody",
+            visible: true,
+            castShadow: true,
+            geometry: {
+              type: "BufferGeometry",
+              attributes: { position: { count: 620 } },
+              index: { count: 1860 },
+              boundingBox: { min: { x: -0.4, y: 0.6, z: -0.4 }, max: { x: 0.4, y: 1.5, z: 0.4 } },
+            },
+            material: { type: "MeshToonMaterial" },
+          },
+        ],
+      });
+    }
+    const hero = {
+      type: "Group",
+      name: opts.nonVehicleHero ? "CrystalOrbHero" : "PressMakeHeroRoot",
+      visible: true,
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      children: heroChildren,
+    };
+    const children: any[] = [sunLight, hero, road];
+    if (opts.includeCoastalKit) {
+      children.push(
+        {
+          type: "Group",
+          name: "Mediterranean_Villa",
+          visible: true,
+          children: [
+            {
+              type: "Mesh",
+              name: "VillaWall",
+              visible: true,
+              castShadow: true,
+              receiveShadow: true,
+              geometry: { type: "BufferGeometry", attributes: { position: { count: 900 } }, index: { count: 2700 } },
+              material: { type: "MeshToonMaterial", map: { isTexture: true } },
+            },
+          ],
+        },
+        {
+          type: "InstancedMesh",
+          isInstancedMesh: true,
+          name: "Pine_Cluster_A",
+          visible: true,
+          count: 6,
+          castShadow: true,
+          geometry: { type: "BufferGeometry", attributes: { position: { count: 1200 } }, index: { count: 3600 } },
+          material: { type: "MeshToonMaterial", map: { isTexture: true } },
+        },
+      );
+    }
+    if (opts.rivals === "primitive-blobs") {
+      for (let i = 1; i <= 2; i++) {
+        children.push({
+          type: "Group",
+          name: `OpponentKart_${i}`,
+          visible: true,
+          userData: { pressmakeRole: "opponent", pressmakeObjectId: `rival-${i}` },
+          children: [
+            {
+              type: "Mesh",
+              name: "MergedUntexturedBlob",
+              visible: true,
+              castShadow: true,
+              geometry: { type: "BufferGeometry", attributes: { position: { count: 1400 } }, index: { count: 4200 } },
+              material: { type: "MeshStandardMaterial" },
+            },
+          ],
+        });
+      }
+    } else if (opts.rivals === "shared-glb") {
+      for (let i = 1; i <= 2; i++) {
+        children.push({
+          type: "Group",
+          name: `OpponentKart_${i}`,
+          visible: true,
+          userData: { pressmakeRole: "opponent", pressmakeObjectId: `rival-${i}`, pressmakeAssetSource: "shared-glb" },
+          children: [
+            {
+              type: "Mesh",
+              name: "SharedKartBody",
+              visible: true,
+              castShadow: true,
+              geometry: { type: "BufferGeometry", attributes: { position: { count: 2800 } }, index: { count: 8400 } },
+              material: { type: "MeshToonMaterial", map: { isTexture: true } },
+            },
+          ],
+        });
+      }
+    }
+    const scene = { type: "Scene", visible: true, children };
+    linkParents(scene);
+    const renderer = makeMockRenderer({
+      shadowMapEnabled: true,
+      pixelColor: (x, y, shadowsOn) => {
+        if (y < 7) return [130, 205, 250];
+        if (shadowsOn && x >= 10 && x <= 20 && y >= 10 && y <= 15) return [42, 46, 78];
+        return [180, 195, 210];
+      },
+    });
+    return { renderer, scene, camera, hero };
+  };
+
+  const kartPolicy = resolveProjectSceneAuditPolicy(
+    "我想要一个类似跑跑卡丁车一样的游戏，Q版卡通赛璐璐画风",
+    "stylized-cel",
+    "street-racer-3d",
+  );
+  const kartProfile: PlaytestProfile = {
+    ...PROFILE_CEL,
+    archetypeId: "street-racer-3d",
+    worldTheme: "cartoon-circuit",
+    sceneAuditPolicy: kartPolicy,
+  };
+
+  it("blocks OFF_BRIEF_THEME_KIT when coastal_kit assets appear in a cartoon-circuit project", async () => {
+    const { renderer, scene, camera, hero } = makeLitKartScene({
+      includeCoastalKit: true,
+      includeVisibleDriver: true,
+      rivals: "shared-glb",
+    });
+    const audit = runInPageAudit({ renderer, scene, camera, getHeroObject: () => hero }, "stylized-cel", kartPolicy);
+    expect(audit.detectedCoastalKitInstances).toBe(7);
+    expect(audit.defects).toContainEqual(
+      expect.objectContaining({ code: "OFF_BRIEF_THEME_KIT", severity: "blocking", metric: 7 }),
+    );
+    const evidence = await runFinalizedFixture({ profile: kartProfile, sceneAudit: audit });
+    expect(evidence.promotable).toBe(false);
+    expect(evidence.visualAssessment?.verdict).toBe("rejected");
+    expect(evidence.sceneAudit?.blockingDefectCodes).toContain("OFF_BRIEF_THEME_KIT");
+  });
+
+  it("blocks missing visible driver on hero vehicle and passes when driver is visibly mounted; leaves non-vehicle undefined", async () => {
+    const nonVeh = makeLitKartScene({ nonVehicleHero: true });
+    const nonVehAudit = runInPageAudit(
+      { renderer: nonVeh.renderer, scene: nonVeh.scene, camera: nonVeh.camera, getHeroObject: () => nonVeh.hero },
+      "stylized-cel",
+    );
+    expect(nonVehAudit.visibleDriverDetected).toBeUndefined();
+
+    const missingDriver = makeLitKartScene({ includeVisibleDriver: false, rivals: "shared-glb" });
+    const missingAudit = runInPageAudit(
+      { renderer: missingDriver.renderer, scene: missingDriver.scene, camera: missingDriver.camera, getHeroObject: () => missingDriver.hero },
+      "stylized-cel",
+      kartPolicy,
+    );
+    expect(missingAudit.visibleDriverDetected).toBe(false);
+    expect(missingAudit.defects).toContainEqual(
+      expect.objectContaining({ code: "HERO_OR_FLEET_COHESION", severity: "blocking" }),
+    );
+    const rejectedEvidence = await runFinalizedFixture({ profile: kartProfile, sceneAudit: missingAudit });
+    expect(rejectedEvidence.promotable).toBe(false);
+    expect(rejectedEvidence.visualAssessment?.verdict).toBe("rejected");
+    expect(rejectedEvidence.visualAssessment?.subscores.heroSilhouette).toBeLessThanOrEqual(30);
+
+    const hiddenDriver = makeLitKartScene({ includeVisibleDriver: true, driverHidden: true, rivals: "shared-glb" });
+    const hiddenAudit = runInPageAudit(
+      { renderer: hiddenDriver.renderer, scene: hiddenDriver.scene, camera: hiddenDriver.camera, getHeroObject: () => hiddenDriver.hero },
+      "stylized-cel",
+      kartPolicy,
+    );
+    expect(hiddenAudit.visibleDriverDetected).toBe(false);
+
+    const visibleDriver = makeLitKartScene({ includeVisibleDriver: true, rivals: "shared-glb" });
+    const passAudit = runInPageAudit(
+      { renderer: visibleDriver.renderer, scene: visibleDriver.scene, camera: visibleDriver.camera, getHeroObject: () => visibleDriver.hero },
+      "stylized-cel",
+      kartPolicy,
+    );
+    expect(passAudit.visibleDriverDetected).toBe(true);
+    expect(passAudit.rivalGlbCount).toBe(2);
+    expect(passAudit.rivalPrimitiveBlobCount).toBe(0);
+    expect(passAudit.defects).toEqual([]);
+    const passEvidence = await runFinalizedFixture({ profile: kartProfile, sceneAudit: passAudit });
+    expect(passEvidence.promotable).toBe(true);
+  });
+
+  it("blocks untextured primitive-blob rivals when cohesive fleet is required and warns when optional", async () => {
+    const blobRivals = makeLitKartScene({ includeVisibleDriver: true, rivals: "primitive-blobs" });
+    const audit = runInPageAudit(
+      { renderer: blobRivals.renderer, scene: blobRivals.scene, camera: blobRivals.camera, getHeroObject: () => blobRivals.hero },
+      "stylized-cel",
+      kartPolicy,
+    );
+    expect(audit.rivalGlbCount).toBe(0);
+    expect(audit.rivalPrimitiveBlobCount).toBe(2);
+    expect(audit.defects).toContainEqual(
+      expect.objectContaining({ code: "HERO_OR_FLEET_COHESION", severity: "blocking", metric: 2 }),
+    );
+    const evidence = await runFinalizedFixture({ profile: kartProfile, sceneAudit: audit });
+    expect(evidence.promotable).toBe(false);
+    expect(evidence.sceneAudit?.blockingDefectCodes).toContain("HERO_OR_FLEET_COHESION");
+
+    const relaxedPolicy = {
+      ...kartPolicy,
+      briefFidelity: { ...kartPolicy.briefFidelity!, requiresCohesiveFleet: false },
+    };
+    const relaxedAudit = runInPageAudit(
+      { renderer: blobRivals.renderer, scene: blobRivals.scene, camera: blobRivals.camera, getHeroObject: () => blobRivals.hero },
+      "stylized-cel",
+      relaxedPolicy,
+    );
+    expect(relaxedAudit.defects).toContainEqual(
+      expect.objectContaining({ code: "HERO_OR_FLEET_COHESION", severity: "warning", metric: 2 }),
+    );
+    expect(relaxedAudit.defects.filter((d) => d.severity === "blocking")).toEqual([]);
+  });
+
+  it("replays ExperienceProbe chord (simultaneous keyDown + reverse keyUp), ShiftLeft/ControlLeft keys, and multiTap", async () => {
+    const commands: Array<[string, Record<string, unknown>]> = [];
+    const pauses: number[] = [];
+    let tick = 5;
+    const driver = {
+      send: async (method: string, params: Record<string, unknown>) => {
+        commands.push([method, params]);
+      },
+      evaluate: async () => ({ x: 100, y: 200 }),
+      pause: async (ms: number) => {
+        pauses.push(ms);
+        tick += Math.max(1, Math.round(ms / 20));
+      },
+      readSnapshot: async (): Promise<GameSnapshot> => ({
+        schemaVersion: 1,
+        phase: "playing",
+        seed: 42,
+        sceneId: "main",
+        tick,
+        metrics: { drifted: commands.some(([, p]) => p.code === "ShiftLeft" && p.type === "rawKeyDown") },
+        objects: [],
+        recentEvents: [],
+      }),
+    };
+    const probe: ExperienceProbe = {
+      action: "Drift right with ShiftLeft chord then ignite ControlLeft nitro",
+      expected: "Kart drifts and fires nitro",
+      metric: { name: "drifted", equals: true },
+      desktop: [
+        { type: "chord", codes: ["ArrowUp", "ArrowRight", "ShiftLeft"], holdMs: 220 },
+        { type: "key", code: "ControlLeft", holdMs: 80 },
+      ],
+      mobile: [
+        { type: "multiTap", points: [{ x: 0.25, y: 0.8 }, { x: 0.8, y: 0.8 }], holdMs: 180 },
+      ],
+    };
+    const trace: InputTraceStep[] = [];
+    const summary = await replayExperience(
+      probe,
+      { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+      driver as any,
+      trace,
+    );
+    expect(summary).toContain("Observed drifted");
+    expect(commands.slice(0, 6)).toEqual([
+      ["Input.dispatchKeyEvent", expect.objectContaining({ type: "rawKeyDown", code: "ShiftLeft", key: "Shift", windowsVirtualKeyCode: 16, location: 1, modifiers: 8 })],
+      ["Input.dispatchKeyEvent", expect.objectContaining({ type: "rawKeyDown", code: "ArrowUp", key: "ArrowUp", windowsVirtualKeyCode: 38, modifiers: 8 })],
+      ["Input.dispatchKeyEvent", expect.objectContaining({ type: "rawKeyDown", code: "ArrowRight", key: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: 8 })],
+      ["Input.dispatchKeyEvent", expect.objectContaining({ type: "keyUp", code: "ArrowRight", key: "ArrowRight", windowsVirtualKeyCode: 39, modifiers: 8 })],
+      ["Input.dispatchKeyEvent", expect.objectContaining({ type: "keyUp", code: "ArrowUp", key: "ArrowUp", windowsVirtualKeyCode: 38, modifiers: 8 })],
+      ["Input.dispatchKeyEvent", expect.objectContaining({ type: "keyUp", code: "ShiftLeft", key: "Shift", windowsVirtualKeyCode: 16, location: 1, modifiers: 0 })],
+    ]);
+    expect(commands[6]).toEqual([
+      "Input.dispatchKeyEvent",
+      expect.objectContaining({ type: "rawKeyDown", code: "ControlLeft", key: "Control", windowsVirtualKeyCode: 17, location: 1, modifiers: 2 }),
+    ]);
+    expect(pauses).toContain(220);
+    expect(replayControlDuration(probe, { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }))
+      .toBeGreaterThanOrEqual(220 + 80 + 300);
+
+    const touchCmds: Array<[string, Record<string, unknown>]> = [];
+    const touchDriver = {
+      send: async (method: string, params: Record<string, unknown>) => {
+        touchCmds.push([method, params]);
+      },
+      evaluate: async () => null,
+      pause: async () => { tick += 2; },
+      readSnapshot: async (): Promise<GameSnapshot> => ({
+        schemaVersion: 1,
+        phase: "playing",
+        seed: 42,
+        sceneId: "main",
+        tick,
+        metrics: { drifted: touchCmds.some(([, p]) => Array.isArray(p.touchPoints) && p.touchPoints.length === 2) },
+        objects: [],
+        recentEvents: [],
+      }),
+    };
+    const touchTrace: InputTraceStep[] = [];
+    const touchSummary = await replayExperience(
+      probe,
+      { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+      touchDriver as any,
+      touchTrace,
+    );
+    expect(touchSummary).toContain("Observed drifted");
+    expect(touchCmds.map(([m, p]) => [m, p.type, (p.touchPoints as unknown[]).length])).toEqual([
+      ["Input.dispatchTouchEvent", "touchStart", 2],
+      ["Input.dispatchTouchEvent", "touchEnd", 0],
+    ]);
+
+    // Chord modifier ordering, dual-Shift refcount, and resilient keyUp cleanup when one keyUp throws.
+    const chordCmds: Array<{ type: string; code: string; modifiers: number }> = [];
+    let failedOnce = false;
+    const chordDriver = {
+      send: async (method: string, params: Record<string, unknown>) => {
+        if (method === "Input.dispatchKeyEvent") {
+          chordCmds.push({
+            type: String(params.type),
+            code: String(params.code),
+            modifiers: Number(params.modifiers ?? 0),
+          });
+          if (params.type === "keyUp" && params.code === "ArrowRight" && !failedOnce) {
+            failedOnce = true;
+            throw new Error("Simulated transient CDP keyUp error");
+          }
+        }
+      },
+      evaluate: async () => null,
+      pause: async () => { tick += 1; },
+      readSnapshot: async (): Promise<GameSnapshot> => ({
+        schemaVersion: 1,
+        phase: "playing",
+        seed: 42,
+        sceneId: "main",
+        tick,
+        metrics: { drifted: true },
+        objects: [],
+        recentEvents: [],
+      }),
+    };
+    await expect(
+      replayExperience(
+        {
+          action: "Dual shift chord cleanup",
+          expected: "Modifiers pressed first and all keys released even after keyUp failure",
+          desktop: [{ type: "chord", codes: ["ArrowRight", "ShiftLeft", "ShiftRight"], holdMs: 80 }],
+          mobile: [],
+        },
+        { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+        chordDriver as any,
+        [],
+      ),
+    ).rejects.toThrow("Simulated transient CDP keyUp error");
+    expect(chordCmds).toEqual([
+      { type: "rawKeyDown", code: "ShiftLeft", modifiers: 8 },
+      { type: "rawKeyDown", code: "ShiftRight", modifiers: 8 },
+      { type: "rawKeyDown", code: "ArrowRight", modifiers: 8 },
+      { type: "keyUp", code: "ArrowRight", modifiers: 8 },
+      { type: "keyUp", code: "ShiftRight", modifiers: 8 },
+      { type: "keyUp", code: "ShiftLeft", modifiers: 0 },
+    ]);
+
+    // P0/P1 fail-closed protocol checks: absent visibleDriverDetected or detectedCoastalKitInstances MUST block promotion.
+    const baselineScene = makeLitKartScene({ includeVisibleDriver: true, rivals: "shared-glb" });
+    const fullAudit = runInPageAudit(
+      { renderer: baselineScene.renderer, scene: baselineScene.scene, camera: baselineScene.camera, getHeroObject: () => baselineScene.hero },
+      "stylized-cel",
+      kartPolicy,
+    );
+    const { visibleDriverDetected: _omitDriver, detectedCoastalKitInstances: _omitCoastal, ...omittedAudit } = fullAudit;
+    const missingDefects = evaluateSceneAuditFindings(omittedAudit as SceneAuditViewportReport, "stylized-cel", kartPolicy);
+    expect(missingDefects.some((d) => d.code === "HERO_OR_FLEET_COHESION" && d.severity === "blocking")).toBe(true);
+    expect(missingDefects.some((d) => d.code === "OFF_BRIEF_THEME_KIT" && d.severity === "blocking")).toBe(true);
   });
 });

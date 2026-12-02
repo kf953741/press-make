@@ -692,6 +692,191 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
         map.dispose();
       }
     });
+
+    it("builds stylized-circuit tarmac + shared animated merged boostPads with zero primitive spam and clean disposal", async () => {
+      const scene = new THREE.Scene();
+      const track = makeCurvedTrack({ closed: true });
+      const primitiveGeoRe = /^(Icosahedron|Sphere|Octahedron|Dodecahedron|Tetrahedron|Cone|Box|Polyhedron|Cylinder|Plane)(?:Buffer)?Geometry$/i;
+
+      // 1. Headless Node mode (no document): uses bright clean cel base color #5f6f8a & shared boostPads specs.
+      const path = createPathSurface(scene, track, {
+        look: "stylized-cel",
+        surfaceStyle: "stylized-circuit",
+        boostPads: true,
+        gantry: true,
+      });
+      await path.ready;
+
+      const celMat = path.material as THREE.MeshToonMaterial & { celUniforms?: { uSurfaceMode: { value: number } } };
+      expect(celMat.color.getHexString()).toBe("5f6f8a");
+      expect(celMat.celUniforms?.uSurfaceMode.value).toBe(0);
+      expect(path.material.userData.pressmakeSurfaceStyle).toBe("stylized-circuit");
+
+      // Shared boostPads specs exist, stay cleanly on the road, and match rendered RaceBoostPadsMerged mesh.
+      expect(path.boostPads.length).toBeGreaterThanOrEqual(3);
+      for (const pad of path.boostPads) {
+        expect(pad.s).toBeGreaterThan(0);
+        expect(pad.s).toBeLessThan(track.totalLength);
+        expect(pad.length).toBeGreaterThan(2);
+        expect(pad.width).toBeGreaterThan(1);
+        expect(Math.abs(pad.lateral) + pad.width * 0.5).toBeLessThanOrEqual(track.roadHalfWidth);
+        expect(pad.position).toHaveLength(3);
+        for (const coord of pad.position) expect(Number.isFinite(coord)).toBe(true);
+        const proj = track.projectPoint(pad.position[0], pad.position[2]);
+        expect(Math.abs(proj.lateral - pad.lateral)).toBeLessThan(0.5);
+      }
+
+      const padsMesh = path.boostPadsMesh;
+      expect(padsMesh).toBeInstanceOf(THREE.Mesh);
+      expect(padsMesh!.name).toBe("RaceBoostPadsMerged");
+      expect(padsMesh!.userData.pressmakeRole).toBe("road");
+      expect(padsMesh!.geometry.type).toBe("BufferGeometry");
+      expect(padsMesh!.material).toBeInstanceOf(THREE.MeshStandardMaterial);
+      const padNorm = padsMesh!.geometry.getAttribute("normal");
+      for (let i = 0; i < padNorm.count; i++) {
+        expect(padNorm.getY(i)).toBeGreaterThan(0.8);
+      }
+
+      // Zero BoxGeometry / PlaneGeometry / raw primitive spam anywhere in path.group.
+      path.group.traverse((o) => {
+        if (o instanceof THREE.Mesh) {
+          expect(o.geometry.type, o.name).not.toMatch(primitiveGeoRe);
+        }
+      });
+
+      // update(time) animates emissive glow & scroll phase cleanly.
+      const padMat = padsMesh!.material as THREE.MeshStandardMaterial;
+      path.update(0.1);
+      const intensityA = padMat.emissiveIntensity;
+      const phaseA = padMat.userData.pressmakeBoostScrollPhase;
+      path.update(0.35);
+      expect(padMat.emissiveIntensity).not.toBeCloseTo(intensityA, 3);
+      expect(padMat.userData.pressmakeBoostScrollPhase).not.toBeCloseTo(phaseA, 3);
+
+      path.dispose();
+      expect(scene.children).not.toContain(path.group);
+      // Calling update after dispose is a safe no-op.
+      const phaseAfterDispose = padMat.userData.pressmakeBoostScrollPhase;
+      path.update(2.5);
+      expect(padMat.userData.pressmakeBoostScrollPhase).toBe(phaseAfterDispose);
+
+      // 2. Browser-like CanvasTexture path (mock document): creates & disposes procedural tarmac + scrolling chevron textures.
+      const createdCanvases: unknown[] = [];
+      const fakeGradient = { addColorStop: vi.fn() };
+      const fakeCtx = {
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        font: "",
+        textAlign: "",
+        textBaseline: "",
+        createLinearGradient: vi.fn(() => fakeGradient),
+        fillRect: vi.fn(),
+        strokeRect: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        closePath: vi.fn(),
+        fill: vi.fn(),
+        fillText: vi.fn(),
+      };
+      const prevDocument = (globalThis as { document?: unknown }).document;
+      (globalThis as { document?: unknown }).document = {
+        createElement: vi.fn(() => {
+          const canvas = { width: 0, height: 0, getContext: () => fakeCtx };
+          createdCanvases.push(canvas);
+          return canvas;
+        }),
+      };
+      try {
+        const browserScene = new THREE.Scene();
+        const browserPath = createPathSurface(browserScene, track, {
+          look: "stylized-cel",
+          surfaceStyle: "stylized-circuit",
+          boostPads: { stations: [35, 115], lateral: 1.2, width: 3.0, length: 6.4, color: "#00e5ff" },
+          kerbs: false,
+          parapets: false,
+          chevrons: false,
+          gantry: false,
+        });
+        await browserPath.ready;
+
+        const roadTex = (browserPath.material as THREE.MeshToonMaterial).map;
+        const padTex = (browserPath.boostPadsMesh!.material as THREE.MeshStandardMaterial).map;
+        expect(roadTex).toBeInstanceOf(THREE.CanvasTexture);
+        expect(padTex).toBeInstanceOf(THREE.CanvasTexture);
+        expect(createdCanvases.length).toBe(2);
+        expect(roadTex!.repeat.x).toBe(1);
+        expect(browserPath.boostPads).toHaveLength(2);
+        expect(browserPath.boostPads[0]!.s).toBeCloseTo(35, 3);
+        expect(browserPath.boostPads[0]!.lateral).toBeCloseTo(1.2, 3);
+
+        const roadDisposeSpy = vi.spyOn(roadTex!, "dispose");
+        const padDisposeSpy = vi.spyOn(padTex!, "dispose");
+
+        browserPath.update(0.25);
+        expect(padTex!.offset.y).toBeCloseTo(-((0.25 * 1.6) % 1), 5);
+        browserPath.update(0.5);
+        expect(padTex!.offset.y).toBeCloseTo(-((0.5 * 1.6) % 1), 5);
+
+        browserPath.dispose();
+        expect(roadDisposeSpy).toHaveBeenCalledTimes(1);
+        expect(padDisposeSpy).toHaveBeenCalledTimes(1);
+        expect(browserScene.children).not.toContain(browserPath.group);
+      } finally {
+        if (prevDocument === undefined) {
+          delete (globalThis as { document?: unknown }).document;
+        } else {
+          (globalThis as { document?: unknown }).document = prevDocument;
+        }
+      }
+    });
+
+    it("keeps open-track endpoint boost pad geometry aligned with specs and preserves dashedMarkings under custom/async albedo", async () => {
+      const scene = new THREE.Scene();
+      const openTrack = makeCurvedTrack({ closed: false });
+      const customAlbedo = new THREE.Texture();
+      const loader = {
+        loadAsync: vi.fn(async () => customAlbedo),
+      };
+
+      const path = createPathSurface(scene, openTrack, {
+        look: "stylized-cel",
+        materialMode: "cel",
+        surfaceStyle: "stylized-circuit",
+        dashedMarkings: true,
+        maps: { albedoUrl: "/pbr/custom_track_diff.jpg" },
+        textureLoader: loader,
+        boostPads: { stations: [0, openTrack.totalLength], length: 8.0, width: 3.0, lateral: 0 },
+        kerbs: false,
+        parapets: false,
+        chevrons: false,
+        gantry: false,
+      });
+      await path.ready;
+
+      // Dashed markings mesh overlay stays present even when async albedoUrl replaces circuitTex in cel mode.
+      expect(path.markingsMesh).not.toBeNull();
+      expect((path.material as THREE.MeshToonMaterial).map).toBe(customAlbedo);
+
+      // Endpoint boost pads on an open track must NOT collapse their first/last half onto a single station!
+      expect(path.boostPads).toHaveLength(2);
+      const posAttr = path.boostPadsMesh!.geometry.getAttribute("position");
+      const vertsPerPad = 7 * 4; // (padSegs + 1) * padCols
+      for (let padIdx = 0; padIdx < 2; padIdx++) {
+        const pad = path.boostPads[padIdx]!;
+        const base = padIdx * vertsPerPad;
+        const firstCenter = new THREE.Vector3(posAttr.getX(base + 1), posAttr.getY(base + 1), posAttr.getZ(base + 1));
+        const lastIdx = base + 6 * 4 + 1;
+        const lastCenter = new THREE.Vector3(posAttr.getX(lastIdx), posAttr.getY(lastIdx), posAttr.getZ(lastIdx));
+        const renderedSpan = firstCenter.distanceTo(lastCenter);
+        expect(renderedSpan).toBeGreaterThan(pad.length * 0.85);
+        expect(renderedSpan).toBeLessThanOrEqual(pad.length + 0.5);
+      }
+
+      path.dispose();
+      customAlbedo.dispose();
+    });
   });
 
   describe("createWindowFacadeMaterial", () => {
@@ -864,6 +1049,125 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
       dressB.dispose();
       city.dispose();
       expect(sceneA.children).not.toContain(dressA.group);
+    });
+
+    it("builds cartoon-circuit sculpted prefabs (without glbUrl AND on GLB failure), blocks coastal kit leakage, and keeps custom fallback empty", async () => {
+      const knownPrimitiveRe = /^(Icosahedron|Sphere|Octahedron|Dodecahedron|Tetrahedron|Cone|Box|Polyhedron|Cylinder|Plane)(?:Buffer)?Geometry$/i;
+      const coastalPrefabRe = /\b(?:Mediterranean_Villa|Cliff_Voussoir_Arch|Coastal_Gantry_Arch|Pine_Cluster_A|Cypress_Tall_B)\b/i;
+      const expectedCartoonPrefabs = [
+        "Cartoon_Town_House",
+        "Candy_Windmill",
+        "Track_Balloon_Cluster",
+        "Circuit_Grandstand",
+        "Puffy_Tree_Cluster",
+      ];
+
+      const track = makeCurvedTrack();
+      const assertCartoonCircuitDressing = (scene: THREE.Scene, handle: ReturnType<typeof createKitbashDressing>) => {
+        expect(handle.placements.length).toBeGreaterThan(10);
+        expect(handle.instancedMeshes.length).toBeGreaterThan(0);
+
+        const placedNames = new Set(handle.placements.map((p) => p.prefab));
+        for (const expected of expectedCartoonPrefabs) {
+          expect(placedNames.has(expected), `expected prefab ${expected}`).toBe(true);
+        }
+        for (let i = 0; i < handle.placements.length; i++) {
+          const p = handle.placements[i]!;
+          expect(p.prefab).not.toMatch(coastalPrefabRe);
+          const proj = track.projectPoint(p.position[0], p.position[2]);
+          // Cleanly outside the track clearance with zero overlap on the road.
+          expect(Math.abs(proj.lateral)).toBeGreaterThanOrEqual(track.roadHalfWidth + 3.0);
+          for (let j = i + 1; j < handle.placements.length; j++) {
+            const q = handle.placements[j]!;
+            const dist = Math.hypot(p.position[0] - q.position[0], p.position[2] - q.position[2]);
+            expect(dist, `non-overlapping placement ${p.prefab} vs ${q.prefab}`).toBeGreaterThanOrEqual(7.0);
+          }
+        }
+
+        // Verify ZERO coastal prefab names, ZERO raw primitive geometries, ZERO opaque unlit MeshBasicMaterial.
+        handle.group.traverse((obj) => {
+          expect(obj.name).not.toMatch(coastalPrefabRe);
+          if (obj instanceof THREE.Mesh) {
+            expect(obj.geometry.type, obj.name).toBe("BufferGeometry");
+            expect(obj.geometry.type, obj.name).not.toMatch(knownPrimitiveRe);
+            const pos = obj.geometry.getAttribute("position");
+            const norm = obj.geometry.getAttribute("normal");
+            expect(pos.count, obj.name).toBeGreaterThan(96);
+            expect(norm.count, obj.name).toBe(pos.count);
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const m of mats) {
+              if (!obj.name.includes("Outline")) {
+                expect(m, obj.name).not.toBeInstanceOf(THREE.MeshBasicMaterial);
+              }
+            }
+          }
+        });
+
+        for (const inst of handle.instancedMeshes) {
+          expect(inst.name).not.toMatch(coastalPrefabRe);
+          expect(inst.castShadow).toBe(true);
+          expect(inst.receiveShadow).toBe(true);
+        }
+
+        handle.dispose();
+        expect(scene.children).not.toContain(handle.group);
+        expect(handle.instancedMeshes).toHaveLength(0);
+      };
+
+      // 1. style: "cartoon-circuit" without glbUrl
+      const directScene = new THREE.Scene();
+      const directDressing = createKitbashDressing(directScene, {
+        look: "stylized-cel",
+        style: "cartoon-circuit",
+        track,
+        seed: 4242,
+      });
+      await directDressing.ready;
+      assertCartoonCircuitDressing(directScene, directDressing);
+
+      // 2. style: "cartoon-circuit" when glbUrl fails to load -> falls back to cartoon-circuit prefabs (NEVER coastal!)
+      const failedGlbScene = new THREE.Scene();
+      const failingLoader = {
+        loadAsync: vi.fn(async () => {
+          throw new Error("404 Not Found");
+        }),
+      };
+      const fallbackDressing = createKitbashDressing(failedGlbScene, {
+        look: "stylized-cel",
+        style: "cartoon-circuit",
+        glbUrl: "/assets/missing_cartoon_kit.glb",
+        gltfLoader: failingLoader,
+        track,
+        seed: 4242,
+      });
+      await fallbackDressing.ready;
+      expect(failingLoader.loadAsync).toHaveBeenCalledTimes(1);
+      assertCartoonCircuitDressing(failedGlbScene, fallbackDressing);
+
+      // 3. style: "custom" without prefabs AND on GLB failure must NEVER silently spawn Mediterranean villas/pines!
+      const customDirectScene = new THREE.Scene();
+      const customDirect = createKitbashDressing(customDirectScene, {
+        look: "stylized-cel",
+        style: "custom",
+        track,
+      });
+      await customDirect.ready;
+      expect(customDirect.placements).toHaveLength(0);
+      expect(customDirect.instancedMeshes).toHaveLength(0);
+      customDirect.dispose();
+
+      const customFailedScene = new THREE.Scene();
+      const customFailed = createKitbashDressing(customFailedScene, {
+        look: "stylized-cel",
+        style: "custom",
+        glbUrl: "/assets/missing_custom.glb",
+        gltfLoader: failingLoader,
+        track,
+      });
+      await customFailed.ready;
+      expect(customFailed.placements).toHaveLength(0);
+      expect(customFailed.instancedMeshes).toHaveLength(0);
+      customFailed.dispose();
     });
   });
 });

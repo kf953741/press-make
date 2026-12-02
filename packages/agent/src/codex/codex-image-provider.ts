@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  CODEX_ISOLATION_CONFIG,
   CodexAppServer,
   asRecord,
   requireCodexPermissionProfile,
@@ -173,6 +174,7 @@ export async function generateImageWithCodex(
           network: { enabled: true },
         },
       },
+      ...CODEX_ISOLATION_CONFIG,
       "features.image_generation": true,
       "features.shell_tool": false,
       "features.unified_exec": false,

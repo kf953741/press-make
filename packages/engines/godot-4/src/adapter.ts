@@ -377,6 +377,10 @@ export class Godot4EngineAdapter implements EngineAdapter {
     return {
       engineId: this.id,
       skeletonId: project.skeletonId,
+      ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
+      ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
+      ...(project.worldTheme ? { worldTheme: project.worldTheme } : {}),
+      ...(project.sceneAuditPolicy ? { sceneAuditPolicy: project.sceneAuditPolicy } : {}),
       viewports: [
         { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },

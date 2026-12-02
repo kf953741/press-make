@@ -33,6 +33,8 @@ import {
 import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { redactSecrets } from "../redact.js";
 import {
+  CODEX_ISOLATION_CONFIG,
+  CODEX_MEMORY_ISOLATION_VERSION,
   CodexAppServer,
   asRecord,
   requireCodexIsolatedWorkspaceSandbox,
@@ -76,6 +78,7 @@ interface CodexStoredPayload {
   lastTurnId?: string | null;
   revision?: number | null;
   toolSignature?: string;
+  memoryIsolationVersion?: number | null;
 }
 
 export interface CodexCodingSessionOptions {
@@ -342,14 +345,37 @@ function isSelfRecursiveMcpName(name: string): boolean {
   return /press[\s_-]?make/i.test(name);
 }
 
+export function buildCodexPoolFingerprint(params: {
+  executable: string;
+  spawnSpec?: CodexSpawnSpec | null;
+  mode: "execute" | "plan";
+  webSearchMode?: "cached" | "live" | "disabled";
+  shellNetworkMode?: "disabled" | "project-allowed";
+  allowedMcpServers?: readonly string[];
+  memoryIsolationVersion?: number;
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    executable: params.executable,
+    spawnSpec: params.spawnSpec ?? null,
+    mode: params.mode,
+    webSearchMode: params.webSearchMode ?? "cached",
+    shellNetworkMode: params.shellNetworkMode ?? "disabled",
+    allowedMcpServers: [...(params.allowedMcpServers ?? [])].sort(),
+    memoryIsolationVersion: params.memoryIsolationVersion ?? CODEX_MEMORY_ISOLATION_VERSION,
+  })).digest("hex");
+}
+
 function parseStoredPayload(snapshot?: SessionSnapshot): {
   threadId: string | null;
   lastTurnId: string | null;
   revision: number | null;
   toolSignature?: string;
+  memoryIsolationVersion: number | null;
   transcript: CodexTranscriptEntry[];
 } {
-  if (!snapshot) return { threadId: null, lastTurnId: null, revision: null, transcript: [] };
+  if (!snapshot) {
+    return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript: [] };
+  }
   if (snapshot.adapterKind === "codex-cli") {
     try {
       const parsed = JSON.parse(snapshot.payloadJson) as Partial<CodexStoredPayload>;
@@ -370,10 +396,20 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
         lastTurnId: typeof parsed.lastTurnId === "string" && parsed.lastTurnId.trim() ? parsed.lastTurnId : null,
         revision: typeof parsed.revision === "number" && Number.isInteger(parsed.revision) ? parsed.revision : null,
         ...(typeof parsed.toolSignature === "string" ? { toolSignature: parsed.toolSignature } : {}),
+        memoryIsolationVersion:
+          typeof parsed.memoryIsolationVersion === "number" && Number.isInteger(parsed.memoryIsolationVersion)
+            ? parsed.memoryIsolationVersion
+            : null,
         transcript,
       };
     } catch {
-      return { threadId: snapshot.cliSessionId ?? null, lastTurnId: null, revision: null, transcript: [] };
+      return {
+        threadId: snapshot.cliSessionId ?? null,
+        lastTurnId: null,
+        revision: null,
+        memoryIsolationVersion: null,
+        transcript: [],
+      };
     }
   }
   if (snapshot.adapterKind === "claude-code") {
@@ -391,9 +427,9 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
             )
             .slice(-12)
         : [];
-      return { threadId: null, lastTurnId: null, revision: null, transcript };
+      return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript };
     } catch {
-      return { threadId: null, lastTurnId: null, revision: null, transcript: [] };
+      return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript: [] };
     }
   }
   if (snapshot.adapterKind === "pi-sdk") {
@@ -405,7 +441,7 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
         message?: { role?: string; content?: unknown };
       }>;
       if (snapshot.activeLeafId === null) {
-        return { threadId: null, lastTurnId: null, revision: null, transcript: [] };
+        return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript: [] };
       }
       const byId = new Map<string, (typeof entries)[number]>();
       for (const entry of entries) {
@@ -448,17 +484,27 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
           transcript.push({ role, text: safeText.slice(0, 800), at: snapshot.savedAt });
         }
       }
-      return { threadId: null, lastTurnId: null, revision: null, transcript: transcript.slice(-12) };
+      return {
+        threadId: null,
+        lastTurnId: null,
+        revision: null,
+        memoryIsolationVersion: null,
+        transcript: transcript.slice(-12),
+      };
     } catch {
-      return { threadId: null, lastTurnId: null, revision: null, transcript: [] };
+      return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript: [] };
     }
   }
-  return { threadId: null, lastTurnId: null, revision: null, transcript: [] };
+  return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript: [] };
 }
 
-function buildHandoffPrefix(transcript: readonly CodexTranscriptEntry[]): string {
-  if (transcript.length === 0) return "";
-  const lines = transcript
+function buildHandoffPrefix(
+  transcript: readonly CodexTranscriptEntry[],
+  opts?: { userOnly?: boolean },
+): string {
+  const entries = opts?.userOnly ? transcript.filter((t) => t.role === "user") : transcript;
+  if (entries.length === 0) return "";
+  const lines = entries
     .slice(-8)
     .map((t) => `[${t.role === "user" ? "Creator" : "Assistant"}]: ${t.text.slice(0, 400)}`);
   return `Recent verified project conversation summary (for continuity):\n${lines.join("\n")}\n\nCurrent creator request:\n`;
@@ -480,6 +526,7 @@ export class CodexCodingSession implements CodingSession {
   private lastTurnId: string | null = null;
   private committedRevision: number | null = null;
   private toolSignature: string | undefined;
+  private memoryIsolationVersion: number | null = null;
   private transcript: CodexTranscriptEntry[] = [];
   /** In-turn active forked thread reused across self-repair rounds within the SAME attemptId. */
   private inTurnBranch: {
@@ -508,6 +555,7 @@ export class CodexCodingSession implements CodingSession {
     this.lastTurnId = restored.lastTurnId;
     this.committedRevision = restored.revision;
     this.toolSignature = restored.toolSignature;
+    this.memoryIsolationVersion = restored.memoryIsolationVersion;
     this.transcript = restored.transcript;
   }
 
@@ -1059,14 +1107,15 @@ export class CodexCodingSession implements CodingSession {
       if (this.options.serverPool) {
         const projectDir = await realpath(this.options.projectDir ?? request.workspaceDir);
         const projectKey = codexProjectPoolKey(this.options.projectKey ?? request.command.projectId, projectDir);
-        const poolFingerprint = createHash("sha256").update(JSON.stringify({
+        const poolFingerprint = buildCodexPoolFingerprint({
           executable,
           spawnSpec: this.options.spawnSpec ?? null,
           mode,
           webSearchMode: this.options.webSearchMode ?? "cached",
           shellNetworkMode: this.options.shellNetworkMode ?? "disabled",
-          allowedMcpServers: [...(this.options.allowedMcpServers ?? [])].sort(),
-        })).digest("hex");
+          allowedMcpServers: this.options.allowedMcpServers ?? [],
+          memoryIsolationVersion: CODEX_MEMORY_ISOLATION_VERSION,
+        });
         poolLease = await this.options.serverPool.acquire({
           key: `${projectKey}:${poolFingerprint}`,
           projectKey,
@@ -1127,6 +1176,16 @@ export class CodexCodingSession implements CodingSession {
       ]);
       const parentMeta = findParentPressMakeDir(request.workspaceDir);
       if (parentMeta) denyDirs.add(parentMeta);
+      const codexHome = env.CODEX_HOME?.trim() || path.join(env.HOME || os.homedir(), ".codex");
+      for (const memEntry of [
+        "memories",
+        "memories_v2",
+        "memories_extensions",
+        "memories_1.sqlite",
+        "memories_v2_1.sqlite",
+      ]) {
+        denyDirs.add(path.join(codexHome, memEntry));
+      }
       for (const deny of denyDirs) {
         fsPerm[deny] = "none";
         fsPerm[await realpath(deny).catch(() => deny)] = "none";
@@ -1137,6 +1196,7 @@ export class CodexCodingSession implements CodingSession {
         default_permissions: profile,
         permissions: { [profile]: { filesystem: fsPerm, network: { enabled: networkEnabled } } },
         project_root_markers: [],
+        ...CODEX_ISOLATION_CONFIG,
         "features.image_generation": mode === "execute" && this.options.imageGenerationEnabled !== false,
         "features.apps": false,
         "features.plugins": false,
@@ -1187,7 +1247,8 @@ export class CodexCodingSession implements CodingSession {
       } else {
         const revisionAligned = this.committedRevision === null ||
           request.baseRevision === undefined || this.committedRevision === request.baseRevision;
-        const forkThreadId = repairBranch?.threadId ?? (revisionAligned ? this.threadId : null);
+        const isolationAligned = this.memoryIsolationVersion === CODEX_MEMORY_ISOLATION_VERSION;
+        const forkThreadId = repairBranch?.threadId ?? (revisionAligned && isolationAligned ? this.threadId : null);
         const tryFork = mode === "execute" && forkThreadId &&
           (this.toolSignature === undefined || this.toolSignature === toolSignature);
         let started: {
@@ -1284,8 +1345,9 @@ export class CodexCodingSession implements CodingSession {
         ? `[Attached creator reference images (${attachedNames.length}): ${attachedNames.join(", ")}]`
         : "";
       const answersBlock = formatQuestionnaireAnswers(request.questionnaireAnswers, request.questionnaireQuestions);
+      const stripLegacyAssistantReplies = this.memoryIsolationVersion !== CODEX_MEMORY_ISOLATION_VERSION;
       const fullPrompt = [
-        `${usedThreadContinuation ? "" : buildHandoffPrefix(this.transcript)}${request.userPrompt}`,
+        `${usedThreadContinuation ? "" : buildHandoffPrefix(this.transcript, { userOnly: stripLegacyAssistantReplies })}${request.userPrompt}`,
         attachmentCaption,
         answersBlock,
       ].filter(Boolean).join("\n\n");
@@ -1410,6 +1472,7 @@ export class CodexCodingSession implements CodingSession {
         this.lastTurnId = attempt.turnId;
         this.committedRevision = request.nextRevision ?? null;
         this.toolSignature = toolSignature;
+        this.memoryIsolationVersion = CODEX_MEMORY_ISOLATION_VERSION;
         this.inTurnBranch = { attemptId: request.attemptId, threadId: activeThreadId, server, workspaceDir: realIsolatedWs };
         const now = new Date().toISOString();
         this.transcript = [
@@ -1499,13 +1562,17 @@ export class CodexCodingSession implements CodingSession {
       ...(this.lastTurnId ? { lastTurnId: this.lastTurnId } : {}),
       ...(this.committedRevision !== null ? { revision: this.committedRevision } : {}),
       ...(this.toolSignature ? { toolSignature: this.toolSignature } : {}),
+      ...(this.memoryIsolationVersion !== null ? { memoryIsolationVersion: this.memoryIsolationVersion } : {}),
     };
     return ExternalCliSnapshotSchema.parse({
       formatVersion: 1,
       adapterKind: "codex-cli",
       provider: "codex-cli",
       modelId: this.options.modelId?.trim() || "gpt-6.2-sol",
-      restoreCapability: this.threadId && this.lastTurnId ? "full" : "transcript-only",
+      restoreCapability:
+        this.threadId && this.lastTurnId && this.memoryIsolationVersion === CODEX_MEMORY_ISOLATION_VERSION
+          ? "full"
+          : "transcript-only",
       cliSessionId: this.threadId,
       payloadJson: JSON.stringify(payload),
       activeLeafId: this.lastTurnId ?? this.threadId,
@@ -1522,6 +1589,7 @@ export class CodexCodingSession implements CodingSession {
     this.lastTurnId = parsed.lastTurnId;
     this.committedRevision = parsed.revision;
     this.toolSignature = parsed.toolSignature;
+    this.memoryIsolationVersion = parsed.memoryIsolationVersion;
     this.transcript = parsed.transcript;
     this.inTurnBranch = null;
   }
