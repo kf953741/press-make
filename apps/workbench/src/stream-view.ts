@@ -1082,8 +1082,29 @@ export function createStreamView(context: StreamViewContext) {
             const cap = document.createElement("span");
             cap.textContent = frame.label;
             box.append(img, cap);
+            const draftFeedback = rev.revision !== snap.pointers.previewRev ? undefined : () => {
+              if (!shell.isCurrentWorkspaceRevision(snap)) {
+                shell.showToast("当前试玩版本已变更，请打开最新版本的试玩帧。");
+                return;
+              }
+              const attachment = context.turns.addComposerDataUrlAttachment(
+                frame.dataUrl, `v${rev.revision}-${frame.label}.png`,
+              );
+              if (!attachment.ok) {
+                shell.showToast(attachment.reason);
+                return;
+              }
+              context.assets.closeAssetLightbox();
+              if (dom.composerInput.value.trim()) dom.composerInput.focus();
+              else context.turns.setComposerPromptText(
+                `请看附件中 v${rev.revision} 的「${frame.label}」这帧。保留原有玩法；我实际遇到的问题是：`,
+              );
+            };
             box.addEventListener("click", () => {
-              context.assets.openInspectionLightbox(`v${rev.revision} · ${frame.label}`, "自动试玩原图 · 手机为模拟触控", frame.dataUrl, box);
+              context.assets.openInspectionLightbox(
+                `v${rev.revision} · ${frame.label}`, "自动试玩原图 · 手机为模拟触控",
+                frame.dataUrl, box, draftFeedback,
+              );
             });
             thumbs.appendChild(box);
           }

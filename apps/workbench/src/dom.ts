@@ -318,6 +318,7 @@ export function bindWorkbenchDom() {
     btnRefreshMediaAssets: el<HTMLButtonElement>("btn-refresh-media-assets"),
     assetLightboxModal: el<HTMLDivElement>("asset-lightbox-modal"),
     btnCloseLightbox: el<HTMLButtonElement>("btn-close-lightbox"),
+    btnLightboxFeedback: el<HTMLButtonElement>("btn-lightbox-feedback"),
     lightboxTitle: el<HTMLElement>("lightbox-title"),
     lightboxMeta: el<HTMLParagraphElement>("lightbox-meta"),
     lightboxModeRow: el<HTMLDivElement>("lightbox-mode-row"),

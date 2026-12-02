@@ -1717,6 +1717,12 @@ select:focus-visible {
   width: min(760px, 92vw);
 }
 
+.lightbox-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .lightbox-body {
   padding: 14px 18px 18px;
   display: flex;

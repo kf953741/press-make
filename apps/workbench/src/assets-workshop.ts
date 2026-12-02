@@ -220,7 +220,13 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
   }
 
+  function setInspectionFeedback(action?: () => void): void {
+    dom.btnLightboxFeedback.classList.toggle("hidden", !action);
+    dom.btnLightboxFeedback.onclick = action ?? null;
+  }
+
   function openAssetLightbox(title: string, meta: string, dataUrl: string): void {
+    setInspectionFeedback();
     glbViewer?.clear();
     dom.lightboxGlbWrap.classList.add("hidden");
     dom.lightboxModeRow.classList.remove("hidden");
@@ -234,14 +240,16 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   }
 
   let inspectionTrigger: HTMLElement | null = null;
-  function openInspectionLightbox(title: string, meta: string, dataUrl: string, trigger: HTMLElement): void {
+  function openInspectionLightbox(title: string, meta: string, dataUrl: string, trigger: HTMLElement, feedback?: () => void): void {
     openAssetLightbox(title, meta, dataUrl);
     inspectionTrigger = trigger;
     dom.lightboxModeRow.classList.add("hidden");
+    setInspectionFeedback(feedback);
     dom.btnCloseLightbox.focus();
   }
 
   function openGlbLightbox(title: string, meta: string, glbDataUrl: string): void {
+    setInspectionFeedback();
     lightboxImageLoad?.abort();
     lightboxImageLoad = null;
     spritePlayer?.dispose();
@@ -271,6 +279,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   }
 
   function closeAssetLightbox(): void {
+    setInspectionFeedback();
     glbViewer?.clear();
     dom.lightboxGlbWrap.classList.add("hidden");
     dom.lightboxGlbAnimControls.classList.add("hidden");
