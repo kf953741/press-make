@@ -20,7 +20,7 @@ import {
   detectCodeLanguage,
   getCodeLanguageLabel,
 } from "./code-editor.js";
-import { RevisionEvidenceCache, buildPlaytestPolishPrompt, evidenceFrameLabel, summarizeRevisionEvidence } from "./evidence.js";
+import { RevisionEvidenceCache, auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, summarizeRevisionEvidence } from "./evidence.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { decodeGlbDataUrl, parseGlbTrianglesForViewer } from "./glb-viewer.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
@@ -1599,6 +1599,26 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: passed }).label).toBe("玩法与自动质量检查通过");
     expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: { ...passed, artifactDigestHex: "a".repeat(64) } }).label)
       .toBe("玩法通过 · 成品质量未验收");
+  });
+
+  it("labels real 3D audit frames separately from ordinary replay frames", () => {
+    const ordinary = revisionEvidenceFixture(1, 1);
+    const { dataUrl } = ordinary.frames[0]!;
+    expect(auditedActionEvidenceFrames(ordinary)).toEqual([]);
+    expect(auditedActionEvidenceFrames({ ...ordinary, auditFrames: [
+      { name: "quality-mobile-action.png", dataUrl, tick: 66 },
+      { name: "quality-desktop-playing.png", dataUrl, tick: 12 },
+      { name: "quality-desktop-action.png", dataUrl, tick: -2 },
+    ] })).toEqual([{ dataUrl, label: "模拟触屏 · 3D 画面检查（第 66 帧）" }]);
+  });
+
+  it("budgets the real 3D audit frames in the evidence cache", async () => {
+    const cache = new RevisionEvidenceCache(vi.fn(), 4_000);
+    const ordinary = revisionEvidenceFixture(1, 1);
+    const payload = { ...ordinary,
+      auditFrames: [{ name: "quality-mobile-action.png", dataUrl: "A".repeat(4_001), tick: 66 }] };
+    expect(await cache.load("s", 1, async () => payload)).toBe(payload);
+    expect(cache.get("s", 1)).toBeUndefined();
   });
 
   it("M11: evicts the oldest evidence by bytes and returns oversized reads without retaining them", async () => {

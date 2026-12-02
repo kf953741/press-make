@@ -8,7 +8,7 @@ import {
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
-import { buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
+import { auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
@@ -1071,7 +1071,7 @@ export function createStreamView(context: StreamViewContext) {
           const displayed = playableFrames.length
             ? playableFrames.map(f => ({ label: evidenceFrameLabel(f.name), dataUrl: f.dataUrl }))
             : context.revisions.selectFourEvidenceFrames(cached.frames);
-          for (const frame of displayed) {
+          for (const frame of [...displayed, ...auditedActionEvidenceFrames(cached)]) {
             const box = document.createElement("div");
             box.className = "pthumb";
             const img = document.createElement("img");

@@ -60,7 +60,7 @@ export function buildPlaytestPolishPrompt(
 function estimateEvidenceBytes(payload: RevisionEvidenceResponse): number {
   // Budget up to two bytes per JS string character, including the base64 data URLs.
   let bytes = 256 + 2 * JSON.stringify([payload.revision, payload.evidence]).length;
-  for (const { name, dataUrl } of payload.frames) {
+  for (const { name, dataUrl } of [...payload.frames, ...(payload.auditFrames ?? [])]) {
     bytes += 64 + 2 * (name.length + dataUrl.length);
   }
   return bytes;
@@ -162,5 +162,14 @@ export function selectPlayableEvidenceFrames(frames: RevisionEvidenceResponse["f
   return (["desktop", "mobile"] as const).flatMap(viewport => {
     const pick = (phase: string) => frames.find(f => f.name.endsWith(viewport + "-" + phase + ".png"));
     return [pick("before-input") ?? pick("playing"), pick("action")].flatMap(f => f ? [f] : []);
+  });
+}
+
+/** Distinguish the exact image scored by the 3D scene audit from an ordinary gameplay screenshot. */
+export function auditedActionEvidenceFrames(evidence: RevisionEvidenceResponse) {
+  return (evidence.auditFrames ?? []).flatMap(({ name, tick, dataUrl }) => {
+    const viewport = evidenceFrameViewport(name);
+    if (!viewport || name !== `quality-${viewport}-action.png` || !Number.isSafeInteger(tick) || tick < 0) return [];
+    return [{ dataUrl, label: (viewport === "desktop" ? "桌面" : "模拟触屏") + " · 3D 画面检查（第 " + tick + " 帧）" }];
   });
 }

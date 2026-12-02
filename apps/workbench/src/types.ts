@@ -448,6 +448,7 @@ export interface RevisionEvidenceResponse {
   revision: RevisionRecord;
   evidence: PlaytestEvidence;
   frames: Array<{ name: string; dataUrl: string }>;
+  auditFrames?: Array<{ name: string; dataUrl: string; tick: number }>;
 }
 
 export interface RevisionDiffSummary {

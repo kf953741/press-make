@@ -2109,6 +2109,7 @@ export class StudioHost {
     revision: RevisionRecord;
     evidence: PlaytestEvidence;
     resolvedFramePaths: string[];
+    auditedActionFrames: { path: string; sha256Hex: string; tick: number }[];
   }> {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
@@ -2145,8 +2146,7 @@ export class StudioHost {
       return real;
     };
 
-    const resolvedFramePaths: string[] = [];
-    for (const p of evidence.contactSheetPaths) {
+    const resolveFrame = async (p: string) => {
       const normalizedInput = p.replace(/\\/g, "/");
       let chosen: string | null = null;
       // Use shared path extraction convention consistent with `LocalLedger.collectCasRetentionRefs`!
@@ -2180,11 +2180,34 @@ export class StudioHost {
       if (!chosen) {
         throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
       }
-      resolvedFramePaths.push(await verifyNoSymlinksUnderEvidenceRoot(chosen));
+      return verifyNoSymlinksUnderEvidenceRoot(chosen);
+    };
+    const resolvedFramePaths: string[] = [];
+    for (const p of evidence.contactSheetPaths) resolvedFramePaths.push(await resolveFrame(p));
+    const auditedActionFrames: { path: string; sha256Hex: string; tick: number }[] = [];
+    const assessment = evidence.visualAssessment;
+    if (assessment?.artifactDigestHex === rev.artifactDigestHex &&
+        assessment.artifactDigestHex === evidence.artifactDigestHex) {
+      for (const sample of assessment.viewportEvidence ?? []) {
+        const action = sample.action;
+        const audit = sample.sceneAudit;
+        const proof = audit?.actionFrame;
+        if (!action || !audit?.probeDetected || audit.viewportId !== sample.viewportId ||
+            action.sha256Hex !== proof?.sha256Hex || action.tick !== proof?.tick ||
+            path.basename(action.path) !== `quality-${sample.viewportId}-action.png`) continue;
+        try {
+          const file = await resolveFrame(action.path);
+          if (!auditedActionFrames.some(frame => frame.path === file)) {
+            auditedActionFrames.push({ path: file, sha256Hex: action.sha256Hex, tick: action.tick });
+          }
+        } catch {
+          // A missing or invalid optional audit reference must not hide ordinary playtest evidence.
+        }
+      }
     }
 
     this.assertNotClosing(ctx);
-    return { revision: rev, evidence, resolvedFramePaths };
+    return { revision: rev, evidence, resolvedFramePaths, auditedActionFrames };
   }
 
   async getRevisionSummary(rawReq: GetRevisionSummaryRequest): Promise<RevisionDiffSummary> {
