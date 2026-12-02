@@ -810,7 +810,7 @@ export function registerDesktopIpc(params: {
       throw new Error("Asset file path was not authorized via native file picker");
     }
     currentSessionFor({ ...req, projectSessionId });
-    return params.worker.call("importAndAdoptLocalAsset", { ...req, projectSessionId });
+    return params.worker.call("importAndAdoptLocalAsset", { ...req, sourceFilePath: canonicalFile, projectSessionId });
   });
 
   handle(IPC_CHANNELS.submitAgentTurn, (_ev, rawReq) => {
@@ -2277,11 +2277,12 @@ export function registerDesktopIpc(params: {
     return { canceled: false as const, path: chosen };
   });
 
-  handle(IPC_CHANNELS.pickLocalAssetFile, async () => {
+  handle(IPC_CHANNELS.pickLocalAssetFile, async (_ev, rawKind) => {
+    const modelOnly = z.literal("model3d").optional().parse(rawKind) === "model3d";
     const result = await dialog.showOpenDialog(params.mainWindow, {
-      title: "Import Asset to Cross-Project Library",
+      title: modelOnly ? "选择要替换的 GLB 模型" : "Import Asset to Cross-Project Library",
       properties: ["openFile"],
-      filters: [
+      filters: modelOnly ? [{ name: "GLB 3D 模型", extensions: ["glb"] }] : [
         { name: "Game Assets", extensions: ["png", "jpg", "jpeg", "webp", "wav", "mp3", "ogg", "glb"] },
       ],
     });

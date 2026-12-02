@@ -148,7 +148,7 @@ const api = {
   getMediaCapabilities: () => ipcRenderer.invoke(IPC_CHANNELS.getMediaCapabilities),
   pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),
   pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
-  pickLocalAssetFile: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalAssetFile),
+  pickLocalAssetFile: (kind?: "model3d") => ipcRenderer.invoke(IPC_CHANNELS.pickLocalAssetFile, kind),
   pickExportZipPath: (defaultFileName?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.pickExportZipPath, defaultFileName),
   pickExportHtmlPath: (defaultFileName?: string) =>

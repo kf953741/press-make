@@ -882,7 +882,7 @@ export interface PressMakeDesktopBridge {
     targetPath: string;
     writeCredits?: true;
   }): Promise<WorkshopAssetWriteResult<{ assetId: string; targetPath: string; bytes: number; creditsUpdated: boolean }>>;
-  pickLocalAssetFile?(): Promise<{ canceled: boolean; path?: string }>;
+  pickLocalAssetFile?(kind?: "model3d"): Promise<{ canceled: boolean; path?: string }>;
   generateProcedural3DProp?(req: {
     projectId: string;
     projectSessionId: string;

@@ -1915,6 +1915,18 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         sizeEl.className = "agent-muted";
         sizeEl.textContent = formatBytes(f.bytes);
         row.append(nameEl, sizeEl);
+        const matchingModels = (snap.assetsManifest?.slots ?? []).filter(s =>
+          s.kind === "model3d" && s.adoptedPath === f.path);
+        if (f.kind === "model3d" && matchingModels.length === 1 && desktop.pickLocalAssetFile) {
+          const replace = document.createElement("button");
+          replace.type = "button";
+          replace.className = "outline-btn";
+          replace.textContent = "替换本地 GLB";
+          replace.title = "适用于已接入的静态模型。会检查尺寸和原点，替换后请到游戏中确认朝向、碰撞和互动。";
+          replace.disabled = snap.pointers.previewRev === null || snap.needsRepair || shell.isAnyWriteRunning();
+          replace.addEventListener("click", () => { void handleImportAsset(matchingModels[0]!.slotId, "model3d"); });
+          row.appendChild(replace);
+        }
         card.appendChild(row);
 
         const previewBox = document.createElement("div");
@@ -2028,10 +2040,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
   }
 
-  async function handleImportAsset(slotId: string): Promise<void> {
+  async function handleImportAsset(slotId: string, kind: "image" | "model3d" = "image"): Promise<void> {
     const snap = projectState.snapshot;
     if (
       !snap ||
+      snap.needsRepair ||
       snap.pointers.previewRev === null ||
       shell.isAnyWriteRunning() ||
       stage.getAbState()?.active ||
@@ -2040,11 +2053,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       return;
     }
 
-    const picked = await desktop.pickLocalImage();
-    if (picked.canceled) return;
-
     const token = makeTurnToken("asset");
+    const mediaLabel = kind === "model3d" ? "模型替换" : "图片采纳";
     try {
+      const picked = await (kind === "model3d" ? desktop.pickLocalAssetFile?.("model3d") : desktop.pickLocalImage());
+      if (!picked || picked.canceled || !picked.path || !shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning()) return;
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
       turnState.activeTurnPhase = `校验并采纳 ${slotId}`;
@@ -2074,12 +2087,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           shell.setActiveTab("game");
           await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
           await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-          shell.showToast(`已采纳本地图片并生成已验证版本 v${res.revision.revision}`);
+          shell.showToast(kind === "model3d"
+            ? `模型替换保存为 v${res.revision.revision}。请在场景中确认朝向、碰撞与互动`
+            : `已采纳本地图片并生成已验证版本 v${res.revision.revision}`);
         }
       } else if (res.errorCode === "TURN_CANCELLED") {
-        shell.showToast("导图采纳已取消");
+        shell.showToast(`${mediaLabel}已取消`);
       } else {
-        shell.showToast(`导图采纳未通过：${res.errorMessage ?? "校验失败"}`, 4200);
+        shell.showToast(`${mediaLabel}未通过：${res.errorMessage ?? "校验失败"}`, 4200);
       }
 
       renderAssetsPanel();
@@ -2087,11 +2102,13 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       context.stream.renderStream();
       shell.updateStatusChrome();
     } catch (err) {
-      turnState.isMutatingTurn = false;
-      turnState.activeTurnToken = null;
-      turnState.activeTurnPhase = null;
+      if (turnState.activeTurnToken === token) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+      }
       shell.updateStatusChrome();
-      shell.showToast(`导图失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      shell.showToast(`${mediaLabel}失败：${err instanceof Error ? err.message : String(err)}`, 4200);
     }
   }
 
