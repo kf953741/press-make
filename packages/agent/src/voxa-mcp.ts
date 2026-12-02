@@ -604,7 +604,14 @@ export async function submitVoxaMcpModel3dJob(
     return { providerJobId: taskId, provider, model: mode };
   }
 
-  const trimmedPrompt = req.prompt.trim().slice(0, MAX_VOXA_PROMPT_CHARS);
+  const rawPrompt = req.prompt.trim();
+  let trimmedPrompt = rawPrompt;
+  if (rawPrompt.length > MAX_VOXA_PROMPT_CHARS) {
+    const slice = rawPrompt.slice(0, MAX_VOXA_PROMPT_CHARS);
+    const boundary = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf(","), slice.lastIndexOf("，"), slice.lastIndexOf("。"));
+    const clean = boundary >= Math.floor(MAX_VOXA_PROMPT_CHARS * 0.7) ? slice.slice(0, boundary).trim() : slice.trim();
+    trimmedPrompt = clean.length > 0 ? clean : slice;
+  }
   const created = await callVoxaMcpTool(
     cfg,
     "text_to_3d",

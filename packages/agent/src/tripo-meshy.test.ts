@@ -863,3 +863,38 @@ it("validates every CDN redirect before making an unauthenticated request and ca
   await expect(downloadModel3dArtifact(cfg, "https://cdn.example.test/start")).rejects.toThrow(/redirect limit/);
   expect(fetchImpl).toHaveBeenCalledTimes(6);
 });
+
+it("accepts detailed 3D prompts longer than 1024 chars and clamps safely per provider API limit", async () => {
+  const longPrompt = Array.from({ length: 45 }, (_, i) => `stylized racing kart part_${i} metallic trim and clearcoat`).join(", ");
+  expect(longPrompt.length).toBeGreaterThan(2000);
+
+  let tripoSentPrompt = "";
+  const tripoFetch: typeof fetch = vi.fn(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { prompt?: string };
+    tripoSentPrompt = body.prompt ?? "";
+    return jsonResponse({ code: 0, data: { task_id: "tripo-long-1" } });
+  });
+  await expect(
+    submitTripoModel3dJob(
+      { protocol: "tripo-3d", apiKey: "tripo-key", fetchImpl: tripoFetch },
+      { ...terrainRequest, idempotencyKey: "tripo-long-op", prompt: longPrompt },
+    ),
+  ).resolves.toMatchObject({ providerJobId: "tripo-long-1" });
+  expect(tripoSentPrompt.length).toBeGreaterThan(700);
+  expect(tripoSentPrompt.length).toBeLessThanOrEqual(1000);
+
+  let meshySentPrompt = "";
+  const meshyFetch: typeof fetch = vi.fn(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { prompt?: string };
+    meshySentPrompt = body.prompt ?? "";
+    return jsonResponse({ result: "meshy-long-1" });
+  });
+  await expect(
+    submitMeshyModel3dJob(
+      { protocol: "meshy-3d", apiKey: "meshy-key", fetchImpl: meshyFetch },
+      { ...terrainRequest, idempotencyKey: "meshy-long-op", prompt: longPrompt },
+    ),
+  ).resolves.toMatchObject({ providerJobId: "preview:meshy-long-1" });
+  expect(meshySentPrompt.length).toBeGreaterThan(400);
+  expect(meshySentPrompt.length).toBeLessThanOrEqual(600);
+});

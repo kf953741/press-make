@@ -498,4 +498,45 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     expect(resumed.outcome.outcome).toBe("completed");
     expect(createCalls).toBe(1);
   });
+
+  it("accepts detailed 3D prompts longer than 1024 chars and clamps text_to_3d cleanly at word boundaries", async () => {
+    let sentPrompt = "";
+    const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "initialize") {
+        return mcpJsonResponse(rpc.id, { protocolVersion: "2025-03-26" });
+      }
+      if (rpc.method === "tools/call" && rpc.params?.name === "text_to_3d") {
+        sentPrompt = String(rpc.params.arguments?.prompt ?? "");
+        return mcpJsonResponse(rpc.id, {
+          content: [{ type: "text", text: JSON.stringify({ id: "task_long_prompt_1" }) }],
+        });
+      }
+      throw new Error(`Unexpected RPC method: ${rpc.method}`);
+    });
+
+    const longPrompt = Array.from({ length: 40 }, (_, i) => `stylized kart detail segment_${i} with crisp cel paint`).join(", ");
+    expect(longPrompt.length).toBeGreaterThan(1500);
+
+    const submitted = await submitVoxaMcpModel3dJob(
+      { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_test_long_prompt", fetchImpl },
+      {
+        idempotencyKey: "voxa-long-prompt-op-1",
+        providerAccountId: "voxa3d",
+        prompt: longPrompt,
+        mode: "text-to-3d",
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+    );
+    expect(submitted.providerJobId).toBe("task_long_prompt_1");
+    expect(sentPrompt.length).toBeGreaterThan(400);
+    expect(sentPrompt.length).toBeLessThanOrEqual(600);
+    expect(sentPrompt.endsWith(" ")).toBe(false);
+  });
 });

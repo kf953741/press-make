@@ -256,6 +256,18 @@ function resolveAuthHeader(
   return { Authorization: `Bearer ${trimmedKey}` };
 }
 
+const MAX_TRIPO_PROMPT_CHARS = 1000;
+const MAX_MESHY_PROMPT_CHARS = 600;
+
+function clampProviderPrompt(raw: string, maxChars: number): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const slice = trimmed.slice(0, maxChars);
+  const boundary = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf(","), slice.lastIndexOf("，"), slice.lastIndexOf("。"));
+  const clean = boundary >= Math.floor(maxChars * 0.7) ? slice.slice(0, boundary).trim() : slice.trim();
+  return clean.length > 0 ? clean : slice;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -675,7 +687,7 @@ export async function submitTripoModel3dJob(
 
   const body: Record<string, unknown> = {
     model,
-    prompt: req.prompt,
+    prompt: clampProviderPrompt(req.prompt, MAX_TRIPO_PROMPT_CHARS),
     texture: req.texture,
     pbr: effectivePbr,
     ...(req.targetPolycount !== undefined ? { face_limit: req.targetPolycount } : {}),
@@ -893,7 +905,7 @@ export async function submitMeshyModel3dJob(
   const v2Base = resolveMeshyV2Base(baseUrl);
   const body: Record<string, unknown> = {
     mode: "preview",
-    prompt: req.prompt,
+    prompt: clampProviderPrompt(req.prompt, MAX_MESHY_PROMPT_CHARS),
     ...geometry,
   };
   const res = await fetchJsonSafe(

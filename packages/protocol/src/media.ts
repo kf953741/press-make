@@ -339,7 +339,7 @@ export const Model3dGenerationRequestSchema = z
   .object({
     idempotencyKey: z.string().trim().min(1).max(128),
     providerAccountId: z.string().trim().min(1).max(128).default("default"),
-    prompt: z.string().trim().min(1).max(1024),
+    prompt: z.string().trim().min(1).max(8000),
     providerId: z.string().trim().min(1).max(64).optional(),
     modelId: z.string().trim().min(1).max(160).optional(),
     mode: z.enum(["text-to-3d", "image-to-3d"]).default("text-to-3d"),
