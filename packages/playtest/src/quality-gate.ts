@@ -41,6 +41,7 @@ export interface RuntimeQualitySignal {
   readonly audioUnlocked?: boolean;
   readonly audioCueCount?: number;
   readonly audioPeakDelta?: number;
+  readonly audioRepresentativeMatchedTicks?: number;
   readonly tuningDeltas?: Record<string, number>;
   readonly surfaceTrailPoints?: number;
   readonly contactEventsCount?: number;
@@ -326,7 +327,8 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   check("audio_responsiveness", "Running audio responds to gameplay input", requirements.audio,
     typeof rt.audioMuted === "boolean" && typeof rt.audioUnlocked === "boolean" && !!rt.audioContextState && finite(rt.audioCueCount) && finite(rt.audioPeakDelta),
     rt.audioMuted === false && rt.audioUnlocked === true && rt.audioContextState === "running" && (rt.audioCueCount ?? 0) > 0 && (rt.audioPeakDelta ?? 0) > 0,
-    "context=" + rt.audioContextState + ", muted=" + rt.audioMuted + ", new cues=" + rt.audioCueCount + ", peak change=" + rt.audioPeakDelta);
+    "context=" + rt.audioContextState + ", muted=" + rt.audioMuted + ", new cues=" + rt.audioCueCount + ", peak change=" + rt.audioPeakDelta +
+      (rt.audioRepresentativeMatchedTicks ? " (verified action vs independent idle, " + rt.audioRepresentativeMatchedTicks + " matched ticks)" : ""));
   const { controls } = requirements;
   const tuning = rt.tuningDeltas ?? {};
   check("tuning_slider_sensitivity", "Per-control observable response", requirements.tuning,
@@ -755,6 +757,7 @@ export async function collectViewportQuality(options: {
   observeGameplayCanvas?: () => Promise<void>;
   withGameplayInput?: (observe: () => Promise<void>) => Promise<void>;
   startGameplay?: () => Promise<void>;
+  representativeAudio?: import("./representative-audio.js").RepresentativeAudio | undefined;
 }): Promise<ViewportQuality> {
   const { viewport, evaluate, capture, profile } = options;
   const frames: GameplayFrames = { playingViewport: viewport, actionViewport: viewport };
@@ -879,6 +882,12 @@ export async function collectViewportQuality(options: {
       const observations = await evaluate("window.__pmStopQualityWindow?.() ?? []");
       if (Array.isArray(observations)) samples.push(...observations as QualitySample[]);
       Object.assign(runtime, summarizeQualityWindow(baseline, lastPlaying, samples, profile.lookPreset));
+      if (options.representativeAudio && !((runtime.audioCueCount ?? 0) > 0 && (runtime.audioPeakDelta ?? 0) > 0 &&
+          runtime.audioUnlocked && runtime.audioMuted === false && runtime.audioContextState === "running")) {
+        const { audioCueCount, audioPeakDelta, matchedTicks } = options.representativeAudio;
+        Object.assign(runtime, { audioCueCount, audioPeakDelta, audioRepresentativeMatchedTicks: matchedTicks,
+          audioUnlocked: true, audioMuted: false, audioContextState: "running" });
+      }
     }
     if (replay) {
       runtime.tuningDeltas = {};

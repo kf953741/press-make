@@ -4,6 +4,7 @@ import {
 } from "./frame-cadence.js";
 import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
 import { collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
+import { observeRepresentativeAudio } from "./representative-audio.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -750,6 +751,7 @@ export class PlaywrightPlaytestRunner {
       let probeResult: string | undefined;
       let probeError: string | undefined;
       let actionCadence: RuntimeEnvironmentInfo["actionFrameCadence"];
+      let representativeAudio: ReturnType<typeof observeRepresentativeAudio>;
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
@@ -1015,6 +1017,11 @@ export class PlaywrightPlaytestRunner {
           before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
         });
         if (outcome.passed && actionCadence) env.actionFrameCadence = actionCadence;
+        if (outcome.passed && params.profile.engineId === "three-3d" && params.profile.experienceProbe.metric) {
+          representativeAudio = observeRepresentativeAudio({
+            metric: params.profile.experienceProbe.metric, delivery: inputDelivery, active: inputDrained, idle: ctrlDrained,
+          });
+        }
         assertions.push({
           id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
           mandatory: true, ...outcome,
@@ -1139,6 +1146,7 @@ export class PlaywrightPlaytestRunner {
 
       const quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
+        representativeAudio,
         evaluate: script => page.evaluate(script),
         capture: () => page.screenshot(),
         startGameplay: () => triggerRealStart(inputContext, page, vp, []),
