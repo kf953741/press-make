@@ -297,6 +297,27 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
   });
 
   describe("createCinemaPostPipeline", () => {
+    it("downshifts on slow rendering even when simulation uses a fixed 60 Hz step", () => {
+      const { renderer } = createMockWebGL2Renderer();
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        tier: "high-desktop", frameBudgetMs: 22, downgradeWindowFrames: 10, downgradeCooldownFrames: 10,
+      });
+      // Isolate the pacing estimator from GPU behavior, which is covered separately.
+      vi.spyOn(pipeline.composer!, "render").mockImplementation(() => {});
+      let now = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      try {
+        for (let i = 0; i <= 10; i++) {
+          now += 40;
+          pipeline.render(1 / 60);
+        }
+        expect(pipeline.getTelemetry().tier).toBe("balanced-laptop");
+      } finally {
+        clock.mockRestore();
+        pipeline.dispose();
+      }
+    });
+
     it("scales the visible canvas independently of the scene target and allows an integration to own its output size", () => {
       const { renderer } = createMockWebGL2Renderer({ width: 300, height: 150 });
       const scene = new THREE.Scene();

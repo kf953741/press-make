@@ -859,13 +859,12 @@ export function createCinemaPostPipeline(
         renderer.render(scene, camera);
       }
 
-      // Feed rolling unclamped frame-time budget tracker
+      // The simulation/shader dt may be fixed or clamped. Only an explicit
+      // un-clamped sample or the interval between actual renders describes pacing.
       const sampleMs =
         typeof unclampedFrameTimeMs === "number" && Number.isFinite(unclampedFrameTimeMs)
           ? unclampedFrameTimeMs
-          : typeof dt === "number" && Number.isFinite(dt) && dt > 0
-            ? dt * 1000
-            : wallDeltaMs;
+          : wallDeltaMs;
       if (sampleMs > 0) {
         recordFrameTimeMs(sampleMs);
       }
