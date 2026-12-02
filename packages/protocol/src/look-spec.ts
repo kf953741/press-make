@@ -10,6 +10,9 @@ export const LookPresetIdSchema = z.enum([
 export type LookPresetId = z.infer<typeof LookPresetIdSchema>;
 export const ArtMediumSchema = z.enum(["paper", "clay", "diorama", "painterly", "low-poly"]);
 export type ArtMedium = z.infer<typeof ArtMediumSchema>;
+const RealisticSurfaceFamilySchema = z.enum(["concrete", "dark_metal"]);
+type RealisticSurfaceFamily = z.infer<typeof RealisticSurfaceFamilySchema>;
+const PBR_CHANNELS = ["diff", "nor", "rough"] as const;
 
 export const WorldThemeIdSchema = z.enum([
   "coastal",
@@ -54,6 +57,7 @@ export const LookSpecSchema = z
     schemaVersion: z.literal(1),
     presetId: LookPresetIdSchema,
     artMedium: ArtMediumSchema.optional(),
+    realisticSurfaceFamilies: z.array(RealisticSurfaceFamilySchema).max(2).optional(),
     iblPreset: IblPresetIdSchema,
     worldTheme: WorldThemeIdSchema.optional(),
     postProcess: z
@@ -109,6 +113,10 @@ const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|wa
 const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
 const REALISTIC_ART_CUE = /写实|实拍感|逼真材质|照片级|摄影级|\b(?:photo[- ]?real(?:istic|ism)?|realistic (?:art|visuals|rendering|materials|lighting)|cinematic realism|physically based materials)\b/i;
 const CINEMATIC_QUALITY_CUE = /电影级|电影感|大片质感|(?:^|[^a-z0-9])(?:3a|aaa)(?![a-z0-9])|\b(?:film[- ]grade|cinematic (?:art|visuals|rendering|lighting))\b/i;
+const REALISTIC_SURFACES: readonly [RealisticSurfaceFamily, RegExp][] = [
+  ["concrete", /混凝土|清水砼|\bconcrete\b/i],
+  ["dark_metal", /深色金属|深色钢|磨损钢|裸露钢|锈蚀钢|工业钢|钢板|\b(?:dark|worn|industrial|weathered|exposed|brushed|painted|rusty|rusted)\s+(?:steel|metal)\b/i],
+];
 const DISTINCT_MEDIA = [
   ["paper", /剪纸|纸雕|纸艺|折纸|纸板风|\b(?:paper[- ]?craft|paper[- ]cut|cut[- ]paper|origami|paper sculpture)\b/i,
     "Use layered cut edges, folds, visible thickness and soft contact shadows; paper bending, layering or unfolding should communicate the core mechanic."],
@@ -138,7 +146,7 @@ function stripNegatedClauses(text: string): string {
 function affirmativeArtDirection(text: string): string {
   // Preserve a positive restatement after an explicit clause break ("no cel, use photorealism")
   // without treating the tail of a list ("avoid cyberpunk, neon, wet night") as affirmative.
-  return stripNegatedClauses(text.replace(/[,，]\s*(?=(?:use|choose|prefer|make)\b|改用|选用|采用)/gi, "; "));
+  return stripNegatedClauses(text.replace(/[,，]\s*(?=(?:use|choose|prefer|make)\b|改用|选用|采用)/gi, "； "));
 }
 
 export function resolveSceneAuditPolicy(
@@ -374,10 +382,13 @@ export function getLookSpecForPreset(
     const medium = opts?.artMedium ? DISTINCT_MEDIA.find(([id]) => id === opts.artMedium) : findDistinctMedium(affirmative);
     const iblPreset = opts?.iblPreset ?? (NOCTURNAL_CUE.test(affirmative)
       ? "night-city" : worldTheme === "coastal" ? "golden-coast" : "alpine-day");
+    const realisticSurfaceFamilies = medium ? []
+      : REALISTIC_SURFACES.filter(([, cue]) => cue.test(affirmative)).map(([family]) => family);
     return LookSpecSchema.parse({
       schemaVersion: 1,
       presetId: "standard-pbr",
       ...(medium ? { artMedium: medium[0] } : {}),
+      ...(realisticSurfaceFamilies.length ? { realisticSurfaceFamilies } : {}),
       iblPreset,
       worldTheme,
       postProcess: { bloom: true, grade: "aces-clean" },
@@ -385,6 +396,7 @@ export function getLookSpecForPreset(
       wetReflections: "ibl-only",
       recommendedArtKit: [
         `hdri/${iblPreset}.hdr`,
+        ...realisticSurfaceFamilies.flatMap((family) => PBR_CHANNELS.map((channel) => `pbr/${family}_${channel}.jpg`)),
       ],
       signatureVfx: medium ? "Use restrained, material-specific feedback tied to the core interaction; skip stock sparks, ink outlines and neon trails."
         : "Use physically motivated action feedback (light, dust, water or contact), not permanent bloom, motion blur or screen shake.",
@@ -392,6 +404,7 @@ export function getLookSpecForPreset(
       directorBrief: [
         "Use createCinemaPostPipeline(renderer, scene, camera, { preset: 'standard-pbr' }) with neutral ACES/bloom and createStudioIblEnvironment. Retain the requested lighting, surfaces and silhouette instead of warm cel grading or preset vehicle/road/city assets.",
         medium ? medium[2] : "Build coherent scale, physically grounded material response and motivated key/fill lighting. Use original or suitable detailed meshes for what the player sees up close.",
+        ...(realisticSurfaceFamilies.length ? ["Use the requested offline surface maps selectively at a consistent world scale. Albedo is sRGB; normal and roughness maps are linear. Keep the hero and actionable features distinguishable from repeated background material; don't confuse texture detail with physical traversal or collision."] : []),
         "Spend the budget on one polished playable loop: build a clear focal point, reveal the objective through the environment, and show the same craft during movement and action rather than only on the title screen.",
       ].join(" "),
     });
@@ -471,6 +484,10 @@ export function resolveLookSpecForPrompt(
 }
 
 export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
+  if (spec.presetId === "standard-pbr" && !spec.artMedium) {
+    return [`hdri/${spec.iblPreset}`, ...new Set((spec.realisticSurfaceFamilies ?? [])
+      .flatMap((family) => PBR_CHANNELS.map((channel) => `pbr/${family}/${channel}`)))];
+  }
   return resolveThemeArtKitMaterializeIds(spec.presetId, spec.iblPreset, spec.worldTheme);
 }
 

@@ -43,10 +43,35 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
     if (preset === "standard-pbr") {
       expect(spec.outlines).toBe("none");
       expect(spec.postProcess.grade).toBe("aces-clean");
-      expect(getRecommendedArtKitMaterializeIds(spec)).toEqual([`hdri/${spec.iblPreset}`]);
+      if (medium) expect(getRecommendedArtKitMaterializeIds(spec)).toEqual([`hdri/${spec.iblPreset}`]);
       expect(formatLookSpecPromptBlock(spec)).not.toMatch(/createCelSky|createKitbashDressing|hero_coupe/);
       if (medium) expect(formatLookSpecPromptBlock(spec)).toContain(`artMedium="${medium}"`);
     }
+  });
+
+  it("requests matching offline map triples for positively named cinematic surfaces only", () => {
+    const spec = resolveLookSpecForPrompt(
+      "3D puzzle with cinematic realism. Use concrete and worn steel in a service bay.", "three-3d",
+    );
+    expect(spec.realisticSurfaceFamilies).toEqual(["concrete", "dark_metal"]);
+    expect(getRecommendedArtKitMaterializeIds(spec)).toEqual([
+      "hdri/alpine-day",
+      "pbr/concrete/diff", "pbr/concrete/nor", "pbr/concrete/rough",
+      "pbr/dark_metal/diff", "pbr/dark_metal/nor", "pbr/dark_metal/rough",
+    ]);
+    expect(spec.recommendedArtKit).toContain("pbr/dark_metal_nor.jpg");
+    expect(formatLookSpecPromptBlock(spec)).toContain("normal and roughness maps are linear");
+    const negated = resolveLookSpecForPrompt(
+      "3D 写实逃脱。不要混凝土，采用磨损钢和玻璃。", "three-3d",
+    );
+    expect(negated.realisticSurfaceFamilies).toEqual(["dark_metal"]);
+    const paper = resolveLookSpecForPrompt(
+      "3D papercraft model of a concrete and worn steel service bay.", "three-3d",
+    );
+    expect(paper).toMatchObject({ artMedium: "paper", presetId: "standard-pbr" });
+    expect(getRecommendedArtKitMaterializeIds(paper)).toEqual([`hdri/${paper.iblPreset}`]);
+    const unspecified = resolveLookSpecForPrompt("3D cinematic realism rope puzzle.", "three-3d");
+    expect(getRecommendedArtKitMaterializeIds(unspecified)).toEqual([`hdri/${unspecified.iblPreset}`]);
   });
 
   it("keeps the same affirmative lighting in the renderer and persisted audit", () => {

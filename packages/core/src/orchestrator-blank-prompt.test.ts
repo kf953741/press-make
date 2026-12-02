@@ -170,6 +170,7 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
       resolveLookSpecForPrompt("3D clay pottery on a wheel", "three-3d"),
       neonSpec,
       getLookSpecForPreset("standard-pbr"),
+      resolveLookSpecForPrompt("3D cinematic realism service bay of concrete and weathered steel", "three-3d"),
       godotSpec,
       getLookSpecForPreset("godot-forward-plus", { iblPreset: "night-city" }),
     ]) {

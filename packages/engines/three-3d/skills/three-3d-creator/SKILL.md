@@ -22,7 +22,7 @@ Compose every original 3D world from the Phase 4 `@pressmake/three-runtime` worl
 
 ### Step 1: One-Call Offline Art Kit + Voxa3D Hero-First (With Wheel-Rig Check)
 1. **Materialize offline art-kit ONCE** using ONLY the exact `One-Call Materialize IDs` emitted in `<pressmake-look-spec>` — NEVER force `models/coastal_kit` or dark realistic `pbr/asphalt/*` onto cartoon circuits, alpine, or general daylight worlds:
-   - `standard-pbr`: take the IBL from the look spec and preserve physically based or authored style materials.
+   - `standard-pbr`: take the IBL and only any requested surface maps named by the look spec. Match map scale and color space; never put realistic concrete/industrial steel textures on authored paper, clay, or other distinctive medium.
    - `stylized-cel` + `theme="cartoon-circuit"` (KartRider / cartoon karting): `pressmake_materialize_art_kit({ assetIds: ["hdri/alpine-day"] })` (pair with `createPathSurface({ surfaceStyle: "stylized-circuit", boostPads: true })` and `createKitbashDressing({ style: "cartoon-circuit" })`).
    - `stylized-cel` + `theme="coastal"` (explicit coastal/Mediterranean worlds only): `pressmake_materialize_art_kit({ assetIds: ["hdri/golden-coast", "pbr/asphalt/diff", "pbr/asphalt/nor", "pbr/asphalt/rough", "pbr/limestone/diff", "pbr/limestone/nor", "pbr/limestone/rough", "models/coastal_kit"] })`.
    - `stylized-cel` + `theme="alpine"` / `"daylight-general"`: materialize ONLY the exact `One-Call Materialize IDs` listed in `<pressmake-look-spec>` (e.g., `hdri/alpine-day` + `pbr/limestone/*` for alpine, or `hdri/golden-coast` + `pbr/concrete/*` for neutral daylight).
