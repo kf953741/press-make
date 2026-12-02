@@ -91,7 +91,7 @@ const VISIBLE_DRIVER_CUE =
   /跑跑卡丁车|卡丁车|卡丁|车手|驾驶员|角色.*(?:赛车|卡丁)|(?:赛车|卡丁).*角色|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\bchibi\s+(?:driver|racer|pilot)\b|\bkart\s+(?:driver|racer|pilot)\b/i;
 
 const RACING_FLEET_CUE =
-  /跑跑卡丁车|卡丁车|卡丁|赛车|竞速|飙车|漂移|对手|车手|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\b(?:street|drift|car|arcade)\s*rac(?:e[rs]?|ing)\b/i;
+  /跑跑卡丁车|卡丁车|卡丁|赛车|竞速|飙车|漂移|车手|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\b(?:street|drift|car|arcade)\s*rac(?:e[rs]?|ing)\b/i;
 
 const DIRECT_WET_NEON_CUE =
   /赛博朋克|霓虹.*(?:夜|雨|都市|街道|赛车|漂移)|(?:雨夜|午夜|暴雨夜).*(?:飙车|赛车|漂移|霓虹|街头|都市|超跑)|极品飞车|街头飙车|午夜赛车|夜雨街头|\bcyberpunk\b|\bunbound\b|\bneed\s*for\s*speed\b|\bnfs\b|\bmidnight\s+(?:street|rac(?:e|er|ing)|drift|club|city|highway)\b|\bneon\s+(?:street|night|city|rain|drift|rac(?:e|er|ing)|highway|cyber|metropolis)\b|\b(?:wet|rainy?)\s+(?:night|neon|street|asphalt|city)\b|\bnight\s+(?:street|city|neon)\s*(?:rac(?:e|er|ing)|drift)?\b/i;

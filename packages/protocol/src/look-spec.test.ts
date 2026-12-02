@@ -67,6 +67,11 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
     expect(src).not.toMatch(/from\s+["']node:/);
   });
 
+  it("does not treat an opponent in an original non-racing game as a rival vehicle", () => {
+    expect(resolveBriefFidelityPolicy("3D 跟对手比拼光束解谜，电影级写实", "standard-pbr").requiresCohesiveFleet).toBe(false);
+    expect(resolveBriefFidelityPolicy("3D 卡丁车，与对手比赛", "stylized-cel").requiresCohesiveFleet).toBe(true);
+  });
+
   it("routes explicit Godot 3D briefs to godot-forward-plus", () => {
     const byEngine = resolveLookSpecForPrompt("A rainy neon midnight street racer", "godot-4");
     expect(LookSpecSchema.parse(byEngine)).toEqual(byEngine);
