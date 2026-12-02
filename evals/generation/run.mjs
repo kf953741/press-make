@@ -12,12 +12,22 @@ import { StudioHost } from "@pressmake/studio-host";
 const { values } = parseArgs({ options: {
   case: { type: "string" }, out: { type: "string" }, model: { type: "string" },
   effort: { type: "string" }, direction: { type: "string" }, "timeout-minutes": { type: "string", default: "12" },
+  "cases-file": { type: "string" }, "expect-source-head": { type: "string" },
 } });
-const cases = JSON.parse(await readFile(new URL("./cases.json", import.meta.url), "utf8"));
-const item = cases.find(entry => entry.id === values.case);
+const cases = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
+const matches = Array.isArray(cases) ? cases.filter(entry => entry?.id === values.case) : [];
+const item = matches.length === 1 ? matches[0] : undefined;
 const minutes = Number(values["timeout-minutes"]);
-if (!values.out || !item || !Number.isFinite(minutes) || minutes <= 0 || minutes > 60) {
-  throw new Error("Pass --case <id from cases.json>, --out <new directory>, and optionally --timeout-minutes 1..60.");
+if (!values.out || !item || ![item.id, item.prompt, item.watchFor].every(value => typeof value === "string" && value.trim()) ||
+    !Number.isFinite(minutes) || minutes <= 0 || minutes > 60) {
+  throw new Error("Pass --case <unique id from cases.json>, --out <new directory>, and optionally --timeout-minutes 1..60.");
+}
+const git = (...args) => execFileSync("git", args, {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim();
+const sourceHead = git("rev-parse", "HEAD");
+const sourceDirty = Boolean(git("status", "--porcelain"));
+if (values["expect-source-head"]) {
+  const expected = git("rev-parse", "--verify", "--end-of-options", values["expect-source-head"] + "^{commit}");
+  if (expected !== sourceHead || sourceDirty) throw new Error("The benchmark requires a clean checkout of the expected source commit. Build each comparison side in its own worktree.");
 }
 const direction = values.direction ? (await readFile(values.direction, "utf8")).trim() : "";
 const root = path.resolve(values.out);
@@ -42,8 +52,7 @@ const started = Date.now();
 const report = {
   case: item, model: values.model ?? "gpt-6.2-sol", effort: values.effort ?? "xhigh",
   externalMedia: false, maxRepairRounds: 2, timeoutMinutes: minutes,
-  sourceHead: execFileSync("git", ["rev-parse", "HEAD"], {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim(),
-  sourceDirty: Boolean(execFileSync("git", ["status", "--porcelain"], {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim()),
+  sourceHead, sourceDirty,
   directionHash: direction ? createHash("sha256").update(direction).digest("hex") : null,
   toolCalls: {},
   status: "running", milestones: [], humanVerdict: null,
@@ -66,7 +75,9 @@ try {
     targetDir: path.join(root, "game"), name: item.id,
     initialPrompt: item.prompt, autoBootstrapV1: false,
   });
-  report.start = { engine: state.project.engineId, skeleton: state.project.skeletonId };
+  report.start = { engine: state.project.engineId, skeleton: state.project.skeletonId,
+    lookPreset: state.project.lookPreset ?? null, worldTheme: state.project.worldTheme ?? null,
+    sceneAuditPolicy: state.project.sceneAuditPolicy ?? null };
   if (state.project.skeletonId !== "blank") {
     await host.ensureV1Bootstrapped({ projectId: state.project.projectId });
     state = await host.getProjectState();

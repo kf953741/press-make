@@ -10,6 +10,10 @@ node evals/generation/review.mjs --before /absolute/new-baseline --after /absolu
 
 Run the first command against the baseline build and the second against the proposed build with the same model, effort and budget. An optional `--direction <file>` adds an expert's specific production intervention to the submission; the initial brief and acceptance criterion stay fixed. Compare that run separately. Use dev cases while iterating and reserve holdout cases for a frozen build. Repeat cases before drawing conclusions about success rate or cost.
 
+Run each side in a separate clean worktree and build it first. `--expect-source-head <sha>` refuses a dirty checkout or wrong commit before opening a project or making model calls. `--cases-file <shared.json>` lets both sides read exactly the same briefs without editing either checkout. The report records the look preset and bound scene policy chosen before generation.
+
+The 3D dev cases `floodgate-rescue` and `foldlight-island` target different failure modes: realistic lighting and ordered rescue interactions versus a distinctive modeled paper medium and a spatial puzzle. Try incorrect order/folds, complete the real loop, then restart on desktop and portrait touch. Compare style fidelity, action readability, hand feel and performance separately. One successful probe or a 10/10 automatic quality score is not evidence of AAA production quality.
+
 Open only `review.html` while judging. It embeds the actual playing/action frames for both viewports and anonymizes build order. Record a choice and the decisive observation, then open `key.json`. A timed-out turn supplies no finished candidate. Assess controls, sound and timing in the preserved playable project. Report functional completions, visual preference and failures separately.
 
 For a reproducible performance diagnostic on a playable generated project, run
