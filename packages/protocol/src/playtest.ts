@@ -76,7 +76,8 @@ export const VISUAL_CRAFT_POLICY = Object.freeze({
 });
 
 export function requiresVisualCraft(profile: Pick<PlaytestProfile, "lookPreset">): boolean {
-  return profile.lookPreset === "stylized-cel" || profile.lookPreset === "unbound-neon";
+  return profile.lookPreset === "stylized-cel" || profile.lookPreset === "unbound-neon" ||
+    profile.lookPreset === "standard-pbr";
 }
 
 const VisualCraftTelemetrySchema = z.object({

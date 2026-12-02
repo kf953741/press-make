@@ -351,6 +351,25 @@ describe("Phase 5 — P0 Blank-Project First-Turn Policy Binding & Brief Fidelit
     expect(coastalHintBinding.sceneAuditPolicy?.briefFidelity?.excludeCoastalKit).toBe(false);
   });
 
+  it("binds a named medium on the same strict visual evidence path as other original Three.js games", async () => {
+    const root = await makeTempDir("pm-pbr-create-match-");
+    const prompt = "3D 月光下的纸雕解谜，3A 画面";
+    const created = await initStudioProject({
+      targetDir: path.join(root, "paper-night"),
+      name: "Paper Night",
+      engineId: "three-3d",
+      initialPrompt: prompt,
+      playtestSuiteVersion: "2.0.0",
+    });
+    const firstTurn = resolveBlank3dProjectPolicyBinding({
+      project: { engineId: "three-3d", skeletonId: "blank", archetypeId: "custom-3d-runtime" },
+      prompt,
+    });
+    expect(created.project.lookPreset).toBe("standard-pbr");
+    expect(created.project.sceneAuditPolicy).toMatchObject({ artMedium: "paper", lighting: "nocturnal" });
+    expect(created.project.sceneAuditPolicy).toEqual(firstTurn.sceneAuditPolicy);
+  });
+
   it("preserves legacy pre-existing V1 projects (previewRev >= 1): opens, promotes legacy evidence, and refuses policy overwrite", async () => {
     const root = await makeTempDir("pm-phase5-legacy-v1-");
     const projectDir = path.join(root, "legacy-v1");

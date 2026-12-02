@@ -270,7 +270,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   }
   check("visual_non_graybox_variance", "Gameplay frame richness and motion", true, frameEvidence, visual, visualDetail);
   const craft = checkVisualCraftTelemetry(input.lookPreset ?? "", rt);
-  check("visual_craft_pipeline", "Stylized/neon post-process, IBL, and non-box craft pipeline",
+  check("visual_craft_pipeline", "3D post-process, IBL, and non-box craft pipeline",
     requirements.requiresVisualCraftPipeline, craft.missing.length === 0 || craft.violations.length > 0,
     craft.missing.length === 0 && craft.violations.length === 0,
     [...craft.missing.map(key => "missing " + key), ...craft.violations].join(", ") ||

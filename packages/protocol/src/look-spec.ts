@@ -8,6 +8,8 @@ export const LookPresetIdSchema = z.enum([
   "standard-pbr",
 ]);
 export type LookPresetId = z.infer<typeof LookPresetIdSchema>;
+export const ArtMediumSchema = z.enum(["paper", "clay", "diorama", "painterly", "low-poly"]);
+export type ArtMedium = z.infer<typeof ArtMediumSchema>;
 
 export const WorldThemeIdSchema = z.enum([
   "coastal",
@@ -30,6 +32,7 @@ export const SceneAuditPolicySchema = z.object({
   lighting: z.enum(["daylight", "nocturnal"]),
   setting: z.enum(["land", "open-water"]),
   worldTheme: WorldThemeIdSchema.optional(),
+  artMedium: ArtMediumSchema.optional(),
   briefFidelity: BriefFidelityPolicySchema.optional(),
 }).strict();
 export type SceneAuditPolicy = z.infer<typeof SceneAuditPolicySchema>;
@@ -50,7 +53,7 @@ export const LookSpecSchema = z
   .object({
     schemaVersion: z.literal(1),
     presetId: LookPresetIdSchema,
-    artMedium: z.enum(["paper", "clay", "diorama", "painterly", "low-poly"]).optional(),
+    artMedium: ArtMediumSchema.optional(),
     iblPreset: IblPresetIdSchema,
     worldTheme: WorldThemeIdSchema.optional(),
     postProcess: z
@@ -148,9 +151,11 @@ export function resolveSceneAuditPolicy(
   const affirmative = stripNegatedClauses(combined);
   const openWater = archetypeId === "ocean-skiff-3d" ||
     ((!archetypeId || archetypeId === "custom-3d-runtime") && OPEN_WATER_CUE.test(affirmative) && !LAND_ROUTE_CUE.test(affirmative));
+  const medium = lookPreset === "standard-pbr" ? findDistinctMedium(affirmativeArtDirection(combined)) : undefined;
   return {
     lighting: lookPreset === "unbound-neon" || NOCTURNAL_CUE.test(affirmative) ? "nocturnal" : "daylight",
     setting: openWater ? "open-water" : "land",
+    ...(medium ? { artMedium: medium[0] } : {}),
   };
 }
 
@@ -290,7 +295,7 @@ function inferIblForPrompt(text: string, fallback: IblPresetId): IblPresetId {
 
 export function getLookSpecForPreset(
   presetId: LookPresetId,
-  opts?: { prompt?: string; iblPreset?: IblPresetId; worldTheme?: WorldThemeId; artDirectionHint?: string },
+  opts?: { prompt?: string; iblPreset?: IblPresetId; worldTheme?: WorldThemeId; artDirectionHint?: string; artMedium?: ArtMedium },
 ): LookSpec {
   const text = (opts?.prompt ?? "").trim();
   const worldTheme = opts?.worldTheme ?? resolveWorldThemeForPrompt(text, presetId, opts?.artDirectionHint);
@@ -366,7 +371,7 @@ export function getLookSpecForPreset(
 
   if (presetId === "standard-pbr") {
     const affirmative = affirmativeArtDirection(`${opts?.artDirectionHint ?? ""}\n${text}`);
-    const medium = findDistinctMedium(affirmative);
+    const medium = opts?.artMedium ? DISTINCT_MEDIA.find(([id]) => id === opts.artMedium) : findDistinctMedium(affirmative);
     const iblPreset = opts?.iblPreset ?? (NOCTURNAL_CUE.test(affirmative)
       ? "night-city" : worldTheme === "coastal" ? "golden-coast" : "alpine-day");
     return LookSpecSchema.parse({
@@ -500,7 +505,7 @@ export function formatLookSpecPromptBlock(spec: LookSpec): string {
     `Signature VFX: ${spec.signatureVfx}`,
     `Camera Hint: ${spec.cameraHint}`,
     `Quality Gate Telemetry Required: publish postProcessActive, iblLoaded, lookPreset="${spec.presetId}", heroAssetKind ("glb" | "kitbash" | "procedural-hero"), and keep foregroundBoxCityRatio <= 0.35 in window.__PRESSMAKE__.getSnapshot().metrics.`,
-    ...(spec.presetId === "stylized-cel" || spec.presetId === "unbound-neon"
+    ...(spec.presetId !== "godot-forward-plus"
       ? ["Publish renderCapabilityTier from the active cinema post pipeline. The high-desktop, balanced-laptop and mobile-portrait tiers qualify."]
       : []),
     `</pressmake-look-spec>`,
