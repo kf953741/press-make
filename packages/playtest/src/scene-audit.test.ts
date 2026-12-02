@@ -1202,6 +1202,40 @@ describe("Three.js r174 scene audit in Chromium WebGL2", () => {
     expect((await audit()).shadowReceiverDeltaRatio).toBe(report.shadowReceiverDeltaRatio);
   });
 
+  it("reads real geometry bounds for coastal assets and drivers without counting off-screen meshes", async () => {
+    await page.evaluate(`(() => {
+      const { THREE, renderer, scene, camera, hero } = window.fixture;
+      hero.name = "Vehicle hero";
+      const coastal = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshLambertMaterial({ color: "#ffe0b0" }));
+      const offscreen = coastal.clone();
+      coastal.name = offscreen.name = "Mediterranean_Villa";
+      coastal.position.set(2, 0.5, 0);
+      offscreen.position.set(1000, 0.5, 0);
+      const driver = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 0.4), new THREE.MeshLambertMaterial({ color: "#253454" }));
+      driver.name = "Driver";
+      driver.position.set(0, 2.7, 0);
+      hero.add(driver);
+      scene.add(coastal, offscreen);
+      renderer.render(scene, camera);
+      window.__pmMarkGameplayCanvas();
+      window.fixture.driver = driver;
+    })()`);
+    const visible = await audit();
+    expect(visible.probeDetected).toBe(true);
+    expect(visible.worldLuminanceSpreadP95P10).toBeGreaterThan(0);
+    expect(visible.detectedCoastalKitInstances).toBe(1);
+    expect(visible.visibleDriverDetected).toBe(true);
+    await page.evaluate(`(() => {
+      const { renderer, scene, camera, driver } = window.fixture;
+      driver.position.x = 1000;
+      renderer.render(scene, camera);
+      window.__pmMarkGameplayCanvas();
+    })()`);
+    const cropped = await audit();
+    expect(cropped.visibleDriverDetected).toBe(false);
+    expect(cropped.detectedCoastalKitInstances).toBe(1);
+  });
+
   it("rejects detached renderers, visible decoys, fake contexts and replacement gameplay canvases", async () => {
     await page.evaluate(`(() => {
       const { THREE, scene, camera } = window.fixture;

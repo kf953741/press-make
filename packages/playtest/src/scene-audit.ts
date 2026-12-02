@@ -350,9 +350,10 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     const inv = camera.matrixWorldInverse && camera.matrixWorldInverse.elements;
     const mw = obj.matrixWorld && obj.matrixWorld.elements;
     if (!proj || proj.length !== 16 || !inv || inv.length !== 16 || !mw || mw.length !== 16) return true;
-    const bx = [localBox.min.x, localBox.max.x];
-    const by = [localBox.min.y, localBox.max.y];
-    const bz = [localBox.min.z, localBox.max.z];
+    // getLocalBox normalizes Three.Box3, raw vertices, and primitives to flat extents.
+    const bx = [localBox.minX, localBox.maxX];
+    const by = [localBox.minY, localBox.maxY];
+    const bz = [localBox.minZ, localBox.maxZ];
     let minNdcX = Infinity, maxNdcX = -Infinity;
     let minNdcY = Infinity, maxNdcY = -Infinity;
     let anyFront = false;
