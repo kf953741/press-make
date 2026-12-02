@@ -61,6 +61,65 @@ export interface FollowCamera3C {
 
 export type FollowCamera3CHandle = FollowCamera3C;
 
+export interface ObjectiveGuideViewport {
+  readonly width: number;
+  readonly height: number;
+  /** CSS pixels reserved around controls, HUD and device safe areas. */
+  readonly insets?: { left?: number; top?: number; right?: number; bottom?: number };
+}
+
+export interface ObjectiveGuidePoint {
+  readonly x: number;
+  readonly y: number;
+  readonly onScreen: boolean;
+  readonly behindCamera: boolean;
+  /** Screen-space direction (positive y is down), independent of where the marker is clamped. */
+  readonly directionX: number;
+  readonly directionY: number;
+}
+
+/** Keep a next-objective marker readable without overriding the chosen gameplay camera. */
+export function createObjectiveScreenGuide(camera: THREE.Camera) {
+  const view = new THREE.Vector3();
+  const ndc = new THREE.Vector3();
+  return (target: THREE.Vector3, viewport: ObjectiveGuideViewport): ObjectiveGuidePoint | null => {
+    const { width, height, insets } = viewport;
+    if (![width, height, target.x, target.y, target.z].every(Number.isFinite) || width < 1 || height < 1) return null;
+    const pad = (value: number | undefined, extent: number) =>
+      typeof value === "number" && Number.isFinite(value) ? clamp(value, 0, (extent - 1) / 2) : 0;
+    const left = pad(insets?.left, width), right = width - pad(insets?.right, width);
+    const top = pad(insets?.top, height), bottom = height - pad(insets?.bottom, height);
+    const centerX = (left + right) / 2, centerY = (top + bottom) / 2;
+    camera.updateWorldMatrix(true, false);
+    view.copy(target).applyMatrix4(camera.matrixWorldInverse);
+    const behindCamera = view.z >= 0;
+    ndc.copy(view).applyMatrix4(camera.projectionMatrix);
+    const x = (ndc.x + 1) * width * 0.5;
+    const y = (1 - ndc.y) * height * 0.5;
+    const nearClip = camera.coordinateSystem === THREE.WebGPUCoordinateSystem ? 0 : -1;
+    if (!behindCamera && ndc.z >= nearClip && ndc.z <= 1 && x >= left && x <= right && y >= top && y <= bottom) {
+      return { x, y, onScreen: true, behindCamera: false, directionX: 0, directionY: 0 };
+    }
+
+    // In perspective, NDC swaps sides when clip-w turns negative. Use view
+    // coordinates for a target behind the player so its arrow doesn't flip.
+    const dx = behindCamera || !Number.isFinite(x)
+      ? view.x * camera.projectionMatrix.elements[0]! * width : x - centerX;
+    const dy = behindCamera || !Number.isFinite(y)
+      ? -view.y * camera.projectionMatrix.elements[5]! * height : y - centerY;
+    const len = Math.hypot(dx, dy);
+    if (!Number.isFinite(len)) return null;
+    const directionX = len > 1e-8 ? dx / len : 0;
+    const directionY = len > 1e-8 ? dy / len : behindCamera ? 1 : -1;
+    const reach = Math.min(
+      directionX > 0 ? (right - centerX) / directionX : directionX < 0 ? (left - centerX) / directionX : Infinity,
+      directionY > 0 ? (bottom - centerY) / directionY : directionY < 0 ? (top - centerY) / directionY : Infinity,
+    );
+    return { x: centerX + directionX * reach, y: centerY + directionY * reach,
+      onScreen: false, behindCamera, directionX, directionY };
+  };
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
