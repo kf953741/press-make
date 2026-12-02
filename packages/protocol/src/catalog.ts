@@ -234,10 +234,10 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
     nameZh: "极雪御行",
     genre: "3D 雪山滑雪动作",
     aspect: "16:9",
-    tagline: "六位滑手驾驭巨剑、浮板和磁带，从积雪山脊一路滑向开阔草甸与沙坡",
+    tagline: "驾驭巨剑、浮板或磁带，从环形草甸开滑，沿融雪河穿过雪林与砂岩谷",
     defaultSceneId: "alpine-ridge",
     coverImage: "./media/tpl-alpine-drift.webp",
-    palette: ["#E8F4FF", "#1A2236", "#FF2244"],
+    palette: ["#E8F4FF", "#668631", "#DDA469"],
     highlights: ["六位原创 3D 滑手与专属载具", "草甸、雪脊与沙坡自由走线", "喷气飞跃与空中特技"],
     starterPromptRecipes: [
       "加入雪崩追逐与连续跳台空翻加分机制，落地连击越高喷气充能越快",
