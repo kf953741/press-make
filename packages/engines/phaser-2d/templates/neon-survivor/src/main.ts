@@ -55,28 +55,39 @@ function showToast(msg: string): void {
   toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 1400);
 }
 
+function showOnlyWhen(element: HTMLElement, show: boolean): void {
+  if (element.hidden === show) element.hidden = !show;
+}
+
+function setHudText(element: HTMLElement, text: string): void {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 function syncUI(): void {
   const s = sim.state;
-  shellEl.setAttribute("data-phase", s.phase);
-  menuEl.hidden = s.phase !== "menu";
-  hudEl.hidden = s.phase === "menu";
-  upgradeEl.hidden = s.phase !== "upgrade";
-  endEl.hidden = s.phase !== "cleared" && s.phase !== "failed";
-  touchEl.hidden = !(s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0));
+  if (shellEl.getAttribute("data-phase") !== s.phase) shellEl.setAttribute("data-phase", s.phase);
+  showOnlyWhen(menuEl, s.phase === "menu");
+  showOnlyWhen(hudEl, s.phase !== "menu");
+  showOnlyWhen(upgradeEl, s.phase === "upgrade");
+  showOnlyWhen(endEl, s.phase === "cleared" || s.phase === "failed");
+  showOnlyWhen(touchEl, s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0));
 
-  waveEl.textContent = `波次 ${s.wave} · Lv.${s.level}`;
-  scoreEl.textContent = String(s.score);
-  hullEl.textContent = "♥".repeat(s.hull) + "♡".repeat(Math.max(0, s.maxHull - s.hull));
-  boostFillEl.style.width = `${Math.round(s.boostCharge * 100)}%`;
+  setHudText(waveEl, `波次 ${s.wave} · Lv.${s.level}`);
+  setHudText(scoreEl, String(s.score));
+  setHudText(hullEl, "♥".repeat(s.hull) + "♡".repeat(Math.max(0, s.maxHull - s.hull)));
+  const shieldLabel = `护盾 ${s.hull} / ${s.maxHull}`;
+  if (hullEl.getAttribute("aria-label") !== shieldLabel) hullEl.setAttribute("aria-label", shieldLabel);
+  const boostWidth = `${Math.round(s.boostCharge * 100)}%`;
+  if (boostFillEl.style.width !== boostWidth) boostFillEl.style.width = boostWidth;
 
   if (s.phase === "cleared") {
-    endEyebrowEl.textContent = "MATRIX CLEARED";
-    endTitleEl.textContent = "成功守住霓虹矩阵";
-    endStatsEl.textContent = `最终得分 ${s.score} · 击毁 ${s.kills} 架敌机 · 达到 Lv.${s.level}`;
+    setHudText(endEyebrowEl, "MATRIX CLEARED");
+    setHudText(endTitleEl, "成功守住霓虹矩阵");
+    setHudText(endStatsEl, `最终得分 ${s.score} · 击毁 ${s.kills} 架敌机 · 达到 Lv.${s.level}`);
   } else if (s.phase === "failed") {
-    endEyebrowEl.textContent = "SHIELD DEPLETED";
-    endTitleEl.textContent = "护盾过载击穿";
-    endStatsEl.textContent = `本局得分 ${s.score} · 击毁 ${s.kills} 架敌机，调整走位再来一局！`;
+    setHudText(endEyebrowEl, "SHIELD DEPLETED");
+    setHudText(endTitleEl, "护盾过载击穿");
+    setHudText(endStatsEl, `本局得分 ${s.score} · 击毁 ${s.kills} 架敌机，调整走位再来一局！`);
   }
 }
 
