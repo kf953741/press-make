@@ -224,6 +224,14 @@ export interface MultiSeedSimulationReport {
   durationMs: number;
 }
 
+const FrameCadenceStatsSchema = z.object({
+  intervals: z.number().int().min(10),
+  measuredMs: z.number().finite().positive(),
+  medianFrameIntervalMs: z.number().finite().positive(),
+  p95FrameIntervalMs: z.number().finite().positive(),
+  over33ms: z.number().int().nonnegative(),
+});
+
 export const RuntimeEnvironmentInfoSchema = z.object({
   browserName: z.string().min(1),
   browserVersion: z.string().min(1),
@@ -242,14 +250,8 @@ export const RuntimeEnvironmentInfoSchema = z.object({
   viewportId: ViewportIdSchema,
   viewportWidth: z.number().int().positive(),
   viewportHeight: z.number().int().positive(),
-  frameCadence: z.object({
-    mode: z.literal("idle-playing-raf"),
-    intervals: z.number().int().min(10),
-    measuredMs: z.number().finite().positive(),
-    medianFrameIntervalMs: z.number().finite().positive(),
-    p95FrameIntervalMs: z.number().finite().positive(),
-    over33ms: z.number().int().nonnegative(),
-  }).optional(),
+  frameCadence: FrameCadenceStatsSchema.extend({ mode: z.literal("idle-playing-raf") }).optional(),
+  actionFrameCadence: FrameCadenceStatsSchema.extend({ mode: z.literal("representative-action-raf") }).optional(),
 });
 export type RuntimeEnvironmentInfo = z.infer<typeof RuntimeEnvironmentInfoSchema>;
 

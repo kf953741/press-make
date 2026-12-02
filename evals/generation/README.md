@@ -19,9 +19,11 @@ Open only `review.html` while judging. It embeds the actual playing/action frame
 For a reproducible performance diagnostic on a playable generated project, run
 `node cli/dist/index.js playtest <project-dir> --seed 42 --json --measure-frame-cadence`.
 This adds an isolated, no-input playing sample per viewport after opening the game
-through its real Start interaction. Use the same machine, browser, engine, renderer
-and viewport, close competing work before comparing, and repeat. The result is
-browser animation-callback cadence (median, p95 and long intervals), **not** GPU FPS,
-end-to-end input latency, performance under action, or a real phone measurement.
-If no advancing playing window can be observed, the record is null. This diagnostic
-does not affect promotion or the normal creation path.
+through its real Start interaction. When the project has a representative input probe,
+it also measures a separate window from the first trusted input through its observed
+result, including short waits between actions. This second sample is omitted when
+the action was not verified or there were not enough frames. Compare only the same
+script, starting state, machine, browser, renderer and viewport; repeat with competing
+work closed. Both numbers are browser animation-callback cadence (median, p95 and
+long intervals), **not** GPU FPS, end-to-end input latency, or a real phone measurement.
+Neither sample affects promotion or the normal creation path.

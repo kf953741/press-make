@@ -411,7 +411,8 @@ export async function runCliCommand(
                 ...(measureFrameCadence ? { frameCadence: evidence.environments.map(e => ({
                   viewport: e.viewportId, viewportWidth: e.viewportWidth, viewportHeight: e.viewportHeight,
                   browserVersion: e.browserVersion, gpuBackend: e.gpuBackend, renderMode: e.renderMode,
-                  sample: e.frameCadence ?? null,
+                  sample: e.frameCadence ?? null, actionSample: e.actionFrameCadence ?? null,
+                  gameplayCanvasSize: e.gameplayCanvasSize ?? null,
                 })) } : {}),
               },
               null,
@@ -428,8 +429,9 @@ export async function runCliCommand(
             `  assertions:    ${passed}/${evidence.assertions.length}`,
             ...(qa ? [`  engineering:   ${qa.tier} (${qa.score0to10}/10, backend=${qa.renderBackend})`] : []),
             ...(measureFrameCadence ? evidence.environments.map(e => {
-              const f = e.frameCadence;
-              return `  cadence [${e.viewportId}]: ${f ? `idle-playing rAF p50=${f.medianFrameIntervalMs}ms p95=${f.p95FrameIntervalMs}ms; >33ms ${f.over33ms}/${f.intervals}` : "unavailable"}`;
+              const format = (f: typeof e.frameCadence | typeof e.actionFrameCadence) =>
+                f ? `rAF p50=${f.medianFrameIntervalMs}ms p95=${f.p95FrameIntervalMs}ms; >33ms ${f.over33ms}/${f.intervals}` : "unavailable";
+              return `  cadence [${e.viewportId}]: idle-playing ${format(e.frameCadence)}; representative action ${format(e.actionFrameCadence)}`;
             }) : []),
             `  frames:        ${evidence.contactSheetPaths.length} PNG(s) in ${evDir}/frames`,
             ...evidence.assertions

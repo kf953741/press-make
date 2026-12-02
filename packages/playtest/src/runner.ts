@@ -1,4 +1,7 @@
-import { measurePlayingAnimationFrames, summarizeFrameCadence } from "./frame-cadence.js";
+import {
+  armRepresentativeCadence, measurePlayingAnimationFrames,
+  summarizeFrameCadence, summarizeRepresentativeCadence,
+} from "./frame-cadence.js";
 import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
 import { collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -190,6 +193,7 @@ export class PlaywrightPlaytestRunner {
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
+          ...(params.measureFrameCadence ? { measureActionCadence: true } : {}),
           ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
@@ -407,6 +411,7 @@ export class PlaywrightPlaytestRunner {
     startSceneId: string;
     framesDir: string;
     evidenceBaseDir?: string;
+    measureActionCadence?: boolean;
     signal?: AbortSignal;
   }): Promise<{
     env: RuntimeEnvironmentInfo;
@@ -744,6 +749,7 @@ export class PlaywrightPlaytestRunner {
       let inputInteractionError: string | undefined;
       let probeResult: string | undefined;
       let probeError: string | undefined;
+      let actionCadence: RuntimeEnvironmentInfo["actionFrameCadence"];
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
@@ -802,6 +808,7 @@ export class PlaywrightPlaytestRunner {
             frames.push(before);
 
             const cdp = await inputContext.newCDPSession(page);
+            if (params.measureActionCadence) await page.evaluate(armRepresentativeCadence).catch(() => {});
             try {
               probeResult = await replayExperience(probe, vp, {
                 send: (method, args) => cdp.send(method, args),
@@ -813,6 +820,10 @@ export class PlaywrightPlaytestRunner {
               if (params.signal?.aborted) throw err;
               probeError = err instanceof Error ? err.message : String(err);
             } finally {
+              if (params.measureActionCadence) {
+                const stamps = await page.evaluate<number[] | null>("window.__pmTakeRepresentativeCadence?.() ?? null").catch(() => null);
+                actionCadence = summarizeRepresentativeCadence(stamps);
+              }
               await cdp.detach().catch(() => {});
             }
             const drained = await drainRecordedTrajectory(page, gameplayMode);
@@ -1003,6 +1014,7 @@ export class PlaywrightPlaytestRunner {
           control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
           before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
         });
+        if (outcome.passed && actionCadence) env.actionFrameCadence = actionCadence;
         assertions.push({
           id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
           mandatory: true, ...outcome,
