@@ -690,7 +690,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       }
     }
 
-    dom.btnConfirmNewProj.textContent = isBlank && dom.inpNewProjPrompt.value.trim() && context.settings.isAiReady()
+    dom.btnConfirmNewProj.textContent = newProjectCreatePending ? "正在创建…" : isBlank && dom.inpNewProjPrompt.value.trim() && context.settings.isAiReady()
       ? "创建并开始创作" : "创建项目";
     const activeTpl = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
     dom.newProjFootHint.textContent = isBlank
@@ -723,12 +723,32 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   let newProjectModalRequest = 0;
+  let newProjectCreatePending = false;
+
+  function showNewProjectCreateError(message: string | null): void {
+    dom.newProjCreateError.classList.toggle("hidden", !message);
+    dom.newProjCreateError.textContent = message ?? "";
+  }
+
+  function setNewProjectCreatePending(pending: boolean): void {
+    newProjectCreatePending = pending;
+    dom.newProjModalBody.inert = pending;
+    dom.btnCloseNewProjModal.disabled = pending;
+    dom.btnCancelNewProj.disabled = pending;
+    dom.btnConfirmNewProj.disabled = pending;
+    if (pending) {
+      dom.btnConfirmNewProj.textContent = "正在创建…";
+    } else {
+      renderNewProjectEngineCards();
+    }
+  }
 
   async function openNewProjectModal(
     initialEngine?: "phaser-2d" | "three-3d" | "godot-4",
     initialMode: "blank" | "template" = context.settings.isAiReady() ? "blank" : "template",
     lockStarterMode = false,
   ): Promise<void> {
+    if (newProjectCreatePending) return;
     const request = ++newProjectModalRequest;
     closeProjectsHub();
     if (projectState.engineCatalog.length === 0) {
@@ -737,6 +757,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       projectState.engineCatalog = catalog;
       updateWelcomeTemplateCount();
     }
+    showNewProjectCreateError(null);
     localState.newProjStarterMode = initialMode;
     localState.newProjStarterModeUserLocked = lockStarterMode;
     localState.newProjTemplatePicked = false;
@@ -763,6 +784,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   function closeNewProjectModal(): void {
+    if (newProjectCreatePending) return;
     newProjectModalRequest += 1;
     dom.newProjectModal.classList.remove("open");
     dom.newProjectModal.setAttribute("aria-hidden", "true");
@@ -1099,10 +1121,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   async function handleCreateProjectFromModal(): Promise<void> {
-    if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    if (newProjectCreatePending || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    showNewProjectCreateError(null);
     const name = dom.inpNewProjName.value.trim();
     if (!name) {
-      shell.showToast("请填写项目名称");
+      showNewProjectCreateError("请填写项目名称。");
+      dom.inpNewProjName.focus();
       return;
     }
     const engineId = localState.newProjEngineId;
@@ -1115,17 +1139,15 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const initialPrompt = dom.inpNewProjPrompt.value.trim();
     const selection = { engineId, skeletonId, ...(initialPrompt && skeletonId === "blank" ? { initialPrompt } : {}) };
     if (localState.newProjUseCustomDir && !localState.newProjCustomDir) {
-      shell.showToast("请先选择自定义空文件夹");
+      showNewProjectCreateError("请先选择一个空文件夹，或改用默认项目目录。");
+      dom.newProjLocDetails.open = true;
+      dom.btnPickNewProjDir.focus();
       return;
     }
 
-    closeNewProjectModal();
+    setNewProjectCreatePending(true);
     projectState.projectSwitching = true;
-    context.turns.clearPromptQueueAndRetry("project_switch");
-    context.exporter.closeExportFactoryModal();
-    context.exporter.closeCloudPublishModal();
-    context.preview.closeClipStudioModal();
-    context.skills.resetProjectSkillContext();
+    let created = false;
     try {
       turnState.isBootstrapping = true;
       turnState.activeTurnPhase = "创建项目";
@@ -1143,16 +1165,35 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             ...selection,
             autoBootstrapV1: false,
           });
+      created = true;
+      setNewProjectCreatePending(false);
+      closeNewProjectModal();
+      context.turns.clearPromptQueueAndRetry("project_switch");
+      context.exporter.closeExportFactoryModal();
+      context.exporter.closeCloudPublishModal();
+      context.preview.closeClipStudioModal();
+      context.skills.resetProjectSkillContext();
       projectState.projectSwitching = false;
       await activateNewProjectSnapshot(snap, initialPrompt);
     } catch (err) {
       projectState.projectSwitching = false;
-      void context.skills.refreshProjectSkills(await refreshSnapshot());
       turnState.isBootstrapping = false;
       turnState.activeTurnToken = null;
       turnState.activeTurnPhase = null;
       shell.updateStatusChrome();
-      shell.showToast(`创建项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!created) {
+        setNewProjectCreatePending(false);
+        showNewProjectCreateError(`无法创建项目。名称、游戏创意和设置仍在，检查后可重试。
+${reason}`);
+        dom.newProjCreateError.focus();
+      } else {
+        // The project already exists; do not invite a retry that would create a duplicate.
+        shell.showToast(`项目已创建，但未能打开。请从「全部项目」打开。
+${reason}`, 5400);
+        void refreshManagedProjects();
+      }
+      void context.skills.refreshProjectSkills(await refreshSnapshot());
     }
   }
 

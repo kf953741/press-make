@@ -755,6 +755,49 @@ async function runPackagedSmokeVerification(params: {
       JSON.stringify(rendererProbe),
     );
 
+    // Fail a real IPC create request before it can allocate a project. The renderer
+    // must retain the draft and make the still-open dialog actionable after rejection.
+    const newProjectDraftProbe = (await params.win.webContents.executeJavaScript(`(async () => {
+      const api = window.__PM_WORKBENCH_TEST__;
+      await api?.waitForInit?.();
+      await api?.openNewProjectModal?.("phaser-2d", "blank");
+      const modal = document.getElementById("new-project-modal");
+      const name = document.getElementById("inp-new-proj-name");
+      const idea = document.getElementById("inp-new-proj-prompt");
+      const confirm = document.getElementById("btn-confirm-new-proj");
+      const cancel = document.getElementById("btn-cancel-new-proj");
+      const alert = document.getElementById("new-proj-create-error");
+      // Set programmatically to exceed the native maxlength and exercise real
+      // server-side validation rather than the eager empty-name check.
+      const invalidName = "x".repeat(160);
+      const draft = "Make a seaside bicycle game";
+      name.value = invalidName;
+      idea.value = draft;
+      confirm.click();
+      const wasPending = confirm.disabled && cancel.disabled && modal.classList.contains("open");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      const pendingEscapeStayedOpen = modal.classList.contains("open");
+      const deadline = Date.now() + 5000;
+      while (!alert?.textContent && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const result = {
+        wasPending,
+        pendingEscapeStayedOpen,
+        retained: name.value === invalidName && idea.value === draft,
+        recoverable: modal.classList.contains("open") && !confirm.disabled && !cancel.disabled &&
+          !alert?.classList.contains("hidden") && Boolean(alert?.textContent),
+        alertIsFocused: document.activeElement === alert,
+      };
+      api?.closeNewProjectModal?.();
+      return result;
+    })()`)) as Record<string, boolean>;
+    record(
+      "new_project_create_failure_keeps_draft",
+      Object.values(newProjectDraftProbe).every(Boolean),
+      JSON.stringify(newProjectDraftProbe),
+    );
+
     // 3b. Exercise both theme transitions through the native titlebar hit region.
     const contents = params.win.webContents;
     const uiThemeProbe = (await contents.executeJavaScript(`(async () => {

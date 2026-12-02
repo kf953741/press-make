@@ -1374,7 +1374,7 @@
             <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭">×</button>
           </div>
 
-          <div class="modal-body">
+          <div class="modal-body" id="new-proj-modal-body">
             <label class="field-label">
               <span>项目名称</span>
               <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：My 2D Game" />
@@ -1441,8 +1441,9 @@
             </details>
           </div>
 
+          <p class="new-proj-create-error hidden" id="new-proj-create-error" role="alert" tabindex="-1"></p>
           <div class="modal-foot">
-            <span class="agent-muted" id="new-proj-foot-hint">纯净空白骨架，创建后直接用 AI 对话或代码标签从零开始创作</span>
+            <span class="agent-muted" id="new-proj-foot-hint" role="status">纯净空白骨架，创建后直接用 AI 对话或代码标签从零开始创作</span>
             <div style="display:flex;gap:8px;">
               <button class="outline-btn" id="btn-cancel-new-proj" type="button">取消</button>
               <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建项目</button>
