@@ -690,8 +690,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       }
     }
 
-    dom.btnConfirmNewProj.textContent = newProjectCreatePending ? "正在创建…" : isBlank && dom.inpNewProjPrompt.value.trim() && context.settings.isAiReady()
-      ? "创建并开始创作" : "创建项目";
+    const hasIdea = Boolean(dom.inpNewProjPrompt.value.trim());
+    dom.btnConfirmNewProj.textContent = newProjectCreatePending
+      ? "正在创建…"
+      : isBlank && hasIdea && context.settings.isAiReady()
+        ? "创建并开始创作"
+        : !isBlank && hasIdea
+          ? "创建模板并保留创意草稿"
+          : "创建项目";
     const activeTpl = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
     dom.newProjFootHint.textContent = isBlank
       ? localState.newProjEngineId === "godot-4"
@@ -704,6 +710,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         : activeTpl?.aspect === "9:16"
           ? `已选「${activeTpl.nameZh}」（9:16 竖屏），创建后自动切换竖屏舞台并支持单文件试玩导出`
           : `已选「${activeTpl?.nameZh ?? "演示模板"}」，创建后即可立刻开玩并实时调手感`;
+    if (!isBlank && hasIdea) {
+      dom.newProjFootHint.textContent += "。创意会填入对话框，不会自动改造模板；准备好后点击「发送」。";
+    }
   }
 
   function updateNewProjectLocationUi(): void {
@@ -1037,6 +1046,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         });
       }
       return;
+    }
+
+    if (initialPrompt) {
+      context.stream.addNote("agent", "创意已填入对话框，模板尚未改动。", {
+        subtext: context.settings.isAiReady()
+          ? "先试玩也可以；准备好后点击「发送」开始按你的创意改造。"
+          : "你可以先试玩模板；连接 AI 后再点击「发送」。",
+      });
     }
 
     if (snap.project.engineId === "godot-4") {
