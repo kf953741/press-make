@@ -62,6 +62,7 @@ export interface RuntimeProbeResult {
 
 export interface GameplayCanvasProbe {
   backend: NonNullable<RuntimeEnvironmentInfo["gameplayCanvasBackend"]>;
+  size?: RuntimeEnvironmentInfo["gameplayCanvasSize"];
   vendor?: string;
   renderer?: string;
   software?: boolean;
@@ -70,13 +71,15 @@ export interface GameplayCanvasProbe {
 export function withGameplayCanvasEnvironment(
   env: RuntimeEnvironmentInfo, probe: GameplayCanvasProbe | null,
 ): RuntimeEnvironmentInfo {
-  const { gpuVendor: _vendor, gpuRenderer: _renderer, gameplayCanvasBackend: _backend, ...base } = env;
+  const { gpuVendor: _vendor, gpuRenderer: _renderer, gameplayCanvasBackend: _backend,
+    gameplayCanvasSize: _size, ...base } = env;
   return {
     ...base,
     gpuBackend: probe?.renderer?.slice(0, 80) || probe?.backend || "unknown",
     renderMode: probe?.software ? "software" : classifyRenderMode(probe?.renderer),
     webgl2Available: base.webgl2Available || probe?.backend === "webgl2",
     ...(probe ? { gameplayCanvasBackend: probe.backend } : {}),
+    ...(probe?.size ? { gameplayCanvasSize: probe.size } : {}),
     ...(probe?.vendor ? { gpuVendor: probe.vendor } : {}),
     ...(probe?.renderer ? { gpuRenderer: probe.renderer } : {}),
   };
@@ -1226,15 +1229,24 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   });
   Object.defineProperty(window, "__pmReadGameplayCanvas", {
     value: () => {
-      const active = contexts.get(selectGameplayCanvas());
+      const canvas = selectGameplayCanvas();
+      const active = contexts.get(canvas);
       if (!active) return null;
       const { backend, context } = active;
-      if (backend === "canvas2d") return { backend, software: true };
+      const css = canvas.getBoundingClientRect();
+      const size = {
+        widthPx: context.drawingBufferWidth ?? canvas.width,
+        heightPx: context.drawingBufferHeight ?? canvas.height,
+        cssWidth: css.width,
+        cssHeight: css.height,
+      };
+      if (backend === "canvas2d") return { backend, size, software: true };
       if (!drawn.has(context)) return null;
       if (backend === "webgpu") {
         const info = adapters.get(configured.get(context));
         return {
           backend,
+          size,
           vendor: info?.vendor,
           renderer: info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" ") : undefined,
           software: info?.isFallbackAdapter === true,
@@ -1244,6 +1256,7 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
       const dbg = context.getExtension("WEBGL_debug_renderer_info");
       return {
         backend,
+        size,
         vendor: String(context.getParameter(dbg?.UNMASKED_VENDOR_WEBGL ?? context.VENDOR) ?? ""),
         renderer: String(context.getParameter(dbg?.UNMASKED_RENDERER_WEBGL ?? context.RENDERER) ?? ""),
       };

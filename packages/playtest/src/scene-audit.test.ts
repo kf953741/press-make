@@ -1207,6 +1207,20 @@ describe("Three.js r174 scene audit in Chromium WebGL2", () => {
     expect((await audit()).shadowReceiverDeltaRatio).toBe(report.shadowReceiverDeltaRatio);
   });
 
+  it("reports actual gameplay backing and CSS dimensions independently of viewport dimensions", async () => {
+    await page.evaluate(`(() => {
+      const { renderer, scene, camera } = window.fixture;
+      renderer.setSize(300, 150, false);
+      renderer.domElement.style.width = "280.5px";
+      renderer.domElement.style.height = "160px";
+      renderer.render(scene, camera);
+    })()`);
+    expect(await page.evaluate("window.__pmReadGameplayCanvas()")).toMatchObject({
+      backend: "webgl2",
+      size: { widthPx: 300, heightPx: 150, cssWidth: 280.5, cssHeight: 160 },
+    });
+  });
+
   it("atomically captures a fresh visible WebGL gameplay draw and rejects a changed tick or hidden canvas", async () => {
     const start = `(() => {
       const { renderer, scene, camera } = window.fixture;

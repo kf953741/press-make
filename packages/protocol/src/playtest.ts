@@ -232,6 +232,12 @@ export const RuntimeEnvironmentInfoSchema = z.object({
   gpuRenderer: z.string().optional(),
   renderMode: RenderModeSchema,
   gameplayCanvasBackend: z.enum(["webgl2", "webgpu", "webgl", "canvas2d"]).optional(),
+  gameplayCanvasSize: z.object({
+    widthPx: z.number().int().positive(),
+    heightPx: z.number().int().positive(),
+    cssWidth: z.number().finite().positive(),
+    cssHeight: z.number().finite().positive(),
+  }).optional(),
   webgl2Available: z.boolean(),
   viewportId: ViewportIdSchema,
   viewportWidth: z.number().int().positive(),
