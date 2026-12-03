@@ -86,6 +86,7 @@ export interface CinemaPostTelemetry {
   readonly actionIntensity: number;
   readonly avgFrameTimeMs: number;
   readonly fallbackReason: string | null;
+  readonly adaptiveQuality: "disabled" | "sampling" | "trial-lower-tier" | "paused-unchanged-cadence";
 }
 
 export interface CinemaPostPipelineOptions {
@@ -105,6 +106,7 @@ export interface CinemaPostPipelineOptions {
   readonly frameBudgetMs?: number;
   readonly downgradeWindowFrames?: number;
   readonly downgradeCooldownFrames?: number;
+  /** Fires when a lower tier is tried. The renderer can revert an ineffective trial. */
   readonly onTierDowngrade?: (
     nextTier: RenderCapabilityTier,
     prevTier: RenderCapabilityTier,
@@ -494,6 +496,9 @@ export function createCinemaPostPipeline(
   let frameRingCount = 0;
   let framesSinceDowngrade = cooldownFrames;
   let lastRenderWallMs: number | null = null;
+  let downgradeTrial: { previousTier: RenderCapabilityTier; avgBeforeMs: number } | null = null;
+  let adaptivePaused = false;
+  let recoveredFrameCount = 0;
 
   const getActiveConfig = (): RenderTierConfig => RENDER_TIER_CONFIGS[tier];
   const samplesForTier = () => caps.samples.find(count => count <= getActiveConfig().msaaSamples) ?? 0;
@@ -737,13 +742,29 @@ export function createCinemaPostPipeline(
     return Number((sum / frameRingCount).toFixed(2));
   };
 
-  const setTier = (nextTier: RenderCapabilityTier): void => {
+  const applyTier = (nextTier: RenderCapabilityTier): void => {
     if (disposed) return;
     tier = nextTier;
     if (composer && composer.renderTarget1.samples !== samplesForTier()) disposeComposerInternal();
     buildComposerIfNeeded();
     resizeOutput();
     syncUniformsAndBloom();
+  };
+
+  const resetPacingSamples = (): void => {
+    frameRingCount = 0;
+    frameRingCursor = 0;
+    framesSinceDowngrade = 0;
+  };
+  const resetAdaptiveQuality = (): void => {
+    resetPacingSamples();
+    downgradeTrial = null;
+    adaptivePaused = false;
+    recoveredFrameCount = 0;
+  };
+  const setTier = (nextTier: RenderCapabilityTier): void => {
+    resetAdaptiveQuality();
+    applyTier(nextTier);
   };
 
   const recordFrameTimeMs = (frameTimeMs: number): void => {
@@ -756,19 +777,39 @@ export function createCinemaPostPipeline(
     if (frameRingCount < windowFrames) frameRingCount += 1;
     framesSinceDowngrade += 1;
 
+    if (adaptivePaused) {
+      // A new full window of within-budget frames re-arms future trials.
+      // A display cap or continuing CPU stall cannot cause an endless cycle.
+      recoveredFrameCount = frameTimeMs <= frameBudgetMs ? recoveredFrameCount + 1 : 0;
+      if (recoveredFrameCount >= windowFrames) resetAdaptiveQuality();
+      return;
+    }
     if (!autoDowngrade || frameRingCount < windowFrames || framesSinceDowngrade < cooldownFrames) {
       return;
     }
 
     const avgMs = computeRollingAvgMs();
+    if (downgradeTrial) {
+      const trial = downgradeTrial;
+      downgradeTrial = null;
+      const meaningfulGainMs = Math.max(2, trial.avgBeforeMs * 0.08);
+      if (avgMs > frameBudgetMs && trial.avgBeforeMs - avgMs < meaningfulGainMs) {
+        // Interval is evidence of pacing, not of GPU load. If it did not
+        // respond to fewer pixels, restore authored quality instead of
+        // repeatedly degrading the picture.
+        applyTier(trial.previousTier);
+        adaptivePaused = true;
+        resetPacingSamples();
+        return;
+      }
+    }
     if (avgMs > frameBudgetMs) {
       const nextTier = getNextLowerTier(tier);
       if (nextTier) {
         const prevTier = tier;
-        frameRingCount = 0;
-        frameRingCursor = 0;
-        framesSinceDowngrade = 0;
-        setTier(nextTier);
+        downgradeTrial = { previousTier: prevTier, avgBeforeMs: avgMs };
+        resetPacingSamples();
+        applyTier(nextTier);
         opts?.onTierDowngrade?.(nextTier, prevTier, avgMs);
       }
     }
@@ -786,8 +827,7 @@ export function createCinemaPostPipeline(
     contextLost = false;
     caps = probePostCapabilities(renderer);
     lastRenderWallMs = null;
-    frameRingCount = 0;
-    frameRingCursor = 0;
+    resetAdaptiveQuality();
     buildComposerIfNeeded();
     resizeOutput();
     syncUniformsAndBloom();
@@ -816,11 +856,15 @@ export function createCinemaPostPipeline(
     },
     resize(width: number, height: number, dpr?: number): void {
       if (disposed || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      const previousWidth = viewportWidth, previousHeight = viewportHeight, previousDpr = computeEffectiveDpr();
       outputSizeSpecified = true;
       viewportWidth = Math.max(1, Math.floor(width));
       viewportHeight = Math.max(1, Math.floor(height));
       if (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) {
         rawDpr = dpr;
+      }
+      if (viewportWidth !== previousWidth || viewportHeight !== previousHeight || computeEffectiveDpr() !== previousDpr) {
+        resetAdaptiveQuality();
       }
       applySizes();
     },
@@ -896,6 +940,8 @@ export function createCinemaPostPipeline(
         actionIntensity,
         avgFrameTimeMs: computeRollingAvgMs(),
         fallbackReason,
+        adaptiveQuality: !autoDowngrade ? "disabled" : adaptivePaused ? "paused-unchanged-cadence"
+          : downgradeTrial ? "trial-lower-tier" : "sampling",
       };
     },
     dispose(): void {

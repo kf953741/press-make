@@ -556,6 +556,47 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
       pipeline.dispose();
       expect(pipeline.getTelemetry().postProcessActive).toBe(false);
     });
+
+    it("restores authored tier on unchanged cadence instead of repeatedly shedding quality", () => {
+      const { renderer } = createMockWebGL2Renderer({ hasFloatFbo: true, maxSamples: 4, width: 800, height: 450, dpr: 2 });
+      const tried = vi.fn();
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr", tier: "high-desktop", width: 800, height: 450, dpr: 2,
+        frameBudgetMs: 24, downgradeWindowFrames: 10, downgradeCooldownFrames: 10, onTierDowngrade: tried,
+      });
+      const sample = (ms: number, count: number) => {
+        for (let i = 0; i < count; i++) pipeline.recordFrameTimeMs(ms);
+      };
+      sample(50, 10);
+      expect(pipeline.getTelemetry()).toMatchObject({ tier: "balanced-laptop", adaptiveQuality: "trial-lower-tier" });
+      sample(50, 10);
+      expect(pipeline.getTelemetry()).toMatchObject({
+        tier: "high-desktop", postProcessActive: true, adaptiveQuality: "paused-unchanged-cadence",
+      });
+      pipeline.resize(800, 450, 2); // repeat notification is not a new environment.
+      sample(50, 40);
+      expect(tried).toHaveBeenCalledTimes(1);
+      sample(16, 10);
+      expect(pipeline.getTelemetry().adaptiveQuality).toBe("sampling");
+      sample(50, 10);
+      expect(tried).toHaveBeenCalledTimes(2);
+      sample(21, 10);
+      expect(pipeline.getTelemetry()).toMatchObject({ tier: "balanced-laptop", adaptiveQuality: "sampling" });
+      pipeline.dispose();
+    });
+
+    it("can further lower after a measurable improvement while a workload remains over budget", () => {
+      const { renderer } = createMockWebGL2Renderer({ hasFloatFbo: true, maxSamples: 4, width: 800, height: 450, dpr: 1 });
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        tier: "high-desktop", width: 800, height: 450, dpr: 1,
+        frameBudgetMs: 24, downgradeWindowFrames: 10, downgradeCooldownFrames: 10,
+      });
+      for (const ms of [50, 37, 20]) for (let i = 0; i < 10; i++) pipeline.recordFrameTimeMs(ms);
+      expect(pipeline.getTelemetry()).toMatchObject({
+        tier: "mobile-portrait", postProcessActive: true, adaptiveQuality: "sampling",
+      });
+      pipeline.dispose();
+    });
   });
 
   describe("createStudioIblEnvironment", () => {
