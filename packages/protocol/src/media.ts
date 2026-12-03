@@ -353,6 +353,7 @@ export const Model3dGenerationRequestSchema = z
     texture: z.boolean().default(true),
     pbr: z.boolean().default(true),
     rig: z.boolean().default(false),
+    animationPreset: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 export type Model3dGenerationRequest = z.infer<typeof Model3dGenerationRequestSchema>;
@@ -374,7 +375,7 @@ export type Model3dJobPollResult = z.infer<typeof Model3dJobPollResultSchema>;
 export const GLB_RUNTIME_PROFILES = ["static", "animated-humanoid", "articulated-vehicle"] as const;
 export type GlbRuntimeProfile = typeof GLB_RUNTIME_PROFILES[number];
 
-export const ACTOR_BUDGET_TIERS = ["hero", "humanoid_actor", "vehicle_prop", "environment_prop"] as const;
+export const ACTOR_BUDGET_TIERS = ["hero", "humanoid_actor", "creature_actor", "vehicle_prop", "environment_prop"] as const;
 export type ActorBudgetTier = typeof ACTOR_BUDGET_TIERS[number];
 
 export interface GlbRuntimeIntake {
@@ -406,6 +407,9 @@ export type Model3dGenerationOutcome =
       model: string;
       providerJobId: string;
       costUsd?: number;
+      rigged?: boolean;
+      rigFallbackReason?: string;
+      animationPresetApplied?: string;
     }
   | {
       outcome: "pending";
@@ -450,6 +454,8 @@ export const Model3dResumeSettingsSchema = z.object({
   refine: z.boolean(),
   pbr: z.boolean(),
   targetPolycount: z.number().int().min(100).max(300_000).optional(),
+  rig: z.boolean().optional(),
+  animationPreset: z.string().trim().min(1).max(128).optional(),
 }).strict();
 export type Model3dResumeSettings = z.infer<typeof Model3dResumeSettingsSchema>;
 

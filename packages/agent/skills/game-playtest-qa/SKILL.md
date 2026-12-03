@@ -1,12 +1,22 @@
 ---
 name: game-playtest-qa
-description: Verify the creator's intended player action in real desktop and touch runs and inspect the resulting frames.
+description: Verify player actions, deep gameplay loops, upgrades, win/fail screens, and desktop/touch frames.
 ---
 
-# Playtest the requested game
+# Playtest & Deep-Play QA
 
-Use pressmake_playtest_candidate on the candidate workspace. Use Godot's headless checks when relevant. Read the returned frame names, screenshots, failed assertions, console/page errors and gate reasons. The engineering score is diagnostic. Judge composition, legibility, theme and visible payoff from the playing and action frames. A static scene can be excellent; a book page turning and a vehicle drifting need different evidence. Inspect each viewport at its intended size. Give one concrete correction when a result is unclear and replay it after the edit.
+## Choosing the Right Tool
+- **`pressmake_playtest_candidate`**: Authoritative promotion gate. Run `viewports: ["desktop"]` during quick edit iterations, then one final `["desktop", "mobile"]` run with untouched files so promotion reuses verified evidence.
+- **`pressmake_play_session`**: Stateful multi-turn Chromium loop (`open` -> `act` -> `inspect` -> `capture` -> `close`). Use whenever short boot probes cannot reach mid/late gameplay: wave/level 2+, upgrade/shop modals, boss phases, win/fail/restart screens, viewport toggles, burst frame motion checks, or optional `window.__PRESSMAKE__.debug` (`reset`, `setSeed`, `step`, `warp`) hooks.
+- **`pressmake_simulate_game`**: Multi-seed deterministic comparison (`reference` vs `weak` vs `idle`) for balance and solvability.
 
-For original games, design-constraints.json.experienceProbe describes the player's representative interaction on desktop and mobile. Verify actual native input, its meaningful state change at the same seed and tick against the idle run, and the frame that shows the result. The metric measures the game's state; return actual gameplay evidence for visual review. Follow movement, animation, contact, tuning and audio contracts specific to an explicitly chosen template or mechanic. Record only telemetry that the game implements.
+## Deep-Play Session Protocol
+1. `open` on `desktop` or `mobile` (returns `sessionId`, `snapshot`, `interactiveElements`).
+2. `act` sequentially using real inputs (`click` by selector/label/normalized `[0,1]` coords, `key` with `holdMs <= 4000`, `drag`, `wait <= 5000`, `viewport`, or `debug`). Check `actionResults` and `debugSupported`.
+3. `inspect` DOM `interactiveElements`, `uiLayoutAudit` (overflow/touch target size/clipping/overlap), `sceneAudit` (3D lighting/framing/occlusion), `hostAudio`, and `consoleErrors`/`pageErrors`.
+4. `capture` (`burstCount: 1..4`, `intervalMs: 100..1500`) to inspect actual rendered frames and `motionDeltas`.
+5. Always `close` the session when finished.
 
-The window.__PRESSMAKE__ snapshot phases are menu, playing, paused, upgrade, cleared and failed. Use numeric playerX and playerY in action mode. Generic-interactive supports domain metrics such as selectedRecord, balance, glaze or chord and meaningful recentEvents. Preserve deterministic reset, reachable start/restart controls, clean console and no horizontal overflow on desktop and touch. Keep mobile text and controls readable and usable.
+## Visual & Contract Standards
+- Judge composition, hero silhouette, legibility, visible payoff, and mobile reachability from real rendered frames—never rely on numeric scores alone.
+- Keep `window.__PRESSMAKE__` snapshot phases (`menu`, `playing`, `paused`, `upgrade`, `cleared`, `failed`), deterministic seed/restart, clean console, zero horizontal overflow, and post-input audio unlock intact. Fix the highest-impact defect and replay.

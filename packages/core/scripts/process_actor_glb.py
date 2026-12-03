@@ -19,9 +19,18 @@ import struct
 import sys
 import tempfile
 
-import bpy
-import numpy as np
-from mathutils import Matrix, Vector
+try:
+    import bpy
+    from mathutils import Matrix, Vector
+except ImportError:
+    bpy = None
+    Matrix = None
+    Vector = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 VALID_STYLE_MODES = ("stylized-cel", "unbound-neon", "pbr")
 VALID_TEXTURE_ENCODINGS = ("webp", "preserve")
@@ -188,7 +197,435 @@ def normalize_meshes(meshes, target_height):
     bpy.context.view_layer.update()
 
 
-def build_canonical_humanoid_armature(height):
+def default_humanoid_proportions(height: float = 1.75) -> dict:
+    h = float(height) if height and math.isfinite(height) and height > 1e-6 else 1.75
+    s = 1.0 / 1.75
+    return {
+        "height": h,
+        "crotch_ratio": 0.89 * s,
+        "hips_ratio": 0.92 * s,
+        "spine_ratio": 1.06 * s,
+        "spine1_ratio": 1.24 * s,
+        "spine2_ratio": 1.40 * s,
+        "shoulder_ratio": 1.44 * s,
+        "neck_ratio": 1.49 * s,
+        "head_ratio": 1.56 * s,
+        "head_height_ratio": 1.0 - (1.56 * s),
+        "shoulder_half_width_ratio": 0.19 * s,
+        "clavicle_root_x_ratio": 0.05 * s,
+        "hip_half_width_ratio": 0.11 * s,
+        "foot_half_width_ratio": 0.12 * s,
+        "torso_half_width_ratio": 0.14 * s,
+        "torso_depth_ratio": 0.13 * s,
+        "head_half_width_ratio": 0.11 * s,
+        "neck_half_width_ratio": 0.055 * s,
+        "leg_half_width_ratio": 0.07 * s,
+        "arm_angle_rad": math.atan2(-0.48, 0.53),
+        "arm_length_ratio": math.hypot(0.53, 0.48) * s,
+        "thigh_ratio": 0.90 * s,
+        "knee_ratio": 0.49 * s,
+        "ankle_ratio": 0.09 * s,
+        "foot_ratio": 0.02 * s,
+        "confidence": 0.0,
+    }
+
+
+def _clamp_val(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def _percentile_sorted(sorted_vals, q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = _clamp_val(q, 0.0, 1.0) * (len(sorted_vals) - 1)
+    lo_idx = int(math.floor(pos))
+    hi_idx = min(len(sorted_vals) - 1, lo_idx + 1)
+    frac = pos - lo_idx
+    return float(sorted_vals[lo_idx]) * (1.0 - frac) + float(sorted_vals[hi_idx]) * frac
+
+
+def _extract_xyz(pt):
+    if hasattr(pt, "x"):
+        return float(pt.x), float(pt.y), float(pt.z)
+    return float(pt[0]), float(pt[1]), float(pt[2])
+
+
+def _cluster_1d_sorted(sorted_vals, gap_tol: float):
+    if not sorted_vals:
+        return []
+    clusters = [[sorted_vals[0]]]
+    for v in sorted_vals[1:]:
+        if v - clusters[-1][-1] > gap_tol:
+            clusters.append([v])
+        else:
+            clusters[-1].append(v)
+    return clusters
+
+
+def estimate_humanoid_proportions_from_points(points, height: float) -> dict:
+    """Estimate adaptive humanoid skeleton proportions via 40 horizontal Z-slices.
+
+    Pure-math implementation (no bpy/numpy dependency) supporting 1:2 chibi big-head
+    proportions, 1:7.5 realistic adults, T-pose/A-pose/arms-down arm angles, and
+    smooth fallback to default proportions on ambiguous or degenerate meshes.
+    """
+    defaults = default_humanoid_proportions(height)
+    h = defaults["height"]
+    if not points:
+        return defaults
+
+    pts = []
+    for pt in points:
+        x, y, z = _extract_xyz(pt)
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+            pts.append((x, y, z))
+    if len(pts) < 16:
+        return defaults
+
+    z_min = min(p[2] for p in pts)
+    z_max = max(p[2] for p in pts)
+    span_z = z_max - z_min
+    if not math.isfinite(span_z) or span_z <= 1e-6:
+        return defaults
+
+    mid_xs = sorted(p[0] for p in pts if 0.15 <= (p[2] - z_min) / span_z <= 0.85)
+    if not mid_xs:
+        mid_xs = sorted(p[0] for p in pts)
+    cx = mid_xs[len(mid_xs) // 2]
+
+    num_slices = 40
+    raw_bins = [[] for _ in range(num_slices)]
+    for x, y, z in pts:
+        u = (z - z_min) / span_z
+        idx = min(num_slices - 1, max(0, int(u * num_slices)))
+        raw_bins[idx].append((x - cx, y, u))
+
+    slice_stats = []
+    for i in range(num_slices):
+        bucket = raw_bins[i]
+        if len(bucket) < 3:
+            u_mid = (i + 0.5) / num_slices
+            bucket = [
+                (x - cx, y, (z - z_min) / span_z)
+                for x, y, z in pts
+                if abs(((z - z_min) / span_z) - u_mid) <= 0.0375
+            ]
+        if not bucket:
+            slice_stats.append(None)
+            continue
+        dxs = sorted(item[0] for item in bucket)
+        dys = sorted(item[1] for item in bucket)
+        if len(dxs) >= 30:
+            total_w = max(0.0, _percentile_sorted(dxs, 0.98) - _percentile_sorted(dxs, 0.02))
+            y_span = max(0.0, _percentile_sorted(dys, 0.98) - _percentile_sorted(dys, 0.02))
+        else:
+            total_w = max(0.0, dxs[-1] - dxs[0])
+            y_span = max(0.0, dys[-1] - dys[0])
+
+        left_vals = []
+        right_vals = []
+        best_k = None
+        best_gap = 0.0
+        for k in range(len(dxs) - 1):
+            g = dxs[k + 1] - dxs[k]
+            mid = 0.5 * (dxs[k] + dxs[k + 1])
+            if abs(mid) <= max(0.05 * span_z, 0.20 * total_w) and g > best_gap:
+                best_gap = g
+                best_k = k
+
+        leg_split = False
+        if best_k is not None and best_gap >= max(0.02 * span_z, 0.08 * total_w):
+            left_vals = dxs[: best_k + 1]
+            right_vals = dxs[best_k + 1 :]
+            if (
+                len(left_vals) >= 2
+                and len(right_vals) >= 2
+                and len(left_vals) >= 0.15 * len(dxs)
+                and len(right_vals) >= 0.15 * len(dxs)
+            ):
+                side_gaps = [left_vals[m + 1] - left_vals[m] for m in range(len(left_vals) - 1)] + [
+                    right_vals[m + 1] - right_vals[m] for m in range(len(right_vals) - 1)
+                ]
+                max_side_gap = max(side_gaps) if side_gaps else 0.0
+                left_span = left_vals[-1] - left_vals[0]
+                right_span = right_vals[-1] - right_vals[0]
+                if left_span > 1e-4 and right_span > 1e-4 and best_gap >= 1.35 * max_side_gap:
+                    leg_split = True
+
+        # Exclude detached side arm clusters while keeping hollow torso/head rings intact
+        arm_gap_tol = max(0.032 * span_z, 0.12 * total_w)
+        clusters = _cluster_1d_sorted(dxs, arm_gap_tol)
+        if not leg_split and len(clusters) >= 3:
+            # Keep any clusters near the midline together as the torso/head core;
+            # only treat strictly separated far-left and far-right clusters as detached arms.
+            core_parts = [
+                c
+                for c in clusters
+                if min(abs(c[0]), abs(c[-1])) <= max(0.11 * span_z, 0.32 * total_w)
+                or (c[0] <= 0 <= c[-1])
+            ]
+            if core_parts and len(core_parts) < len(clusters):
+                core_w = max(0.0, max(c[-1] for c in core_parts) - min(c[0] for c in core_parts))
+            else:
+                core_w = total_w
+        elif not leg_split:
+            core_w = total_w
+        else:
+            core_cluster = min(clusters, key=lambda c: abs(0.5 * (c[0] + c[-1])))
+            core_w = max(0.0, core_cluster[-1] - core_cluster[0])
+        slice_stats.append({
+            "u": (i + 0.5) / num_slices,
+            "total_w": total_w,
+            "core_w": core_w,
+            "y_span": y_span,
+            "leg_split": leg_split,
+            "clusters": clusters,
+            "left_center": (sum(left_vals) / len(left_vals)) if left_vals else 0.0,
+            "right_center": (sum(right_vals) / len(right_vals)) if right_vals else 0.0,
+        })
+
+    populated_indices = [i for i, st in enumerate(slice_stats) if st is not None]
+    if len(populated_indices) < 8:
+        return defaults
+
+    for i in range(num_slices):
+        if slice_stats[i] is None:
+            nearest = min(populated_indices, key=lambda j: abs(j - i))
+            copied = dict(slice_stats[nearest])
+            copied["u"] = (i + 0.5) / num_slices
+            slice_stats[i] = copied
+
+    total_ws = [st["total_w"] for st in slice_stats]
+    core_ws = [st["core_w"] for st in slice_stats]
+    smooth_core = [
+        core_ws[i] if i == 0 or i == num_slices - 1 else 0.15 * core_ws[i - 1] + 0.70 * core_ws[i] + 0.15 * core_ws[i + 1]
+        for i in range(num_slices)
+    ]
+    smooth_total = [
+        total_ws[i] if i == 0 or i == num_slices - 1 else 0.15 * total_ws[i - 1] + 0.70 * total_ws[i] + 0.15 * total_ws[i + 1]
+        for i in range(num_slices)
+    ]
+
+    # 1) Crotch / leg-split detection in 0.25..0.58 * height (checking transition into merged pelvis)
+    crotch_u = defaults["crotch_ratio"]
+    crotch_conf = 0.0
+    hip_half_w_est = defaults["hip_half_width_ratio"] * span_z
+    crotch_candidates = []
+    for i in range(6, min(num_slices - 3, int(0.58 * num_slices) + 1)):
+        u_val = (i + 1) / num_slices
+        if u_val < 0.22 or u_val > 0.60:
+            continue
+        splits_below = sum(1 for j in range(max(0, i - 3), i + 1) if slice_stats[j]["leg_split"])
+        merged_above = sum(1 for j in range(i + 1, min(num_slices, i + 5)) if not slice_stats[j]["leg_split"])
+        if slice_stats[i]["leg_split"] and splits_below >= 2 and merged_above >= 2:
+            crotch_candidates.append(i)
+    if crotch_candidates:
+        best_crotch_i = crotch_candidates[-1]
+        crotch_u = _clamp_val((best_crotch_i + 1) / num_slices, 0.25, 0.58)
+        crotch_conf = 1.0
+        leg_samples = [
+            0.5 * (abs(slice_stats[j]["left_center"]) + abs(slice_stats[j]["right_center"]))
+            for j in range(max(1, best_crotch_i - 4), best_crotch_i + 1)
+            if slice_stats[j]["leg_split"]
+        ]
+        if leg_samples:
+            hip_half_w_est = _clamp_val(sum(leg_samples) / len(leg_samples), 0.04 * span_z, 0.14 * span_z)
+
+    crotch_eff = crotch_conf * crotch_u + (1.0 - crotch_conf) * defaults["crotch_ratio"]
+    hips_u = _clamp_val(crotch_eff + 0.025, 0.25, 0.62)
+
+    # 2) Neck constriction detection (top-down search separating head dome above from shoulder plateau below)
+    min_neck_i = max(int(0.42 * num_slices), int((crotch_eff + 0.10) * num_slices))
+    max_neck_i = min(num_slices - 4, int(0.92 * num_slices))
+    neck_candidates = []
+    for i in range(max_neck_i, min_neck_i - 1, -1):
+        w_here = smooth_core[i]
+        if w_here <= 1e-5:
+            continue
+        is_valley = (
+            w_here <= smooth_core[i - 1] + 0.008 * span_z
+            and w_here <= smooth_core[i + 1] + 0.008 * span_z
+        )
+        if not is_valley:
+            continue
+        w_head_above = max(smooth_core[j] for j in range(i + 1, num_slices - 1))
+        w_shoulder_below = max(smooth_total[j] for j in range(max(0, i - 6), i))
+        w_core_below = max(smooth_core[j] for j in range(max(0, i - 6), i))
+        if w_head_above >= w_here * 1.15 and (w_shoulder_below >= w_here * 1.15 or w_core_below >= w_here * 1.12):
+            prom = min((w_head_above - w_here) / w_here, (max(w_shoulder_below, w_core_below) - w_here) / w_here)
+            if prom >= 0.15:
+                neck_candidates.append((i, prom))
+
+    neck_conf = 0.0
+    neck_est_u = defaults["neck_ratio"]
+    if neck_candidates:
+        strong = [cand for cand in neck_candidates if cand[1] >= 0.22]
+        chosen_i, chosen_prom = strong[0] if strong else max(neck_candidates, key=lambda c: c[1])
+        neck_est_u = _clamp_val((chosen_i + 0.5) / num_slices, max(hips_u + 0.14, 0.44), 0.92)
+        neck_conf = _clamp_val((chosen_prom - 0.15) / 0.35 + 0.55, 0.4, 1.0)
+
+    neck_u = _clamp_val(
+        neck_conf * neck_est_u + (1.0 - neck_conf) * defaults["neck_ratio"],
+        max(hips_u + 0.12, 0.44),
+        0.92,
+    )
+    head_u = min(0.95, neck_u + _clamp_val(0.13 * (1.0 - neck_u), 0.025, 0.060))
+
+    torso_u = neck_u - hips_u
+    spine_u = hips_u + 0.24 * torso_u
+    spine1_u = hips_u + 0.56 * torso_u
+    spine2_u = hips_u + 0.84 * torso_u
+
+    # 3) Shoulder plateau detection below neck
+    sh_lo = max(1, int((hips_u + 0.52 * torso_u) * num_slices))
+    sh_hi = max(sh_lo + 1, int(neck_u * num_slices))
+    neck_i_eff = min(num_slices - 2, max(1, int(neck_u * num_slices)))
+    w_neck_eff = smooth_core[neck_i_eff]
+    max_upper_total = max(smooth_total[j] for j in range(sh_lo, sh_hi))
+    shoulder_u = _clamp_val(neck_u - max(0.025, 0.09 * torso_u), spine1_u + 0.015, neck_u - 0.012)
+    shoulder_conf = 0.0
+    if max_upper_total > w_neck_eff * 1.15:
+        threshold_w = w_neck_eff + 0.45 * (max_upper_total - w_neck_eff)
+        best_sh_i = None
+        best_jump = -1.0
+        for j in range(sh_hi - 1, sh_lo - 1, -1):
+            jump = smooth_total[j] - smooth_total[j + 1]
+            if smooth_total[j] >= threshold_w and jump > best_jump:
+                best_jump = jump
+                best_sh_i = j
+                if smooth_total[j] >= w_neck_eff + 0.65 * (max_upper_total - w_neck_eff):
+                    break
+        if best_sh_i is not None:
+            sh_est_u = _clamp_val((best_sh_i + 0.5) / num_slices, spine1_u + 0.015, neck_u - 0.012)
+            shoulder_conf = 1.0
+            shoulder_u = _clamp_val(
+                shoulder_conf * sh_est_u + (1.0 - shoulder_conf) * shoulder_u,
+                spine1_u + 0.015,
+                neck_u - 0.012,
+            )
+
+    sh_i = min(num_slices - 1, max(0, int(shoulder_u * num_slices)))
+    chest_lo = max(1, sh_i - 3)
+    chest_ws = sorted(core_ws[chest_lo : max(chest_lo + 1, sh_i)])
+    chest_w = chest_ws[len(chest_ws) // 2] if chest_ws else core_ws[sh_i]
+    # Cap shoulder core width by 1.28x chest width so horizontal T-pose arms do not inflate shoulder X.
+    sh_core_capped = min(core_ws[sh_i], chest_w * 1.28) if chest_w > 1e-5 else core_ws[sh_i]
+    torso_half_w_est = _clamp_val(0.5 * chest_w, 0.055 * span_z, 0.22 * span_z)
+    sh_half_w_est = _clamp_val(0.5 * (0.55 * chest_w + 0.45 * sh_core_capped), 0.055 * span_z, 0.22 * span_z)
+    shoulder_half_w_ratio = sh_half_w_est / span_z
+
+    head_ws = [core_ws[j] for j in range(min(num_slices - 1, int(head_u * num_slices)), num_slices - 1)]
+    head_half_w_ratio = _clamp_val((0.5 * max(head_ws) if head_ws else defaults["head_half_width_ratio"] * span_z) / span_z, 0.04, 0.30)
+    neck_half_w_ratio = _clamp_val((0.5 * w_neck_eff) / span_z, 0.02, 0.14)
+    torso_depths = [slice_stats[j]["y_span"] for j in range(max(0, int(hips_u * num_slices)), sh_i + 1)]
+    torso_depth_ratio = _clamp_val((0.5 * (sum(torso_depths) / len(torso_depths)) if torso_depths else defaults["torso_depth_ratio"] * span_z) / span_z, 0.04, 0.18)
+
+    # 4) Arm pose angle & arm reach from lateral points outside central torso
+    arm_z_lo = max(crotch_eff - 0.02, shoulder_u - 0.55)
+    arm_z_hi = min(neck_u + 0.02, shoulder_u + 0.14)
+    lateral_thresh = max(shoulder_half_w_ratio * 1.12, torso_half_w_est / span_z * 1.15)
+    arm_pts = []
+    for j in range(num_slices):
+        st = slice_stats[j]
+        if st["u"] < arm_z_lo or st["u"] > arm_z_hi:
+            continue
+        clusters = st["clusters"]
+        core_c = min(clusters, key=lambda c: abs(0.5 * (c[0] + c[-1])))
+        core_edge = max(abs(core_c[0]), abs(core_c[-1])) / span_z
+        slice_thresh = min(lateral_thresh, max(core_edge * 1.05, torso_half_w_est / span_z * 1.08)) if len(clusters) >= 3 else lateral_thresh
+        for x, y, z in pts:
+            u = (z - z_min) / span_z
+            if abs(u - st["u"]) > (0.65 / num_slices):
+                continue
+            ax = abs(x - cx) / span_z
+            if ax > slice_thresh:
+                arm_pts.append((ax, u))
+
+    arm_angle = defaults["arm_angle_rad"]
+    arm_len_ratio = defaults["arm_length_ratio"]
+    arm_conf = 0.0
+    if len(arm_pts) >= 6 and (crotch_conf > 0.0 or neck_conf > 0.0 or shoulder_conf > 0.0):
+        arm_pts.sort(key=lambda item: math.hypot(max(0.0, item[0] - shoulder_half_w_ratio), item[1] - shoulder_u))
+        outer_start = max(0, int(0.65 * len(arm_pts)))
+        outer = arm_pts[outer_start:]
+        if len(outer) >= 2:
+            outer_x = sum(p[0] for p in outer) / len(outer)
+            outer_z = sum(p[1] for p in outer) / len(outer)
+            dx = max(0.015, outer_x - shoulder_half_w_ratio)
+            dz = outer_z - shoulder_u
+            arm_angle = _clamp_val(math.atan2(dz, dx), -1.45, 0.25)
+            reaches = sorted(math.hypot(max(0.0, ax - shoulder_half_w_ratio), az - shoulder_u) for ax, az in arm_pts)
+            arm_len_ratio = _clamp_val(_percentile_sorted(reaches, 0.98), 0.14, 0.50)
+            arm_conf = 1.0
+    if arm_conf < 1.0:
+        # Scale fallback arm length proportionally to torso height
+        arm_len_ratio = _clamp_val(defaults["arm_length_ratio"] * (torso_u / max(0.15, defaults["neck_ratio"] - defaults["hips_ratio"])), 0.16, 0.48)
+
+    thigh_u = max(0.14, min(hips_u - 0.010, hips_u * 0.97))
+    ankle_u = min(0.052, thigh_u * 0.22)
+    knee_u = ankle_u + 0.48 * (thigh_u - ankle_u)
+    foot_u = min(0.012, ankle_u * 0.35)
+    overall_conf = 0.4 * crotch_conf + 0.4 * neck_conf + 0.2 * max(shoulder_conf, arm_conf)
+
+    # Smooth blend back to defaults when features are weak/ambiguous
+    blend = 1.0 if overall_conf >= 0.45 else _clamp_val(overall_conf / 0.45, 0.0, 1.0)
+    if blend < 1.0:
+        hips_u = blend * hips_u + (1.0 - blend) * defaults["hips_ratio"]
+        neck_u = blend * neck_u + (1.0 - blend) * defaults["neck_ratio"]
+        head_u = min(0.95, neck_u + _clamp_val(0.13 * (1.0 - neck_u), 0.025, 0.060))
+        torso_u = neck_u - hips_u
+        spine_u = hips_u + 0.24 * torso_u
+        spine1_u = hips_u + 0.56 * torso_u
+        spine2_u = hips_u + 0.84 * torso_u
+        shoulder_u = _clamp_val(blend * shoulder_u + (1.0 - blend) * defaults["shoulder_ratio"], spine1_u + 0.015, neck_u - 0.012)
+        thigh_u = max(0.14, min(hips_u - 0.010, hips_u * 0.97))
+        ankle_u = min(0.052, thigh_u * 0.22)
+        knee_u = ankle_u + 0.48 * (thigh_u - ankle_u)
+        foot_u = min(0.012, ankle_u * 0.35)
+        arm_angle = blend * arm_angle + (1.0 - blend) * defaults["arm_angle_rad"]
+        arm_len_ratio = blend * arm_len_ratio + (1.0 - blend) * defaults["arm_length_ratio"]
+        shoulder_half_w_ratio = blend * shoulder_half_w_ratio + (1.0 - blend) * defaults["shoulder_half_width_ratio"]
+
+    hip_half_w_ratio = _clamp_val(hip_half_w_est / span_z, 0.04, 0.14)
+    foot_half_w_ratio = _clamp_val(hip_half_w_ratio * 1.08, 0.045, 0.15)
+    return {
+        "height": h,
+        "crotch_ratio": crotch_eff,
+        "hips_ratio": hips_u,
+        "spine_ratio": spine_u,
+        "spine1_ratio": spine1_u,
+        "spine2_ratio": spine2_u,
+        "shoulder_ratio": shoulder_u,
+        "neck_ratio": neck_u,
+        "head_ratio": head_u,
+        "head_height_ratio": 1.0 - head_u,
+        "shoulder_half_width_ratio": shoulder_half_w_ratio,
+        "clavicle_root_x_ratio": _clamp_val(shoulder_half_w_ratio * 0.26, 0.02, 0.06),
+        "hip_half_width_ratio": hip_half_w_ratio,
+        "foot_half_width_ratio": foot_half_w_ratio,
+        "torso_half_width_ratio": _clamp_val(torso_half_w_est / span_z, 0.055, 0.22),
+        "torso_depth_ratio": torso_depth_ratio,
+        "head_half_width_ratio": head_half_w_ratio,
+        "neck_half_width_ratio": neck_half_w_ratio,
+        "leg_half_width_ratio": _clamp_val(hip_half_w_ratio * 0.65, 0.025, 0.09),
+        "arm_angle_rad": arm_angle,
+        "arm_length_ratio": arm_len_ratio,
+        "thigh_ratio": thigh_u,
+        "knee_ratio": knee_u,
+        "ankle_ratio": ankle_u,
+        "foot_ratio": foot_u,
+        "confidence": overall_conf,
+    }
+
+
+def build_canonical_humanoid_armature(height, proportions=None):
+    p = dict(default_humanoid_proportions(height))
+    if proportions:
+        p.update(proportions)
+    h = float(height)
+
     arm_data = bpy.data.armatures.new("PressMakeHumanoid")
     arm_obj = bpy.data.objects.new("PressMakeHumanoid", arm_data)
     bpy.context.collection.objects.link(arm_obj)
@@ -204,46 +641,87 @@ def build_canonical_humanoid_armature(height):
             b.parent = eb[parent_name]
         return b
 
-    s = height / 1.75
-    add_bone("root", (0, 0, 0), (0, 0, 0.1 * s))
-    add_bone("hips", (0, 0, 0.92 * s), (0, 0, 1.06 * s), "root")
-    add_bone("spine", (0, 0, 1.06 * s), (0, 0, 1.24 * s), "hips")
-    add_bone("spine1", (0, 0, 1.24 * s), (0, 0, 1.40 * s), "spine")
-    add_bone("spine2", (0, 0, 1.40 * s), (0, 0, 1.49 * s), "spine1")
-    add_bone("neck", (0, 0, 1.49 * s), (0, 0, 1.56 * s), "spine2")
-    add_bone("head", (0, 0, 1.56 * s), (0, 0, 1.75 * s), "neck")
+    hips_z = p["hips_ratio"] * h
+    spine_z = p["spine_ratio"] * h
+    spine1_z = p["spine1_ratio"] * h
+    spine2_z = p["spine2_ratio"] * h
+    shoulder_z = p["shoulder_ratio"] * h
+    neck_z = p["neck_ratio"] * h
+    head_z = p["head_ratio"] * h
+    root_top_z = min(0.1 * (h / 1.75), p["thigh_ratio"] * h * 0.35)
+
+    add_bone("root", (0, 0, 0), (0, 0, root_top_z))
+    add_bone("hips", (0, 0, hips_z), (0, 0, spine_z), "root")
+    add_bone("spine", (0, 0, spine_z), (0, 0, spine1_z), "hips")
+    add_bone("spine1", (0, 0, spine1_z), (0, 0, spine2_z), "spine")
+    add_bone("spine2", (0, 0, spine2_z), (0, 0, neck_z), "spine1")
+    add_bone("neck", (0, 0, neck_z), (0, 0, head_z), "spine2")
+    add_bone("head", (0, 0, head_z), (0, 0, h), "neck")
+
+    clav_root_x = p["clavicle_root_x_ratio"] * h
+    shoulder_x = p["shoulder_half_width_ratio"] * h
+    hip_x = p["hip_half_width_ratio"] * h
+    foot_x = p["foot_half_width_ratio"] * h
+    thigh_z = p["thigh_ratio"] * h
+    knee_z = p["knee_ratio"] * h
+    ankle_z = p["ankle_ratio"] * h
+    foot_z = p["foot_ratio"] * h
+
+    arm_len = p["arm_length_ratio"] * h
+    arm_angle = p["arm_angle_rad"]
+    ux = math.cos(arm_angle)
+    uz = math.sin(arm_angle)
+    upper_len = 0.425 * arm_len
+    lower_len = 0.395 * arm_len
+    hand_len = 0.180 * arm_len
+    hand_scale = arm_len / max(1e-6, 0.4087 * 1.75)
+    foot_len_y = max(0.08 * h, 0.14 * (h / 1.75))
+    toe_len_y = max(0.04 * h, 0.08 * (h / 1.75))
 
     for side, sfx in ((-1.0, "l"), (1.0, "r")):
-        add_bone(f"clavicle_{sfx}", (side * 0.05 * s, 0, 1.44 * s), (side * 0.19 * s, 0, 1.44 * s), "spine2")
-        add_bone(f"upperarm_{sfx}", (side * 0.19 * s, 0, 1.44 * s), (side * 0.42 * s, 0, 1.24 * s), f"clavicle_{sfx}")
-        add_bone(f"lowerarm_{sfx}", (side * 0.42 * s, 0, 1.24 * s), (side * 0.62 * s, 0, 1.04 * s), f"upperarm_{sfx}")
-        add_bone(f"hand_{sfx}", (side * 0.62 * s, 0, 1.04 * s), (side * 0.72 * s, 0, 0.96 * s), f"lowerarm_{sfx}")
-        add_bone(f"thigh_{sfx}", (side * 0.11 * s, 0, 0.90 * s), (side * 0.12 * s, 0, 0.49 * s), "hips")
-        add_bone(f"calf_{sfx}", (side * 0.12 * s, 0, 0.49 * s), (side * 0.12 * s, 0, 0.09 * s), f"thigh_{sfx}")
-        add_bone(f"foot_{sfx}", (side * 0.12 * s, 0, 0.09 * s), (side * 0.12 * s, -0.14 * s, 0.02 * s), f"calf_{sfx}")
-        add_bone(f"toe_{sfx}", (side * 0.12 * s, -0.14 * s, 0.02 * s), (side * 0.12 * s, -0.22 * s, 0.02 * s), f"foot_{sfx}")
+        sh_pt = (side * shoulder_x, 0.0, shoulder_z)
+        el_pt = (sh_pt[0] + side * upper_len * ux, 0.0, sh_pt[2] + upper_len * uz)
+        wr_pt = (el_pt[0] + side * lower_len * ux, 0.0, el_pt[2] + lower_len * uz)
+        ht_pt = (wr_pt[0] + side * hand_len * ux, 0.0, wr_pt[2] + hand_len * uz)
 
-        def finger(name, parent, start, end):
-            add_bone(
-                f"{name}_{sfx}",
-                (side * start[0] * s, start[1] * s, start[2] * s),
-                (side * end[0] * s, end[1] * s, end[2] * s),
-                f"{parent}_{sfx}",
-            )
+        add_bone(f"clavicle_{sfx}", (side * clav_root_x, 0.0, shoulder_z), sh_pt, "spine2")
+        add_bone(f"upperarm_{sfx}", sh_pt, el_pt, f"clavicle_{sfx}")
+        add_bone(f"lowerarm_{sfx}", el_pt, wr_pt, f"upperarm_{sfx}")
+        add_bone(f"hand_{sfx}", wr_pt, ht_pt, f"lowerarm_{sfx}")
 
-        finger("index1", "hand", (0.70, -0.02, 0.98), (0.75, -0.03, 0.94))
-        finger("index2", "index1", (0.75, -0.03, 0.94), (0.78, -0.03, 0.92))
-        finger("thumb1", "hand", (0.67, -0.03, 1.02), (0.70, -0.08, 1.00))
-        finger("hand_item", "hand", (0.68, 0, 0.99), (0.68, -0.08, 0.99))
+        add_bone(f"thigh_{sfx}", (side * hip_x, 0.0, thigh_z), (side * foot_x, 0.0, knee_z), "hips")
+        add_bone(f"calf_{sfx}", (side * foot_x, 0.0, knee_z), (side * foot_x, 0.0, ankle_z), f"thigh_{sfx}")
+        add_bone(f"foot_{sfx}", (side * foot_x, 0.0, ankle_z), (side * foot_x, -foot_len_y, foot_z), f"calf_{sfx}")
+        add_bone(f"toe_{sfx}", (side * foot_x, -foot_len_y, foot_z), (side * foot_x, -(foot_len_y + toe_len_y), foot_z), f"foot_{sfx}")
 
+        palm_mid = (
+            0.5 * (wr_pt[0] + ht_pt[0]),
+            0.0,
+            0.5 * (wr_pt[2] + ht_pt[2]),
+        )
+        idx1_head = (wr_pt[0] + side * 0.75 * hand_len * ux, -0.02 * hand_scale, wr_pt[2] + 0.75 * hand_len * uz)
+        idx1_tail = (idx1_head[0] + side * 0.45 * hand_len * ux, -0.03 * hand_scale, idx1_head[2] + 0.45 * hand_len * uz)
+        idx2_tail = (idx1_tail[0] + side * 0.25 * hand_len * ux, -0.03 * hand_scale, idx1_tail[2] + 0.25 * hand_len * uz)
+        th1_head = (wr_pt[0] + side * 0.40 * hand_len * ux, -0.03 * hand_scale, wr_pt[2] + 0.40 * hand_len * uz + 0.02 * hand_scale)
+        th1_tail = (th1_head[0] + side * 0.25 * hand_len * ux, -0.08 * hand_scale, th1_head[2] + 0.25 * hand_len * uz)
+
+        add_bone(f"index1_{sfx}", idx1_head, idx1_tail, f"hand_{sfx}")
+        add_bone(f"index2_{sfx}", idx1_tail, idx2_tail, f"index1_{sfx}")
+        add_bone(f"thumb1_{sfx}", th1_head, th1_tail, f"hand_{sfx}")
+        add_bone(f"hand_item_{sfx}", palm_mid, (palm_mid[0], palm_mid[1] - max(0.04 * h, 0.08 * hand_scale), palm_mid[2]), f"hand_{sfx}")
+
+    torso_d = p["torso_depth_ratio"] * h
+    cape_top_z = 0.5 * (spine2_z + neck_z)
+    cape_mid_z = spine1_z
+    cape_tip_z = hips_z
     for name, parent, start, end in [
-        ("board_socket", "root", (0, 0, 0.02), (0, -0.1, 0.02)),
-        ("backpack_socket", "spine2", (0, 0.13, 1.40), (0, 0.20, 1.40)),
-        ("cape_root", "spine2", (0, 0.12, 1.45), (0, 0.19, 1.28)),
-        ("cape_mid", "cape_root", (0, 0.19, 1.28), (0, 0.23, 1.10)),
-        ("cape_tip", "cape_mid", (0, 0.23, 1.10), (0, 0.27, 0.95)),
+        ("board_socket", "root", (0, 0, max(0.01, root_top_z * 0.2)), (0, -max(0.05, 0.06 * h), max(0.01, root_top_z * 0.2))),
+        ("backpack_socket", "spine2", (0, torso_d, spine2_z), (0, torso_d + max(0.04, 0.04 * h), spine2_z)),
+        ("cape_root", "spine2", (0, torso_d * 0.92, cape_top_z), (0, torso_d * 1.45, cape_mid_z)),
+        ("cape_mid", "cape_root", (0, torso_d * 1.45, cape_mid_z), (0, torso_d * 1.75, 0.5 * (cape_mid_z + cape_tip_z))),
+        ("cape_tip", "cape_mid", (0, torso_d * 1.75, 0.5 * (cape_mid_z + cape_tip_z)), (0, torso_d * 2.05, cape_tip_z)),
     ]:
-        add_bone(name, Vector(start) * s, Vector(end) * s, parent)
+        add_bone(name, Vector(start), Vector(end), parent)
 
     bpy.ops.object.mode_set(mode="OBJECT")
     return arm_obj
@@ -322,12 +800,15 @@ def _detect_hand_attachment_bone_for_points(points, arm_obj, height):
     lo = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
     hi = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
     centroid = sum(points, Vector((0.0, 0.0, 0.0))) / len(points)
+    bones = {b.name: (b.head_local.copy(), b.tail_local.copy()) for b in arm_obj.data.bones}
+    hips_z_limit = bones["hips"][0].z * 0.55 if "hips" in bones else height * 0.25
+    torso_x_limit = (bones["upperarm_r"][0].x * 1.15) if "upperarm_r" in bones else (0.22 * s)
     if (hi.z - lo.z) >= height * 0.82 and abs(centroid.x) < 0.25 * s:
         return None
-    if abs(centroid.x) < 0.28 * s or centroid.z < height * 0.30:
+    if abs(centroid.x) < torso_x_limit or centroid.z < min(height * 0.30, hips_z_limit):
         return None
 
-    bones = {b.name: (b.head_local.copy(), b.tail_local.copy()) for b in arm_obj.data.bones}
+
     right_bones = [name for name in ("hand_item_r", "hand_r") if name in bones]
     left_hand_bones = [name for name in ("hand_item_l", "hand_l") if name in bones]
     left_forearm_bones = [name for name in ("lowerarm_l",) if name in bones]
@@ -450,10 +931,41 @@ def smooth_vertex_weights(mesh_obj, vertex_weights, excluded_indices, iterations
     return current
 
 
-def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid=False, smooth_weights=False):
+def _bone_adaptive_sigma(bname: str, bone_len: float, height: float, proportions: dict) -> float:
+    h = max(1e-4, float(height))
+    torso_r = max(0.045 * h, 0.55 * proportions.get("torso_half_width_ratio", 0.08) * h)
+    head_r = max(0.055 * h, 0.70 * proportions.get("head_half_width_ratio", 0.063) * h)
+    neck_r = max(0.025 * h, 0.55 * proportions.get("neck_half_width_ratio", 0.032) * h)
+    leg_r = max(0.022 * h, 0.55 * proportions.get("leg_half_width_ratio", 0.040) * h)
+
+    if bname == "head":
+        limb_r = head_r
+    elif bname in ("hips", "spine", "spine1", "spine2"):
+        limb_r = torso_r
+    elif bname == "neck":
+        limb_r = neck_r
+    elif bname.startswith(("thigh_", "calf_")):
+        limb_r = min(leg_r, max(0.020 * h, 0.22 * bone_len))
+    elif bname.startswith(("foot_", "toe_")):
+        limb_r = max(0.016 * h, 0.25 * bone_len)
+    elif bname.startswith(("clavicle_", "upperarm_", "lowerarm_")):
+        limb_r = min(0.055 * h, max(0.020 * h, 0.20 * bone_len))
+    elif bname.startswith(("hand_", "index", "thumb")):
+        limb_r = max(0.012 * h, 0.25 * bone_len)
+    else:
+        limb_r = max(0.025 * h, 0.25 * bone_len)
+
+    return _clamp_val(0.35 * bone_len + 0.55 * limb_r, 0.015 * h, 0.22 * h)
+
+
+def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid=False, smooth_weights=False, proportions=None):
     deform_bones = [b for b in arm_obj.data.bones if b.name != "root" and b.name not in RIGID_SOCKET_BONES]
     if not deform_bones:
         deform_bones = [b for b in arm_obj.data.bones if b.name != "root"]
+
+    p_dict = dict(default_humanoid_proportions(height))
+    if proportions:
+        p_dict.update(proportions)
 
     inv_arm = arm_obj.matrix_world.inverted()
     arm_points = [inv_arm @ (mesh_obj.matrix_world @ v.co) for v in mesh_obj.data.vertices]
@@ -474,19 +986,37 @@ def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid
                         rigid_vertex_bone[v_idx] = target_bone
                     rigid_records.append({"meshName": f"{mesh_obj.name}#component_{comp_idx}", "bone": target_bone})
 
-    segs = [(b.name, b.head_local.copy(), b.tail_local.copy()) for b in deform_bones]
+    segs = []
+    for b in deform_bones:
+        a = b.head_local.copy()
+        b_tail = b.tail_local.copy()
+        sigma = _bone_adaptive_sigma(b.name, (b_tail - a).length, height, p_dict)
+        side_tag = "l" if b.name.endswith("_l") else ("r" if b.name.endswith("_r") else None)
+        segs.append((b.name, a, b_tail, sigma, side_tag))
+
+    side_margin = 0.015 * max(1e-4, float(height))
     vertex_weights = {}
     for idx, p in enumerate(arm_points):
         if idx in rigid_vertex_bone:
             vertex_weights[idx] = {rigid_vertex_bone[idx]: 1.0}
             continue
+        disallow_side = "r" if p.x < -side_margin else ("l" if p.x > side_margin else None)
         scored = []
-        for bname, a, b in segs:
-            dist = _point_segment_distance(p, a, b)
-            scored.append((dist * dist, bname))
-        scored.sort()
-        nearest = scored[0][0]
-        top = [(math.exp(-(d - nearest) / 0.13**2), name) for d, name in scored[:4]]
+        for bname, a, b_tail, sigma, side_tag in segs:
+            if disallow_side and side_tag == disallow_side:
+                continue
+            dist = _point_segment_distance(p, a, b_tail)
+            scored.append((dist, sigma, bname))
+        if not scored:
+            for bname, a, b_tail, sigma, _ in segs:
+                dist = _point_segment_distance(p, a, b_tail)
+                scored.append((dist, sigma, bname))
+        scored.sort(key=lambda item: (item[0], item[2]))
+        nearest_dist = scored[0][0]
+        top = [
+            (math.exp(-((dist - nearest_dist) / sigma) ** 2), name)
+            for dist, sigma, name in scored[:4]
+        ]
         total = sum(w for w, _ in top) or 1.0
         vertex_weights[idx] = {bname: w / total for w, bname in top if w / total > 1e-4}
 
@@ -563,7 +1093,7 @@ def detect_wheel_nodes(meshes, allow_geometric_fallback):
     if not all(math.isfinite(size) and size > 1e-4 for size in span):
         return []
     center = (hi + lo) * 0.5
-    quadrants = {}
+    candidates = {}
 
     def visit(obj, parent_hint, geometric):
         if obj not in bounds:
@@ -574,35 +1104,92 @@ def detect_wheel_nodes(meshes, allow_geometric_fallback):
             mlo, mhi = bounds[obj]
             size = mhi - mlo
             delta = (mlo + mhi) * 0.5 - center
+            # In Blender coordinates: +Y is front (becomes glTF -Z), +X is right, +Z is up.
+            is_inline = abs(delta.x) <= span.x * 0.28 and abs(delta.y) >= span.y * 0.12
+            is_lateral = abs(delta.x) >= span.x * 0.12
+            max_sx = span.x * 0.85 if is_inline else span.x * 0.52
             if (
-                size.x <= span.x * 0.52 and size.y <= span.y * 0.52
+                (is_inline or is_lateral)
+                and size.x <= max_sx and size.y <= span.y * 0.52
                 and span.z * 0.10 <= size.z <= span.z * 0.75
                 and mlo.z <= lo.z + span.z * 0.32 and delta.z < 0
-                and abs(delta.x) >= span.x * 0.12 and abs(delta.y) >= span.y * 0.12
             ):
-                # Blender +Y forward becomes glTF -Z forward.
-                corner = (0 if delta.y > 0 else 2) + (0 if delta.x < 0 else 1)
                 priority = 2 if named else 1 if hinted else 0
-                previous = quadrants.get(corner)
-                if previous is None or (priority, size.z) > previous[:2]:
-                    quadrants[corner] = (priority, size.z, delta.y, obj.name)
+                prev = candidates.get(obj.name)
+                hub = {
+                    "name": obj.name,
+                    "x": delta.x,
+                    "fwd": -delta.y,
+                    "height": size.z,
+                    "priority": priority,
+                }
+                if prev is None or (priority, size.z) > (prev["priority"], prev["height"]):
+                    candidates[obj.name] = hub
                 if hinted:
                     return
         for child in obj.children:
             visit(child, hinted, geometric)
 
+    def select_symmetric_wheels(raw_hubs):
+        if not raw_hubs:
+            return []
+        ordered = sorted(raw_hubs, key=lambda h: (-h["priority"], -h["height"], h["name"]))
+        deduped = []
+        for hub in ordered:
+            if any(
+                abs(hub["x"] - kept["x"]) <= max(span.x * 0.10, 0.05)
+                and abs(hub["fwd"] - kept["fwd"]) <= max(span.y * 0.10, 0.05)
+                for kept in deduped
+            ):
+                continue
+            deduped.append(hub)
+
+        lateral = [h for h in deduped if abs(h["x"]) >= span.x * 0.12]
+        inline = [h for h in deduped if abs(h["x"]) < span.x * 0.12 and abs(h["fwd"]) >= span.y * 0.12]
+
+        if len(lateral) >= 4 and not any(h["priority"] >= 2 for h in inline):
+            left = sorted([h for h in lateral if h["x"] < 0], key=lambda h: h["fwd"])
+            right = sorted([h for h in lateral if h["x"] > 0], key=lambda h: h["fwd"])
+            if len(left) == len(right) and 2 <= len(left) <= 4:
+                axles = []
+                ok = True
+                for l_hub, r_hub in zip(left, right):
+                    if abs(l_hub["fwd"] - r_hub["fwd"]) > span.y * 0.22:
+                        ok = False
+                        break
+                    axles.append((0.5 * (l_hub["fwd"] + r_hub["fwd"]), l_hub, r_hub))
+                if ok and axles[0][0] <= -span.y * 0.12 and axles[-1][0] >= span.y * 0.12:
+                    if all(axles[k + 1][0] - axles[k][0] >= span.y * 0.12 for k in range(len(axles) - 1)):
+                        return [hub["name"] for _, l_hub, r_hub in axles for hub in (l_hub, r_hub)]
+
+        if len(deduped) == 2:
+            a, b = sorted(deduped, key=lambda h: h["fwd"])
+            if (
+                a["fwd"] <= -span.y * 0.12 and b["fwd"] >= span.y * 0.12
+                and abs(a["x"]) <= span.x * 0.28 and abs(b["x"]) <= span.x * 0.28
+                and abs(a["x"] - b["x"]) <= span.x * 0.25
+            ):
+                return [a["name"], b["name"]]
+            if (
+                a["x"] * b["x"] < 0
+                and abs(a["x"]) >= span.x * 0.12 and abs(b["x"]) >= span.x * 0.12
+                and abs(a["fwd"] - b["fwd"]) <= span.y * 0.22
+            ):
+                l_hub, r_hub = (a, b) if a["x"] < b["x"] else (b, a)
+                return [l_hub["name"], r_hub["name"]]
+        return []
+
     roots = [node for node in bounds if node.parent not in bounds]
     for root in roots:
         visit(root, False, False)
-    if len(quadrants) < 4 and allow_geometric_fallback:
+    explicit = select_symmetric_wheels(list(candidates.values()))
+    if explicit:
+        return explicit
+    if allow_geometric_fallback:
         for root in roots:
             visit(root, False, True)
-    if (
-        len(quadrants) != 4 or abs(quadrants[0][2] - quadrants[1][2]) > span.y * 0.22
-        or abs(quadrants[2][2] - quadrants[3][2]) > span.y * 0.22
-    ):
-        return []
-    return [quadrants[corner][3] for corner in range(4)]
+        return select_symmetric_wheels(list(candidates.values()))
+    return []
 
 def analyze_actor_rig(meshes, armatures, role: str, rigid_attachments=None):
     wheel_nodes = detect_wheel_nodes(meshes, role == "vehicle_prop")
@@ -622,9 +1209,9 @@ def analyze_actor_rig(meshes, armatures, role: str, rigid_attachments=None):
     )
     if has_skin:
         rig_status = "skinned-rig"
-    elif len(wheel_nodes) == 4:
+    elif 2 <= len(wheel_nodes) <= 8 and len(wheel_nodes) % 2 == 0:
         rig_status = "articulated-wheels"
-    elif mesh_count <= 1 and role in ("vehicle_prop", "humanoid_actor"):
+    elif mesh_count <= 1 and role in ("vehicle_prop", "humanoid_actor", "creature_actor"):
         rig_status = "fused-single-mesh"
     else:
         rig_status = "static-prop"
@@ -750,14 +1337,18 @@ def apply_material_styling(role: str, style_preset: str, style_mode: str):
                         rough_in.default_value = min(rough_in.default_value, 0.12)
 
 
-COMPONENT_DTYPE = {
-    5120: np.int8,
-    5121: np.uint8,
-    5122: np.int16,
-    5123: np.uint16,
-    5125: np.uint32,
-    5126: np.float32,
-}
+COMPONENT_DTYPE = (
+    {
+        5120: np.int8,
+        5121: np.uint8,
+        5122: np.int16,
+        5123: np.uint16,
+        5125: np.uint32,
+        5126: np.float32,
+    }
+    if np is not None
+    else {}
+)
 TYPE_COMPONENTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
 
 
@@ -1000,7 +1591,8 @@ def embed_actor_rig_extras(glb_path: str, rig_meta: dict) -> None:
 
     exported_nodes = {node.get("name"): index for index, node in enumerate(doc.get("nodes", []))}
     rig_meta["wheelNodeIndices"] = [exported_nodes[name] for name in rig_meta["wheelNodes"] if name in exported_nodes]
-    if rig_meta["rigStatus"] == "articulated-wheels" and len(set(rig_meta["wheelNodeIndices"])) != 4:
+    unique_wheel_indices = len(set(rig_meta["wheelNodeIndices"]))
+    if rig_meta["rigStatus"] == "articulated-wheels" and (unique_wheel_indices < 2 or unique_wheel_indices > 8 or unique_wheel_indices % 2 != 0):
         rig_meta["wheelNodes"] = []
         rig_meta["wheelNodeIndices"] = []
         rig_meta["rigStatus"] = "static-prop"
@@ -1494,7 +2086,25 @@ def main():
     normalize_meshes(meshes, target_height)
     rigid_attachment_records = []
     if not armatures and role == "humanoid_actor" and auto_rig:
-        arm_obj = build_canonical_humanoid_armature(target_height)
+        canonical_hint_names = {"hand_item_l", "hand_item_r", "lowerarm_l", "hand_l", "hand_r"}
+        body_points = []
+        for m in meshes:
+            if len(meshes) > 1 and (
+                classify_rigid_attachment_bone(m.name, canonical_hint_names)
+                or classify_rigid_attachment_bone(m.data.name, canonical_hint_names)
+            ):
+                continue
+            mw = m.matrix_world
+            for v in m.data.vertices:
+                body_points.append(mw @ v.co)
+        if not body_points:
+            for m in meshes:
+                mw = m.matrix_world
+                for v in m.data.vertices:
+                    body_points.append(mw @ v.co)
+
+        proportions = estimate_humanoid_proportions_from_points(body_points, target_height)
+        arm_obj = build_canonical_humanoid_armature(target_height, proportions=proportions)
         bone_names = {b.name for b in arm_obj.data.bones}
         inv_arm = arm_obj.matrix_world.inverted()
         total_scene_verts = sum(len(m.data.vertices) for m in meshes)
@@ -1523,6 +2133,7 @@ def main():
                     height=target_height,
                     detect_detached_rigid=rigid_attachments,
                     smooth_weights=smooth_weights,
+                    proportions=proportions,
                 )
                 rigid_attachment_records.extend(detached)
         armatures = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]

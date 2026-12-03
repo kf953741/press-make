@@ -1,4 +1,13 @@
 import Phaser from "phaser";
+import {
+  FEEL_PRESETS,
+  createJuice2D,
+  createParticleBurst,
+  type Juice2D,
+  type Juice2DStepSnapshot,
+  type ParticleBurstDescriptor,
+  type StageEditablePropSpec,
+} from "@pressmake/game-sdk";
 import type { NeonSurvivorSim, SimEvent, SimInput } from "./sim.js";
 
 export interface ProjectedObject {
@@ -7,19 +16,195 @@ export interface ProjectedObject {
   parentId?: string;
   worldPos?: { x: number; y: number };
   visible?: boolean;
+  zIndex?: number;
+  depth?: number;
+  tuningKeys?: readonly string[];
+  assetSlotId?: string;
+  editableProps?: readonly StageEditablePropSpec[];
   props?: Record<string, number | boolean | string>;
   label: string;
   kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
   screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
+interface PooledParticle {
+  active: boolean;
+  kind: "spark" | "circle" | "ring";
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  ageSec: number;
+  lifetimeSec: number;
+  color: number;
+  alpha: number;
+  gravity: number;
+  drag: number;
+}
+
+function parseHexColor(hex: string, fallback = 0xffffff): number {
+  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return Number.parseInt(clean, 16);
+  }
+  return fallback;
+}
+
+class PooledParticleSystem {
+  private readonly slots: PooledParticle[];
+  private cursor = 0;
+
+  constructor(capacity = 160) {
+    this.slots = Array.from({ length: capacity }, () => ({
+      active: false,
+      kind: "spark",
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      radius: 2,
+      ageSec: 0,
+      lifetimeSec: 0.25,
+      color: 0xffffff,
+      alpha: 1,
+      gravity: 0,
+      drag: 0.92,
+    }));
+  }
+
+  emitBurst(burst: ParticleBurstDescriptor | null, kind: "spark" | "circle" = "spark"): void {
+    if (!burst || burst.particles.length === 0) return;
+    for (const p of burst.particles) {
+      const slot = this.nextSlot();
+      slot.active = true;
+      slot.kind = kind;
+      slot.x = p.x;
+      slot.y = p.y;
+      slot.vx = p.vx;
+      slot.vy = p.vy;
+      slot.radius = p.radius;
+      slot.ageSec = 0;
+      slot.lifetimeSec = p.lifetimeSec;
+      slot.color = parseHexColor(p.color);
+      slot.alpha = p.alpha;
+      slot.gravity = p.gravity;
+      slot.drag = p.drag;
+    }
+  }
+
+  emitRing(x: number, y: number, maxRadius: number, color: number, lifetimeSec = 0.28): void {
+    const slot = this.nextSlot();
+    slot.active = true;
+    slot.kind = "ring";
+    slot.x = x;
+    slot.y = y;
+    slot.vx = 0;
+    slot.vy = 0;
+    slot.radius = maxRadius;
+    slot.ageSec = 0;
+    slot.lifetimeSec = lifetimeSec;
+    slot.color = color;
+    slot.alpha = 0.9;
+    slot.gravity = 0;
+    slot.drag = 1;
+  }
+
+  step(dtSec: number): void {
+    if (dtSec <= 0) return;
+    const dragSteps = dtSec * 60;
+    for (const slot of this.slots) {
+      if (!slot.active) continue;
+      slot.ageSec += dtSec;
+      if (slot.ageSec >= slot.lifetimeSec) {
+        slot.active = false;
+        continue;
+      }
+      if (slot.kind !== "ring") {
+        const damp = Math.pow(slot.drag, dragSteps);
+        slot.vx *= damp;
+        slot.vy = slot.vy * damp + slot.gravity * dtSec;
+        slot.x += slot.vx * dtSec;
+        slot.y += slot.vy * dtSec;
+      }
+    }
+  }
+
+  draw(gfx: Phaser.GameObjects.Graphics): void {
+    for (const slot of this.slots) {
+      if (!slot.active) continue;
+      const t = Math.min(1, slot.ageSec / Math.max(0.001, slot.lifetimeSec));
+      const alpha = (1 - t) * slot.alpha;
+      if (alpha <= 0.02) continue;
+      if (slot.kind === "ring") {
+        const r = Math.max(4, slot.radius * (0.28 + 0.72 * t));
+        gfx.lineStyle(2.5 * (1 - t * 0.6), slot.color, alpha);
+        gfx.strokeCircle(slot.x, slot.y, r);
+      } else if (slot.kind === "spark") {
+        const r = Math.max(1.2, slot.radius * (1 - t * 0.55));
+        gfx.fillStyle(slot.color, alpha);
+        gfx.fillCircle(slot.x, slot.y, r);
+        const tailX = slot.x - slot.vx * 0.022;
+        const tailY = slot.y - slot.vy * 0.022;
+        gfx.lineStyle(Math.max(1, r * 0.85), slot.color, alpha * 0.75);
+        gfx.lineBetween(slot.x, slot.y, tailX, tailY);
+      } else {
+        const r = Math.max(1.2, slot.radius * (1 - t * 0.5));
+        gfx.fillStyle(slot.color, alpha);
+        gfx.fillCircle(slot.x, slot.y, r);
+      }
+    }
+  }
+
+  clear(): void {
+    for (const slot of this.slots) slot.active = false;
+  }
+
+  activeCount(): number {
+    let count = 0;
+    for (const slot of this.slots) {
+      if (slot.active) count++;
+    }
+    return count;
+  }
+
+  private nextSlot(): PooledParticle {
+    for (let i = 0; i < this.slots.length; i++) {
+      const idx = (this.cursor + i) % this.slots.length;
+      const candidate = this.slots[idx]!;
+      if (!candidate.active) {
+        this.cursor = (idx + 1) % this.slots.length;
+        return candidate;
+      }
+    }
+    const recycled = this.slots[this.cursor]!;
+    this.cursor = (this.cursor + 1) % this.slots.length;
+    return recycled;
+  }
+}
+
+const HERO_EDITABLE_PROPS: readonly StageEditablePropSpec[] = [
+  { key: "auraColor", label: "护盾光环色", type: "color" },
+  { key: "glowAlpha", label: "辉光强度", type: "number", min: 0.2, max: 1, step: 0.1 },
+];
+
 export class NeonSurvivorScene extends Phaser.Scene {
+  private farBgGfx!: Phaser.GameObjects.Graphics;
+  private midBgGfx!: Phaser.GameObjects.Graphics;
   private gfx!: Phaser.GameObjects.Graphics;
+  private fxGfx!: Phaser.GameObjects.Graphics;
   private heroSprite: Phaser.GameObjects.Image | null = null;
+  private baseHeroScaleX = 1;
+  private baseHeroScaleY = 1;
   private heroLoaded = false;
   private sceneReady = false;
   private selectedObjectId: string | null = null;
   private accumMs = 0;
+  private readonly juice: Juice2D<SimInput>;
+  private readonly particlePool = new PooledParticleSystem(160);
+  private lastJuiceSnap: Juice2DStepSnapshot<SimInput> | null = null;
+  private prevEnemies = new Map<string, { x: number; y: number; kind: string }>();
+  private prevGems = new Map<string, { x: number; y: number }>();
 
   constructor(
     private readonly sim: NeonSurvivorSim,
@@ -28,6 +213,12 @@ export class NeonSurvivorScene extends Phaser.Scene {
     private readonly heroUrl?: string,
   ) {
     super("NeonSurvivorScene");
+    this.juice = createJuice2D<SimInput>({
+      reducedMotion: Boolean(sim.tuning.reducedMotion),
+      shake: { maxOffsetX: 16, maxOffsetY: 16, maxAngleRad: 0.04, decayPerSec: 2.2 },
+      squash: { stiffness: 320, damping: 18 },
+      flashColor: "#ffffff",
+    });
   }
 
   preload(): void {
@@ -37,10 +228,15 @@ export class NeonSurvivorScene extends Phaser.Scene {
   }
 
   create(): void {
-    this.gfx = this.add.graphics();
+    this.farBgGfx = this.add.graphics().setDepth(0).setScrollFactor(0);
+    this.midBgGfx = this.add.graphics().setDepth(1).setScrollFactor(0);
+    this.gfx = this.add.graphics().setDepth(3);
+    this.fxGfx = this.add.graphics().setDepth(12);
     if (this.textures.exists("hero-drone")) {
       this.heroLoaded = true;
       this.heroSprite = this.add.image(0, 0, "hero-drone").setDisplaySize(44, 44).setDepth(5);
+      this.baseHeroScaleX = this.heroSprite.scaleX;
+      this.baseHeroScaleY = this.heroSprite.scaleY;
     }
     this.cameras.main.setBackgroundColor("#0b0e1e");
     this.sceneReady = true;
@@ -58,11 +254,95 @@ export class NeonSurvivorScene extends Phaser.Scene {
     this.selectedObjectId = id;
   }
 
+  getJuice(): Juice2D<SimInput> {
+    return this.juice;
+  }
+
+  getJuiceSnapshot(): Juice2DStepSnapshot<SimInput> | null {
+    return this.lastJuiceSnap;
+  }
+
+  getParticleCount(): number {
+    return this.particlePool.activeCount();
+  }
+
   handleJuiceEvents(events: SimEvent[]): void {
-    if (this.sim.tuning.reducedMotion || !this.cameras?.main) return;
+    const reduced = Boolean(this.sim.tuning.reducedMotion);
+    this.juice.setReducedMotion(reduced);
+    const s = this.sim.state;
     for (const ev of events) {
-      if (ev.event === "hazard_hit") this.cameras.main.shake(150, 0.01);
-      else if (ev.event === "boost") this.cameras.main.shake(70, 0.004);
+      if (ev.event === "game_start" || ev.event === "game_restart") {
+        this.juice.reset();
+        this.particlePool.clear();
+        this.prevEnemies.clear();
+        this.prevGems.clear();
+        continue;
+      }
+      if (ev.event === "hazard_hit") {
+        const impact = this.juice.triggerImpact("heavy", {
+          x: s.player.x,
+          y: s.player.y,
+          colors: ["#ff4f6d", "#ffd43b", "#ffffff"],
+        });
+        this.particlePool.emitBurst(impact.burst, "spark");
+        if (!reduced) this.particlePool.emitRing(s.player.x, s.player.y, 64, 0xff4f6d, 0.34);
+      } else if (ev.event === "upgrade_selected") {
+        const impact = this.juice.triggerImpact("medium", {
+          x: s.player.x,
+          y: s.player.y,
+          colors: ["#38f2ff", "#ffd43b", "#ffffff"],
+          flash: false,
+        });
+        this.particlePool.emitBurst(impact.burst, "circle");
+        if (!reduced) this.particlePool.emitRing(s.player.x, s.player.y, 72, 0x38f2ff, 0.36);
+      } else if (ev.event === "objective_hit") {
+        this.juice.triggerImpact("light", {
+          x: s.player.x,
+          y: s.player.y,
+          particles: false,
+          flash: false,
+          squash: false,
+        });
+      } else if (ev.event === "boost") {
+        this.juice.shake.addTrauma(FEEL_PRESETS.light.trauma * 0.75);
+        this.juice.squash.impulse(1.26, 0.79);
+        const burst = createParticleBurst({
+          x: s.player.x - Math.cos(s.player.angle) * 14,
+          y: s.player.y - Math.sin(s.player.angle) * 14,
+          intensity: "light",
+          count: 8,
+          directionRad: s.player.angle + Math.PI,
+          spreadRad: 0.75,
+          gravity: 0,
+          colors: ["#38f2ff", "#8b5cf6", "#ffffff"],
+          reducedMotion: reduced,
+        });
+        this.particlePool.emitBurst(burst, "spark");
+      } else if (ev.event === "run_clear") {
+        this.juice.shake.addTrauma(FEEL_PRESETS.medium.trauma);
+        const burst = createParticleBurst({
+          x: s.player.x,
+          y: s.player.y,
+          intensity: "heavy",
+          gravity: 0,
+          colors: ["#38f2ff", "#ffd43b", "#6ee7b7", "#ffffff"],
+          reducedMotion: reduced,
+        });
+        this.particlePool.emitBurst(burst, "spark");
+        if (!reduced) this.particlePool.emitRing(s.player.x, s.player.y, 90, 0xffd43b, 0.45);
+      } else if (ev.event === "run_fail") {
+        this.juice.shake.addTrauma(FEEL_PRESETS.heavy.trauma);
+        this.juice.flash.trigger(FEEL_PRESETS.heavy.flashMs);
+        const burst = createParticleBurst({
+          x: s.player.x,
+          y: s.player.y,
+          intensity: "heavy",
+          gravity: 0,
+          colors: ["#ff4f6d", "#ff922b", "#ffffff"],
+          reducedMotion: reduced,
+        });
+        this.particlePool.emitBurst(burst, "spark");
+      }
     }
   }
 
@@ -70,27 +350,173 @@ export class NeonSurvivorScene extends Phaser.Scene {
     const clamped = Math.min(delta, 50);
     this.accumMs += clamped;
     const stepMs = 1000 / 60;
+    const stepDt = 1 / 60;
+    this.juice.setReducedMotion(Boolean(this.sim.tuning.reducedMotion));
+
     while (this.accumMs >= stepMs) {
       this.accumMs -= stepMs;
-      const evs = this.sim.step(this.readInput());
+      const rawInput = this.readInput();
+      const snap = this.juice.step(stepDt);
+      this.lastJuiceSnap = snap;
+
+      if (snap.hitStop.combatFrozen && this.sim.state.phase === "playing") {
+        this.juice.hitStop.bufferInput(rawInput);
+        continue;
+      }
+
+      let effectiveInput = rawInput;
+      if (snap.hitStop.replayedInputs.length > 0) {
+        const lastBuf = snap.hitStop.replayedInputs[snap.hitStop.replayedInputs.length - 1]!;
+        const noDir = !rawInput.left && !rawInput.right && !rawInput.up && !rawInput.down;
+        effectiveInput = {
+          left: noDir ? lastBuf.left : rawInput.left,
+          right: noDir ? lastBuf.right : rawInput.right,
+          up: noDir ? lastBuf.up : rawInput.up,
+          down: noDir ? lastBuf.down : rawInput.down,
+          boost: rawInput.boost || snap.hitStop.replayedInputs.some((i) => i.boost),
+        };
+      }
+
+      const evs = this.sim.step(effectiveInput);
       if (evs.length > 0) {
         this.handleJuiceEvents(evs);
         this.onEvents(evs);
       }
+      if (this.sim.state.phase !== "playing" && this.juice.hitStop.active) {
+        this.juice.hitStop.reset();
+      }
     }
+
+    this.particlePool.step(clamped / 1000);
     this.drawWorld();
   }
 
+  private emitDiffParticles(): void {
+    const s = this.sim.state;
+    const reduced = Boolean(this.sim.tuning.reducedMotion);
+    const currEnemies = new Map<string, { x: number; y: number; kind: string }>();
+    for (const e of s.enemies) currEnemies.set(e.id, { x: e.x, y: e.y, kind: e.kind });
+    for (const [id, prev] of this.prevEnemies) {
+      if (!currEnemies.has(id) && s.phase === "playing") {
+        const colorSet =
+          prev.kind === "brute"
+            ? ["#8b5cf6", "#ffd43b", "#ffffff"]
+            : prev.kind === "dasher"
+              ? ["#ff922b", "#ffd43b", "#ffffff"]
+              : ["#ff4fd8", "#38f2ff", "#ffffff"];
+        const burst = createParticleBurst({
+          x: prev.x,
+          y: prev.y,
+          intensity: prev.kind === "brute" ? "medium" : "light",
+          gravity: 0,
+          colors: colorSet,
+          reducedMotion: reduced,
+        });
+        this.particlePool.emitBurst(burst, "spark");
+        if (!reduced) {
+          const ringColor = prev.kind === "brute" ? 0x8b5cf6 : prev.kind === "dasher" ? 0xff922b : 0xff4fd8;
+          this.particlePool.emitRing(prev.x, prev.y, prev.kind === "brute" ? 44 : 28, ringColor, 0.24);
+        }
+      }
+    }
+    this.prevEnemies = currEnemies;
+
+    const currGems = new Map<string, { x: number; y: number }>();
+    for (const g of s.gems) currGems.set(g.id, { x: g.x, y: g.y });
+    for (const [id, prev] of this.prevGems) {
+      if (!currGems.has(id) && (s.phase === "playing" || s.phase === "upgrade")) {
+        const burst = createParticleBurst({
+          x: prev.x,
+          y: prev.y,
+          intensity: "light",
+          count: 5,
+          gravity: 0,
+          colors: ["#38f2ff", "#6ee7b7", "#ffffff"],
+          reducedMotion: reduced,
+        });
+        this.particlePool.emitBurst(burst, "circle");
+      }
+    }
+    this.prevGems = currGems;
+
+    if (!reduced && s.phase === "playing" && s.boostTicksLeft > 0 && s.tick % 2 === 0) {
+      const trail = createParticleBurst({
+        x: s.player.x - Math.cos(s.player.angle) * 14,
+        y: s.player.y - Math.sin(s.player.angle) * 14,
+        intensity: "light",
+        count: 3,
+        directionRad: s.player.angle + Math.PI,
+        spreadRad: 0.6,
+        gravity: 0,
+        colors: ["#38f2ff", "#8b5cf6"],
+        reducedMotion: false,
+      });
+      this.particlePool.emitBurst(trail, "spark");
+    }
+  }
+
+  private drawParallaxBackdrop(camX: number, camY: number, w: number, h: number): void {
+    this.farBgGfx.clear();
+    this.midBgGfx.clear();
+
+    // Far parallax (0.14x): deep cosmos star nodes & vertical cyber matrix columns
+    const farSpan = 220;
+    const farOffX = ((camX * 0.14) % farSpan + farSpan) % farSpan;
+    const farOffY = ((camY * 0.14) % farSpan + farSpan) % farSpan;
+    this.farBgGfx.lineStyle(1, 0x162247, 0.36);
+    for (let x = -farOffX; x <= w + farSpan; x += farSpan) {
+      this.farBgGfx.lineBetween(x, 0, x, h);
+    }
+    for (let y = -farOffY; y <= h + farSpan; y += farSpan) {
+      this.farBgGfx.lineBetween(0, y, w, y);
+    }
+    this.farBgGfx.fillStyle(0x4c6ef5, 0.32);
+    for (let gx = -farOffX + 48; gx <= w + farSpan; gx += farSpan) {
+      for (let gy = -farOffY + 62; gy <= h + farSpan; gy += farSpan) {
+        this.farBgGfx.fillCircle(gx, gy, 1.8);
+        this.farBgGfx.fillCircle(gx + 96, gy + 84, 1.3);
+      }
+    }
+
+    // Mid parallax (0.4x): floating cyber hex beacons for crisp speed sensation
+    const midSpan = 280;
+    const midOffX = ((camX * 0.4) % midSpan + midSpan) % midSpan;
+    const midOffY = ((camY * 0.4) % midSpan + midSpan) % midSpan;
+    this.midBgGfx.lineStyle(1.5, 0x263f73, 0.32);
+    for (let mx = -midOffX + 120; mx <= w + midSpan; mx += midSpan) {
+      for (let my = -midOffY + 110; my <= h + midSpan; my += midSpan) {
+        this.midBgGfx.strokeCircle(mx, my, 18);
+        this.midBgGfx.fillStyle(0x38f2ff, 0.08);
+        this.midBgGfx.fillCircle(mx, my, 12);
+      }
+    }
+  }
+
   private drawWorld(): void {
+    this.emitDiffParticles();
     const s = this.sim.state;
     const cam = this.cameras.main;
     const w = cam.width;
     const h = cam.height;
+    const shakeSample = this.juice.shake.sample();
+    const sq = this.juice.squash.getState();
+    const flash = this.juice.flash.getState();
+
     cam.centerOn(s.player.x, s.player.y);
+    if (shakeSample.shake > 0) {
+      cam.scrollX += shakeSample.offsetX;
+      cam.scrollY += shakeSample.offsetY;
+      cam.setRotation(shakeSample.angleRad * 0.35);
+    } else {
+      cam.setRotation(0);
+    }
+
+    this.drawParallaxBackdrop(cam.scrollX, cam.scrollY, w, h);
 
     this.gfx.clear();
+    this.fxGfx.clear();
 
-    // Cyber grid
+    // Foreground cyber grid (1.0x)
     const gridStep = 64;
     const startX = Math.floor((s.player.x - w / 2) / gridStep) * gridStep;
     const startY = Math.floor((s.player.y - h / 2) / gridStep) * gridStep;
@@ -102,51 +528,86 @@ export class NeonSurvivorScene extends Phaser.Scene {
       this.gfx.lineBetween(s.player.x - w / 2 - gridStep, y, s.player.x + w / 2 + gridStep, y);
     }
 
-    // Arena border
-    this.gfx.lineStyle(3, 0x38f2ff, 0.65);
+    // Arena border & corner beacons
+    this.gfx.lineStyle(3, 0x38f2ff, 0.72);
     this.gfx.strokeRect(-560, -560, 1120, 1120);
-
-    // XP Gems
-    for (const g of s.gems) {
-      this.gfx.fillStyle(0x38f2ff, 0.95);
-      this.gfx.fillCircle(g.x, g.y, 5.5);
+    for (const [cx, cy] of [[-560, -560], [560, -560], [-560, 560], [560, 560]] as const) {
+      this.gfx.fillStyle(0x38f2ff, 0.25);
+      this.gfx.fillCircle(cx, cy, 18);
+      this.gfx.fillStyle(0x38f2ff, 0.9);
+      this.gfx.fillCircle(cx, cy, 6);
     }
 
-    // Bullets
+    // XP Gems (pulsing halo + diamond core)
+    const pulse = 1 + Math.sin(s.tick * 0.16) * 0.14;
+    for (const g of s.gems) {
+      this.gfx.fillStyle(0x38f2ff, 0.22);
+      this.gfx.fillCircle(g.x, g.y, 9.5 * pulse);
+      this.gfx.fillStyle(0x38f2ff, 0.96);
+      this.gfx.fillCircle(g.x, g.y, 5.2);
+      this.gfx.fillStyle(0xffffff, 0.85);
+      this.gfx.fillCircle(g.x - 1.2, g.y - 1.2, 1.8);
+    }
+
+    // Bullets with energy streak
     for (const b of s.bullets) {
+      this.gfx.lineStyle(3, 0xffd43b, 0.45);
+      this.gfx.lineBetween(b.x, b.y, b.x - b.vx * 0.025, b.y - b.vy * 0.025);
       this.gfx.fillStyle(0xffd43b, 1);
       this.gfx.fillCircle(b.x, b.y, 4.5);
+      this.gfx.fillStyle(0xffffff, 0.9);
+      this.gfx.fillCircle(b.x, b.y, 2);
     }
 
-    // Enemies
+    // Enemies with silhouette hierarchy & hit-flash
     for (const e of s.enemies) {
-      const col = e.flashTicks > 0 ? 0xffffff : e.kind === "brute" ? 0x8b5cf6 : e.kind === "dasher" ? 0xff922b : 0xff4fd8;
+      const isFlash = e.flashTicks > 0;
+      const col = isFlash ? 0xffffff : e.kind === "brute" ? 0x8b5cf6 : e.kind === "dasher" ? 0xff922b : 0xff4fd8;
       this.gfx.fillStyle(col, 0.95);
       this.gfx.fillCircle(e.x, e.y, e.radius);
-      this.gfx.lineStyle(2, 0x0b0e1e, 0.8);
+      this.gfx.lineStyle(2, 0x0b0e1e, 0.88);
       this.gfx.strokeCircle(e.x, e.y, e.radius);
+      if (e.kind === "brute") {
+        this.gfx.lineStyle(2, isFlash ? 0xffffff : 0xffd43b, 0.75);
+        this.gfx.strokeCircle(e.x, e.y, e.radius * 0.55);
+      } else if (e.kind === "dasher") {
+        this.gfx.fillStyle(isFlash ? 0xffffff : 0xfff1c4, 0.9);
+        this.gfx.fillCircle(e.x, e.y, 4);
+      }
       if (this.selectedObjectId === e.id) {
         this.gfx.lineStyle(2, 0xffd43b, 1);
         this.gfx.strokeCircle(e.x, e.y, e.radius + 6);
       }
     }
 
-    // Hero glow + sprite
+    // Hero glow + sprite with SquashStretchSpring + HitFlashTimer
     const blink = s.invulnTicks > 0 && Math.floor(s.invulnTicks / 4) % 2 === 0;
-    this.gfx.lineStyle(2, 0x38f2ff, s.boostTicksLeft > 0 ? 0.9 : 0.35);
+    this.gfx.lineStyle(2, 0x38f2ff, s.boostTicksLeft > 0 ? 0.92 : 0.38);
     this.gfx.strokeCircle(s.player.x, s.player.y, s.boostTicksLeft > 0 ? 28 : 22);
     if (this.heroSprite) {
       this.heroSprite.setPosition(s.player.x, s.player.y);
       this.heroSprite.setRotation(s.player.angle + Math.PI / 2);
+      this.heroSprite.setScale(this.baseHeroScaleX * sq.scaleX, this.baseHeroScaleY * sq.scaleY);
       this.heroSprite.setAlpha(blink ? 0.45 : 1);
+      if (flash.active && flash.alpha > 0.35 && typeof this.heroSprite.setTintFill === "function") {
+        this.heroSprite.setTintFill(0xffffff);
+      } else if (typeof this.heroSprite.clearTint === "function") {
+        this.heroSprite.clearTint();
+      }
     } else {
-      this.gfx.fillStyle(0x38f2ff, blink ? 0.45 : 1);
-      this.gfx.fillCircle(s.player.x, s.player.y, 16);
+      this.gfx.fillStyle(flash.active && flash.alpha > 0.4 ? 0xffffff : 0x38f2ff, blink ? 0.45 : 1);
+      this.gfx.fillEllipse(s.player.x, s.player.y, 32 * sq.scaleX, 32 * sq.scaleY);
+    }
+    if (flash.active && flash.alpha > 0.05) {
+      this.fxGfx.fillStyle(0xffffff, flash.alpha * 0.55);
+      this.fxGfx.fillCircle(s.player.x, s.player.y, 26);
     }
     if (this.selectedObjectId === "hero-drone") {
       this.gfx.lineStyle(2, 0xffd43b, 1);
       this.gfx.strokeCircle(s.player.x, s.player.y, 30);
     }
+
+    this.particlePool.draw(this.fxGfx);
   }
 
   projectObjects(): ProjectedObject[] {
@@ -169,8 +630,16 @@ export class NeonSurvivorScene extends Phaser.Scene {
     const playerBounds = toBounds(s.player.x, s.player.y, 24);
     const parentId = "scene-root";
     const sceneRoot: ProjectedObject = {
-      sceneId: s.sceneId, objectId: parentId, kind: "scene", label: "Neon Survivor",
-      worldPos: { x: 0, y: 0 }, visible: true, props: { cameraZoom: cam.zoom },
+      sceneId: s.sceneId,
+      objectId: parentId,
+      kind: "scene",
+      label: "Neon Survivor",
+      zIndex: 0,
+      depth: 0,
+      worldPos: { x: 0, y: 0 },
+      visible: true,
+      tuningKeys: ["enemySpawnRate", "reducedMotion"],
+      props: { cameraZoom: cam.zoom },
     };
     const out: ProjectedObject[] = [
       sceneRoot,
@@ -180,9 +649,14 @@ export class NeonSurvivorScene extends Phaser.Scene {
         label: "主角霓虹战机",
         kind: "player",
         parentId,
+        zIndex: 10,
+        depth: 5,
+        assetSlotId: "hero-drone",
+        tuningKeys: ["moveSpeed", "fireIntervalMs", "bulletDamage", "magnetRadius", "boostMultiplier", "reducedMotion"],
+        editableProps: HERO_EDITABLE_PROPS,
         worldPos: { x: s.player.x, y: s.player.y },
         visible: Boolean(playerBounds),
-        props: { hull: s.hull, level: s.level },
+        props: { hull: s.hull, level: s.level, auraColor: "#38f2ff", glowAlpha: 0.9 },
         ...(playerBounds ? { screenBounds: playerBounds } : {}),
       },
     ];
@@ -194,6 +668,8 @@ export class NeonSurvivorScene extends Phaser.Scene {
         label: e.kind === "brute" ? "重甲母虫" : e.kind === "dasher" ? "突袭机蜂" : "赛博蜂群",
         kind: "hazard",
         parentId,
+        zIndex: 8,
+        depth: 3,
         worldPos: { x: e.x, y: e.y },
         visible: Boolean(b),
         props: { hp: e.hp, maxHp: e.maxHp, variant: e.kind },

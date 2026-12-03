@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from "node:zlib";
 import {
   SERVING_PROFILE_HEADERS,
   canonicalArtifactRoute,
@@ -68,10 +69,49 @@ function validateExactFrameAncestorsOrigin(origin: string): string {
   return trimmed;
 }
 
+const BROTLI_COMPRESS_MIN_BYTES = 512 * 1024;
+const BROTLI_QUALITY = 5;
+
+function clientAcceptsBrotli(rawHeader: string | string[] | undefined): boolean {
+  if (!rawHeader) return false;
+  const header = Array.isArray(rawHeader) ? rawHeader.join(",") : rawHeader;
+  for (const part of header.split(",")) {
+    const segments = part.trim().toLowerCase().split(";");
+    if (segments[0]?.trim() !== "br") continue;
+    const qParam = segments.slice(1).find((s) => s.trim().startsWith("q="));
+    if (!qParam) return true;
+    const qVal = Number.parseFloat(qParam.trim().slice(2));
+    if (Number.isFinite(qVal) && qVal > 0) return true;
+  }
+  return false;
+}
+
 interface VerifiedCachedRoute {
   body: Buffer;
   contentType: string;
   bytes: number;
+  brBody?: Buffer;
+}
+
+function getOrCompressBrotli(target: VerifiedCachedRoute, companionBr?: VerifiedCachedRoute): Buffer {
+  if (target.brBody) return target.brBody;
+  if (companionBr) {
+    try {
+      if (brotliDecompressSync(companionBr.body).equals(target.body)) {
+        target.brBody = companionBr.body;
+        return target.brBody;
+      }
+    } catch {
+      // Ignore malformed companion and fall back to compressing verified raw bytes.
+    }
+  }
+  target.brBody = brotliCompressSync(target.body, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_QUALITY]: BROTLI_QUALITY,
+      [zlibConstants.BROTLI_PARAM_SIZE_HINT]: target.bytes,
+    },
+  });
+  return target.brBody;
 }
 
 /**
@@ -470,13 +510,24 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
       const documentCsp = services
         ? entryDocumentCsp.replace("connect-src 'self' data: blob:;", `connect-src 'self' data: blob: ${services.httpUrl} ${services.wsOrigin};`)
         : entryDocumentCsp;
+      const lowerPath = pathname.toLowerCase();
+      const companionBr = !lowerPath.endsWith(".br") ? routeTable.get(`${pathname}.br`) : undefined;
+      const isCompressibleBinary =
+        ((lowerPath.endsWith(".wasm") || lowerPath.endsWith(".pck")) && target.bytes >= BROTLI_COMPRESS_MIN_BYTES) ||
+        Boolean(companionBr);
+      const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+      const useBrotli = isCompressibleBinary && !rangeHeader && clientAcceptsBrotli(req.headers["accept-encoding"]);
+      const responseBody = useBrotli ? getOrCompressBrotli(target, companionBr) : target.body;
+
       const headers: Record<string, string> = {
         ...profileHeaders,
         "content-type": target.contentType,
         "accept-ranges": "bytes",
-        "content-length": String(target.bytes),
+        "content-length": String(responseBody.byteLength),
         "cache-control": "no-store",
         "content-security-policy": isEntryDocument ? documentCsp : STRICT_OFFLINE_CSP,
+        ...(isCompressibleBinary ? { vary: "Accept-Encoding" } : {}),
+        ...(useBrotli ? { "content-encoding": "br" } : {}),
         ...(mode === "desktop-preview" ? { "permissions-policy": PREVIEW_PERMISSIONS_POLICY } : {}),
       };
 
@@ -485,8 +536,6 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
         res.end();
         return;
       }
-
-      const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
       if (rangeHeader) {
         const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
         if (rangeMatch && target.bytes > 0) {
@@ -508,7 +557,7 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
       }
 
       res.writeHead(200, headers);
-      res.end(target.body);
+      res.end(responseBody);
     } catch {
       if (!res.headersSent) {
         res.writeHead(500, {

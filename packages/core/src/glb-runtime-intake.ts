@@ -49,7 +49,7 @@ export function assessGlbRuntimeIntake(
   const wheels = profile === "articulated-vehicle"
     ? inspectGlbRigMetadata(bytes, "vehicle_prop", report).wheelNodes.length : 0;
   if (profile === "animated-humanoid" && !hasUsableHumanoidRig) issues.push("missing-humanoid-rig");
-  if (profile === "articulated-vehicle" && wheels !== 4) issues.push("missing-independent-wheels");
+  if (profile === "articulated-vehicle" && (wheels < 2 || wheels > 8 || wheels % 2 !== 0)) issues.push("missing-independent-wheels");
 
   return {
     profile,

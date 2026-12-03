@@ -95,6 +95,102 @@ export interface CandidatePlaytestToolOutput {
   screenshotDataUrls: string[];
 }
 
+export type PlaySessionActionName = "open" | "act" | "inspect" | "capture" | "close";
+
+export type PlaySessionInputStep =
+  | {
+      type: "click";
+      selector?: string;
+      label?: string;
+      x?: number;
+      y?: number;
+      button?: "left" | "right" | "middle";
+      doubleClick?: boolean;
+    }
+  | {
+      type: "key";
+      code: string;
+      holdMs?: number;
+    }
+  | {
+      type: "drag";
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      steps?: number;
+      holdMs?: number;
+    }
+  | {
+      type: "wait";
+      ms: number;
+    }
+  | {
+      type: "viewport";
+      viewport: "desktop" | "mobile";
+    }
+  | {
+      type: "debug";
+      command: "reset" | "setSeed" | "step" | "warp";
+      seed?: number;
+      ticks?: number;
+      input?: Record<string, unknown>;
+      target?: string | Record<string, unknown>;
+      level?: string | number;
+      phase?: string;
+      args?: unknown;
+    };
+
+export interface UnifiedHostPlaySessionArgs {
+  action: PlaySessionActionName;
+  candidateWorkspaceDir?: string;
+  sessionId?: string;
+  viewport?: "desktop" | "mobile";
+  seed?: number;
+  sceneId?: string;
+  actions?: PlaySessionInputStep[];
+  burstCount?: number;
+  intervalMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface UnifiedHostPlaySessionOutput {
+  ok: boolean;
+  action: PlaySessionActionName;
+  sessionId?: string;
+  viewport?: "desktop" | "mobile";
+  url?: string;
+  closed?: boolean;
+  snapshot?: Record<string, unknown> | null;
+  interactiveElements?: Array<{
+    selector: string;
+    label: string;
+    role: string;
+    tag?: string;
+    disabled?: boolean;
+    rect: { x: number; y: number; width: number; height: number };
+  }>;
+  actionResults?: Array<{
+    index: number;
+    type: string;
+    ok: boolean;
+    detail?: string;
+    error?: string;
+    debugSupported?: boolean;
+    result?: unknown;
+  }>;
+  uiLayoutAudit?: Record<string, unknown>;
+  sceneAudit?: Record<string, unknown>;
+  hostAudio?: Record<string, unknown>;
+  visualMetrics?: Record<string, unknown>;
+  motionDeltas?: number[];
+  screenshotDataUrls?: string[];
+  consoleErrors?: string[];
+  pageErrors?: string[];
+  summary?: string;
+  errorMessage?: string;
+}
+
 export interface UnifiedHostGenerateImageArgs {
   prompt: string;
   providerId?: string;
@@ -177,6 +273,7 @@ export interface UnifiedHostToolCallbacks {
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
   }) => Promise<CandidatePlaytestToolOutput>;
+  playSession?: (args: UnifiedHostPlaySessionArgs) => Promise<UnifiedHostPlaySessionOutput>;
   simulateGame?: (opts: SimulationScenario & {
     candidateWorkspaceDir: string;
     signal?: AbortSignal;
@@ -291,6 +388,119 @@ function normalizeDirectorSpecInput(raw: unknown): {
     ...(moduleContract ? { moduleContract } : {}),
     ...(verificationChecklist.length > 0 ? { verificationChecklist } : {}),
   };
+}
+
+function parsePlaySessionInputSteps(rawActions: unknown): PlaySessionInputStep[] {
+  if (!Array.isArray(rawActions) || rawActions.length === 0 || rawActions.length > 25) {
+    throw new Error("actions must be a non-empty array with at most 25 steps");
+  }
+  const steps: PlaySessionInputStep[] = [];
+  for (let i = 0; i < rawActions.length; i += 1) {
+    const rec = asRecord(rawActions[i]);
+    if (!rec || typeof rec.type !== "string") {
+      throw new Error(`actions[${i}] must be an object with a string type`);
+    }
+    const t = rec.type;
+    if (t === "click") {
+      const selector = typeof rec.selector === "string" && rec.selector.trim() ? rec.selector.trim() : undefined;
+      const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : undefined;
+      const hasX = rec.x !== undefined;
+      const hasY = rec.y !== undefined;
+      if (!selector && !label && (!hasX || !hasY)) {
+        throw new Error(`actions[${i}] click requires selector, label, or x/y coordinates`);
+      }
+      if (hasX && (typeof rec.x !== "number" || !Number.isFinite(rec.x) || rec.x < 0 || rec.x > 1)) {
+        throw new Error(`actions[${i}].x must be a finite number in [0, 1]`);
+      }
+      if (hasY && (typeof rec.y !== "number" || !Number.isFinite(rec.y) || rec.y < 0 || rec.y > 1)) {
+        throw new Error(`actions[${i}].y must be a finite number in [0, 1]`);
+      }
+      const button = rec.button === "left" || rec.button === "right" || rec.button === "middle" ? rec.button : undefined;
+      if (rec.button !== undefined && !button) {
+        throw new Error(`actions[${i}].button must be left, right, or middle`);
+      }
+      steps.push({
+        type: "click",
+        ...(selector ? { selector } : {}),
+        ...(label ? { label } : {}),
+        ...(hasX ? { x: rec.x as number } : {}),
+        ...(hasY ? { y: rec.y as number } : {}),
+        ...(button ? { button } : {}),
+        ...(typeof rec.doubleClick === "boolean" ? { doubleClick: rec.doubleClick } : {}),
+      });
+    } else if (t === "key") {
+      const code = typeof rec.code === "string" ? rec.code.trim() : "";
+      if (!code) throw new Error(`actions[${i}].code must be a non-empty key code`);
+      if (rec.holdMs !== undefined && (typeof rec.holdMs !== "number" || !Number.isFinite(rec.holdMs) || rec.holdMs < 0 || rec.holdMs > 4000)) {
+        throw new Error(`actions[${i}].holdMs must be between 0 and 4000`);
+      }
+      steps.push({
+        type: "key",
+        code,
+        ...(rec.holdMs !== undefined ? { holdMs: Math.round(rec.holdMs) } : {}),
+      });
+    } else if (t === "drag") {
+      for (const k of ["fromX", "fromY", "toX", "toY"] as const) {
+        const v = rec[k];
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1) {
+          throw new Error(`actions[${i}].${k} must be a finite number in [0, 1]`);
+        }
+      }
+      if (rec.steps !== undefined && (typeof rec.steps !== "number" || !Number.isInteger(rec.steps) || rec.steps < 1 || rec.steps > 60)) {
+        throw new Error(`actions[${i}].steps must be an integer between 1 and 60`);
+      }
+      if (rec.holdMs !== undefined && (typeof rec.holdMs !== "number" || !Number.isFinite(rec.holdMs) || rec.holdMs < 0 || rec.holdMs > 4000)) {
+        throw new Error(`actions[${i}].holdMs must be between 0 and 4000`);
+      }
+      steps.push({
+        type: "drag",
+        fromX: rec.fromX as number,
+        fromY: rec.fromY as number,
+        toX: rec.toX as number,
+        toY: rec.toY as number,
+        ...(rec.steps !== undefined ? { steps: rec.steps as number } : {}),
+        ...(rec.holdMs !== undefined ? { holdMs: Math.round(rec.holdMs as number) } : {}),
+      });
+    } else if (t === "wait") {
+      if (typeof rec.ms !== "number" || !Number.isFinite(rec.ms) || rec.ms < 0 || rec.ms > 5000) {
+        throw new Error(`actions[${i}].ms must be between 0 and 5000`);
+      }
+      steps.push({ type: "wait", ms: Math.round(rec.ms) });
+    } else if (t === "viewport") {
+      if (rec.viewport !== "desktop" && rec.viewport !== "mobile") {
+        throw new Error(`actions[${i}].viewport must be desktop or mobile`);
+      }
+      steps.push({ type: "viewport", viewport: rec.viewport });
+    } else if (t === "debug") {
+      if (rec.command !== "reset" && rec.command !== "setSeed" && rec.command !== "step" && rec.command !== "warp") {
+        throw new Error(`actions[${i}].command must be reset, setSeed, step, or warp`);
+      }
+      if (rec.seed !== undefined && (typeof rec.seed !== "number" || !Number.isFinite(rec.seed))) {
+        throw new Error(`actions[${i}].seed must be a finite number`);
+      }
+      if (rec.ticks !== undefined && (typeof rec.ticks !== "number" || !Number.isInteger(rec.ticks) || rec.ticks < 1 || rec.ticks > 1000)) {
+        throw new Error(`actions[${i}].ticks must be an integer between 1 and 1000`);
+      }
+      const inputRec = asRecord(rec.input);
+      const targetVal = typeof rec.target === "string" || asRecord(rec.target) ? (rec.target as string | Record<string, unknown>) : undefined;
+      const levelVal = typeof rec.level === "string" || (typeof rec.level === "number" && Number.isFinite(rec.level)) ? rec.level : undefined;
+      const phaseVal = typeof rec.phase === "string" && rec.phase.trim() ? rec.phase.trim() : undefined;
+      steps.push({
+        type: "debug",
+        command: rec.command,
+        ...(rec.seed !== undefined ? { seed: rec.seed } : {}),
+        ...(rec.ticks !== undefined ? { ticks: rec.ticks } : {}),
+        ...(inputRec ? { input: inputRec } : {}),
+        ...(targetVal !== undefined ? { target: targetVal } : {}),
+        ...(levelVal !== undefined ? { level: levelVal } : {}),
+        ...(phaseVal ? { phase: phaseVal } : {}),
+        ...(rec.args !== undefined ? { args: rec.args } : {}),
+      });
+    } else {
+      throw new Error(`Unsupported actions[${i}].type: ${t}`);
+    }
+  }
+  return steps;
 }
 
 function parseImageDataUrl(raw: string): { dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp"; base64: string } | null {
@@ -530,6 +740,85 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           sceneId: { type: "string" },
           viewports: { type: "array", items: { type: "string", enum: ["desktop", "mobile"] } },
         },
+      },
+    });
+  }
+
+  if (ctx.callbacks?.playSession) {
+    tools.push({
+      type: "function",
+      name: "pressmake_play_session",
+      description:
+        "Run a stateful multi-turn Chromium playtest session on the candidate workspace (`open` -> `act` -> `inspect` -> `capture` -> `close`). Play through later waves, level 2, upgrades, boss fights, and win/fail/restart screens, switch desktop/mobile viewports, burst-capture motion frames, and invoke optional window.__PRESSMAKE__.debug hooks.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          action: {
+            type: "string",
+            enum: ["open", "act", "inspect", "capture", "close"],
+            description: "Session lifecycle action to execute.",
+          },
+          sessionId: {
+            type: "string",
+            description: "Session ID returned by `open` (required for `act`, `inspect`, `capture`; optional on `close`).",
+          },
+          viewport: {
+            type: "string",
+            enum: ["desktop", "mobile"],
+            description: "Viewport preset for `open` (desktop 1280x720 or mobile 390x844 touch).",
+          },
+          seed: { type: "number", description: "Optional deterministic seed for `open`." },
+          sceneId: { type: "string", description: "Optional scene ID for `open`." },
+          actions: {
+            type: "array",
+            minItems: 1,
+            maxItems: 25,
+            description: "Sequential player actions for `act`.",
+            items: {
+              type: "object",
+              properties: {
+                type: { type: "string", enum: ["click", "key", "drag", "wait", "viewport", "debug"] },
+                selector: { type: "string" },
+                label: { type: "string" },
+                x: { type: "number", minimum: 0, maximum: 1 },
+                y: { type: "number", minimum: 0, maximum: 1 },
+                button: { type: "string", enum: ["left", "right", "middle"] },
+                doubleClick: { type: "boolean" },
+                code: { type: "string", description: "KeyboardEvent.code e.g. ArrowRight, Space, KeyW" },
+                holdMs: { type: "number", minimum: 0, maximum: 4000 },
+                fromX: { type: "number", minimum: 0, maximum: 1 },
+                fromY: { type: "number", minimum: 0, maximum: 1 },
+                toX: { type: "number", minimum: 0, maximum: 1 },
+                toY: { type: "number", minimum: 0, maximum: 1 },
+                steps: { type: "integer", minimum: 1, maximum: 60 },
+                ms: { type: "number", minimum: 0, maximum: 5000 },
+                viewport: { type: "string", enum: ["desktop", "mobile"] },
+                command: { type: "string", enum: ["reset", "setSeed", "step", "warp"] },
+                seed: { type: "number" },
+                ticks: { type: "integer", minimum: 1, maximum: 1000 },
+                input: { type: "object", additionalProperties: true },
+                target: { type: "string", description: "Optional target ID or scene for debug.warp" },
+                level: { type: "string", description: "Optional level identifier for debug.warp" },
+                phase: { type: "string", description: "Optional target phase for debug.warp" },
+              },
+              required: ["type"],
+            },
+          },
+          burstCount: {
+            type: "integer",
+            minimum: 1,
+            maximum: 4,
+            description: "Number of frames to capture (1..4) in `capture`.",
+          },
+          intervalMs: {
+            type: "integer",
+            minimum: 100,
+            maximum: 1500,
+            description: "Interval in ms between burst frames (100..1500) in `capture`.",
+          },
+        },
+        required: ["action"],
       },
     });
   }
@@ -1118,7 +1407,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
 
 /** Includes every conditional provider capability and both planning and execution tools. */
 export function listRegisteredHostToolNames(): string[] {
-  const callbacks = { playtestCandidate: true, simulateGame: true, generateImage: true, generateTts: true,
+  const callbacks = { playtestCandidate: true, playSession: true, simulateGame: true, generateImage: true, generateTts: true,
     generateSfx: true, generateMusic: true, generateModel3d: true, resumeMediaOperation: true, godot: { exportWeb: true } };
   return [...new Set((["plan", "execute"] as const).flatMap(mode =>
     buildCodexDynamicToolSpecs({ mode, callbacks }).map(spec => spec.name)))];
@@ -1219,6 +1508,74 @@ export async function executeUnifiedHostTool(
         assessmentScope: out.reviewContext?.briefFidelityChecklist?.length
           ? "Engineering checks. Inspect attached playing and action frames against every item in reviewContext.briefFidelityChecklist and the creator brief."
           : "Engineering checks. Inspect attached playing and action frames against the creator brief.",
+        attachedScreenshots: images.length,
+      };
+      return {
+        ok: out.ok,
+        text: JSON.stringify(summaryObj, null, 2),
+        ...(images.length ? { images } : {}),
+        details: summaryObj,
+      };
+    }
+
+    if (toolName === "pressmake_play_session") {
+      if (!ctx.callbacks?.playSession) {
+        throw new Error("Interactive play session is not enabled for this session");
+      }
+      const actionRaw = rawArgs.action;
+      if (actionRaw !== "open" && actionRaw !== "act" && actionRaw !== "inspect" && actionRaw !== "capture" && actionRaw !== "close") {
+        throw new Error("action must be one of: open, act, inspect, capture, close");
+      }
+      const sessionId = typeof rawArgs.sessionId === "string" ? rawArgs.sessionId.trim() : "";
+      if ((actionRaw === "act" || actionRaw === "inspect" || actionRaw === "capture") && !sessionId) {
+        throw new Error(`sessionId is required for play session action "${actionRaw}"`);
+      }
+      const playArgs: UnifiedHostPlaySessionArgs = {
+        action: actionRaw,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      };
+      if (actionRaw === "open") {
+        playArgs.candidateWorkspaceDir = ctx.workspaceDir;
+        if (rawArgs.viewport === "desktop" || rawArgs.viewport === "mobile") {
+          playArgs.viewport = rawArgs.viewport;
+        } else if (rawArgs.viewport !== undefined) {
+          throw new Error("viewport must be desktop or mobile");
+        }
+        if (typeof rawArgs.seed === "number" && Number.isFinite(rawArgs.seed)) {
+          playArgs.seed = rawArgs.seed;
+        } else if (rawArgs.seed !== undefined) {
+          throw new Error("seed must be a finite number");
+        }
+        if (typeof rawArgs.sceneId === "string" && rawArgs.sceneId.trim()) {
+          playArgs.sceneId = rawArgs.sceneId.trim();
+        }
+      } else if (actionRaw === "act") {
+        playArgs.actions = parsePlaySessionInputSteps(rawArgs.actions);
+      } else if (actionRaw === "capture") {
+        if (rawArgs.burstCount !== undefined) {
+          if (typeof rawArgs.burstCount !== "number" || !Number.isInteger(rawArgs.burstCount) || rawArgs.burstCount < 1 || rawArgs.burstCount > 4) {
+            throw new Error("burstCount must be an integer between 1 and 4");
+          }
+          playArgs.burstCount = rawArgs.burstCount;
+        }
+        if (rawArgs.intervalMs !== undefined) {
+          if (typeof rawArgs.intervalMs !== "number" || !Number.isFinite(rawArgs.intervalMs) || rawArgs.intervalMs < 100 || rawArgs.intervalMs > 1500) {
+            throw new Error("intervalMs must be a number between 100 and 1500");
+          }
+          playArgs.intervalMs = Math.round(rawArgs.intervalMs);
+        }
+      }
+      const out = await ctx.callbacks.playSession(playArgs);
+      const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
+      for (const rawUrl of (out.screenshotDataUrls ?? []).slice(0, 4)) {
+        const compactUrl = downscalePngDataUrlForAi(rawUrl, 640);
+        const parsed = parseImageDataUrl(compactUrl);
+        if (parsed) images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
+      }
+      const { screenshotDataUrls: _omitUrls, ...restOut } = out;
+      const summaryObj = {
+        ...restOut,
         attachedScreenshots: images.length,
       };
       return {
@@ -1922,7 +2279,7 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
       label: spec.name,
       description: spec.description,
       promptSnippet: spec.description,
-      parameters: spec.name === "pressmake_generate_image" || spec.name === "pressmake_submit_plan"
+      parameters: spec.name === "pressmake_generate_image" || spec.name === "pressmake_submit_plan" || spec.name === "pressmake_play_session"
         ? Type.Unsafe(spec.inputSchema)
         : Type.Record(Type.String(), Type.Any()),
       async execute(_id, params) {

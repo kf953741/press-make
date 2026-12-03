@@ -39,6 +39,8 @@ import {
   type CandidatePlaytestToolOutput,
   type GodotControlledToolsCallbacks,
   type Model3dProviderConfig,
+  type UnifiedHostPlaySessionArgs,
+  type UnifiedHostPlaySessionOutput,
   type UnifiedHostToolCallbacks,
 } from "@pressmake/agent";
 import {
@@ -279,6 +281,12 @@ export type DesktopCandidatePlaytestProvider = (params: {
   signal?: AbortSignal;
 }) => Promise<CandidatePlaytestToolOutput>;
 
+export type DesktopPlaySessionProvider = (
+  params: UnifiedHostPlaySessionArgs & {
+    turnToken?: string;
+  },
+) => Promise<UnifiedHostPlaySessionOutput>;
+
 export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
@@ -296,6 +304,7 @@ export class DesktopAiRuntime {
   private readonly libraryRoots: readonly string[];
   private readonly godotToolsProvider?: DesktopGodotToolsProvider | undefined;
   private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
+  private playSessionProvider?: DesktopPlaySessionProvider | undefined;
   private readonly fetchImpl?: typeof fetch | undefined;
   private mediaJobJournal: MediaJobJournal | null = null;
 
@@ -306,6 +315,7 @@ export class DesktopAiRuntime {
       libraryRoots?: readonly string[];
       godotToolsProvider?: DesktopGodotToolsProvider;
       candidatePlaytestProvider?: DesktopCandidatePlaytestProvider;
+      playSessionProvider?: DesktopPlaySessionProvider;
       fetchImpl?: typeof fetch;
     },
   ) {
@@ -314,11 +324,16 @@ export class DesktopAiRuntime {
     this.libraryRoots = opts?.libraryRoots ?? [];
     this.godotToolsProvider = opts?.godotToolsProvider;
     this.candidatePlaytestProvider = opts?.candidatePlaytestProvider;
+    this.playSessionProvider = opts?.playSessionProvider;
     this.fetchImpl = opts?.fetchImpl;
   }
 
   setCandidatePlaytestProvider(provider: DesktopCandidatePlaytestProvider): void {
     this.candidatePlaytestProvider = provider;
+  }
+
+  setPlaySessionProvider(provider: DesktopPlaySessionProvider): void {
+    this.playSessionProvider = provider;
   }
 
   async invalidateCodexProject(projectId: string, workspaceDir: string): Promise<void> {
@@ -1083,6 +1098,19 @@ export class DesktopAiRuntime {
                   ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
                   ...(opts?.viewports ? { viewports: opts.viewports } : {}),
                   signal: opts?.signal ?? signal,
+                }),
+            }
+          : {}),
+        ...(this.playSessionProvider
+          ? {
+              playSession: (args) =>
+                this.playSessionProvider!({
+                  ...args,
+                  ...(args.action === "open"
+                    ? { candidateWorkspaceDir: args.candidateWorkspaceDir ?? params.request.workspaceDir }
+                    : {}),
+                  ...(token ? { turnToken: token } : {}),
+                  signal: args.signal ?? signal,
                 }),
             }
           : {}),

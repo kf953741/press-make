@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
-import { crc32, deflateRawSync } from "node:zlib";
+import { brotliDecompressSync, crc32, deflateRawSync } from "node:zlib";
 import { AssetsManifestSchema, GameConfigSchema } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -23,6 +23,7 @@ import {
   hasGodotWebTemplates,
   installGodotWebTemplates,
   parseGodotVersion,
+  precompressGodotWebArtifacts,
   runGodotHeadless,
   runGodotProcess,
   scanGodotScriptsForUnsafeApis,
@@ -1167,4 +1168,68 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
       await rm(projectDir, { recursive: true, force: true });
     }
   });
+
+  it("precompressGodotWebArtifacts emits level-5 .br companions for >=1 MiB .wasm/.pck, keeps originals intact, and warns >25 MiB", async () => {
+    const exportDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-brotli-"));
+    try {
+      // Build realistic compressible Godot-like payloads (>= 1 MiB) + small files (< 1 MiB)
+      const pattern = Buffer.from("GODOT_WASM_AND_PCK_SECTION_DATA_0123456789ABCDEF_".repeat(32));
+      const makeSized = (targetBytes: number) => {
+        const chunks: Buffer[] = [];
+        let remaining = targetBytes;
+        while (remaining > 0) {
+          const slice = remaining >= pattern.byteLength ? pattern : pattern.subarray(0, remaining);
+          chunks.push(slice);
+          remaining -= slice.byteLength;
+        }
+        return Buffer.concat(chunks);
+      };
+
+      const wasmBuf = makeSized(1_500_000);
+      const pckBuf = makeSized(1_200_000);
+      const smallWasmBuf = Buffer.from("SMALL_WASM_UNDER_1MIB");
+      const htmlBuf = Buffer.from("<!doctype html><html></html>");
+
+      await writeFile(path.join(exportDir, "index.wasm"), wasmBuf);
+      await writeFile(path.join(exportDir, "index.pck"), pckBuf);
+      await writeFile(path.join(exportDir, "tiny.wasm"), smallWasmBuf);
+      await writeFile(path.join(exportDir, "index.html"), htmlBuf);
+
+      const wasmShaBefore = (await sha256FileStreaming(path.join(exportDir, "index.wasm"))).sha256Hex;
+      const pckShaBefore = (await sha256FileStreaming(path.join(exportDir, "index.pck"))).sha256Hex;
+
+      const summary = await precompressGodotWebArtifacts(exportDir);
+      expect(summary.warnings).toEqual([]);
+      expect(summary.files.map((f) => f.path)).toEqual(["index.pck", "index.wasm"]);
+      expect(summary.totalOriginalBytes).toBe(wasmBuf.byteLength + pckBuf.byteLength);
+      expect(summary.totalCompressedBytes).toBeLessThan(summary.totalOriginalBytes * 0.25);
+      expect(summary.savingsPercent).toBeGreaterThan(75);
+
+      // Originals remain intact on disk with exact SHA
+      expect((await sha256FileStreaming(path.join(exportDir, "index.wasm"))).sha256Hex).toBe(wasmShaBefore);
+      expect((await sha256FileStreaming(path.join(exportDir, "index.pck"))).sha256Hex).toBe(pckShaBefore);
+
+      // Companion .br files decompress identically to original bytes
+      const wasmBr = await readFile(path.join(exportDir, "index.wasm.br"));
+      const pckBr = await readFile(path.join(exportDir, "index.pck.br"));
+      expect(brotliDecompressSync(wasmBr).equals(wasmBuf)).toBe(true);
+      expect(brotliDecompressSync(pckBr).equals(pckBuf)).toBe(true);
+
+      // Files < 1 MiB or non-wasm/pck must NOT receive .br companions
+      const dirFiles = await readdir(exportDir);
+      expect(dirFiles).not.toContain("tiny.wasm.br");
+      expect(dirFiles).not.toContain("index.html.br");
+
+      // >25 MiB Cloudflare Pages single-file limit warning check
+      const oversizedPath = path.join(exportDir, "oversized.pck");
+      const oversizedBuf = makeSized(25 * 1024 * 1024 + 4096);
+      await writeFile(oversizedPath, oversizedBuf);
+      const overSummary = await precompressGodotWebArtifacts(exportDir);
+      const overEntry = overSummary.files.find((f) => f.path === "oversized.pck")!;
+      expect(overEntry.exceedsCloudflarePagesLimit).toBe(true);
+      expect(overSummary.warnings.some((w) => w.includes("25 MiB") && w.includes("oversized.pck"))).toBe(true);
+    } finally {
+      await rm(exportDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

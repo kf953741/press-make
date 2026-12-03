@@ -45,7 +45,7 @@ export function resolveActorScriptPath(configuredScriptPath?: string): string {
   throw new Error("Cannot locate the unpacked PressMake actor processor");
 }
 
-export type ActorRole = "humanoid_actor" | "vehicle_prop" | "environment_prop";
+export type ActorRole = "humanoid_actor" | "creature_actor" | "vehicle_prop" | "environment_prop";
 export type ActorStylePreset = "pbr" | "cel-stylized";
 export type ActorStyleMode = "stylized-cel" | "unbound-neon" | "pbr";
 export type ActorRigStatus = "articulated-wheels" | "skinned-rig" | "fused-single-mesh" | "static-prop";
@@ -106,7 +106,7 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
   if (c.schemaVersion !== 1 || typeof c.actorId !== "string" || !c.actorId.trim()) {
     throw new Error("Invalid actor contract: missing schemaVersion=1 or actorId");
   }
-  if (c.role !== "humanoid_actor" && c.role !== "vehicle_prop" && c.role !== "environment_prop") {
+  if (c.role !== "humanoid_actor" && c.role !== "creature_actor" && c.role !== "vehicle_prop" && c.role !== "environment_prop") {
     throw new Error(`Invalid actor contract role: ${String(c.role)}`);
   }
   if (typeof c.heightMeters !== "number" || !Number.isFinite(c.heightMeters) || c.heightMeters <= 0) {
@@ -215,6 +215,10 @@ export interface GlbRigMetadata {
   rigidAttachments?: RigidAttachmentBinding[];
 }
 
+function isValidWheelCount(count: number): boolean {
+  return count >= 2 && count <= 8 && count % 2 === 0;
+}
+
 function deriveRigStatus(params: {
   role: ActorRole;
   inspection: GlbInspectionReport;
@@ -224,10 +228,10 @@ function deriveRigStatus(params: {
   if (inspection.skinCount > 0 && inspection.hasSkinningAttributes && inspection.jointCount > 0) {
     return "skinned-rig";
   }
-  if (wheelNodes.length === 4) {
+  if (isValidWheelCount(wheelNodes.length)) {
     return "articulated-wheels";
   }
-  if (inspection.meshCount <= 1 && (role === "vehicle_prop" || role === "humanoid_actor")) {
+  if (inspection.meshCount <= 1 && (role === "vehicle_prop" || role === "humanoid_actor" || role === "creature_actor")) {
     return "fused-single-mesh";
   }
   return "static-prop";
@@ -278,8 +282,8 @@ function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer | undefi
 
   const { min, size: [width, height, length] } = inspection.bounds;
   if (Math.min(width, height, length) <= 1e-4) return [];
-  type Hub = { index: number; name: string; z: number; height: number; priority: number };
-  const corners = new Map<number, Hub>();
+  type Hub = { index: number; name: string; x: number; z: number; height: number; priority: number };
+  const candidates = new Map<number, Hub>();
   const select = (geometric: boolean) => {
     const hintsByNode = new Map<number, boolean>();
     const selectedGroups = new Set<number>();
@@ -303,24 +307,86 @@ function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer | undefi
       const y = (box.min[1] + box.max[1] - height) * 0.5 - min[1];
       const z = (box.min[2] + box.max[2] - length) * 0.5 - min[2];
       const sx = box.max[0] - box.min[0], sy = box.max[1] - box.min[1], sz = box.max[2] - box.min[2];
-      if (sx > width * 0.52 || sz > length * 0.52 || sy < height * 0.10 || sy > height * 0.75 ||
-          box.min[1] > min[1] + height * 0.32 || y >= 0 ||
-          Math.abs(x) < width * 0.12 || Math.abs(z) < length * 0.12) continue;
-      const corner = (z < 0 ? 0 : 2) + (x < 0 ? 0 : 1);
+      const isInline = Math.abs(x) <= width * 0.28 && Math.abs(z) >= length * 0.12;
+      const isLateral = Math.abs(x) >= width * 0.12;
+      const maxWidthRatio = isInline ? 0.85 : 0.52;
+      if ((!isInline && !isLateral) ||
+          sx > width * maxWidthRatio || sz > length * 0.52 || sy < height * 0.10 || sy > height * 0.75 ||
+          box.min[1] > min[1] + height * 0.32 || y >= 0) continue;
       const priority = explicit ? 3 : named ? 2 : hinted ? 1 : 0;
-      const previous = corners.get(corner);
+      const previous = candidates.get(index);
       if (!previous || priority > previous.priority || (priority === previous.priority && sy > previous.height)) {
-        corners.set(corner, { index, name: nodeName || meshName || `node_${index}`, z, height: sy, priority });
+        candidates.set(index, { index, name: nodeName || meshName || `node_${index}`, x, z, height: sy, priority });
       }
       if (hinted && (!indices.size || explicit)) selectedGroups.add(index);
     }
   };
+
+  const selectSymmetricLayout = (raw: Hub[]): Hub[] => {
+    if (raw.length === 0) return [];
+    const ordered = [...raw].sort((a, b) =>
+      b.priority - a.priority || b.height - a.height || a.index - b.index,
+    );
+    const deduped: Hub[] = [];
+    for (const hub of ordered) {
+      if (deduped.some(kept =>
+        Math.abs(hub.x - kept.x) <= Math.max(width * 0.10, 0.05) &&
+        Math.abs(hub.z - kept.z) <= Math.max(length * 0.10, 0.05))) {
+        continue;
+      }
+      deduped.push(hub);
+    }
+
+    const lateral = deduped.filter(h => Math.abs(h.x) >= width * 0.12);
+    const inline = deduped.filter(h => Math.abs(h.x) < width * 0.12 && Math.abs(h.z) >= length * 0.12);
+
+    // 4/6/8-wheel paired-axle vehicles (left/right matched along longitudinal Z).
+    if (lateral.length >= 4 && !inline.some(h => h.priority >= 2)) {
+      const left = lateral.filter(h => h.x < 0).sort((a, b) => a.z - b.z);
+      const right = lateral.filter(h => h.x > 0).sort((a, b) => a.z - b.z);
+      if (left.length === right.length && left.length >= 2 && left.length <= 4) {
+        const axles: Array<{ z: number; left: Hub; right: Hub }> = [];
+        let ok = true;
+        for (let k = 0; k < left.length; k++) {
+          const l = left[k]!;
+          const r = right[k]!;
+          if (Math.abs(l.z - r.z) > length * 0.22) {
+            ok = false;
+            break;
+          }
+          axles.push({ z: 0.5 * (l.z + r.z), left: l, right: r });
+        }
+        if (ok && axles[0]!.z <= -length * 0.12 && axles[axles.length - 1]!.z >= length * 0.12 &&
+            axles.every((axle, k) => k === 0 || axle.z - axles[k - 1]!.z >= length * 0.12)) {
+          return axles.flatMap(axle => [axle.left, axle.right]);
+        }
+      }
+    }
+
+    // 2-wheel motorcycles (front + rear inline) or coaxial 2-wheelers.
+    if (deduped.length === 2) {
+      const [a, b] = [...deduped].sort((u, v) => u.z - v.z) as [Hub, Hub];
+      if (a.z <= -length * 0.12 && b.z >= length * 0.12 &&
+          Math.abs(a.x) <= width * 0.28 && Math.abs(b.x) <= width * 0.28 &&
+          Math.abs(a.x - b.x) <= width * 0.25) {
+        return [a, b];
+      }
+      if (a.x * b.x < 0 && Math.abs(a.x) >= width * 0.12 && Math.abs(b.x) >= width * 0.12 &&
+          Math.abs(a.z - b.z) <= length * 0.22) {
+        return a.x < b.x ? [a, b] : [b, a];
+      }
+    }
+    return [];
+  };
+
   select(false);
-  if (corners.size < 4 && role === "vehicle_prop") select(true);
-  if (corners.size !== 4 ||
-      Math.abs(corners.get(0)!.z - corners.get(1)!.z) > length * 0.22 ||
-      Math.abs(corners.get(2)!.z - corners.get(3)!.z) > length * 0.22) return [];
-  return [...corners].sort(([a], [b]) => a - b).map(([, hub]) => hub);
+  const explicitLayout = selectSymmetricLayout([...candidates.values()]);
+  if (explicitLayout.length > 0) return explicitLayout;
+  if (role === "vehicle_prop") {
+    select(true);
+    return selectSymmetricLayout([...candidates.values()]);
+  }
+  return [];
 }
 
 function extractRigidAttachmentsFromGlb(doc: Record<string, unknown>): RigidAttachmentBinding[] {
@@ -384,7 +450,7 @@ export function buildActorContractFromInspection(params: {
   inspection: GlbInspectionReport;
 }): ActorContractFile {
   const { inspection, role } = params;
-  const targetHeight = params.targetHeightMeters ?? (role === "humanoid_actor" ? 1.75 : 1.0);
+  const targetHeight = params.targetHeightMeters ?? (role === "humanoid_actor" ? 1.75 : role === "creature_actor" ? 1.4 : 1.0);
   const rawHeight = inspection.heightMeters && inspection.heightMeters > 0.001 ? inspection.heightMeters : targetHeight;
   const recommendedScale = Number((targetHeight / rawHeight).toFixed(4));
   const minY = inspection.bounds ? inspection.bounds.min[1] : 0;
@@ -478,7 +544,7 @@ export function buildActorContractFromInspection(params: {
       head: [0, Number((h * 0.91).toFixed(3)), 0],
     },
     collider: {
-      kind: role === "humanoid_actor" ? "capsule" : "box",
+      kind: role === "humanoid_actor" || role === "creature_actor" ? "capsule" : "box",
       radius,
       height: Number(h.toFixed(3)),
       width,
@@ -498,6 +564,7 @@ export interface ActorRuntimeBudget {
 export const ACTOR_ROLE_BUDGETS: Readonly<Record<ActorBudgetTier, ActorRuntimeBudget>> = {
   hero: { maxTriangles: 40_000, maxTextureDimension: 1024, maxBytes: 6 * 1024 * 1024 },
   humanoid_actor: { maxTriangles: 25_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
+  creature_actor: { maxTriangles: 25_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
   vehicle_prop: { maxTriangles: 20_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
   environment_prop: { maxTriangles: 10_000, maxTextureDimension: 1024, maxBytes: 3 * 1024 * 1024 },
 };
@@ -672,7 +739,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const root = await realpath(options.workspaceDir);
   for (const rel of paths.slice(1)) validateDestination(await resolveWorkspacePath(root, rel, { allowMissingLeaf: true }));
   const role = options.role ?? "humanoid_actor";
-  if (!["humanoid_actor", "vehicle_prop", "environment_prop"].includes(role)) throw new Error("Invalid actor role");
+  if (!["humanoid_actor", "creature_actor", "vehicle_prop", "environment_prop"].includes(role)) throw new Error("Invalid actor role");
   if (options.preserveOriginalGeometry !== undefined && typeof options.preserveOriginalGeometry !== "boolean") {
     throw new Error("preserveOriginalGeometry must be a boolean");
   }
@@ -686,7 +753,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     throw new Error(`Invalid actor styleMode: ${String(styleMode)}`);
   }
   const stylePreset: ActorStylePreset = styleMode === "stylized-cel" ? "cel-stylized" : "pbr";
-  const targetHeight = options.targetHeightMeters ?? (role === "humanoid_actor" ? 1.75 : 1.0);
+  const targetHeight = options.targetHeightMeters ?? (role === "humanoid_actor" ? 1.75 : role === "creature_actor" ? 1.4 : 1.0);
   if (!Number.isFinite(targetHeight) || targetHeight <= 0) throw new Error("Invalid actor target height");
   const actorId = options.actorId?.trim() || path.basename(outputPath, path.extname(outputPath));
   const signal = options.signal;

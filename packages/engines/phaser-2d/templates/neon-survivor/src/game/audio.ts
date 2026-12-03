@@ -1,89 +1,222 @@
+import {
+  createAudioDirector,
+  type AudioBufferLike,
+  type AudioBusId,
+  type AudioContextLike,
+  type AudioDirector,
+  type AudioMetrics,
+} from "@pressmake/game-sdk";
 import type { SimEvent } from "./sim.js";
 
 const SYNTH_NOTES = [440, 523.25, 587.33, 659.25, 783.99, 880, 1046.5];
 
+function synthTonePool(
+  ctx: AudioContext,
+  freqs: readonly number[],
+  durationSec: number,
+  wave: "sine" | "triangle" | "sawtooth" | "noise",
+): AudioBufferLike[] {
+  const sr = Math.max(8000, ctx.sampleRate || 44100);
+  const len = Math.max(1, Math.floor(sr * durationSec));
+  return freqs.map((baseFreq, variantIdx) => {
+    const buf = ctx.createBuffer(1, len, sr);
+    const data = buf.getChannelData(0);
+    let seed = (variantIdx + 1) * 0x9e3779b9;
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const env = Math.min(1, t / 0.008) * Math.pow(1 - i / len, 1.85);
+      let sample = 0;
+      if (wave === "noise") {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const n = (seed / 4294967296) * 2 - 1;
+        const sweep = baseFreq * (1 - 0.65 * (i / len));
+        sample = n * 0.55 + Math.sin(2 * Math.PI * sweep * t) * 0.45;
+      } else if (wave === "sawtooth") {
+        const sweep = baseFreq * (1 - 0.55 * (i / len));
+        const phase = (sweep * t) % 1;
+        sample = (phase * 2 - 1) * 0.65 + Math.sin(2 * Math.PI * (sweep * 0.5) * t) * 0.35;
+      } else if (wave === "triangle") {
+        const phase = (baseFreq * t) % 1;
+        sample = 1 - 4 * Math.abs(Math.round(phase - 0.25) - (phase - 0.25));
+      } else {
+        const sweep = baseFreq * (1 + 0.8 * (i / len));
+        sample = Math.sin(2 * Math.PI * sweep * t);
+      }
+      data[i] = sample * env * 0.72;
+    }
+    return buf as unknown as AudioBufferLike;
+  });
+}
+
+export interface NeonAudioOptions {
+  director?: AudioDirector;
+}
+
 export class NeonAudio {
-  private ctx: AudioContext | null = null;
+  private readonly director: AudioDirector;
+  private rawCtx: AudioContext | null = null;
+  private poolsRegistered = false;
+  private unlockAttempted: boolean;
   private step = 0;
 
-  unlock(): void {
-    try {
-      if (!this.ctx && typeof AudioContext !== "undefined") this.ctx = new AudioContext();
-      if (this.ctx && this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
-    } catch {
-      // ignore
+  constructor(options: NeonAudioOptions = {}) {
+    if (options.director) {
+      this.director = options.director;
+      this.unlockAttempted = true;
+    } else {
+      this.unlockAttempted = false;
+      this.director = createAudioDirector({
+        createContext: () => {
+          if (typeof AudioContext === "undefined") return null;
+          this.rawCtx = new AudioContext();
+          return this.rawCtx as unknown as AudioContextLike;
+        },
+        busDb: { music: -18, sfx: -10, ui: -12, voice: -6 },
+        limiterThresholdDb: -3,
+      });
     }
+  }
+
+  unlock(): Promise<boolean> {
+    this.unlockAttempted = true;
+    const res = this.director.unlock();
+    this.ensurePools();
+    return res;
   }
 
   suspendAll(): void {
     this.step = 0;
+    this.director.stopAll();
+  }
+
+  setMuted(muted: boolean): void {
+    this.director.setMuted(muted);
+  }
+
+  isMuted(): boolean {
+    return this.director.isMuted();
+  }
+
+  setBusVolume(bus: AudioBusId, db: number): void {
+    this.director.setBusVolume(bus, db);
+  }
+
+  getAudioMetrics(): AudioMetrics {
+    return this.director.getAudioMetrics();
+  }
+
+  getDirector(): AudioDirector {
+    return this.director;
+  }
+
+  private ensurePools(): void {
+    if (this.poolsRegistered || !this.rawCtx || typeof this.rawCtx.createBuffer !== "function") {
+      return;
+    }
     try {
-      if (this.ctx && this.ctx.state === "running") void this.ctx.suspend().catch(() => {});
+      this.director.registerBuffer(
+        "objective_hit",
+        synthTonePool(this.rawCtx, [659.25, 698.46, 740.0], 0.13, "triangle"),
+        { bus: "sfx", gainDb: 1.5, pitchJitter: 0.45 },
+      );
+      this.director.registerBuffer(
+        "boost",
+        synthTonePool(this.rawCtx, [270, 295, 320], 0.16, "sine"),
+        { bus: "sfx", gainDb: 1.0, pitchJitter: 0.4 },
+      );
+      this.director.registerBuffer(
+        "hazard_hit",
+        synthTonePool(this.rawCtx, [175, 160, 190], 0.2, "noise"),
+        { bus: "sfx", gainDb: 2.5, pitchJitter: 0.35 },
+      );
+      this.director.registerBuffer(
+        "upgrade_selected",
+        synthTonePool(this.rawCtx, [523.25, 587.33, 659.25], 0.24, "triangle"),
+        { bus: "ui", gainDb: 1.5, pitchJitter: 0.2 },
+      );
+      this.director.registerBuffer(
+        "run_clear",
+        synthTonePool(this.rawCtx, [523.25, 659.25], 0.36, "triangle"),
+        { bus: "music", gainDb: 2.0, pitchJitter: 0 },
+      );
+      this.director.registerBuffer(
+        "run_fail",
+        synthTonePool(this.rawCtx, [220, 196], 0.32, "sawtooth"),
+        { bus: "sfx", gainDb: 1.5, pitchJitter: 0.15 },
+      );
+      this.director.registerBuffer(
+        "game_start",
+        synthTonePool(this.rawCtx, [440, 523.25], 0.22, "triangle"),
+        { bus: "music", gainDb: -1.5, pitchJitter: 0 },
+      );
+      this.poolsRegistered = true;
     } catch {
-      // ignore
+      // Fall back cleanly to procedural synth cues if buffer synthesis fails.
     }
   }
 
   playEvent(ev: SimEvent): void {
-    if (!this.ctx || this.ctx.state !== "running") return;
+    if (!this.unlockAttempted) return;
+    this.ensurePools();
     switch (ev.event) {
+      case "game_start":
+        if (this.director.has("game_start")) {
+          this.director.play("game_start", { bus: "music" });
+        } else {
+          this.director.playSynthCue("confirm", 0.45, { bus: "music" });
+        }
+        break;
       case "objective_hit": {
         const hz = SYNTH_NOTES[this.step % SYNTH_NOTES.length]!;
         this.step += 1;
-        this.tone(hz, "triangle", 0.12, 0.08);
+        if (this.director.has("objective_hit")) {
+          this.director.play("objective_hit", { playbackRate: hz / 659.25 });
+        } else {
+          this.director.playSynthCue("collect", 0.7, { bus: "sfx" });
+        }
         break;
       }
       case "boost":
-        this.sweep(280, 740, "sine", 0.16, 0.09);
+        if (this.director.has("boost")) {
+          this.director.play("boost");
+        } else {
+          this.director.playSynthCue("whoosh", 0.65, { bus: "sfx" });
+        }
         break;
       case "upgrade_selected":
-        this.tone(523.25, "triangle", 0.16, 0.1);
-        this.tone(659.25, "triangle", 0.18, 0.1, 0.06);
-        this.tone(1046.5, "triangle", 0.24, 0.1, 0.12);
+        this.director.duckMusic(6, 0.16, 0.28);
+        if (this.director.has("upgrade_selected")) {
+          this.director.play("upgrade_selected", { bus: "ui" });
+        } else {
+          this.director.playSynthCue("confirm", 0.85, { bus: "ui" });
+        }
         break;
       case "hazard_hit":
-        this.sweep(180, 62, "sawtooth", 0.18, 0.12);
+        this.director.duckMusic(10, 0.2, 0.36);
+        if (this.director.has("hazard_hit")) {
+          this.director.play("hazard_hit");
+        } else {
+          this.director.playSynthCue("hit", 0.9, { bus: "sfx" });
+        }
         break;
       case "run_clear":
-        [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => this.tone(f, "triangle", 0.28, 0.1, i * 0.07));
+        this.director.duckMusic(8, 0.28, 0.42);
+        if (this.director.has("run_clear")) {
+          this.director.play("run_clear", { bus: "music" });
+        } else {
+          this.director.playSynthCue("confirm", 1.0, { bus: "music" });
+        }
         break;
       case "run_fail":
-        this.sweep(240, 90, "triangle", 0.32, 0.1);
+        this.director.duckMusic(10, 0.28, 0.42);
+        if (this.director.has("run_fail")) {
+          this.director.play("run_fail");
+        } else {
+          this.director.playSynthCue("explosion", 0.85, { bus: "sfx" });
+        }
         break;
       default:
         break;
     }
-  }
-
-  private tone(freq: number, type: OscillatorType, dur: number, peak: number, delay = 0): void {
-    if (!this.ctx) return;
-    const t0 = this.ctx.currentTime + delay;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, t0);
-    gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(gain);
-    gain.connect(this.ctx.destination);
-    osc.start(t0);
-    osc.stop(t0 + dur + 0.02);
-  }
-
-  private sweep(fromHz: number, toHz: number, type: OscillatorType, dur: number, peak: number): void {
-    if (!this.ctx) return;
-    const t0 = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(fromHz, t0);
-    osc.frequency.exponentialRampToValueAtTime(toHz, t0 + dur);
-    gain.gain.setValueAtTime(peak, t0);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(gain);
-    gain.connect(this.ctx.destination);
-    osc.start(t0);
-    osc.stop(t0 + dur + 0.02);
   }
 }

@@ -14,6 +14,10 @@ import {
   CozyGardenSim,
   type CozyGardenTuningValues,
 } from "../templates/cozy-garden/src/game/sim.js";
+import { NeonAudio } from "../templates/neon-survivor/src/game/audio.js";
+import { NeonSurvivorSim, type SurvivorTuningValues } from "../templates/neon-survivor/src/game/sim.js";
+import { DashAudio, PixelDashAudio } from "../templates/pixel-dash/src/game/audio.js";
+import { PixelDashSim, type DashTuningValues } from "../templates/pixel-dash/src/game/sim.js";
 import {
   hitTestProjectedObjects,
   initDormantPreviewBridge,
@@ -453,5 +457,85 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(sim.state.cottageCount).toBe(1);
     expect(sim.state.flowerCount).toBe(baselineFlowers);
     expect(sim.state.walls).toEqual([]);
+  });
+
+  it.each([
+    { skeletonId: "blank", title: "Blank Starter" },
+    { skeletonId: "neon-survivor", title: "Neon Survivor" },
+    { skeletonId: "pixel-dash", title: "Pixel Dash" },
+  ])("scaffolds, validates, and builds %s with bundled @pressmake/game-sdk presentation capabilities", async ({ skeletonId, title }) => {
+    const adapter = new Phaser2DEngineAdapter();
+    const workspaceDir = path.join(tmpRoot, `${skeletonId}-work`);
+    const outDir = path.join(tmpRoot, `${skeletonId}-out`);
+
+    await adapter.scaffold(workspaceDir, skeletonId, title);
+    const validation = await adapter.validate(workspaceDir, { timeoutMs: 30_000 });
+    expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
+    expect(validation.issues).toEqual([]);
+
+    const built = await adapter.build(workspaceDir, outDir, { timeoutMs: 30_000 });
+    BuiltArtifactSchema.parse(built);
+    expect(isValidBase32Digest(built.artifactDigestLabel)).toBe(true);
+    expect(built.manifest.entry).toBe("index.html");
+
+    const bundleJs = await readFile(path.join(outDir, "assets/main.js"), "utf8");
+    // AudioDirector + Juice2D + StageDirectEditBridge must survive minification in every upgraded template.
+    expect(bundleJs).toContain("pm:bridge:projection");
+    expect(bundleJs).toContain("synth:");
+    expect(bundleJs).toContain("Unknown feel intensity");
+
+    const rebuilt = await adapter.build(workspaceDir, path.join(tmpRoot, `${skeletonId}-out2`), { timeoutMs: 30_000 });
+    expect(rebuilt.artifactDigestHex).toBe(built.artifactDigestHex);
+  }, 60_000);
+
+  it("preserves NeonSurvivorSim & PixelDashSim determinism and AudioDirector wrapper compatibility", async () => {
+    const neonCfg = JSON.parse(
+      await readFile(new URL("../templates/neon-survivor/src/config.json", import.meta.url), "utf8"),
+    ) as { values: SurvivorTuningValues };
+    const neonA = new NeonSurvivorSim(neonCfg.values, 42);
+    const neonB = new NeonSurvivorSim(neonCfg.values, 42);
+    neonA.start();
+    neonB.start();
+    for (let i = 0; i < 90; i++) {
+      const inp = { left: false, right: i % 3 === 0, up: i % 5 === 0, down: false, boost: i === 10 };
+      neonA.step(inp);
+      neonB.step(inp);
+    }
+    expect(neonA.state).toEqual(neonB.state);
+    neonA.restart(42, true);
+    expect(neonA.state.tick).toBe(0);
+    expect(neonA.state.score).toBe(0);
+
+    const dashCfg = JSON.parse(
+      await readFile(new URL("../templates/pixel-dash/src/config.json", import.meta.url), "utf8"),
+    ) as { values: DashTuningValues };
+    const dashA = new PixelDashSim(dashCfg.values, 42);
+    const dashB = new PixelDashSim(dashCfg.values, 42);
+    dashA.start();
+    dashB.start();
+    for (let i = 0; i < 60; i++) {
+      const inp = { left: false, right: true, jump: i === 4, dash: i === 12 };
+      dashA.step(inp);
+      dashB.step(inp);
+    }
+    expect(dashA.state).toEqual(dashB.state);
+    dashA.restart(42, true);
+    expect(dashA.state.tick).toBe(0);
+    expect(dashA.state.score).toBe(0);
+
+    // Audio wrappers stay SSR/headless safe while delegating to AudioDirector
+    expect(PixelDashAudio).toBe(DashAudio);
+    const neonAudio = new NeonAudio();
+    const dashAudio = new DashAudio();
+    await neonAudio.unlock();
+    await dashAudio.unlock();
+    neonAudio.playEvent({ tick: 1, event: "hazard_hit" });
+    dashAudio.playEvent({ tick: 1, event: "upgrade_selected" });
+    neonAudio.setMuted(true);
+    expect(neonAudio.isMuted()).toBe(true);
+    expect(neonAudio.getAudioMetrics().busDb.music).toBe(-18);
+    expect(dashAudio.getAudioMetrics().limiterThresholdDb).toBe(-3);
+    neonAudio.suspendAll();
+    dashAudio.suspendAll();
   });
 });

@@ -1,3 +1,9 @@
+import {
+  createStageDirectEditBridge,
+  pickStageObjectsAt,
+  type StageDirectEditObject,
+  type StageEditablePropValue,
+} from "@pressmake/game-sdk";
 import type { ProjectedObject } from "./phaserScene.js";
 import { WIN_KILLS, type NeonSurvivorSim, type SurvivorTuningValues } from "./sim.js";
 
@@ -22,6 +28,7 @@ export interface BridgeControllerDeps {
   specs: readonly TuningSpecLike[];
   isReady?: () => boolean;
   projectObjects: () => ProjectedObject[];
+  pickAtNormalized?: (normX: number, normY: number) => ProjectedObject | null;
   setSelectedObjectId: (objectId: string | null) => void;
   clearInputs: () => void;
   suspendAudio: () => void;
@@ -29,76 +36,33 @@ export interface BridgeControllerDeps {
 }
 
 const PROJECTION_INTERVAL_MS = 80;
-const PICK_HIT_PADDING = 0.016;
 
 function isLocalPreviewBridgeHost(hostname: string): boolean {
   return hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "localhost";
 }
 
-function snapToStepGrid(value: number, min: number | undefined, max: number | undefined, step: number | undefined): number {
-  let clamped = value;
-  if (typeof min === "number") clamped = Math.max(min, clamped);
-  if (typeof max === "number") clamped = Math.min(max, clamped);
-  if (typeof step === "number" && Number.isFinite(step) && step > 0) {
-    const origin = typeof min === "number" ? min : 0;
-    clamped = Number((origin + Math.round((clamped - origin) / step) * step).toFixed(6));
-    if (typeof min === "number") clamped = Math.max(min, clamped);
-    if (typeof max === "number") clamped = Math.min(max, clamped);
-  }
-  return clamped;
-}
-
-function sanitizeWhitelistedTuningPatch(
-  rawPatch: unknown,
-  specs: readonly TuningSpecLike[],
-): Partial<SurvivorTuningValues> {
-  if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) return {};
-  const specByKey = new Map(specs.map((s) => [s.key, s]));
-  const out: Record<string, number | boolean> = {};
-  for (const [key, value] of Object.entries(rawPatch as Record<string, unknown>)) {
-    const spec = specByKey.get(key);
-    if (!spec) continue;
-    if (spec.type === "boolean") {
-      if (typeof value === "boolean") out[key] = value;
-    } else if (spec.type === "number" && typeof value === "number" && Number.isFinite(value)) {
-      out[key] = snapToStepGrid(value, spec.min, spec.max, spec.step);
-    }
-  }
-  return out as Partial<SurvivorTuningValues>;
-}
-
-function hitTestProjectedObjects(objects: readonly ProjectedObject[], normX: number, normY: number): ProjectedObject | null {
-  if (!Number.isFinite(normX) || !Number.isFinite(normY) || normX < 0 || normX > 1 || normY < 0 || normY > 1) {
-    return null;
-  }
-  const candidates: Array<{ obj: ProjectedObject; exact: boolean; area: number; distSq: number }> = [];
-  for (const obj of objects) {
-    const b = obj.screenBounds;
-    if (!b || b.w <= 0 || b.h <= 0) continue;
-    const exact = normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h;
-    const padded =
-      exact ||
-      (normX >= b.x - PICK_HIT_PADDING &&
-        normX <= b.x + b.w + PICK_HIT_PADDING &&
-        normY >= b.y - PICK_HIT_PADDING &&
-        normY <= b.y + b.h + PICK_HIT_PADDING);
-    if (!padded) continue;
-    candidates.push({
-      obj,
-      exact,
-      area: b.w * b.h,
-      distSq: (normX - (b.x + b.w / 2)) ** 2 + (normY - (b.y + b.h / 2)) ** 2,
-    });
-  }
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => {
-    if (a.exact !== b.exact) return a.exact ? -1 : 1;
-    if (a.obj.kind === "player" && b.obj.kind !== "player") return -1;
-    if (b.obj.kind === "player" && a.obj.kind !== "player") return 1;
-    if (Math.abs(a.area - b.area) > 1e-6) return a.area - b.area;
-    return a.distSq - b.distSq;
-  });
-  return candidates[0]!.obj;
+function toStageObject(
+  obj: ProjectedObject,
+  propOverrides: ReadonlyMap<string, Record<string, StageEditablePropValue>>,
+): StageDirectEditObject {
+  const override = propOverrides.get(obj.objectId);
+  const mergedProps = override ? { ...(obj.props ?? {}), ...override } : obj.props;
+  return {
+    objectId: obj.objectId,
+    sceneId: obj.sceneId,
+    label: obj.label,
+    kind: obj.kind,
+    ...(obj.parentId !== undefined ? { parentId: obj.parentId } : {}),
+    ...(obj.worldPos ? { worldPos: obj.worldPos } : {}),
+    ...(obj.visible !== undefined ? { visible: obj.visible } : {}),
+    ...(obj.screenBounds ? { screenBounds: obj.screenBounds } : {}),
+    ...(obj.zIndex !== undefined ? { zIndex: obj.zIndex } : {}),
+    ...(obj.depth !== undefined ? { depth: obj.depth } : {}),
+    ...(obj.tuningKeys ? { tuningKeys: obj.tuningKeys } : {}),
+    ...(obj.assetSlotId !== undefined ? { assetSlotId: obj.assetSlotId } : {}),
+    ...(obj.editableProps ? { editableProps: obj.editableProps } : {}),
+    ...(mergedProps ? { props: mergedProps } : {}),
+  };
 }
 
 export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void {
@@ -113,9 +77,57 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
   let activePort: MessagePort | null = null;
   let readyTimer: number | undefined;
   let projectionTimer: number | undefined;
-  let selectedObjectId: string | null = null;
+  let fallbackSelectedId: string | null = null;
   let lastSentKey = "";
   let messageListener: ((ev: MessageEvent) => void) | null = null;
+  const propOverrides = new Map<string, Record<string, StageEditablePropValue>>();
+
+  const bridge = createStageDirectEditBridge({
+    getObjects: () => deps.projectObjects().map((obj) => toStageObject(obj, propOverrides)),
+    tuningSpecs: deps.specs,
+    getTuning: () => deps.sim.getTuning() as unknown as Record<string, number | boolean>,
+    onLiveTuningPatch: (patch) => {
+      deps.sim.applyTuningPatch(patch as Partial<SurvivorTuningValues>);
+      return deps.sim.getTuning() as unknown as Record<string, number | boolean>;
+    },
+    onLiveObjectPatch: (objectId, patch) => {
+      const next = { ...(propOverrides.get(objectId) ?? {}), ...patch };
+      propOverrides.set(objectId, next);
+      return next;
+    },
+    onSelectObject: (objectId) => {
+      fallbackSelectedId = null;
+      deps.setSelectedObjectId(objectId);
+    },
+    onRestart: (seed, autoPlay) => {
+      propOverrides.clear();
+      fallbackSelectedId = null;
+      deps.restartRun(seed, autoPlay);
+    },
+    getStateSummary: () => {
+      const s = deps.sim.state;
+      return {
+        sceneId: s.sceneId,
+        seed: s.seed,
+        phase: s.phase,
+        tick: s.tick,
+        score: s.score,
+        ringsPassed: s.kills,
+        totalRings: WIN_KILLS,
+        hull: s.hull,
+        maxHull: s.maxHull,
+        boostCharge: Math.round(s.boostCharge * 100) / 100,
+        viewport: {
+          cssWidth: window.innerWidth,
+          cssHeight: window.innerHeight,
+          dpr: window.devicePixelRatio || 1,
+        },
+      };
+    },
+    ...(deps.isReady ? { isReady: deps.isReady } : {}),
+    clearInputs: deps.clearInputs,
+    suspendAudio: deps.suspendAudio,
+  });
 
   const stopPort = () => {
     if (readyTimer !== undefined) { window.clearTimeout(readyTimer); readyTimer = undefined; }
@@ -130,35 +142,23 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
     disposed = true;
     if (messageListener) { window.removeEventListener("message", messageListener); messageListener = null; }
     stopPort();
+    fallbackSelectedId = null;
+    bridge.dispose();
     deps.setSelectedObjectId(null);
   };
 
   const emitProjection = (force = false) => {
     if (!activePort || disposed) return;
     const s = deps.sim.state;
-    const objects = deps.projectObjects();
-    const viewport = { cssWidth: window.innerWidth, cssHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 };
-    const key = [s.phase, s.tick, s.score, s.kills, s.hull, selectedObjectId,
-      objects.length, viewport.cssWidth, viewport.cssHeight, viewport.dpr].join(":");
+    const proj = bridge.buildProjection();
+    const selectedObjectId = bridge.getSelectedObjectId() ?? fallbackSelectedId;
+    const key = [
+      s.seed, s.phase, s.tick, s.score, s.kills, s.hull, selectedObjectId,
+      proj.objects.length, proj.viewport.cssWidth, proj.viewport.cssHeight, proj.viewport.dpr,
+    ].join(":");
     if (!force && key === lastSentKey) return;
     lastSentKey = key;
-    activePort.postMessage({
-      type: "pm:bridge:projection",
-      protocolVersion: 1,
-      sceneId: s.sceneId,
-      seed: s.seed,
-      phase: s.phase,
-      tick: s.tick,
-      score: s.score,
-      ringsPassed: s.kills,
-      totalRings: WIN_KILLS,
-      hull: s.hull,
-      maxHull: s.maxHull,
-      boostCharge: Math.round(s.boostCharge * 100) / 100,
-      selectedObjectId,
-      viewport,
-      objects,
-    });
+    activePort.postMessage({ ...proj, selectedObjectId });
   };
 
   void fetch("./__pm_bridge_nonce", { credentials: "omit", cache: "no-store" })
@@ -190,28 +190,80 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
           const msg = portEv.data as Record<string, unknown> | null;
           if (!msg || typeof msg !== "object") return;
           const reqId = typeof msg.reqId === "string" ? msg.reqId : undefined;
+          const withReq = reqId ? { reqId } : {};
+
           if (msg.type === "pm:bridge:tune") {
-            const clean = sanitizeWhitelistedTuningPatch(msg.patch, deps.specs);
-            const appliedKeys = Object.keys(clean);
-            if (appliedKeys.length > 0) deps.sim.applyTuningPatch(clean);
-            port.postMessage({ type: "pm:bridge:tuned", ...(reqId ? { reqId } : {}), appliedKeys, tuning: deps.sim.getTuning() });
+            const tuned = bridge.applyTuningPatch((msg.patch ?? {}) as Record<string, unknown>);
+            port.postMessage({
+              type: "pm:bridge:tuned",
+              ...withReq,
+              appliedKeys: tuned.appliedKeys,
+              tuning: tuned.tuning,
+            });
+            return;
+          }
+          if (msg.type === "pm:bridge:patch_object") {
+            const objectId = typeof msg.objectId === "string" ? msg.objectId : "";
+            const resPatch = bridge.applyObjectPatch(objectId, (msg.patch ?? {}) as Record<string, unknown>);
+            port.postMessage({
+              type: "pm:bridge:object_patched",
+              ...withReq,
+              ok: resPatch.ok,
+              objectId: resPatch.objectId,
+              appliedKeys: resPatch.appliedKeys,
+              rejectedKeys: resPatch.rejectedKeys,
+              props: resPatch.props,
+            });
+            emitProjection(true);
             return;
           }
           if (msg.type === "pm:bridge:pick") {
             const normX = typeof msg.normX === "number" ? msg.normX : -1;
             const normY = typeof msg.normY === "number" ? msg.normY : -1;
-            const hit = hitTestProjectedObjects(deps.projectObjects(), normX, normY);
-            selectedObjectId = hit?.objectId ?? null;
-            deps.setSelectedObjectId(selectedObjectId);
-            port.postMessage({ type: "pm:bridge:picked", ...(reqId ? { reqId } : {}), normX, normY, object: hit });
+            const rawObjects = deps.projectObjects();
+            const customHit = deps.pickAtNormalized ? deps.pickAtNormalized(normX, normY) : null;
+            const sdkHit = deps.pickAtNormalized
+              ? null
+              : pickStageObjectsAt(rawObjects.map((o) => toStageObject(o, propOverrides)), normX, normY)[0] ?? null;
+            const hit = customHit ?? sdkHit;
+            if (hit) {
+              const matched = bridge.selectObject(hit.objectId);
+              if (!matched) {
+                fallbackSelectedId = hit.objectId;
+                deps.setSelectedObjectId(hit.objectId);
+              }
+            } else {
+              bridge.selectObject(null);
+            }
+            port.postMessage({ type: "pm:bridge:picked", ...withReq, normX, normY, object: hit });
             emitProjection(true);
             return;
           }
           if (msg.type === "pm:bridge:select") {
-            selectedObjectId = typeof msg.objectId === "string" ? msg.objectId : null;
-            deps.setSelectedObjectId(selectedObjectId);
-            port.postMessage({ type: "pm:bridge:selected", ...(reqId ? { reqId } : {}), selectedObjectId });
+            const nextId = typeof msg.objectId === "string" ? msg.objectId : null;
+            const matched = bridge.selectObject(nextId);
+            if (!matched && nextId) {
+              fallbackSelectedId = nextId;
+              deps.setSelectedObjectId(nextId);
+            } else {
+              fallbackSelectedId = null;
+            }
+            port.postMessage({
+              type: "pm:bridge:selected",
+              ...withReq,
+              selectedObjectId: matched?.objectId ?? fallbackSelectedId,
+              inspection: matched ? bridge.inspectObject(matched.objectId) : null,
+            });
             emitProjection(true);
+            return;
+          }
+          if (msg.type === "pm:bridge:inspect") {
+            const id = typeof msg.objectId === "string" ? msg.objectId : (bridge.getSelectedObjectId() ?? fallbackSelectedId);
+            port.postMessage({
+              type: "pm:bridge:inspected",
+              ...withReq,
+              inspection: id ? bridge.inspectObject(id) : null,
+            });
             return;
           }
           if (msg.type === "pm:bridge:restart") {
@@ -219,12 +271,13 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
             const autoPlay = typeof msg.autoPlay === "boolean" ? msg.autoPlay : true;
             deps.clearInputs();
             deps.suspendAudio();
-            selectedObjectId = null;
-            deps.setSelectedObjectId(null);
+            propOverrides.clear();
+            fallbackSelectedId = null;
+            bridge.selectObject(null);
             deps.restartRun(nextSeed, autoPlay);
             port.postMessage({
               type: "pm:bridge:restarted",
-              ...(reqId ? { reqId } : {}),
+              ...withReq,
               seed: deps.sim.state.seed,
               sceneId: deps.sim.state.sceneId,
               phase: deps.sim.state.phase,
@@ -240,7 +293,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
           if (msg.type === "pm:bridge:teardown") {
             deps.clearInputs();
             deps.suspendAudio();
-            port.postMessage({ type: "pm:bridge:torn_down", ...(reqId ? { reqId } : {}) });
+            port.postMessage({ type: "pm:bridge:torn_down", ...withReq });
             cleanup();
           }
         };

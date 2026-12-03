@@ -2,7 +2,7 @@ import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
 import { readFile } from "node:fs/promises";
 import { expect, it } from "vitest";
 import { assessGlbRuntimeIntake } from "./glb-runtime-intake.js";
-import { buildMinimalValidGlb } from "./glb.js";
+import { buildMinimalValidGlb, readGlbDocument } from "./glb.js";
 
 it("classifies the same GLB by intended use rather than equating a successful download with a rig", () => {
   const glb = buildMinimalValidGlb({ triangles: 120 });
@@ -27,4 +27,92 @@ it("admits an articulated test platform and a separate skinned Alpine rider for 
   expect(result.actual).toMatchObject({ hasUsableHumanoidRig: true, jointCount: 36 });
   expect(result.issues).not.toContain("missing-humanoid-rig");
   expect(result.sceneReviewRequired).toBe(true);
+});
+
+function buildSymmetricVehicleGlb(wheels: ReadonlyArray<{ name: string; x: number; z: number }>): Buffer {
+  const base = buildFourWheelGlb();
+  const { doc, binary } = readGlbDocument(base);
+  const bodyNode = (doc.nodes as Array<Record<string, unknown>>)[0]!;
+  const wheelNodeTemplate = (doc.nodes as Array<Record<string, unknown>>)[1]!;
+  const nodes: Array<Record<string, unknown>> = [
+    bodyNode,
+    ...wheels.map((w) => ({
+      ...wheelNodeTemplate,
+      name: w.name,
+      translation: [w.x, 0.22, w.z],
+    })),
+  ];
+  doc.nodes = nodes;
+  doc.scenes = [{ nodes: nodes.map((_, i) => i) }];
+  const jsonBuf = Buffer.from(JSON.stringify(doc), "utf8");
+  const jsonPad = Buffer.alloc((4 - (jsonBuf.length % 4)) % 4, 0x20);
+  const jsonChunk = Buffer.concat([jsonBuf, jsonPad]);
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(20 + jsonChunk.length + 8 + binary!.length, 8);
+  header.writeUInt32LE(jsonChunk.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(binary!.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, jsonChunk, binHeader, binary!]);
+}
+
+it("accepts 2-wheel motorcycles and 6/8-wheel trucks while rejecting 1-wheel and 3-wheel rigs", () => {
+  const moto = buildSymmetricVehicleGlb([
+    { name: "wheel_front", x: 0, z: -0.95 },
+    { name: "wheel_rear", x: 0, z: 0.95 },
+  ]);
+  expect(assessGlbRuntimeIntake(moto, { profile: "articulated-vehicle" })).toMatchObject({
+    status: "eligible-for-scene-review",
+    issues: [],
+    actual: { wheelNodes: 2 },
+  });
+
+  const truck6 = buildSymmetricVehicleGlb([
+    { name: "wheel_fl", x: -0.92, z: -1.1 },
+    { name: "wheel_fr", x: 0.92, z: -1.1 },
+    { name: "wheel_ml", x: -0.92, z: 0.0 },
+    { name: "wheel_mr", x: 0.92, z: 0.0 },
+    { name: "wheel_rl", x: -0.92, z: 1.1 },
+    { name: "wheel_rr", x: 0.92, z: 1.1 },
+  ]);
+  expect(assessGlbRuntimeIntake(truck6, { profile: "articulated-vehicle" })).toMatchObject({
+    status: "eligible-for-scene-review",
+    issues: [],
+    actual: { wheelNodes: 6 },
+  });
+
+  const truck8 = buildSymmetricVehicleGlb([
+    { name: "wheel_1l", x: -0.92, z: -1.2 },
+    { name: "wheel_1r", x: 0.92, z: -1.2 },
+    { name: "wheel_2l", x: -0.92, z: -0.4 },
+    { name: "wheel_2r", x: 0.92, z: -0.4 },
+    { name: "wheel_3l", x: -0.92, z: 0.4 },
+    { name: "wheel_3r", x: 0.92, z: 0.4 },
+    { name: "wheel_4l", x: -0.92, z: 1.2 },
+    { name: "wheel_4r", x: 0.92, z: 1.2 },
+  ]);
+  expect(assessGlbRuntimeIntake(truck8, { profile: "articulated-vehicle" })).toMatchObject({
+    status: "eligible-for-scene-review",
+    issues: [],
+    actual: { wheelNodes: 8 },
+  });
+
+  const oneWheel = buildSymmetricVehicleGlb([{ name: "wheel_front", x: 0, z: -0.95 }]);
+  expect(assessGlbRuntimeIntake(oneWheel, { profile: "articulated-vehicle" })).toMatchObject({
+    status: "source-only",
+    issues: ["missing-independent-wheels"],
+  });
+
+  const threeWheels = buildSymmetricVehicleGlb([
+    { name: "wheel_fl", x: -0.92, z: -0.99 },
+    { name: "wheel_fr", x: 0.92, z: -0.99 },
+    { name: "wheel_rl", x: -0.92, z: 0.99 },
+  ]);
+  expect(assessGlbRuntimeIntake(threeWheels, { profile: "articulated-vehicle" })).toMatchObject({
+    status: "source-only",
+    issues: ["missing-independent-wheels"],
+  });
 });

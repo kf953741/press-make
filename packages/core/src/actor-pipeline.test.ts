@@ -1,5 +1,7 @@
 import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
+import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,7 +13,9 @@ import {
   buildActorContractFromInspection,
   inspectGlbRigMetadata,
   processActorGlbInWorkspace,
-  validateActorContractFile, resolveActorScriptPath,
+  resolveActorRuntimeBudget,
+  validateActorContractFile,
+  resolveActorScriptPath,
 } from "./actor-pipeline.js";
 
 const tempDirs: string[] = [];
@@ -465,4 +469,267 @@ it("auto-rigs handheld weapon and shield meshes rigidly to hand_item_r and hand_
       expect(w1 + w2 + w3).toBeCloseTo(0, 5);
     }
   }
+}, 60_000);
+
+it("supports creature_actor role with capsule collider, default height 1.4m, and character runtime budget", async () => {
+  const creatureGlb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const report = inspectGlbBuffer(creatureGlb);
+  const contract = buildActorContractFromInspection({
+    actorId: "frost-wolf",
+    role: "creature_actor",
+    stylePreset: "pbr",
+    sourceGlbPath: "assets/models/wolf.glb",
+    sourceGlbSha256: "c".repeat(64),
+    inspection: report,
+  });
+  expect(contract.role).toBe("creature_actor");
+  expect(contract.heightMeters).toBe(1.4);
+  expect(contract.collider.kind).toBe("capsule");
+  expect(contract.readyForAnimation).toBe(true);
+  expect(validateActorContractFile(contract).role).toBe("creature_actor");
+  expect(resolveActorRuntimeBudget("creature_actor")).toEqual({
+    maxTriangles: 25_000,
+    maxTextureDimension: 1024,
+    maxBytes: 4 * 1024 * 1024,
+  });
+
+  const ws = await mkdtemp(path.join(os.tmpdir(), "pm-creature-test-"));
+  tempDirs.push(ws);
+  await writeFile(path.join(ws, "wolf.glb"), creatureGlb);
+  const processed = await processActorGlbInWorkspace({
+    workspaceDir: ws,
+    inputRelPath: "wolf.glb",
+    outputRelPath: "assets/models/wolf-out.glb",
+    role: "creature_actor",
+    autoRig: false,
+  });
+  expect(processed.contract.role).toBe("creature_actor");
+  expect(processed.contract.collider.kind).toBe("capsule");
+  expect(processed.readyForAnimation).toBe(true);
+});
+
+it("estimates adaptive humanoid proportions via Python 40-slice cross-sections for 1:2 chibi vs 1:7.5 adult", async () => {
+  const scriptDir = path.dirname(resolveActorScriptPath());
+  const pyCode = [
+    "import json, math, sys",
+    "sys.path.insert(0, sys.argv[1])",
+    "import process_actor_glb as pag",
+    "def cyl(cx, cy, z0, z1, rx, ry, nz=14, nt=16):",
+    "    return [(cx + rx*math.cos(2*math.pi*t/nt), cy + ry*math.sin(2*math.pi*t/nt), z0 + (z1-z0)*(z+0.5)/nz) for z in range(nz) for t in range(nt)]",
+    "def ell(cx, cy, cz, rx, ry, rz, nz=16, nt=20):",
+    "    pts=[]",
+    "    for z in range(nz):",
+    "        u = -0.95 + 1.90*z/max(1, nz-1)",
+    "        r = math.sqrt(max(0.0, 1.0 - u*u))",
+    "        pts.extend([(cx + rx*r*math.cos(2*math.pi*t/nt), cy + ry*r*math.sin(2*math.pi*t/nt), cz + rz*u) for t in range(nt)])",
+    "    return pts",
+    "def arm(x0, z0, x1, z1, r, n=10):",
+    "    pts=[]",
+    "    for i in range(n):",
+    "        t=i/max(1,n-1)",
+    "        pts.extend(cyl(x0+(x1-x0)*t, 0.0, z0+(z1-z0)*t-r*0.5, z0+(z1-z0)*t+r*0.5, r, r, nz=2, nt=10))",
+    "    return pts",
+    "h = 1.75",
+    "chibi = cyl(-0.085*h,0,0,0.28*h,0.055*h,0.055*h) + cyl(0.085*h,0,0,0.28*h,0.055*h,0.055*h) + cyl(0,0,0.28*h,0.50*h,0.14*h,0.10*h,12,18) + cyl(0,0,0.50*h,0.56*h,0.07*h,0.065*h,4,14) + ell(0,0,0.78*h,0.23*h,0.21*h,0.22*h,18,22) + arm(-0.15*h,0.46*h,-0.34*h,0.46*h,0.04*h) + arm(0.15*h,0.46*h,0.34*h,0.46*h,0.04*h)",
+    "adult = cyl(-0.07*h,0,0,0.49*h,0.045*h,0.045*h,20,14) + cyl(0.07*h,0,0,0.49*h,0.045*h,0.045*h,20,14) + cyl(0,0,0.49*h,0.84*h,0.11*h,0.075*h,16,18) + cyl(0,0,0.84*h,0.885*h,0.042*h,0.042*h,4,14) + ell(0,0,0.9425*h,0.065*h,0.075*h,0.0575*h,10,18) + arm(-0.12*h,0.81*h,-0.35*h,0.56*h,0.032*h) + arm(0.12*h,0.81*h,0.35*h,0.56*h,0.032*h)",
+    "degen = [(-0.2,-0.12,z) for z in (0.0,0.6,1.2,1.75)]*4 + [(0.2,0.12,z) for z in (0.0,0.6,1.2,1.75)]*4",
+    "print(json.dumps({",
+    "    'chibi': pag.estimate_humanoid_proportions_from_points(chibi, h),",
+    "    'adult': pag.estimate_humanoid_proportions_from_points(adult, h),",
+    "    'degen': pag.estimate_humanoid_proportions_from_points(degen, h),",
+    "}))",
+  ].join("\n");
+  const { stdout } = await promisify(execFile)("python3", ["-B", "-c", pyCode, scriptDir]);
+  const parsed = JSON.parse(stdout) as Record<string, Record<string, number>>;
+  const chibi = parsed.chibi!;
+  const adult = parsed.adult!;
+  const degen = parsed.degen!;
+
+  // Chibi 1:2 should detect dramatically lower crotch, shoulder, and neck ratios and a larger head share than 1:7.5 adult
+  expect(chibi.crotch_ratio).toBeLessThan(0.38);
+  expect(chibi.neck_ratio).toBeLessThan(0.66);
+  expect(chibi.head_height_ratio).toBeGreaterThan(0.30);
+
+  expect(adult.crotch_ratio).toBeGreaterThan(0.42);
+  expect(adult.neck_ratio).toBeGreaterThan(0.80);
+  expect(adult.head_height_ratio).toBeLessThan(0.16);
+
+  expect(chibi.neck_ratio!).toBeLessThan(adult.neck_ratio! - 0.20);
+  expect(chibi.shoulder_ratio!).toBeLessThan(adult.shoulder_ratio! - 0.20);
+  expect(chibi.crotch_ratio!).toBeLessThan(adult.crotch_ratio! - 0.12);
+  // T-pose chibi vs A-pose adult arm angles adapt cleanly
+  expect(chibi.arm_angle_rad!).toBeGreaterThan(-0.35);
+  expect(adult.arm_angle_rad!).toBeLessThan(-0.55);
+
+  // Strict monotonic positive bone lengths across all three outputs
+  for (const p of [chibi, adult, degen]) {
+    expect(p.foot_ratio).toBeGreaterThan(0);
+    expect(p.ankle_ratio).toBeGreaterThan(p.foot_ratio!);
+    expect(p.knee_ratio).toBeGreaterThan(p.ankle_ratio!);
+    expect(p.thigh_ratio).toBeGreaterThan(p.knee_ratio!);
+    expect(p.hips_ratio).toBeGreaterThan(p.thigh_ratio!);
+    expect(p.spine_ratio).toBeGreaterThan(p.hips_ratio!);
+    expect(p.spine1_ratio).toBeGreaterThan(p.spine_ratio!);
+    expect(p.spine2_ratio).toBeGreaterThan(p.spine1_ratio!);
+    expect(p.neck_ratio).toBeGreaterThan(p.spine2_ratio!);
+    expect(p.head_ratio).toBeGreaterThan(p.neck_ratio!);
+    expect(p.head_ratio).toBeLessThan(1.0);
+    expect(p.shoulder_ratio).toBeGreaterThan(p.spine1_ratio!);
+    expect(p.shoulder_ratio).toBeLessThan(p.neck_ratio!);
+  }
+  expect(degen.confidence).toBe(0);
+});
+
+function buildChibiMeshGlb(targetScale = 1.0): Buffer {
+  const pts: number[] = [];
+  const indices: number[] = [];
+  const pushRingGrid = (
+    cx: number, cz: number, y0: number, y1: number, rx: number, rz: number,
+    ny = 10, ntheta = 16,
+  ) => {
+    const base = pts.length / 3;
+    for (let iy = 0; iy < ny; iy++) {
+      const y = y0 + (y1 - y0) * (iy / Math.max(1, ny - 1));
+      for (let it = 0; it < ntheta; it++) {
+        const a = (2 * Math.PI * it) / ntheta;
+        pts.push((cx + rx * Math.cos(a)) * targetScale, y * targetScale, (cz + rz * Math.sin(a)) * targetScale);
+      }
+    }
+    for (let iy = 0; iy < ny - 1; iy++) {
+      for (let it = 0; it < ntheta; it++) {
+        const nextT = (it + 1) % ntheta;
+        const a = base + iy * ntheta + it;
+        const b = base + iy * ntheta + nextT;
+        const c = base + (iy + 1) * ntheta + it;
+        const d = base + (iy + 1) * ntheta + nextT;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+  };
+  const pushEllipsoid = (cx: number, cy: number, cz: number, rx: number, ry: number, rz: number, ny = 14, ntheta = 20) => {
+    const base = pts.length / 3;
+    for (let iy = 0; iy < ny; iy++) {
+      const u = -0.95 + (1.9 * iy) / Math.max(1, ny - 1);
+      const r = Math.sqrt(Math.max(0.01, 1 - u * u));
+      const y = cy + ry * u;
+      for (let it = 0; it < ntheta; it++) {
+        const a = (2 * Math.PI * it) / ntheta;
+        pts.push((cx + rx * r * Math.cos(a)) * targetScale, y * targetScale, (cz + rz * r * Math.sin(a)) * targetScale);
+      }
+    }
+    for (let iy = 0; iy < ny - 1; iy++) {
+      for (let it = 0; it < ntheta; it++) {
+        const nextT = (it + 1) % ntheta;
+        const a = base + iy * ntheta + it;
+        const b = base + iy * ntheta + nextT;
+        const c = base + (iy + 1) * ntheta + it;
+        const d = base + (iy + 1) * ntheta + nextT;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+  };
+  // Note: glTF Y is up (maps to Blender Z). 1:2 Chibi proportions:
+  pushRingGrid(-0.085, 0, 0.0, 0.28, 0.055, 0.055, 14, 14);
+  pushRingGrid(0.085, 0, 0.0, 0.28, 0.055, 0.055, 14, 14);
+  pushRingGrid(0, 0, 0.28, 0.50, 0.14, 0.10, 12, 18);
+  pushRingGrid(0, 0, 0.50, 0.56, 0.07, 0.065, 4, 14);
+  pushEllipsoid(0, 0.78, 0, 0.23, 0.22, 0.21, 18, 22);
+  // T-pose arms along X at Y=0.46
+  for (const side of [-1, 1]) {
+    pushEllipsoid(side * 0.24, 0.46, 0, 0.10, 0.04, 0.04, 6, 12);
+  }
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < pts.length; i += 3) {
+    minX = Math.min(minX, pts[i]!); maxX = Math.max(maxX, pts[i]!);
+    minY = Math.min(minY, pts[i + 1]!); maxY = Math.max(maxY, pts[i + 1]!);
+    minZ = Math.min(minZ, pts[i + 2]!); maxZ = Math.max(maxZ, pts[i + 2]!);
+  }
+  const posBuf = Buffer.from(new Float32Array(pts).buffer);
+  const idxBuf = Buffer.from(new Uint16Array(indices).buffer);
+  const idxPad = (4 - (idxBuf.length % 4)) % 4;
+  const bin = Buffer.concat([posBuf, idxBuf, Buffer.alloc(idxPad)]);
+  const doc = {
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ name: "ChibiHero", mesh: 0 }],
+    meshes: [{ name: "ChibiHero", primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: posBuf.length, target: 34962 },
+      { buffer: 0, byteOffset: posBuf.length, byteLength: idxBuf.length, target: 34963 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: pts.length / 3, type: "VEC3", min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+      { bufferView: 1, componentType: 5123, count: indices.length, type: "SCALAR" },
+    ],
+    buffers: [{ byteLength: bin.length }],
+  };
+  const json = Buffer.from(JSON.stringify(doc));
+  const jsonPad = Buffer.alloc((4 - (json.length % 4)) % 4, 32);
+  const jsonChunk = Buffer.concat([json, jsonPad]);
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(20 + jsonChunk.length + 8 + bin.length, 8);
+  header.writeUInt32LE(jsonChunk.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(bin.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, jsonChunk, binHeader, bin]);
+}
+
+it("auto-rigs a 1:2 chibi mesh in Blender with adaptive bone heights instead of adult 1.75m proportions", async (ctx) => {
+  const blender = await discoverBlenderCli();
+  if (!blender.compatible || !blender.binaryPath) return ctx.skip();
+  const chibiGlb = buildChibiMeshGlb(1.0);
+  const f = await fixture(chibiGlb);
+  const targetH = 1.2;
+  const res = await processActorGlbInWorkspace({
+    workspaceDir: f.workspaceDir,
+    inputRelPath: "actor.glb",
+    outputRelPath: "assets/chibi-rigged.glb",
+    role: "humanoid_actor",
+    targetHeightMeters: targetH,
+    autoRig: true,
+    configuredBlenderPath: blender.binaryPath,
+  });
+  expect(res.mode).toBe("blender-normalized");
+  expect(res.contract.readyForAnimation).toBe(true);
+  expect(Object.keys(res.contract.boneMap)).toHaveLength(36);
+
+  const outBytes = await readFile(path.join(f.workspaceDir, res.outputPath));
+  const jsonLen = outBytes.readUInt32LE(12);
+  const doc = JSON.parse(outBytes.subarray(20, 20 + jsonLen).toString("utf8")) as {
+    nodes: Array<{ name?: string; children?: number[]; translation?: [number, number, number]; matrix?: number[] }>;
+  };
+  const parentOf = new Map<number, number>();
+  for (let i = 0; i < doc.nodes.length; i++) {
+    for (const c of doc.nodes[i]?.children ?? []) parentOf.set(c, i);
+  }
+  const worldY = (nodeName: string): number => {
+    const idx = doc.nodes.findIndex((n) => n.name === nodeName);
+    expect(idx).toBeGreaterThanOrEqual(0);
+    // Walk parent chain summing Y translations / matrix[13] (no rotated parents between root..head)
+    let cur: number | undefined = idx;
+    let y = 0;
+    while (cur !== undefined) {
+      const n = doc.nodes[cur]!;
+      if (Array.isArray(n.translation)) y += n.translation[1]!;
+      else if (Array.isArray(n.matrix)) y += n.matrix[13]!;
+      cur = parentOf.get(cur);
+    }
+    return y;
+  };
+  const hipsRatio = worldY("hips") / targetH;
+  const neckRatio = worldY("neck") / targetH;
+  const headRatio = worldY("head") / targetH;
+  expect(hipsRatio).toBeGreaterThan(0.24);
+  expect(hipsRatio).toBeLessThan(0.40);
+  expect(neckRatio).toBeGreaterThan(0.44);
+  expect(neckRatio).toBeLessThan(0.68);
+  expect(headRatio).toBeGreaterThan(neckRatio);
+  expect(headRatio).toBeLessThan(0.75);
 }, 60_000);

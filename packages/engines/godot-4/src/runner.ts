@@ -7,7 +7,8 @@ import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, r
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripVTControlCharacters } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
+import { brotliCompress, constants as zlibConstants } from "node:zlib";
 import { parseGodotVersion } from "./discovery.js";
 
 export class GodotSandboxUnavailableError extends Error {
@@ -1449,6 +1450,153 @@ export async function exportGodotWeb(
       exportQueues.delete(key);
     }
   }
+}
+
+const brotliCompressAsync = promisify(brotliCompress);
+export const GODOT_WEB_BROTLI_MIN_BYTES = 1024 * 1024;
+export const CLOUDFLARE_PAGES_SINGLE_FILE_LIMIT_BYTES = 25 * 1024 * 1024;
+export const GODOT_WEB_BROTLI_DEFAULT_QUALITY = 5;
+
+export interface PrecompressGodotWebOptions {
+  /** Minimum file size in bytes before emitting `.br`. Defaults to 1 MiB (`1048576`). */
+  minBytes?: number;
+  /** Brotli compression quality (0..11). Defaults to 5. */
+  quality?: number;
+  /** Target lowercase file extensions. Defaults to `[".wasm", ".pck"]`. */
+  extensions?: readonly string[];
+  signal?: AbortSignal;
+}
+
+export interface PrecompressGodotWebEntry {
+  path: string;
+  brPath: string;
+  originalBytes: number;
+  compressedBytes: number;
+  savedBytes: number;
+  compressionRatio: number;
+  savingsPercent: number;
+  exceedsCloudflarePagesLimit: boolean;
+}
+
+export interface PrecompressGodotWebResult {
+  outDir: string;
+  files: PrecompressGodotWebEntry[];
+  totalOriginalBytes: number;
+  totalCompressedBytes: number;
+  compressionRatio: number;
+  savingsPercent: number;
+  warnings: string[];
+}
+
+function formatMiB(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(2);
+}
+
+/**
+ * Generates `.br` Brotli companion files (quality 5 by default) alongside large Godot Web
+ * binaries (`.wasm` / `.pck` >= 1 MiB) while keeping every original uncompressed file intact.
+ */
+export async function precompressGodotWebArtifacts(
+  outDir: string,
+  opts: PrecompressGodotWebOptions = {},
+): Promise<PrecompressGodotWebResult> {
+  opts.signal?.throwIfAborted();
+  const minBytes = Math.max(0, Math.floor(opts.minBytes ?? GODOT_WEB_BROTLI_MIN_BYTES));
+  const quality = Math.max(0, Math.min(11, Math.floor(opts.quality ?? GODOT_WEB_BROTLI_DEFAULT_QUALITY)));
+  const exts = new Set((opts.extensions ?? [".wasm", ".pck"]).map((e) => e.toLowerCase()));
+  const canonicalOutDir = await realpath(outDir);
+
+  const candidates: string[] = [];
+  async function walk(dir: string): Promise<void> {
+    opts.signal?.throwIfAborted();
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      opts.signal?.throwIfAborted();
+      const full = path.join(dir, entry.name);
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink during Godot Web precompression: ${full}`);
+      }
+      if (st.isDirectory()) {
+        await walk(full);
+      } else if (st.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (exts.has(ext) && st.size >= minBytes) {
+          candidates.push(full);
+        }
+      }
+    }
+  }
+  await walk(canonicalOutDir);
+  candidates.sort();
+
+  const files: PrecompressGodotWebEntry[] = [];
+  const warnings: string[] = [];
+  let totalOriginalBytes = 0;
+  let totalCompressedBytes = 0;
+
+  for (const absPath of candidates) {
+    opts.signal?.throwIfAborted();
+    const raw = await readFile(absPath, { signal: opts.signal });
+    if (raw.byteLength < minBytes) continue;
+    const compressed = await brotliCompressAsync(raw, {
+      params: {
+        [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
+        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
+      },
+    });
+    opts.signal?.throwIfAborted();
+    const brAbsPath = `${absPath}.br`;
+    await writeFile(brAbsPath, compressed, { signal: opts.signal });
+
+    const relPath = path.relative(canonicalOutDir, absPath).split(path.sep).join("/");
+    const brRelPath = `${relPath}.br`;
+    const originalBytes = raw.byteLength;
+    const compressedBytes = compressed.byteLength;
+    const savedBytes = originalBytes - compressedBytes;
+    const compressionRatio = originalBytes > 0 ? Number((compressedBytes / originalBytes).toFixed(4)) : 1;
+    const savingsPercent = originalBytes > 0 ? Number(((savedBytes / originalBytes) * 100).toFixed(2)) : 0;
+    const exceedsRawLimit = originalBytes > CLOUDFLARE_PAGES_SINGLE_FILE_LIMIT_BYTES;
+    const exceedsCompressedLimit = compressedBytes > CLOUDFLARE_PAGES_SINGLE_FILE_LIMIT_BYTES;
+    const exceedsCloudflarePagesLimit = exceedsRawLimit || exceedsCompressedLimit;
+
+    if (exceedsCompressedLimit) {
+      warnings.push(
+        `Cloudflare Pages 25 MiB single-file limit exceeded: "${relPath}" is ${formatMiB(originalBytes)} MiB raw and ${formatMiB(compressedBytes)} MiB even after Brotli compression.`,
+      );
+    } else if (exceedsRawLimit) {
+      warnings.push(
+        `Cloudflare Pages 25 MiB single-file limit warning: uncompressed "${relPath}" is ${formatMiB(originalBytes)} MiB (companion "${brRelPath}" is ${formatMiB(compressedBytes)} MiB); ensure static host serves .br or splits files <= 25 MiB.`,
+      );
+    }
+
+    totalOriginalBytes += originalBytes;
+    totalCompressedBytes += compressedBytes;
+    files.push({
+      path: relPath,
+      brPath: brRelPath,
+      originalBytes,
+      compressedBytes,
+      savedBytes,
+      compressionRatio,
+      savingsPercent,
+      exceedsCloudflarePagesLimit,
+    });
+  }
+
+  const compressionRatio = totalOriginalBytes > 0 ? Number((totalCompressedBytes / totalOriginalBytes).toFixed(4)) : 1;
+  const savingsPercent =
+    totalOriginalBytes > 0 ? Number((((totalOriginalBytes - totalCompressedBytes) / totalOriginalBytes) * 100).toFixed(2)) : 0;
+
+  return {
+    outDir: canonicalOutDir,
+    files,
+    totalOriginalBytes,
+    totalCompressedBytes,
+    compressionRatio,
+    savingsPercent,
+    warnings,
+  };
 }
 
 // LF-normalized scripts/main.gd shipped by the original Lantern Hopper scaffold (3c7edf5).

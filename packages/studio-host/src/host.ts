@@ -139,6 +139,10 @@ import {
 } from "@pressmake/engine-godot-4";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
+  PlaytestSessionManager,
+  type PlaySessionAction,
+} from "@pressmake/playtest";
+import {
   startSealedArtifactServer,
   type SealedArtifactServer,
   type MultiSeedSimulationParams,
@@ -476,6 +480,56 @@ export interface StudioPlanTurnResult {
 
 type SimulateGameRequest = SimulationScenario & { candidateWorkspaceDir: string; signal?: AbortSignal };
 
+export interface StudioPlaySessionActionRequest {
+  action: "open" | "act" | "inspect" | "capture" | "close";
+  candidateWorkspaceDir?: string;
+  sessionId?: string;
+  viewport?: "desktop" | "mobile";
+  seed?: number;
+  sceneId?: string;
+  actions?: PlaySessionAction[];
+  burstCount?: number;
+  intervalMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface StudioPlaySessionActionResult {
+  ok: boolean;
+  action: "open" | "act" | "inspect" | "capture" | "close";
+  sessionId?: string;
+  viewport?: "desktop" | "mobile";
+  url?: string;
+  closed?: boolean;
+  snapshot?: Record<string, unknown> | null;
+  interactiveElements?: Array<{
+    selector: string;
+    label: string;
+    role: string;
+    tag?: string;
+    disabled?: boolean;
+    rect: { x: number; y: number; width: number; height: number };
+  }>;
+  actionResults?: Array<{
+    index: number;
+    type: string;
+    ok: boolean;
+    detail?: string;
+    error?: string;
+    debugSupported?: boolean;
+    result?: unknown;
+  }>;
+  uiLayoutAudit?: Record<string, unknown>;
+  sceneAudit?: Record<string, unknown>;
+  hostAudio?: Record<string, unknown>;
+  visualMetrics?: Record<string, unknown>;
+  motionDeltas?: number[];
+  screenshotDataUrls?: string[];
+  consoleErrors?: string[];
+  pageErrors?: string[];
+  summary?: string;
+  errorMessage?: string;
+}
+
 export interface StudioCodingSessionFactoryParams {
   project: ProjectMeta;
   workspaceDir: string;
@@ -489,6 +543,7 @@ export interface StudioCodingSessionFactoryParams {
     sceneId?: string;
     viewports?: Array<"desktop" | "mobile">;
   }) => Promise<StudioCandidatePlaytestResult>;
+  playSession?: (args: StudioPlaySessionActionRequest) => Promise<StudioPlaySessionActionResult>;
 }
 
 export interface StudioMediaProviderHandle {
@@ -551,6 +606,7 @@ export interface StudioProcedural3DPropResult {
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
+  playSessionManager?: PlaytestSessionManager;
   simulateGame?: (params: MultiSeedSimulationParams) => Promise<MultiSeedSimulationReport>;
   /** Pluggable AI CodingSession factory (Main-proxied in Desktop so secrets never enter UtilityProcess!). */
   codingSessionFactory?: (
@@ -796,6 +852,9 @@ const MAX_IMAGE_PREVIEW_CANDIDATES = 16;
  */
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
+  private playSessionManager?: PlaytestSessionManager;
+  private readonly playSessionTmpDirs = new Map<string, string>();
+  private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
   private readonly simulateGame?: StudioHostOptions["simulateGame"];
   private readonly codingSessionFactory?: StudioHostOptions["codingSessionFactory"];
   private readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];
@@ -860,6 +919,7 @@ export class StudioHost {
 
   constructor(options: StudioHostOptions) {
     this.playtest = options.playtest;
+    if (options.playSessionManager) this.playSessionManager = options.playSessionManager;
     if (options.simulateGame) this.simulateGame = options.simulateGame;
     if (options.codingSessionFactory) this.codingSessionFactory = options.codingSessionFactory;
     if (options.mediaProviderFactory) this.mediaProviderFactory = options.mediaProviderFactory;
@@ -1220,7 +1280,7 @@ export class StudioHost {
     }
 
     try {
-      await Promise.allSettled([previewStopped, this.stopLanPreview()]);
+      await Promise.allSettled([previewStopped, this.stopLanPreview(), this.closeAllPlaySessions()]);
     } finally {
       if (ctx) {
         if (ctx.draftPreview) {
@@ -3751,6 +3811,251 @@ export class StudioHost {
     }
   }
 
+  private getOrCreatePlaySessionManager(): PlaytestSessionManager {
+    if (!this.playSessionManager) {
+      this.playSessionManager = new PlaytestSessionManager({
+        onSessionClosed: (sessionId) => {
+          this.schedulePlaySessionTmpCleanup(sessionId);
+        },
+      });
+    }
+    return this.playSessionManager;
+  }
+
+  private schedulePlaySessionTmpCleanup(sessionId: string): void {
+    const tmpDir = this.playSessionTmpDirs.get(sessionId);
+    if (!tmpDir) return;
+    this.playSessionTmpDirs.delete(sessionId);
+    const p = rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    this.playSessionTmpPendingCleanup.add(p);
+    void p.finally(() => {
+      this.playSessionTmpPendingCleanup.delete(p);
+    });
+  }
+
+  private async cleanupPlaySessionTmpDir(sessionId: string): Promise<void> {
+    const tmpDir = this.playSessionTmpDirs.get(sessionId);
+    if (!tmpDir) return;
+    this.playSessionTmpDirs.delete(sessionId);
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  private async closeAllPlaySessions(): Promise<void> {
+    if (this.playSessionManager) {
+      await this.playSessionManager.closeAll().catch(() => {});
+    }
+    const ids = [...this.playSessionTmpDirs.keys()];
+    await Promise.allSettled(ids.map((id) => this.cleanupPlaySessionTmpDir(id)));
+    await Promise.allSettled([...this.playSessionTmpPendingCleanup]);
+  }
+
+  /**
+   * Interactive multi-turn Playwright playtest session action handler for deep gameplay QA.
+   * Builds candidate artifacts into an isolated temp directory on `open`, isolates sessions per turn,
+   * and cleans up all browser & temp resources on `close`, abort, or turn completion.
+   */
+  async handlePlaySessionAction(
+    params: StudioPlaySessionActionRequest,
+    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal },
+  ): Promise<StudioPlaySessionActionResult> {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    const signal = params.signal && turnContext?.signal
+      ? AbortSignal.any([params.signal, turnContext.signal])
+      : (params.signal ?? turnContext?.signal);
+    try {
+      signal?.throwIfAborted();
+      const manager = this.getOrCreatePlaySessionManager();
+
+      if (params.action === "open") {
+        const candidateWorkspaceDir = params.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir;
+        const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-host-playsess-"));
+        try {
+          const candidate = await this.buildCandidateInspection(ctx, candidateWorkspaceDir, tmpBase, signal);
+          if ("errors" in candidate) {
+            await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+            const errs = candidate.errors;
+            return {
+              ok: false,
+              action: "open",
+              errorMessage: `Candidate validation failed: ${errs.join("; ")}`,
+              summary: `Candidate validation failed: ${errs.join("; ")}`,
+            };
+          }
+          const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+          const usedSeed = params.seed ?? policy?.profile.defaultSeed;
+          const usedSceneId = params.sceneId ?? policy?.profile.defaultSceneId;
+          const opened = await manager.open({
+            artifact: candidate.artifact,
+            ...(params.viewport ? { viewport: params.viewport } : {}),
+            ...(usedSeed !== undefined ? { seed: usedSeed } : {}),
+            ...(usedSceneId ? { sceneId: usedSceneId } : {}),
+            ...(policy?.profile.requiresWebGL !== undefined ? { requiresWebGL: policy.profile.requiresWebGL } : {}),
+            ...(policy?.profile.waivedConsolePatterns ? { waivedConsolePatterns: policy.profile.waivedConsolePatterns } : {}),
+            ...(policy?.profile.sceneAuditPolicy ? { sceneAuditPolicy: policy.profile.sceneAuditPolicy } : {}),
+            ...(signal ? { signal } : {}),
+          });
+          if (signal?.aborted) {
+            await manager.close({ sessionId: opened.sessionId }).catch(() => {});
+            await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+            signal.throwIfAborted();
+          }
+          this.playSessionTmpDirs.set(opened.sessionId, tmpBase);
+          turnContext?.sessionIds?.add(opened.sessionId);
+          return {
+            ok: true,
+            action: "open",
+            sessionId: opened.sessionId,
+            viewport: opened.viewport,
+            url: opened.url,
+            snapshot: opened.snapshot as Record<string, unknown> | null,
+            interactiveElements: opened.interactiveElements,
+            consoleErrors: opened.consoleErrors,
+            pageErrors: opened.pageErrors,
+            summary: `Opened ${opened.viewport} play session ${opened.sessionId} (${opened.interactiveElements.length} interactive element(s))`,
+          };
+        } catch (err) {
+          await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+          throw err;
+        }
+      }
+
+      if (params.action === "close") {
+        const sid = params.sessionId?.trim();
+        if (sid) {
+          if (turnContext?.sessionIds && !turnContext.sessionIds.has(sid)) {
+            return {
+              ok: false,
+              action: "close",
+              sessionId: sid,
+              errorMessage: `Play session ${sid} does not belong to the active turn`,
+            };
+          }
+          const res = await manager.close({ sessionId: sid });
+          turnContext?.sessionIds?.delete(sid);
+          await this.cleanupPlaySessionTmpDir(sid);
+          return {
+            ok: true,
+            action: "close",
+            sessionId: res.sessionId,
+            closed: res.closed,
+            summary: res.closed ? `Closed play session ${res.sessionId}` : `Play session ${res.sessionId} was already closed`,
+          };
+        }
+        if (turnContext?.sessionIds) {
+          const ids = [...turnContext.sessionIds];
+          turnContext.sessionIds.clear();
+          await Promise.allSettled(ids.map((id) => manager.close({ sessionId: id })));
+          await Promise.allSettled(ids.map((id) => this.cleanupPlaySessionTmpDir(id)));
+          return {
+            ok: true,
+            action: "close",
+            closed: true,
+            summary: `Closed ${ids.length} turn play session(s)`,
+          };
+        }
+        await this.closeAllPlaySessions();
+        return {
+          ok: true,
+          action: "close",
+          closed: true,
+          summary: "Closed all active play sessions",
+        };
+      }
+
+      const sid = params.sessionId?.trim();
+      if (!sid) {
+        return {
+          ok: false,
+          action: params.action,
+          errorMessage: `sessionId is required for play session action "${params.action}"`,
+        };
+      }
+      if (turnContext?.sessionIds && !turnContext.sessionIds.has(sid)) {
+        return {
+          ok: false,
+          action: params.action,
+          sessionId: sid,
+          errorMessage: `Play session ${sid} does not belong to the active turn`,
+        };
+      }
+
+      if (params.action === "act") {
+        const res = await manager.act({
+          sessionId: sid,
+          actions: params.actions ?? [],
+          ...(signal ? { signal } : {}),
+        });
+        const failedSteps = res.actionResults.filter((r) => !r.ok).length;
+        return {
+          ok: true,
+          action: "act",
+          sessionId: res.sessionId,
+          viewport: res.viewport,
+          snapshot: res.snapshot as Record<string, unknown> | null,
+          interactiveElements: res.interactiveElements,
+          actionResults: res.actionResults,
+          ...(res.hostAudio ? { hostAudio: res.hostAudio as unknown as Record<string, unknown> } : {}),
+          consoleErrors: res.consoleErrors,
+          pageErrors: res.pageErrors,
+          summary: `Executed ${res.actionResults.length} action(s) (${failedSteps} failed) on ${res.sessionId}`,
+        };
+      }
+
+      if (params.action === "inspect") {
+        const res = await manager.inspect({
+          sessionId: sid,
+          ...(signal ? { signal } : {}),
+        });
+        return {
+          ok: true,
+          action: "inspect",
+          sessionId: res.sessionId,
+          viewport: res.viewport,
+          url: res.url,
+          snapshot: res.snapshot as Record<string, unknown> | null,
+          interactiveElements: res.interactiveElements,
+          ...(res.uiLayoutAudit ? { uiLayoutAudit: res.uiLayoutAudit as unknown as Record<string, unknown> } : {}),
+          ...(res.sceneAudit ? { sceneAudit: res.sceneAudit as unknown as Record<string, unknown> } : {}),
+          ...(res.hostAudio ? { hostAudio: res.hostAudio as unknown as Record<string, unknown> } : {}),
+          consoleErrors: res.consoleErrors,
+          pageErrors: res.pageErrors,
+          summary: `Inspected ${res.sessionId} (${res.viewport}): phase=${res.snapshot?.phase ?? "none"}, ${res.interactiveElements.length} interactive element(s)`,
+        };
+      }
+
+      const cap = await manager.capture({
+        sessionId: sid,
+        ...(params.burstCount !== undefined ? { burstCount: params.burstCount } : {}),
+        ...(params.intervalMs !== undefined ? { intervalMs: params.intervalMs } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      return {
+        ok: true,
+        action: "capture",
+        sessionId: cap.sessionId,
+        viewport: cap.viewport,
+        visualMetrics: cap.visualMetrics as unknown as Record<string, unknown>,
+        motionDeltas: cap.motionDeltas,
+        screenshotDataUrls: cap.frames.map((f) => f.dataUrl),
+        snapshot: cap.snapshot as Record<string, unknown> | null,
+        ...(cap.hostAudio ? { hostAudio: cap.hostAudio as unknown as Record<string, unknown> } : {}),
+        consoleErrors: cap.consoleErrors,
+        pageErrors: cap.pageErrors,
+        summary: `Captured ${cap.frames.length} frame(s) on ${cap.sessionId} (${cap.viewport})`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        action: params.action,
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+        errorMessage: msg,
+        summary: `Play session ${params.action} failed: ${msg}`,
+      };
+    }
+  }
+
   private assertPlanBaseline(
     ctx: OpenProjectSession,
     expectedRevision: number,
@@ -4222,6 +4527,27 @@ export class StudioHost {
       }
       let inTurnVerifiedPlaytest: CachedVerifiedCandidatePlaytest | null = null;
       let inTurnPlaytestCacheRoot: string | null = null;
+      const turnPlaySessionIds = new Set<string>();
+      let turnPlaySessionUsed = false;
+      let activePlaySessionCleanup: Promise<void> = Promise.resolve();
+      const cleanupTurnPlaySessions = () => {
+        activePlaySessionCleanup = activePlaySessionCleanup.then(async () => {
+          if (!turnPlaySessionUsed && turnPlaySessionIds.size === 0) return;
+          const ids = [...turnPlaySessionIds];
+          turnPlaySessionIds.clear();
+          if (this.playSessionManager) {
+            await Promise.allSettled(ids.map((id) => this.playSessionManager!.close({ sessionId: id })));
+            await this.playSessionManager.closeAll().catch(() => {});
+          }
+          await Promise.allSettled(ids.map((id) => this.cleanupPlaySessionTmpDir(id)));
+          await Promise.allSettled([...this.playSessionTmpPendingCleanup]);
+        });
+        return activePlaySessionCleanup;
+      };
+      const onAbortPlaySessions = () => {
+        void cleanupTurnPlaySessions();
+      };
+      abortController.signal.addEventListener("abort", onAbortPlaySessions, { once: true });
       try {
         const session = await this.codingSessionFactory!({
           project: ctx.project,
@@ -4272,6 +4598,21 @@ export class StudioHost {
                 }
               },
             }),
+          playSession: (args) => {
+            turnPlaySessionUsed = true;
+            return this.handlePlaySessionAction(
+              {
+                ...args,
+                ...(args.action === "open"
+                  ? { candidateWorkspaceDir: args.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir }
+                  : {}),
+              },
+              {
+                sessionIds: turnPlaySessionIds,
+                signal: abortController.signal,
+              },
+            );
+          },
         });
         if (initialApproved) {
           skills = await this.listSkillsForProject(ctx);
@@ -4396,6 +4737,8 @@ export class StudioHost {
         }
         return res;
       } finally {
+        abortController.signal.removeEventListener("abort", onAbortPlaySessions);
+        await cleanupTurnPlaySessions();
         if (inTurnPlaytestCacheRoot) {
           await rm(inTurnPlaytestCacheRoot, { recursive: true, force: true }).catch(() => {});
         }
