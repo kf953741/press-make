@@ -403,7 +403,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
       type: "function",
       name: "pressmake_playtest_candidate",
       description:
-        "Build and run Press Make's authoritative Playtest gate on the current candidate game, returning exact promotion gate reasons, page/console errors, assertion results, and compact rendered screenshots. Omit `seed` to use the project's canonical defaultSeed so in-turn checks match final commit evidence. Prefer calling 1-3 times at real milestones instead of polling in tight loops or launching separate Playwright browsers.",
+        "Build and run Press Make's authoritative Playtest gate on the current candidate game, returning exact promotion gate reasons, page/console errors, assertion results, and compact rendered screenshots. Omit `seed` to use the project's canonical defaultSeed so in-turn checks match final commit evidence. Set experienceProbe in design-constraints.json to check a specific interaction. Use the host playtest for browser validation and call it at real milestones.",
       inputSchema: {
         type: "object",
         properties: {

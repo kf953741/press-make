@@ -1161,6 +1161,7 @@ let lastSkillsList = null;
 let lastCandidate = null;
 let lastForkParams = null;
 let lastTurnPrompt = "";
+let lastDeveloperInstructions = "";
 let lastInputImages = 0;
 let lastToolNames = [];
 let lastThreadServiceTier = null;
@@ -1199,6 +1200,7 @@ const inspected = () => ({
   threadServiceTier: lastThreadServiceTier,
   turnServiceTier: lastTurnServiceTier,
   prompt: lastTurnPrompt,
+  developerInstructions: lastDeveloperInstructions,
   inputImages: lastInputImages,
   rejectedCalls: Array.from(rejectedCalls.entries()),
 });
@@ -1291,6 +1293,7 @@ rl.on("line", (line) => {
     lastConfig = msg.params?.config || {};
     lastPermissions = msg.params?.permissions;
     lastCandidate = msg.params?.cwd;
+    lastDeveloperInstructions = msg.params?.developerInstructions ?? "";
     if (msg.method === "thread/start") lastToolNames = (msg.params.dynamicTools || []).map((tool) => tool.name);
     lastThreadId = "thr_" + process.pid + "_" + (++threadSeq);
     const profile = lastConfig.permissions?.[lastPermissions];
@@ -1549,6 +1552,11 @@ rl.on("line", (line) => {
       const meta = (res: CodingRunResult) => JSON.parse(res.finalText.slice(res.finalText.indexOf(":") + 1));
       const m1 = meta(r1);
       expect(m1.method).toBe("thread/start");
+      const shellLaunchRule = "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot";
+      expect(m1.developerInstructions.includes(shellLaunchRule)).toBe(process.platform === "darwin");
+      if (process.platform === "darwin") {
+        expect(m1.developerInstructions).toContain("Run browser validation through pressmake_playtest_candidate.");
+      }
       expect(m1.memoryIsolation).toEqual({
         featuresMemories: false,
         useMemories: false,
@@ -1602,6 +1610,7 @@ rl.on("line", (line) => {
       expect(r2.settled, r2.errorMessage).toBe(true);
       const m2 = meta(r2);
       expect(m2.pid).toBe(m1.pid);
+      expect(m2.developerInstructions.includes(shellLaunchRule)).toBe(process.platform === "darwin");
       expect(m2.extraRoots).toEqual([]);
       expect(m2.stagedSkillFiles).toEqual([]);
       expect(m2.cwd).toBe(m1.cwd);
@@ -1678,6 +1687,7 @@ rl.on("line", (line) => {
       expect(Object.values(planned.filesystem)).not.toContain("write");
       expect(planned.filesystem[path.join(projectDir, ".pressmake")]).toBe("none");
       expect(planned.toolNames).not.toContain("pressmake_playtest_candidate");
+      expect(planned.developerInstructions).not.toContain(shellLaunchRule);
 
       const rP = await makeSession(r2.snapshot).run({
         ...planRequest,
