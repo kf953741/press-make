@@ -2751,12 +2751,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           "no-drawable-geometry": "无可渲染几何",
           "triangle-budget": "超过实时面数预算",
           "byte-budget": "超过实时体积预算",
+          "texture-dimension-budget": "超过实时贴图尺寸预算",
           "missing-humanoid-rig": "未检测到可用人体骨骼",
           "missing-independent-wheels": "没有四个独立车轮",
+          "unverified-compressed-geometry": "包含未解码的压缩几何（如 Draco/Meshopt），需先规范化为通用运行资产",
         };
         const stats = `${r.actual.triangles.toLocaleString("zh-CN")} 三角面 · ${formatBytes(r.actual.bytes)}`;
         dom.ai3dStatusHint.textContent = r.status === "source-only"
-          ? `已生成 · 仅作源模型（${r.issues.map(issue => reasons[issue]).join("、")}） · ${stats}`
+          ? `已生成 · 仅作源模型（${r.issues.map(issue => reasons[issue] ?? issue).join("、")}） · ${stats}`
           : `已生成 · 通过导入检查，仍需在游戏里验收 · ${stats}`;
       } else {
         dom.ai3dStatusHint.textContent = `3D 模型已生成（${meta}）${res.readinessUnavailable ? " · 无法确认导入条件" : ""}`;

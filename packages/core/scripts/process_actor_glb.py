@@ -4,13 +4,17 @@ Usage (invoked by packages/core/src/actor-pipeline.ts):
   blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
     --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset> \
     [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N] [--max-texture-dimension N] \
+    [--texture-encoding webp|preserve] [--texture-only]
     [--rigid-attachments|--no-rigid-attachments] [--smooth-weights|--no-smooth-weights]
 """
 
+import base64
+from contextlib import contextmanager
 import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -20,6 +24,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 VALID_STYLE_MODES = ("stylized-cel", "unbound-neon", "pbr")
+VALID_TEXTURE_ENCODINGS = ("webp", "preserve")
 
 
 def parse_args():
@@ -40,6 +45,8 @@ def parse_args():
     sidecar_out = None
     max_triangles = None
     max_texture_dimension = None
+    texture_encoding = "preserve"
+    texture_only = False
     rigid_attachments = None
     smooth_weights = None
     i = 6
@@ -86,6 +93,25 @@ def parse_args():
             if not 256 <= max_texture_dimension <= 4096:
                 raise RuntimeError("--max-texture-dimension must be between 256 and 4096")
             i += 2
+        elif flag == "--texture-encoding":
+            if i + 1 >= len(args):
+                raise RuntimeError("Missing value for --texture-encoding")
+            texture_encoding = args[i + 1]
+            if texture_encoding not in VALID_TEXTURE_ENCODINGS:
+                raise RuntimeError(
+                    f"Unsupported --texture-encoding '{texture_encoding}' (expected {', '.join(VALID_TEXTURE_ENCODINGS)})"
+                )
+            i += 2
+        elif flag.startswith("--texture-encoding="):
+            texture_encoding = flag.split("=", 1)[1]
+            if texture_encoding not in VALID_TEXTURE_ENCODINGS:
+                raise RuntimeError(
+                    f"Unsupported --texture-encoding '{texture_encoding}' (expected {', '.join(VALID_TEXTURE_ENCODINGS)})"
+                )
+            i += 1
+        elif flag == "--texture-only":
+            texture_only = True
+            i += 1
         elif flag == "--sidecar-out":
             if i + 1 >= len(args):
                 raise RuntimeError("Missing value for --sidecar-out")
@@ -119,6 +145,8 @@ def parse_args():
         sidecar_out,
         max_triangles,
         max_texture_dimension,
+        texture_encoding,
+        texture_only,
         rigid_attachments,
         smooth_weights,
     )
@@ -912,8 +940,18 @@ def assert_embedded(path):
             raise ValueError("GLB JSON chunk is too large")
         doc = json.loads(stream.read(size))
     for resource in doc.get("buffers", []) + doc.get("images", []):
-        if "uri" in resource and not resource["uri"].startswith("data:"):
+        if "uri" in resource and not resource["uri"].lower().startswith("data:"):
             raise ValueError("Actor resources must be embedded")
+    return doc
+
+
+def import_blender_gltf(path):
+    importer = bpy.ops.import_scene.gltf
+    options = {}
+    if "disable_bone_shape" in importer.get_rna_type().properties:
+        options["disable_bone_shape"] = True
+    if "FINISHED" not in importer(filepath=path, **options):
+        raise RuntimeError("Blender glTF import did not finish")
 
 
 def import_actor_scene(path):
@@ -931,7 +969,7 @@ def import_actor_scene(path):
                 reachable.add(idx)
                 pending.extend(nodes[idx].get("children", []))
         if len(reachable) == len(nodes) and len(doc["scenes"]) == 1:
-            bpy.ops.import_scene.gltf(filepath=path, disable_bone_shape=True)
+            import_blender_gltf(path)
             return
         doc["scenes"], doc["scene"] = [scene], 0
         doc["nodes"] = [node if i in reachable else {} for i, node in enumerate(nodes)]
@@ -946,7 +984,7 @@ def import_actor_scene(path):
             out.write(struct.pack("<4sIIII", b"glTF", 2, 20 + len(payload) + len(chunks), len(payload), 0x4E4F534A))
             out.write(payload)
             out.write(chunks)
-        bpy.ops.import_scene.gltf(filepath=str(isolated), disable_bone_shape=True)
+        import_blender_gltf(str(isolated))
 
 
 def embed_actor_rig_extras(glb_path: str, rig_meta: dict) -> None:
@@ -1028,13 +1066,16 @@ def simplify_static_meshes(meshes, max_triangles):
     # is impossible to satisfy the budget without erasing an independently authored part.
     floors = [min(n, 24) for n in counts]
     reserved = sum(floors)
-    if reserved >= max_triangles:
+    if reserved > max_triangles:
         raise RuntimeError("Triangle budget is too low to preserve the separate parts")
     scale = (max_triangles - reserved) / (total - reserved)
     for mesh, original, floor in zip(meshes, counts, floors):
         target = floor + math.floor((original - floor) * scale)
         if original <= target:
             continue
+        original_materials = {face.material_index for face in mesh.data.polygons}
+        if mesh.data.users > 1:
+            mesh.data = mesh.data.copy()
         bpy.ops.object.select_all(action="DESELECT")
         bpy.context.view_layer.objects.active = mesh
         mesh.select_set(True)
@@ -1043,8 +1084,376 @@ def simplify_static_meshes(meshes, max_triangles):
         mod.use_collapse_triangulate = True
         mod.ratio = target / original
         bpy.ops.object.modifier_apply(modifier=mod.name)
-        if triangles(mesh) < 1:
-            raise RuntimeError("Triangle reduction erased a separate mesh part")
+        if triangles(mesh) < 1 or {face.material_index for face in mesh.data.polygons} != original_materials:
+            raise RuntimeError(f"Triangle budget would erase a mesh part or material assignment on {mesh.name}")
+
+
+COLOR_TEXTURE_SLOTS = {
+    "baseColorTexture", "emissiveTexture", "diffuseTexture", "sheenColorTexture", "specularColorTexture",
+    "diffuseTransmissionColorTexture",
+}
+NORMAL_TEXTURE_SLOTS = {"normalTexture", "clearcoatNormalTexture"}
+IMAGE_FORMATS = {
+    "image/png": ("PNG", ".png"),
+    "image/jpeg": ("JPEG", ".jpg"),
+    "image/webp": ("WEBP", ".webp"),
+}
+
+
+def material_texture_slots(doc):
+    pending = list(doc.get("materials", []))
+    while pending:
+        for slot, value in pending.pop().items():
+            if slot == "extras" or not isinstance(value, dict):
+                continue
+            if slot.endswith("Texture") and "index" in value:
+                yield slot, value["index"]
+            else:
+                pending.append(value)
+
+
+def texture_image_refs(texture):
+    if "source" in texture:
+        yield texture, "source"
+    for extension in texture.get("extensions", {}).values():
+        if isinstance(extension, dict) and "source" in extension:
+            yield extension, "source"
+
+
+def read_texture_glb(path):
+    with open(path, "rb") as stream:
+        header = stream.read(20)
+        magic, version, size, json_len, json_type = struct.unpack("<4sIIII", header)
+        if magic != b"glTF" or version != 2 or json_type != 0x4E4F534A:
+            raise ValueError("Invalid GLB JSON header")
+        doc = json.loads(stream.read(json_len))
+        chunk = stream.read(8)
+        binary = b""
+        if len(chunk) == 8:
+            bin_len, bin_type = struct.unpack("<II", chunk)
+            if bin_type == 0x004E4942:
+                binary = stream.read(bin_len)
+                if len(binary) != bin_len:
+                    raise ValueError("Truncated GLB BIN chunk")
+                binary = binary[:doc["buffers"][0]["byteLength"]]
+                chunk = b""
+        tail = chunk + stream.read()
+        if stream.tell() != size:
+            raise ValueError("Invalid GLB file length")
+    return doc, binary, tail
+
+
+def write_texture_glb(path, doc, binary, tail):
+    if binary:
+        doc["buffers"][0]["byteLength"] = len(binary)
+    payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    payload += b" " * (-len(payload) % 4)
+    padding = b"\x00" * (-len(binary) % 4)
+    bin_length = len(binary) + len(padding)
+    total_bytes = 20 + len(payload) + (8 + bin_length if bin_length else 0) + len(tail)
+    with open(path, "wb") as stream:
+        stream.write(struct.pack("<4sIIII", b"glTF", 2, total_bytes, len(payload), 0x4E4F534A))
+        stream.write(payload)
+        if bin_length:
+            stream.write(struct.pack("<II", bin_length, 0x004E4942))
+            stream.write(binary)
+            stream.write(padding)
+        stream.write(tail)
+
+
+def data_uri_bytes(uri):
+    prefix, data = uri.split(",", 1)
+    if not prefix.lower().endswith(";base64"):
+        raise ValueError("Expected a base64 GLB data URI")
+    return prefix[5:-7].lower(), base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
+
+
+def embedded_image_reader(doc, binary):
+    embedded_buffers = {}
+
+    def read(image):
+        if "uri" in image:
+            mime, payload = data_uri_bytes(image["uri"])
+            return image.get("mimeType", mime).lower(), payload
+        view = doc["bufferViews"][image["bufferView"]]
+        index = view["buffer"]
+        buffer = doc["buffers"][index]
+        if "uri" in buffer and index not in embedded_buffers:
+            embedded_buffers[index] = data_uri_bytes(buffer["uri"])[1]
+        data = embedded_buffers.get(index, binary if index == 0 else b"")
+        offset, length = view.get("byteOffset", 0), view["byteLength"]
+        if offset < 0 or length <= 0 or offset + length > min(len(data), buffer["byteLength"]):
+            raise ValueError("Embedded image bufferView exceeds the referenced buffer")
+        return image["mimeType"].lower(), data[offset:offset + length]
+
+    return read
+
+
+def append_buffer_view(doc, binary, payload):
+    binary.extend(b"\x00" * (-len(binary) % 4))
+    views = doc.setdefault("bufferViews", [])
+    index = len(views)
+    views.append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(payload)})
+    binary.extend(payload)
+    return index
+
+
+def restore_unbound_textures(input_path, doc, binary):
+    """Keep unassigned textures and images that Blender's material exporter omits."""
+    source, source_bin, _ = read_texture_glb(input_path)
+    if not source.get("images"):
+        return
+    read_image = embedded_image_reader(source, source_bin)
+    textures = source.get("textures", [])
+    assigned = {index for _, index in material_texture_slots(source)}
+    referenced_images = set()
+    image_map = {}
+    sampler_map = {}
+
+    def copy_image(index):
+        if index not in image_map:
+            image = source["images"][index]
+            mime, payload = read_image(image)
+            record = {key: value for key, value in image.items() if key not in {"uri", "bufferView", "mimeType"}}
+            record.update(mimeType=mime, bufferView=append_buffer_view(doc, binary, payload))
+            output_images = doc.setdefault("images", [])
+            image_map[index] = len(output_images)
+            output_images.append(record)
+        return image_map[index]
+
+    for index, texture in enumerate(textures):
+        for ref, key in texture_image_refs(texture):
+            referenced_images.add(ref[key])
+        if index in assigned:
+            continue
+        # These entries are owned by the freshly parsed source document.
+        for ref, key in texture_image_refs(texture):
+            ref[key] = copy_image(ref[key])
+        if "sampler" in texture:
+            sampler = texture["sampler"]
+            if sampler not in sampler_map:
+                output_samplers = doc.setdefault("samplers", [])
+                sampler_map[sampler] = len(output_samplers)
+                output_samplers.append(source["samplers"][sampler])
+            texture["sampler"] = sampler_map[sampler]
+        doc.setdefault("textures", []).append(texture)
+    for index in range(len(source["images"])):
+        if index not in referenced_images:
+            copy_image(index)
+
+    if image_map:
+        doc.setdefault("buffers", [{"byteLength": len(binary)}])[0]["byteLength"] = len(binary)
+
+
+@contextmanager
+def load_texture_image(path, data_channels):
+    image = bpy.data.images.load(path, check_existing=False)
+    try:
+        image.colorspace_settings.name = "Non-Color" if data_channels else "sRGB"
+        if data_channels:
+            image.alpha_mode = "CHANNEL_PACKED"
+        yield image
+    finally:
+        bpy.data.images.remove(image)
+
+
+def image_pixels(image):
+    rgba = np.empty(len(image.pixels), dtype=np.float32)
+    image.pixels.foreach_get(rgba)
+    return rgba.reshape(-1, 4)
+
+
+def resize_texture_image(image, max_dimension, normal_only):
+    width, height = image.size
+    ratio = max_dimension / max(width, height)
+    image.scale(max(1, round(width * ratio)), max(1, round(height * ratio)))
+    if normal_only:
+        pixels = image_pixels(image)
+        normals = pixels[:, :3] * 2.0 - 1.0
+        lengths = np.linalg.norm(normals, axis=1)
+        valid = lengths > 1e-6
+        normals[valid] /= lengths[valid, None]
+        normals[~valid] = [0.0, 0.0, 1.0]
+        pixels[:, :3] = np.clip(normals * 0.5 + 0.5, 0.0, 1.0)
+        image.pixels.foreach_set(pixels.ravel())
+
+
+def render_texture(image, scene, path, mime, quality=100):
+    settings = scene.render.image_settings
+    settings.file_format = IMAGE_FORMATS[mime][0]
+    settings.color_mode = "RGB" if mime == "image/jpeg" else "RGBA"
+    if mime == "image/png":
+        settings.color_depth = "16" if image.is_float else "8"
+    settings.quality = quality
+    image.save_render(path, scene=scene)
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def webp_stream_codec(data):
+    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    offset = 12
+    while offset + 8 <= len(data):
+        kind, size = struct.unpack_from("<4sI", data, offset)
+        end = offset + 8 + size
+        if end > len(data):
+            return None
+        if kind in (b"VP8 ", b"VP8L"):
+            return kind
+        offset = end + (size % 2)
+    return None
+
+
+def preserves_webp_channels(original, saved_path, data_channels):
+    with load_texture_image(saved_path, data_channels) as decoded:
+        if tuple(decoded.size) != tuple(original.size):
+            return False
+        expected, actual = image_pixels(original), image_pixels(decoded)
+        if not data_channels:
+            expected, actual = expected[:, 3], actual[:, 3]
+        # WebP stores 8-bit samples. Transparent pixels in packed data still carry RGB.
+        return np.max(np.abs(expected - actual), initial=0.0) <= 0.5 / 255
+
+
+def compact_texture_views(doc, binary, replacements):
+    # Retain indices for every geometry, skin, sparse accessor and extension bufferView.
+    protected = set()
+    pending = [value for key, value in doc.items() if key != "images"]
+    pending.extend(value for image in doc["images"] for key, value in image.items() if key != "bufferView")
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if isinstance(value.get("bufferView"), int):
+                protected.add(value["bufferView"])
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+
+    images_by_view = {}
+    for index, image in enumerate(doc["images"]):
+        if "bufferView" in image:
+            images_by_view.setdefault(image["bufferView"], []).append(index)
+    views = doc.get("bufferViews", [])
+    compacted = bytearray()
+    moved = {}
+    for index, view in enumerate(views):
+        if view["buffer"] != 0 or doc["buffers"][0].get("uri") is not None:
+            continue
+        users = images_by_view.get(index, [])
+        replacement = replacements.get(users[0]) if users and index not in protected else None
+        if replacement and all(replacements.get(img) == replacement for img in users):
+            payload = replacement[1]
+            moved.update((img, index) for img in users)
+        else:
+            start = view.get("byteOffset", 0)
+            payload = binary[start:start + view["byteLength"]]
+            if len(payload) != view["byteLength"]:
+                raise ValueError("Cannot compact an out-of-range GLB bufferView")
+        compacted.extend(b"\x00" * (-len(compacted) % 4))
+        view.update(byteOffset=len(compacted), byteLength=len(payload))
+        compacted.extend(payload)
+
+    for index, (mime, data) in replacements.items():
+        image = doc["images"][index]
+        if index in moved:
+            image["bufferView"] = moved[index]
+        elif "bufferView" in image and binary:
+            image["bufferView"] = append_buffer_view(doc, compacted, data)
+        else:
+            image.pop("bufferView", None)
+            image["uri"] = f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+        image["mimeType"] = mime
+    return compacted if compacted else binary
+
+
+def repack_glb_textures_webp(glb_path, max_dimension=None, encoding="webp", source_path=None):
+    """Resize and encode texture images from their glTF slot usage, leaving BIN geometry intact."""
+    doc, original_bin, tail = read_texture_glb(glb_path)
+    binary = bytearray(original_bin)
+    if source_path is not None:
+        restore_unbound_textures(source_path, doc, binary)
+    images = doc.get("images", [])
+    if not images:
+        return
+    if any(name in view.get("extensions", {})
+           for view in doc.get("bufferViews", [])
+           for name in ("EXT_meshopt_compression", "KHR_meshopt_compression")):
+        raise ValueError("Decode Meshopt geometry before rewriting its GLB texture buffers")
+
+    textures = doc.get("textures", [])
+    usages = {}
+    for slot, index in material_texture_slots(doc):
+        usage = "normal" if slot in NORMAL_TEXTURE_SLOTS else "color" if slot in COLOR_TEXTURE_SLOTS else "data"
+        for ref, key in texture_image_refs(textures[index]):
+            usages.setdefault(ref[key], set()).add(usage)
+    fallbacks = {texture["source"] for texture in textures if "source" in texture and
+                 any(ref is not texture for ref, _ in texture_image_refs(texture))}
+    read_image = embedded_image_reader(doc, binary)
+
+    replacements = {}
+    scene = bpy.data.scenes.new("PressMake Texture Encoding")
+    try:
+        scene.view_settings.view_transform = "Standard"
+        scene.view_settings.look = "None"
+        scene.render.dither_intensity = 0.0
+        with tempfile.TemporaryDirectory(prefix="pm-glb-textures-") as tmp_dir:
+            for index, entry in enumerate(images):
+                mime, original = read_image(entry)
+                convert = encoding == "webp" and mime != "image/webp" and index not in fallbacks
+                if max_dimension is None and not convert:
+                    continue
+                src = os.path.join(tmp_dir, f"source{IMAGE_FORMATS[mime][1]}")
+                with open(src, "wb") as stream:
+                    stream.write(original)
+                usage = usages.get(index, {"data"})
+                data_channels = usage != {"color"}
+                with load_texture_image(src, data_channels) as image:
+                    longest = max(image.size)
+                    if longest < 1:
+                        raise ValueError(f"Could not decode GLB texture image {index}")
+                    resized = max_dimension is not None and longest > max_dimension
+                    if resized:
+                        resize_texture_image(image, max_dimension, usage == {"normal"})
+                    # WebP is 8-bit. Preserve the source precision of floating-point PNG data.
+                    if convert and not image.is_float and max(image.size) <= 16383:
+                        target = os.path.join(tmp_dir, "texture.webp")
+                        quality = 100 if data_channels else 85
+                        encoded = render_texture(image, scene, target, "image/webp", quality)
+                        codec = b"VP8L" if data_channels else b"VP8 "
+                        if (len(encoded) < len(original) and webp_stream_codec(encoded) == codec and
+                                preserves_webp_channels(image, target, data_channels)):
+                            replacements[index] = ("image/webp", encoded)
+                            continue
+                    if resized:
+                        target = os.path.join(tmp_dir, f"resized{IMAGE_FORMATS[mime][1]}")
+                        encoded = render_texture(image, scene, target, mime)
+                        if mime == "image/webp" and data_channels and not preserves_webp_channels(image, target, True):
+                            raise ValueError(f"Resizing WebP texture {index} would change packed data channels")
+                        replacements[index] = (mime, encoded)
+    finally:
+        bpy.data.scenes.remove(scene)
+
+    if not replacements and len(binary) == len(original_bin):
+        return
+    if replacements:
+        binary = compact_texture_views(doc, binary, replacements)
+    for texture in textures:
+        original_source = texture.get("source")
+        if replacements.get(original_source, (None,))[0] == "image/webp" and original_source not in fallbacks:
+            texture.setdefault("extensions", {})["EXT_texture_webp"] = {"source": original_source}
+            texture.pop("source")
+
+    webp_textures = [texture for texture in textures if "EXT_texture_webp" in texture.get("extensions", {})]
+    if webp_textures or any(image.get("mimeType") == "image/webp" for image in images):
+        used = doc.setdefault("extensionsUsed", [])
+        if "EXT_texture_webp" not in used:
+            used.append("EXT_texture_webp")
+        if any("source" not in texture for texture in webp_textures):
+            required = doc.setdefault("extensionsRequired", [])
+            if "EXT_texture_webp" not in required:
+                required.append("EXT_texture_webp")
+    write_texture_glb(glb_path, doc, binary, tail)
 
 
 def main():
@@ -1060,10 +1469,18 @@ def main():
         sidecar_out,
         max_triangles,
         max_texture_dimension,
+        texture_encoding,
+        texture_only,
         rigid_attachments,
         smooth_weights,
     ) = parse_args()
-    assert_embedded(input_path)
+    source_doc = assert_embedded(input_path)
+    if texture_only:
+        shutil.copyfile(input_path, output_path)
+        repack_glb_textures_webp(output_path, max_texture_dimension, texture_encoding)
+        return
+    if bpy.app.version < (4, 1, 0) and "KHR_materials_pbrSpecularGlossiness" in source_doc.get("extensionsUsed", []):
+        raise RuntimeError("Blender 4.1+ is required to convert legacy KHR_materials_pbrSpecularGlossiness materials")
     clear_scene()
     import_actor_scene(input_path)
 
@@ -1074,16 +1491,6 @@ def main():
 
     if max_triangles is not None:
         simplify_static_meshes(meshes, max_triangles)
-    if max_texture_dimension is not None:
-        for img in bpy.data.images:
-            w, h = img.size
-            if not img.users or max(w, h) <= max_texture_dimension:
-                continue
-            if img.source != "FILE":
-                raise RuntimeError("Texture resize is limited to imported file images")
-            ratio = max_texture_dimension / max(w, h)
-            img.scale(max(1, round(w * ratio)), max(1, round(h * ratio)))
-            img.pack()
     normalize_meshes(meshes, target_height)
     rigid_attachment_records = []
     if not armatures and role == "humanoid_actor" and auto_rig:
@@ -1123,14 +1530,21 @@ def main():
     rig_meta = analyze_actor_rig(meshes, armatures, role, rigid_attachments=rigid_attachment_records)
     apply_material_styling(role, style_preset, style_mode)
 
+    export_options = {"export_draco_mesh_compression_enable": False}
+    if "export_meshopt_compression_enable" in bpy.ops.export_scene.gltf.get_rna_type().properties:
+        export_options["export_meshopt_compression_enable"] = False
     bpy.ops.export_scene.gltf(
         filepath=output_path,
         export_format="GLB",
         export_yup=True,
         export_skins=True,
         export_apply=False,
+        **export_options,
     )
 
+    if texture_encoding == "webp" or max_texture_dimension is not None:
+        source_images = input_path if source_doc.get("images") else None
+        repack_glb_textures_webp(output_path, max_texture_dimension, texture_encoding, source_path=source_images)
     if bake_smooth_normals:
         bake_gltf_smooth_normals(output_path)
     embed_actor_rig_extras(output_path, rig_meta)
@@ -1139,7 +1553,7 @@ def main():
 
     assert_embedded(output_path)
     clear_scene()
-    bpy.ops.import_scene.gltf(filepath=output_path, disable_bone_shape=True)
+    import_blender_gltf(output_path)
     lo, hi = mesh_bounds_world([obj for obj in bpy.context.scene.objects if obj.type == "MESH"])
     tolerance = max(0.002, target_height * 0.005)
     if abs(lo.z) > tolerance or abs(hi.z - target_height) > tolerance:

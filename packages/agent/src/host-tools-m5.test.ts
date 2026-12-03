@@ -79,6 +79,16 @@ describe("M5 unified media host tools, userAttachments forwarding & enriched tim
     await rm(tempRoot, { recursive: true, force: true });
   });
 
+  it("rejects malformed actor optimization options before attempting to read or modify the asset", async () => {
+    const ctx = { workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute" as const };
+    for (const [parameter, value] of [
+      ["budgetTier", "boss"], ["budgetTier", ""], ["textureEncoding", "avif"], ["preserveOriginalGeometry", "false"],
+    ] as const) {
+      await expect(executeUnifiedHostTool(ctx, "pressmake_process_3d_actor", { inputPath: "absent.glb", [parameter]: value }))
+        .resolves.toMatchObject({ ok: false, text: expect.stringContaining(parameter) });
+    }
+  });
+
   it("exposes simulation only with an execute-mode executor and binds it to the candidate workspace", async () => {
     const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pm-sim-tools-"));
     try {

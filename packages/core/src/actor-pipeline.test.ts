@@ -221,10 +221,13 @@ it("requires a separate output before reducing an oversized source or touching a
     .rejects.toThrow(/skinned actor/);
 });
 
-it("locally optimizes an oversized static kart under the explicit cap while preserving its four wheel identities", async ({ skip }) => {
+it("reduces shared static mesh instances under the explicit cap and preserves independent wheels", async ({ skip }) => {
   const blender = await discoverBlenderCli();
   if (!blender.compatible || !blender.binaryPath) { skip(); return; }
-  const car = buildFourWheelGlb(84);
+  const car = withDocument(buildFourWheelGlb(84), doc => {
+    doc.scenes[0].nodes.push(doc.nodes.length);
+    doc.nodes.push({ name: "SecondDeck", mesh: 0, translation: [0, -0.02, 0] });
+  });
   const f = await fixture(car);
   const result = await processActorGlbInWorkspace({ ...f, role:"vehicle_prop",
     outputRelPath:"assets/reduced.glb", targetHeightMeters:1.25, maxTriangles:12000,
@@ -234,6 +237,12 @@ it("locally optimizes an oversized static kart under the explicit cap while pres
   expect(result.inspection.triangleCount).toBeGreaterThan(0);
   expect((result.contract.wheelNodes ?? []).map(s=>s.toLowerCase()).sort()).toEqual(["wheel_fl","wheel_fr","wheel_rl","wheel_rr"]);
   expect(result.contract.rigStatus).toBe("articulated-wheels");
+  const optimized = await readFile(path.join(f.workspaceDir, result.outputPath));
+  const json = JSON.parse(optimized.toString("utf8", 20, 20 + optimized.readUInt32LE(12)));
+  expect(json.nodes).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: "Platform", mesh: expect.any(Number) }),
+    expect.objectContaining({ name: "SecondDeck", mesh: expect.any(Number) }),
+  ]));
   expect(sha256Hex(await readFile(path.join(f.workspaceDir,"actor.glb")))).toBe(sha256Hex(car));
 }, 45_000);
 

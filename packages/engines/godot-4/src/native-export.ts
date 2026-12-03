@@ -12,6 +12,8 @@ import {
 } from "./discovery.js";
 import {
   copyWorkspaceNoSymlinks,
+  OFFLINE_ART_EXPORT_FILTER,
+  stripOfflineArtSourceDir,
   extractGodotErrors,
   pinGodotExecutable,
   type GodotExecutablePin,
@@ -170,7 +172,7 @@ export interface AtomicSwapDirectoryOptions {
 
 const GODOT_DOWNLOAD_PAGE_URL = "https://godotengine.org/download/";
 const DESKTOP_INCLUDE_FILTER = "*.json, *.png, *.svg, *.webp, *.ogg, *.wav";
-const DESKTOP_EXCLUDE_FILTER = ".pressmake/*, .godot/*";
+const DESKTOP_EXCLUDE_FILTER = `.pressmake/*, .godot/*, ${OFFLINE_ART_EXPORT_FILTER}`;
 const DARWIN_SYSTEM_ROOT_LINKS = new Set(["/var", "/tmp", "/etc"]);
 
 const desktopExportQueues = new Map<string, Promise<unknown>>();
@@ -351,7 +353,10 @@ export function generateGodotDesktopPresetCfg(
   const safeExportPath = sanitizeGodotIniValue(cleanedExportPath);
   const safeAppName = sanitizeGodotIniValue(cleanedAppName);
   const safeIncludeFilter = sanitizeGodotIniValue(opts.includeFilter ?? DESKTOP_INCLUDE_FILTER);
-  const safeExcludeFilter = sanitizeGodotIniValue(opts.excludeFilter ?? DESKTOP_EXCLUDE_FILTER);
+  const excludePatterns = new Set(
+    [opts.excludeFilter, DESKTOP_EXCLUDE_FILTER].flatMap(value => (value ?? "").split(",").map(part => part.trim()).filter(Boolean)),
+  );
+  const safeExcludeFilter = sanitizeGodotIniValue([...excludePatterns].join(", "));
 
   const optionLines: string[] = [
     `binary_format/architecture="${sanitizeGodotIniValue(resolvedArch)}"`,
@@ -826,6 +831,7 @@ export async function exportGodotDesktop(
             `Godot desktop export sourceRev mismatch: expected ${opts.expectedSourceRev}, got ${builtFromSourceRev}`,
           );
         }
+        await stripOfflineArtSourceDir(buildWorkDir, opts.signal);
 
         const unsafe = await scanGodotScriptsForUnsafeApis(buildWorkDir);
         if (unsafe.length > 0) {

@@ -3,7 +3,10 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertSafeRelativePosixPath, assertTrackedSourcePath, AssetsManifestSchema } from "@pressmake/protocol";
+import {
+  ACTOR_BUDGET_TIERS, assertSafeRelativePosixPath, assertTrackedSourcePath, AssetsManifestSchema,
+  isOfflineArtSourcePath, type ActorBudgetTier,
+} from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   buildBlenderChildEnv,
@@ -13,9 +16,10 @@ import {
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
 import {
-  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, inspectEmbeddedGlbTextures, transformGltfCoordinate,
-  type GlbInspectionReport,
+  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, inspectGlbTextures,
+  readGlbDocument, visitGltfPositionBounds, type GlbInspectionReport,
 } from "./glb.js";
+import { createAccessorReader } from "./gltf-accessors.js";
 import { inspectGlbSmoothNormals } from "./kitbash-pipeline.js";
 import {
   ensureParentDirsNoSymlink,
@@ -231,12 +235,14 @@ function deriveRigStatus(params: {
 
 type WheelBounds = { min: [number, number, number]; max: [number, number, number] };
 
-function findGlbWheelNodes(doc: Record<string, unknown>, inspection: GlbInspectionReport, role: ActorRole) {
-  if (!inspection.bounds) return [];
+function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer | undefined, inspection: GlbInspectionReport, role: ActorRole) {
+  if (!inspection.bounds || inspection.geometryVerified === false) return [];
   const meshBounds = new Map<number, WheelBounds>();
   const nodes = collectGltfSceneNodes(doc);
   const meshes = Array.isArray(doc.meshes) ? doc.meshes : [];
   const accessors = Array.isArray(doc.accessors) ? doc.accessors : [];
+  const readAccessor = createAccessorReader(accessors,
+    Array.isArray(doc.bufferViews) ? doc.bufferViews : [], Array.isArray(doc.buffers) ? doc.buffers : [], binary);
   const asset = doc.asset as { extras?: { pressmake?: { wheelNodes?: unknown; wheelNodeIndices?: unknown } } } | undefined;
   const hints = asset?.extras?.pressmake;
   const names = new Set(Array.isArray(hints?.wheelNodes) ? hints.wheelNodes : []);
@@ -248,17 +254,15 @@ function findGlbWheelNodes(doc: Record<string, unknown>, inspection: GlbInspecti
     const box = meshBounds.get(index) ?? emptyBox();
     const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
     for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
-      const acc = accessors[prim?.attributes?.POSITION];
-      if (![acc?.min, acc?.max].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite))) continue;
-      for (const x of [acc.min[0], acc.max[0]]) for (const y of [acc.min[1], acc.max[1]]) {
-        for (const z of [acc.min[2], acc.max[2]]) {
-          for (const axis of [0, 1, 2] as const) {
-            const value = transformGltfCoordinate(matrix, x, y, z, axis);
-            box.min[axis] = Math.min(box.min[axis], value);
-            box.max[axis] = Math.max(box.max[axis], value);
-          }
+      const position = prim?.attributes?.POSITION;
+      if (typeof position !== "number") continue;
+      visitGltfPositionBounds(accessors[position], matrix, () => readAccessor(position, "VEC3"), (x, y, z) => {
+        const point = [x, y, z];
+        for (const axis of [0, 1, 2] as const) {
+          box.min[axis] = Math.min(box.min[axis], point[axis]!);
+          box.max[axis] = Math.max(box.max[axis], point[axis]!);
         }
-      }
+      });
     }
     if (!Number.isFinite(box.min[0])) continue;
     meshBounds.set(index, box);
@@ -344,17 +348,12 @@ export function inspectGlbRigMetadata(
 ): GlbRigMetadata {
   let wheels: ReturnType<typeof findGlbWheelNodes> = [];
   let rigidAttachments: RigidAttachmentBinding[] = [];
-  if (bytes.length >= 20 && bytes.subarray(0, 4).toString("ascii") === "glTF") {
-    const jsonLen = bytes.readUInt32LE(12);
-    if (20 + jsonLen <= bytes.length) {
-      try {
-        const doc = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString("utf8")) as Record<string, unknown>;
-        wheels = findGlbWheelNodes(doc, inspection, role);
-        rigidAttachments = extractRigidAttachmentsFromGlb(doc);
-      } catch {
-        // Derive static or skinned status from the validated GLB inspection.
-      }
-    }
+  try {
+    const { doc, binary } = readGlbDocument(bytes);
+    wheels = findGlbWheelNodes(doc, binary, inspection, role);
+    rigidAttachments = extractRigidAttachmentsFromGlb(doc);
+  } catch {
+    // Derive static or skinned status from the validated GLB inspection.
   }
   const wheelNodes = wheels.map(wheel => wheel.name);
   return {
@@ -416,7 +415,7 @@ export function buildActorContractFromInspection(params: {
   const radius = Number(Math.max(0.18, Math.min(width, depth) * 0.45).toFixed(3));
 
   const warnings = [...inspection.warnings];
-  const readyForAnimation = inspection.vertexCount > 0 && (inspection.heightMeters ?? 0) > 0 && (
+  const readyForAnimation = inspection.geometryVerified !== false && inspection.vertexCount > 0 && (inspection.heightMeters ?? 0) > 0 && (
     role !== "humanoid_actor" ||
     (inspection.skinCount > 0 &&
       inspection.hasSkinningAttributes &&
@@ -490,6 +489,25 @@ export function buildActorContractFromInspection(params: {
   });
 }
 
+export interface ActorRuntimeBudget {
+  readonly maxTriangles: number;
+  readonly maxTextureDimension: number;
+  readonly maxBytes: number;
+}
+
+export const ACTOR_ROLE_BUDGETS: Readonly<Record<ActorBudgetTier, ActorRuntimeBudget>> = {
+  hero: { maxTriangles: 40_000, maxTextureDimension: 1024, maxBytes: 6 * 1024 * 1024 },
+  humanoid_actor: { maxTriangles: 25_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
+  vehicle_prop: { maxTriangles: 20_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
+  environment_prop: { maxTriangles: 10_000, maxTextureDimension: 1024, maxBytes: 3 * 1024 * 1024 },
+};
+
+export function resolveActorRuntimeBudget(role: ActorRole, budgetTier?: ActorBudgetTier): ActorRuntimeBudget {
+  const tier = budgetTier === undefined ? role : budgetTier;
+  if (!ACTOR_BUDGET_TIERS.includes(tier)) throw new Error(`Unknown actor budgetTier: ${String(tier)}`);
+  return ACTOR_ROLE_BUDGETS[tier];
+}
+
 export interface ProcessActorGlbOptions {
   workspaceDir: string;
   inputRelPath: string;
@@ -501,8 +519,13 @@ export interface ProcessActorGlbOptions {
   styleMode?: ActorStyleMode;
   bakeSmoothNormals?: boolean;
   targetHeightMeters?: number;
+  budgetTier?: ActorBudgetTier;
   maxTriangles?: number;
   maxTextureDimension?: number;
+  /** Encode runtime textures to EXT_texture_webp (Color q85; Normal/ORM lossless VP8L) when derived or requested. */
+  textureEncoding?: "webp" | "preserve";
+  /** Skip automatic role-based geometry/texture reduction when explicitly keeping source detail. */
+  preserveOriginalGeometry?: boolean;
   autoRig?: boolean;
   rigidAttachments?: boolean;
   smoothWeights?: boolean;
@@ -587,11 +610,59 @@ function inspectActor(bytes: Buffer, signal?: AbortSignal): GlbInspectionReport 
   return report;
 }
 
+function findLostTextureSlot(source: ReturnType<typeof inspectGlbTextures>, output: ReturnType<typeof inspectGlbTextures>) {
+  const names = new Set<string>();
+  const duplicateNames = new Set<string>();
+  for (const name of source.materialNames) {
+    if (!name) continue;
+    if (names.has(name)) duplicateNames.add(name);
+    names.add(name);
+  }
+  const outputNames = new Set(output.materialNames);
+  const countBySlot = new Map<string, number>();
+  const countByMaterial = new Map<string, number>();
+  for (const { materialIndex, slot } of output.slots) {
+    const key = JSON.stringify([output.materialNames[materialIndex], slot]);
+    countByMaterial.set(key, (countByMaterial.get(key) ?? 0) + 1);
+    countBySlot.set(slot, (countBySlot.get(slot) ?? 0) + 1);
+  }
+  return source.slots.find(({ materialIndex, slot, usesGlossiness }) => {
+    const name = source.materialNames[materialIndex];
+    const stableName = name && !duplicateNames.has(name) && outputNames.has(name) ? name : undefined;
+    const available = (key: string) => Math.min(
+      countBySlot.get(key) ?? 0,
+      stableName ? countByMaterial.get(JSON.stringify([stableName, key])) ?? 0 : Infinity,
+    );
+    let equivalents = [slot];
+    if (available(slot) < 1 && slot === "diffuseTexture") equivalents = ["baseColorTexture"];
+    if (available(slot) < 1 && slot === "specularGlossinessTexture") {
+      equivalents = usesGlossiness ? ["specularColorTexture", "metallicRoughnessTexture"] : ["specularColorTexture"];
+    }
+    if (equivalents.some(key => available(key) < 1)) return true;
+    for (const key of equivalents) {
+      countBySlot.set(key, countBySlot.get(key)! - 1);
+      if (stableName) {
+        const materialKey = JSON.stringify([stableName, key]);
+        countByMaterial.set(materialKey, countByMaterial.get(materialKey)! - 1);
+      }
+    }
+    return false;
+  });
+}
+
 export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions): Promise<ProcessActorGlbResult> {
   const inputPath = assertSafeRelativePosixPath(options.inputRelPath);
+  const isSourceMaster = isOfflineArtSourcePath(inputPath);
+  if (isSourceMaster && (!options.outputRelPath || !options.outputRelPath.trim())) {
+    throw new Error("Source models under art-source/ are read-only masters; specify a separate outputPath under assets/");
+  }
   const outputPath = assertTrackedSourcePath(options.outputRelPath ?? inputPath);
+  if (isOfflineArtSourcePath(outputPath)) {
+    throw new Error("Actor output must be outside art-source/");
+  }
   if (![inputPath, outputPath].every(p => /\.glb$/i.test(p))) throw new Error("Actor input and output must end in .glb");
   const contractPath = assertTrackedSourcePath(options.contractRelPath ?? outputPath.replace(/\.glb$/i, ".actor.json"));
+  if (isOfflineArtSourcePath(contractPath)) throw new Error("Actor contract must be outside art-source/");
   const paths = [inputPath, outputPath, contractPath, manifestPath];
   const folded = paths.map(p => p.normalize("NFC").toLowerCase());
   if (!/\.json$/i.test(contractPath) || folded.filter(p => p === folded[2]).length !== 1 ||
@@ -601,6 +672,15 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const root = await realpath(options.workspaceDir);
   for (const rel of paths.slice(1)) validateDestination(await resolveWorkspacePath(root, rel, { allowMissingLeaf: true }));
   const role = options.role ?? "humanoid_actor";
+  if (!["humanoid_actor", "vehicle_prop", "environment_prop"].includes(role)) throw new Error("Invalid actor role");
+  if (options.preserveOriginalGeometry !== undefined && typeof options.preserveOriginalGeometry !== "boolean") {
+    throw new Error("preserveOriginalGeometry must be a boolean");
+  }
+  if (options.textureEncoding !== undefined && options.textureEncoding !== "webp" && options.textureEncoding !== "preserve") {
+    throw new Error("Invalid actor textureEncoding");
+  }
+  const roleBudget = isSourceMaster || options.budgetTier !== undefined ? resolveActorRuntimeBudget(role, options.budgetTier) : undefined;
+  const defaultBudget = options.preserveOriginalGeometry ? undefined : roleBudget;
   const styleMode = options.styleMode ?? (options.stylePreset === "cel-stylized" ? "stylized-cel" : "pbr");
   if (!["stylized-cel", "unbound-neon", "pbr"].includes(styleMode)) {
     throw new Error(`Invalid actor styleMode: ${String(styleMode)}`);
@@ -613,35 +693,55 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
   let bytes = input;
   let inspection = inspectActor(input, signal);
-  const maxTriangles = options.maxTriangles;
+  const explicitMaxTriangles = options.maxTriangles !== undefined;
+  const maxTriangles = options.maxTriangles ?? defaultBudget?.maxTriangles;
   if (maxTriangles !== undefined && (!Number.isSafeInteger(maxTriangles) || maxTriangles < 100 || maxTriangles > 300_000)) {
     throw new Error("Actor maxTriangles must be an integer from 100 to 300000");
   }
-  const needsSimplify = maxTriangles !== undefined && inspection.triangleCount > maxTriangles;
-  const textureLimit = options.maxTextureDimension;
+  const hasDeformation = inspection.skinCount > 0 || inspection.hasSkinningAttributes || inspection.hasMorphTargets === true;
+  const hardTriangleLimit = !hasDeformation || explicitMaxTriangles ? maxTriangles : undefined;
+  const needsSimplify = hardTriangleLimit !== undefined && inspection.triangleCount > hardTriangleLimit;
+  const warnings: string[] = [];
+  if (needsSimplify && hasDeformation) {
+    throw new Error("Cannot simplify a skinned actor or morph-target geometry automatically");
+  }
+  const textureLimit = options.maxTextureDimension ?? defaultBudget?.maxTextureDimension;
   if (textureLimit !== undefined && (!Number.isSafeInteger(textureLimit) || textureLimit < 256 || textureLimit > 4096)) {
     throw new Error("Actor maxTextureDimension must be an integer from 256 to 4096");
   }
-  const sourceTextures = textureLimit === undefined ? [] : inspectEmbeddedGlbTextures(input);
-  const needsTextureResize = textureLimit !== undefined && sourceTextures.some(t => Math.max(t.width,t.height) > textureLimit);
+  const textureEncoding: "webp" | "preserve" =
+    options.textureEncoding ?? (defaultBudget ? "webp" : "preserve");
+  const needsMaterialUpgrade = inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness") === true;
+  if (needsMaterialUpgrade && outputPath === inputPath) {
+    throw new Error("Converting legacy specular-glossiness materials requires a separate output path");
+  }
+  const sourceTextures = textureLimit !== undefined || textureEncoding === "webp" || needsMaterialUpgrade
+    ? inspectGlbTextures(input) : undefined;
+  const needsTextureResize = textureLimit !== undefined &&
+    sourceTextures?.images.some(t => Math.max(t.width, t.height) > textureLimit) === true;
+  const needsTextureEncode = textureEncoding === "webp" && sourceTextures?.canEncodeWebp === true;
   if (needsTextureResize && outputPath === inputPath) throw new Error("Texture resizing requires a separate output path; original source is preserved");
   if (needsSimplify && outputPath === inputPath) throw new Error("Triangle reduction requires a separate output path; original source is preserved");
-  if (needsSimplify && (inspection.skinCount > 0 || inspection.hasSkinningAttributes)) {
-    throw new Error("Cannot simplify a skinned actor automatically without risking its bone weights");
-  }
+  if (needsTextureEncode && outputPath === inputPath) throw new Error("Texture WebP optimization requires a separate output path; original source is preserved");
+  const needsDecompress = inspection.geometryVerified === false;
+  if (needsDecompress && outputPath === inputPath) throw new Error("Decoding a compressed source GLB requires a separate output path; original source is preserved");
   let hasSmoothNormals = inspectGlbSmoothNormals(input);
   let mode: ProcessActorGlbResult["mode"] = "contract-sidecar";
   let blenderVersion: string | null = null;
-  const warnings: string[] = [];
   const wantsSmoothNormals = Boolean(options.bakeSmoothNormals || styleMode === "stylized-cel");
   const needsStylePass = Boolean(
     (wantsSmoothNormals && !hasSmoothNormals) ||
     styleMode !== "pbr",
   );
-  const needsBlender = needsTextureResize || needsSimplify || options.autoRig || !inspection.pivotGrounded ||
-    Math.abs((inspection.heightMeters ?? 0) - targetHeight) > 0.002 ||
+  const needsGeometryPass = needsDecompress || needsSimplify || needsMaterialUpgrade || options.autoRig ||
+    !inspection.bounds || Math.abs(inspection.bounds.min[1]) > 0.002 ||
+    Math.abs(inspection.bounds.max[1] - targetHeight) > 0.002 ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
+  const needsBlender = needsGeometryPass || needsTextureResize || needsTextureEncode;
+  if (needsBlender && (options.budgetTier !== undefined || options.textureEncoding === "webp") && outputPath === inputPath) {
+    throw new Error("Actor optimization requires a separate output path; original source is preserved");
+  }
   if (needsBlender) {
     const blender = options.spawnSpec
       ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
@@ -665,8 +765,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         }
         if (options.smoothWeights === true) extraFlags.push("--smooth-weights");
         else if (options.smoothWeights === false) extraFlags.push("--no-smooth-weights");
-        if (needsSimplify) extraFlags.push("--max-triangles", String(maxTriangles));
-        if (needsTextureResize) extraFlags.push("--max-texture-dimension", String(textureLimit));
+        if (!needsGeometryPass) extraFlags.push("--texture-only");
+        if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
+        if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
+        if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
         const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
           cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
         });
@@ -674,6 +776,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         if (run.code !== 0 || run.timedOut) throw new Error("Blender actor normalization failed: " + (run.stderr || run.stdout).slice(-1200));
         bytes = await readRegularFileBounded(output, DEFAULT_MAX_GLB_FILE_BYTES, signal);
         inspection = inspectActor(bytes, signal);
+        if (inspection.geometryVerified === false) throw new Error("Blender did not produce uncompressed runtime geometry");
+        if (inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness")) {
+          throw new Error("Blender did not convert the legacy specular-glossiness material");
+        }
         hasSmoothNormals = inspectGlbSmoothNormals(bytes);
         const tolerance = Math.max(0.002, targetHeight * 0.005);
         if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1]-targetHeight) > tolerance) {
@@ -682,17 +788,35 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         mode = "blender-normalized";
         blenderVersion = blender.version;
       } finally { await rm(temp, { recursive: true, force: true }); }
-    } else if (needsSimplify || needsTextureResize) throw new Error("Blender 4.0+ is required to meet this actor’s geometry/texture budget");
-    else warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
+    } else if (needsMaterialUpgrade) {
+      throw new Error("Blender 4.1+ is required to convert legacy KHR_materials_pbrSpecularGlossiness materials");
+    } else if (needsDecompress || needsSimplify || needsTextureResize || needsTextureEncode) {
+      throw new Error("Blender 4.0+ is required to meet this actor’s geometry/texture budget");
+    } else {
+      warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
+    }
   }
 
-  if (maxTriangles !== undefined && (inspection.triangleCount < 1 || inspection.triangleCount > maxTriangles)) {
+  if ((maxTriangles !== undefined && inspection.triangleCount < 1) ||
+      (hardTriangleLimit !== undefined && inspection.triangleCount > hardTriangleLimit)) {
     throw new Error(`Processed actor did not meet its triangle budget: ${inspection.triangleCount} triangles, limit ${maxTriangles}`);
   }
-  if (textureLimit !== undefined) {
-    const outputTextures = inspectEmbeddedGlbTextures(bytes);
-    if (outputTextures.length < sourceTextures.length || outputTextures.some(t => Math.max(t.width,t.height) > textureLimit)) {
+  if (hardTriangleLimit === undefined && maxTriangles !== undefined && inspection.triangleCount > maxTriangles) {
+    warnings.push(`Preserved skinned or morph-target geometry (${inspection.triangleCount} triangles; default budget ${maxTriangles}).`);
+  }
+  if (defaultBudget && bytes.length > defaultBudget.maxBytes) {
+    throw new Error(`Processed actor did not meet its file byte budget: ${bytes.length} bytes, limit ${defaultBudget.maxBytes}`);
+  }
+  if (sourceTextures) {
+    const out = bytes === input ? sourceTextures : inspectGlbTextures(bytes);
+    const lostSlot = findLostTextureSlot(sourceTextures, out);
+    if (lostSlot) throw new Error(`Processed actor lost an embedded texture slot: material ${lostSlot.materialIndex} ${lostSlot.slot}`);
+    if ((sourceTextures.slots.length === 0 && out.images.length < sourceTextures.images.length) ||
+        (textureLimit !== undefined && out.images.some(t => Math.max(t.width, t.height) > textureLimit))) {
       throw new Error("Processed actor lost an embedded texture or did not meet its texture dimension budget");
+    }
+    if (textureEncoding === "webp" && out.canEncodeWebp) {
+      warnings.push("Some textures retain their original format to preserve channels or avoid increasing file size.");
     }
   }
   const outputSha256 = sha256Hex(bytes);

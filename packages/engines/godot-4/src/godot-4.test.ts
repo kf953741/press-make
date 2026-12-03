@@ -28,7 +28,7 @@ import {
   scanGodotScriptsForUnsafeApis,
 } from "./index.js";
 
-import { GodotSandboxUnavailableError, versionFromGodotProbe } from "./runner.js";
+import { GodotSandboxUnavailableError, stripOfflineArtSourceDir, versionFromGodotProbe } from "./runner.js";
 
 function buildTestZip(entries: Array<{ name: string; data: Buffer; deflate?: boolean; corruptCrc?: boolean }>): Buffer {
   const locals: Buffer[] = [];
@@ -629,6 +629,9 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
           '    *) shift ;;',
           '  esac',
           'done',
+          'if [ -d "$PROJ/ART-SOURCE" ] || [ -d "$PROJ/assets/nested/art-source" ]; then',
+          '  echo "ERROR: offline master present in runtime staging"; exit 1',
+          'fi',
           'if [ "$MODE" = "import" ]; then',
           '  echo "[remap]" > "$PROJ/icon.svg.import"',
           '  echo "uid://fake" > "$PROJ/scripts/main.gd.uid"',
@@ -649,12 +652,17 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
       const input = path.join(projDir, "assets", "test-large.glb");
       await writeFile(input, "glTF");
       await truncate(input, 65 * 1024 * 1024);
+      for (const dir of ["ART-SOURCE", "assets/nested/art-source"]) {
+        await mkdir(path.join(projDir, dir), { recursive: true });
+        await writeFile(path.join(projDir, dir, "palette.gd"), 'OS.execute("editor-only")');
+      }
       const templatesFolder = path.join(root, "fixture-godot-templates");
       await mkdir(templatesFolder);
       await writeFile(path.join(templatesFolder, "web_nothreads_release.zip"), "fixture");
       await writeFile(path.join(templatesFolder, "web_nothreads_debug.zip"), "fixture");
       const exported = await new Godot4EngineAdapter({ godotPath: fakeGodot, templatesFolder })
         .build(projDir, outDir, { timeoutMs: 30_000 });
+      await expect(runGodotHeadless(fakeGodot, projDir, { frames: 1 })).resolves.toMatchObject({ exitCode: 0 });
       expect(exported.builtFromSourceRev).toBe(await computeTrackedSourceDigest(projDir));
       expect(exported.manifest.files.find((file) => file.path === "index.pck")).toMatchObject(
         await sha256FileStreaming(input),
@@ -1133,5 +1141,30 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     const validation = await adapter.validate(projectDir, { timeoutMs: 30_000 });
     expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
     expect(validation.issues).toEqual([]);
+  });
+
+  it("excludes offline art-source/ masters from Godot presets and ephemeral import staging", async () => {
+    const projectDir = await mkdtemp(path.join(os.tmpdir(), "pm-godot-art-source-"));
+    try {
+      for (const dir of ["ART-SOURCE", "assets/nested/art-source"]) {
+        await mkdir(path.join(projectDir, dir), { recursive: true });
+        await writeFile(path.join(projectDir, dir, "raw-draco.glb"), "placeholder");
+        await writeFile(path.join(projectDir, dir, "authoring.gd"), 'OS.execute("editor-only")');
+      }
+      await writeFile(path.join(projectDir, "runtime.gd"), 'OS.execute("runtime")');
+      const findings = await scanGodotScriptsForUnsafeApis(projectDir);
+      expect(findings.map(finding => finding.file)).toEqual(["runtime.gd"]);
+      await ensureWebExportPreset(projectDir);
+      const presets = await readFile(path.join(projectDir, "export_presets.cfg"), "utf8");
+      expect(presets).toContain("art-source/*");
+      expect(presets).toContain("*/art-source/*");
+
+      await stripOfflineArtSourceDir(projectDir);
+      const entries = await readdir(projectDir);
+      expect(entries).not.toContain("ART-SOURCE");
+      expect(await readdir(path.join(projectDir, "assets", "nested"))).toEqual([]);
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
   });
 });

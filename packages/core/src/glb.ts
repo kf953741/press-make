@@ -1,5 +1,5 @@
 import { probeImageBytes } from "./image-probe.js";
-import { createAccessorReader } from "./gltf-accessors.js";
+import { createAccessorReader, dequantizeAccessorVec3, MESHOPT_EXTENSIONS, parseGltfDataUri } from "./gltf-accessors.js";
 import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";
 
 const GLB_MAGIC = 0x46546c67; // "glTF" little-endian
@@ -9,6 +9,7 @@ const CHUNK_TYPE_BIN = 0x004e4942; // "BIN\0"
 const MAX_GLB_JSON_CHUNK_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MAX_GLB_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_GLB_CHUNKS = 32;
+const DRACO_EXTENSION = "KHR_draco_mesh_compression";
 
 export interface GlbBounds {
   min: [number, number, number];
@@ -34,6 +35,7 @@ export interface GlbInspectionReport {
   jointCount: number;
   jointNames: string[];
   hasSkinningAttributes: boolean;
+  hasMorphTargets?: boolean;
   humanoidRigCoverage: number;
   pivotGrounded: boolean;
   heightMeters: number | null;
@@ -41,8 +43,28 @@ export interface GlbInspectionReport {
   triangleCount: number;
   selfContained: boolean;
   externalUris: string[];
+  extensionsUsed?: string[];
+  extensionsRequired?: string[];
+  /** False when geometry relies on compressed extensions (e.g. Draco/Meshopt) whose raw vertices were not decoded here. */
+  geometryVerified?: boolean;
   bounds: GlbBounds | null;
   warnings: string[];
+}
+
+export type GlbTextureUsage = "color" | "normal" | "data";
+
+export interface GlbTextureSlotReport {
+  materialIndex: number;
+  slot: string;
+  usage: GlbTextureUsage;
+  /** The alpha channel of a legacy specular-glossiness map contributes glossiness. */
+  usesGlossiness?: boolean;
+  textureIndex: number;
+  imageIndex: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  bytes: number;
 }
 
 function asArray(v: unknown): unknown[] {
@@ -118,6 +140,34 @@ export function transformGltfCoordinate(m: Mat4, x: number, y: number, z: number
   return m[axis]! * x + m[4+axis]! * y + m[8+axis]! * z + m[12+axis]!;
 }
 
+export function visitGltfPositionBounds(
+  accessor: Record<string, unknown> | undefined,
+  matrix: Mat4,
+  readPositions: () => ReturnType<ReturnType<typeof createAccessorReader>>,
+  visit: (x: number, y: number, z: number) => void,
+): void {
+  if (accessor?.type !== "VEC3" || typeof accessor.count !== "number" || accessor.count < 1 ||
+      !isFiniteVec3(accessor.min) || !isFiniteVec3(accessor.max)) return;
+  const point = (x: number, y: number, z: number) => visit(
+    transformGltfCoordinate(matrix, x, y, z, 0),
+    transformGltfCoordinate(matrix, x, y, z, 1),
+    transformGltfCoordinate(matrix, x, y, z, 2),
+  );
+  // A rotated or sheared local AABB can overstate a primitive's actual world bounds.
+  const positions = [1, 2, 4, 6, 8, 9].some(i => matrix[i] !== 0) ? readPositions() : undefined;
+  if (positions) {
+    for (let v = 0; v < positions.count; v++) point(positions.read(v, 0), positions.read(v, 1), positions.read(v, 2));
+    return;
+  }
+  const min = dequantizeAccessorVec3(accessor.min, accessor);
+  const max = dequantizeAccessorVec3(accessor.max, accessor);
+  for (const x of [min[0], max[0]]) {
+    for (const y of [min[1], max[1]]) {
+      for (const z of [min[2], max[2]]) point(x, y, z);
+    }
+  }
+}
+
 function parseDocument(json: Buffer): Record<string, unknown> {
   let root: Record<string, unknown>;
   try {
@@ -163,12 +213,38 @@ function parseGlbJsonChunk(
   const buffers = optionalArray(root, "buffers");
   const views = optionalArray(root, "bufferViews");
   const images = optionalArray(root, "images");
+  const extensionsUsed = optionalArray(root, "extensionsUsed").filter((e): e is string => typeof e === "string");
+  const extensionsRequired = optionalArray(root, "extensionsRequired").filter((e): e is string => typeof e === "string");
+  const compressedExtensionsFound = new Set(
+    [...extensionsUsed, ...extensionsRequired].filter(e => e === DRACO_EXTENSION || MESHOPT_EXTENSIONS.some(name => name === e)),
+  );
+  const meshoptFallbacks = new Set<number>();
+  const realBuffers = new Set<number>();
+  const meshoptViews: { source: Record<string, unknown>; label: string }[] = [];
+  for (const [index, item] of views.entries()) {
+    signal?.throwIfAborted();
+    const view = asRecord(item);
+    const extensions = asRecord(view?.extensions);
+    const name = MESHOPT_EXTENSIONS.find(extension => extensions?.[extension] !== undefined);
+    if (!name || !view) {
+      if (typeof view?.buffer === "number") realBuffers.add(view.buffer);
+      continue;
+    }
+    const label = `glTF bufferViews[${index}].extensions.${name}`;
+    const source = asRecord(extensions?.[name]);
+    if (!source) throw new Error(`Invalid ${label}`);
+    compressedExtensionsFound.add(name);
+    if (typeof source.buffer === "number") realBuffers.add(source.buffer);
+    if (typeof view.buffer === "number" && extensionsRequired.includes(name)) meshoptFallbacks.add(view.buffer);
+    else if (typeof view.buffer === "number") realBuffers.add(view.buffer);
+    meshoptViews.push({ source, label });
+  }
   const externalUris: string[] = [];
   const resourceUri = (record: Record<string, unknown>, label: string): string | undefined => {
     if (record.uri === undefined) return undefined;
     if (typeof record.uri !== "string" || !record.uri.trim()) throw new Error(`Invalid ${label}.uri`);
     const uri = record.uri;
-    if (!uri.startsWith("data:")) externalUris.push(uri);
+    if (!/^data:/i.test(uri)) externalUris.push(uri);
     return uri;
   };
 
@@ -178,7 +254,8 @@ function parseGlbJsonChunk(
     const buffer = asRecord(item);
     if (!buffer) throw new Error(`Invalid ${label}`);
     const size = nonnegativeInteger(buffer.byteLength, `${label}.byteLength`, 1);
-    if (resourceUri(buffer, label) === undefined &&
+    const isMeshoptPlaceholder = index > 0 && meshoptFallbacks.has(index) && !realBuffers.has(index);
+    if (resourceUri(buffer, label) === undefined && !isMeshoptPlaceholder &&
         (index !== 0 || binChunkBytes === undefined || size > binChunkBytes || binChunkBytes - size > 3)) {
       throw new Error(`${label} does not match the embedded GLB BIN chunk`);
     }
@@ -199,6 +276,16 @@ function parseGlbJsonChunk(
     }
   }
 
+  for (const { source, label } of meshoptViews) {
+    const index = nonnegativeInteger(source.buffer, `${label}.buffer`);
+    const offset = nonnegativeInteger(source.byteOffset ?? 0, `${label}.byteOffset`);
+    const size = nonnegativeInteger(source.byteLength, `${label}.byteLength`, 1);
+    const bufferSize = bufferSizes[index];
+    if (bufferSize === undefined || size > bufferSize - offset) {
+      throw new Error(`${label} exceeds the referenced buffer's byte length`);
+    }
+  }
+
   for (const [index, item] of images.entries()) {
     signal?.throwIfAborted();
     const image = asRecord(item);
@@ -214,6 +301,7 @@ function parseGlbJsonChunk(
   let vertexCount = 0;
   let triangleCount = 0;
   let hasSkinningAttributes = false;
+  let hasMorphTargets = false;
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
@@ -245,64 +333,60 @@ function parseGlbJsonChunk(
       const prim = asRecord(rawPrim);
       if (!prim) continue;
       primitiveCount++;
+      if (asArray(prim.targets).length > 0) hasMorphTargets = true;
       const attrs = asRecord(prim.attributes);
       const posIdx = typeof attrs?.POSITION === "number" ? attrs.POSITION : -1;
       const posAcc = posIdx >= 0 ? accessors[posIdx] : undefined;
       const posCount = typeof posAcc?.count === "number" && posAcc.count >= 0 ? Math.floor(posAcc.count) : 0;
       vertexCount += posCount;
 
-      const positions = readAccessor(posIdx, "VEC3");
+      const hasDraco = asRecord(prim.extensions)?.[DRACO_EXTENSION] !== undefined;
+      if (hasDraco) compressedExtensionsFound.add(DRACO_EXTENSION);
       if (node.skin !== undefined) {
-        const inverseBind = readAccessor(skin?.inverseBindMatrices, "MAT4");
-        const bindValid = skin?.inverseBindMatrices === undefined || (inverseBind && inverseBind.count >= joints.length &&
-          accessors[Number(skin?.inverseBindMatrices)]?.componentType === 5126);
-        const jointMatrices = joints.map((j, i) => {
-          const world = typeof j === "number" ? worlds.get(j)?.matrix : undefined;
-          if (!world || !bindValid) return;
-          return inverseBind ? multiplyMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
-        });
-        const influences = Object.keys(attrs ?? {}).filter(key => /^JOINTS_\d+$/.test(key)).map(key => {
-          const j = attrs![key], w = attrs!["WEIGHTS_" + key.slice(7)];
-          const jointsAcc = accessors[Number(j)], weightsAcc = accessors[Number(w)];
-          if (!jointsAcc || !weightsAcc || ![5121,5123].includes(Number(jointsAcc.componentType)) || jointsAcc.normalized ||
-              !(weightsAcc.componentType === 5126 || ([5121,5123].includes(Number(weightsAcc.componentType)) && weightsAcc.normalized === true))) return;
-          const indices = readAccessor(j, "VEC4"), weights = readAccessor(w, "VEC4");
-          return indices?.count === posCount && weights?.count === posCount ? { indices, weights } : undefined;
-        });
-        let usable = !!bindValid && !!positions && posCount > 0 && attrs?.JOINTS_0 !== undefined && influences.length > 0 &&
-          influences.every(Boolean) && joints.length > 0 && jointMatrices.every(Boolean);
-        for (let v = 0; usable && v < posCount; v++) {
-          const x = positions!.read(v,0), y = positions!.read(v,1), z = positions!.read(v,2);
-          let tx = 0, ty = 0, tz = 0, total = 0;
-          for (const set of influences) for (let channel = 0; channel < 4; channel++) {
-            const m = jointMatrices[set!.indices.read(v,channel)], w = set!.weights.read(v,channel);
-            if (!m || !Number.isFinite(w) || w < 0) { usable = false; break; }
-            if (w === 0) continue;
-            total += w;
-            tx += w * transform(m,x,y,z,0);
-            ty += w * transform(m,x,y,z,1);
-            tz += w * transform(m,x,y,z,2);
-          }
-          if (total > 0 && usable) extendBounds(tx/total, ty/total, tz/total);
-          else usable = false;
-        }
-        if (usable) {
-          hasSkinningAttributes = true;
-          for (const j of joints) jointIndices.add(j as number);
-        } else invalidSkin = true;
-      } else if (posCount && isFiniteVec3(posAcc?.min) && isFiniteVec3(posAcc?.max)) {
-        if (positions && [1,2,4,6,8,9].some(i => Math.abs(matrix[i]!) > 1e-9)) {
-          for (let v=0; v<posCount; v++) {
-            const x=positions.read(v,0), y=positions.read(v,1), z=positions.read(v,2);
-            extendBounds(transform(matrix,x,y,z,0), transform(matrix,x,y,z,1), transform(matrix,x,y,z,2));
-          }
+        const positions = hasDraco ? undefined : readAccessor(posIdx, "VEC3");
+        if (!positions) {
+          invalidSkin = true;
         } else {
-          for (const x of [posAcc.min[0], posAcc.max[0]]) for (const y of [posAcc.min[1], posAcc.max[1]]) {
-            for (const z of [posAcc.min[2], posAcc.max[2]]) {
-              extendBounds(transform(matrix,x,y,z,0), transform(matrix,x,y,z,1), transform(matrix,x,y,z,2));
+          const inverseBind = readAccessor(skin?.inverseBindMatrices, "MAT4");
+          const bindValid = skin?.inverseBindMatrices === undefined || (inverseBind && inverseBind.count >= joints.length &&
+            accessors[Number(skin?.inverseBindMatrices)]?.componentType === 5126);
+          const jointMatrices = joints.map((j, i) => {
+            const world = typeof j === "number" ? worlds.get(j)?.matrix : undefined;
+            if (!world || !bindValid) return;
+            return inverseBind ? multiplyMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
+          });
+          const influences = Object.keys(attrs ?? {}).filter(key => /^JOINTS_\d+$/.test(key)).map(key => {
+            const j = attrs![key], w = attrs!["WEIGHTS_" + key.slice(7)];
+            const jointsAcc = accessors[Number(j)], weightsAcc = accessors[Number(w)];
+            if (!jointsAcc || !weightsAcc || ![5121,5123].includes(Number(jointsAcc.componentType)) || jointsAcc.normalized ||
+                !(weightsAcc.componentType === 5126 || ([5121,5123].includes(Number(weightsAcc.componentType)) && weightsAcc.normalized === true))) return;
+            const indices = readAccessor(j, "VEC4"), weights = readAccessor(w, "VEC4");
+            return indices?.count === posCount && weights?.count === posCount ? { indices, weights } : undefined;
+          });
+          let usable = !!bindValid && !!positions && posCount > 0 && attrs?.JOINTS_0 !== undefined && influences.length > 0 &&
+            influences.every(Boolean) && joints.length > 0 && jointMatrices.every(Boolean);
+          for (let v = 0; usable && v < posCount; v++) {
+            const x = positions!.read(v,0), y = positions!.read(v,1), z = positions!.read(v,2);
+            let tx = 0, ty = 0, tz = 0, total = 0;
+            for (const set of influences) for (let channel = 0; channel < 4; channel++) {
+              const m = jointMatrices[set!.indices.read(v,channel)], w = set!.weights.read(v,channel);
+              if (!m || !Number.isFinite(w) || w < 0) { usable = false; break; }
+              if (w === 0) continue;
+              total += w;
+              tx += w * transform(m,x,y,z,0);
+              ty += w * transform(m,x,y,z,1);
+              tz += w * transform(m,x,y,z,2);
             }
+            if (total > 0 && usable) extendBounds(tx/total, ty/total, tz/total);
+            else usable = false;
           }
+          if (usable) {
+            hasSkinningAttributes = true;
+            for (const j of joints) jointIndices.add(j as number);
+          } else invalidSkin = true;
         }
+      } else {
+        visitGltfPositionBounds(posAcc, matrix, () => hasDraco ? undefined : readAccessor(posIdx, "VEC3"), extendBounds);
       }
 
       const mode = typeof prim.mode === "number" ? prim.mode : 4; // 4 = TRIANGLES
@@ -343,7 +427,12 @@ function parseGlbJsonChunk(
     warnings.push(`High polygon count (${triangleCount.toLocaleString()} triangles) may reduce mobile WebGL framerate.`);
   }
   if (fileBytes > 32 * 1024 * 1024) {
-    warnings.push(`Large GLB asset (${(fileBytes / (1024 * 1024)).toFixed(1)} MiB); consider Draco/texture compression.`);
+    warnings.push(`Large GLB asset (${(fileBytes / (1024 * 1024)).toFixed(1)} MiB); consider triangle budget and EXT_texture_webp optimization.`);
+  }
+  if (compressedExtensionsFound.size > 0) {
+    warnings.push(
+      `GLB uses compressed geometry (${[...compressedExtensionsFound].join(", ")}); raw vertex/skin buffers were not verified. Derive a universal runtime GLB via pressmake_process_3d_actor before runtime adoption.`,
+    );
   }
 
   const jointNames: string[] = [];
@@ -396,6 +485,7 @@ function parseGlbJsonChunk(
     jointCount: jointIndices.size,
     jointNames,
     hasSkinningAttributes: hasSkinningAttributes && !invalidSkin,
+    ...(hasMorphTargets ? { hasMorphTargets } : {}),
     humanoidRigCoverage,
     pivotGrounded,
     heightMeters,
@@ -403,6 +493,9 @@ function parseGlbJsonChunk(
     triangleCount,
     selfContained: externalUris.length === 0,
     externalUris,
+    ...(extensionsUsed.length ? { extensionsUsed } : {}),
+    ...(extensionsRequired.length ? { extensionsRequired } : {}),
+    geometryVerified: compressedExtensionsFound.size === 0,
     bounds,
     warnings,
   };
@@ -477,46 +570,168 @@ function* readGlbLayout(header: Buffer, size: number, signal?: AbortSignal): Gen
   return { jsonBytes, ...(binBytes === undefined ? {} : { binBytes }) };
 }
 
+function readGlbChunks(buf: Buffer, signal?: AbortSignal) {
+  const layout = readGlbLayout(buf.subarray(0, 12), buf.length, signal);
+  let step = layout.next();
+  while (!step.done) step = layout.next(buf.subarray(step.value, step.value + 8));
+  const { jsonBytes, binBytes } = step.value;
+  return {
+    json: buf.subarray(20, 20 + jsonBytes),
+    binBytes,
+    binary: binBytes ? buf.subarray(28 + jsonBytes, 28 + jsonBytes + binBytes) : undefined,
+  };
+}
+
+export function readGlbDocument(bytes: Buffer) {
+  checkGlbSize(bytes.length);
+  const { json, binary } = readGlbChunks(bytes);
+  return { doc: parseDocument(json), binary };
+}
+
 /** Pure-Node glTF 2.0 binary validator and metadata extractor. */
 export function inspectGlbBuffer(raw: Uint8Array, opts?: GlbReadOptions): GlbInspectionReport {
   const signal = opts?.signal;
   signal?.throwIfAborted();
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   checkGlbSize(buf.length, opts?.maxFileBytes);
-  const layout = readGlbLayout(buf.subarray(0, 12), buf.length, signal);
-  let step = layout.next();
-  while (!step.done) step = layout.next(buf.subarray(step.value, step.value + 8));
-  const { jsonBytes, binBytes } = step.value;
-  return parseGlbJsonChunk(buf.subarray(20, 20 + jsonBytes), buf.length, binBytes, signal,
-    binBytes ? buf.subarray(28 + jsonBytes, 28 + jsonBytes + binBytes) : undefined);
+  const { json, binBytes, binary } = readGlbChunks(buf, signal);
+  return parseGlbJsonChunk(json, buf.length, binBytes, signal, binary);
 }
 
-/** Reads supported embedded texture sizes from validated self-contained GLB bytes. */
-export function inspectEmbeddedGlbTextures(bytes: Buffer): readonly { width: number; height: number }[] {
-  const layout = readGlbLayout(bytes.subarray(0, 12), bytes.length);
-  let chunk = layout.next();
-  while (!chunk.done) chunk = layout.next(bytes.subarray(chunk.value, chunk.value + 8));
-  const { jsonBytes, binBytes } = chunk.value;
-  const doc = parseDocument(bytes.subarray(20, 20 + jsonBytes));
+function getEmbeddedImageBytes(
+  img: Record<string, unknown>,
+  views: unknown[],
+  buffers: unknown[],
+  binary: Buffer | undefined,
+  decodeBufferUri: (index: number, uri: unknown) => Buffer | undefined,
+): { bytes: Buffer; uriMediaType?: string } | undefined {
+  if (typeof img.uri === "string") {
+    const embedded = parseGltfDataUri(img.uri);
+    return img.bufferView === undefined && embedded ? { bytes: embedded.bytes, uriMediaType: embedded.mediaType } : undefined;
+  }
+  const view = typeof img.bufferView === "number" ? asRecord(views[img.bufferView]) : undefined;
+  if (!view || typeof view.buffer !== "number") return;
+  const buffer = asRecord(buffers[view.buffer]);
+  const start = view.byteOffset ?? 0;
+  const length = view.byteLength;
+  const payload = buffer?.uri === undefined && view.buffer === 0 ? binary : decodeBufferUri(view.buffer, buffer?.uri);
+  if (payload && typeof start === "number" && Number.isSafeInteger(start) && start >= 0 &&
+      typeof length === "number" && Number.isSafeInteger(length) && length > 0 &&
+      typeof buffer?.byteLength === "number" && start + length <= Math.min(buffer.byteLength, payload.length)) {
+    return { bytes: payload.subarray(start, start + length) };
+  }
+}
+
+const COLOR_TEXTURE_SLOTS = new Set([
+  "baseColorTexture", "emissiveTexture", "diffuseTexture", "sheenColorTexture", "specularColorTexture",
+  "diffuseTransmissionColorTexture",
+]);
+const NORMAL_TEXTURE_SLOTS = new Set(["normalTexture", "clearcoatNormalTexture"]);
+
+function readEmbeddedImages(doc: Record<string, unknown>, binary: Buffer | undefined) {
   const views = asArray(doc.bufferViews);
-  const binStart = 28 + jsonBytes;
+  const buffers = asArray(doc.buffers);
+  const bufferCache = new Map<number, Buffer>();
+  const decodeBufferUri = (index: number, uri: unknown) => {
+    if (!bufferCache.has(index) && typeof uri === "string") {
+      const data = parseGltfDataUri(uri);
+      if (data) bufferCache.set(index, data.bytes);
+    }
+    return bufferCache.get(index);
+  };
   return asArray(doc.images).map((value, i) => {
     const img = asRecord(value);
-    const view = typeof img?.bufferView === "number" ? asRecord(views[img.bufferView]) : undefined;
-    const start = view?.byteOffset ?? 0;
-    const len = view?.byteLength;
-    if (img?.uri !== undefined || !view || view.buffer !== 0 || typeof start !== "number" ||
-        !Number.isSafeInteger(start) || start < 0 || typeof len !== "number" || !Number.isSafeInteger(len) ||
-        len <= 0 || !binBytes || start + len > binBytes) {
-      throw new Error(`Texture ${i + 1} must be an embedded GLB image before local resizing`);
+    const embedded = img && getEmbeddedImageBytes(img, views, buffers, binary, decodeBufferUri);
+    if (!embedded) throw new Error(`Texture ${i + 1} must be an embedded GLB image`);
+    const { width, height, mediaType, bytes } = probeImageBytes(embedded.bytes);
+    const declared = [img?.mimeType, embedded.uriMediaType].filter(value => value !== undefined);
+    if (declared.some(value => typeof value !== "string" || value.toLowerCase() !== mediaType)) {
+      throw new Error(`Texture ${i + 1} MIME type does not match ${mediaType} image bytes`);
     }
-    try {
-      const { width, height } = probeImageBytes(bytes.subarray(binStart + start, binStart + start + len));
-      return { width, height };
-    } catch {
-      throw new Error(`Texture ${i + 1} must be a supported PNG, JPEG or WebP image before local resizing`);
-    }
+    return { width, height, mimeType: mediaType, bytes };
   });
+}
+
+/** Reads supported embedded texture sizes from self-contained GLB bytes. */
+export function inspectEmbeddedGlbTextures(bytes: Buffer): readonly { width: number; height: number }[] {
+  const { doc, binary } = readGlbDocument(bytes);
+  return readEmbeddedImages(doc, binary).map(({ width, height }) => ({ width, height }));
+}
+
+/** Inspect embedded image variants and their usage in core and extension material slots. */
+export function inspectGlbTextures(bytes: Buffer) {
+  const { doc, binary } = readGlbDocument(bytes);
+  const images = readEmbeddedImages(doc, binary);
+  const required = asArray(doc.extensionsRequired);
+  const used = asArray(doc.extensionsUsed);
+  const fallbackImages = new Set<number>();
+  const sources = asArray(doc.textures).map((value, textureIndex) => {
+    const tex = asRecord(value);
+    if (!tex) throw new Error(`Invalid texture ${textureIndex}`);
+    const image = (source: unknown) => {
+      if (typeof source !== "number" || !images[source]) throw new Error(`Texture ${textureIndex} references a missing source image`);
+      return source;
+    };
+    const core = tex.source === undefined ? undefined : image(tex.source);
+    if (core !== undefined && images[core]!.mimeType === "image/webp") {
+      throw new Error(`Texture ${textureIndex} must reference WebP through EXT_texture_webp.source`);
+    }
+    const extensions = asRecord(tex.extensions);
+    if (core !== undefined && Object.values(extensions ?? {}).some(value => asRecord(value)?.source !== undefined)) {
+      fallbackImages.add(core);
+    }
+    const extension = extensions?.EXT_texture_webp;
+    if (extension === undefined) {
+      if (core === undefined) throw new Error(`Texture ${textureIndex} has no supported source image`);
+      return core;
+    }
+    const webp = image(asRecord(extension)?.source);
+    if (images[webp]!.mimeType !== "image/webp" || !used.includes("EXT_texture_webp") ||
+        (core === undefined && !required.includes("EXT_texture_webp"))) {
+      throw new Error(`Texture ${textureIndex} has an invalid EXT_texture_webp declaration`);
+    }
+    return webp;
+  });
+
+  const slots: GlbTextureSlotReport[] = [];
+  const materials = asArray(doc.materials);
+  const materialNames = materials.map(material => {
+    const name = asRecord(material)?.name;
+    return typeof name === "string" && name ? name : undefined;
+  });
+  for (const [materialIndex, value] of materials.entries()) {
+    const material = asRecord(value);
+    if (!material) continue;
+    const pending = [material];
+    while (pending.length > 0) {
+      const parent = pending.pop()!;
+      for (const [slot, value] of Object.entries(parent)) {
+        const ref = asRecord(value);
+        if (!ref || slot === "extras") continue;
+        if (!slot.endsWith("Texture") || ref.index === undefined) {
+          pending.push(ref);
+          continue;
+        }
+        const textureIndex = ref.index;
+        const imageIndex = typeof textureIndex === "number" ? sources[textureIndex] : undefined;
+        if (typeof textureIndex !== "number" || imageIndex === undefined) {
+          throw new Error(`Material ${materialIndex} ${slot} references a missing texture`);
+        }
+        const usage = NORMAL_TEXTURE_SLOTS.has(slot) ? "normal" : COLOR_TEXTURE_SLOTS.has(slot) ? "color" : "data";
+        slots.push({
+          materialIndex, slot, usage, textureIndex, imageIndex, ...images[imageIndex]!,
+          ...(slot === "specularGlossinessTexture" ? { usesGlossiness: parent.glossinessFactor !== 0 } : {}),
+        });
+      }
+    }
+  }
+  const canEncodeWebp = images.some((image, index) => image.mimeType !== "image/webp" && !fallbackImages.has(index));
+  return { images, slots, materialNames, canEncodeWebp };
+}
+
+/** Resolves material texture slots, preferring EXT_texture_webp over its core fallback. */
+export function inspectGlbTextureSlots(bytes: Buffer): readonly GlbTextureSlotReport[] {
+  return inspectGlbTextures(bytes).slots;
 }
 
 /** Geometry-only inspections need only the chunk headers and bounded JSON metadata. */

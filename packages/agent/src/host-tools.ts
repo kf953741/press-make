@@ -19,6 +19,7 @@ import {
   type RestrictedWorkspaceOps,
 } from "@pressmake/core";
 import {
+  ACTOR_BUDGET_TIERS,
   AssetsManifestSchema,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
@@ -825,20 +826,34 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
       type: "function",
       name: "pressmake_process_3d_actor",
       description:
-        "Normalize a workspace 3D .glb asset (metric scale, grounded pivot, optional canonical 36-bone humanoid auto-rigging via Blender 4.0+) and emit a verified .actor.json contract sidecar with bone mappings, sockets, and collider bounds.",
+        "Normalize and optimize a workspace 3D .glb asset (metric scale, grounded pivot, optional canonical 36-bone humanoid auto-rigging, Draco decode, role-based triangle/texture budgets, and purpose-aware EXT_texture_webp encoding via Blender 4.0+) and emit a verified .actor.json contract sidecar. Source masters under art-source/ are immutable and require a separate runtime outputPath under assets/.",
       inputSchema: {
         type: "object",
         properties: {
-          inputPath: { type: "string", description: "Workspace-relative source .glb path" },
-          outputPath: { type: "string", description: "Optional workspace-relative normalized .glb output path" },
+          inputPath: { type: "string", description: "Workspace-relative source .glb path (e.g. art-source/hero-raw.glb)" },
+          outputPath: { type: "string", description: "Workspace-relative runtime .glb output path (required and must be outside art-source/ when inputPath is under art-source/)" },
           actorId: { type: "string", description: "Semantic actor identifier (e.g. 'dune-surfer')" },
           role: { type: "string", enum: ["humanoid_actor", "vehicle_prop", "environment_prop"] },
+          budgetTier: {
+            type: "string",
+            enum: [...ACTOR_BUDGET_TIERS],
+            description: "Optional automatic runtime budget tier: hero (40k tris / 1024px), humanoid_actor (25k / 1024px), vehicle_prop (20k / 1024px), environment_prop (10k / 1024px). Applied automatically when deriving from art-source/.",
+          },
           stylePreset: { type: "string", enum: ["pbr", "cel-stylized"] },
           styleMode: { type: "string", enum: ["stylized-cel", "unbound-neon", "pbr"], description: "Visual look mode: stylized-cel bakes glTF-local _SMOOTH_NORMAL outlines; unbound-neon preserves vehicle clearcoat/glass/emissive roles" },
           bakeSmoothNormals: { type: "boolean", description: "Bake position-averaged _SMOOTH_NORMAL vertex attribute for tear-free cel ink outlines" },
           targetHeightMeters: { type: "number", description: "Target metric height (default 1.75m for humanoid)" },
-          maxTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "For an oversized static source, use local Blender to meet this hard geometry cap; requires a separate outputPath and does not rig fused wheels." },
-          maxTextureDimension: { type: "integer", minimum: 256, maximum: 4096, description: "Optional local Blender maximum on either texture edge; rechecks the embedded output and preserves the source file." },
+          maxTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "Explicit hard triangle cap for static geometry; requires a separate outputPath and does not rig fused wheels." },
+          maxTextureDimension: { type: "integer", minimum: 256, maximum: 4096, description: "Explicit maximum texture edge (px); renormalizes normal maps linearly and preserves the source file." },
+          textureEncoding: {
+            type: "string",
+            enum: ["webp", "preserve"],
+            description: "Runtime texture encoding: 'webp' tries Color/Emissive WebP q85 and lossless Normal/ORM via EXT_texture_webp, keeping the original encoding when WebP is larger or changes data channels. 'preserve' keeps the existing format.",
+          },
+          preserveOriginalGeometry: {
+            type: "boolean",
+            description: "Set true to skip automatic role-based triangle/texture reduction when explicitly keeping source detail.",
+          },
           autoRig: { type: "boolean", description: "Synthesize canonical humanoid armature & skinning weights when Blender 4.0+ is available" },
         },
         required: ["inputPath"],
@@ -1761,18 +1776,33 @@ export async function executeUnifiedHostTool(
         typeof rawArgs.targetHeightMeters === "number" && Number.isFinite(rawArgs.targetHeightMeters) && rawArgs.targetHeightMeters > 0.05
           ? rawArgs.targetHeightMeters
           : undefined;
+      const budgetTier = ACTOR_BUDGET_TIERS.find(tier => tier === rawArgs.budgetTier);
+      if (rawArgs.budgetTier !== undefined && budgetTier === undefined) {
+        throw new Error(`budgetTier must be one of ${ACTOR_BUDGET_TIERS.join(", ")}`);
+      }
+      const textureEncoding = rawArgs.textureEncoding;
+      if (textureEncoding !== undefined && textureEncoding !== "webp" && textureEncoding !== "preserve") {
+        throw new Error("textureEncoding must be webp or preserve");
+      }
+      const preserveOriginalGeometry = rawArgs.preserveOriginalGeometry;
+      if (preserveOriginalGeometry !== undefined && typeof preserveOriginalGeometry !== "boolean") {
+        throw new Error("preserveOriginalGeometry must be a boolean");
+      }
       const res = await processActorGlbInWorkspace({
         workspaceDir: ctx.workspaceDir,
         inputRelPath: inputPath,
         ...(outputPath ? { outputRelPath: outputPath } : {}),
         ...(actorId ? { actorId } : {}),
         role,
+        ...(budgetTier ? { budgetTier } : {}),
         ...(stylePreset ? { stylePreset } : {}),
         ...(styleMode ? { styleMode } : {}),
         ...(bakeSmoothNormals !== undefined ? { bakeSmoothNormals } : {}),
         ...(targetHeightMeters !== undefined ? { targetHeightMeters } : {}),
         ...(rawArgs.maxTriangles !== undefined ? { maxTriangles: typeof rawArgs.maxTriangles === "number" ? rawArgs.maxTriangles : NaN } : {}),
         ...(rawArgs.maxTextureDimension !== undefined ? { maxTextureDimension: typeof rawArgs.maxTextureDimension === "number" ? rawArgs.maxTextureDimension : NaN } : {}),
+        ...(textureEncoding ? { textureEncoding } : {}),
+        ...(preserveOriginalGeometry !== undefined ? { preserveOriginalGeometry } : {}),
         autoRig: rawArgs.autoRig === true,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });

@@ -1,29 +1,82 @@
 /** Decodes interleaved and sparse attributes backed by the GLB or an embedded data URI. */
 type JsonObject = Record<string, unknown>;
 
+export const MESHOPT_EXTENSIONS = ["EXT_meshopt_compression", "KHR_meshopt_compression"] as const;
+
+export function parseGltfDataUri(uri: string): { bytes: Buffer; mediaType: string } | undefined {
+  const comma = uri.indexOf(",");
+  if (comma < 0) return;
+  const header = /^data:([^;,]+);base64$/i.exec(uri.slice(0, comma));
+  if (!header) return;
+  const payload = uri.slice(comma + 1);
+  if (!/^[a-z0-9+/]+={0,2}$/i.test(payload) || payload.length % 4 === 1 ||
+      (payload.endsWith("=") && payload.length % 4 !== 0)) return;
+  return { bytes: Buffer.from(payload, "base64"), mediaType: header[1]!.toLowerCase() };
+}
+
+const NORMALIZED_DIVISORS: Record<number, number> = {
+  5120: 127,
+  5121: 255,
+  5122: 32767,
+  5123: 65535,
+};
+
+/** Converts an integer glTF accessor value to its normalized float per glTF 2.0 / KHR_mesh_quantization. */
+export function dequantizeAccessorComponent(value: number, componentType: number, normalized?: boolean): number {
+  if (!normalized) return value;
+  const divisor = NORMALIZED_DIVISORS[componentType];
+  if (!divisor) return value;
+  const scaled = value / divisor;
+  return componentType === 5120 || componentType === 5122 ? Math.max(-1, scaled) : scaled;
+}
+
+/** Dequantizes a VEC3 accessor tuple (such as accessor min/max) when `normalized: true` is set. */
+export function dequantizeAccessorVec3(
+  vec: readonly [number, number, number],
+  acc: JsonObject | undefined,
+): [number, number, number] {
+  if (!acc || acc.normalized !== true) return [vec[0], vec[1], vec[2]];
+  const componentType = Number(acc.componentType);
+  return [
+    dequantizeAccessorComponent(vec[0], componentType, true),
+    dequantizeAccessorComponent(vec[1], componentType, true),
+    dequantizeAccessorComponent(vec[2], componentType, true),
+  ];
+}
+
 export function createAccessorReader(accessors: (JsonObject | undefined)[], views: unknown[], buffers: unknown[], binary?: Buffer) {
   const embedded = new Map<number, Buffer>();
   function bytesFor(index: number): Buffer | undefined {
     const buffer = buffers[index] as JsonObject | undefined;
     if (!buffer) return;
     if (buffer.uri === undefined) return index === 0 ? binary : undefined;
-    if (typeof buffer.uri !== "string" || !/^data:[^,]*;base64,/i.test(buffer.uri)) return;
-    if (!embedded.has(index)) embedded.set(index, Buffer.from(buffer.uri.slice(buffer.uri.indexOf(",") + 1), "base64"));
+    if (typeof buffer.uri !== "string") return;
+    if (!embedded.has(index)) {
+      const data = parseGltfDataUri(buffer.uri);
+      if (data) embedded.set(index, data.bytes);
+    }
     return embedded.get(index);
   }
 
   function layout(viewIndex: unknown, byteOffset: unknown, count: number, components: number, component: number, packed = false) {
     const view = typeof viewIndex === "number" ? views[viewIndex] as JsonObject | undefined : undefined;
     if (!view) return;
-    const bytes = bytesFor(Number(view.buffer));
+    const extensions = view.extensions as JsonObject | undefined;
+    if (MESHOPT_EXTENSIONS.some(name => extensions?.[name] !== undefined)) return;
+    const bufferIndex = Number(view.buffer);
+    const bytes = bytesFor(bufferIndex);
     const size = [5120,5121].includes(component) ? 1 : [5122,5123].includes(component) ? 2 : [5125,5126].includes(component) ? 4 : 0;
     const element = components * size;
     const start = Number(byteOffset ?? 0), base = Number(view.byteOffset ?? 0);
     const stride = Number(view.byteStride ?? element);
+    const viewLength = Number(view.byteLength);
+    const bufferLength = Number((buffers[bufferIndex] as JsonObject | undefined)?.byteLength);
     const end = start + (count - 1) * stride + element;
-    if (!bytes || !size || !Number.isSafeInteger(start) || start < 0 || (start + base) % size ||
+    if (!bytes || !size || !Number.isSafeInteger(start) || start < 0 || start % size ||
+        !Number.isSafeInteger(base) || base < 0 || (start + base) % size ||
+        !Number.isSafeInteger(viewLength) || !Number.isSafeInteger(bufferLength) ||
         !Number.isSafeInteger(stride) || stride < element || stride % size || (packed && view.byteStride !== undefined) ||
-        end > Number(view.byteLength) || base + end > bytes.length) return;
+        end > viewLength || base + end > Math.min(bytes.length, bufferLength)) return;
     return (vertex: number, c: number): number => {
       const i = base + start + vertex * stride + c * size;
       switch (component) {
@@ -37,12 +90,16 @@ export function createAccessorReader(accessors: (JsonObject | undefined)[], view
     };
   }
 
-  return function accessor(index: unknown, type: "VEC3" | "VEC4" | "MAT4") {
+  return function accessor(
+    index: unknown,
+    type: "VEC3" | "VEC4" | "MAT4",
+  ) {
     const acc = typeof index === "number" ? accessors[index] : undefined;
     if (!acc || acc.type !== type) return;
     const count = Number(acc.count), component = Number(acc.componentType);
     const components = type === "MAT4" ? 16 : type === "VEC4" ? 4 : 3;
-    if (!Number.isSafeInteger(count) || count <= 0 || count > 16_777_216) return;
+    if (!Number.isSafeInteger(count) || count <= 0 || count > 16_777_216 ||
+        ![5120, 5121, 5122, 5123, 5125, 5126].includes(component)) return;
     const base = layout(acc.bufferView, acc.byteOffset, count, components, component);
     if (!base && acc.bufferView !== undefined) return;
     const sparse = acc.sparse as JsonObject | undefined;
@@ -66,11 +123,10 @@ export function createAccessorReader(accessors: (JsonObject | undefined)[], view
         return replacement === undefined ? base?.(v, c) ?? 0 : overlay(replacement, c);
       };
     }
-    if (acc.normalized) {
-      const divisor = ({ 5120: 127, 5121: 255, 5122: 32767, 5123: 65535 } as Record<number, number>)[component];
-      if (!divisor) return;
+    if (acc.normalized === true) {
+      if (!NORMALIZED_DIVISORS[component]) return;
       const unnormalized = read;
-      read = (v, c) => Math.max(-1, unnormalized(v, c) / divisor);
+      read = (v, c) => dequantizeAccessorComponent(unnormalized(v, c), component, true);
     }
     return { count, read };
   };

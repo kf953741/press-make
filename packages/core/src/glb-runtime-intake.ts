@@ -1,29 +1,50 @@
-import { inspectGlbRigMetadata } from "./actor-pipeline.js";
-import { inspectGlbBuffer, type GlbInspectionReport } from "./glb.js";
+import { inspectGlbRigMetadata, resolveActorRuntimeBudget } from "./actor-pipeline.js";
+import { inspectEmbeddedGlbTextures, inspectGlbBuffer, type GlbInspectionReport } from "./glb.js";
 
-import { GLB_RUNTIME_PROFILES, type GlbRuntimeProfile, type GlbRuntimeIntake } from "@pressmake/protocol";
+import {
+  GLB_RUNTIME_PROFILES,
+  type ActorBudgetTier,
+  type GlbRuntimeProfile,
+  type GlbRuntimeIntake,
+} from "@pressmake/protocol";
 export const GLB_RUNTIME_MAX_BYTES = 12 * 1024 * 1024;
 export const GLB_RUNTIME_DEFAULT_TRIANGLES = 60_000;
+
+export { ACTOR_ROLE_BUDGETS, resolveActorRuntimeBudget, type ActorRuntimeBudget } from "./actor-pipeline.js";
 
 /** Identical structural/size checks for generator results, recovered receipts, and local art. */
 export function assessGlbRuntimeIntake(
   bytes: Buffer,
-  opts: { profile?: GlbRuntimeProfile; maxTriangles?: number; inspection?: GlbInspectionReport } = {},
+  opts: {
+    profile?: GlbRuntimeProfile;
+    budgetTier?: ActorBudgetTier;
+    maxTriangles?: number;
+    maxBytes?: number;
+    inspection?: GlbInspectionReport;
+  } = {},
 ): GlbRuntimeIntake {
   const profile = opts.profile ?? "static";
   if (!GLB_RUNTIME_PROFILES.includes(profile)) throw new Error("Unknown GLB runtime profile");
-  const limit = opts.maxTriangles ?? GLB_RUNTIME_DEFAULT_TRIANGLES;
+  const tierBudget = opts.budgetTier === undefined ? undefined : resolveActorRuntimeBudget("environment_prop", opts.budgetTier);
+  const limit = opts.maxTriangles ?? tierBudget?.maxTriangles ?? GLB_RUNTIME_DEFAULT_TRIANGLES;
   if (!Number.isSafeInteger(limit) || limit < 100 || limit > 300_000) {
     throw new Error("Runtime triangle budget must be an integer from 100 through 300000");
   }
+  const maxBytes = opts.maxBytes ?? tierBudget?.maxBytes ?? GLB_RUNTIME_MAX_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("Runtime byte budget must be a positive integer");
   const report = opts.inspection ?? inspectGlbBuffer(bytes);
   const issues: GlbRuntimeIntake["issues"][number][] = [];
   if (!report.valid || !report.selfContained) issues.push("not-self-contained");
+  if (report.geometryVerified === false) issues.push("unverified-compressed-geometry");
   if (report.triangleCount < 1) issues.push("no-drawable-geometry");
   if (report.triangleCount > limit) issues.push("triangle-budget");
-  if (bytes.byteLength > GLB_RUNTIME_MAX_BYTES) issues.push("byte-budget");
+  if (bytes.byteLength > maxBytes) issues.push("byte-budget");
+  if (tierBudget && report.valid && report.selfContained &&
+      inspectEmbeddedGlbTextures(bytes).some(({ width, height }) => Math.max(width, height) > tierBudget.maxTextureDimension)) {
+    issues.push("texture-dimension-budget");
+  }
 
-  const hasUsableHumanoidRig = report.hasSkinningAttributes && report.skinCount > 0 &&
+  const hasUsableHumanoidRig = report.geometryVerified !== false && report.hasSkinningAttributes && report.skinCount > 0 &&
     report.jointCount >= 12 && report.humanoidRigCoverage >= .65 && (report.heightMeters ?? 0) > 0;
   const wheels = profile === "articulated-vehicle"
     ? inspectGlbRigMetadata(bytes, "vehicle_prop", report).wheelNodes.length : 0;
@@ -40,7 +61,7 @@ export function assessGlbRuntimeIntake(
       animationClips: report.animationCount, wheelNodes: wheels,
       hasUsableHumanoidRig,
     },
-    budget: { triangles: limit, bytes: GLB_RUNTIME_MAX_BYTES },
+    budget: { triangles: limit, bytes: maxBytes, ...(tierBudget ? { maxTextureDimension: tierBudget.maxTextureDimension } : {}) },
     sceneReviewRequired: true,
   };
 }

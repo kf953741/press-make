@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { GameConfigSchema, isIgnoredSourceEntry } from "@pressmake/protocol";
+import { GameConfigSchema, isIgnoredSourceEntry, isOfflineArtSourceEntry } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, decodeStandardPngRgba } from "@pressmake/protocol/node";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -23,7 +23,8 @@ const GODOT_FATAL_EXPORT_ERROR_LINE = /(?:couldn['’]?t save project\.binary|ca
 const GODOT_ERROR_LINE = new RegExp(`^(?:\\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\\b)|${GODOT_FATAL_EXPORT_ERROR_LINE.source}`, "i");
 const WEB_PRESET_NAME = "Web";
 const WEB_INCLUDE_FILTER = "*.json, *.png, *.svg, *.webp, *.ogg, *.wav";
-const WEB_EXCLUDE_FILTER = ".pressmake/*, .godot/*";
+export const OFFLINE_ART_EXPORT_FILTER = "art-source/*, */art-source/*";
+const WEB_EXCLUDE_FILTER = `.pressmake/*, .godot/*, ${OFFLINE_ART_EXPORT_FILTER}`;
 
 export interface GodotProcessResult {
   exitCode: number;
@@ -95,7 +96,8 @@ export async function scanGodotScriptsForUnsafeApis(
     });
     for (const ent of entries) {
       options?.signal?.throwIfAborted();
-      if (depth === 0 && ignored.has(ent.name.toLowerCase())) continue;
+      if ((depth === 0 && ignored.has(ent.name.toLowerCase())) ||
+          (ent.isDirectory() && isOfflineArtSourceEntry(ent.name))) continue;
       const full = path.join(dir, ent.name);
       const st = await lstat(full).catch(err => {
         if (options?.strict) throw err;
@@ -671,6 +673,22 @@ export async function copyWorkspaceNoSymlinks(src: string, dest: string, signal?
   await walk(src, dest, 0);
 }
 
+/**
+ * Strips offline source masters (`art-source/`) from an ephemeral Godot staging directory
+ * strictly AFTER `computeTrackedSourceDigest` and BEFORE `--import` / `--export-release`,
+ * preventing raw 4K/Draco masters from breaking Godot import or leaking into exported `.pck` bundles.
+ */
+export async function stripOfflineArtSourceDir(stagedProjectDir: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  for (const entry of await readdir(stagedProjectDir, { withFileTypes: true })) {
+    signal?.throwIfAborted();
+    if (!entry.isDirectory()) continue;
+    const fullPath = path.join(stagedProjectDir, entry.name);
+    if (isOfflineArtSourceEntry(entry.name)) await rm(fullPath, { recursive: true, force: true });
+    else await stripOfflineArtSourceDir(fullPath, signal);
+  }
+}
+
 interface PresetSection {
   header: string;
   lines: string[];
@@ -878,6 +896,7 @@ export async function runGodotHeadless(
   const totalBudgetMs = opts.timeoutMs ?? 90_000;
   try {
     await copyWorkspaceNoSymlinks(projectDir, ephemeralDir, opts.signal);
+    await stripOfflineArtSourceDir(ephemeralDir, opts.signal);
     const importRes = await runIsolatedGodotImport(executable, ephemeralDir, {
       writableDirs: [ephemeralDir],
       ...(opts.signal ? { signal: opts.signal } : {}),
@@ -1354,6 +1373,7 @@ export async function exportGodotWeb(
       try {
         await copyWorkspaceNoSymlinks(projectDir, buildWorkDir, opts.signal);
         const builtFromSourceRev = await computeTrackedSourceDigest(buildWorkDir, opts.signal);
+        await stripOfflineArtSourceDir(buildWorkDir, opts.signal);
         const unsafe = await scanGodotScriptsForUnsafeApis(buildWorkDir);
         if (unsafe.length > 0) {
           throw new Error(
@@ -1755,6 +1775,7 @@ export async function runGodotNativeGpuCapture(
       throw new Error("Native capture staging directory must be outside the project");
     }
     await copyWorkspaceNoSymlinks(canonicalProject, ephemeralDir, signal);
+    await stripOfflineArtSourceDir(ephemeralDir, signal);
     remaining();
     opts.onProgress?.("Scanning staged Godot project before native capture...");
     const unsafe = await scanGodotScriptsForUnsafeApis(ephemeralDir, { signal, strict: true });

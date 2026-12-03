@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -40,8 +40,11 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const bigPath = path.join(ws, "assets", "fixture.glb");
     await writeFile(bigPath, "glTF");
     await truncate(bigPath, 65 * 1024 * 1024);
+    await mkdir(path.join(ws, "assets", "ART-SOURCE"), { recursive: true });
+    await writeFile(path.join(ws, "assets", "ART-SOURCE", "master.glb"), "offline");
     const bigBuilt = await engine.build(ws, path.join(root, "out-large"), { timeoutMs: 30_000 });
     expect(bigBuilt.builtFromSourceRev).toBe(await computeTrackedSourceDigest(ws));
+    expect(bigBuilt.manifest.files.some(file => file.path === "assets/ART-SOURCE/master.glb")).toBe(false);
     expect(bigBuilt.manifest.files.find((file) => file.path === "assets/fixture.glb")).toMatchObject(
       await sha256FileStreaming(bigPath),
     );

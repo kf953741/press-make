@@ -397,6 +397,9 @@ describe("@pressmake/engine-godot-4 — sealed desktop native export", () => {
       const sourceDir = await createMinimalGodotSourceDir(root, {
         existingPresetsCfg: '[preset.0]\n\nname="Web"\nplatform="Web"\nrunnable=true\n',
       });
+      const offlineDir = path.join(sourceDir, "assets", "ART-SOURCE");
+      await mkdir(offlineDir, { recursive: true });
+      await writeFile(path.join(offlineDir, "master.glb"), "offline");
       const expectedSourceRev = await computeTrackedSourceDigest(sourceDir);
       const outDir = path.join(root, "out-win");
       const templatesFolder = path.join(root, "tpl-win");
@@ -419,6 +422,7 @@ describe("@pressmake/engine-godot-4 — sealed desktop native export", () => {
           const pathIdx = args.indexOf("--path");
           capturedBuildWorkDir = args[pathIdx + 1] ?? "";
           capturedPresetCfg = await readFile(path.join(capturedBuildWorkDir, "export_presets.cfg"), "utf8");
+          await expect(readdir(path.join(capturedBuildWorkDir, "assets", "ART-SOURCE"))).rejects.toMatchObject({ code: "ENOENT" });
           return { exitCode: 0, output: "Import complete\n", errors: [], durationMs: 5 };
         }
         if (args.includes("--export-release")) {
@@ -466,6 +470,8 @@ describe("@pressmake/engine-godot-4 — sealed desktop native export", () => {
 
       // Preserved existing [preset.0] Web entry and appended desktop preset as [preset.1] inside isolated copy only.
       expect(capturedPresetCfg).toContain("[preset.0]");
+      expect(capturedPresetCfg).toContain("art-source/*, */art-source/*");
+      expect(await readFile(path.join(offlineDir, "master.glb"), "utf8")).toBe("offline");
       expect(capturedPresetCfg).toContain("[preset.1]");
       expect(capturedPresetCfg).toContain('platform="Windows Desktop"');
       const liveSourcePreset = await readFile(path.join(sourceDir, "export_presets.cfg"), "utf8");

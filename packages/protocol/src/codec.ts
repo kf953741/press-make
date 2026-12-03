@@ -202,6 +202,15 @@ export function assertSafeRelativePosixPath(relPath: string): string {
 const GENERATED_SOURCE_ROOT_ENTRIES = new Set(["node_modules", "dist", "build", "out", ".godot"]);
 const OS_METADATA_IGNORED_ENTRIES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
 
+/** Offline art is tracked in source snapshots and excluded from runtime packaging. */
+export function isOfflineArtSourceEntry(segment: string): boolean {
+  return segment.replace(/[. ]+$/, "").toLowerCase() === "art-source";
+}
+
+export function isOfflineArtSourcePath(relativePath: string): boolean {
+  return relativePath.split("/").slice(0, -1).some(isOfflineArtSourceEntry);
+}
+
 /** Source tree exclusions. Godot's .godot cache is reserved only at the project root. */
 export function isIgnoredSourceEntry(segment: string, depth: number): boolean {
   const name = segment.replace(/[. ]+$/, "").toLowerCase();

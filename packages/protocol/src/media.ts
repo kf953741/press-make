@@ -374,11 +374,14 @@ export type Model3dJobPollResult = z.infer<typeof Model3dJobPollResultSchema>;
 export const GLB_RUNTIME_PROFILES = ["static", "animated-humanoid", "articulated-vehicle"] as const;
 export type GlbRuntimeProfile = typeof GLB_RUNTIME_PROFILES[number];
 
+export const ACTOR_BUDGET_TIERS = ["hero", "humanoid_actor", "vehicle_prop", "environment_prop"] as const;
+export type ActorBudgetTier = typeof ACTOR_BUDGET_TIERS[number];
+
 export interface GlbRuntimeIntake {
   readonly profile: GlbRuntimeProfile;
   readonly status: "eligible-for-scene-review" | "source-only";
   readonly issues: readonly ("not-self-contained" | "no-drawable-geometry" | "triangle-budget" | "byte-budget" |
-    "missing-humanoid-rig" | "missing-independent-wheels")[];
+    "texture-dimension-budget" | "missing-humanoid-rig" | "missing-independent-wheels" | "unverified-compressed-geometry")[];
   readonly actual: {
     readonly triangles: number;
     readonly bytes: number;
@@ -389,7 +392,7 @@ export interface GlbRuntimeIntake {
     readonly wheelNodes: number;
     readonly hasUsableHumanoidRig: boolean;
   };
-  readonly budget: { readonly triangles: number; readonly bytes: number };
+  readonly budget: { readonly triangles: number; readonly bytes: number; readonly maxTextureDimension?: number };
   /** Import checks do not establish pose, animation quality, camera readability, or achieved FPS. */
   readonly sceneReviewRequired: true;
 }

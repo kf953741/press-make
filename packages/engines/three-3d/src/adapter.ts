@@ -9,6 +9,7 @@ import {
   DesignConstraintsSchema,
   GameConfigSchema,
   inferArtifactContentType,
+  isOfflineArtSourcePath,
   type ArtifactFileEntry,
   type BuiltArtifact,
   type EngineAdapter,
@@ -193,6 +194,9 @@ function createConstrainedResolverPlugin(
         if (args.path.startsWith("./") || args.path.startsWith("../")) {
           const baseDir = args.resolveDir || canonicalSourceRoot;
           const candidate = path.resolve(baseDir, args.path);
+          if (isOfflineArtSourcePath(path.relative(canonicalSourceRoot, candidate).split(path.sep).join("/"))) {
+            return { errors: [{ text: "Runtime imports must use a derived asset outside art-source/" }] };
+          }
           try {
             if (immutableSourceFiles) {
               const rel = resolveImmutableRelativePath(candidate, canonicalSourceRoot, immutableSourceFiles);
@@ -471,7 +475,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
 
     const { entries: immutableSourceFiles, sourceRev: builtFromSourceRev } =
       await captureBuildSource(canonicalStaging, (relative) => {
-        if (!relative.startsWith("assets/")) return undefined;
+        if (!relative.startsWith("assets/") || isOfflineArtSourcePath(relative)) return undefined;
         const assetRel = relative.slice("assets/".length);
         if (RESERVED_STATIC_ASSET_NAMES_LOWER.has(assetRel.toLowerCase())) {
           throw new Error(`Static asset "assets/${assetRel}" conflicts with reserved generated bundle filename`);
