@@ -158,6 +158,56 @@ export function createObjectiveScreenGuide(camera: THREE.Camera) {
   };
 }
 
+export interface FramingDollySuggestion {
+  /** Positive distance to shift the desired camera pose backwards along its forward axis. */
+  readonly distance: number;
+  readonly requiredDistance: number;
+  /** A geometric fit only, not a guarantee against occlusion by scenery. */
+  readonly fullyFits: boolean;
+}
+
+/**
+ * Suggest the smallest bounded dolly that keeps a hero's world AABB inside the
+ * playable CSS area. Keeps orientation, FOV and gameplay untouched. Use after
+ * choosing a desired pose; smooth the applied correction and check walls separately.
+ * Returns null when a backwards-only move cannot fit the safe area/projection.
+ */
+export function createHeroFramingDolly(camera: THREE.PerspectiveCamera) {
+  const corner = new THREE.Vector3();
+  return (bounds: THREE.Box3, viewport: ObjectiveGuideViewport, maxDistance: number): FramingDollySuggestion | null => {
+    const { width, height, insets } = viewport;
+    if (bounds.isEmpty() || ![width, height, maxDistance].every(Number.isFinite) ||
+        width < 1 || height < 1 || maxDistance < 0) return null;
+    const pad = (n: number | undefined) => typeof n === "number" && Number.isFinite(n) ? Math.max(0, n) : 0;
+    const safeLeft = 2 * pad(insets?.left) / width - 1;
+    const safeRight = 1 - 2 * pad(insets?.right) / width;
+    const safeBottom = 2 * pad(insets?.bottom) / height - 1;
+    const safeTop = 1 - 2 * pad(insets?.top) / height;
+    const m = camera.projectionMatrix.elements;
+    if (m[11] !== -1 || m[15] !== 0) return null;
+    const baseX = -m[8]!, baseY = -m[9]!;
+    if (!(safeLeft < baseX && baseX < safeRight && safeBottom < baseY && baseY < safeTop)) return null;
+
+    camera.updateWorldMatrix(true, false);
+    let requiredDistance = 0;
+    let farthestDepth = -Infinity;
+    for (let i = 0; i < 8; i++) {
+      corner.set(i & 1 ? bounds.max.x : bounds.min.x, i & 2 ? bounds.max.y : bounds.min.y,
+        i & 4 ? bounds.max.z : bounds.min.z).applyMatrix4(camera.matrixWorldInverse);
+      const depth = -corner.z;
+      const tx = m[0]! * corner.x + m[4]! * corner.y + m[12]!;
+      const ty = m[1]! * corner.x + m[5]! * corner.y + m[13]!;
+      if (!Number.isFinite(depth) || !Number.isFinite(tx) || !Number.isFinite(ty)) return null;
+      const depthX = tx >= 0 ? tx / (safeRight - baseX) : -tx / (baseX - safeLeft);
+      const depthY = ty >= 0 ? ty / (safeTop - baseY) : -ty / (baseY - safeBottom);
+      requiredDistance = Math.max(requiredDistance, Math.max(depthX, depthY, camera.near * 1.001) - depth);
+      farthestDepth = Math.max(farthestDepth, depth);
+    }
+    const distance = Math.min(requiredDistance, maxDistance, Math.max(0, camera.far - farthestDepth));
+    return { distance, requiredDistance, fullyFits: distance >= requiredDistance && farthestDepth + distance <= camera.far };
+  };
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }

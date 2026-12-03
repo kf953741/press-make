@@ -46,6 +46,7 @@ export {
 
 export {
   createFollowCamera3C,
+  createHeroFramingDolly,
   createObjectiveScreenGuide,
   measureObjectiveGuideViewport,
   type Camera3CTelemetry,
@@ -55,6 +56,7 @@ export {
   type FollowCamera3COptions,
   type FollowCameraFraming,
   type FollowCameraOptions,
+  type FramingDollySuggestion,
   type ObjectiveGuidePoint,
   type ObjectiveGuideLayout,
   type ObjectiveGuideViewport,
