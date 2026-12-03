@@ -47,8 +47,8 @@ import { MAX_CODEX_IMAGE_BYTES, readCodexImage } from "./images.js";
 
 /** Idle/inactivity timeout: resets on every Codex stream/tool/progress notification so long edits + image gen never die mid-flight! */
 const IDLE_TIMEOUT_MS = 180_000;
-/** Hard safety ceiling for a single Codex turn (30 minutes; idle watchdog & user cancel remain active). */
-const MAX_TURN_TIMEOUT_MS = 1_800_000;
+/** Hard safety ceiling for a single Codex turn (90 minutes; idle watchdog & user cancel remain active). */
+const MAX_TURN_TIMEOUT_MS = 5_400_000;
 const MAX_INLINE_IMAGES_PER_TURN = 4;
 
 /**

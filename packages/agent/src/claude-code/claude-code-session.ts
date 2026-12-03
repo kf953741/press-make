@@ -30,7 +30,7 @@ import {
 import { ClaudeHostMcpBridge, createClaudePrivateDir } from "./host-mcp-bridge.js";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
-const DEFAULT_MAX_TURN_TIMEOUT_MS = 1_800_000;
+const DEFAULT_MAX_TURN_TIMEOUT_MS = 5_400_000;
 const MAX_STAGE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_STDERR_BYTES = 4096;
 

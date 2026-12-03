@@ -829,7 +829,7 @@ export function registerDesktopIpc(params: {
       throw err;
     }
     return trackMutatingTurn(() =>
-      params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 2_400_000),
+      params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 7_200_000),
     );
   });
 
