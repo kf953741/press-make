@@ -383,6 +383,8 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     { transport: "HTTP", code: "service_maintenance", confirmedNotExecuted: true },
     { transport: "MCP", code: "service_maintenance", confirmedNotExecuted: true },
     { transport: "MCP", code: "upstream_unavailable", confirmedNotExecuted: false },
+    { transport: "HTTP", code: "feature_disabled", confirmedNotExecuted: false },
+    { transport: "MCP", code: "feature_disabled", confirmedNotExecuted: false },
   ])("classifies $transport 503 with $code", async ({ transport, code, confirmedNotExecuted }) => {
     const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
       const error = { code, message: "Generation is unavailable" };
@@ -404,7 +406,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
           rig: false,
         },
       ),
-    ).rejects.toMatchObject({ category: "server", httpStatus: 503, retryable: true, confirmedNotExecuted });
+    ).rejects.toMatchObject({ category: "server", httpStatus: 503, retryable: code !== "feature_disabled", confirmedNotExecuted });
   });
 
   it("integrates with MediaJobJournal, falls back to raw GLB when create_export fails, strips auth on CDN, and resumes after restart", async () => {

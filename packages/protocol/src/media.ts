@@ -465,3 +465,9 @@ export const MediaJobRecordSchema = z
   })
   .strict();
 export type MediaJobRecord = z.infer<typeof MediaJobRecordSchema>;
+
+/** Classify persisted diagnostics too: the journal can outlive the transport error object. */
+export function isVoxaGenerationFeatureDisabled(message: string | undefined): boolean {
+  return typeof message === "string" &&
+    /^Voxa3D MCP (?:tool )?(?:text_to_3d|image_to_3d)\b[^\n]*\bfeature_disabled\b/i.test(message);
+}

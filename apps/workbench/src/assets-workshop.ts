@@ -1,6 +1,7 @@
 import {
   ART_DIRECTION_PRESETS,
   MediaOperationIdSchema,
+  isVoxaGenerationFeatureDisabled,
   type MediaOperationKind,
   type ArtDirection,
   type ArtDirectionPresetId,
@@ -2594,6 +2595,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   }
 
   function mediaOperationStatus(result: { outcome: string; errorMessage?: string }): string {
+    if (isVoxaGenerationFeatureDisabled(result.errorMessage)) {
+      return "Voxa3D 暂停本次模型生成（feature_disabled）。当前没有可用模型，请保留任务 ID 核对，不要重新提交。";
+    }
     const label = result.outcome === "pending" ? "任务处理中，可稍后读取结果"
       : result.outcome === "unknown_outcome" ? "结果待服务商核对" : "任务失败";
     return result.errorMessage ? `${label}：${result.errorMessage}` : label;

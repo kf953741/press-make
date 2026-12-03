@@ -950,7 +950,7 @@ export class DesktopAiRuntime {
         diagnosticSecrets: secrets,
       });
       const preview = probe.ok
-        ? `Voxa3D MCP 已连通（${probe.toolCount ?? 0} 个工具${probe.balanceSummary ? ` · ${probe.balanceSummary}` : ""}）`
+        ? `Voxa3D MCP 鉴权通过（${probe.toolCount ?? 0} 个工具${probe.balanceSummary ? ` · ${probe.balanceSummary}` : ""}；未试跑生成）`
         : undefined;
       return {
         ok: probe.ok,

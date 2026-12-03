@@ -149,3 +149,24 @@ it("separates provider completion from realtime intake and recovers oversized ra
     expect(generateModel3d).toHaveBeenCalledTimes(1);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
+
+it("reports provider-disabled separately and keeps a resumable operation without starting a replacement", async () => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-voxa-unavailable-"));
+  try {
+    const response = { outcome:"unknown_outcome", provider:"voxa3d", model:"lowpoly_textured",
+      errorMessage:"Voxa3D MCP text_to_3d server error (503): feature_disabled: This capability is temporarily unavailable." } as const;
+    const generation = vi.fn(async () => response);
+    const context = { workspaceDir, ops:createRestrictedWorkspaceOps(workspaceDir), mode:"execute" as const,
+      callbacks: { generateModel3d:generation,
+        resumeMediaOperation:async(_kind:string,operationId:string)=>({kind:"model3d",operationId,result:response} as const) } };
+    const args = { prompt:"Kart", outputPath:"assets/kart.glb", operationId:"feature-off-receipt" };
+    const submit = await executeUnifiedHostTool(context,"pressmake_generate_3d_model",args);
+    const read = await executeUnifiedHostTool(context,"pressmake_resume_media_operation",{ ...args, kind:"model3d" });
+    for (const result of [submit,read]) expect(result).toMatchObject({ok:false,details:{
+      operationId:args.operationId, outcome:"unknown_outcome", blockedBy:"provider_generation_disabled",
+      nextStep:expect.stringContaining("Do not submit again"),
+    }});
+    expect(generation).toHaveBeenCalledTimes(1);
+    await expect(readFile(path.join(workspaceDir,args.outputPath))).rejects.toMatchObject({code:"ENOENT"});
+  } finally {await rm(workspaceDir,{recursive:true,force:true});}
+});

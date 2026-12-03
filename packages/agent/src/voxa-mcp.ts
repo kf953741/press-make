@@ -239,7 +239,7 @@ function throwVoxaHttpStatusError(
   throw new Model3dProviderError(`Voxa3D MCP ${operation} server error (${status}): ${detail}`, {
     category: "server",
     confirmedNotExecuted: status === 503 && errorCode === "service_maintenance",
-    retryable: status >= 500 || status === 408,
+    retryable: (status >= 500 || status === 408) && errorCode !== "feature_disabled",
     httpStatus: status,
     ...(apiKey !== undefined ? { apiKey } : {}),
   });
@@ -413,6 +413,13 @@ async function callVoxaMcpTool(
       secrets,
     ).slice(0, 400);
 
+    if (errRec?.code === "feature_disabled") {
+      throw new Model3dProviderError(`Voxa3D MCP ${toolName} feature unavailable: ${detail}`, {
+        category: "server", confirmedNotExecuted: false, retryable: false,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
     if (errType === "request_error") {
       throw new Model3dProviderError(`Voxa3D MCP ${toolName} uncertain error: ${detail}`, {
         category: "server",
