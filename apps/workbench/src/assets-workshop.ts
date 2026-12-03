@@ -1944,7 +1944,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           replace.className = "outline-btn";
           replace.textContent = "替换本地 GLB";
           replace.title = "适用于已接入的静态模型。会检查尺寸和原点，替换后请到游戏中确认朝向、碰撞和互动。";
-          replace.disabled = snap.pointers.previewRev === null || snap.needsRepair || shell.isAnyWriteRunning();
+          replace.disabled =
+            snap.pointers.previewRev === null ||
+            snap.needsRepair ||
+            shell.isAnyWriteRunning() ||
+            Boolean(stage.getAbState()?.active) ||
+            shell.isSyncPendingSnapshot(snap);
           replace.addEventListener("click", () => { void handleImportAsset(matchingModels[0]!.slotId, "model3d"); });
           row.appendChild(replace);
         }
@@ -2078,7 +2083,15 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const mediaLabel = kind === "model3d" ? "模型替换" : "图片采纳";
     try {
       const picked = await (kind === "model3d" ? desktop.pickLocalAssetFile?.("model3d") : desktop.pickLocalImage());
-      if (!picked || picked.canceled || !picked.path || !shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning()) return;
+      if (
+        !picked ||
+        picked.canceled ||
+        !picked.path ||
+        !shell.isCurrentWorkspaceRevision(snap) ||
+        shell.isAnyWriteRunning() ||
+        Boolean(stage.getAbState()?.active) ||
+        shell.isSyncPendingSnapshot(snap)
+      ) return;
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
       turnState.activeTurnPhase = `校验并采纳 ${slotId}`;

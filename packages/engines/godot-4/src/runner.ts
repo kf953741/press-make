@@ -19,7 +19,8 @@ export class GodotSandboxUnavailableError extends Error {
 
 const MAX_GODOT_OUTPUT_CHARS = 40_000;
 const MAX_GODOT_ERRORS = 50;
-const GODOT_ERROR_LINE = /^(?:\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\b)|(?:couldn['’]?t save project\.binary|can['’]?t open file from path .*tmpproject\.binary|(?:no|missing) (?:valid )?export (?:preset|template)|export (?:preset|template).*?(?:not found|missing|invalid)|failed to (?:export|pack)|(?:packing|exporting).*\bfailed\b)/i;
+const GODOT_FATAL_EXPORT_ERROR_LINE = /(?:couldn['’]?t save project\.binary|can['’]?t open file from path .*tmpproject\.binary|(?:no|missing) (?:valid )?export (?:preset|template)|export (?:preset|template).*?(?:not found|missing|invalid)|failed to (?:export|pack)|(?:packing|exporting).*\bfailed\b)/i;
+const GODOT_ERROR_LINE = new RegExp(`^(?:\\s*(?:SCRIPT ERROR|ERROR|Parse Error|USER ERROR)\\b)|${GODOT_FATAL_EXPORT_ERROR_LINE.source}`, "i");
 const WEB_PRESET_NAME = "Web";
 const WEB_INCLUDE_FILTER = "*.json, *.png, *.svg, *.webp, *.ogg, *.wav";
 const WEB_EXCLUDE_FILTER = ".pressmake/*, .godot/*";
@@ -1392,9 +1393,7 @@ export async function exportGodotWeb(
             requireOsSandbox: true,
           },
         );
-        const packError = res.errors.find((e) =>
-          /Couldn't save project\.binary|Can't open file from path .*tmpproject\.binary/i.test(e),
-        );
+        const packError = res.errors.find((e) => GODOT_FATAL_EXPORT_ERROR_LINE.test(e));
         if (res.exitCode !== 0 || packError) {
           throw new Error(
             `Godot Web export failed (exit ${res.exitCode}):\n${res.errors.join("\n") || res.output.slice(-3000)}`,
