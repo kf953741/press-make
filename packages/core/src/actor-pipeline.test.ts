@@ -1,3 +1,4 @@
+import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -208,7 +209,7 @@ it("supplies the converter with an exclusive input snapshot and publishes those 
 });
 
 it("requires a separate output before reducing an oversized source or touching a skinned actor", async () => {
-  const car = await readFile("packages/core/assets/art-kit/models/kart-fleet/kart_dart.glb");
+  const car = buildFourWheelGlb(84);
   const f = await fixture(car);
   await expect(processActorGlbInWorkspace({ ...f, role:"vehicle_prop", maxTriangles:12000 }))
     .rejects.toThrow(/separate output path/);
@@ -222,7 +223,7 @@ it("requires a separate output before reducing an oversized source or touching a
 it("locally optimizes an oversized static kart under the explicit cap while preserving its four wheel identities", async ({ skip }) => {
   const blender = await discoverBlenderCli();
   if (!blender.compatible || !blender.binaryPath) { skip(); return; }
-  const car = await readFile("packages/core/assets/art-kit/models/kart-fleet/kart_dart.glb");
+  const car = buildFourWheelGlb(84);
   const f = await fixture(car);
   const result = await processActorGlbInWorkspace({ ...f, role:"vehicle_prop",
     outputRelPath:"assets/reduced.glb", targetHeightMeters:1.25, maxTriangles:12000,

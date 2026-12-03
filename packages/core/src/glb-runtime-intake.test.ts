@@ -1,3 +1,4 @@
+import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
 import { readFile } from "node:fs/promises";
 import { expect, it } from "vitest";
 import { assessGlbRuntimeIntake } from "./glb-runtime-intake.js";
@@ -16,8 +17,8 @@ it("classifies the same GLB by intended use rather than equating a successful do
   });
 });
 
-it("admits the actual articulated kart and a separate skinned Alpine rider for scene review", async () => {
-  const kart = await readFile(new URL("../assets/art-kit/models/kart-fleet/kart_manta.glb", import.meta.url));
+it("admits an articulated test platform and a separate skinned Alpine rider for scene review", async () => {
+  const kart = buildFourWheelGlb();
   const alpine = await readFile(new URL("../../engines/three-3d/templates/alpine-drift/assets/fb/riders/corvus-x/drifter.glb", import.meta.url));
   expect(assessGlbRuntimeIntake(kart, { profile: "articulated-vehicle" })).toMatchObject({
     status: "eligible-for-scene-review", actual: { wheelNodes: 4 }, sceneReviewRequired: true,
