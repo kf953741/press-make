@@ -1,4 +1,4 @@
-import {createFixedStepPresentation,lerpPresentationAngle,lerpPresentationValue} from "@pressmake/game-sdk";
+import {createFixedStepPresentation,lerpPresentationAngle,lerpPresentationValue,samplePlaytestSimulationTick} from "@pressmake/game-sdk";
 import * as T from "three";
 import { loadKartFleetRacer } from "@pressmake/three-runtime/kart-fleet-art";
 import { ContactBus } from "@pressmake/three-runtime";
@@ -334,6 +334,7 @@ async function mount(renderer:T.WebGLRenderer){
       acc+=dt;
       while(acc>=DT&&phase==="playing"){
         step();
+        samplePlaytestSimulationTick();
         poseTracks.forEach((p,i)=>p.capture(readRenderPose(i)));
         acc-=DT;
       }

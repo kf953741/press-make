@@ -161,3 +161,5 @@ export {
   createFixedStepPresentation, lerpPresentationAngle, lerpPresentationValue,
   type FixedStepPresentation,
 } from "./fixed-step-presentation.js";
+
+export { samplePlaytestSimulationTick } from "./playtest-capture.js";
