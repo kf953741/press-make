@@ -39,7 +39,7 @@ export const CreateProjectRequestSchema = z
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
     initialPrompt: z.string().trim().min(1).max(8000).optional(),
-    autoBootstrapV1: z.boolean().default(true),
+    autoBootstrapV1: z.boolean().default(false),
   })
   .strict();
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
@@ -132,7 +132,7 @@ export type StopDraftPreviewRequest = z.infer<typeof StopDraftPreviewRequestSche
 export const SubmitTuningSaveRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    expectedRevision: z.number().int().positive(),
+    expectedRevision: SafeNonNegativeIntSchema,
     expectedCasVersion: SafeNonNegativeIntSchema,
     tuningPatch: z
       .record(z.string().min(1).max(80), TuningValueSchema)

@@ -6492,6 +6492,10 @@ select:focus-visible {
   gap: 2px;
 }
 
+.export-menu-item[hidden] {
+  display: none;
+}
+
 .export-menu-item:hover:not(:disabled) {
   background: var(--pm-hover);
   border-color: var(--pm-line);

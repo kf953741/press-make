@@ -699,7 +699,7 @@ export function createSettingsModal(context: SettingsModalContext) {
         dom.godotStageTitle.textContent = `已找到 Godot ${st.version ?? "4"} · 点击下载 17 MB Web 模板`;
         dom.godotStageDesc.textContent = isBlankGodot
           ? "下载约 17 MB 的单线程 Web 模板后，即可在 Press Make 舞台中自动导出与试玩你的 Godot 4 游戏。"
-          : "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后立即自动构建并试玩项目。";
+          : "只需下载约 17 MB 的单线程 Web 模板（无需 1 GB 完整包），完成后可点击「构建并试玩 v1」。";
       } else {
         dom.godotStageTitle.textContent = `Godot ${st.version ?? "4"} 与 Web 模板已就绪`;
         dom.godotStageDesc.textContent = "点击「构建并试玩 v1」运行 60 帧脚本检查与 Web 导出，即可在舞台中直接试玩与调参。";
@@ -761,14 +761,6 @@ export function createSettingsModal(context: SettingsModalContext) {
           const st = await refreshGodotStatus();
           if (inst.state === "done" && st?.available) {
             shell.showToast("Godot Web 导出模板安装完成！");
-            if (
-              projectState.snapshot?.project.engineId === "godot-4" &&
-              projectState.snapshot.project.skeletonId !== "blank" &&
-              projectState.snapshot.pointers.previewRev === null &&
-              !shell.isAnyWriteRunning()
-            ) {
-              await context.projects.runBackgroundV1Bootstrap(projectState.snapshot);
-            }
           }
         }
       });

@@ -54,7 +54,8 @@ type Activity =
   | { kind: "turn"; request: TurnRequest }
   | { kind: "export"; format: ExportFormat; revision: number; ctaUrl?: string }
   | { kind: "draft"; expectedBaseRevision: number; expectedBaseCasVersion: number }
-  | { kind: "stop-draft" };
+  | { kind: "stop-draft" }
+  | { kind: "bootstrap" };
 
 const gameHtml = /* html */ `<!doctype html>
   <html lang="en">
@@ -265,6 +266,7 @@ async function installFixtureHost(page: Page, activity: Activity[], waitForBoots
           "02-mobile-before-input", "03-mobile-action"].map(name => ({ name: name + ".png", dataUrl: fixture.png })),
       }),
       ensureV1Bootstrapped: async () => {
+        await record({ kind: "bootstrap" });
         await (window as unknown as { waitForFixtureBootstrap(): Promise<void> }).waitForFixtureBootstrap();
         return commit("Template ready");
       },
@@ -441,7 +443,12 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     const stage = page.frameLocator("#stage-frame");
     const revisionLabel = page.locator("#verBtnLabel");
     const turnRate = page.locator('#quick-sliders input[data-quick-key="turnRate"]');
+    await expect.poll(() => stage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Draft");
+    expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(0);
+    await page.locator("#btn-export-zip").click();
+    await page.locator("#btn-export-verify-template").click();
     await expect.poll(() => stage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
+    expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(1);
     await expect.poll(() => turnRate.isEnabled()).toBe(true);
     expect(activity.find((call) => call.kind === "create")).toMatchObject({
       request: { name: "Sunlit Cove", engineId: "phaser-2d", skeletonId: "sunlit-cove", autoBootstrapV1: false },
@@ -705,7 +712,20 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     await composer.fill("");
     resolve();
     if (mode === "template") {
-      await expect.poll(() => activity.some(call => call.kind === "preview" && call.revision === 1)).toBe(true);
+      const stage = page.frameLocator("#stage-frame");
+      await expect.poll(() => stage.locator("#game-revision").textContent()).toBe("Draft");
+      await stage.getByRole("button", { name: "Play", exact: true }).click();
+      await stage.getByRole("button", { name: "Move", exact: true }).click();
+      await expect.poll(() => stage.locator("#game-run").textContent()).toBe("playing / moves: 1");
+      expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(0);
+      const slider = page.locator('#quick-sliders input[data-quick-key="turnRate"]');
+      const value = await dragSlider(page, slider, 0.8);
+      await page.getByRole("button", { name: "保存为 v1", exact: true }).click();
+      await expect.poll(() => stage.locator("#game-revision").textContent()).toBe("Revision 1");
+      expect(activity.find(call => call.kind === "tune")).toMatchObject({
+        expectedRevision: 0, expectedCasVersion: 0, tuningPatch: { turnRate: value },
+      });
+      expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(0);
     }
     expect(await composer.inputValue()).toBe("");
   } finally {

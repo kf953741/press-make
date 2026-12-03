@@ -31,6 +31,7 @@ import {
   verifyItchHtml5Zip,
   type SecretCipherBackend,
   type StudioMediaProviderHandle,
+  CreateProjectRequestSchema,
 } from "./index.js";
 
 function makeRealPng(width: number, height: number, rgb: [number, number, number]): Buffer {
@@ -194,6 +195,44 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
   afterEach(async () => {
     await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("opens and reopens a template without QA, but verifies the first deliberate tuning save", async () => {
+    const targetDir = path.join(tmpRoot, "template-play-only");
+    const playtest = makePassingPlaytestExecutor();
+    const pass = playtest.run.bind(playtest);
+    const verify = vi.spyOn(playtest, "run");
+    const host = new StudioHost({ playtest });
+    try {
+      const created = await host.createProject(CreateProjectRequestSchema.parse({
+        targetDir, name: "Instant template", skeletonId: "sunlit-cove",
+      }));
+      const start = ({ project, projectSessionId }: typeof created) => host.startPreview({
+        projectId: project.projectId, projectSessionId, frameAncestorsOrigin: "app://workbench",
+      });
+      await expect(start(created)).resolves.toMatchObject({ revision: null });
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir: targetDir, autoBootstrapV1: false });
+      await expect(start(reopened)).resolves.toMatchObject({ revision: null });
+      expect((await host.getProjectState()).pointers.previewRev).toBeNull();
+      expect(verify).not.toHaveBeenCalled();
+
+      // A failing verifier cannot promote a first tuning edit just because its base is a template.
+      verify.mockImplementationOnce(async (...args) => ({
+        ...await pass(...args), verificationLevel: "failed", promotable: false,
+      }));
+      const save = () => host.submitTuningSave({
+        projectId: reopened.project.projectId, projectSessionId: reopened.projectSessionId,
+        expectedRevision: 0, expectedCasVersion: reopened.pointers.casVersion, tuningPatch: { turnRate: 4.1 },
+      });
+      await expect(save()).resolves.toMatchObject({ committed: false, errorCode: "PLAYTEST_REJECTED" });
+      expect((await host.getProjectState()).pointers.previewRev).toBeNull();
+      await expect(save()).resolves.toMatchObject({ committed: true, revision: { revision: 1 } });
+      expect((await host.getProjectState()).config?.values.turnRate).toBe(4.1);
+      expect(verify).toHaveBeenCalledTimes(2);
+    } finally {
+      await host.closeProject();
+    }
   });
 
   it("commits Blender output and Library adoption with CREDITS through the same fenced CAS turn", async () => {

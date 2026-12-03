@@ -88,8 +88,8 @@ const TuneApplyCommandSchema = z
   .object({
     ...BaseCommandFields,
     kind: z.literal("tune_apply"),
-    expectedRevision: SafePositiveIntSchema,
-    expectedCasVersion: SafePositiveIntSchema,
+    expectedRevision: SafeNonNegativeIntSchema,
+    expectedCasVersion: SafeNonNegativeIntSchema,
     tuningPatch: z
       .record(z.union([z.number().finite(), z.boolean()]))
       .refine((obj) => Object.keys(obj).length > 0, "tuningPatch must contain at least one key"),

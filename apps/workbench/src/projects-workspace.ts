@@ -928,10 +928,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<void> {
+    if (projectState.projectSwitching || shell.isAnyWriteRunning() ||
+        projectState.snapshot?.projectSessionId !== snap.projectSessionId ||
+        snap.pointers.previewRev !== null || snap.project.skeletonId === "blank" ||
+        snap.needsRepair || snap.busyByOtherProcess || shell.isSyncPendingSnapshot(snap)) return;
     const token = makeTurnToken("v1");
     turnState.isBootstrapping = true;
     turnState.activeTurnToken = token;
-    turnState.activeTurnPhase = "后台验收 v1";
+    turnState.activeTurnPhase = "构建与验收 v1";
     shell.updateStatusChrome();
     try {
       const res = await desktop.ensureV1Bootstrapped({
@@ -975,7 +979,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           }
         }
       } else if (res?.errorCode === "TURN_CANCELLED") {
-        context.stream.addNote("agent", "已取消后台 v1 初始化（草稿仍可继续试玩和实时调手感）。", {
+        context.stream.addNote("agent", "已取消 v1 验收（草稿仍可继续试玩和实时调手感）。", {
           actionLabel: "重新初始化 v1",
           onAction: () => {
             if (projectState.snapshot && !shell.isAnyWriteRunning()) {
@@ -1058,24 +1062,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
     if (snap.project.engineId === "godot-4") {
       dom.welcomeOverlay.classList.add("hidden");
-      const st = await context.settings.refreshGodotStatus();
+      await context.settings.refreshGodotStatus();
       turnState.isBootstrapping = false;
       turnState.activeTurnPhase = null;
       shell.updateStatusChrome();
       context.settings.renderGodotUi();
-      const minimum = minimumGodotVersionForTemplate(snap.project.skeletonId);
-      if (st?.available && meetsGodotMinimumVersion(st.version, minimum)) {
-        context.stream.addNote(
-          "agent",
-          `已创建 Godot 4 项目「${snap.project.name}」。本机 Godot ${st.version ?? "4"} 与 Web 模板已就绪，正在后台构建并验收 v1…`,
-        );
-        await runBackgroundV1Bootstrap(snap);
-      } else {
-        context.stream.addNote(
-          "agent",
-          `已创建 Godot 4 项目「${snap.project.name}」。请按右侧引导完成本机 Godot ${minimum}+ 路径关联或下载 17 MB Web 导出模板，完成后即可自动构建试玩。`,
-        );
-      }
+      context.stream.addNote("agent", `已创建 Godot 4 项目「${snap.project.name}」。准备好 Godot 环境后，点击「构建并试玩 v1」即可开始构建。`);
       return;
     }
 
@@ -1098,9 +1090,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
                   : snap.project.engineId === "three-3d"
                     ? `${snap.project.name}（${tplMeta?.nameZh ?? "Three.js 3D 滑翔模板"}）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
                     : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
-    context.stream.addNote("agent", label, { subtext: "后台正在自动完成构建与双视口试玩验收（v1）…" });
+    context.stream.addNote("agent", label, { subtext: "可直接试玩。保存改动或主动生成可发布版本时才会运行自动验收。" });
     await context.preview.mountPreviewRevision({ captureFreeze: false });
-    await runBackgroundV1Bootstrap(snap);
+    turnState.isBootstrapping = false;
+    turnState.activeTurnPhase = null;
+    shell.updateStatusChrome();
   }
 
   async function startZeroKeyQuickStart(opts?: {
@@ -1253,19 +1247,13 @@ ${reason}`, 5400);
 
       if (snap.project.engineId === "godot-4" && snap.pointers.previewRev === null) {
         dom.welcomeOverlay.classList.add("hidden");
-        const st = await context.settings.refreshGodotStatus();
+        await context.settings.refreshGodotStatus();
         shell.updateStatusChrome();
         context.settings.renderGodotUi();
-        if (st?.available && !snap.needsRepair) {
-          await runBackgroundV1Bootstrap(snap);
-        }
         return;
       }
 
       await context.preview.mountPreviewRevision({ captureFreeze: false });
-      if (snap.pointers.previewRev === null && !snap.needsRepair) {
-        await runBackgroundV1Bootstrap(snap);
-      }
       shell.updateStatusChrome();
       context.settings.renderGodotUi();
     } catch (err) {
