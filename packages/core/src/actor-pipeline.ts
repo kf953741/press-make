@@ -449,6 +449,7 @@ export interface ProcessActorGlbOptions {
   styleMode?: ActorStyleMode;
   bakeSmoothNormals?: boolean;
   targetHeightMeters?: number;
+  maxTriangles?: number;
   autoRig?: boolean;
   configuredBlenderPath?: string;
   scriptPath?: string;
@@ -557,6 +558,15 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
   let bytes = input;
   let inspection = inspectActor(input, signal);
+  const maxTriangles = options.maxTriangles;
+  if (maxTriangles !== undefined && (!Number.isSafeInteger(maxTriangles) || maxTriangles < 100 || maxTriangles > 300_000)) {
+    throw new Error("Actor maxTriangles must be an integer from 100 to 300000");
+  }
+  const needsSimplify = maxTriangles !== undefined && inspection.triangleCount > maxTriangles;
+  if (needsSimplify && outputPath === inputPath) throw new Error("Triangle reduction requires a separate output path; original source is preserved");
+  if (needsSimplify && (inspection.skinCount > 0 || inspection.hasSkinningAttributes)) {
+    throw new Error("Cannot simplify a skinned actor automatically without risking its bone weights");
+  }
   let hasSmoothNormals = inspectGlbSmoothNormals(input);
   let mode: ProcessActorGlbResult["mode"] = "contract-sidecar";
   let blenderVersion: string | null = null;
@@ -566,7 +576,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     (wantsSmoothNormals && !hasSmoothNormals) ||
     styleMode !== "pbr",
   );
-  const needsBlender = options.autoRig || !inspection.pivotGrounded ||
+  const needsBlender = needsSimplify || options.autoRig || !inspection.pivotGrounded ||
     Math.abs((inspection.heightMeters ?? 0) - targetHeight) > 0.002 ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
@@ -586,6 +596,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
         const extraFlags = ["--style-mode", styleMode];
         if (options.bakeSmoothNormals) extraFlags.push("--bake-smooth-normals");
+        if (needsSimplify) extraFlags.push("--max-triangles", String(maxTriangles));
         const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
           cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
         });
@@ -601,9 +612,13 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         mode = "blender-normalized";
         blenderVersion = blender.version;
       } finally { await rm(temp, { recursive: true, force: true }); }
-    } else warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
+    } else if (needsSimplify) throw new Error("Blender 4.0+ is required to reduce this actor below its triangle budget");
+    else warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
   }
 
+  if (maxTriangles !== undefined && (inspection.triangleCount < 1 || inspection.triangleCount > maxTriangles)) {
+    throw new Error(`Processed actor did not meet its triangle budget: ${inspection.triangleCount} triangles, limit ${maxTriangles}`);
+  }
   const outputSha256 = sha256Hex(bytes);
   const rigMeta = inspectGlbRigMetadata(bytes, role, inspection);
   const contract = buildActorContractFromInspection({

@@ -3,7 +3,7 @@
 Usage (invoked by packages/core/src/actor-pipeline.ts):
   blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
     --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset> \
-    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals]
+    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N]
 """
 
 import json
@@ -37,6 +37,7 @@ def parse_args():
     style_mode = None
     bake_smooth_normals = False
     sidecar_out = None
+    max_triangles = None
     i = 6
     while i < len(args):
         flag = args[i]
@@ -55,6 +56,13 @@ def parse_args():
         elif flag == "--bake-smooth-normals":
             bake_smooth_normals = True
             i += 1
+        elif flag == "--max-triangles":
+            if i + 1 >= len(args):
+                raise RuntimeError("Missing value for --max-triangles")
+            max_triangles = int(args[i + 1])
+            if not 100 <= max_triangles <= 300000:
+                raise RuntimeError("--max-triangles must be between 100 and 300000")
+            i += 2
         elif flag == "--sidecar-out":
             if i + 1 >= len(args):
                 raise RuntimeError("Missing value for --sidecar-out")
@@ -72,7 +80,7 @@ def parse_args():
     if style_mode == "stylized-cel":
         bake_smooth_normals = True
 
-    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out
+    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles
 
 
 def clear_scene():
@@ -736,8 +744,43 @@ def update_actor_sidecar(sidecar_path: str, rig_meta: dict) -> None:
         stream.write("\n")
 
 
+def simplify_static_meshes(meshes, max_triangles):
+    """Preserve object boundaries, material slots and UVs. Never rebuild a rig here."""
+    def triangles(mesh):
+        mesh.data.calc_loop_triangles()
+        return len(mesh.data.loop_triangles)
+
+    counts = [triangles(mesh) for mesh in meshes]
+    total = sum(counts)
+    if total <= max_triangles:
+        return
+    if any(o.data.shape_keys or any(m.type == "ARMATURE" for m in o.modifiers) for o in meshes):
+        raise RuntimeError("Triangle budget cannot be reduced automatically on skinned or morph-target geometry")
+    # Keep small objects (wheels, emblems) present during simplification. Fail closed if it
+    # is impossible to satisfy the budget without erasing an independently authored part.
+    floors = [min(n, 24) for n in counts]
+    reserved = sum(floors)
+    if reserved >= max_triangles:
+        raise RuntimeError("Triangle budget is too low to preserve the separate parts")
+    scale = (max_triangles - reserved) / (total - reserved)
+    for mesh, original, floor in zip(meshes, counts, floors):
+        target = floor + math.floor((original - floor) * scale)
+        if original <= target:
+            continue
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = mesh
+        mesh.select_set(True)
+        mod = mesh.modifiers.new("PressMake realtime triangle budget", "DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.use_collapse_triangulate = True
+        mod.ratio = target / original
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        if triangles(mesh) < 1:
+            raise RuntimeError("Triangle reduction erased a separate mesh part")
+
+
 def main():
-    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out = parse_args()
+    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles = parse_args()
     assert_embedded(input_path)
     clear_scene()
     import_actor_scene(input_path)
@@ -747,6 +790,8 @@ def main():
     if not meshes:
         raise RuntimeError("Imported GLB has no mesh objects")
 
+    if max_triangles is not None:
+        simplify_static_meshes(meshes, max_triangles)
     normalize_meshes(meshes, target_height)
     if not armatures and role == "humanoid_actor" and auto_rig:
         arm_obj = build_canonical_humanoid_armature(target_height)

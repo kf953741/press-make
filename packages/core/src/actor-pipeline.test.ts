@@ -206,3 +206,31 @@ it("supplies the converter with an exclusive input snapshot and publishes those 
   expect(res.mode).toBe("blender-normalized");
   expect(await readFile(path.join(f.workspaceDir,res.outputPath))).toEqual(await readFile(path.join(f.workspaceDir,f.inputRelPath)));
 });
+
+it("requires a separate output before reducing an oversized source or touching a skinned actor", async () => {
+  const car = await readFile("packages/core/assets/art-kit/models/kart-fleet/kart_dart.glb");
+  const f = await fixture(car);
+  await expect(processActorGlbInWorkspace({ ...f, role:"vehicle_prop", maxTriangles:12000 }))
+    .rejects.toThrow(/separate output path/);
+  expect(sha256Hex(await readFile(path.join(f.workspaceDir,"actor.glb")))).toBe(sha256Hex(car));
+  const rider = await readFile("packages/engines/three-3d/templates/alpine-drift/assets/fb/riders/corvus-x/drifter.glb");
+  const r = await fixture(rider);
+  await expect(processActorGlbInWorkspace({ ...r, outputRelPath:"assets/reduced.glb", maxTriangles:100 }))
+    .rejects.toThrow(/skinned actor/);
+});
+
+it("locally optimizes an oversized static kart under the explicit cap while preserving its four wheel identities", async ({ skip }) => {
+  const blender = await discoverBlenderCli();
+  if (!blender.compatible || !blender.binaryPath) { skip(); return; }
+  const car = await readFile("packages/core/assets/art-kit/models/kart-fleet/kart_dart.glb");
+  const f = await fixture(car);
+  const result = await processActorGlbInWorkspace({ ...f, role:"vehicle_prop",
+    outputRelPath:"assets/reduced.glb", targetHeightMeters:1.25, maxTriangles:12000,
+    configuredBlenderPath:blender.binaryPath });
+  expect(result.mode).toBe("blender-normalized");
+  expect(result.inspection.triangleCount).toBeLessThanOrEqual(12000);
+  expect(result.inspection.triangleCount).toBeGreaterThan(0);
+  expect((result.contract.wheelNodes ?? []).map(s=>s.toLowerCase()).sort()).toEqual(["wheel_fl","wheel_fr","wheel_rl","wheel_rr"]);
+  expect(result.contract.rigStatus).toBe("articulated-wheels");
+  expect(sha256Hex(await readFile(path.join(f.workspaceDir,"actor.glb")))).toBe(sha256Hex(car));
+}, 45_000);
