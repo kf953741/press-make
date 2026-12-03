@@ -65,6 +65,7 @@ export {
 
 export { getPreviewGameServicesConfig, type PreviewGameServicesConfig } from "./preview-config.js";
 export { createCheckpointRetryNotice, type CheckpointRetryMessage } from "./retry-notice.js";
+export { createGameUndoHistory } from "./action-undo.js";
 
 export {
   LoopbackWsGameSdkAdapter,
