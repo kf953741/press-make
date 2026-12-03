@@ -384,7 +384,7 @@ export class PiCodingSession implements CodingSession {
       const customTools = [...filteredStage1Tools, ...dedupedExtra];
 
       const effectiveThinkingLevel =
-        mode === "text" ? (this.options.thinkingLevel ? "low" : undefined) : this.options.thinkingLevel;
+        mode === "text" ? (this.options.thinkingLevel ? "medium" : undefined) : this.options.thinkingLevel;
       const created = await createAgentSession({
         cwd: request.workspaceDir,
         modelRuntime: runtime,

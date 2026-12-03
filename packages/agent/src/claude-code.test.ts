@@ -1215,7 +1215,7 @@ if (isPlan) {
     expect(args[toolsIdx + 1]).toBe("");
     const effortIdx = args.indexOf("--effort");
     expect(effortIdx).toBeGreaterThanOrEqual(0);
-    expect(args[effortIdx + 1]).toBe("low");
+    expect(args[effortIdx + 1]).toBe("medium");
     expect(args).toContain("--permission-mode");
     expect(args).not.toContain("--mcp-config");
     expect(args).not.toContain("--resume");

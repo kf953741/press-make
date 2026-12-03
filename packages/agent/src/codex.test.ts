@@ -2087,7 +2087,7 @@ rl.on("line", (line) => {
       expect(captured.dynamicTools).toEqual([]);
       expect(captured.webSearch).toBe("disabled");
       expect(captured.blenderEnabled).toBe(false);
-      expect(captured.turnEffort).toBe("low");
+      expect(captured.turnEffort).toBe("medium");
       expect(captured.developerInstructions).toBe("DIRECTOR_ENHANCER_ONLY");
       expect(captured.developerInstructions).not.toContain("pressmake_submit_plan");
       expect(captured.developerInstructions).not.toContain("pressmake_ask_questionnaire");

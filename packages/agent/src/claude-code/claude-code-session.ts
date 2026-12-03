@@ -710,7 +710,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
       if (this.options.modelId?.trim()) {
         cliArgs.push("--model", this.options.modelId.trim());
       }
-      const effectiveEffort = mode === "text" ? "low" : this.options.effort;
+      const effectiveEffort = mode === "text" ? "medium" : this.options.effort;
       if (effectiveEffort) {
         cliArgs.push("--effort", effectiveEffort);
       }

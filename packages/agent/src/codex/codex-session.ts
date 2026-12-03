@@ -1382,7 +1382,7 @@ export class CodexCodingSession implements CodingSession {
         }
       }
 
-      const effectiveEffort = mode === "text" ? "low" : (this.options.reasoningEffort?.trim() || "medium");
+      const effectiveEffort = mode === "text" ? "medium" : (this.options.reasoningEffort?.trim() || "medium");
       turnStarting = true;
       const turnStart = await server.request<{ turn?: { id?: string } }>(
         "turn/start",
