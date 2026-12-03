@@ -120,6 +120,16 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
     expect(byPrompt.presetId).toBe("godot-forward-plus");
     expect(byPrompt.iblPreset).toBe("alpine-day");
     expect(byPrompt.wetReflections).toBe("ibl-only");
+
+    // Negation handling for Godot IBL and comma-restatement themes.
+    const noSnowGodot = resolveLookSpecForPrompt("Godot 4 3D coastal racer. Avoid snow and winter.");
+    expect(noSnowGodot.presetId).toBe("godot-forward-plus");
+    expect(noSnowGodot.worldTheme).toBe("coastal");
+    expect(noSnowGodot.iblPreset).toBe("golden-coast");
+
+    const commaRestate = resolveBriefFidelityPolicy("No beach, use alpine snowboarding", "stylized-cel");
+    expect(commaRestate.worldTheme).toBe("alpine");
+    expect(commaRestate.excludeCoastalKit).toBe(true);
   });
 
   it("routes strong wet-night / neon / cyberpunk / NFS cues to unbound-neon (Route A)", () => {

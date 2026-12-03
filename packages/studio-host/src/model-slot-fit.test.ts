@@ -26,4 +26,22 @@ describe("local static GLB slot preflight", () => {
     expect(() => assertModelSlotFit({ ...old, skinCount: 1 }, old)).toThrow(/骨骼/);
     expect(() => assertModelSlotFit(old, { ...old, animationCount: 1 })).toThrow(/动画/);
   });
+
+  it("rejects vertical floating or minor-axis inflation on wide flat props", () => {
+    const base = prop(1);
+    const flatBefore: GlbInspectionReport = {
+      ...base,
+      bounds: { min: [-5, 0, -1], max: [5, 0.2, 1], size: [10, 0.2, 2] },
+    };
+    const floatingAfter: GlbInspectionReport = {
+      ...base,
+      bounds: { min: [-5, 1.0, -1], max: [5, 1.2, 1], size: [10, 0.2, 2] },
+    };
+    const inflatedAfter: GlbInspectionReport = {
+      ...base,
+      bounds: { min: [-5, 0, -1], max: [5, 0.8, 1], size: [10, 0.8, 2] },
+    };
+    expect(() => assertModelSlotFit(flatBefore, floatingAfter)).toThrow(/尺寸或原点/);
+    expect(() => assertModelSlotFit(flatBefore, inflatedAfter)).toThrow(/尺寸或原点/);
+  });
 });

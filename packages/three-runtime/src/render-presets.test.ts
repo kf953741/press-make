@@ -597,6 +597,37 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
       });
       pipeline.dispose();
     });
+
+    it("escalates past mobile-portrait to low-capability for GPU-bound balanced-laptop workloads, yet restores balanced-laptop on flat CPU caps", () => {
+      const { renderer } = createMockWebGL2Renderer({ hasFloatFbo: true, maxSamples: 4, width: 800, height: 450, dpr: 2 });
+      const gpuBound = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        tier: "balanced-laptop", width: 800, height: 450, dpr: 2,
+        frameBudgetMs: 24, downgradeWindowFrames: 10, downgradeCooldownFrames: 10,
+      });
+      const sample = (p: ReturnType<typeof createCinemaPostPipeline>, ms: number, count: number) => {
+        for (let i = 0; i < count; i++) p.recordFrameTimeMs(ms);
+      };
+      // balanced-laptop -> mobile-portrait (still 50ms because renderScale 0.92 >= 0.90) -> escalates to low-capability -> drops to 18ms.
+      sample(gpuBound, 50, 10);
+      expect(gpuBound.getTelemetry().tier).toBe("mobile-portrait");
+      sample(gpuBound, 51, 10);
+      expect(gpuBound.getTelemetry()).toMatchObject({ tier: "low-capability", adaptiveQuality: "trial-lower-tier" });
+      sample(gpuBound, 18, 10);
+      expect(gpuBound.getTelemetry()).toMatchObject({ tier: "low-capability", adaptiveQuality: "sampling" });
+      gpuBound.dispose();
+
+      // Flat display/CPU cap across mobile-portrait and low-capability restores authored balanced-laptop and pauses.
+      const cpuCapped = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        tier: "balanced-laptop", width: 800, height: 450, dpr: 2,
+        frameBudgetMs: 24, downgradeWindowFrames: 10, downgradeCooldownFrames: 10,
+      });
+      sample(cpuCapped, 50, 10);
+      sample(cpuCapped, 50, 10);
+      expect(cpuCapped.getTelemetry().tier).toBe("low-capability");
+      sample(cpuCapped, 50, 10);
+      expect(cpuCapped.getTelemetry()).toMatchObject({ tier: "balanced-laptop", adaptiveQuality: "paused-unchanged-cadence" });
+      cpuCapped.dispose();
+    });
   });
 
   describe("createStudioIblEnvironment", () => {

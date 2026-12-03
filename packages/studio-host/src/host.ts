@@ -4671,6 +4671,22 @@ export class StudioHost {
       throw new Error("Blender conversion requires a tracked .blend input and .glb output");
     }
     return this.runVerifiedAssetWrite(req, `Convert ${inputRelPath} to ${outputRelPath}`, async (workspaceDir, signal) => {
+      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      const manifestPath = "src/assets.manifest.json";
+      let manifest: AssetsManifest | null = null;
+      let matchingModelSlots: AssetsManifest["slots"] = [];
+      let previousGlbBytes: Buffer | null = null;
+      try {
+        manifest = AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath)));
+        matchingModelSlots = manifest.slots.filter(
+          (slot) => slot.kind === "model3d" && slot.adoptedPath.toLowerCase() === outputRelPath.toLowerCase(),
+        );
+        if (matchingModelSlots.length > 0) {
+          previousGlbBytes = await ops.readBytes(outputRelPath, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal }).catch(() => null);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
       const result = await convertBlendToGlb({
         workspaceDir, inputRelPath, outputRelPath, signal,
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
@@ -4678,7 +4694,27 @@ export class StudioHost {
       if (result.inspection.fileBytes > MAX_MODEL3D_FILE_BYTES) {
         throw new Error(`Converted GLB exceeds the ${MAX_MODEL3D_FILE_BYTES}-byte 3D model limit`);
       }
-      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      if (manifest && matchingModelSlots.length > 0) {
+        if (previousGlbBytes) {
+          const beforeInspection = inspectGlbBuffer(previousGlbBytes, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal });
+          if (beforeInspection.valid && !beforeInspection.skinCount && !beforeInspection.animationCount && !beforeInspection.jointCount) {
+            assertModelSlotFit(beforeInspection, result.inspection);
+          }
+        }
+        const nextBytes = await ops.readBytes(outputRelPath, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal });
+        const nextHash = sha256Hex(nextBytes);
+        const matchIds = new Set(matchingModelSlots.map((slot) => slot.slotId));
+        const slots = manifest.slots.map((slot) =>
+          matchIds.has(slot.slotId)
+            ? {
+                ...slot,
+                adoptedHash: nextHash,
+                provenance: { source: "user-upload" as const, license: "See the source .blend file" },
+              }
+            : slot,
+        );
+        await ops.writeText(manifestPath, `${JSON.stringify({ ...manifest, slots }, null, 2)}\n`);
+      }
       let credits: string | null = null;
       try {
         credits = (await ops.readBytes("CREDITS.md", { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal })).toString("utf8");

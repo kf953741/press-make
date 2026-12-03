@@ -240,7 +240,10 @@ export function createFollowCamera3C(
       maxBoostFov,
       clearance: opts?.terrainClearance ?? (isLowDrift ? 1.25 : 1.45),
       driftLateralOffset: opts?.driftLateralOffset ?? 2.85,
-      portraitPullbackMax: opts?.portraitPullback ?? 2.6,
+      portraitPullbackMax:
+        typeof opts?.portraitPullback === "number" && Number.isFinite(opts.portraitPullback) && opts.portraitPullback >= 0
+          ? opts.portraitPullback
+          : 2.6,
     };
   };
 

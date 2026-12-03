@@ -34,6 +34,14 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(result.block).toContain('preset="standard-pbr" ibl="night-city"');
     expect(result.block).toContain('artMedium="paper"');
     expect(result.block).toContain("layered cut edges");
+
+    const daylightEdit = resolveInvokedSkills("Add a small origami prop and moonlight icon on the HUD", [], makeProject({
+      lookPreset: "standard-pbr",
+      worldTheme: "daylight-general",
+      sceneAuditPolicy: { lighting: "daylight", setting: "land" },
+    }));
+    expect(daylightEdit.block).toContain('preset="standard-pbr" ibl="alpine-day"');
+    expect(daylightEdit.block).not.toContain('artMedium="paper"');
   });
   it("injects Phase 4 Three.js world-craft guidance into fresh Three.js blank turns while preserving original blank & ExperienceProbe instructions", () => {
     const prompt = buildSystemPrompt(

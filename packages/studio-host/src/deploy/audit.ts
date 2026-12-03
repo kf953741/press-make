@@ -365,9 +365,11 @@ export async function verifyLiveDeployment(opts: VerifyLiveDeploymentOptions): P
   } else if (!baseUrl.pathname.endsWith("/")) {
     baseUrl.pathname += "/";
   }
-  const entryUrl = explicitEntry || entryPath === "index.html"
+  const entryUrl = explicitEntry
     ? suppliedUrl.toString()
-    : new URL(encodedEntry, baseUrl).toString();
+    : entryPath === "index.html"
+      ? baseUrl.toString()
+      : new URL(encodedEntry, baseUrl).toString();
   const markerPath = assertSafeRelativePosixPath(opts.markerPath ?? PUBLISH_RELEASE_MARKER_PATH);
   const markerUrl = new URL(encodePublishPath(markerPath), baseUrl).toString();
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
@@ -382,7 +384,8 @@ export async function verifyLiveDeployment(opts: VerifyLiveDeploymentOptions): P
     return { ...lastResult, failureReason: "Release marker does not match the publish audit" };
   }
   for (const rel of paths) {
-    if (!files.get(rel)?.bytes) {
+    const file = files.get(rel);
+    if (!file || (rel === entryPath && file.bytes <= 0)) {
       return { ...lastResult, failureReason: `Missing or empty audited entry or critical file: ${rel}` };
     }
   }

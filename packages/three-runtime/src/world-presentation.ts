@@ -704,7 +704,10 @@ export function createWorldPresentation(
   const look: CinemaLookPreset = opts.look ?? "stylized-cel";
   const skyMood = resolveSkyMood(look, opts.preset);
   const pal = SKY_PALETTES[skyMood];
-  const tier = opts.tier ?? detectRenderCapabilityTier(renderer);
+  const tier = opts.tier ?? detectRenderCapabilityTier(renderer, {
+    ...(opts.width !== undefined ? { width: opts.width } : {}),
+    ...(opts.height !== undefined ? { height: opts.height } : {}),
+  });
   const shadowsEnabled = opts.enableShadows ?? true;
   const shadowMapSize = resolveShadowMapSize(tier, opts.shadowMapSize);
   const shadowExtent = resolveShadowExtent(opts);

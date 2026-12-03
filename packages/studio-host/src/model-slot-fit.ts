@@ -18,9 +18,15 @@ export function assertModelSlotFit(before: GlbInspectionReport, after: GlbInspec
     const afterSize = after.bounds.size[axis];
     const expectedCenter = (before.bounds.min[axis] + before.bounds.max[axis]) / 2;
     const newCenter = (after.bounds.min[axis] + after.bounds.max[axis]) / 2;
-    if (Math.abs(afterSize - beforeSize) > Math.max(toleranceM * 0.25, beforeSize * 0.25) ||
-        Math.abs(newCenter - expectedCenter) > toleranceM) {
+    const sizeTolerance = Math.max(beforeSize * 0.25, Math.min(toleranceM * 0.25, Math.max(beforeSize * 0.5, 0.05)));
+    const centerTolerance = Math.min(toleranceM, Math.max(beforeSize * 0.25, 0.05));
+    if (Math.abs(afterSize - beforeSize) > sizeTolerance ||
+        Math.abs(newCenter - expectedCenter) > centerTolerance) {
       throw new Error("新模型与原模型的尺寸或原点偏移差异过大，可能堵住路径；请先在 3D 工具中校正比例、朝向与原点");
     }
+  }
+  const baseTolerance = Math.min(toleranceM, Math.max(before.bounds.size[1] * 0.2, 0.05));
+  if (Math.abs(after.bounds.min[1] - before.bounds.min[1]) > baseTolerance) {
+    throw new Error("新模型与原模型的尺寸或原点偏移差异过大，可能堵住路径；请先在 3D 工具中校正比例、朝向与原点");
   }
 }

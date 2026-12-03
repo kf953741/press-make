@@ -182,7 +182,7 @@ export function resolveWorldThemeForPrompt(
   artDirectionHint?: string,
 ): WorldThemeId {
   const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
-  const affirmative = stripNegatedClauses(combined);
+  const affirmative = affirmativeArtDirection(combined);
   const explicitNoCoastal = EXPLICIT_NO_COASTAL_CUE.test(combined);
   if (lookPreset === "unbound-neon" || hasWetNeonCue(combined)) return "urban-neon";
   if (ALPINE_CUE.test(affirmative)) return "alpine";
@@ -198,7 +198,7 @@ export function resolveBriefFidelityPolicy(
   artDirectionHint?: string,
 ): BriefFidelityPolicy {
   const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
-  const affirmative = stripNegatedClauses(combined);
+  const affirmative = affirmativeArtDirection(combined);
   const worldTheme = resolveWorldThemeForPrompt(prompt, lookPreset, artDirectionHint);
   const excludeCoastalKit =
     EXPLICIT_NO_COASTAL_CUE.test(combined) ||
@@ -297,19 +297,19 @@ export function resolveThemeArtKitMaterializeIds(
 
 function inferIblForPrompt(text: string, fallback: IblPresetId): IblPresetId {
   if (hasWetNeonCue(text)) return "night-city";
-  if (ALPINE_CUE.test(text)) return "alpine-day";
+  if (ALPINE_CUE.test(affirmativeArtDirection(text))) return "alpine-day";
   return fallback;
 }
 
 export function getLookSpecForPreset(
   presetId: LookPresetId,
-  opts?: { prompt?: string; iblPreset?: IblPresetId; worldTheme?: WorldThemeId; artDirectionHint?: string; artMedium?: ArtMedium },
+  opts?: { prompt?: string; iblPreset?: IblPresetId; worldTheme?: WorldThemeId; artDirectionHint?: string; artMedium?: ArtMedium | null },
 ): LookSpec {
   const text = (opts?.prompt ?? "").trim();
   const worldTheme = opts?.worldTheme ?? resolveWorldThemeForPrompt(text, presetId, opts?.artDirectionHint);
 
   if (presetId === "godot-forward-plus") {
-    const iblPreset = opts?.iblPreset ?? inferIblForPrompt(text, "golden-coast");
+    const iblPreset = opts?.iblPreset ?? inferIblForPrompt(`${opts?.artDirectionHint ?? ""}\n${text}`.trim(), "golden-coast");
     const isNight = iblPreset === "night-city";
     return LookSpecSchema.parse({
       schemaVersion: 1,
@@ -379,7 +379,11 @@ export function getLookSpecForPreset(
 
   if (presetId === "standard-pbr") {
     const affirmative = affirmativeArtDirection(`${opts?.artDirectionHint ?? ""}\n${text}`);
-    const medium = opts?.artMedium ? DISTINCT_MEDIA.find(([id]) => id === opts.artMedium) : findDistinctMedium(affirmative);
+    const medium = opts?.artMedium === null
+      ? undefined
+      : opts?.artMedium
+        ? DISTINCT_MEDIA.find(([id]) => id === opts.artMedium)
+        : findDistinctMedium(affirmative);
     const iblPreset = opts?.iblPreset ?? (NOCTURNAL_CUE.test(affirmative)
       ? "night-city" : worldTheme === "coastal" ? "golden-coast" : "alpine-day");
     const realisticSurfaceFamilies = medium ? []

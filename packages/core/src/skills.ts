@@ -468,9 +468,18 @@ export function resolveInvokedSkills(
             prompt,
             ...(worldTheme ? { worldTheme } : {}),
             ...(artDirectionHint ? { artDirectionHint } : {}),
-            ...(project.sceneAuditPolicy?.artMedium ? { artMedium: project.sceneAuditPolicy.artMedium } : {}),
-            ...(project.lookPreset === "standard-pbr" && project.sceneAuditPolicy?.lighting === "nocturnal"
-              ? { iblPreset: "night-city" } : {}),
+            ...(project.sceneAuditPolicy
+              ? { artMedium: project.sceneAuditPolicy.artMedium ?? null }
+              : {}),
+            ...(project.lookPreset === "standard-pbr" && project.sceneAuditPolicy?.lighting
+              ? {
+                  iblPreset: project.sceneAuditPolicy.lighting === "nocturnal"
+                    ? "night-city"
+                    : worldTheme === "coastal"
+                      ? "golden-coast"
+                      : "alpine-day",
+                }
+              : {}),
           })
         : resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
     : undefined;

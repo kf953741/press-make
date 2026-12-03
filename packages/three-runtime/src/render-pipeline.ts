@@ -496,9 +496,16 @@ export function createCinemaPostPipeline(
   let frameRingCount = 0;
   let framesSinceDowngrade = cooldownFrames;
   let lastRenderWallMs: number | null = null;
-  let downgradeTrial: { previousTier: RenderCapabilityTier; avgBeforeMs: number } | null = null;
+  let downgradeTrial: { previousTier: RenderCapabilityTier; avgBeforeMs: number; testedLowerGpuWork: boolean } | null = null;
   let adaptivePaused = false;
   let recoveredFrameCount = 0;
+
+  const reducesGpuWork = (prev: RenderCapabilityTier, next: RenderCapabilityTier): boolean => {
+    const a = RENDER_TIER_CONFIGS[prev];
+    const b = RENDER_TIER_CONFIGS[next];
+    return b.renderScale < a.renderScale || b.maxDpr < a.maxDpr ||
+      b.msaaSamples < a.msaaSamples || (a.postProcessEnabled && !b.postProcessEnabled);
+  };
 
   const getActiveConfig = (): RenderTierConfig => RENDER_TIER_CONFIGS[tier];
   const samplesForTier = () => caps.samples.find(count => count <= getActiveConfig().msaaSamples) ?? 0;
@@ -794,6 +801,21 @@ export function createCinemaPostPipeline(
       downgradeTrial = null;
       const meaningfulGainMs = Math.max(2, trial.avgBeforeMs * 0.08);
       if (avgMs > frameBudgetMs && trial.avgBeforeMs - avgMs < meaningfulGainMs) {
+        if (!trial.testedLowerGpuWork) {
+          const nextLower = getNextLowerTier(tier);
+          if (nextLower) {
+            const prevTier = tier;
+            downgradeTrial = {
+              previousTier: trial.previousTier,
+              avgBeforeMs: trial.avgBeforeMs,
+              testedLowerGpuWork: reducesGpuWork(trial.previousTier, nextLower),
+            };
+            resetPacingSamples();
+            applyTier(nextLower);
+            opts?.onTierDowngrade?.(nextLower, prevTier, avgMs);
+            return;
+          }
+        }
         // Interval is evidence of pacing, not of GPU load. If it did not
         // respond to fewer pixels, restore authored quality instead of
         // repeatedly degrading the picture.
@@ -807,7 +829,11 @@ export function createCinemaPostPipeline(
       const nextTier = getNextLowerTier(tier);
       if (nextTier) {
         const prevTier = tier;
-        downgradeTrial = { previousTier: prevTier, avgBeforeMs: avgMs };
+        downgradeTrial = {
+          previousTier: prevTier,
+          avgBeforeMs: avgMs,
+          testedLowerGpuWork: reducesGpuWork(prevTier, nextTier),
+        };
         resetPacingSamples();
         applyTier(nextTier);
         opts?.onTierDowngrade?.(nextTier, prevTier, avgMs);

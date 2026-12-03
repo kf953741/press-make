@@ -519,6 +519,11 @@ export async function adoptCandidateIntoSlot(params: {
     throw new AssetAdoptionError(`Unknown asset slot "${params.slotId}" in ${manifestRel}`);
   }
   const slot = manifest.slots[slotIdx]!;
+  if (slot.kind === "model3d") {
+    throw new AssetAdoptionError(
+      `Cannot adopt raster image candidate into 3D model slot "${slot.slotId}"; use the GLB model replacement flow`,
+    );
+  }
 
   const isFullBleedArtwork = slot.kind === "poster";
   if (slot.expectedWidth && slot.expectedHeight) {
