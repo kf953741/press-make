@@ -1447,7 +1447,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "cozy-garden",
     ]);
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
-    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue"]);
+    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue", "toy-warehouse-night-race"]);
     const godotTemplates = resolveTemplatesForEngine([], "godot-4");
     expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
 

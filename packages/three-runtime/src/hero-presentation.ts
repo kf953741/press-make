@@ -55,6 +55,8 @@ export interface HeroPresentationOptions {
   readonly look?: HeroLookMode;
   /** Optional paint accent color applied to untextured verified body_paint slots or fallback hero. */
   readonly accentColor?: THREE.ColorRepresentation;
+  /** Keep the artist's material colors/roles rather than applying the generic vehicle palette. */
+  readonly preserveAuthoredMaterials?: boolean;
   readonly targetHeight?: number;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
@@ -1411,7 +1413,7 @@ export function createHeroPresentation(
       }
 
       // Untextured verified vehicle material role: apply curated Route B / Route A high-contrast role upgrade.
-      if (assetKind === "vehicle" && role !== "generic") {
+      if (assetKind === "vehicle" && role !== "generic" && !opts.preserveAuthoredMaterials) {
         let cached = roleMatCache.get(role);
         if (!cached) {
           cached = createVerifiedRoleMaterial(role, look, scene, lighting, opts.accentColor);
@@ -2428,6 +2430,8 @@ export interface SeatedDriverMountOptions {
   readonly baseLean?: number;
   /** Auto-fit seat height & scale from vehicle bounds when seatOffset is omitted (default true). */
   readonly autoFit?: boolean;
+  /** Pre-posed imported art leans as one body; never infer a head or turn the whole pelvis as a head. */
+  readonly rigPolicy?: "named-pivots" | "whole-body";
   /** Internal/optional pre-computed local vehicle bounding box. */
   readonly fitBounds?: THREE.Box3;
 }
@@ -3153,7 +3157,7 @@ export function mountSeatedDriver(
   driver.userData.pressmakeRole = "driver";
   driver.userData.pressmakeVisibleDriver = true;
 
-  const builtInPivots = resolveChibiDriverPivots(driver);
+  const builtInPivots = opts.rigPolicy === "whole-body" ? null : resolveChibiDriverPivots(driver);
   let torsoPivot: THREE.Object3D;
   let headPivot: THREE.Object3D;
   let leftArmPivot: THREE.Object3D | null = null;
@@ -3182,6 +3186,7 @@ export function mountSeatedDriver(
         mesh.castShadow = true;
         mesh.receiveShadow = true;
       }
+      if (opts.rigPolicy === "whole-body") return;
       const n = (obj.name || "").toLowerCase();
       if (!foundTorso && /(?:spine|torso|chest|upperbody)/.test(n)) foundTorso = obj;
       if (!foundHead && /(?:head|helmet|neck)/.test(n)) foundHead = obj;
@@ -3249,7 +3254,7 @@ export function mountSeatedDriver(
       if (headPivot === torsoPivot) {
         torsoPivot.rotation.set(
           baseTorsoRot.x + curTorsoPitch,
-          baseTorsoRot.y + curHeadYaw,
+          baseTorsoRot.y + (opts.rigPolicy === "whole-body" ? 0 : curHeadYaw),
           baseTorsoRot.z + curTorsoRoll,
         );
       } else {

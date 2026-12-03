@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#111824" />
+  <title>玩具仓库夜赛</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./assets/style.css" />
+</head>
+<body>
+  <main id="game-shell" class="game-shell" data-phase="menu">
+    <div id="three-root" class="three-root"></div>
+    <header class="top">
+      <div class="identity"><span class="check-mark" aria-hidden="true">▦</span><span>玩具仓库<span class="edition">夜赛</span></span></div>
+      <div class="race-readout" id="race-readout" hidden>
+        <div><small>名次</small><strong id="rank">3</strong><span> / 4</span></div>
+        <div><small>圈数</small><strong id="lap">1</strong><span> / 1</span></div>
+        <div class="time"><small>用时</small><strong id="clock">00.00</strong></div>
+      </div>
+      <div class="utility"><button id="btn-mute" aria-pressed="false" aria-label="静音">♪</button><button id="btn-hud-restart" aria-label="重新比赛" title="重新比赛" hidden>↻</button></div>
+    </header>
+    <div class="progress" id="progress" hidden><i id="progress-fill"></i></div>
+    <section id="menu" class="panel">
+      <p class="eyebrow">TOY DEPOT / NIGHT RACE</p>
+      <h1>玩具仓库<br/><em>夜赛</em></h1>
+      <p class="race-format" id="race-format">原创玩具车手 · 一圈定胜负</p>
+      <button id="btn-start" class="primary">开始比赛 <span aria-hidden="true">→</span></button>
+    </section>
+    <div class="race-bottom" id="race-bottom" hidden>
+      <div class="map-frame"><canvas id="map" width="196" height="148" aria-label="赛道小地图"></canvas></div>
+      <div class="speed" id="speed-panel"><strong id="speed">000</strong><span>KM/H</span><div class="energy"><i id="energy-fill"></i></div></div>
+    </div>
+    <div id="race-message" class="race-message" hidden>
+      <div id="status" role="status"></div><div id="hint"></div>
+    </div>
+    <div class="touch-controls" id="touch-controls" hidden>
+      <div class="steering">
+        <button data-pm-action="left" data-control="ArrowLeft" aria-label="左转">‹</button>
+        <button data-pm-action="right" data-control="ArrowRight" aria-label="右转">›</button>
+        <button class="brake" data-pm-action="brake" data-control="ArrowDown">刹车</button>
+      </div>
+      <div class="pedals">
+        <button id="nitro" data-pm-action="nitro" data-control="KeyX" hidden>氮气</button>
+        <button class="drift" data-pm-action="drift" data-control="Space">漂移</button>
+        <button class="gas" data-pm-action="move-forward" data-control="ArrowUp">油门</button>
+      </div>
+    </div>
+    <section id="result" class="panel result" hidden>
+      <p class="eyebrow">TOY DEPOT / RACE RESULT</p>
+      <h2 id="result-title"></h2>
+      <ol id="result-order"></ol>
+      <button id="btn-restart" class="primary">再跑一圈 <span aria-hidden="true">↻</span></button>
+    </section>
+    <p id="unavailable" class="panel" hidden>当前设备无法开启 3D。请在支持 WebGL 2 的浏览器中打开。</p>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>

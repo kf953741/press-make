@@ -156,3 +156,8 @@ export function createGameSdk(options?: CreateGameSdkOptions): GameSdkClient {
   }
   throw new PressMakeGameSdkError("invalid_option", `Unsupported Game SDK mode: ${String(mode)}`);
 }
+
+export {
+  createFixedStepPresentation, lerpPresentationAngle, lerpPresentationValue,
+  type FixedStepPresentation,
+} from "./fixed-step-presentation.js";

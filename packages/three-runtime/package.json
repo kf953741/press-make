@@ -105,6 +105,10 @@
       "types": "./dist/hero-presentation.d.ts",
       "import": "./dist/hero-presentation.js"
     },
+    "./kart-fleet-art": {
+      "types": "./dist/kart-fleet-art.d.ts",
+      "import": "./dist/kart-fleet-art.js"
+    },
     "./kart-drift-physics": {
       "types": "./dist/kart-drift-physics.d.ts",
       "import": "./dist/kart-drift-physics.js"

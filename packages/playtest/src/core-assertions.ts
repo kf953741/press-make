@@ -1354,6 +1354,16 @@ export async function withQualityGameplayInput(
   }
 }
 
+/** Construct a page expression: a HUD canvas is not a ready game when the profile requires a hook. */
+export function inPageBootReady(requireHook: boolean): string {
+  return `(async () => {
+    const h = window.__PRESSMAKE__;
+    if (typeof h?.isReady === "function" && !(await h.isReady())) return false;
+    if (typeof h?.getSnapshot === "function") return true;
+    return ${!requireHook} && !!document.querySelector("canvas");
+  })()`;
+}
+
 export const IN_PAGE_PROBE_RUNTIME_FN = `(() => {
   const canvas = document.createElement("canvas");
   const gl2 = canvas.getContext("webgl2");

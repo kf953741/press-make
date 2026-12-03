@@ -319,3 +319,5 @@ export {
   type KartInputStateHandle,
   type KartKeyBindings,
 } from "./kart-drift-physics.js";
+
+export { inspectKartFleetPair, loadKartFleetRacer, type KartFleetRacerOptions } from "./kart-fleet-art.js";
