@@ -308,6 +308,50 @@ describe("@pressmake/agent — BYOK presets, Codex CLI app-server, dual-channel 
     expect(output).not.toMatch(/long-password|YWJjZGVm|user:/);
   });
 
+  it("streams ordinary Chinese/English commentary immediately with zero tail holdback while still redacting nested and repeated split secrets", () => {
+    const redactor = new StreamingSecretRedactor([
+      "AIzaSyDummyGoogleKey1234567890abcdef",
+      "vx_live_secret_token_9876543210",
+      "token1",
+      "token1_extended_secret",
+      "AAAA",
+    ]);
+    // Regression for live UI mid-word truncation ("你看到的那版用了手工车架和程序化车手。 Vo"):
+    const prose = "你看到的那版用了手工车架和程序化车手。 Voxa 刚生成的模型已完成切分并准备换装。";
+    expect(redactor.push(prose)).toBe(prose);
+    expect(redactor.flush()).toBe("");
+
+    // Overlapping prefix secrets split right at the shorter secret boundary MUST NOT leak the longer suffix!
+    let nestedOut = "";
+    nestedOut += redactor.push("before token1");
+    nestedOut += redactor.push("_extended_secret after");
+    nestedOut += redactor.flush();
+    expect(nestedOut).toBe("before [REDACTED_SECRET] after");
+
+    // Repeated-character secret MUST NOT leak leading characters
+    let repeatOut = "";
+    repeatOut += redactor.push("x AAAA");
+    repeatOut += redactor.push(" y");
+    repeatOut += redactor.flush();
+    expect(repeatOut).toBe("x [REDACTED_SECRET] y");
+
+    // Split generic credential keywords (`sk-`, `AIza`, `Bearer `, `api_key =`) across 1-char pushes still redact cleanly
+    for (const sample of [
+      "key = secret123\nok",
+      "api_key: supersecret\nok",
+      "Bearer my-jwt-token-xyz\nok",
+      "sk-1234567890abcdef1234\nok",
+      "AIzaSy0123456789abcdefghijk\nok",
+    ]) {
+      const r = new StreamingSecretRedactor();
+      let streamed = "";
+      for (const ch of sample) streamed += r.push(ch);
+      streamed += r.flush();
+      expect(streamed).toBe(redactSecrets(sample));
+      expect(streamed).toContain("[REDACTED_SECRET]");
+    }
+  });
+
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true });
   });

@@ -159,9 +159,17 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
     }, (event) => events.push(event));
 
     expect(result.disposition).toBe("settled");
-    expect(events.map((event) => event.type)).toEqual([
-      "tool_started", "tool_finished", "assistant_delta",
-    ]);
+    const toolStartIdx = events.findIndex((event) => event.type === "tool_started");
+    const toolFinishIdx = events.findIndex((event) => event.type === "tool_finished");
+    expect(toolStartIdx).toBeGreaterThan(0);
+    expect(toolFinishIdx).toBeGreaterThan(toolStartIdx);
+    const beforeToolText = events
+      .slice(0, toolStartIdx)
+      .filter((event) => event.type === "assistant_delta")
+      .map((event) => event.text)
+      .join("");
+    // Safe prefix before the secret streams immediately without leaking any character of the split secret
+    expect(beforeToolText).toBe("before ");
     const streamed = events.filter((event) => event.type === "assistant_delta");
     expect(streamed.map((event) => event.text).join("")).toBe("before [REDACTED_SECRET] after");
   });

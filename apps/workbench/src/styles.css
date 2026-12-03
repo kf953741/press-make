@@ -2321,6 +2321,11 @@ select:focus-visible {
   gap: 6px;
 }
 
+.live-stream-card .agent-prose {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .live-stream-head {
   display: flex;
   align-items: center;
