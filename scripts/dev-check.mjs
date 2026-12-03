@@ -37,7 +37,7 @@ const splitNul = (text) => text ? text.replace(/\0$/, "").split("\0") : [];
 const git = (cwd, ...args) => {
   const proc = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
   if (proc.error) throw proc.error;
-  if (proc.status !== 0 || proc.stderr.trim()) throw new Error(proc.stderr.trim() || "Git could not safely resolve the requested comparison.");
+  if (proc.status !== 0) throw new Error(proc.stderr.trim() || "Git could not safely resolve the requested comparison.");
   return proc.stdout;
 };
 const diffFlags = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--find-renames", "--find-copies", "--name-status", "-z"];
@@ -149,7 +149,13 @@ function main() {
     throw new Error("Full checks required; nothing ran. Re-run with --apply --allow-full to opt in.");
   }
   for (const [program, ...args] of plan.commands) {
-    const proc = spawnSync(program, args, { cwd: root, stdio: "inherit" });
+    const isWindowsPnpm = process.platform === "win32" && program === "pnpm";
+    const resolvedProgram = program === "node" ? process.execPath : isWindowsPnpm ? "pnpm.cmd" : program;
+    const proc = spawnSync(resolvedProgram, args, {
+      cwd: root,
+      stdio: "inherit",
+      ...(isWindowsPnpm ? { shell: true } : {}),
+    });
     if (proc.error) throw proc.error;
     if (proc.status !== 0) {
       process.exitCode = proc.status ?? 1;

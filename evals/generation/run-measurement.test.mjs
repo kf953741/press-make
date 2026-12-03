@@ -80,3 +80,24 @@ test("rejects unverified checkout and invalid case, model, effort, timeout, or d
   writeFileSync(path.join(repo, "dirty-file"), "uncommitted");
   assert.match(plan().stderr, /requires a clean checkout/);
 });
+
+test("enforces model, effort, direction, and empty expect-source-head validation in live mode too", (t) => {
+  const { root, repo } = fixture(t);
+  const runLive = (...args) => spawnSync(
+    process.execPath,
+    [path.join(repo, "evals", "generation", "run.mjs"), "--case", brief.id, "--out", path.join(root, "out-never-created"), ...args],
+    { cwd: root, encoding: "utf8" },
+  );
+  const emptyDir = path.join(root, "empty-dir.txt");
+  writeFileSync(emptyDir, "   \n");
+  for (const [proc, pattern] of [
+    [runLive("--model", " gpt-6.2-sol "), /model ID/],
+    [runLive("--effort", "fast"), /--effort must be/],
+    [runLive("--direction", emptyDir), /nonempty UTF-8/],
+    [runLive("--expect-source-head", ""), /must not be empty/],
+  ]) {
+    assert.notEqual(proc.status, 0);
+    assert.match(proc.stderr, pattern);
+    assert.ok(!existsSync(path.join(root, "out-never-created")));
+  }
+});

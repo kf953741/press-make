@@ -176,6 +176,17 @@ describe("native generation report comparator", () => {
       expect(run()).toContain("not an exact time-to-seal measurement");
       expect(readFileSync(a, "utf8")).toBe(before);
       expect(readFileSync(b, "utf8")).toBe(after);
+
+      // Native runtime emits turn_settled; comparator must recognize it as playableCommitEventMs.
+      const settledBefore = report();
+      settledBefore.milestones.push({ event: "turn_settled", elapsedMs: 8580 });
+      const settledAfter = report("medium", 4590);
+      settledAfter.milestones.push({ event: "turn_settled", elapsedMs: 4500 });
+      const settledCmp = compareGenerationReports(settledBefore, settledAfter);
+      expect(settledCmp.comparable).toBe(true);
+      expect(settledCmp.before.timing.playableCommitEventMs).toBe(8580);
+      expect(settledCmp.after.timing.playableCommitEventMs).toBe(4500);
+      expect(settledCmp.timingComparison).toMatchObject({ metric: "playableCommitEventMs", afterMinusBeforeMs: -4080 });
     } finally {
       rmSync(dir, { force: true, recursive: true });
     }

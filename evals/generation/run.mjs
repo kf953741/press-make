@@ -27,22 +27,24 @@ if ((!planOnly && !values.out) || !item || ![item.id, item.prompt, item.watchFor
 if (planOnly && !values["expect-source-head"]) {
   throw new Error("--plan-only requires --expect-source-head <commit>.");
 }
-if (planOnly && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
+if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
   throw new Error("--model must be a nonempty model ID without whitespace.");
 }
-if (planOnly && !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) {
+if (!["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) {
   throw new Error("--effort must be none, minimal, low, medium, high, xhigh, or max; provider-specific support is not checked offline.");
 }
 const git = (...args) => execFileSync("git", args, {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim();
 const sourceHead = git("rev-parse", "HEAD");
 const sourceDirty = Boolean(git("status", "--porcelain"));
-if (values["expect-source-head"]) {
-  const expected = git("rev-parse", "--verify", "--end-of-options", values["expect-source-head"] + "^{commit}");
+if (values["expect-source-head"] !== undefined) {
+  const expectedRef = values["expect-source-head"].trim();
+  if (!expectedRef) throw new Error("--expect-source-head must not be empty.");
+  const expected = git("rev-parse", "--verify", "--end-of-options", expectedRef + "^{commit}");
   if (expected !== sourceHead || sourceDirty) throw new Error("The benchmark requires a clean checkout of the expected source commit. Build each comparison side in its own worktree.");
 }
 const directionBytes = values.direction !== undefined ? await readFile(values.direction) : null;
-const direction = directionBytes === null ? "" : new TextDecoder("utf-8", { fatal: planOnly, ignoreBOM: true }).decode(directionBytes).trim();
-if (planOnly && directionBytes !== null && !direction) {
+const direction = directionBytes === null ? "" : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(directionBytes).trim();
+if (directionBytes !== null && !direction) {
   throw new Error("--direction must contain nonempty UTF-8 text.");
 }
 const prompt = direction ? item.prompt + "\n\n制作指导\n" + direction : item.prompt;
@@ -90,7 +92,8 @@ const host = new StudioHost({
     hostToolCallbacks: { playtestCandidate: options.playtestCandidate },
   }),
 });
-const started = Date.now();
+const startedPerf = performance.now();
+const elapsedSinceStartMs = () => Math.max(0, Math.round(performance.now() - startedPerf));
 const report = {
   case: item, ...identity, inputHash,
   toolCalls: {},
@@ -98,18 +101,21 @@ const report = {
   phaseElapsedMs: {},
   runtimePhaseDurations: [],
 };
+let measuringTurn = false;
 host.subscribe(({ event }) => {
+  if (!measuringTurn) return;
+  const elapsed = elapsedSinceStartMs();
   if (event.type === "tool_started") {
     report.toolCalls[event.toolName] = (report.toolCalls[event.toolName] ?? 0) + 1;
-    console.log("tool", event.toolName, Math.round((Date.now() - started) / 1000));
+    console.log("tool", event.toolName, Math.round(elapsed / 1000));
   }
   if (["build_finished", "playtest_finished"].includes(event.type) && Number.isFinite(event.durationMs)) {
     report.runtimePhaseDurations.push({ event: event.type, durationMs: event.durationMs });
   }
-  if (["turn_started", "validation_finished", "build_finished", "playtest_finished",
-    "ai_repair_started", "turn_failed", "turn_committed"].includes(event.type)) {
-    report.milestones.push({ event: event.type, elapsedMs: Date.now() - started });
-    console.log("stage", event.type, Math.round((Date.now() - started) / 1000));
+  if (["turn_started", "build_finished", "playtest_finished",
+    "ai_repair_started", "turn_failed", "turn_settled"].includes(event.type)) {
+    report.milestones.push({ event: event.type, elapsedMs: elapsed });
+    console.log("stage", event.type, Math.round(elapsed / 1000));
   }
 });
 const measure = async (phase, fn) => {
@@ -136,12 +142,14 @@ try {
   timer = setTimeout(() => {
     expired = true;
     void host.cancelActiveTurn({ turnToken: token }).catch(() => {});
-  }, Math.max(1, minutes * 60_000 - (Date.now() - started)));
+  }, Math.max(1, minutes * 60_000 - elapsedSinceStartMs()));
+  measuringTurn = true;
   const result = await measure("submitTurn", () => host.submitAgentTurn({
     projectId: state.project.projectId, projectSessionId: state.projectSessionId,
     expectedRevision: state.pointers.previewRev ?? 0, expectedCasVersion: state.pointers.casVersion,
     prompt, turnToken: token, maxAiRepairRounds: 2,
   }));
+  measuringTurn = false;
   report.status = result.committed ? "playable" : expired ? "timeout" : "failed";
   report.usage = result.usage;
   report.error = result.errorMessage;
@@ -152,9 +160,10 @@ try {
   report.status = expired ? "timeout" : "failed";
   report.error = String(error);
 } finally {
+  measuringTurn = false;
   clearTimeout(timer);
   await measure("closeProject", () => host.closeProject());
-  report.elapsedMs = Date.now() - started;
+  report.elapsedMs = elapsedSinceStartMs();
   await writeFile(path.join(root, "report.json"), JSON.stringify(report, null, 2) + "\n");
 }
 console.log(JSON.stringify({ case: item.id, status: report.status, elapsedMs: report.elapsedMs, report: path.join(root, "report.json") }));

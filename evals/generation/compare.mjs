@@ -1,5 +1,6 @@
 // Read-only comparator for report.json files emitted by run.mjs. No provider, project or CAS access.
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -95,7 +96,8 @@ function timingOf(report) {
     ms(v.elapsedMs) && (i === 0 || rows[i - 1].elapsedMs <= v.elapsedMs) &&
     (finished === null || v.elapsedMs <= finished));
   const durations = name => validOrder ? rows.filter(v => v.event === name).map(v => v.elapsedMs) : [];
-  const commit = durations("turn_committed");
+  const settled = durations("turn_settled");
+  const commit = settled.length > 0 ? settled : durations("turn_committed");
   return {
     reportFinishedMs: finished,
     milestoneOrderValid: validOrder,
@@ -249,7 +251,16 @@ export function formatGenerationComparison(r) {
     "", ...side("After", r.after), "", "## Limits", ...r.uncertainty.map(s => "- " + s), ""].join("\n");
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isDirectEntrypoint()) {
   try {
     const { values } = parseArgs({ options: { before: { type: "string" }, after: { type: "string" }, json: { type: "boolean" } } });
     if (!values.before || !values.after)

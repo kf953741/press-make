@@ -1,35 +1,66 @@
 // Re-run a committed generation receipt without snapshotting/building a live workspace.
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
 const HELP = "Usage: node scripts/replay-receipt.mjs --receipt <native report.json> [--project <closed archive>] " +
-  "[--revision <number>] [--run --out <fresh external dir> [--measure-frame-cadence]]";
+  "[--revision <number>] [--run --out <fresh external dir> [--measure-frame-cadence] [--require-same-source-head]]";
 const digest = v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const sha1 = v => typeof v === "string" && /^[a-f0-9]{40}$/.test(v);
 const scriptPath = fileURLToPath(import.meta.url);
+const repoRoot = path.resolve(path.dirname(scriptPath), "..");
 const json = async p => JSON.parse(await readFile(p, "utf8"));
+
+function readCurrentRepoState() {
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
+    const dirty = Boolean(execFileSync("git", ["status", "--porcelain"], { cwd: repoRoot, encoding: "utf8" }).trim());
+    return { replaySourceHead: sha1(head) ? head : null, replaySourceDirty: dirty };
+  } catch {
+    return { replaySourceHead: null, replaySourceDirty: null };
+  }
+}
+
+async function copyTreeWritable(srcDir, dstDir) {
+  await mkdir(dstDir, { mode: 0o700 });
+  const entries = await readdir(srcDir);
+  for (const name of entries) {
+    const src = path.join(srcDir, name);
+    const dst = path.join(dstDir, name);
+    const st = await lstat(src);
+    if (st.isSymbolicLink()) throw new Error(`Refusing symlink inside sealed artifact tree: ${src}`);
+    if (st.isDirectory()) await copyTreeWritable(src, dst);
+    else if (st.isFile()) {
+      await copyFile(src, dst);
+      await chmod(dst, 0o600);
+    } else throw new Error(`Refusing special file inside sealed artifact tree: ${src}`);
+  }
+}
 
 export function parseReplayArgs(argv) {
   const { values } = parseArgs({ args: argv, options: {
     receipt: { type: "string" }, project: { type: "string" }, revision: { type: "string" },
     out: { type: "string" }, run: { type: "boolean" }, "measure-frame-cadence": { type: "boolean" },
+    "require-same-source-head": { type: "boolean" },
     help: { type: "boolean", short: "h" },
   } });
   if (values.help) return { help: true };
   if (!values.receipt?.trim()) throw new Error(HELP);
   if (values.project !== undefined && !values.project.trim()) throw new Error("--project must not be empty.");
   if (values.run && !values.out?.trim()) throw new Error("A live replay requires --run --out <fresh external dir>.");
-  if (!values.run && (values.out !== undefined || values["measure-frame-cadence"]))
-    throw new Error("--out and --measure-frame-cadence require explicitly asking for --run.");
+  if (!values.run && (values.out !== undefined || values["measure-frame-cadence"] || values["require-same-source-head"]))
+    throw new Error("--out, --measure-frame-cadence, and --require-same-source-head require explicitly asking for --run.");
   const revision = values.revision === undefined ? undefined : Number(values.revision);
   if (revision !== undefined && (!/^[1-9]\d*$/.test(values.revision) || !Number.isSafeInteger(revision)))
     throw new Error("--revision must be a positive integer.");
   return { receipt: path.resolve(values.receipt), project: values.project ? path.resolve(values.project) : undefined,
     revision, out: values.out ? path.resolve(values.out) : undefined, run: Boolean(values.run),
-    measureFrameCadence: Boolean(values["measure-frame-cadence"]) };
+    measureFrameCadence: Boolean(values["measure-frame-cadence"]),
+    requireSameSourceHead: Boolean(values["require-same-source-head"]) };
 }
 
 export function checkExternalOutput(root, candidate, pathOps = path) {
@@ -59,6 +90,7 @@ async function copiedLedger(core, projectRoot, projectId, saved, expectedDigest,
   const before = await lstat(db, { bigint: true });
   const copy = path.join(temp, "ledger.sqlite");
   await copyFile(db, copy);
+  await chmod(copy, 0o600);
   const after = await lstat(db, { bigint: true });
   await noLiveLedgerSidecars(db);
   if (!sameFileStat(before, after)) throw new Error("Ledger changed while reading. Retry on a closed archive.");
@@ -144,15 +176,20 @@ export async function replayReceipt(args) {
       suggestedReplayArgv: [process.execPath, scriptPath, "--receipt", receiptPath, "--project", projectRoot,
         "--revision", String(revision.revision), "--run", "--out", "<fresh-external-dir>"] };
 
-    // Reverify an isolated file copy. The browser never serves from the original CAS.
+    // Reverify an isolated writable copy so read-only frozen archives never fail WAL or scratch cleanup.
     const staged = path.join(temp, "files");
-    await cp(original.filesDir, staged, { recursive: true, errorOnExist: true, force: false });
+    await copyTreeWritable(original.filesDir, staged);
     const artifact = { manifest: manifest.canonicalManifest, artifactDigestHex: manifest.artifactDigestHex,
       artifactDigestLabel: manifest.artifactDigestLabel, outDir: staged, durationMs: 0, warnings: [] };
     await protocolNode.verifyBuiltArtifactOnDisk(artifact);
     const { PlaywrightPlaytestRunner } = await import("../packages/playtest/dist/index.js");
     const runner = new PlaywrightPlaytestRunner();
     if (runner.suiteVersion !== prior.testSuiteVersion) throw new Error("Current runner has a different suite version; exact replay refused.");
+    const { replaySourceHead, replaySourceDirty } = readCurrentRepoState();
+    const sameSourceHead = replaySourceHead !== null && replaySourceDirty === false && replaySourceHead === receipt.sourceHead;
+    if (args.requireSameSourceHead && !sameSourceHead) {
+      throw new Error(`Current checkout (${replaySourceHead ?? "unknown"}, dirty=${replaySourceDirty}) does not match receipt sourceHead (${receipt.sourceHead}); exact suite-commit replay refused.`);
+    }
     await core.assertNoSymlinkPath(path.dirname(externalOutput), { leaf: "directory" });
     await mkdir(externalOutput); // No recursive creation or overwrite.
     await core.assertNoSymlinkPath(externalOutput, { leaf: "directory" });
@@ -164,7 +201,8 @@ export async function replayReceipt(args) {
     if (replay.artifactDigestHex !== identity.artifactDigestHex) throw new Error("Fresh replay unexpectedly reported a different artifact.");
     const result = { status: replay.promotable && replay.verificationLevel === "gameplay_verified"
       ? "replayed_gameplay_verified" : "replayed_not_gameplay_verified",
-      browserRun: true, ...identity, replayEvidenceId: replay.evidenceId, verificationLevel: replay.verificationLevel,
+      browserRun: true, ...identity, replaySourceHead, replaySourceDirty, sameSourceHead,
+      replayEvidenceId: replay.evidenceId, verificationLevel: replay.verificationLevel,
       promotable: replay.promotable, assertionsPassed: replay.assertions.filter(x => x.passed).length,
       assertionsTotal: replay.assertions.length, failed: replay.assertions.filter(x => !x.passed)
         .map(x => ({ id: x.id, viewport: x.viewportId, mandatory: x.mandatory })),
@@ -174,7 +212,16 @@ export async function replayReceipt(args) {
   } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(scriptPath);
+  } catch {
+    return path.resolve(process.argv[1]) === scriptPath;
+  }
+}
+
+if (isDirectEntrypoint()) {
   try {
     const args = parseReplayArgs(process.argv.slice(2));
     if (args.help) process.stdout.write(HELP + "\n");

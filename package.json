@@ -11,7 +11,7 @@
     "build": "pnpm -r --if-present build",
     "dev:ui": "pnpm --filter @pressmake/desktop dev:ui",
     "typecheck": "pnpm -r --if-present typecheck",
-    "test": "vitest run",
+    "test": "vitest run && node --test scripts/dev-check.test.mjs evals/generation/run-measurement.test.mjs",
     "test:watch": "vitest",
     "clean": "pnpm -r --if-present clean"
   },

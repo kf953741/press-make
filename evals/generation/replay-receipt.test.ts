@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +39,15 @@ describe("sealed receipt replay flags and archive protection", () => {
     const bad = spawnSync(process.execPath, [script, "--publish"], { encoding: "utf8" });
     expect(bad.status).toBe(1);
     expect(bad.stderr).toMatch(/Unknown|Unexpected/);
+
+    // Symlinked CLI invocation must still run rather than silently exiting 0.
+    const linkDir = mkdtempSync(path.join(tmpdir(), "pressmake-replay-link-"));
+    try {
+      const linkPath = path.join(linkDir, "replay-link.mjs");
+      symlinkSync(script, linkPath);
+      const viaLink = execFileSync(process.execPath, [linkPath, "--help"], { encoding: "utf8" });
+      expect(viaLink).toContain("--require-same-source-head");
+    } finally { rmSync(linkDir, { recursive: true, force: true }); }
   });
 
   it("does not create output within a receipt archive even if the input report is invalid", () => {
