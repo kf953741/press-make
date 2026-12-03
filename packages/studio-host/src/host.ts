@@ -10,6 +10,8 @@ import { assertModelSlotFit } from "./model-slot-fit.js";
 import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
+  EnhancePromptRequestSchema,
+  EnhancePromptResultSchema,
   ExecutionPlanProposalSchema,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
@@ -20,10 +22,14 @@ import {
   assertTrackedSourcePath,
   isDeployCredentialId,
   evaluatePromotionGate,
+  buildDirectorPromptEnhancerMessages,
   buildSlotImagePrompt,
   formatArtDirectionImagePrompt,
+  formatDirectorSpecPromptBlock,
   inferSlotAspectRatio,
   formatQuestionnaireAnswers,
+  resolveLookSpecForPrompt,
+  resolveWorldThemeForPrompt,
   type ArtDirection,
   type AssetCandidate,
   type BriefFidelityPolicy,
@@ -36,6 +42,9 @@ import {
   type CodingSkill,
   type CodingSession,
   type DesignConstraints,
+  type EngineId,
+  type EnhancePromptRequest,
+  type EnhancePromptResult,
   type ExecutionPlanProposal,
   type FailedCandidateBaseline,
   type GameConfig,
@@ -370,13 +379,27 @@ export interface StudioCandidatePlaytestResult {
   };
 }
 
+function stripOuterMarkdownFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^```[a-zA-Z0-9_+-]*[ \t]*\r?\n([\s\S]*?)\r?\n```$/.exec(trimmed);
+  if (!match) return trimmed;
+  const inner = match[1]!;
+  if (/^```/m.test(inner)) return trimmed;
+  return inner.trim();
+}
+
 function buildBriefFidelityChecklist(params: {
   creatorRequest?: string;
   engineId?: ProjectMeta["engineId"];
   worldTheme?: WorldThemeId;
   briefFidelityPolicy?: BriefFidelityPolicy;
+  directorVerificationChecklist?: readonly string[];
 }): string[] {
-  if (!params.creatorRequest && !params.worldTheme && !params.briefFidelityPolicy) return [];
+  const directorChecks = (params.directorVerificationChecklist ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const hasBaseSignals = Boolean(params.creatorRequest || params.worldTheme || params.briefFidelityPolicy);
+  if (!hasBaseSignals && directorChecks.length === 0) return [];
   const briefExcerpt = params.creatorRequest
     ? ` (${params.creatorRequest.trim().slice(0, 140)})`
     : "";
@@ -403,9 +426,19 @@ function buildBriefFidelityChecklist(params: {
       "Player-vs-opponent visual cohesion: verify player and rivals share GLB/material craft with distinct livery readability (no primitive-blob rivals).",
     );
   }
-  items.push(
-    "Core mechanic/feel & HUD readability: verify real controls, responsive gameplay feedback, and clean framing without overlapping HUD text or clipped subjects.",
-  );
+  if (hasBaseSignals) {
+    items.push(
+      "Core mechanic/feel & HUD readability: verify real controls, responsive gameplay feedback, and clean framing without overlapping HUD text or clipped subjects.",
+    );
+  }
+  const seen = new Set(items.map((line) => line.toLowerCase()));
+  for (const check of directorChecks) {
+    const key = check.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      items.push(check);
+    }
+  }
   return items.map((line, index) => `${index + 1}. ${line}`);
 }
 
@@ -3530,6 +3563,7 @@ export class StudioHost {
     viewports?: Array<"desktop" | "mobile">;
     turnToken?: string;
     trustedCreatorRequest?: string;
+    approvedDirectorChecklist?: readonly string[];
     signal?: AbortSignal;
     playtestOverride?: PlaytestExecutor;
   }): Promise<StudioCandidatePlaytestResult> {
@@ -3612,11 +3646,19 @@ export class StudioHost {
         sealedDesign?.creatorRequest?.trim() ||
         candidate.design.creatorRequest?.trim() ||
         undefined;
+      const designDirectorChecks = candidate.design.directorSpec?.verificationChecklist?.length
+        ? candidate.design.directorSpec.verificationChecklist
+        : (sealedDesign?.directorSpec?.verificationChecklist ?? []);
+      const directorVerificationChecklist = [
+        ...designDirectorChecks,
+        ...(params.approvedDirectorChecklist ?? []),
+      ];
       const briefFidelityChecklist = buildBriefFidelityChecklist({
         ...(trustedCreatorRequest ? { creatorRequest: trustedCreatorRequest } : {}),
         engineId: ctx.project.engineId,
         ...(worldTheme ? { worldTheme } : {}),
         ...(briefFidelityPolicy ? { briefFidelityPolicy } : {}),
+        ...(directorVerificationChecklist.length > 0 ? { directorVerificationChecklist } : {}),
       });
 
       return {
@@ -3693,6 +3735,181 @@ export class StudioHost {
   }
 
   /**
+   * Read-only single-turn Director Prompt Enhancement ("AI 扩写导演级 Prompt").
+   * Works BOTH with an active project (incorporating project engine, lookPreset, worldTheme,
+   * sealed Art Direction & design summary) AND without an active project (New Project Modal).
+   * Strictly isolated & read-only: NEVER mutates workspace, CAS, or SQLite ledger.
+   */
+  async enhancePrompt(
+    rawReq: EnhancePromptRequest,
+    opts?: { signal?: AbortSignal; turnToken?: string },
+  ): Promise<EnhancePromptResult> {
+    const req = EnhancePromptRequestSchema.parse(rawReq);
+    if (!this.codingSessionFactory) {
+      throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex、Claude Code 或填写模型 API Key。");
+    }
+    opts?.signal?.throwIfAborted();
+
+    const activeCtx =
+      this.activeProject && !this.closingProjects.has(this.activeProject)
+        ? this.activeProject
+        : null;
+    const requestedProjectBinding = Boolean(req.projectId || req.projectSessionId);
+    const matchedCtx =
+      requestedProjectBinding &&
+      activeCtx &&
+      (!req.projectId || activeCtx.project.projectId === req.projectId) &&
+      (!req.projectSessionId || activeCtx.projectSessionId === req.projectSessionId)
+        ? activeCtx
+        : null;
+
+    let constraints: DesignConstraints | null = null;
+    if (matchedCtx) {
+      try {
+        const current = this.resolveCurrentSourceRev(matchedCtx);
+        constraints = await readDesignConstraintsFromSourceRev(matchedCtx.store, current.sourceRev);
+      } catch {
+        constraints = null;
+      }
+    }
+
+    const rawEngineId = matchedCtx ? (req.engineId ?? matchedCtx.project.engineId) : (req.engineId ?? "three-3d");
+    const engineId: EngineId =
+      rawEngineId === "phaser-2d" || rawEngineId === "godot-4" || rawEngineId === "three-3d"
+        ? rawEngineId
+        : "three-3d";
+    const projectName = req.projectName?.trim() || matchedCtx?.project.name || undefined;
+    const artDirection = constraints?.artDirection ?? null;
+    const artDirectionHint = formatArtDirectionHint(artDirection);
+
+    const is3dOrGodot = engineId === "three-3d" || engineId === "godot-4";
+    const inferredLookSpec = is3dOrGodot
+      ? resolveLookSpecForPrompt(req.prompt, engineId, artDirectionHint)
+      : undefined;
+    const lookPreset = matchedCtx?.project.lookPreset ?? inferredLookSpec?.presetId;
+    const worldTheme =
+      matchedCtx?.project.worldTheme ??
+      inferredLookSpec?.worldTheme ??
+      (is3dOrGodot ? resolveWorldThemeForPrompt(req.prompt, lookPreset, artDirectionHint) : undefined);
+
+    const summaryLines: string[] = [];
+    if (constraints?.gameTitle) summaryLines.push(`Game Title: ${constraints.gameTitle}`);
+    if (constraints?.coreFantasy) summaryLines.push(`Core Fantasy: ${constraints.coreFantasy}`);
+    if (constraints?.coreLoop) summaryLines.push(`Core Loop: ${constraints.coreLoop}`);
+    if (constraints?.signatureMoment) summaryLines.push(`Signature Moment: ${constraints.signatureMoment}`);
+    if (constraints?.lockedRules?.length) {
+      summaryLines.push(
+        `Locked Rules:\n${constraints.lockedRules.map((rule) => `- ${rule.statement}`).join("\n")}`,
+      );
+    }
+    const existingSummary = summaryLines.length > 0 ? summaryLines.join("\n") : undefined;
+
+    const { systemPrompt, userPrompt } = buildDirectorPromptEnhancerMessages({
+      rawPrompt: req.prompt,
+      engineId,
+      ...(projectName ? { projectName } : {}),
+      ...(lookPreset ? { lookPreset } : {}),
+      ...(worldTheme ? { worldTheme } : {}),
+      ...(artDirection ? { artDirection } : {}),
+      ...(existingSummary ? { existingSummary } : {}),
+    });
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-enhance-"));
+    const isolatedWorkspaceDir = path.join(tmpRoot, "workspace");
+    const isolatedPrivateTmpDir = path.join(tmpRoot, "tmp");
+    try {
+      await mkdir(isolatedWorkspaceDir, { recursive: true, mode: 0o700 });
+      await mkdir(isolatedPrivateTmpDir, { recursive: true, mode: 0o700 });
+      opts?.signal?.throwIfAborted();
+
+      const sessionProject: ProjectMeta = matchedCtx
+        ? {
+            ...matchedCtx.project,
+            name: projectName ?? matchedCtx.project.name,
+            engineId,
+            ...(lookPreset ? { lookPreset } : {}),
+            ...(worldTheme ? { worldTheme } : {}),
+          }
+        : {
+            projectId: `enhance-${randomUUID().slice(0, 8)}`,
+            name: projectName ?? "Untitled Game",
+            engineId,
+            skeletonId: "blank",
+            ...(lookPreset ? { lookPreset } : {}),
+            ...(worldTheme ? { worldTheme } : {}),
+            servingProfile: "standard-static",
+            createdAt: new Date().toISOString(),
+          };
+
+      const session = await this.codingSessionFactory({
+        project: sessionProject,
+        workspaceDir: isolatedWorkspaceDir,
+        ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
+      });
+      opts?.signal?.throwIfAborted();
+
+      const attemptId = `enhance-${randomUUID().slice(0, 8)}`;
+      const commandId = `studio-enhance-${randomUUID().slice(0, 8)}`;
+      const res = await session.run({
+        attemptId,
+        mode: "plan",
+        baseRevision: 0,
+        baselineArtDirection: artDirection,
+        skills: [],
+        workspaceDir: isolatedWorkspaceDir,
+        privateTmpDir: isolatedPrivateTmpDir,
+        systemPrompt,
+        userPrompt,
+        command: {
+          commandId,
+          projectId: sessionProject.projectId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: 1,
+          kind: "edit",
+          prompt: req.prompt,
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        },
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      });
+      await session.awaitSettled(attemptId);
+
+      if (opts?.signal?.aborted || res.cancelled) {
+        const abortErr = new Error("已取消 Prompt 扩写");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      if (res.errorMessage) {
+        throw new Error(res.errorMessage);
+      }
+
+      const enhancedPrompt = stripOuterMarkdownFence(res.finalText);
+      if (!enhancedPrompt) {
+        throw new Error("AI 未返回扩写结果，请稍后重试。");
+      }
+
+      return EnhancePromptResultSchema.parse({
+        originalPrompt: req.prompt,
+        enhancedPrompt,
+        ...(res.provider ? { provider: res.provider } : {}),
+        ...(res.modelId ? { modelId: res.modelId } : {}),
+        ...(typeof res.costUsd === "number" && Number.isFinite(res.costUsd) && res.costUsd >= 0
+          ? { costUsd: res.costUsd }
+          : {}),
+        ...(typeof res.inputTokens === "number" && Number.isInteger(res.inputTokens) && res.inputTokens >= 0
+          ? { inputTokens: res.inputTokens }
+          : {}),
+        ...(typeof res.outputTokens === "number" && Number.isInteger(res.outputTokens) && res.outputTokens >= 0
+          ? { outputTokens: res.outputTokens }
+          : {}),
+      });
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  /**
    * M3.3-4: Read-only Plan Mode & Short Questionnaire turn!
    * Enforces read-only in BOTH Codex permissions and host tool bridge, verifies workspace is untouched,
    * never commits a revision, and binds any returned plan to exact `baseSourceRev`.
@@ -3762,6 +3979,16 @@ export class StudioHost {
             systemPrompt: [
               `You are planning edits for Press Make project "${ctx.project.name}" (${ctx.project.engineId}).`,
               "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
+              [
+                "Whenever planning a new game or any major visual/gameplay feature, populate `directorSpec` thoroughly inside `pressmake_submit_plan` (with NO artificial low word/character limit):",
+                "- `openingShot`: Exact first-2-seconds camera framing, foreground hero, moving mid-ground landmark, far horizon silhouette, live attract-mode menu composition, and 9:16 mobile portrait legibility.",
+                "- `paletteAndLighting`: Concrete sky/key-light/shadow color triad, surface palette, dynamic lighting, and shading/post-pass recipe.",
+                "- `landmarksAndLife`: 3-6 unmistakable landmarks and continuous living ambient motion (trains, crowds, flags, birds, windmills, waterfalls, beacons).",
+                "- `distinctSilhouettes`: Distinct silhouettes and liveries for player hero (prioritizing 3rd-person back/shoulder/tail details) and rival/enemy classes.",
+                "- `feelAndSecondaryMotion`: Concrete physics/tuning numbers, single-table physics/visual/audio coupling, secondary inertia motion, and impact/feedback cues.",
+                "- `moduleContract`: Coordinate conventions, shared state/physics table, and single-source event bus contract.",
+                "- `verificationChecklist`: 5-8 game-specific failure-mode QA checks to inspect on desktop and mobile screenshots during candidate playtest.",
+              ].join("\n"),
               ...(constraints ? [formatDesignConstraintsPromptBlock(constraints)] : []),
               invoked.block,
             ].filter(Boolean).join("\n\n"),
@@ -3946,6 +4173,9 @@ export class StudioHost {
             ...(opts?.viewports ? { viewports: opts.viewports } : {}),
             ...(turnToken ? { turnToken } : {}),
             trustedCreatorRequest: sealedConstraints?.creatorRequest ?? turnPrompt,
+            ...(initialApproved?.plan.directorSpec?.verificationChecklist?.length
+              ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
+              : {}),
             signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
           }),
       });
@@ -3969,6 +4199,7 @@ export class StudioHost {
             "Implement this creator-approved plan.",
             approved.plan.title,
             approved.plan.summary,
+            formatDirectorSpecPromptBlock(approved.plan.directorSpec),
             ...approved.plan.steps.map((step, index) => `${index + 1}. ${step.title} — ${step.detail}`),
             formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
           ].filter(Boolean).join("\n")

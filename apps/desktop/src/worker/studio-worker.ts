@@ -171,6 +171,7 @@ export function attachStudioHost(
   >();
 
   const candidatePlaytests = new Map<string, AbortController>();
+  const activeEnhancePrompts = new Map<string, AbortController>();
   const proxyPlaytest: PlaytestExecutor = {
     suiteVersion: "1.0.0",
     run(params) {
@@ -463,6 +464,18 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["submitPlanTurn"]>[0],
           { turnToken: req.id },
         );
+      case "enhancePrompt": {
+        const controller = new AbortController();
+        activeEnhancePrompts.set(req.id, controller);
+        try {
+          return await host.enhancePrompt(
+            req.params as Parameters<StudioHost["enhancePrompt"]>[0],
+            { signal: controller.signal, turnToken: req.id },
+          );
+        } finally {
+          activeEnhancePrompts.delete(req.id);
+        }
+      }
       case "resetChatSession":
         return host.resetChatSession(req.params as Parameters<StudioHost["resetChatSession"]>[0]);
       case "compactChatSession":
@@ -645,6 +658,11 @@ export function attachStudioHost(
 
     if (msg.type === "cancel_candidate_playtest") {
       candidatePlaytests.get(msg.playtestRunId)?.abort();
+      return;
+    }
+
+    if (msg.type === "cancel_enhance_prompt") {
+      activeEnhancePrompts.get(msg.enhanceRunId)?.abort();
       return;
     }
 

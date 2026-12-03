@@ -4,7 +4,7 @@ import { scrubCredentialPatterns, type ChatHistoryItem, type SessionSnapshot } f
 export function createVisibleChatTurn(prompt: string, reply: string, adapterKind: string): ChatHistoryItem[] {
   const timestamp = new Date().toISOString();
   return [
-    { id: randomUUID(), role: "user", text: prompt.slice(0, 12_000), timestamp, adapterKind },
+    { id: randomUUID(), role: "user", text: prompt, timestamp, adapterKind },
     { id: randomUUID(), role: "assistant", text: reply.slice(0, 8_000), timestamp, adapterKind },
   ];
 }
@@ -21,7 +21,7 @@ function cleanUserPromptForDisplay(raw: string): string {
       cleaned = cleaned.slice(0, idx).trim();
     }
   }
-  return scrubCredentialPatterns(cleaned).slice(0, 8000);
+  return scrubCredentialPatterns(cleaned);
 }
 
 /**

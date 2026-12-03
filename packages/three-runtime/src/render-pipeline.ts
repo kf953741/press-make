@@ -6,7 +6,7 @@ import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { probeHalfFloatTargets } from "./half-float-targets.js";
 
-export type CinemaLookPreset = "stylized-cel" | "unbound-neon" | "standard-pbr";
+export type CinemaLookPreset = "stylized-cel" | "unbound-neon" | "standard-pbr" | "pixel-diorama-3d";
 
 export type RenderCapabilityTier =
   | "high-desktop"
@@ -155,6 +155,12 @@ const PRESET_DEFAULTS: Readonly<Record<CinemaLookPreset, PresetBloomDefaults>> =
     bloomStrength: 0.12,
     bloomRadius: 0.36,
     bloomThreshold: 1.65,
+  },
+  "pixel-diorama-3d": {
+    exposure: 1.0,
+    bloomStrength: 0.0,
+    bloomRadius: 0.25,
+    bloomThreshold: 2.0,
   },
 };
 
@@ -726,7 +732,7 @@ export function createCinemaPostPipeline(
       );
       composer.addPass(bloomPass);
 
-      if (preset !== "standard-pbr") {
+      if (preset !== "standard-pbr" && preset !== "pixel-diorama-3d") {
         gradePass = preset === "unbound-neon" ? createUnboundNeonLensPass() : createStylizedCelGradePass();
         composer.addPass(gradePass);
       }

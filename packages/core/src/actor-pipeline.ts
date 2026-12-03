@@ -46,6 +46,11 @@ export type ActorStylePreset = "pbr" | "cel-stylized";
 export type ActorStyleMode = "stylized-cel" | "unbound-neon" | "pbr";
 export type ActorRigStatus = "articulated-wheels" | "skinned-rig" | "fused-single-mesh" | "static-prop";
 
+export interface RigidAttachmentBinding {
+  meshName: string;
+  bone: string;
+}
+
 export interface ActorContractFile {
   schemaVersion: 1;
   actorId: string;
@@ -58,6 +63,7 @@ export interface ActorContractFile {
   meshCount?: number;
   materialCount?: number;
   rigStatus?: ActorRigStatus;
+  rigidAttachments?: RigidAttachmentBinding[];
   sourceGlbPath: string;
   sourceGlbSha256: string;
   heightMeters: number;
@@ -136,6 +142,26 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
       !["readyForAnimation","pivotGrounded","hasSkinningAttributes"].every(k => typeof c[k] === "boolean")) {
     throw new Error("Invalid actor contract metadata");
   }
+  if (c.rigidAttachments !== undefined) {
+    if (!Array.isArray(c.rigidAttachments)) {
+      throw new Error("Invalid actor contract rigidAttachments");
+    }
+    const seenMeshes = new Set<string>();
+    for (const entry of c.rigidAttachments) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error("Invalid actor contract rigidAttachments entry");
+      }
+      const item = entry as Record<string, unknown>;
+      if (
+        typeof item.meshName !== "string" || !item.meshName.trim() ||
+        typeof item.bone !== "string" || !item.bone.trim() ||
+        seenMeshes.has(item.meshName)
+      ) {
+        throw new Error("Invalid actor contract rigidAttachments entry");
+      }
+      seenMeshes.add(item.meshName);
+    }
+  }
   const names = Object.values(c.boneMap);
   if (names.some(v => typeof v !== "string" || !v) || new Set(names).size !== names.length) throw new Error("Duplicate or invalid actor bone");
   return c as unknown as ActorContractFile;
@@ -182,6 +208,7 @@ export interface GlbRigMetadata {
   meshCount: number;
   materialCount: number;
   rigStatus: ActorRigStatus;
+  rigidAttachments?: RigidAttachmentBinding[];
 }
 
 function deriveRigStatus(params: {
@@ -292,18 +319,38 @@ function findGlbWheelNodes(doc: Record<string, unknown>, inspection: GlbInspecti
   return [...corners].sort(([a], [b]) => a - b).map(([, hub]) => hub);
 }
 
+function extractRigidAttachmentsFromGlb(doc: Record<string, unknown>): RigidAttachmentBinding[] {
+  const asset = doc.asset as { extras?: { pressmake?: { rigidAttachments?: unknown } } } | undefined;
+  const raw = asset?.extras?.pressmake?.rigidAttachments;
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: RigidAttachmentBinding[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    if (typeof item.meshName !== "string" || !item.meshName.trim()) continue;
+    if (typeof item.bone !== "string" || !item.bone.trim()) continue;
+    if (seen.has(item.meshName)) continue;
+    seen.add(item.meshName);
+    out.push({ meshName: item.meshName, bone: item.bone });
+  }
+  return out;
+}
+
 export function inspectGlbRigMetadata(
   bytes: Buffer,
   role: ActorRole,
   inspection: GlbInspectionReport,
 ): GlbRigMetadata {
   let wheels: ReturnType<typeof findGlbWheelNodes> = [];
+  let rigidAttachments: RigidAttachmentBinding[] = [];
   if (bytes.length >= 20 && bytes.subarray(0, 4).toString("ascii") === "glTF") {
     const jsonLen = bytes.readUInt32LE(12);
     if (20 + jsonLen <= bytes.length) {
       try {
         const doc = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString("utf8")) as Record<string, unknown>;
         wheels = findGlbWheelNodes(doc, inspection, role);
+        rigidAttachments = extractRigidAttachmentsFromGlb(doc);
       } catch {
         // Derive static or skinned status from the validated GLB inspection.
       }
@@ -316,6 +363,7 @@ export function inspectGlbRigMetadata(
     meshCount: inspection.meshCount,
     materialCount: inspection.materialCount,
     rigStatus: deriveRigStatus({ role, inspection, wheelNodes }),
+    ...(rigidAttachments.length > 0 ? { rigidAttachments } : {}),
   };
 }
 
@@ -330,6 +378,7 @@ export function buildActorContractFromInspection(params: {
   meshCount?: number;
   materialCount?: number;
   rigStatus?: ActorRigStatus;
+  rigidAttachments?: RigidAttachmentBinding[];
   sourceGlbPath: string;
   sourceGlbSha256: string;
   targetHeightMeters?: number;
@@ -407,6 +456,9 @@ export function buildActorContractFromInspection(params: {
     meshCount,
     materialCount,
     rigStatus,
+    ...(params.rigidAttachments && params.rigidAttachments.length > 0
+      ? { rigidAttachments: params.rigidAttachments.map(item => ({ meshName: item.meshName, bone: item.bone })) }
+      : {}),
     sourceGlbPath: params.sourceGlbPath,
     sourceGlbSha256: params.sourceGlbSha256,
     heightMeters: Number(targetHeight.toFixed(4)),
@@ -452,6 +504,8 @@ export interface ProcessActorGlbOptions {
   maxTriangles?: number;
   maxTextureDimension?: number;
   autoRig?: boolean;
+  rigidAttachments?: boolean;
+  smoothWeights?: boolean;
   configuredBlenderPath?: string;
   scriptPath?: string;
   timeoutMs?: number;
@@ -604,6 +658,13 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
         const extraFlags = ["--style-mode", styleMode];
         if (options.bakeSmoothNormals) extraFlags.push("--bake-smooth-normals");
+        if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
+          extraFlags.push("--rigid-attachments");
+        } else if (options.rigidAttachments === false) {
+          extraFlags.push("--no-rigid-attachments");
+        }
+        if (options.smoothWeights === true) extraFlags.push("--smooth-weights");
+        else if (options.smoothWeights === false) extraFlags.push("--no-smooth-weights");
         if (needsSimplify) extraFlags.push("--max-triangles", String(maxTriangles));
         if (needsTextureResize) extraFlags.push("--max-texture-dimension", String(textureLimit));
         const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
@@ -647,6 +708,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     meshCount: rigMeta.meshCount,
     materialCount: rigMeta.materialCount,
     rigStatus: rigMeta.rigStatus,
+    ...(rigMeta.rigidAttachments ? { rigidAttachments: rigMeta.rigidAttachments } : {}),
     sourceGlbPath: outputPath,
     sourceGlbSha256: outputSha256,
     targetHeightMeters: targetHeight,

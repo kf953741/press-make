@@ -19,6 +19,9 @@ import type {
   CodexDiscoveryStatus,
   CustomProviderConfig,
   DesignConstraints,
+  DirectorSpec,
+  EnhancePromptRequest,
+  EnhancePromptResult,
   ExecutionPlanProposal,
   FailedCandidateBaseline,
   FailedPlaytestDiagnosis,
@@ -64,6 +67,9 @@ export type {
   CapabilityModelOption,
   ChatHistoryItem,
   CustomProviderConfig,
+  DirectorSpec,
+  EnhancePromptRequest,
+  EnhancePromptResult,
   ImageAdapterProtocol,
   MediaDefaults,
   MediaModelRef,
@@ -678,6 +684,7 @@ export interface PressMakeDesktopBridge {
     questionnaireAnswers?: Record<string, string | string[]>;
     turnToken?: string;
   }): Promise<StudioPlanTurnResult>;
+  enhancePrompt?(req: EnhancePromptRequest): Promise<EnhancePromptResult>;
   resetChatSession(req: {
     projectId: string;
     projectSessionId: string;

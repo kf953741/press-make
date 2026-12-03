@@ -108,6 +108,14 @@
     "./kart-drift-physics": {
       "types": "./dist/kart-drift-physics.d.ts",
       "import": "./dist/kart-drift-physics.js"
+    },
+    "./pixel-diorama": {
+      "types": "./dist/pixel-diorama.d.ts",
+      "import": "./dist/pixel-diorama.js"
+    },
+    "./mirror-water": {
+      "types": "./dist/mirror-water.d.ts",
+      "import": "./dist/mirror-water.js"
     }
   },
   "scripts": {

@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   GEMINI_TTS_VOICES,
   OPENAI_SPEECH_VOICES,
   type AiSettings,
   type CapabilityModelOption,
+  type DirectorSpec,
+  type ExecutionPlanProposal,
   type FailedPlaytestDiagnosis,
 } from "@pressmake/protocol";
 import {
@@ -70,8 +75,13 @@ import {
   validateComposerAttachment,
   validateCustomProviderDraft,
 } from "./main.js";
+import { createWorkbenchI18n } from "./i18n.js";
+import { createProjectsWorkspace } from "./projects-workspace.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { SingleStageController } from "./stage-controller.js";
+import { createWorkbenchState } from "./state.js";
+import { createPlanDirectorSpecElement, createStreamView } from "./stream-view.js";
+import { createTurnController } from "./turns.js";
 import type {
   ByokPresetDefinition,
   PreviewSessionInfo,
@@ -1836,5 +1846,534 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     ]);
     expect(isStageViewportPreset("mobile-landscape")).toBe(true);
     expect(isStageViewportPreset("invalid")).toBe(false);
+  });
+});
+
+class MockClassList {
+  private readonly set = new Set<string>();
+  constructor(initial?: string) {
+    if (initial) {
+      for (const token of initial.split(/\s+/).filter(Boolean)) this.set.add(token);
+    }
+  }
+  add(...tokens: string[]) {
+    for (const t of tokens) this.set.add(t);
+  }
+  remove(...tokens: string[]) {
+    for (const t of tokens) this.set.delete(t);
+  }
+  toggle(token: string, force?: boolean) {
+    const next = force !== undefined ? force : !this.set.has(token);
+    if (next) this.set.add(token);
+    else this.set.delete(token);
+    return next;
+  }
+  contains(token: string) {
+    return this.set.has(token);
+  }
+}
+
+class MockDomNode {
+  readonly tagName: string;
+  id = "";
+  value = "";
+  placeholder = "";
+  title = "";
+  type = "";
+  disabled = false;
+  checked = false;
+  open = false;
+  inert = false;
+  scrollTop = 0;
+  clientHeight = 300;
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  classList = new MockClassList();
+  children: MockDomNode[] = [];
+  private _text = "";
+  private readonly attrs = new Map<string, string>();
+  private readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+  focused = false;
+  selectionStart = 0;
+  selectionEnd = 0;
+
+  constructor(tagName: string, id = "") {
+    this.tagName = tagName.toUpperCase();
+    this.id = id;
+  }
+
+  get className(): string {
+    return "";
+  }
+  set className(val: string) {
+    this.classList = new MockClassList(val);
+  }
+  get scrollHeight(): number {
+    return Math.max(44, Math.min(480, Math.ceil(this.value.length / 40) * 20));
+  }
+  get textContent(): string {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(v: string) {
+    this._text = v;
+    this.children = [];
+  }
+  set innerHTML(v: string) {
+    if (v === "") {
+      this._text = "";
+      this.children = [];
+    }
+  }
+  get childElementCount(): number {
+    return this.children.length;
+  }
+  append(...nodes: Array<MockDomNode | string>) {
+    for (const node of nodes) {
+      if (typeof node === "string") {
+        const txt = new MockDomNode("#text");
+        txt.textContent = node;
+        this.children.push(txt);
+      } else {
+        this.children.push(node);
+      }
+    }
+  }
+  appendChild<T extends MockDomNode>(node: T): T {
+    this.children.push(node);
+    return node;
+  }
+  replaceChildren(...nodes: MockDomNode[]) {
+    this.children = [...nodes];
+  }
+  setAttribute(name: string, val: string) {
+    this.attrs.set(name, val);
+  }
+  getAttribute(name: string) {
+    return this.attrs.get(name) ?? null;
+  }
+  addEventListener(type: string, fn: (ev: unknown) => void) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatchEvent(ev: { type?: string } & Record<string, unknown>) {
+    const type = ev.type ?? "";
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    return true;
+  }
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent({ type: "click", target: this });
+  }
+  focus() {
+    this.focused = true;
+  }
+  setSelectionRange(start: number, end: number) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+  querySelectorAll(selector: string): MockDomNode[] {
+    const out: MockDomNode[] = [];
+    const walk = (node: MockDomNode) => {
+      for (const child of node.children) {
+        const matches =
+          (selector.startsWith(".") && child.classList.contains(selector.slice(1))) ||
+          child.tagName.toLowerCase() === selector.toLowerCase();
+        if (matches) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector: string): MockDomNode | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("upgrades #inp-new-proj-prompt to a textarea with no maxlength and includes enhance/undo buttons in index.html", () => {
+    const htmlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.html");
+    const html = readFileSync(htmlPath, "utf8");
+    expect(html).toContain('id="btn-composer-enhance"');
+    expect(html).toContain('id="btn-composer-enhance-undo"');
+    expect(html).toContain('id="btn-new-proj-enhance"');
+    expect(html).toContain('id="btn-new-proj-enhance-undo"');
+    const textareaMatch = /<textarea[^>]*id="inp-new-proj-prompt"[^>]*>/i.exec(html);
+    expect(textareaMatch).not.toBeNull();
+    expect(textareaMatch![0]).not.toMatch(/maxlength/i);
+  });
+
+  it("wires #btn-composer-enhance and #btn-composer-enhance-undo with full >10k expanded prompt and 1-click undo", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      createTextNode: (text: string) => {
+        const n = new MockDomNode("#text");
+        n.textContent = text;
+        return n;
+      },
+      getElementById: (id: string) => byId.get(id) ?? null,
+    });
+
+    const dom = {
+      composerInput: makeEl("textarea", "composer-input"),
+      btnComposerEnhance: makeEl("button", "btn-composer-enhance"),
+      composerEnhanceLabel: makeEl("span", "composer-enhance-label"),
+      btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
+      composerRetryBanner: makeEl("div", "composer-retry-banner", "hidden"),
+      composerRetryText: makeEl("span", "composer-retry-text"),
+      composerQueueBar: makeEl("div", "composer-queue-bar", "hidden"),
+      composerQueueTitle: makeEl("span", "composer-queue-title"),
+      composerQueueList: makeEl("div", "composer-queue-list"),
+      btnModeExecute: makeEl("button", "btn-mode-execute"),
+      btnModePlan: makeEl("button", "btn-mode-plan"),
+      composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
+      composerAttachmentsRow: makeEl("div", "composer-attachments-row", "hidden"),
+      btnChatCompact: makeEl("button", "btn-chat-compact"),
+      btnChatNew: makeEl("button", "btn-chat-new"),
+      btnComposerAttach: makeEl("button", "btn-composer-attach"),
+      inpComposerFile: makeEl("input", "inp-composer-file"),
+      composerBox: makeEl("div", "composer-box"),
+      btnCancelTurn: makeEl("button", "btn-cancel-turn"),
+      btnComposerSend: makeEl("button", "btn-composer-send"),
+      btnClearPromptQueue: makeEl("button", "btn-clear-prompt-queue"),
+      btnCancelAutoRetry: makeEl("button", "btn-cancel-auto-retry"),
+    };
+
+    const expandedLong = "# 导演级卡丁车 Prompt\n" + "含首帧镜头、配色、地标与自检清单细节。\n".repeat(600);
+    expect(expandedLong.length).toBeGreaterThan(10_000);
+    let resolveEnhance!: (v: { originalPrompt: string; enhancedPrompt: string }) => void;
+    const enhancePrompt = vi.fn(
+      () =>
+        new Promise<{ originalPrompt: string; enhancedPrompt: string }>((resolve) => {
+          resolveEnhance = resolve;
+        }),
+    );
+
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      project: {
+        projectId: "proj-kart",
+        name: "Sky Kart",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-03T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/sky-kart",
+      pointers: { projectId: "proj-kart", previewRev: 0, casVersion: 1, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-03T00:00:00.000Z" },
+      syncState: { projectId: "proj-kart", syncedCasVersion: 1, activeAttemptId: null, updatedAt: "2026-12-03T00:00:00.000Z" },
+      bootstrapState: "ready",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    const showToast = vi.fn();
+    const turns = createTurnController({
+      dom: dom as never,
+      desktop: { enhancePrompt, onStudioEvent: vi.fn() } as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected" } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast,
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+      skills: { closeSkillMentionPopover: vi.fn() } as never,
+      assets: {} as never,
+      preview: {} as never,
+      projects: {} as never,
+      revisions: {} as never,
+      stream: { addNote: vi.fn(), renderStream: vi.fn(), renderLiveStream: vi.fn() } as never,
+      tuning: {} as never,
+    });
+    turns.bindEvents();
+
+    dom.composerInput.value = "做一个 3D 卡通卡丁车漂移游戏";
+    dom.btnComposerEnhance.click();
+    // Busy state while request is in flight
+    expect(dom.btnComposerEnhance.disabled).toBe(true);
+    expect(dom.composerEnhanceLabel.textContent).toBe("扩写中…");
+    expect(enhancePrompt).toHaveBeenCalledWith({
+      prompt: "做一个 3D 卡通卡丁车漂移游戏",
+      projectId: "proj-kart",
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      engineId: "three-3d",
+      projectName: "Sky Kart",
+    });
+
+    resolveEnhance({ originalPrompt: "做一个 3D 卡通卡丁车漂移游戏", enhancedPrompt: expandedLong });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(dom.btnComposerEnhance.disabled).toBe(false);
+    expect(dom.composerEnhanceLabel.textContent).toBe("扩写");
+    expect(dom.composerInput.value).toBe(expandedLong);
+    expect(dom.composerInput.value.length).toBeGreaterThan(10_000);
+    expect(dom.composerInput.style.height).toBe("260px");
+    expect(dom.btnComposerEnhanceUndo.classList.contains("hidden")).toBe(false);
+
+    // Click Undo -> restores exact original text and hides Undo chip
+    dom.btnComposerEnhanceUndo.click();
+    expect(dom.composerInput.value).toBe("做一个 3D 卡通卡丁车漂移游戏");
+    expect(dom.btnComposerEnhanceUndo.classList.contains("hidden")).toBe(true);
+  });
+
+  it("wires #btn-new-proj-enhance and #btn-new-proj-enhance-undo in New Project Modal without truncation", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    makeEl("span", "new-proj-template-badge");
+    makeEl("span", "new-proj-engine-label");
+    makeEl("span", "new-proj-template-count");
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+    });
+
+    const dom = {
+      newProjectModal: makeEl("div", "new-project-modal"),
+      newProjModalBody: makeEl("div", "new-proj-modal-body"),
+      newProjCreateError: makeEl("p", "new-proj-create-error", "hidden"),
+      newProjLocDetails: makeEl("details", "new-proj-loc-details"),
+      btnCloseNewProjModal: makeEl("button", "btn-close-new-proj-modal"),
+      inpNewProjPrompt: makeEl("textarea", "inp-new-proj-prompt"),
+      btnNewProjEnhance: makeEl("button", "btn-new-proj-enhance"),
+      btnNewProjEnhanceUndo: makeEl("button", "btn-new-proj-enhance-undo", "hidden"),
+      inpNewProjName: makeEl("input", "inp-new-proj-name"),
+      newProjStarterGrid: makeEl("div", "new-proj-starter-grid"),
+      newProjEngineGrid: makeEl("div", "new-proj-engine-grid"),
+      newProjTemplateSection: makeEl("div", "new-proj-template-section"),
+      newProjTemplateGrid: makeEl("div", "new-proj-template-grid"),
+      newProjLocSummary: makeEl("span", "new-proj-loc-summary"),
+      radLocManaged: makeEl("input", "rad-loc-managed"),
+      radLocCustom: makeEl("input", "rad-loc-custom"),
+      inpNewProjDir: makeEl("input", "inp-new-proj-dir"),
+      btnPickNewProjDir: makeEl("button", "btn-pick-new-proj-dir"),
+      newProjFootHint: makeEl("span", "new-proj-foot-hint"),
+      btnCancelNewProj: makeEl("button", "btn-cancel-new-proj"),
+      btnConfirmNewProj: makeEl("button", "btn-confirm-new-proj"),
+      projectsHubModal: makeEl("div", "projects-hub-modal"),
+      btnWelcomeStart: makeEl("button", "btn-welcome-start"),
+      btnWelcomeNew: makeEl("button", "btn-welcome-new"),
+      btnWelcomeHub: makeEl("button", "btn-welcome-hub"),
+      btnWelcomeSeeAll: makeEl("button", "btn-welcome-see-all"),
+      welcomeQuickTemplates: makeEl("div", "welcome-quick-templates"),
+      blankIdeaChips: makeEl("div", "blank-idea-chips"),
+      btnRailHome: makeEl("button", "btn-rail-home"),
+      btnHubHome: makeEl("button", "btn-hub-home"),
+      btnWelcomeResume: makeEl("button", "btn-welcome-resume"),
+      btnRailHub: makeEl("button", "btn-rail-hub"),
+      btnRailNew: makeEl("button", "btn-rail-new"),
+      btnWelcomeOpen: makeEl("button", "btn-welcome-open"),
+      btnRailOpen: makeEl("button", "btn-rail-open"),
+      btnOpenProjectTop: makeEl("button", "btn-open-project-top"),
+      btnCloseHubModal: makeEl("button", "btn-close-hub-modal"),
+      btnHubOpenFolder: makeEl("button", "btn-hub-open-folder"),
+      btnHubNewProject: makeEl("button", "btn-hub-new-project"),
+      hubSearchInput: makeEl("input", "hub-search-input"),
+      hubFilterPills: makeEl("div", "hub-filter-pills"),
+      hubSortSelect: makeEl("select", "hub-sort-select"),
+      btnBlankStartAi: makeEl("button", "btn-blank-start-ai"),
+      btnBlankStartPlan: makeEl("button", "btn-blank-start-plan"),
+      btnBlankOpenCode: makeEl("button", "btn-blank-open-code"),
+      btnBridgePruneCache: makeEl("button", "btn-bridge-prune-cache"),
+    };
+
+    const expandedModalPrompt = "# 像素网球微缩球场\n" + "娃娃屋切面与光影配方详情。\n".repeat(750);
+    expect(expandedModalPrompt.length).toBeGreaterThan(8_000);
+    const enhancePrompt = vi.fn(async () => ({
+      originalPrompt: "像素微缩 3D 网球",
+      enhancedPrompt: expandedModalPrompt,
+    }));
+    const state = createWorkbenchState();
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    const workspace = createProjectsWorkspace({
+      dom: dom as never,
+      desktop: {
+        enhancePrompt,
+        listEngineCatalog: vi.fn(async () => []),
+        listManagedProjects: vi.fn(async () => []),
+      } as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => null } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast: vi.fn(),
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: {
+        t: i18n.t,
+        isAiReady: () => true,
+        openAiSettingsModal: vi.fn(),
+        refreshGodotStatus: vi.fn(async () => null),
+      } as never,
+      assets: {} as never,
+      exporter: {} as never,
+      preview: {} as never,
+      revisions: {} as never,
+      skills: {} as never,
+      stream: {} as never,
+      tuning: {} as never,
+      turns: {} as never,
+    });
+    workspace.bindEvents();
+    await workspace.openNewProjectModal("three-3d", "blank", true);
+
+    dom.inpNewProjName.value = "Pixel Tennis";
+    dom.inpNewProjPrompt.value = "像素微缩 3D 网球";
+    await workspace.handleNewProjectEnhance();
+
+    expect(enhancePrompt).toHaveBeenCalledWith({
+      prompt: "像素微缩 3D 网球",
+      engineId: "three-3d",
+      projectName: "Pixel Tennis",
+    });
+    expect(dom.inpNewProjPrompt.value).toBe(expandedModalPrompt);
+    expect(dom.btnNewProjEnhanceUndo.classList.contains("hidden")).toBe(false);
+
+    dom.btnNewProjEnhanceUndo.click();
+    expect(dom.inpNewProjPrompt.value).toBe("像素微缩 3D 网球");
+    expect(dom.btnNewProjEnhanceUndo.classList.contains("hidden")).toBe(true);
+  });
+
+  it("renders structured DirectorSpec inside stream-view Plan Mode cards", () => {
+    const chatScroll = new MockDomNode("div", "chat-scroll");
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      createTextNode: (text: string) => {
+        const n = new MockDomNode("#text");
+        n.textContent = text;
+        return n;
+      },
+    });
+
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    const spec: DirectorSpec = {
+      openingShot: "低角度 3/4 追尾镜头，前景红白卡丁车与远景移动列车",
+      paletteAndLighting: "晴空蓝 #6EC6FF + 暖金主光 + 钴蓝发光阴影",
+      landmarksAndLife: ["高架桥每 14 秒驶过的红色列车", "山顶旋转风车"],
+      distinctSilhouettes: ["主角：敞篷车 + 背面飞扬金围巾", "对手：宽体蓝绿尾翼车"],
+      feelAndSecondaryMotion: "极速 34 u/s，三段漂移蓄力，车身侧倾 11 度",
+      moduleContract: "surfaces.ts 单一参数表联动抓地力、烟雾与胎响",
+      verificationChecklist: ["头盔不穿模防滚架", "拱门净空 >= 3.2 倍车高"],
+    };
+
+    // 1. Direct helper check
+    const emptyEl = createPlanDirectorSpecElement(undefined, i18n.t);
+    expect(emptyEl).toBeNull();
+    const specEl = createPlanDirectorSpecElement(spec, i18n.t) as unknown as MockDomNode;
+    expect(specEl).not.toBeNull();
+    expect(specEl.classList.contains("plan-director-spec")).toBe(true);
+    expect(specEl.textContent).toContain("导演级规格书 (Director Spec)");
+    expect(specEl.textContent).toContain("低角度 3/4 追尾镜头");
+    expect(specEl.textContent).toContain("高架桥每 14 秒驶过的红色列车");
+    expect(specEl.textContent).toContain("头盔不穿模防滚架");
+
+    // 2. Full stream-view Plan Card rendering check
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      projectSessionId: "22222222-2222-4222-8222-222222222222",
+      project: {
+        projectId: "proj-plan",
+        name: "Viaduct Drift",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-03T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/viaduct",
+      pointers: { projectId: "proj-plan", previewRev: 1, casVersion: 2, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-03T00:00:00.000Z" },
+      syncState: { projectId: "proj-plan", syncedCasVersion: 2, activeAttemptId: null, updatedAt: "2026-12-03T00:00:00.000Z" },
+      bootstrapState: "ready",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+    const stream = createStreamView({
+      dom: { chatScroll, composerInput: new MockDomNode("textarea", "composer-input") } as never,
+      desktop: {} as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => null } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast: vi.fn(),
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+      assets: {} as never,
+      preview: {} as never,
+      projects: {} as never,
+      revisions: {} as never,
+      tuning: {} as never,
+      turns: { setComposerMode: vi.fn(), runAiAgentTurn: vi.fn() } as never,
+    });
+    const plan: ExecutionPlanProposal = {
+      planId: "plan-1",
+      title: "高架桥漂移赛道升级",
+      summary: "按照导演级规格重构赛道、地标与物理手感。",
+      directorSpec: spec,
+      steps: [{ id: "s1", title: "搭建高架桥与列车", detail: "完成高架桥地标和动态列车循环。" }],
+      prompt: "升级赛道",
+      baseSourceRev: "a".repeat(64),
+      baseRevision: 1,
+      createdAt: "2026-12-03T00:00:00.000Z",
+    };
+    stream.addNote("agent", "已生成规划方案：", { plan });
+
+    const planCard = chatScroll.querySelector(".plan-card");
+    expect(planCard).not.toBeNull();
+    const renderedSpec = planCard!.querySelector(".plan-director-spec");
+    expect(renderedSpec).not.toBeNull();
+    expect(renderedSpec!.textContent).toContain("首帧镜头与活世界开场");
+    expect(renderedSpec!.textContent).toContain("配色与光影配方");
+    expect(renderedSpec!.textContent).toContain("世界地标与动态生机");
+    expect(renderedSpec!.textContent).toContain("角色轮廓与背面细节");
+    expect(renderedSpec!.textContent).toContain("物理手感与二级动态");
+    expect(renderedSpec!.textContent).toContain("模块与状态契约");
+    expect(renderedSpec!.textContent).toContain("交付前专项自检清单");
+    expect(renderedSpec!.textContent).toContain("拱门净空 >= 3.2 倍车高");
   });
 });

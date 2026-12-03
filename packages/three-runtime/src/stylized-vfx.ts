@@ -1328,3 +1328,514 @@ export function createUnboundGraffitiVfx(
     },
   };
 }
+
+// ============================================================================
+// 3. Comic Onomatopoeia 3D Billboard Pop-Ups (ZAP!, POW!, KA-BOOM!, WHOOSH!)
+// ============================================================================
+
+export type ComicOnomatopoeiaPresetText =
+  | "ZAP!"
+  | "POW!"
+  | "KA-BOOM!"
+  | "WHAM!"
+  | "WHOOSH!"
+  | "DRIFT!"
+  | "BOOST!"
+  | "NICE!";
+
+export interface ComicOnomatopoeiaOptions {
+  /** Maximum simultaneous pooled pop-ups (default 8). */
+  readonly maxPopups?: number;
+  /** Default popup lifetime in seconds (default 0.78). */
+  readonly defaultDuration?: number;
+  /** Default world-space billboard scale (default 1.65). */
+  readonly defaultScale?: number;
+  /** Default vertical rise speed in world units/sec (default 1.8). */
+  readonly defaultRiseSpeed?: number;
+  /** Disable elastic overshoot & playful tilt jitter when reduced motion is preferred. */
+  readonly reducedMotion?: boolean;
+  /** Render order for billboarded pop-ups (default 22). */
+  readonly renderOrder?: number;
+  readonly seed?: number;
+}
+
+export interface ComicOnomatopoeiaSpawnOptions {
+  readonly color?: THREE.ColorRepresentation;
+  readonly accentColor?: THREE.ColorRepresentation;
+  readonly inkColor?: THREE.ColorRepresentation;
+  readonly scale?: number;
+  readonly duration?: number;
+  readonly riseSpeed?: number;
+  readonly tilt?: number;
+}
+
+export interface ComicOnomatopoeiaHandle {
+  readonly group: THREE.Group;
+  readonly poolMeshes: readonly THREE.Mesh[];
+  spawn(text: string, position: VfxVec3Like, opts?: ComicOnomatopoeiaSpawnOptions): void;
+  update(dt: number, camera?: THREE.Camera | null): void;
+  getActiveCount(): number;
+  setReducedMotion(reduced: boolean): void;
+  isReducedMotion(): boolean;
+  reset(seed?: number): void;
+  dispose(): void;
+}
+
+interface ComicPopupSlot {
+  active: boolean;
+  age: number;
+  duration: number;
+  baseScale: number;
+  riseSpeed: number;
+  tilt: number;
+  spawnSeq: number;
+  text: string;
+  readonly position: THREE.Vector3;
+  readonly mesh: THREE.Mesh;
+  readonly material: THREE.MeshBasicMaterial;
+}
+
+function detectReducedMotionPreference(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  try {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds a custom 4-vertex billboard quad `BufferGeometry` (zero primitive PlaneGeometry spam).
+ */
+function createComicPopupQuadGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array([
+    -0.9, -0.45, 0,
+     0.9, -0.45, 0,
+     0.9,  0.45, 0,
+    -0.9,  0.45, 0,
+  ]);
+  const normals = new Float32Array([
+    0, 0, 1,
+    0, 0, 1,
+    0, 0, 1,
+    0, 0, 1,
+  ]);
+  const uvs = new Float32Array([
+    0, 0,
+    1, 0,
+    1, 1,
+    0, 1,
+  ]);
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+  geo.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+function colorToCssHex(rep: THREE.ColorRepresentation | undefined, fallback: string): string {
+  if (rep === undefined) return fallback;
+  try {
+    return `#${new THREE.Color(rep).getHexString()}`;
+  } catch {
+    return fallback;
+  }
+}
+
+function createComicBurstFallbackTexture(
+  fillHex: string,
+  accentHex: string,
+  inkHex: string,
+): THREE.DataTexture {
+  const cFill = new THREE.Color(fillHex);
+  const cAcc = new THREE.Color(accentHex);
+  const cInk = new THREE.Color(inkHex);
+  const width = 32;
+  const height = 16;
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      const nx = (x / (width - 1)) * 2 - 1;
+      const ny = (y / (height - 1)) * 2 - 1;
+      const r = Math.hypot(nx * 0.9, ny * 1.15);
+      if (r > 0.96) {
+        data[idx] = 0;
+        data[idx + 1] = 0;
+        data[idx + 2] = 0;
+        data[idx + 3] = 0;
+      } else if (r > 0.8) {
+        data[idx] = Math.round(cInk.r * 255);
+        data[idx + 1] = Math.round(cInk.g * 255);
+        data[idx + 2] = Math.round(cInk.b * 255);
+        data[idx + 3] = 255;
+      } else if (Math.abs(ny) < 0.28 && Math.abs(nx) < 0.65) {
+        data[idx] = Math.round(cAcc.r * 255);
+        data[idx + 1] = Math.round(cAcc.g * 255);
+        data[idx + 2] = Math.round(cAcc.b * 255);
+        data[idx + 3] = 255;
+      } else {
+        data[idx] = Math.round(cFill.r * 255);
+        data[idx + 1] = Math.round(cFill.g * 255);
+        data[idx + 2] = Math.round(cFill.b * 255);
+        data[idx + 3] = 255;
+      }
+    }
+  }
+  const tex = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createComicBurstTexture(
+  text: string,
+  fillHex: string,
+  accentHex: string,
+  inkHex: string,
+): THREE.Texture {
+  const pair = tryMakeCanvas2d(512, 256);
+  if (!pair) {
+    return createComicBurstFallbackTexture(fillHex, accentHex, inkHex);
+  }
+  const [canvas, ctx] = pair;
+  ctx.clearRect(0, 0, 512, 256);
+
+  const cx = 256;
+  const cy = 128;
+  const spikes = 14;
+  const outerRx = 236;
+  const outerRy = 112;
+  const innerRx = 166;
+  const innerRy = 74;
+
+  // Outer comic starburst with bold ink contour
+  ctx.save();
+  ctx.beginPath();
+  for (let i = 0; i < spikes * 2; i++) {
+    const angle = (i / (spikes * 2)) * Math.PI * 2 - Math.PI * 0.5;
+    const isOuter = i % 2 === 0;
+    const jitter = isOuter ? 1.0 + ((i % 4 === 0) ? 0.04 : -0.03) : 1.0;
+    const rx = (isOuter ? outerRx : innerRx) * jitter;
+    const ry = (isOuter ? outerRy : innerRy) * jitter;
+    const px = cx + Math.cos(angle) * rx;
+    const py = cy + Math.sin(angle) * ry;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+
+  const burstGrad = ctx.createRadialGradient(cx, cy - 18, 16, cx, cy, outerRx);
+  burstGrad.addColorStop(0, accentHex);
+  burstGrad.addColorStop(0.55, fillHex);
+  burstGrad.addColorStop(1, fillHex);
+  ctx.fillStyle = burstGrad;
+  ctx.fill();
+  ctx.lineJoin = "miter";
+  ctx.lineWidth = 14;
+  ctx.strokeStyle = inkHex;
+  ctx.stroke();
+
+  // Inner high-contrast accent flash
+  ctx.beginPath();
+  for (let i = 0; i < spikes * 2; i++) {
+    const angle = (i / (spikes * 2)) * Math.PI * 2 - Math.PI * 0.5 + 0.11;
+    const isOuter = i % 2 === 0;
+    const rx = isOuter ? outerRx * 0.72 : innerRx * 0.68;
+    const ry = isOuter ? outerRy * 0.68 : innerRy * 0.64;
+    const px = cx + Math.cos(angle) * rx;
+    const py = cy + Math.sin(angle) * ry;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
+  ctx.fill();
+  ctx.restore();
+
+  // Bold comic onomatopoeia lettering with thick dark ink outline & punchy drop shadow
+  const label = (text || "POW!").trim().toUpperCase();
+  const fontSize = label.length >= 8 ? 64 : label.length >= 6 ? 76 : 88;
+  ctx.save();
+  ctx.translate(cx, cy + 4);
+  ctx.rotate(-0.06);
+  ctx.font = `900 italic ${fontSize}px "Impact", "Arial Black", "Helvetica Neue", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 16;
+  ctx.strokeStyle = inkHex;
+  ctx.fillStyle = inkHex;
+  ctx.fillText(label, 7, 7);
+  ctx.strokeText(label, 0, 0);
+  const textGrad = ctx.createLinearGradient(0, -fontSize * 0.5, 0, fontSize * 0.5);
+  textGrad.addColorStop(0, "#ffffff");
+  textGrad.addColorStop(0.45, accentHex);
+  textGrad.addColorStop(1, "#fff4cc");
+  ctx.fillStyle = textGrad;
+  ctx.fillText(label, 0, 0);
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Pooled 3D billboarded comic onomatopoeia pop-up system (`ZAP!`, `POW!`, `KA-BOOM!`,
+ * `WHAM!`, `WHOOSH!`, `DRIFT!`, `BOOST!`, `NICE!`):
+ * - Uses a single shared 4-vertex custom `BufferGeometry` quad (zero primitive spam)
+ * - Renders crisp `CanvasTexture` comic bursts with headless `DataTexture` fallback
+ * - Respects `reducedMotion`, pools cleanly up to `maxPopups`, and optionally subscribes
+ *   to `ContactBus` (`boost_ignite`, `hazard_hit`, `objective_hit`).
+ */
+export function createComicOnomatopoeiaSystem(
+  scene: THREE.Scene,
+  bus?: ContactBus | null,
+  opts?: ComicOnomatopoeiaOptions,
+): ComicOnomatopoeiaHandle {
+  const maxPopups = Math.max(1, Math.floor(opts?.maxPopups ?? 8));
+  const defaultDuration = Math.max(0.15, Number.isFinite(opts?.defaultDuration) ? opts!.defaultDuration! : 0.78);
+  const defaultScale = Math.max(0.2, Number.isFinite(opts?.defaultScale) ? opts!.defaultScale! : 1.65);
+  const defaultRiseSpeed = Number.isFinite(opts?.defaultRiseSpeed) ? opts!.defaultRiseSpeed! : 1.8;
+  const renderOrder = opts?.renderOrder ?? 22;
+  const initialSeed = opts?.seed ?? 4421;
+  let rng = createSeededRng(initialSeed);
+  let reducedMotion = opts?.reducedMotion ?? detectReducedMotionPreference();
+
+  const quadGeo = createComicPopupQuadGeometry();
+  const group = new THREE.Group();
+  group.name = "PressMakeComicOnomatopoeia";
+  group.userData.pressmakeRole = "vfx";
+  scene.add(group);
+
+  const textureCache = new Map<string, THREE.Texture>();
+  const slots: ComicPopupSlot[] = [];
+  const poolMeshes: THREE.Mesh[] = [];
+
+  for (let i = 0; i < maxPopups; i++) {
+    const material = new THREE.MeshBasicMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      opacity: 0,
+    });
+    const mesh = new THREE.Mesh(quadGeo, material);
+    mesh.name = `ComicPopupSlot_${i}`;
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    mesh.renderOrder = renderOrder;
+    mesh.userData.pressmakeRole = "vfx";
+    group.add(mesh);
+    poolMeshes.push(mesh);
+    slots.push({
+      active: false,
+      age: 0,
+      duration: defaultDuration,
+      baseScale: defaultScale,
+      riseSpeed: defaultRiseSpeed,
+      tilt: 0,
+      spawnSeq: 0,
+      text: "",
+      position: new THREE.Vector3(),
+      mesh,
+      material,
+    });
+  }
+
+  let spawnCounter = 0;
+  let disposed = false;
+  const tmpPos = new THREE.Vector3();
+  const tiltQuat = new THREE.Quaternion();
+  const zAxis = new THREE.Vector3(0, 0, 1);
+
+  const getOrCreateTexture = (
+    text: string,
+    fillHex: string,
+    accentHex: string,
+    inkHex: string,
+  ): THREE.Texture => {
+    const key = `${text}|${fillHex}|${accentHex}|${inkHex}`;
+    const cached = textureCache.get(key);
+    if (cached) return cached;
+    const created = createComicBurstTexture(text, fillHex, accentHex, inkHex);
+    textureCache.set(key, created);
+    return created;
+  };
+
+  const applySlotTransform = (slot: ComicPopupSlot, camera?: THREE.Camera | null): void => {
+    const t = Math.max(0, Math.min(1, slot.age / Math.max(slot.duration, 0.001)));
+    let scaleMul: number;
+    if (reducedMotion) {
+      scaleMul = t < 0.14 ? 0.72 + (t / 0.14) * 0.28 : 1.0;
+    } else if (t < 0.22) {
+      const u = t / 0.22;
+      scaleMul = 0.25 + u * 0.75 + Math.sin(u * Math.PI) * 0.28;
+    } else {
+      const settle = Math.max(0, 1 - (t - 0.22) / 0.18);
+      scaleMul = 1.0 + settle * 0.06;
+    }
+
+    const fadeOut = t > 0.72 ? Math.max(0, 1 - (t - 0.72) / 0.28) : 1.0;
+    slot.mesh.position.copy(slot.position);
+    slot.mesh.scale.setScalar(slot.baseScale * scaleMul);
+    slot.material.opacity = fadeOut;
+
+    if (camera) {
+      slot.mesh.quaternion.copy(camera.quaternion);
+      if (!reducedMotion && Math.abs(slot.tilt) > 1e-4) {
+        tiltQuat.setFromAxisAngle(zAxis, slot.tilt);
+        slot.mesh.quaternion.multiply(tiltQuat);
+      }
+    } else if (!reducedMotion) {
+      slot.mesh.rotation.set(0, 0, slot.tilt);
+    } else {
+      slot.mesh.rotation.set(0, 0, 0);
+    }
+  };
+
+  const spawn = (text: string, position: VfxVec3Like, spawnOpts?: ComicOnomatopoeiaSpawnOptions): void => {
+    if (disposed) return;
+    const cleanText = (text || "POW!").trim().toUpperCase();
+    readVec3(position, tmpPos);
+
+    // Reuse inactive slot first, else recycle oldest active slot
+    let slot = slots.find((s) => !s.active);
+    if (!slot) {
+      slot = slots.reduce((oldest, candidate) =>
+        candidate.spawnSeq < oldest.spawnSeq ? candidate : oldest,
+      );
+    }
+
+    const fillHex = colorToCssHex(spawnOpts?.color, "#ff6a1a");
+    const accentHex = colorToCssHex(spawnOpts?.accentColor, "#ffe438");
+    const inkHex = colorToCssHex(spawnOpts?.inkColor, "#120e24");
+    const tex = getOrCreateTexture(cleanText, fillHex, accentHex, inkHex);
+
+    spawnCounter += 1;
+    slot.active = true;
+    slot.age = 0;
+    slot.spawnSeq = spawnCounter;
+    slot.text = cleanText;
+    slot.duration = Math.max(0.15, Number.isFinite(spawnOpts?.duration) ? spawnOpts!.duration! : defaultDuration);
+    slot.baseScale = Math.max(0.2, Number.isFinite(spawnOpts?.scale) ? spawnOpts!.scale! : defaultScale);
+    slot.riseSpeed = Number.isFinite(spawnOpts?.riseSpeed) ? spawnOpts!.riseSpeed! : defaultRiseSpeed;
+    slot.tilt = reducedMotion
+      ? 0
+      : Number.isFinite(spawnOpts?.tilt)
+        ? spawnOpts!.tilt!
+        : (rng() - 0.5) * 0.28;
+    slot.position.copy(tmpPos);
+    slot.material.map = tex;
+    slot.material.needsUpdate = true;
+    slot.mesh.visible = true;
+    slot.mesh.userData.comicText = cleanText;
+    applySlotTransform(slot, null);
+  };
+
+  const onContactEvent = (ev: ContactEvent): void => {
+    if (disposed) return;
+    const intensity = Math.max(0, Math.min(1.5, Number.isFinite(ev.intensity) ? ev.intensity : 0.7));
+    if (ev.kind === "boost_ignite") {
+      const label = rng() > 0.5 ? "WHOOSH!" : "BOOST!";
+      spawn(label, [ev.position[0], ev.position[1] + 1.35, ev.position[2]], {
+        color: "#00c8ff",
+        accentColor: "#e8ff66",
+        scale: defaultScale * (0.95 + intensity * 0.25),
+      });
+    } else if (ev.kind === "hazard_hit") {
+      const label = intensity > 0.85 ? "KA-BOOM!" : rng() > 0.5 ? "WHAM!" : "POW!";
+      spawn(label, [ev.position[0], ev.position[1] + 1.5, ev.position[2]], {
+        color: "#ff2e4c",
+        accentColor: "#ffe135",
+        scale: defaultScale * (1.0 + intensity * 0.35),
+      });
+    } else if (ev.kind === "objective_hit") {
+      const label = rng() > 0.5 ? "NICE!" : "ZAP!";
+      spawn(label, [ev.position[0], ev.position[1] + 1.45, ev.position[2]], {
+        color: "#38d955",
+        accentColor: "#fff066",
+        scale: defaultScale * (0.92 + intensity * 0.22),
+      });
+    }
+  };
+
+  const unsubscribe = bus ? bus.subscribe(onContactEvent) : null;
+
+  return {
+    group,
+    poolMeshes,
+    spawn,
+    update(dt: number, camera?: THREE.Camera | null): void {
+      if (disposed) return;
+      const step = Math.max(0, Math.min(0.1, Number.isFinite(dt) ? dt : 0));
+      const riseScale = reducedMotion ? 0.15 : 1.0;
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i]!;
+        if (!slot.active) continue;
+        slot.age += step;
+        if (slot.age >= slot.duration) {
+          slot.active = false;
+          slot.mesh.visible = false;
+          slot.material.opacity = 0;
+          continue;
+        }
+        slot.position.y += slot.riseSpeed * step * riseScale;
+        applySlotTransform(slot, camera);
+      }
+    },
+    getActiveCount(): number {
+      let n = 0;
+      for (let i = 0; i < slots.length; i++) {
+        if (slots[i]!.active) n += 1;
+      }
+      return n;
+    },
+    setReducedMotion(reduced: boolean): void {
+      reducedMotion = Boolean(reduced);
+      if (reducedMotion) {
+        for (const slot of slots) {
+          slot.tilt = 0;
+        }
+      }
+    },
+    isReducedMotion(): boolean {
+      return reducedMotion;
+    },
+    reset(seed?: number): void {
+      if (disposed) return;
+      rng = createSeededRng(seed ?? initialSeed);
+      spawnCounter = 0;
+      for (const slot of slots) {
+        slot.active = false;
+        slot.age = 0;
+        slot.mesh.visible = false;
+        slot.material.opacity = 0;
+      }
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      unsubscribe?.();
+      group.removeFromParent();
+      for (const slot of slots) {
+        slot.active = false;
+        slot.mesh.visible = false;
+        slot.material.dispose();
+      }
+      for (const tex of textureCache.values()) {
+        tex.dispose();
+      }
+      textureCache.clear();
+      quadGeo.dispose();
+    },
+  };
+}

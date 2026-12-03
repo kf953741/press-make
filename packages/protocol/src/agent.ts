@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
-import type { ArtDirection, CodingSkill } from "./creative.js";
+import { DirectorSpecSchema, type ArtDirection, type CodingSkill } from "./creative.js";
 import { WorkspaceEditConflictSchema, type TurnCommand } from "./turn.js";
 
 /**
@@ -210,22 +210,43 @@ export type TurnQuestionnaire = z.infer<typeof TurnQuestionnaireSchema>;
 
 export const ExecutionPlanStepSchema = z.object({
   id: z.string().min(1).max(64),
-  title: z.string().min(1).max(160),
-  detail: z.string().min(1).max(600),
+  title: z.string().min(1).max(240),
+  detail: z.string().min(1),
 });
 export type ExecutionPlanStep = z.infer<typeof ExecutionPlanStepSchema>;
 
 export const ExecutionPlanProposalSchema = z.object({
   planId: z.string().min(1),
-  title: z.string().min(1).max(160),
-  summary: z.string().min(1).max(1200),
-  steps: z.array(ExecutionPlanStepSchema).min(1).max(10),
+  title: z.string().min(1).max(240),
+  summary: z.string().min(1),
+  directorSpec: DirectorSpecSchema.optional(),
+  steps: z.array(ExecutionPlanStepSchema).min(1).max(16),
   prompt: z.string().min(1),
   baseSourceRev: z.string().min(1),
   baseRevision: SafeNonNegativeIntSchema,
   createdAt: z.string().datetime(),
 });
 export type ExecutionPlanProposal = z.infer<typeof ExecutionPlanProposalSchema>;
+
+export const EnhancePromptRequestSchema = z.object({
+  prompt: z.string().trim().min(1),
+  projectId: z.string().min(1).optional(),
+  projectSessionId: z.string().min(1).optional(),
+  engineId: z.string().min(1).optional(),
+  projectName: z.string().min(1).optional(),
+});
+export type EnhancePromptRequest = z.infer<typeof EnhancePromptRequestSchema>;
+
+export const EnhancePromptResultSchema = z.object({
+  originalPrompt: z.string().min(1),
+  enhancedPrompt: z.string().min(1),
+  provider: z.string().optional(),
+  modelId: z.string().optional(),
+  costUsd: z.number().nonnegative().optional(),
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+});
+export type EnhancePromptResult = z.infer<typeof EnhancePromptResultSchema>;
 
 export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli", "claude-code"]);
 export type AiEngineMode = z.infer<typeof AiEngineModeSchema>;

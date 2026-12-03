@@ -1,37 +1,34 @@
 ---
 name: three-3d-creator
-description: Production manual for Press Make Three.js 3D games powered by @pressmake/three-runtime. Covers Phase 4 composable 8.5/10 world composition (WorldPresentation, TerrainSurface, PathSurface, KitbashDressing, WindowFacadeMaterial, HeroPresentation, SignatureEffects), LookSpec art-direction presets (stylized-cel, unbound-neon & standard-pbr), offline art-kit & Voxa3D hero-first pipeline, ContactBus, 3C low-3/4 drift camera, layered audio, and V2 Scene-Graph Craft Audit compliance.
+description: Production manual for Press Make Three.js 3D games powered by @pressmake/three-runtime. Covers composable world composition (WorldPresentation, PixelDiorama, MirrorWater, TerrainSurface, PathSurface, KitbashDressing, WindowFacadeMaterial, HeroPresentation, SignatureEffects, ComicOnomatopoeia), LookSpec presets (stylized-cel, pixel-diorama-3d, unbound-neon, standard-pbr), offline art-kit & Voxa3D hero-first pipeline, ContactBus, 3C camera, layered audio, and V2 Scene-Graph Craft Audit compliance.
 ---
 
 # Press Make Three.js 3D Creator Skill
 
 ## 1. Allowed Runtime Packages (Strictly Offline)
-Import ONLY relative `./` files, `three`, `three/addons/*`, `@pressmake/three-runtime` (and its whitelisted subpaths: `/world-presentation`, `/terrain-surface`, `/path-surface`, `/facade-material`, `/hero-presentation`, `/scene-probe`, `/render-pipeline`, `/studio-ibl`, `/cel-material`, `/planar-wet-road`, `/stylized-vfx`, `/contact-bus`, `/physics`, `/atmosphere`, `/rig`, `/camera`, `/vfx-audio`, `/telemetry`, `/ocean-physics`, `/ocean-surface`, `/actor-loader`, `/scene-dressing`, `/arcade-car-physics`, `/kart-drift-physics`, `/street-track`), and `@pressmake/game-sdk`. Never import `node:*` or arbitrary npm packages.
+Import ONLY relative `./` files, `three`, `three/addons/*`, `@pressmake/three-runtime` (whitelisted subpaths: `/world-presentation`, `/pixel-diorama`, `/mirror-water`, `/terrain-surface`, `/path-surface`, `/facade-material`, `/hero-presentation`, `/scene-probe`, `/render-pipeline`, `/studio-ibl`, `/cel-material`, `/planar-wet-road`, `/stylized-vfx`, `/contact-bus`, `/physics`, `/atmosphere`, `/rig`, `/camera`, `/vfx-audio`, `/telemetry`, `/ocean-physics`, `/ocean-surface`, `/actor-loader`, `/scene-dressing`, `/arcade-car-physics`, `/kart-drift-physics`, `/street-track`), and `@pressmake/game-sdk`. Never import `node:*` or arbitrary npm packages.
 
-## 2. 8.5/10 Composable World Composition (Lead With This — Follow `<pressmake-look-spec>`)
-Compose every original 3D world from the Phase 4 `@pressmake/three-runtime` world-craft kits instead of hand-coding 400 lines of unlit `MeshBasicMaterial` geometry and primitive bush spam.
+## 2. Composable World Composition (Lead With This — Follow `<pressmake-look-spec>`)
+Compose every original 3D world from `@pressmake/three-runtime` kits instead of hand-coding unlit `MeshBasicMaterial` geometry and primitive bush spam.
 
-**If the preset is `standard-pbr`, this creative brief takes precedence over the cel/neon racing examples below.** Use `createCinemaPostPipeline(renderer, scene, camera, { preset: "standard-pbr" })` (or `createWorldPresentation` with `look: "standard-pbr"`), the specified IBL, and lighting/background suited to the setting. Keep authored GLB and procedural materials in their intended medium. Do not use cel conversion, hard outlines, the coastal kit, or a stock sports car as substitutes. Materialize the specified IBL; only add local materials actually suited to this game. Build one distinctive, legible mechanic and show the requested art style through live interaction and feedback. A small handcrafted scene with full controls, success/failure and a replay is better than a larger title-screen demo. Use the auto-registered probe from `createWorldPresentation` (set `getHeroObject` to the actual hero or gameplay focal mesh), or call `attachPressMakeSceneProbe({ renderer, scene, camera, look: "standard-pbr", getHeroObject })` for custom lighting. The live probe and snapshot describe the actual playing canvas.
+**Preset precedence (`standard-pbr` & `pixel-diorama-3d`):** When the bound preset is `standard-pbr`, preserve authored material response with `createCinemaPostPipeline(renderer, scene, camera, { preset: "standard-pbr" })` (or `createWorldPresentation` with `look: "standard-pbr"`), matching IBL and lighting—never force cel conversion, hard outlines, `coastal_kit`, or stock sports cars. When the preset is `pixel-diorama-3d`, use Route C (`look: "pixel-diorama-3d"`, depth outlines, OKLab 90-color Bayer dither, and doll's-house cutaway) with merged-by-material voxel/pixel meshes. Use the auto-registered probe from `createWorldPresentation` (`getHeroObject` pointing to the focal hero) or `attachPressMakeSceneProbe`.
 
 ### First interaction and safe visual iteration
-- In the first controllable view, make the immediate target, one relevant control, and a safe first action visible together. In portrait, keep the target, movement area and next-action control clear of each other and of safe-area insets. Show a short contextual result on both success and rejection (what happened, what to try next); don't depend on color, audio, or a title card alone.
-- When auto-returning to a checkpoint, keep the failed objective, progress kept and actual retry control visible until the player deliberately resumes, not as a timed toast. Use `createCheckpointRetryNotice(statusElement)` from `@pressmake/game-sdk`: call `.show({reason, keptProgress, retryAction})` on the actual failure, `.retryStarted()` only when the next attempt starts, and `.reset()` on full restart. Keep hero body/vehicle inside the usable portrait viewport during actual full-stick turns, as well as showing the next target; keep gameplay and camera framing independent.
-- For an offscreen 3D next objective, import `createObjectiveScreenGuide` and `measureObjectiveGuideViewport` from `@pressmake/three-runtime/camera`. Measure CSS bounds from the playing canvas and visible HUD, prompt and touch areas (e.g. `{ top: [hud], bottom: [prompt, touchControls] }`) plus half the badge size. Re-measure on resize, orientation and visible overlay changes, not every frame. Use the returned direction for a labeled edge arrow. Provide a compact objective text in the HUD and hide the arrow when the objective is not actionable or there is no safe area. Check during a real portrait turn AND in a short embedded preview; don't hardcode the phone layout for both. Never adjust gameplay rules to fit an arrow or substitute the arrow for readable camera framing.
-- For a close perspective chase camera, use `createHeroFramingDolly(camera)` with a stable world-space box for the hero's silhouette, actual safe viewport, and a small distance budget. Measure from your authored desired pose each frame, then apply the bounded backwards suggestion to that pose (do not accumulate), smooth and check against walls; preserve FOV and aiming intent. If it cannot fit, change composition or compact the HUD rather than promising a clear shot. A next-target arrow doesn't replace checking the player's own body/vehicle stays readable during a real turn.
-- Keep gameplay space independent of presentation: fixed collider/trigger geometry and world units, explicit visual pivot/scale and child transforms, and a clean gameplay state machine separate from materials, lighting and meshes. Fit replacements to the existing anchor and verify the visible boundary matches collision. Don't infer a new collider from an updated render mesh unless the creator asked to redesign the route.
-- For visual-only edits, play the current build first. Keep its inputs, camera behavior, spawn, collision route, interactions, objective, fail/win and restart intact. Edit the smallest relevant presentation layer. Replay the same action on desktop and touch, one deliberately rejected move, and reset. Compare matched gameplay states and frames, not cover images or a single visual-quality score.
-- Give puzzle/interaction games an audible cue and a visible state change on a legitimate primary action, not just background ambience on Start. Drive both from the same actual state transition. Respect mute and reduced motion; never invent cue counts, measured contact, or device performance.
+- Make the immediate target, one relevant control, and a safe first action visible together on both desktop and 9:16 portrait; keep portrait target, movement area, and controls clear of safe-area insets. Float a lightweight title over a live moving attract-mode scene rather than burying a frozen hero under a dark scrim, while keeping post-Start gameplay strictly player-controlled.
+- On checkpoint return, keep failure reason, progress kept, and retry control visible via `createCheckpointRetryNotice(statusElement)` from `@pressmake/game-sdk` (`.show(...)`, `.retryStarted()`, `.reset()`).
+- For offscreen 3D objectives, use `createObjectiveScreenGuide` + `measureObjectiveGuideViewport` from `@pressmake/three-runtime/camera` (re-measure on resize/overlay changes, not every frame). For close perspective chase cameras, use `createHeroFramingDolly(camera)` from the authored desired pose without accumulating distance.
+- Keep simulation space (colliders, triggers, state machine) decoupled from presentation meshes/materials. On visual-only edits, play the current build first, edit the smallest presentation layer, and replay the same action + rejected move + reset.
+- Give puzzle/interaction games an audible cue and visible state change tied to the same real state transition; respect mute and `reducedMotion`.
 
-### Step 1: One-Call Offline Art Kit + Voxa3D Hero-First (With Wheel-Rig Check)
-1. **Materialize offline art-kit ONCE** using ONLY the exact `One-Call Materialize IDs` emitted in `<pressmake-look-spec>` — NEVER force `models/coastal_kit` or dark realistic `pbr/asphalt/*` onto cartoon circuits, alpine, or general daylight worlds:
-   - `standard-pbr`: take the IBL and only any requested surface maps named by the look spec. Match map scale and color space; never put realistic concrete/industrial steel textures on authored paper, clay, or other distinctive medium.
-   - `stylized-cel` + `theme="cartoon-circuit"` (KartRider / cartoon karting): `pressmake_materialize_art_kit({ assetIds: ["hdri/alpine-day"] })` (pair with `createPathSurface({ surfaceStyle: "stylized-circuit", boostPads: true })` and `createKitbashDressing({ style: "cartoon-circuit" })`).
-   - `stylized-cel` + `theme="coastal"` (explicit coastal/Mediterranean worlds only): `pressmake_materialize_art_kit({ assetIds: ["hdri/golden-coast", "pbr/asphalt/diff", "pbr/asphalt/nor", "pbr/asphalt/rough", "pbr/limestone/diff", "pbr/limestone/nor", "pbr/limestone/rough", "models/coastal_kit"] })`.
-   - `stylized-cel` + `theme="alpine"` / `"daylight-general"`: materialize ONLY the exact `One-Call Materialize IDs` listed in `<pressmake-look-spec>` (e.g., `hdri/alpine-day` + `pbr/limestone/*` for alpine, or `hdri/golden-coast` + `pbr/concrete/*` for neutral daylight).
-   - `unbound-neon` + `theme="urban-neon"` (wet-night street/cyberpunk/NFS): `pressmake_materialize_art_kit({ assetIds: ["hdri/night-city", "pbr/asphalt/diff", "pbr/asphalt/nor", "pbr/asphalt/rough", "pbr/dark_metal/diff", "pbr/dark_metal/nor", "pbr/dark_metal/rough", "models/city_kit"] })`.
-2. **Voxa3D Hero-First**: Keep text-to-3D prompts within 600 characters; put pose/shape and exclusions first. Set assetProfile to animated-humanoid or articulated-vehicle when the request needs those capabilities. On role/budget rejection, recover the existing operation as source, never regenerate automatically. When `pressmake_generate_3d_model` is available and external asset generation is authorized, generate the creator's original hero vehicle, character, or centerpiece landmark first — do NOT lazily substitute fallback `models/hero_coupe` unless Voxa3D is unavailable or used for traffic/rivals. For the cel or neon route, then run `pressmake_process_3d_actor` with `styleMode: "stylized-cel"` (preserves PBR textures, bakes `_SMOOTH_NORMAL`) or `"unbound-neon"`, and inspect the generated `.actor.json` (`wheelNodes`, `wheelNodeIndices` and `rigStatus`). Pass its URL as `contractUrl` alongside `glbUrl` so the runtime can resolve the exported node identities even if the loader renames them.
+### Step 1: One-Call Offline Art Kit + Voxa3D Hero-First
+1. **Materialize offline art-kit ONCE** using ONLY the exact `One-Call Materialize IDs` in `<pressmake-look-spec>`:
+   - `pixel-diorama-3d` / `standard-pbr` (distinct medium) / `stylized-cel` (`theme="cartoon-circuit"`): `["hdri/<iblPreset>"]` only (no forced `coastal_kit` or dark realistic asphalt).
+   - `stylized-cel` (`theme="coastal"`): `["hdri/golden-coast", "pbr/asphalt/diff", "pbr/asphalt/nor", "pbr/asphalt/rough", "pbr/limestone/diff", "pbr/limestone/nor", "pbr/limestone/rough", "models/coastal_kit"]`.
+   - `stylized-cel` (`theme="alpine"` / `"daylight-general"`): exact IDs from `<pressmake-look-spec>`.
+   - `unbound-neon` (`theme="urban-neon"`): `["hdri/night-city", "pbr/asphalt/diff", "pbr/asphalt/nor", "pbr/asphalt/rough", "pbr/dark_metal/diff", "pbr/dark_metal/nor", "pbr/dark_metal/rough", "models/city_kit"]`.
+2. **Voxa3D Hero-First**: Keep text-to-3D prompts `<= 600` chars with pose/shape and exclusions first; set `assetProfile` (`animated-humanoid` or `articulated-vehicle`) when needed. On role/budget rejection, recover the same `operationId` with `assetUsage: "source"` under `art-source/` rather than resubmitting. Run `pressmake_process_3d_actor` (`styleMode: "stylized-cel"` or `"unbound-neon"`), inspect `.actor.json` (`wheelNodes`, `wheelNodeIndices`, `rigStatus`), and pass `contractUrl` alongside `glbUrl`.
 
-### Step 2. Compose the coastal drive
+### Step 2a. Coastal Drive Preset (`stylized-cel`, `theme="coastal"`)
 
 ```ts
 import type * as THREE from "three";
@@ -84,7 +81,6 @@ export function mountCoastalDrive(
   return {
     unlockAudio: () => audio.unlock(),
     step(input: ArcadeCarInput, dt = 1 / 60) {
-      // The controller emits contacts on the shared bus as part of its fixed step.
       const car = controller.step(input, dt);
       const boost = car.boosting ? 1 : 0;
       const slip = car.visualSlipAngle;
@@ -99,21 +95,14 @@ export function mountCoastalDrive(
       world.render(dt);
     },
     dispose() {
-      audio.dispose();
-      follow.dispose();
-      fx.dispose();
-      hero.dispose();
-      dressing.dispose();
-      ocean.dispose();
-      road.dispose();
-      terrain.dispose();
-      world.dispose();
+      audio.dispose(); follow.dispose(); fx.dispose(); hero.dispose();
+      dressing.dispose(); ocean.dispose(); road.dispose(); terrain.dispose(); world.dispose();
     },
   };
 }
 ```
 
-For a custom controller, emit the full contact record once from the fixed step:
+Emit each contact once from a custom fixed step:
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";
@@ -128,9 +117,9 @@ export function reportLanding(bus: ContactBus, state: ArcadeCarState, impactVelo
 }
 ```
 
-### Step 2b. Cartoon Kart Circuit Preset
+### Step 2b. Cartoon Kart Circuit Preset (`theme="cartoon-circuit"`)
 
-When the brief is a cartoon kart / KartRider (`跑跑卡丁车`) arcade drift circuit (`theme="cartoon-circuit"`), use vibrant stylized tarmac with shared animated boost pads, cartoon circuit scenery (NEVER `coastal_kit` or cracked dark asphalt), free-plane `KartDriftController` (instant `>=150ms` tap-drift, counter-steer straightening, manual `小喷` + double-boost, 2-slot N2O, dual PC keys `Arrows+Shift+Ctrl` & `WASD+Space+X`), a visible seated chibi human driver (`driver: true` / `mountSeatedDriver`), and shared-GLB rival cloning (`cloneHeroAssetForOpponent` — zero primitive-blob rivals).
+For cartoon kart / KartRider (`跑跑卡丁车`) drift circuits, pair `surfaceStyle: "stylized-circuit"` + `KartDriftController` (free-plane tap-drift `>=150ms`, counter-steer straightening, manual `小喷`, 2-slot N2O, dual keys `Arrows+Shift+Ctrl` & `WASD+Space+X`), visible chibi driver (`driver: true` / `mountSeatedDriver`), and shared-GLB opponents (`cloneHeroAssetForOpponent`, zero primitive blobs).
 
 ```ts
 import type * as THREE from "three";
@@ -141,11 +130,8 @@ import { createPathSurface } from "@pressmake/three-runtime/path-surface";
 import { createKitbashDressing } from "@pressmake/three-runtime/scene-dressing";
 import { KartDriftController, createKartInputState, type KartDriftInput } from "@pressmake/three-runtime/kart-drift-physics";
 import {
-  cloneHeroAssetForOpponent,
-  createHeroPresentation,
-  createSignatureEffects,
-  disposeClonedOpponent,
-  mountSeatedDriver,
+  cloneHeroAssetForOpponent, createHeroPresentation, createSignatureEffects,
+  disposeClonedOpponent, mountSeatedDriver,
 } from "@pressmake/three-runtime/hero-presentation";
 import { createFollowCamera3C } from "@pressmake/three-runtime/camera";
 import { createLayeredAudioEngine } from "@pressmake/three-runtime/vfx-audio";
@@ -173,9 +159,7 @@ export function mountCartoonKartCircuit(
     look: "stylized-cel", style: "cartoon-circuit",
     track, sampleHeight: (x, z) => terrain.sampleHeight(x, z), seed, lighting: world.lighting,
   });
-  const controller = new KartDriftController({
-    track, bus, objectId: "player-kart", boostPads: road.boostPads,
-  });
+  const controller = new KartDriftController({ track, bus, objectId: "player-kart", boostPads: road.boostPads });
   const hero = createHeroPresentation(scene, {
     glbUrl: "./assets/models/hero-kart.glb", contractUrl: "./assets/models/hero-kart.actor.json",
     look: "stylized-cel", lighting: world.lighting, objectId: "player-kart", driver: true,
@@ -195,9 +179,7 @@ export function mountCartoonKartCircuit(
     scene.add(rivalMesh);
     rivals.push({ mesh: rivalMesh, s: 10, lateral: 2.4, speed: 24 });
   });
-  const fx = createSignatureEffects(scene, bus, {
-    look: "stylized-cel", objectId: "player-kart", heroMount: hero.body, track,
-  });
+  const fx = createSignatureEffects(scene, bus, { look: "stylized-cel", objectId: "player-kart", heroMount: hero.body, track });
   const follow = createFollowCamera3C(camera, terrainSampler, bus, { framing: "low-three-quarter-drift" });
   const audio = createLayeredAudioEngine(bus, { objectId: "player-kart" });
 
@@ -235,9 +217,7 @@ export function mountCartoonKartCircuit(
 }
 ```
 
-### Wet-night street preset
-
-When the look is `unbound-neon`, use the night IBL, lit wet asphalt and window facades. The same signature effects kit supplies graffiti wings, plasma exhaust and sparks.
+### Step 2c. Wet-Night Street Preset (`unbound-neon`)
 
 ```ts
 import type * as THREE from "three";
@@ -276,60 +256,167 @@ export function mountNightStreet(
 }
 ```
 
-### Offline `art-kit` & Parametric Kitbash Reference (Zero Network Required)
-- Call `pressmake_list_art_kit` (read-only), `pressmake_materialize_art_kit` (copies ONLY requested manifest IDs into `assets/art-kit/`), or `pressmake_generate_kitbash` (parametric Blender 4.0+ `city-pack` / `coastal-pack` / `hero-coupe` / `landmark-arch`):
-  - **RGBE IBL Environments**: `hdri/golden-coast`, `hdri/night-city`, `hdri/alpine-day` -> `assets/art-kit/hdri/{golden-coast,night-city,alpine-day}.hdr` (automatic procedural PMREM fallback if headless).
-  - **CC0 PBR Maps**: `pbr/{asphalt,limestone,concrete,terracotta,dark_metal}/{diff,nor,rough}` -> `assets/art-kit/pbr/{group}_{diff,nor,rough}.jpg`.
-  - **Sculpted Kitbash & Fallback GLBs (`+Y`-up, `-Z`-forward, baked `_SMOOTH_NORMAL`)**: `models/city_kit` (`Tower_Glass_A`, `Tower_Cyber_B`, `Gantry_Truss`, `Streetlamp_Arc`, `Neon_Sign_Pylon`), `models/coastal_kit` (`Cliff_Voussoir_Arch`, `Mediterranean_Villa`, `Pine_Cluster_A`, `Cypress_Tall_B`, `Coastal_Gantry_Arch`), and offline fallback `models/hero_coupe` (use when Voxa3D is unavailable or as rival/traffic filler).
+### Step 2d. 3D Pixel-Art Diorama Preset (`look="pixel-diorama-3d"`)
+
+For 3D pixel-art / HD-2D floating islands, courts, arenas, and stadiums, pair `createWorldPresentation(..., { look: "pixel-diorama-3d" })` (or standalone `createPixelDioramaPipeline` for custom camera rigs) with `createCutawayController` (automatic doll's-house near-wall/stand fade or lift) and **merged-by-material voxel/pixel meshes** (`mergeGeometries` from `three/addons/utils/BufferGeometryUtils.js`) using lit `MeshLambertMaterial` / `MeshStandardMaterial` so sunlit shadows cast cleanly and draw calls stay minimal.
+
+```ts
+import * as THREE from "three";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { createWorldPresentation } from "@pressmake/three-runtime/world-presentation";
+import { createCutawayController, createPixelDioramaPipeline } from "@pressmake/three-runtime/pixel-diorama";
+
+export function buildMergedVoxelArena(slabSpecs: ReadonlyArray<{ x: number; y: number; z: number; sx: number; sy: number; sz: number }>) {
+  const parts = slabSpecs.map((s) => {
+    const g = new THREE.BoxGeometry(s.sx, s.sy, s.sz);
+    g.translate(s.x, s.y, s.z);
+    return g;
+  });
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  const mesh = new THREE.Mesh(merged, new THREE.MeshLambertMaterial({ color: 0x5ca64c }));
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+export function mountPixelDiorama(
+  renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.OrthographicCamera,
+  heroRoot: THREE.Object3D, nearGrandstand: THREE.Object3D,
+) {
+  const world = createWorldPresentation(renderer, scene, camera, {
+    look: "pixel-diorama-3d", preset: "alpine-day",
+    assets: { hdrUrl: "./assets/art-kit/hdri/alpine-day.hdr" },
+    getHeroObject: () => heroRoot,
+  });
+  // Optional standalone pipeline when authoring a custom multi-pass diorama renderer:
+  const customOverlayPipeline = false ? createPixelDioramaPipeline(renderer, scene, camera, { pixelSize: 2, dither: true, outline: true }) : null;
+  const cutaway = createCutawayController(camera);
+  cutaway.register(nearGrandstand, { outwardNormal: [0, 0, 1], mode: "fade", minOpacity: 0.14 });
+  return {
+    step(time: number, dt = 1 / 60) {
+      cutaway.update(dt, heroRoot.position);
+      world.update({ time, dt, focus: heroRoot.position });
+      if (customOverlayPipeline) customOverlayPipeline.render(dt);
+      else world.render(dt);
+    },
+    dispose() { cutaway.dispose(); customOverlayPipeline?.dispose(); world.dispose(); },
+  };
+}
+```
+
+### Step 2e. Mirror Water Poetic Exploration (`createMirrorWaterSurface` + Spring Scarf Inertia)
+
+For calm lagoons, lantern harbors, and poetic mirror seas, import `createMirrorWaterSurface(scene, { bus })` (planar reflections on desktop/laptop + graceful IBL Fresnel fallback on mobile + 16-slot ContactBus ripple ring buffer) and add a lightweight damped spring scarf/cloak tail on the hero's back so third-person motion always feels alive.
+
+```ts
+import * as THREE from "three";
+import { ContactBus } from "@pressmake/three-runtime";
+import { createWorldPresentation } from "@pressmake/three-runtime/world-presentation";
+import { createMirrorWaterSurface } from "@pressmake/three-runtime/mirror-water";
+
+export function mountMirrorLagoon(
+  renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera,
+  heroRoot: THREE.Object3D, scarfSegments: readonly THREE.Object3D[],
+) {
+  const bus = new ContactBus();
+  const world = createWorldPresentation(renderer, scene, camera, {
+    look: "stylized-cel", preset: "golden-coast",
+    assets: { hdrUrl: "./assets/art-kit/hdri/golden-coast.hdr" },
+    getHeroObject: () => heroRoot,
+  });
+  const water = createMirrorWaterSurface(scene, {
+    bus, renderer, lighting: world.lighting, width: 220, length: 220, y: 0,
+    shallowColor: 0x38bdf8, deepColor: 0x164e63, glitterIntensity: 0.9,
+  });
+  let swayAngle = 0;
+  let swayVel = 0;
+
+  return {
+    bus,
+    step(time: number, turnRate: number, speed: number, dt = 1 / 60) {
+      // Critically damped spring scarf inertia trailing behind the hero's shoulders.
+      const target = -turnRate * 0.45 + Math.sin(time * 5.2) * Math.min(0.18, speed * 0.015);
+      swayVel += ((target - swayAngle) * 34 - swayVel * 8.5) * dt;
+      swayAngle += swayVel * dt;
+      for (let i = 0; i < scarfSegments.length; i++) {
+        scarfSegments[i]!.rotation.y = swayAngle * (i + 1) * 0.35;
+        scarfSegments[i]!.rotation.x = Math.min(0.55, speed * 0.03) * (i + 1) * 0.25;
+      }
+      water.update(time, dt, heroRoot.position);
+      world.update({ time, dt, focus: heroRoot.position });
+      world.render(dt);
+    },
+    dispose() { water.dispose(); world.dispose(); },
+  };
+}
+```
+
+### Step 2f. Comic Cel Shadow Halftone + Onomatopoeia Pop-Ups
+
+For bold comic-book or arcade-brawler cel visuals, enable `halftoneShadows: true` on `createStylizedCelMaterial` (screen-space dots restricted strictly to the cel shadow band) and pair with `createComicOnomatopoeiaSystem(scene, bus)` for pooled 3D billboard bursts (`WHOOSH!`, `ZAP!`, `POW!`) with zero primitive spam.
+
+```ts
+import * as THREE from "three";
+import { ContactBus } from "@pressmake/three-runtime";
+import { createStylizedCelMaterial, type CelLightingController } from "@pressmake/three-runtime/cel-material";
+import { createComicOnomatopoeiaSystem } from "@pressmake/three-runtime/stylized-vfx";
+
+export function createComicHeroFeedback(
+  scene: THREE.Scene, lighting: CelLightingController, bus: ContactBus,
+) {
+  const heroMaterial = createStylizedCelMaterial({
+    color: 0xff5a36, lighting, halftoneShadows: true,
+  });
+  const popups = createComicOnomatopoeiaSystem(scene, bus, { maxPopups: 8, defaultScale: 1.7 });
+  return {
+    heroMaterial,
+    triggerBurst(label: "WHOOSH!" | "ZAP!" | "POW!", pos: THREE.Vector3) {
+      popups.spawn(label, pos, { color: 0xffd929, accentColor: 0xff4747 });
+    },
+    update(dt: number, camera: THREE.Camera) { popups.update(dt, camera); },
+    dispose() { popups.dispose(); heroMaterial.dispose(); },
+  };
+}
+```
+
+### Offline `art-kit` & Parametric Kitbash Reference
+- `pressmake_list_art_kit` / `pressmake_materialize_art_kit` / `pressmake_generate_kitbash` (`city-pack` | `coastal-pack` | `hero-coupe` | `landmark-arch`):
+  - **RGBE IBLs**: `hdri/golden-coast`, `hdri/night-city`, `hdri/alpine-day`.
+  - **CC0 PBR Maps**: `pbr/{asphalt,limestone,concrete,terracotta,dark_metal}/{diff,nor,rough}`.
+  - **Sculpted GLBs (`+Y`-up, `-Z`-forward, `_SMOOTH_NORMAL`)**: `models/city_kit`, `models/coastal_kit`, fallback `models/hero_coupe`.
 
 ### Hard V2 Scene-Graph Craft Audit Bans (Auto-Rejected as `graybox_rejected`)
-The host audits the registered Three.js scene on the gameplay canvas at desktop and mobile sizes. It samples pixel contrast offscreen. For nocturnal scenes, keep the subject readable against its immediate background. Open-water scenes can use waves, foam and reflections for surface detail.
-- **BANNED (`SHADOWLESS_SUNLIT_WORLD`)**: Sunlit land under `stylized-cel` requires visible cast shadows. Use `createWorldPresentation` (`renderer.shadowMap.enabled = true`, active directional sun with `castShadow = true`, visible hero/prop casters + visible terrain/road receivers producing real shadow pixel delta).
-- **BANNED (`UNLIT_WORLD_MATERIALS`)**: Never use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`unlitOpaqueWorldTriangleRatio > 0.25` or `unlitOpaqueWorldMeshRatio > 0.35` fails). Use `createTerrainSurface`, `createPathSurface`, `createStylizedCelMaterial`, `createWindowFacadeMaterial`, or lit `MeshStandardMaterial`.
-- **BANNED (`PRIMITIVE_DRESSING_SPAM`)**: Never scatter repeated low-poly primitive `IcosahedronGeometry`, `SphereGeometry`, `OctahedronGeometry`, `ConeGeometry`, or `BoxGeometry` bushes, trees, or foreground city cubes (`repeatedPrimitiveDressingInstances >= 24` fails even if geometry is renamed, and `foregroundBoxCityRatio > 0.35` fails). Use `createKitbashDressing` with `coastal_kit.glb` / `city_kit.glb` or sculpted multi-part prefabs.
-- **BANNED (`UNTEXTURED_WORLD_SURFACES` / `HERO_FRAMING_OFF`)**: Bind real PBR or procedural stylized-circuit maps on roads/architecture and keep the hero & driver unobstructed at readable framing (`~0.20–0.42` viewport width via `low-three-quarter-drift`, never buried under title scrims or overlapping rivals).
-- **BANNED (`OFF_BRIEF_THEME_KIT` / `HERO_OR_FLEET_COHESION`)**: Never import or spawn `coastal_kit` (`Mediterranean_Villa`, `Cliff_Voussoir_Arch`, `Pine_Cluster_A`, `Cypress_Tall_B`) on cartoon circuits, alpine, or non-coastal worlds; always mount a visible genre-faithful driver (`driver: true` / `mountSeatedDriver`) on open-cockpit karts (never randomly turn human chibi racers into animals/ducks unless requested) and clone the shared vehicle GLB via `cloneHeroAssetForOpponent` so opponents never degrade to primitive blobs.
-- **BANNED: Washed-Out Material Remap or Frozen Fused Wheels on Voxa3D Heroes**: Never blindly replace a textured Voxa3D GLB's `map`/`normalMap`/`roughnessMap` with flat monochrome cel paint — mount through `createHeroPresentation` to preserve dark accents/contrast, bake subtle `0.48–0.65` outlines on high-poly meshes, and verify `wheelNodes` / `rigStatus` so vehicle wheels visibly spin and steer.
-- **BANNED: Bare Un-Postprocessed Scenes or Primitive-Box Heroes**: Never skip `createWorldPresentation` / `createCinemaPostPipeline` (`postProcessActive: true`) + `createStudioIblEnvironment` (`iblLoaded: true`), and never ship `heroAssetKind: "primitive-box"`.
+- **BANNED (`SHADOWLESS_SUNLIT_WORLD`)**: Sunlit land under `stylized-cel` and `pixel-diorama-3d` requires active cast shadows (`shadowMap.enabled = true`, directional sun `castShadow = true`, visible casters + receivers with measurable shadow delta).
+- **BANNED (`UNLIT_WORLD_MATERIALS`)**: Never use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`unlitOpaqueWorldTriangleRatio > 0.25` or `unlitOpaqueWorldMeshRatio > 0.35` fails).
+- **BANNED (`PRIMITIVE_DRESSING_SPAM`)**: Never scatter repeated low-poly primitive `IcosahedronGeometry`, `SphereGeometry`, `OctahedronGeometry`, `ConeGeometry`, or `BoxGeometry` foliage or foreground city cubes (`repeatedPrimitiveDressingInstances >= 24` blocks non-pixel worlds; merge voxel slabs by material in `pixel-diorama-3d`).
+- **BANNED (`UNTEXTURED_WORLD_SURFACES` / `HERO_FRAMING_OFF`)**: Bind PBR or stylized textures on lit roads/architecture (skipped for quantized `pixel-diorama-3d`), and keep the hero unobstructed at readable framing (`~0.20–0.42` width, never clipped or buried under title scrims).
+- **BANNED (`OFF_BRIEF_THEME_KIT` / `HERO_OR_FLEET_COHESION`)**: Never import `coastal_kit` onto non-coastal themes; always mount a visible genre-faithful driver (`driver: true` / `mountSeatedDriver`) on open-cockpit karts and clone shared vehicle GLBs via `cloneHeroAssetForOpponent`.
+- **BANNED: Washed-Out Voxa3D Remaps / Primitive-Box Heroes**: Mount textured Voxa3D GLBs via `createHeroPresentation` preserving maps & wheel articulation; never ship `postProcessActive: false`, `iblLoaded: false`, or `heroAssetKind: "primitive-box"`.
 
 ## 3. Composable `@pressmake/three-runtime` Architecture by Genre
-Choose components that fit the player's action. A workshop, diorama, or board game can pair `createWorldPresentation` + `createHeroPresentation` with its own bespoke interactive geometry, materials, and camera. Use these kits when they serve the brief:
+- **World Presentation & Probe**: `createWorldPresentation`, `createCelSky`, `createPixelDioramaPipeline`, `createCutawayController`, `createMirrorWaterSurface`, `createTerrainSurface`, `createPathSurface`, `createWindowFacadeMaterial`, `createKitbashDressing`, `upgradeStylizedAssetMaterial`, `registerSceneProbe` / `attachPressMakeSceneProbe`
+- **Hero, Camera & Signature VFX**: `createHeroPresentation`, `createSignatureEffects`, `createFollowCamera3C` (`standard` | `low-three-quarter-drift`), `createMergedCelSmoke`, `createUnboundGraffitiVfx`, `createComicOnomatopoeiaSystem`, `createStylizedCelMaterial` (`halftoneShadows`), `attachSmoothOutline`
+- **Slopes / Gliding / Ocean**: `ProceduralHeightfield`, `SlopeGlideController`, `createSurfaceTrailSystem`, `OceanWaveField`, `HydrofoilSkiffController`, `createOceanSurface`, `createRibbonWakeSystem`, `createVolumetricBeacon`, `scatterInstancedOceanProps`, `blendAtmosphereStormMood`
+- **Street Drift & Kart Racing**: `SplineRoadTrack`, `KartDriftController`, `createKartInputState`, `ArcadeCarController`, `createPlanarWetRoad`, `createWetAsphaltRoad`, `createDualTireSkidSystem`, `createNitroExhaustSystem`, `mountSeatedDriver`, `createStylizedChibiDriver`, `cloneHeroAssetForOpponent`
+- **Characters, IK & Infra**: `loadActorWithContract`, `updateSeatedPilotOnVehicle`, `createHumanoidPoseController`, `createStylizedArticulatedRig`, `createTieredRenderer`, `createCinemaPostPipeline`, `createStudioIblEnvironment`, `createAtmosphericSkyRig`, `createContactVfxSystem`, `createLayeredAudioEngine`, `ContactBus`, `FrameTimeTracker`
 
-- **World Presentation & Scene Probe**: `createWorldPresentation`, `createCelSky`, `createTerrainSurface`, `createPathSurface`, `createWindowFacadeMaterial`, `createKitbashDressing`, `upgradeStylizedAssetMaterial`, `registerSceneProbe` / `attachPressMakeSceneProbe`
-- **Hero, Camera & Signature VFX**: `createHeroPresentation`, `createSignatureEffects`, `createFollowCamera3C` (`standard` | `low-three-quarter-drift`), `createMergedCelSmoke` (`compact` | `bold-drift-plume`), `createUnboundGraffitiVfx`, `createStylizedCelMaterial`, `attachSmoothOutline`
-- **Slopes / Gliding / Surfing**: `ProceduralHeightfield`, `SlopeGlideController`, `createSurfaceTrailSystem`
-- **Ocean / Hydrofoil / Boats**: `OceanWaveField`, `HydrofoilSkiffController`, `createOceanSurface` (with `sparkleIntensity` + `shorelineFoam`), `createRibbonWakeSystem`, `createVolumetricBeacon`, `scatterInstancedOceanProps`, `blendAtmosphereStormMood`
-- **Street Drift, Kart & Nitro Racing**: `SplineRoadTrack`, `KartDriftController`, `createKartInputState`, `ArcadeCarController`, `createPathSurface` (`surfaceStyle: "stylized-circuit"`, `boostPads: true`), `createPlanarWetRoad`, `createWetAsphaltRoad`, `createDualTireSkidSystem`, `createNitroExhaustSystem`, `mountSeatedDriver`, `createStylizedChibiDriver`, `cloneHeroAssetForOpponent`
-- **Characters & IK**: `loadActorWithContract` (`.actor.json` sidecar + sockets `Socket_Seat`/`Socket_Grip_L`/`Socket_Grip_R`), `updateSeatedPilotOnVehicle`, `createHumanoidPoseController`, `createStylizedArticulatedRig`
-- **Shared Infrastructure**: `createTieredRenderer`, `createCinemaPostPipeline`, `createStudioIblEnvironment`, `createAtmosphericSkyRig`, `createContactVfxSystem`, `createLayeredAudioEngine`, `ContactBus`, `FrameTimeTracker`
-
-### Critical 3D Craft, Orientation & Visual Guardrails (Never Violate!)
-1. **Forward Axis (`-Z`)**: In Three.js forward is `-Z` (away from the chase camera). When authoring GLBs in Blender (`export_yup=True` maps `(X, Y, Z) -> (X, Z, -Y)`), model vehicles and characters facing **`+Y` in Blender** so rear wings/taillights/sterns face the chase camera (`+Z`) and headlights/noses/visors face forward (`-Z`). Verify orientation visually in screenshots!
-2. **Zero Hard-Edged Flat Glow Quads**: Never use flat untextured `PlaneGeometry` rectangles for car underglow, headlight cones, halos, or trails. Always use radial/axial alpha-feathered textures or `createHeroPresentation`'s volumetric headlight haze + feathered contact shadow.
-3. **Grounded Foundations & Track Clearance**: Anchor cliffs, villas, and skyscrapers well below terrain/viaduct floors (`y <= -12m`, or `y <= -35m` under elevated viaducts), and verify full-footprint clearance against curved spline roads so buildings NEVER clip into the track.
-4. **Upward Winding & Double-Sided Ribbons**: Procedural road/wake ribbons must use upward CCW winding (`a, b, c, b, d, c`) and `side: THREE.DoubleSide` so surfaces are never backface-culled.
-5. **Portrait Mobile Camera Framing**: On portrait viewports (`aspect < 1`, e.g. `390x844`), `createFollowCamera3C` with `framing: "low-three-quarter-drift"` automatically pulls back and widens framing so the hero vehicle/character NEVER clips off the left/right edges while steering or drifting.
-6. **Valid `GameSnapshotSchema` Metrics & Phases**: Only emit primitive `number | string | boolean` values in `metrics` (omit `null` fields conditionally; never embed nested objects in `metrics`), and map terminal phases strictly to `"cleared"` or `"failed"`.
-7. **Cover-to-Gameplay Palette & North-Star Landmark Continuity**: Match in-game directional sunlight, shadow trough depth, and horizon haze to `title-backdrop.png`, and elevate the goal landmark (striped lighthouse + `createVolumetricBeacon`, limestone coastal arch, or neon finish gantry) so it reads unmistakably on the horizon from frame 1.
-8. **Banked Viaduct Clearance & HUD Contrast**: Under a banked `SplineRoadTrack`, tilt bridge crossbeams to match `f.bank` or lower them by at least `roadHalfWidth * Math.sin(Math.abs(f.bank)) + 0.9m` below `centerY` so piers never stab up through inner lanes. Keep all `src/config.json` slider labels domain-specific, and place subtle translucent dark scrims behind white HUD labels.
-9. **Cohesive Outlines & Cockpit Presence**: On high-poly Voxa3D GLBs (`>15k` tris), use `thickness: 0.48–0.65` in `attachSmoothOutline` to avoid sub-pixel ink speckle, apply matching subtle outlines to foreground landmarks/parapets, and include a stylized driver helmet/silhouette inside open-top cockpits.
+### Critical 3D Craft & Orientation Guardrails
+1. **Forward Axis (`-Z`)**: Model vehicles/characters facing `+Y` in Blender (`export_yup=True` maps `+Y -> -Z`) so backs/rear wings face the chase camera (`+Z`); prioritize back/shoulder/tail detail where third-person cameras look.
+2. **Zero Flat Glow Quads**: Use feathered radial/axial textures or `createHeroPresentation` volumetric haze + contact shadows—never flat untextured `PlaneGeometry` underglow/halos.
+3. **Grounded Foundations & Banked Clearance**: Anchor cliffs/buildings deep below terrain/viaducts (`y <= -12m` / `-35m`), verify spline road clearance, and tilt/lower bridge crossbeams under banked turns (`roadHalfWidth * Math.sin(|bank|) + 0.9m`).
+4. **Upward Winding & Portrait Framing**: Procedural ribbons use upward CCW winding (`a,b,c,b,d,c`) + `THREE.DoubleSide`; portrait (`aspect < 1`) widens framing so heroes never clip during full steer.
+5. **Snapshot & Telemetry Hygiene**: Emit flat primitive `number | string | boolean` metrics only, map terminal phases to `"cleared"` or `"failed"`, keep slider labels domain-specific, and place subtle dark scrims behind white HUD text.
+6. **Cohesive Outlines & Cockpit Presence**: On high-poly GLBs (`>15k` tris), use `thickness: 0.48–0.65` in `attachSmoothOutline`, outline matching landmarks, and keep an open-cockpit driver clearly visible.
 
 ## 4. Single-Source ContactBus & Live Feel Sliders
-1. Emit each physical contact (`ground_carve`, `land`, `air_takeoff`, `boost_ignite`, `objective_hit`, `rescue_complete`) ONCE on `ContactBus`; animation, surface trails, camera compression, VFX (`createSignatureEffects`), and WebAudio all consume the same event.
-2. Every tuning slider in `src/config.json` (such as `turnGrip`, `carveSpeed`, `boostThrust`, `vfxIntensity`, `reducedMotion`) MUST wire directly into simulation tuning, `fx.setTuning(vfxIntensity, reducedMotion)`, `world.setReducedMotion(reducedMotion)`, and `cam3c.setReducedMotion(reducedMotion)` so changing a slider visibly alters gameplay feel on identical input replay.
-3. Preserve deterministic fixed-step simulation (`FIXED_DT = 1/60`) and clean `reset()` with zero leaked velocity, timers, or particles.
+1. Emit each contact (`ground_carve`, `land`, `air_takeoff`, `boost_ignite`, `objective_hit`, `rescue_complete`) ONCE on `ContactBus`; animation, trails, mirror-water ripples, comic pop-ups, camera kick, VFX, and WebAudio all consume the same event.
+2. Wire every `src/config.json` slider into simulation, `fx.setTuning`, `world.setReducedMotion`, and `cam3c.setReducedMotion`; preserve deterministic `FIXED_DT = 1/60` and clean `reset()`.
 
 ## 5. Preview, Picking & Visual Craft Quality Telemetry Contract
 1. Tag clickable 3D objects with `userData.pressmakeObjectId` and `userData.pressmakeLabel` for `THREE.Raycaster` picking and `initDormantPreviewBridge`.
-2. Report `rendererBackend` and `degraded` truthfully in `window.__PRESSMAKE__.getSnapshot().metrics`. The gate verifies WebGL2 or WebGPU on the visible gameplay canvas. Emit `activeBoneCount` and `animatedBoneDelta` for articulated actors, and `surfaceTrailPoints` and `contactEventsCount` for contact-driven trails, on both desktop and mobile.
-3. **Mandatory Visual Craft Telemetry (Enforced by `visual_craft_pipeline` + V2 `visual_scene_craft_audit` Gates for `stylized-cel`, `unbound-neon` & `standard-pbr`)**: Publish these truthful fields inside `window.__PRESSMAKE__.getSnapshot().metrics` (using `world.getTelemetry()` & `hero.getHeroInfo()`):
-   - `postProcessActive`: boolean from `world.getTelemetry().postProcessActive` (`false` triggers `graybox_rejected`)
-   - `iblLoaded`: boolean from `world.getTelemetry().iblLoaded` (`false` triggers `graybox_rejected`)
-   - `lookPreset`: the trusted project preset (`"stylized-cel"`, `"unbound-neon"`, or `"standard-pbr"`)
-   - `renderCapabilityTier`: `world.getTelemetry().tier` (`high-desktop`, `balanced-laptop`, and `mobile-portrait` qualify while post-processing is active; `low-capability` fails)
-   - `heroAssetKind`: `"glb"` | `"kitbash"` | `"procedural-hero"` | `"primitive-box"` (`"primitive-box"` triggers `graybox_rejected`)
-   - `foregroundBoxCityRatio`: number `0..1` (`<= 0.35`, report `0` when there are no primitive foreground boxes)
+2. Report truthful `rendererBackend`, `degraded`, `activeBoneCount`/`animatedBoneDelta`, `footSlipMeters` (`<= 0.14`m), `attachmentErrorMeters` (`<= 0.25`m), `surfaceTrailPoints`, and `contactEventsCount` (omit unmeasured metrics).
+3. **Mandatory Visual Craft Telemetry (`stylized-cel`, `pixel-diorama-3d`, `unbound-neon`, `standard-pbr`)**: publish inside `window.__PRESSMAKE__.getSnapshot().metrics`:
+   - `postProcessActive` (`true`), `iblLoaded` (`true`), `lookPreset` (matching trusted preset), `renderCapabilityTier` (`high-desktop` | `balanced-laptop` | `mobile-portrait`), `heroAssetKind` (`"glb"` | `"kitbash"` | `"procedural-hero"`), and `foregroundBoxCityRatio` (`0..0.35`).
 4. Keep graceful Canvas2D fallback when `rt.renderer === null` without spoofing hardware rendering.
-5. Report `footSlipMeters` (`<= 0.14` m) for grounded biped foot lock and `attachmentErrorMeters` (`<= 0.25` m) for seated/mounted actors when those contacts are active; omit a metric until its intended joints and targets can be measured.
-6. Publish `audioMuted`, `audioUnlocked`, `audioContextState`, `audioCueCount`, `audioPeakDelta`, and `audioOutputPeak` from `createLayeredAudioEngine().getTelemetry()`. During play the context must be `running`, unlocked, and unmuted, with authentic gameplay input producing new cues and a positive peak change.
-7. Use the same wave field and time for ocean and wake, call `vortex.update(time)` in the same scene, pass `track` + `trackS` to skid systems, and call `breakTrack()` / `fx.reset()` when a drift ends or a vehicle respawns.
+5. Publish `audioMuted`, `audioUnlocked`, `audioContextState`, `audioCueCount`, `audioPeakDelta`, and `audioOutputPeak` from `createLayeredAudioEngine().getTelemetry()`, and call `breakTrack()` / `fx.reset()` on drift end or respawn.

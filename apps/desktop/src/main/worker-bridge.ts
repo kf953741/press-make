@@ -442,6 +442,7 @@ export class StudioWorkerBridge {
         ? (params as { turnToken: string }).turnToken
         : undefined;
     const effectiveTurnToken = isTurnMethod ? (suppliedTurnToken ?? id) : undefined;
+    const enhanceToken = method === "enhancePrompt" ? id : undefined;
     const outboundParams =
       isTurnMethod && params && typeof params === "object" && !suppliedTurnToken
         ? { ...(params as Record<string, unknown>), turnToken: effectiveTurnToken }
@@ -451,6 +452,12 @@ export class StudioWorkerBridge {
       const cancelCandidate = () => {
         if (method === "playtestCandidateWorkspace") {
           this.safePost({ type: "cancel_candidate_playtest", playtestRunId: id });
+        } else if (method === "enhancePrompt") {
+          this.safePost({ type: "cancel_enhance_prompt", enhanceRunId: id });
+          this.opts.aiRuntime?.releaseTurnPin(id);
+          for (const [, entry] of this.activeAgentRuns) {
+            if (entry.turnToken === id) entry.ac.abort();
+          }
         }
       };
       const timer = setTimeout(() => {
@@ -484,6 +491,7 @@ export class StudioWorkerBridge {
           clearTimeout(timer);
           signal?.removeEventListener("abort", cancelCandidate);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
+          if (enhanceToken) this.opts.aiRuntime?.releaseTurnPin(enhanceToken);
           if (signal?.aborted) reject(signal.reason);
           else resolve(val as T);
         },
@@ -491,6 +499,7 @@ export class StudioWorkerBridge {
           clearTimeout(timer);
           signal?.removeEventListener("abort", cancelCandidate);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
+          if (enhanceToken) this.opts.aiRuntime?.releaseTurnPin(enhanceToken);
           reject(err);
         },
       });

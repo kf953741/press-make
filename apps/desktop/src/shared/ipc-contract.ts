@@ -3,6 +3,8 @@ import type {
   BuiltArtifact,
   CodingRunRequest,
   CodingRunResult,
+  EnhancePromptRequest,
+  EnhancePromptResult,
   PlaytestEvidence,
   PlaytestProfile,
   ProjectMeta,
@@ -16,7 +18,7 @@ import type {
   SequencedStudioEvent,
 } from "@pressmake/studio-host";
 
-export type { CompactChatSessionResult, LanPreviewSessionInfo };
+export type { CompactChatSessionResult, EnhancePromptRequest, EnhancePromptResult, LanPreviewSessionInfo };
 
 export const WORKBENCH_SCHEME = "pressmake" as const;
 export const WORKBENCH_HOST = "workbench" as const;
@@ -63,6 +65,7 @@ export const IPC_CHANNELS = {
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
   submitAgentTurn: "pressmake:submitAgentTurn",
   submitPlanTurn: "pressmake:submitPlanTurn",
+  enhancePrompt: "pressmake:enhancePrompt",
   resetChatSession: "pressmake:resetChatSession",
   compactChatSession: "pressmake:compactChatSession",
   getChatHistory: "pressmake:getChatHistory",
@@ -365,7 +368,7 @@ export const CreateManagedProjectRequestSchema = z
     name: z.string().trim().min(1).max(80).default("Sunlit Cove"),
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
-    initialPrompt: z.string().trim().min(1).max(8000).optional(),
+    initialPrompt: z.string().trim().min(1).optional(),
     autoBootstrapV1: z.boolean().default(true),
   })
   .strict();
@@ -472,6 +475,7 @@ export interface MainToWorkerRpcRequest {
     | "importAndAdoptLocalAsset"
     | "submitAgentTurn"
     | "submitPlanTurn"
+    | "enhancePrompt"
     | "resetChatSession"
     | "compactChatSession"
     | "getChatHistory"
@@ -598,9 +602,15 @@ export interface MainToWorkerCandidatePlaytestCancel {
   playtestRunId: string;
 }
 
+export interface MainToWorkerEnhancePromptCancel {
+  type: "cancel_enhance_prompt";
+  enhanceRunId: string;
+}
+
 export type MainToWorkerMessage =
   | MainToWorkerRpcRequest
   | MainToWorkerCandidatePlaytestCancel
+  | MainToWorkerEnhancePromptCancel
   | MainToWorkerPlaytestResult
   | MainToWorkerPlaytestError
   | MainToWorkerAgentEvent

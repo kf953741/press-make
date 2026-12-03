@@ -49,6 +49,9 @@ export function createTurnController(context: TurnControllerContext) {
     composerAttachments: [] as UserPromptImageAttachment[],
     liveThinkingChars: 0,
     composerMode: "execute" as "execute" | "plan",
+    enhancingPrompt: false,
+    enhanceRequestSeq: 0,
+    enhanceUndoOriginal: null as string | null,
   };
 
   const MAX_AUTO_RETRY_ATTEMPTS = 3;
@@ -290,6 +293,105 @@ export function createTurnController(context: TurnControllerContext) {
     } else {
       await runAiAgentTurn(item.prompt, turnOpts);
     }
+  }
+
+  function autoResizeComposerInput(): void {
+    const input = dom.composerInput;
+    input.style.height = "auto";
+    if (!input.value) {
+      input.style.height = "";
+      return;
+    }
+    const scrollH = input.scrollHeight;
+    if (scrollH > 0) {
+      const clamped = Math.min(260, Math.max(44, scrollH));
+      input.style.height = `${clamped}px`;
+    }
+  }
+
+  function syncComposerEnhanceUi(): void {
+    const t = context.settings.t;
+    const busy = localState.enhancingPrompt;
+    dom.btnComposerEnhance.disabled = busy;
+    dom.btnComposerEnhance.classList.toggle("is-busy", busy);
+    dom.composerEnhanceLabel.textContent = busy ? t("composer.enhancing") : t("composer.enhance");
+    const hasUndo = !busy && localState.enhanceUndoOriginal !== null;
+    dom.btnComposerEnhanceUndo.classList.toggle("hidden", !hasUndo);
+    dom.btnComposerEnhanceUndo.disabled = busy;
+  }
+
+  function clearComposerEnhanceUndo(): void {
+    if (localState.enhanceUndoOriginal === null) return;
+    localState.enhanceUndoOriginal = null;
+    syncComposerEnhanceUi();
+  }
+
+  async function handleComposerEnhance(): Promise<void> {
+    if (localState.enhancingPrompt) return;
+    const t = context.settings.t;
+    const rawDraft = dom.composerInput.value;
+    const trimmed = rawDraft.trim();
+    if (!trimmed) {
+      shell.showToast(t("composer.enhanceEmpty"));
+      dom.composerInput.focus();
+      return;
+    }
+    if (!context.settings.isAiReady()) {
+      shell.showToast(t("composer.enhanceNeedAi"), 3600);
+      void context.settings.openAiSettingsModal("agent");
+      return;
+    }
+    if (typeof desktop.enhancePrompt !== "function") {
+      shell.showToast(t("composer.enhanceUnavailable"));
+      return;
+    }
+    const snap = projectState.snapshot;
+    const origSessionId = snap?.projectSessionId ?? null;
+    const reqSeq = ++localState.enhanceRequestSeq;
+    localState.enhancingPrompt = true;
+    syncComposerEnhanceUi();
+    try {
+      const res = await desktop.enhancePrompt({
+        prompt: trimmed,
+        ...(snap
+          ? {
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+              engineId: snap.project.engineId,
+              projectName: snap.project.name,
+            }
+          : {}),
+      });
+      if (reqSeq !== localState.enhanceRequestSeq) return;
+      if ((projectState.snapshot?.projectSessionId ?? null) !== origSessionId) return;
+      localState.enhanceUndoOriginal = rawDraft;
+      dom.composerInput.value = res.enhancedPrompt;
+      autoResizeComposerInput();
+      dom.composerInput.focus();
+      dom.composerInput.setSelectionRange(res.enhancedPrompt.length, res.enhancedPrompt.length);
+      shell.showToast(t("composer.enhanceSuccess"), 3200);
+    } catch (err) {
+      if (reqSeq !== localState.enhanceRequestSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      shell.showToast(`扩写失败：${msg}`, 4200);
+    } finally {
+      if (reqSeq === localState.enhanceRequestSeq) {
+        localState.enhancingPrompt = false;
+        syncComposerEnhanceUi();
+      }
+    }
+  }
+
+  function handleComposerEnhanceUndo(): void {
+    if (localState.enhancingPrompt || localState.enhanceUndoOriginal === null) return;
+    const original = localState.enhanceUndoOriginal;
+    localState.enhanceUndoOriginal = null;
+    dom.composerInput.value = original;
+    autoResizeComposerInput();
+    dom.composerInput.focus();
+    dom.composerInput.setSelectionRange(original.length, original.length);
+    syncComposerEnhanceUi();
+    shell.showToast(context.settings.t("composer.enhanceUndone"));
   }
 
   function setComposerMode(mode: "execute" | "plan"): void {
@@ -1144,6 +1246,8 @@ export function createTurnController(context: TurnControllerContext) {
       }
       if (dom.composerInput.value === draft) {
         dom.composerInput.value = "";
+        autoResizeComposerInput();
+        clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
@@ -1167,6 +1271,8 @@ export function createTurnController(context: TurnControllerContext) {
       accepted = true;
       if (dom.composerInput.value === draft) {
         dom.composerInput.value = "";
+        autoResizeComposerInput();
+        clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
@@ -1324,6 +1430,9 @@ export function createTurnController(context: TurnControllerContext) {
           shell.showToast(`取消请求失败：${err instanceof Error ? err.message : String(err)}`);
         });
     });
+    dom.composerInput.addEventListener("input", () => autoResizeComposerInput());
+    dom.btnComposerEnhance.addEventListener("click", () => void handleComposerEnhance());
+    dom.btnComposerEnhanceUndo.addEventListener("click", () => handleComposerEnhanceUndo());
     dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
     dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
     dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
@@ -1706,6 +1815,7 @@ export function createTurnController(context: TurnControllerContext) {
 
   function setComposerPromptText(text: string, focus = true): void {
     dom.composerInput.value = text;
+    autoResizeComposerInput();
     if (focus) {
       dom.composerInput.focus();
       dom.composerInput.setSelectionRange(text.length, text.length);
@@ -1720,6 +1830,10 @@ export function createTurnController(context: TurnControllerContext) {
   function clearPromptQueueAndRetry(reason = "workspace_reset"): void {
     dispatchingQueuedPrompt = null;
     pendingComposerTurn = null;
+    localState.enhanceRequestSeq += 1;
+    localState.enhancingPrompt = false;
+    localState.enhanceUndoOriginal = null;
+    syncComposerEnhanceUi();
     retryAfter.cancel(reason);
     promptQueue.clear();
     renderRetryAfterBanner(retryAfter.getState());
@@ -1745,6 +1859,7 @@ export function createTurnController(context: TurnControllerContext) {
     renderPromptQueueBar();
     renderRetryAfterBanner(retryAfter.getState());
     setComposerMode(localState.composerMode);
+    syncComposerEnhanceUi();
   }
 
   function drainPromptQueueIfIdle(): void {
@@ -1764,6 +1879,8 @@ export function createTurnController(context: TurnControllerContext) {
     bindEvents,
     getTurnReadyProject,
     handleCompactChatSession,
+    handleComposerEnhance,
+    handleComposerEnhanceUndo,
     handleComposerSubmit,
     runAiAgentTurn,
     runAiPlanTurn,

@@ -207,6 +207,26 @@
                       </svg>
                       <span>技能</span>
                     </button>
+                    <button
+                      class="quiet-btn composer-enhance-btn"
+                      id="btn-composer-enhance"
+                      type="button"
+                      title="AI 扩写导演级 Prompt：将简短想法扩写为含首帧镜头、配色光影、地标生机、角色轮廓、物理手感与自检清单的完整制作规格（无字数限制）"
+                      data-i18n-title="composer.enhanceTitle"
+                    >
+                      <span class="composer-enhance-icon" aria-hidden="true">✨</span>
+                      <span id="composer-enhance-label" data-i18n="composer.enhance">扩写</span>
+                    </button>
+                    <button
+                      class="quiet-btn composer-enhance-undo-btn hidden"
+                      id="btn-composer-enhance-undo"
+                      type="button"
+                      title="一键还原扩写前的原始文本"
+                      data-i18n="composer.enhanceUndo"
+                      data-i18n-title="composer.enhanceUndoTitle"
+                    >
+                      撤销扩写
+                    </button>
                     <input
                       id="inp-composer-file"
                       type="file"
@@ -1391,10 +1411,39 @@
               <span>项目名称</span>
               <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：My 2D Game" />
             </label>
-            <label class="field-label">
-              <span>你的游戏创意（可选）</span>
-              <input id="inp-new-proj-prompt" class="text-field" type="text" maxlength="8000" placeholder="例如：经营一家深夜修表铺，转动齿轮找出故障，听见怀表重新走动" />
-            </label>
+            <div class="field-label">
+              <div class="new-proj-prompt-head">
+                <label for="inp-new-proj-prompt" data-i18n="newProj.ideaLabel">你的游戏创意（可选）</label>
+                <div class="new-proj-prompt-actions">
+                  <button
+                    class="quiet-btn new-proj-enhance-btn"
+                    id="btn-new-proj-enhance"
+                    type="button"
+                    title="把一句话创意扩写为可直接生成的完整导演级 Prompt（首帧镜头、配色、地标、角色、手感与自检清单），生成前可自由修改"
+                    data-i18n="newProj.enhance"
+                    data-i18n-title="newProj.enhanceTitle"
+                  >
+                    ✨ AI 扩写导演级 Prompt
+                  </button>
+                  <button
+                    class="quiet-btn new-proj-enhance-undo-btn hidden"
+                    id="btn-new-proj-enhance-undo"
+                    type="button"
+                    title="一键还原扩写前的原始文本"
+                    data-i18n="newProj.enhanceUndo"
+                    data-i18n-title="composer.enhanceUndoTitle"
+                  >
+                    撤销
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="inp-new-proj-prompt"
+                class="text-field new-proj-prompt-textarea"
+                rows="3"
+                placeholder="例如：经营一家深夜修表铺，转动齿轮找出故障，听见怀表重新走动"
+              ></textarea>
+            </div>
 
             <div class="field-label">
               <span>起始方式</span>

@@ -3,17 +3,22 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  DirectorSpecSchema,
+  ExecutionPlanProposalSchema,
   LookPresetIdSchema,
   LookSpecSchema,
   PlaytestEvidenceSchema,
   VisualAssessmentSchema,
   ExperienceProbeSchema,
+  buildDirectorPromptEnhancerMessages,
   evaluatePromotionGate,
   evaluateSceneAuditFindings,
+  formatDirectorSpecPromptBlock,
   formatLookSpecPromptBlock,
   formatPlaytestFailureDiagnosisZh,
   getLookSpecForPreset,
   getRecommendedArtKitMaterializeIds,
+  requiresVisualCraft,
   resolveBriefFidelityPolicy,
   resolveLookSpecForPrompt,
   resolveProjectSceneAuditPolicy,
@@ -171,7 +176,7 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
     expect(alpine.recommendedArtKit).toContain("hdri/alpine-day.hdr");
   });
 
-  it("builds valid LookSpecs for all 4 presets and formats prompt blocks with telemetry contract", () => {
+  it("builds valid LookSpecs for all 5 presets and formats prompt blocks with telemetry contract", () => {
     for (const presetId of LookPresetIdSchema.options) {
       const spec = getLookSpecForPreset(presetId);
       expect(LookSpecSchema.parse(spec).presetId).toBe(presetId);
@@ -470,5 +475,175 @@ describe("Theme decoupling, BriefFidelityPolicy, and KartRider ExperienceProbe",
     });
     expect(parsed.desktop).toHaveLength(3);
     expect(parsed.mobile).toHaveLength(2);
+  });
+});
+
+describe("Pixel Diorama 3D LookSpec routing & Director Production Specification", () => {
+  it("routes 3D pixel-art / voxel diorama cues to pixel-diorama-3d while keeping plain miniature diorama on standard-pbr", () => {
+    const enTennis = resolveLookSpecForPrompt("3D pixel-art diorama of a tennis stadium", "three-3d");
+    expect(enTennis.presetId).toBe("pixel-diorama-3d");
+    expect(enTennis.postProcess).toEqual({ bloom: false, grade: "pixel-diorama" });
+    expect(enTennis.outlines).toBe("depth-pixel");
+    expect(enTennis.wetReflections).toBe("ibl-only");
+    expect(getRecommendedArtKitMaterializeIds(enTennis)).toEqual([`hdri/${enTennis.iblPreset}`]);
+    const enBlock = formatLookSpecPromptBlock(enTennis);
+    expect(enBlock).toContain('<pressmake-look-spec preset="pixel-diorama-3d"');
+    expect(enBlock).toContain("@pressmake/three-runtime/pixel-diorama");
+    expect(enBlock).toContain("createPixelDioramaPipeline");
+    expect(enBlock).toContain("createCutawayController");
+
+    const zhIsland = resolveLookSpecForPrompt("做一个像素微缩 3D 浮空岛竞技场", "three-3d");
+    expect(zhIsland.presetId).toBe("pixel-diorama-3d");
+    expect(zhIsland.postProcess).toEqual({ bloom: false, grade: "pixel-diorama" });
+    expect(zhIsland.outlines).toBe("depth-pixel");
+
+    // Plain miniature diorama without pixel/voxel cues must still route to standard-pbr with artMedium="diorama".
+    const plainDiorama = resolveLookSpecForPrompt("A 3D miniature diorama of a wooden alpine train village", "three-3d");
+    expect(plainDiorama.presetId).toBe("standard-pbr");
+    expect(plainDiorama.artMedium).toBe("diorama");
+    expect(plainDiorama.outlines).toBe("none");
+    expect(plainDiorama.postProcess.grade).toBe("aces-clean");
+  });
+
+  it("enforces visual craft for pixel-diorama-3d while treating primitive voxel slabs as warning and allowing vertex-colored palettes", () => {
+    expect(requiresVisualCraft({ lookPreset: "pixel-diorama-3d" })).toBe(true);
+    const sunlitPixelFindings = evaluateSceneAuditFindings(
+      {
+        probeDetected: true,
+        shadowMapEnabled: true,
+        activeShadowLightCount: 1,
+        visibleShadowCasterCount: 6,
+        visibleShadowReceiverCount: 4,
+        shadowReceiverDeltaRatio: 0.06,
+        unlitOpaqueWorldMeshRatio: 0,
+        unlitOpaqueWorldTriangleRatio: 0,
+        repeatedPrimitiveDressingInstances: 32,
+        texturedWorldSurfaceCount: 0,
+        heroViewportWidthRatio: 0.24,
+        heroClipped: false,
+        worldLuminanceSpreadP95P10: 0.42,
+      },
+      "pixel-diorama-3d",
+      { lighting: "daylight", setting: "land" },
+    );
+    expect(sunlitPixelFindings.some((f) => f.severity === "blocking")).toBe(false);
+    expect(sunlitPixelFindings.find((f) => f.code === "PRIMITIVE_DRESSING_SPAM")?.severity).toBe("warning");
+    expect(sunlitPixelFindings.some((f) => f.code === "UNTEXTURED_WORLD_SURFACES")).toBe(false);
+
+    const shadowlessPixelFindings = evaluateSceneAuditFindings(
+      {
+        probeDetected: true,
+        shadowMapEnabled: false,
+        activeShadowLightCount: 0,
+        visibleShadowCasterCount: 0,
+        visibleShadowReceiverCount: 0,
+        unlitOpaqueWorldMeshRatio: 0,
+        unlitOpaqueWorldTriangleRatio: 0,
+        repeatedPrimitiveDressingInstances: 0,
+        texturedWorldSurfaceCount: 0,
+        worldLuminanceSpreadP95P10: 0.4,
+      },
+      "pixel-diorama-3d",
+      { lighting: "daylight", setting: "land" },
+    );
+    expect(shadowlessPixelFindings.some((f) => f.code === "SHADOWLESS_SUNLIT_WORLD" && f.severity === "blocking")).toBe(true);
+  });
+
+  it("accepts unthrottled (>10,000 char) DirectorSpec payloads and formats every section cleanly", () => {
+    const longOpening = "Opening frame camera framing with sunlit terrace, moving cable car, and portrait safe framing. ".repeat(45);
+    const longPalette = "Cobalt sky #2563EB, warm golden sunlight #FDE68A, luminous indigo shadows #312E81, terracotta roof #C2410C. ".repeat(40);
+    const longFeel = "Acceleration 24m/s^2, tap-drift slip 0.48rad, scarf inertia lag 0.14s, unified ContactBus surface table. ".repeat(45);
+    const longContract = "Right-handed +Y up, -Z forward, fixed 1/60s simulation step decoupled from presentation layer. ".repeat(40);
+    const parsed = DirectorSpecSchema.parse({
+      openingShot: longOpening,
+      paletteAndLighting: longPalette,
+      landmarksAndLife: [
+        "Sunlit terracotta lighthouse with rotating beam",
+        "Animated coastal tram gliding along the viaduct",
+      ],
+      distinctSilhouettes: [
+        "Hero surfer with fluttering crimson scarf and broad shoulder pack",
+        "Rival twin-hull interceptor with amber dorsal fin",
+      ],
+      feelAndSecondaryMotion: longFeel,
+      moduleContract: longContract,
+      verificationChecklist: [
+        "Hero silhouette stays inside 9:16 mobile portrait safe bounds during full steer",
+        "Helmet never clips through cockpit canopy on hard landings",
+        "All 3 checkpoints increment lap counter cleanly after full loop",
+        "Near cutaway stand lifts smoothly without occluding the court",
+        "Attract-mode camera orbits live moving world without auto-driving post-Start",
+      ],
+    });
+
+    const totalChars =
+      (parsed.openingShot?.length ?? 0) +
+      (parsed.paletteAndLighting?.length ?? 0) +
+      (parsed.feelAndSecondaryMotion?.length ?? 0) +
+      (parsed.moduleContract?.length ?? 0);
+    expect(totalChars).toBeGreaterThan(10_000);
+    expect(parsed.openingShot).toBe(longOpening.trim());
+
+    const block = formatDirectorSpecPromptBlock(parsed);
+    expect(block).toContain("[Director Production Specification — MUST HONOR]");
+    expect(block).toContain("Opening Shot (First 2 Seconds):");
+    expect(block).toContain("Palette & Lighting:");
+    expect(block).toContain("Landmarks & Living World:");
+    expect(block).toContain("Distinct Silhouettes & Hero Back Details:");
+    expect(block).toContain("Feel, Physics & Secondary Motion:");
+    expect(block).toContain("Module Contract:");
+    expect(block).toContain("Game-Specific Verification Checklist:");
+    expect(block).toContain(longOpening.trim());
+
+    expect(formatDirectorSpecPromptBlock(undefined)).toBe("");
+    expect(formatDirectorSpecPromptBlock(DirectorSpecSchema.parse({}))).toBe("");
+
+    // ExecutionPlanProposalSchema accepts full directorSpec and up to 16 steps.
+    const plan = ExecutionPlanProposalSchema.parse({
+      planId: "plan-dir-1",
+      title: "Full Director Spec Game Plan",
+      summary: "Summary ".repeat(400),
+      directorSpec: parsed,
+      steps: Array.from({ length: 16 }, (_, idx) => ({
+        id: `s${idx + 1}`,
+        title: `Step ${idx + 1}`,
+        detail: `Detailed execution contract for step ${idx + 1}`,
+      })),
+      prompt: "Creator prompt ".repeat(800),
+      baseSourceRev: "a".repeat(64),
+      baseRevision: 0,
+      createdAt: "2026-12-03T12:00:00.000Z",
+    });
+    expect(plan.steps).toHaveLength(16);
+    expect(plan.directorSpec?.openingShot).toBe(longOpening.trim());
+  });
+
+  it("builds Director Prompt Enhancer messages with no low length cap and explicit anti-single-HTML guardrails", () => {
+    const zhMsgs = buildDirectorPromptEnhancerMessages({
+      rawPrompt: "做一个 3D 像素微缩网球场对打游戏，有观众席和发球落点反馈",
+      engineId: "three-3d",
+      projectName: "Pixel Court 3D",
+      lookPreset: "pixel-diorama-3d",
+      worldTheme: "daylight-general",
+    });
+    expect(zhMsgs.systemPrompt).toContain("NO ARTIFICIAL LENGTH LIMIT");
+    expect(zhMsgs.systemPrompt).toContain("Simplified Chinese");
+    expect(zhMsgs.systemPrompt).toContain("NEVER ask for 'one single self-contained HTML file'");
+    expect(zhMsgs.systemPrompt).toContain("Three.js r128 from cdnjs");
+    expect(zhMsgs.systemPrompt).toContain("pixel-diorama");
+    expect(zhMsgs.systemPrompt).toContain("GAME-SPECIFIC VERIFICATION CHECKLIST");
+    expect(zhMsgs.userPrompt).toContain("Project Name: Pixel Court 3D");
+    expect(zhMsgs.userPrompt).toContain("Bound Look Preset: pixel-diorama-3d");
+    expect(zhMsgs.userPrompt).toContain("做一个 3D 像素微缩网球场对打游戏");
+
+    const enMsgs = buildDirectorPromptEnhancerMessages({
+      rawPrompt: "A poetic mirror-water glider adventure across lantern lagoons",
+      engineId: "three-3d",
+      lookPreset: "stylized-cel",
+    });
+    expect(enMsgs.systemPrompt).toContain("English");
+    expect(enMsgs.systemPrompt).toContain("NO ARTIFICIAL LENGTH LIMIT");
+    expect(enMsgs.systemPrompt).not.toMatch(/limit(?:ed)?\s+to\s+\d+\s+(?:words|chars)/i);
+    expect(enMsgs.userPrompt).toContain("A poetic mirror-water glider adventure across lantern lagoons");
   });
 });

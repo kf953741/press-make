@@ -5,6 +5,8 @@ import {
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
   isDeployCredentialId,
   AudioPresetIdSchema,
+  EnhancePromptRequestSchema,
+  EnhancePromptResultSchema,
   FailedCandidateBaselineSchema,
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
@@ -19,7 +21,16 @@ import {
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
   type EngineId,
+  type EnhancePromptRequest,
+  type EnhancePromptResult,
 } from "@pressmake/protocol";
+
+export {
+  EnhancePromptRequestSchema,
+  EnhancePromptResultSchema,
+  type EnhancePromptRequest,
+  type EnhancePromptResult,
+};
 import type {
   ExportComplianceCheck,
   ExportTargetFormat,
@@ -38,7 +49,7 @@ export const CreateProjectRequestSchema = z
     name: z.string().trim().min(1).max(80),
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
-    initialPrompt: z.string().trim().min(1).max(8000).optional(),
+    initialPrompt: z.string().trim().min(1).optional(),
     autoBootstrapV1: z.boolean().default(true),
   })
   .strict();
@@ -275,7 +286,7 @@ export type ResumeFailureContext = z.infer<typeof ResumeFailureContextSchema>;
 export const SubmitAgentTurnRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    prompt: z.string().trim().min(1).max(12_000),
+    prompt: z.string().trim().min(1),
     expectedRevision: z.number().int().nonnegative(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     selectedObject: StableObjectRefSchema.optional(),
@@ -296,7 +307,7 @@ export type SubmitAgentTurnRequest = z.infer<typeof SubmitAgentTurnRequestSchema
 export const SubmitPlanTurnRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    prompt: z.string().trim().min(1).max(12_000),
+    prompt: z.string().trim().min(1),
     expectedRevision: z.number().int().nonnegative(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     selectedObject: StableObjectRefSchema.optional(),

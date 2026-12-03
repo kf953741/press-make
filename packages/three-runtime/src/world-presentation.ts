@@ -12,6 +12,12 @@ import {
 } from "./cel-material.js";
 import { createSeededRng } from "./physics.js";
 import {
+  createPixelDioramaPipeline,
+  type PixelDioramaPipelineHandle,
+  type PixelDioramaPipelineOptions,
+  type PixelDioramaTelemetry,
+} from "./pixel-diorama.js";
+import {
   createCinemaPostPipeline,
   detectRenderCapabilityTier,
   type CinemaLookPreset,
@@ -105,11 +111,14 @@ export interface WorldPresentationOptions {
   readonly fogColor?: THREE.ColorRepresentation;
   readonly fogDensity?: number;
   readonly sky?: boolean | CelSkyOptions;
+  readonly pixelDiorama?: PixelDioramaPipelineOptions;
   readonly getHeroObject?: () => THREE.Object3D | null | undefined;
   readonly registerProbe?: boolean;
 }
 
 export interface WorldPresentationTelemetry extends CinemaPostTelemetry {
+  readonly lookPreset: CinemaLookPreset;
+  readonly pixelDiorama: PixelDioramaTelemetry | null;
   readonly iblLoaded: boolean;
   readonly iblSource: StudioIblSource;
   readonly shadowsEnabled: boolean;
@@ -128,6 +137,7 @@ export interface WorldPresentationHandle {
   readonly hemiLight: THREE.HemisphereLight;
   readonly lighting: CelLightingController;
   readonly post: CinemaPostPipelineHandle;
+  readonly pixelDiorama: PixelDioramaPipelineHandle | null;
   readonly ibl: StudioIblHandle;
   readonly sky: CelSkyHandle | null;
   readonly roleTags: WeakMap<THREE.Object3D, string>;
@@ -292,7 +302,11 @@ function resolveSkyMood(
     return preset;
   }
   if (preset === "golden-coast") return "golden-hour";
-  return look === "unbound-neon" ? "night-city" : look === "standard-pbr" ? "alpine-day" : "golden-hour";
+  return look === "unbound-neon"
+    ? "night-city"
+    : look === "standard-pbr" || look === "pixel-diorama-3d"
+      ? "alpine-day"
+      : "golden-hour";
 }
 
 /**
@@ -722,17 +736,31 @@ export function createWorldPresentation(
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   }
 
+  const isPixelDiorama = look === "pixel-diorama-3d";
   const post = createCinemaPostPipeline(renderer, scene, camera, {
     preset: look,
-    tier,
+    tier: isPixelDiorama ? "low-capability" : tier,
     ...(opts.width !== undefined ? { width: opts.width } : {}),
     ...(opts.height !== undefined ? { height: opts.height } : {}),
     ...(opts.dpr !== undefined ? { dpr: opts.dpr } : {}),
-    ...(opts.manageOutputSize !== undefined ? { manageOutputSize: opts.manageOutputSize } : {}),
+    manageOutputSize: isPixelDiorama ? false : (opts.manageOutputSize ?? true),
     ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
     ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
-    ...(opts.autoDowngrade !== undefined ? { autoDowngrade: opts.autoDowngrade } : {}),
+    autoDowngrade: isPixelDiorama ? false : (opts.autoDowngrade ?? true),
   });
+
+  const pixelDiorama: PixelDioramaPipelineHandle | null = isPixelDiorama
+    ? createPixelDioramaPipeline(renderer, scene, camera, {
+        tier,
+        ...(opts.width !== undefined ? { width: opts.width } : {}),
+        ...(opts.height !== undefined ? { height: opts.height } : {}),
+        ...(opts.dpr !== undefined ? { dpr: opts.dpr } : {}),
+        ...(opts.manageOutputSize !== undefined ? { manageOutputSize: opts.manageOutputSize } : {}),
+        ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
+        ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
+        ...(opts.pixelDiorama ?? {}),
+      })
+    : null;
 
   const iblPreset: StudioIblPreset =
     opts.preset === "golden-coast" || opts.preset === "night-city" || opts.preset === "alpine-day"
@@ -875,6 +903,7 @@ export function createWorldPresentation(
     hemiLight,
     lighting,
     post,
+    pixelDiorama,
     ibl,
     sky,
     roleTags,
@@ -929,7 +958,11 @@ export function createWorldPresentation(
     },
     render(dt?: number, unclampedFrameTimeMs?: number): void {
       if (disposed) return;
-      post.render(dt, unclampedFrameTimeMs);
+      if (pixelDiorama) {
+        pixelDiorama.render(dt);
+      } else {
+        post.render(dt, unclampedFrameTimeMs);
+      }
     },
     resize(width: number, height: number, dpr?: number): void {
       if (disposed) return;
@@ -937,7 +970,11 @@ export function createWorldPresentation(
         camera.aspect = width / height;
         camera.updateProjectionMatrix();
       }
-      post.resize(width, height, dpr);
+      if (pixelDiorama) {
+        pixelDiorama.resize(width, height, dpr);
+      } else {
+        post.resize(width, height, dpr);
+      }
     },
     setReducedMotion(reduced: boolean): void {
       if (disposed) return;
@@ -945,8 +982,18 @@ export function createWorldPresentation(
     },
     getTelemetry(): WorldPresentationTelemetry {
       const postTel = post.getTelemetry();
+      const pixelTel = pixelDiorama ? pixelDiorama.getTelemetry() : null;
       return {
         ...postTel,
+        ...(pixelTel
+          ? {
+              postProcessActive: pixelTel.postProcessActive,
+              tier: pixelTel.postProcessActive ? tier : "low-capability",
+              fallbackReason: pixelTel.fallbackReason,
+            }
+          : {}),
+        lookPreset: look,
+        pixelDiorama: pixelTel,
         iblLoaded: ibl.iblLoaded(),
         iblSource: ibl.source(),
         shadowsEnabled: Boolean(renderer.shadowMap?.enabled && sunLight.castShadow),
@@ -966,6 +1013,7 @@ export function createWorldPresentation(
         probeRegistered = false;
       }
       sky?.dispose();
+      pixelDiorama?.dispose();
       post.dispose();
       ibl.dispose();
       scene.remove(sunLight);

@@ -240,6 +240,58 @@ function asRecord(val: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function normalizeDirectorSpecInput(raw: unknown): {
+  openingShot?: string;
+  paletteAndLighting?: string;
+  landmarksAndLife?: string[];
+  distinctSilhouettes?: string[];
+  feelAndSecondaryMotion?: string;
+  moduleContract?: string;
+  verificationChecklist?: string[];
+} | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const cleanText = (val: unknown): string | undefined => {
+    if (typeof val !== "string") return undefined;
+    const trimmed = val.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  };
+  const cleanList = (val: unknown): string[] => {
+    if (!Array.isArray(val)) return [];
+    return val
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  };
+  const openingShot = cleanText(rec.openingShot);
+  const paletteAndLighting = cleanText(rec.paletteAndLighting);
+  const landmarksAndLife = cleanList(rec.landmarksAndLife);
+  const distinctSilhouettes = cleanList(rec.distinctSilhouettes);
+  const feelAndSecondaryMotion = cleanText(rec.feelAndSecondaryMotion);
+  const moduleContract = cleanText(rec.moduleContract);
+  const verificationChecklist = cleanList(rec.verificationChecklist);
+  if (
+    !openingShot &&
+    !paletteAndLighting &&
+    landmarksAndLife.length === 0 &&
+    distinctSilhouettes.length === 0 &&
+    !feelAndSecondaryMotion &&
+    !moduleContract &&
+    verificationChecklist.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    ...(openingShot ? { openingShot } : {}),
+    ...(paletteAndLighting ? { paletteAndLighting } : {}),
+    ...(landmarksAndLife.length > 0 ? { landmarksAndLife } : {}),
+    ...(distinctSilhouettes.length > 0 ? { distinctSilhouettes } : {}),
+    ...(feelAndSecondaryMotion ? { feelAndSecondaryMotion } : {}),
+    ...(moduleContract ? { moduleContract } : {}),
+    ...(verificationChecklist.length > 0 ? { verificationChecklist } : {}),
+  };
+}
+
 function parseImageDataUrl(raw: string): { dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp"; base64: string } | null {
   const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(raw.trim());
   if (!m) return null;
@@ -559,16 +611,61 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
         type: "function",
         name: "pressmake_submit_plan",
         description:
-          "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified.",
+          "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified. Whenever planning a new game or major visual/gameplay redesign, populate directorSpec thoroughly (opening shot, palette & lighting, landmarks & ambient life, distinct silhouettes & hero back details, feel/physics & secondary motion, module contract, and game-specific verification checklist) with no artificial length cap.",
         inputSchema: {
           type: "object",
           properties: {
             title: { type: "string" },
             summary: { type: "string" },
+            directorSpec: {
+              type: "object",
+              description:
+                "Game Director Production Specification. Populate thoroughly whenever planning a new game or major visual/gameplay redesign (no artificial character cap).",
+              properties: {
+                openingShot: {
+                  type: "string",
+                  description:
+                    "Exact first-2-seconds camera framing: foreground hero, moving mid-ground landmark, far horizon silhouette, live attract-mode title framing, and 9:16 mobile portrait legibility.",
+                },
+                paletteAndLighting: {
+                  type: "string",
+                  description:
+                    "Concrete sky/key-light/shadow color triad, surface palette, dynamic lighting, and shading/post-pass recipe.",
+                },
+                landmarksAndLife: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Iconic landmarks and continuous ambient motion (trains, crowds, flags, birds, windmills, waterfalls, beacons).",
+                },
+                distinctSilhouettes: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Distinct silhouettes for player hero and rivals/enemies, prioritizing 3rd-person back/shoulder/tail/scarf detail where the camera looks.",
+                },
+                feelAndSecondaryMotion: {
+                  type: "string",
+                  description:
+                    "Concrete physics numbers, unified surface/physics/VFX/audio coupling table, and secondary inertia motion (body roll, scarf/cloak lag, FOV kick, recoil, comic pop-ups).",
+                },
+                moduleContract: {
+                  type: "string",
+                  description:
+                    "Coordinate conventions, shared parameter/state tables, and single-source event bus contract.",
+                },
+                verificationChecklist: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "5-8 game-specific failure-mode QA checks to verify on desktop and mobile frames during candidate playtest.",
+                },
+              },
+            },
             steps: {
               type: "array",
               minItems: 1,
-              maxItems: 10,
+              maxItems: 16,
               items: {
                 type: "object",
                 properties: {
@@ -1726,10 +1823,12 @@ export async function executeUnifiedHostTool(
       if (ctx.mode !== "plan") {
         throw new Error("pressmake_submit_plan is only available in Plan Mode");
       }
+      const directorSpec = normalizeDirectorSpecInput(rawArgs.directorSpec);
       const parsed = ExecutionPlanProposalSchema.parse({
         planId: `plan-${randomUUID().slice(0, 8)}`,
         title: String(rawArgs.title ?? "实施计划").trim(),
         summary: String(rawArgs.summary ?? "").trim(),
+        ...(directorSpec ? { directorSpec } : {}),
         steps: rawArgs.steps,
         prompt: ctx.userPrompt ?? "",
         baseSourceRev: ctx.baseSourceRev ?? "uninitialized",
@@ -1739,8 +1838,11 @@ export async function executeUnifiedHostTool(
       ctx.callbacks?.onPlanProposed?.(parsed);
       return {
         ok: true,
-        text: `Plan ${parsed.planId} submitted for creator approval (${parsed.steps.length} step(s), bound to sourceRev=${parsed.baseSourceRev.slice(0, 12)}).`,
-        details: { planId: parsed.planId },
+        text: `Plan ${parsed.planId} submitted for creator approval (${parsed.steps.length} step(s)${parsed.directorSpec ? ", with Director Spec" : ""}, bound to sourceRev=${parsed.baseSourceRev.slice(0, 12)}).`,
+        details: {
+          planId: parsed.planId,
+          ...(parsed.directorSpec ? { directorSpec: parsed.directorSpec } : {}),
+        },
       };
     }
 
@@ -1766,7 +1868,7 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
       label: spec.name,
       description: spec.description,
       promptSnippet: spec.description,
-      parameters: spec.name === "pressmake_generate_image"
+      parameters: spec.name === "pressmake_generate_image" || spec.name === "pressmake_submit_plan"
         ? Type.Unsafe(spec.inputSchema)
         : Type.Record(Type.String(), Type.Any()),
       async execute(_id, params) {

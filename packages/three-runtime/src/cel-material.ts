@@ -143,6 +143,13 @@ export function getCelLightingController(
   return controller;
 }
 
+export interface CelHalftoneShadowsOptions {
+  /** Screen-space pixel spacing per halftone dot cell (default 6.0, clamped 1.5..32.0). */
+  readonly scale?: number;
+  /** Subtle halftone shadow dot contrast strength in [0, 1] (default 0.28). */
+  readonly intensity?: number;
+}
+
 export interface StylizedCelMaterialOptions {
   readonly color: THREE.ColorRepresentation;
   readonly scene?: THREE.Scene;
@@ -177,6 +184,8 @@ export interface StylizedCelMaterialOptions {
   readonly polygonOffset?: boolean;
   readonly polygonOffsetFactor?: number;
   readonly polygonOffsetUnits?: number;
+  /** Optional subtle screen-space comic halftone dots strictly inside the cel shadow band (default false). */
+  readonly halftoneShadows?: boolean | CelHalftoneShadowsOptions;
 }
 
 export interface StylizedCelMaterialUniforms {
@@ -206,6 +215,8 @@ export interface StylizedCelMaterialUniforms {
   readonly uFogStart: THREE.IUniform<number>;
   readonly uFogEnd: THREE.IUniform<number>;
   readonly uHeroInvMatrix: THREE.IUniform<THREE.Matrix4>;
+  readonly uHalftoneStrength: THREE.IUniform<number>;
+  readonly uHalftoneScale: THREE.IUniform<number>;
 }
 
 export interface StylizedCelMaterial extends THREE.MeshToonMaterial {
@@ -250,6 +261,19 @@ export function createStylizedCelMaterial(opts: StylizedCelMaterialOptions): Sty
   const shared = lightingController.uniforms;
   const hasCustomShadowTint = opts.shadowTint !== undefined;
   const hasCustomSunWarm = opts.sunWarmColor !== undefined;
+  const halftoneCfg: CelHalftoneShadowsOptions | null =
+    opts.halftoneShadows === true
+      ? {}
+      : typeof opts.halftoneShadows === "object" && opts.halftoneShadows !== null
+        ? opts.halftoneShadows
+        : null;
+  const halftoneEnabled = halftoneCfg !== null;
+  const halftoneStrength = halftoneEnabled
+    ? Math.max(0, Math.min(1, Number.isFinite(halftoneCfg.intensity) ? halftoneCfg.intensity! : 0.28))
+    : 0.0;
+  const halftoneScale = halftoneEnabled
+    ? Math.max(1.5, Math.min(32.0, Number.isFinite(halftoneCfg.scale) ? halftoneCfg.scale! : 6.0))
+    : 6.0;
 
   const celUniforms: StylizedCelMaterialUniforms = {
     uShadowTint: hasCustomShadowTint
@@ -282,10 +306,15 @@ export function createStylizedCelMaterial(opts: StylizedCelMaterialOptions): Sty
     uFogStart: shared.uFogStart,
     uFogEnd: shared.uFogEnd,
     uHeroInvMatrix: shared.uHeroInvMatrix,
+    uHalftoneStrength: { value: halftoneStrength },
+    uHalftoneScale: { value: halftoneScale },
   };
 
   const surfaceMode = opts.surfaceMode ?? 0;
-  mat.customProgramCacheKey = () => `pressmake-stylized-cel-v1-mode-${surfaceMode}`;
+  mat.customProgramCacheKey = () =>
+    halftoneEnabled
+      ? `pressmake-stylized-cel-v1-mode-${surfaceMode}-halftone`
+      : `pressmake-stylized-cel-v1-mode-${surfaceMode}`;
 
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, celUniforms);
@@ -350,7 +379,7 @@ uniform vec3 uFogWarmColor;
 uniform vec3 uFogCoolColor;
 uniform float uFogStart;
 uniform float uFogEnd;
-uniform mat4 uHeroInvMatrix;
+uniform mat4 uHeroInvMatrix;${halftoneEnabled ? "\nuniform float uHalftoneStrength;\nuniform float uHalftoneScale;" : ""}
 
 varying vec3 vCelWorldPos;
 varying vec3 vCelLocalPos;
@@ -399,7 +428,19 @@ void RE_Direct_Toon( const in IncidentLight directLight, const in vec3 geometryP
   vec3 highCol = mix( material.diffuseColor * uHighlightTint, uSunWarmColor, uHighlightLift );
 
   vec3 celDiffuse = mix( shadowCol, midCol, bandMid );
-  celDiffuse = mix( celDiffuse, highCol, bandHigh );
+  celDiffuse = mix( celDiffuse, highCol, bandHigh );${halftoneEnabled ? `
+
+  // Subtle 45-degree screen-space comic halftone dots strictly inside the cel shadow band
+  float halftoneShadowMask = 1.0 - bandMid;
+  if ( uHalftoneStrength > 0.001 && halftoneShadowMask > 0.01 ) {
+    float htCell = max( uHalftoneScale, 1.5 );
+    vec2 htRot = mat2( 0.70710678, -0.70710678, 0.70710678, 0.70710678 ) * gl_FragCoord.xy / htCell;
+    vec2 htLocal = fract( htRot ) - 0.5;
+    float htDist = length( htLocal );
+    float htRadius = mix( 0.14, 0.34, halftoneShadowMask );
+    float htDot = 1.0 - smoothstep( 0.0, 1.0, ( htDist - ( htRadius - 0.06 ) ) / 0.12 );
+    celDiffuse = mix( celDiffuse, celDiffuse * ( 1.0 - 0.42 * uHalftoneStrength ), htDot * halftoneShadowMask );
+  }` : ""}
 
   // Crisp stylized Blinn specular highlight (safe pow base for Apple Metal ANGLE)
   vec3 halfVec = normalize( directLight.direction + geometryViewDir + vec3( 1e-5 ) );

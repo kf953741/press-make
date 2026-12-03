@@ -1438,7 +1438,7 @@ export class LocalLedger {
       const startedAt = new Date().toISOString();
       const attemptPrompt =
         (command.kind === "create" || command.kind === "edit") && typeof command.prompt === "string" && command.prompt.trim()
-          ? command.prompt.trim().slice(0, 8000)
+          ? command.prompt.trim()
           : null;
       this.db
         .prepare(

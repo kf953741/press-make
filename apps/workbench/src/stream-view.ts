@@ -2,12 +2,14 @@ import {
   scrubCredentialPatterns,
   type AiRequestErrorDiagnosis,
   type ChatHistoryItem,
+  type DirectorSpec,
   type FailedPlaytestDiagnosis,
   type InterruptedTurnSummary,
   type StableObjectRef,
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
+import type { I18nKey } from "./i18n.js";
 import { auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
@@ -20,6 +22,82 @@ type StreamViewContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell" | "stage"
   | "state" | "tuning" | "turns"
 >;
+
+export function createPlanDirectorSpecElement(
+  spec: DirectorSpec | undefined,
+  t: (key: I18nKey) => string,
+): HTMLDetailsElement | null {
+  if (!spec) return null;
+  const sections: Array<{ label: string; text?: string; items?: readonly string[]; isChecklist?: boolean }> = [];
+  if (spec.openingShot?.trim()) {
+    sections.push({ label: t("plan.specOpeningShot"), text: spec.openingShot.trim() });
+  }
+  if (spec.paletteAndLighting?.trim()) {
+    sections.push({ label: t("plan.specPaletteLighting"), text: spec.paletteAndLighting.trim() });
+  }
+  const landmarks = (spec.landmarksAndLife ?? []).map((item) => item.trim()).filter(Boolean);
+  if (landmarks.length > 0) {
+    sections.push({ label: t("plan.specLandmarksLife"), items: landmarks });
+  }
+  const silhouettes = (spec.distinctSilhouettes ?? []).map((item) => item.trim()).filter(Boolean);
+  if (silhouettes.length > 0) {
+    sections.push({ label: t("plan.specSilhouettes"), items: silhouettes });
+  }
+  if (spec.feelAndSecondaryMotion?.trim()) {
+    sections.push({ label: t("plan.specFeelMotion"), text: spec.feelAndSecondaryMotion.trim() });
+  }
+  if (spec.moduleContract?.trim()) {
+    sections.push({ label: t("plan.specModuleContract"), text: spec.moduleContract.trim() });
+  }
+  const checklist = (spec.verificationChecklist ?? []).map((item) => item.trim()).filter(Boolean);
+  if (checklist.length > 0) {
+    sections.push({ label: t("plan.specVerificationChecklist"), items: checklist, isChecklist: true });
+  }
+  if (sections.length === 0) return null;
+
+  const details = document.createElement("details");
+  details.className = "plan-director-spec";
+  details.open = true;
+
+  const summary = document.createElement("summary");
+  summary.className = "plan-director-spec-summary";
+  const titleSpan = document.createElement("span");
+  titleSpan.textContent = t("plan.directorSpecTitle");
+  const countBadge = document.createElement("span");
+  countBadge.className = "plan-director-spec-count";
+  countBadge.textContent = `${sections.length}`;
+  summary.append(titleSpan, countBadge);
+  details.appendChild(summary);
+
+  const body = document.createElement("div");
+  body.className = "plan-director-spec-body";
+  for (const section of sections) {
+    const itemEl = document.createElement("div");
+    itemEl.className = "plan-director-spec-item";
+    const labelEl = document.createElement("div");
+    labelEl.className = "plan-director-spec-label";
+    labelEl.textContent = section.label;
+    itemEl.appendChild(labelEl);
+    if (section.text) {
+      const textEl = document.createElement("div");
+      textEl.className = "plan-director-spec-text";
+      textEl.textContent = section.text;
+      itemEl.appendChild(textEl);
+    } else if (section.items?.length) {
+      const listEl = document.createElement("ul");
+      listEl.className = section.isChecklist ? "plan-director-spec-list is-checklist" : "plan-director-spec-list";
+      for (const entry of section.items) {
+        const li = document.createElement("li");
+        li.textContent = entry;
+        listEl.appendChild(li);
+      }
+      itemEl.appendChild(listEl);
+    }
+    body.appendChild(itemEl);
+  }
+  details.appendChild(body);
+  return details;
+}
 
 export function createStreamView(context: StreamViewContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -1569,6 +1647,11 @@ export function createStreamView(context: StreamViewContext) {
           pSummary.className = "agent-muted";
           pSummary.textContent = plan.summary;
           pCard.appendChild(pSummary);
+
+          const directorSpecEl = createPlanDirectorSpecElement(plan.directorSpec, context.settings.t);
+          if (directorSpecEl) {
+            pCard.appendChild(directorSpecEl);
+          }
 
           const stepList = document.createElement("ol");
           stepList.className = "plan-step-list";

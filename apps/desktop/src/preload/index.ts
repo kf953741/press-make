@@ -32,6 +32,7 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
   submitAgentTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitAgentTurn, req),
   submitPlanTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitPlanTurn, req),
+  enhancePrompt: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.enhancePrompt, req),
   resetChatSession: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.resetChatSession, req),
   compactChatSession: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.compactChatSession, req),
   getChatHistory: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getChatHistory, req),

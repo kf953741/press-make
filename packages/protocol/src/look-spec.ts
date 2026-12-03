@@ -3,6 +3,7 @@ import type { EngineId } from "./engine.js";
 
 export const LookPresetIdSchema = z.enum([
   "stylized-cel",
+  "pixel-diorama-3d",
   "unbound-neon",
   "godot-forward-plus",
   "standard-pbr",
@@ -43,10 +44,10 @@ export type SceneAuditPolicy = z.infer<typeof SceneAuditPolicySchema>;
 export const IblPresetIdSchema = z.enum(["golden-coast", "night-city", "alpine-day"]);
 export type IblPresetId = z.infer<typeof IblPresetIdSchema>;
 
-export const PostProcessGradeSchema = z.enum(["warm-anime", "unbound-lens", "aces-clean"]);
+export const PostProcessGradeSchema = z.enum(["warm-anime", "pixel-diorama", "unbound-lens", "aces-clean"]);
 export type PostProcessGrade = z.infer<typeof PostProcessGradeSchema>;
 
-export const OutlineModeSchema = z.enum(["hero-and-landmarks", "none"]);
+export const OutlineModeSchema = z.enum(["hero-and-landmarks", "depth-pixel", "none"]);
 export type OutlineMode = z.infer<typeof OutlineModeSchema>;
 
 export const WetReflectionModeSchema = z.enum(["planar-coplanar", "ssr-hybrid", "ibl-only"]);
@@ -108,6 +109,8 @@ const NEON_OR_STREET_CUE =
 
 const EXPLICIT_GODOT_3D_CUE = /\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*3d)?\b|\bgdscript\b/i;
 const EXPLICIT_2D_CUE = /\b(?:godot4?\s*)?2d\b|二维/i;
+const PIXEL_DIORAMA_CUE =
+  /(?:3d\s*像素|像素\s*3d|像素微缩|像素沙盘|像素立体|微缩像素|hd[- ]?2d|体素微缩|体素沙盘|浮空像素岛)|\b(?:3d\s+pixel[- ]?art|pixel[- ]?art\s+(?:3d|diorama|island|arena|stadium|court|flying|helicopter|jet|fighter|submarine|coaster|fairground|park|tennis|padel|basketball|volleyball|hockey|boxing|brawl(?:er)?)|voxel\s+(?:diorama|island|arena)|hd[- ]?2d|doll['’]?s[- ]?house\s+cutaway)\b/i;
 const NOCTURNAL_CUE = /月光|月夜|夜幕|深夜|午夜|雨夜|夜晚|夜间|黑夜|\b(?:moonlit|moonlight|night(?:time)?|nocturnal|midnight)\b|\bafter dark\b/i;
 const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|water)|offshore (?:sailing|racing)|ocean skiff)\b/i;
 const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
@@ -235,7 +238,7 @@ export function resolveThemeArtKitMaterializeIds(
   iblPreset: IblPresetId,
   worldTheme?: WorldThemeId,
 ): string[] {
-  if (presetId === "standard-pbr") return [`hdri/${iblPreset}`];
+  if (presetId === "standard-pbr" || presetId === "pixel-diorama-3d") return [`hdri/${iblPreset}`];
   if (presetId === "unbound-neon" || worldTheme === "urban-neon") {
     return [
       `hdri/${iblPreset}`,
@@ -377,6 +380,33 @@ export function getLookSpecForPreset(
     });
   }
 
+  if (presetId === "pixel-diorama-3d") {
+    const affirmative = affirmativeArtDirection(`${opts?.artDirectionHint ?? ""}\n${text}`);
+    const iblPreset =
+      opts?.iblPreset ??
+      (NOCTURNAL_CUE.test(affirmative)
+        ? "night-city"
+        : worldTheme === "coastal"
+          ? "golden-coast"
+          : "alpine-day");
+    return LookSpecSchema.parse({
+      schemaVersion: 1,
+      presetId: "pixel-diorama-3d",
+      iblPreset,
+      worldTheme,
+      postProcess: { bloom: false, grade: "pixel-diorama" },
+      outlines: "depth-pixel",
+      wetReflections: "ibl-only",
+      recommendedArtKit: [`hdri/${iblPreset}.hdr`],
+      signatureVfx:
+        "Low-res pixel target (NearestFilter, adjustable 1-6px art pixel) + depth-based dark outlines + fixed 90-color OKLab palette snap + 4x4 Bayer dithering + doll's-house cutaway for camera-occluding walls/stands (createPixelDioramaPipeline, createCutawayController)",
+      cameraHint:
+        "Crisp orthographic 31° isometric or switchable chase/overhead diorama camera with pixel-snapped motion and automatic near-wall cutaway so action is never occluded on desktop or 9:16 mobile",
+      directorBrief:
+        "Route C (Pixel Diorama 3D / HD-2D): Pair createWorldPresentation('pixel-diorama-3d') or createPixelDioramaPipeline (low-res NearestFilter target, depth outlines, 90-color OKLab palette quantization, 4x4 Bayer dither) + createCutawayController (lift/fade camera-facing walls/stands) + sunlit shadows and crisp voxel/pixel canvas textures merged by material.",
+    });
+  }
+
   if (presetId === "standard-pbr") {
     const affirmative = affirmativeArtDirection(`${opts?.artDirectionHint ?? ""}\n${text}`);
     const medium = opts?.artMedium === null
@@ -480,10 +510,16 @@ export function resolveLookSpecForPrompt(
   }
 
   const affirmative = affirmativeArtDirection(combined);
-  const presetId = findDistinctMedium(affirmative) || REALISTIC_ART_CUE.test(affirmative) ? "standard-pbr"
-    : hasWetNeonCue(combined) ? "unbound-neon"
-    : CINEMATIC_QUALITY_CUE.test(affirmative) && !/卡通|卡丁|赛璐璐|Q版|\b(?:cartoon|cel[- ]shad(?:ed|ing)|chibi|anime)\b/i.test(affirmative)
-      ? "standard-pbr" : "stylized-cel";
+  const presetId = PIXEL_DIORAMA_CUE.test(affirmative)
+    ? "pixel-diorama-3d"
+    : findDistinctMedium(affirmative) || REALISTIC_ART_CUE.test(affirmative)
+      ? "standard-pbr"
+      : hasWetNeonCue(combined)
+        ? "unbound-neon"
+        : CINEMATIC_QUALITY_CUE.test(affirmative) &&
+            !/卡通|卡丁|赛璐璐|Q版|\b(?:cartoon|cel[- ]shad(?:ed|ing)|chibi|anime)\b/i.test(affirmative)
+          ? "standard-pbr"
+          : "stylized-cel";
   return getLookSpecForPreset(presetId, { prompt: text, ...(artDirectionHint ? { artDirectionHint } : {}) });
 }
 
@@ -498,7 +534,14 @@ export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
 export function formatLookSpecPromptBlock(spec: LookSpec): string {
   const materializeIds = getRecommendedArtKitMaterializeIds(spec);
   const runtimeModules =
-    spec.presetId === "standard-pbr" ? [
+    spec.presetId === "pixel-diorama-3d"
+      ? [
+          "@pressmake/three-runtime/pixel-diorama (createPixelDioramaPipeline, createCutawayController)",
+          "@pressmake/three-runtime/world-presentation (createWorldPresentation)",
+          "@pressmake/three-runtime/hero-presentation (createHeroPresentation, createSignatureEffects)",
+          "@pressmake/three-runtime/vfx-audio (createLayeredAudioEngine)",
+        ]
+      : spec.presetId === "standard-pbr" ? [
       "@pressmake/three-runtime/render-pipeline (createCinemaPostPipeline)",
       "@pressmake/three-runtime/studio-ibl (createStudioIblEnvironment)",
       "@pressmake/three-runtime/world-presentation (createWorldPresentation, optional; supply lighting/background appropriate to the scene)",
@@ -507,9 +550,11 @@ export function formatLookSpecPromptBlock(spec: LookSpec): string {
           "@pressmake/three-runtime/world-presentation (createWorldPresentation, createCelSky)",
           "@pressmake/three-runtime/terrain-surface (createTerrainSurface)",
           "@pressmake/three-runtime/path-surface (createPathSurface)",
+          "@pressmake/three-runtime/mirror-water (createMirrorWaterSurface)",
           "@pressmake/three-runtime/facade-material (createWindowFacadeMaterial)",
           "@pressmake/three-runtime/hero-presentation (createHeroPresentation, mountSeatedDriver, createSignatureEffects)",
           "@pressmake/three-runtime/scene-dressing (createKitbashDressing)",
+          "@pressmake/three-runtime/stylized-vfx (createComicOnomatopoeiaSystem)",
           ...(spec.worldTheme === "cartoon-circuit"
             ? ["@pressmake/three-runtime/kart-drift-physics (KartDriftController)"]
             : []),

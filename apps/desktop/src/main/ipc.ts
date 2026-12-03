@@ -96,6 +96,7 @@ import {
   AiSettingsSchema,
   ByokApiProtocolSchema,
   ByokPresetIdSchema,
+  EnhancePromptRequestSchema,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   MediaOperationIdSchema,
@@ -107,6 +108,7 @@ import {
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   isDeployCredentialId,
+  type EnhancePromptResult,
   type Model3dGenerationOutcome,
   type ChatHistoryItem,
 } from "@pressmake/protocol";
@@ -836,6 +838,27 @@ export function registerDesktopIpc(params: {
     return trackMutatingTurn(() =>
       params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 900_000),
     );
+  });
+
+  handle(IPC_CHANNELS.enhancePrompt, async (_ev, rawReq) => {
+    const req = EnhancePromptRequestSchema.parse(rawReq);
+    const projectSessionId = req.projectId
+      ? currentSessionFor({ projectId: req.projectId, projectSessionId: req.projectSessionId })
+      : undefined;
+    const secrets = await readChatSecrets();
+    try {
+      const res = await params.worker.call<EnhancePromptResult>(
+        "enhancePrompt",
+        {
+          ...req,
+          ...(projectSessionId ? { projectSessionId } : {}),
+        },
+        300_000,
+      );
+      return redactStructuredStrings(res, secrets);
+    } catch (err) {
+      throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets));
+    }
   });
 
   handle(IPC_CHANNELS.resetChatSession, async (_ev, rawReq) => {

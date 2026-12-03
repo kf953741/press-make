@@ -88,6 +88,8 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/facade-material`,
   `${THREE_RUNTIME_PACKAGE}/hero-presentation`,
   `${THREE_RUNTIME_PACKAGE}/kart-drift-physics`,
+  `${THREE_RUNTIME_PACKAGE}/pixel-diorama`,
+  `${THREE_RUNTIME_PACKAGE}/mirror-water`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 

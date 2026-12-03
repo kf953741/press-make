@@ -359,12 +359,136 @@ export const ExperienceProbeSchema = z.object({
 }).strict();
 export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
 
+/**
+ * Structured Game Director Specification inspired by high-craft indie game specs.
+ * Deliberately places NO artificial low character-count cap on prose fields so creators and
+ * planning agents can describe opening shots, lighting, silhouettes, physics tables, and
+ * game-specific verification checks in full detail.
+ */
+export const DirectorSpecSchema = z
+  .object({
+    /** Opening 2-second sightline & framing (camera angle, foreground hero, moving landmark, mobile portrait crop). */
+    openingShot: z.string().trim().min(1).optional(),
+    /** Sky/key-light/shadow palette triad, surface colors, dynamic lights, and shading/post-pass recipe. */
+    paletteAndLighting: z.string().trim().min(1).optional(),
+    /** Recognizable landmarks and living ambient motion (trains, crowds, waterfalls, windmills, birds, beacons). */
+    landmarksAndLife: z.array(z.string().trim().min(1)).default([]),
+    /** Distinct silhouettes for player hero, rivals/enemies, and hero back/shoulder third-person details. */
+    distinctSilhouettes: z.array(z.string().trim().min(1)).default([]),
+    /** Concrete feel numbers, single-table physics/visual/audio coupling, secondary inertia motion, and feedback cues. */
+    feelAndSecondaryMotion: z.string().trim().min(1).optional(),
+    /** Module contract (coordinate conventions, shared state/physics table, single-source event bus). */
+    moduleContract: z.string().trim().min(1).optional(),
+    /** Game-specific failure-mode QA checks to verify during candidate playtest. */
+    verificationChecklist: z.array(z.string().trim().min(1)).default([]),
+  })
+  .strict();
+export type DirectorSpec = z.infer<typeof DirectorSpecSchema>;
+
+export function formatDirectorSpecPromptBlock(spec?: DirectorSpec | null): string {
+  if (!spec) return "";
+  const lines: string[] = [];
+  if (spec.openingShot) lines.push(`- Opening Shot (First 2 Seconds): ${spec.openingShot}`);
+  if (spec.paletteAndLighting) lines.push(`- Palette & Lighting: ${spec.paletteAndLighting}`);
+  if (spec.landmarksAndLife.length > 0) {
+    lines.push(`- Landmarks & Living World:\n${spec.landmarksAndLife.map((item) => `  - ${item}`).join("\n")}`);
+  }
+  if (spec.distinctSilhouettes.length > 0) {
+    lines.push(`- Distinct Silhouettes & Hero Back Details:\n${spec.distinctSilhouettes.map((item) => `  - ${item}`).join("\n")}`);
+  }
+  if (spec.feelAndSecondaryMotion) lines.push(`- Feel, Physics & Secondary Motion: ${spec.feelAndSecondaryMotion}`);
+  if (spec.moduleContract) lines.push(`- Module Contract: ${spec.moduleContract}`);
+  if (spec.verificationChecklist.length > 0) {
+    lines.push(`- Game-Specific Verification Checklist:\n${spec.verificationChecklist.map((item) => `  - ${item}`).join("\n")}`);
+  }
+  if (lines.length === 0) return "";
+  return ["[Director Production Specification — MUST HONOR]", ...lines].join("\n");
+}
+
+export interface DirectorPromptEnhancerParams {
+  rawPrompt: string;
+  engineId?: string;
+  projectName?: string;
+  lookPreset?: string;
+  worldTheme?: string;
+  artDirection?: ArtDirection | null;
+  existingSummary?: string;
+}
+
+/**
+ * Builds the system + user prompt pair used by PressMake's "Enhance Prompt (AI 扩写导演级 Prompt)"
+ * action. Intentionally imposes NO arbitrary word/character limit so the expanded specification can
+ * be as rich, concrete, and playable-game-complete as the creator's idea warrants.
+ */
+export function buildDirectorPromptEnhancerMessages(params: DirectorPromptEnhancerParams): {
+  systemPrompt: string;
+  userPrompt: string;
+} {
+  const raw = params.rawPrompt.trim();
+  const hasCjk = /[\u4e00-\u9fff]/.test(raw);
+  const engineId = params.engineId || "three-3d";
+  const engineHint =
+    engineId === "three-3d"
+      ? "PressMake Three.js 3D TypeScript/Vite project with `@pressmake/three-runtime` (world-presentation, pixel-diorama, mirror-water, cel-material with optional halftone shadows, path-surface, terrain-surface, scene-dressing, hero-presentation, kart-drift-physics, rig-ik, stylized-vfx comic popups, vfx-audio) and real 3D `.glb` asset generation via Voxa3D/Tripo + Blender actor normalization."
+      : engineId === "godot-4"
+        ? "PressMake Godot 4.x GDScript project with Forward+ / Web gl_compatibility rendering, structured scenes, and real 2D/3D assets."
+        : "PressMake Phaser 2D TypeScript/Vite project with crisp sprite/tile pipelines, procedural audio, and responsive desktop + 9:16 mobile controls.";
+
+  const systemPrompt = [
+    "You are PressMake's Principal Game Director & Art Director Prompt Architect.",
+    "Your job is to expand a creator's brief idea into a rich, concrete, studio-grade Game Production Prompt that can be edited by the creator and directly executed inside PressMake to produce an unforgettable indie-quality playable game.",
+    "",
+    "CORE RULES:",
+    "1. NO ARTIFICIAL LENGTH LIMIT: Write as richly, concretely, and completely as the game warrants (do NOT artificially compress or summarize away concrete visual/physics/gameplay details). Every sentence must carry actionable creative or mechanical information — zero empty filler or buzzwords.",
+    "2. MATCH CREATOR LANGUAGE: Write in the same primary language as the creator's prompt (" +
+      (hasCjk
+        ? "Simplified Chinese with clear English technical/UI terms where helpful"
+        : "English") +
+      "). Preserve every specific character, art style, genre, negative constraint (e.g. 'no coastal', 'not dark night'), and gameplay fantasy the creator asked for — NEVER override or drift their theme.",
+    "3. TARGET PRESSMAKE'S REAL STUDIO ARCHITECTURE: " + engineHint,
+    "   - NEVER ask for 'one single self-contained HTML file', 'Three.js r128 from cdnjs', 'no external assets', or 'zero UI text / 18-second video only'. PressMake builds modular TypeScript/GDScript studio projects with real GLB/image assets, `src/config.json` live tuning sliders, desktop + mobile touch controls, and playable start/restart loops.",
+    "4. MANDATORY CONCRETE SECTIONS (adapt headings naturally to the game's genre):",
+    "   - **首帧镜头与活世界开场 / OPENING SHOT & LIVE ATTRACT SCENE**: Specify exact frame-1 composition (camera placement, foreground hero, mid-ground moving landmark, far silhouette, lightweight title over live moving scene, and 9:16 mobile portrait legibility).",
+    "   - **美术方向与光影配色 / ART DIRECTION, PALETTE & LIGHTING**: Concrete sky/key-light/shadow color triad, surface colors, shader/post-pass recipe (e.g. cel-shaded with ink outlines & subtle shadow halftone, 3D pixel diorama with OKLab 90-color Bayer dither & doll's-house cutaway, mirror-water planar reflections, or wet-night neon), and lighting mood.",
+    "   - **世界地标与动态生机 / WORLD, TRACK / ARENA & LIVING DETAILS**: 3–6 unmistakable landmarks, spatial layout, and continuous background life (trains, crowds, flags, birds, windmills, waterfalls, drifting clouds) so the world feels inhabited and gives real speed/scale cues.",
+    "   - **角色/载具轮廓与背面细节 / HERO, RIVALS & DISTINCT SILHOUETTES**: Concrete silhouette & livery descriptions for the player hero (prioritizing back/shoulder/tail details for 3rd-person camera!) and distinct rival/enemy classes — never generic blobs.",
+    "   - **核心玩法、物理手感与二级动态 / CORE LOOP, HANDLING, PHYSICS & SECONDARY MOTION**: Real concrete tuning numbers (speeds, durations, windows, charges, hit-stop, gravity/friction/drift slip), unified surface/physics/VFX/audio coupling, secondary inertia (body roll, scarf/cloak lag, FOV kick, recoil, comic onomatopoeia pop-ups), and AI behaviors.",
+    "   - **镜头、操作与双端适配 / CAMERA, CONTROLS & DESKTOP/MOBILE UX**: Exact keyboard/mouse bindings, responsive touch controls, camera modes/transitions, minimal high-contrast HUD, and `src/config.json` live tuning knobs.",
+    "   - **合成/分层音效 / AUDIO DIRECTION**: Layered continuous ambience/engine/wind + event-driven gameplay transients (Web Audio / SFX) gated on first user interaction.",
+    "   - **交付前专项自检清单 / GAME-SPECIFIC VERIFICATION CHECKLIST**: 5–8 concrete failure modes specific to THIS game to inspect on both desktop and mobile screenshots (e.g., helmet inside canopy, arch/tunnel clearance, lap counting after loop, foot grounding, rival silhouette readability, mobile portrait opening frame).",
+    "5. OUTPUT ONLY THE EXPANDED PROMPT TEXT ITSELF — no meta preamble ('Here is your enhanced prompt:'), no outer markdown code fence wrapping the whole reply.",
+  ].join("\n");
+
+  const contextLines: string[] = [];
+  if (params.projectName) contextLines.push(`Project Name: ${params.projectName}`);
+  contextLines.push(`Engine: ${engineId}`);
+  if (params.lookPreset) contextLines.push(`Bound Look Preset: ${params.lookPreset}`);
+  if (params.worldTheme) contextLines.push(`Detected World Theme: ${params.worldTheme}`);
+  if (params.artDirection) {
+    const ad = enrichImagePrompt("", params.artDirection).prompt;
+    if (ad) contextLines.push(`Project Art Style Bible: ${ad}`);
+  }
+  if (params.existingSummary?.trim()) {
+    contextLines.push(`Current Project Context:\n${params.existingSummary.trim()}`);
+  }
+
+  const userPrompt = [
+    contextLines.length > 0 ? `[Studio Context]\n${contextLines.join("\n")}` : "",
+    `[Creator's Original Idea]\n${raw}`,
+    "Expand this into a complete, concrete, ready-to-build PressMake Game Director Prompt.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  return { systemPrompt, userPrompt };
+}
+
 export const DesignConstraintsSchema = z
   .object({
     schemaVersion: z.literal(1),
     gameTitle: z.string().min(1),
     engineId: z.string().min(1),
-    creatorRequest: z.string().trim().min(1).max(12_000).optional(),
+    creatorRequest: z.string().trim().min(1).optional(),
     coreFantasy: z.string().min(1),
     coreLoop: z.string().min(1),
     keyChoices: z.array(z.string().min(1)).min(1),
@@ -393,7 +517,9 @@ export const DesignConstraintsSchema = z
     /** Optional gameplay archetype ID routed by PressMake's one-sentence router. */
     archetypeId: z.string().min(1).max(64).optional(),
     /** Optional signature player moment locked during Director Specification stage. */
-    signatureMoment: z.string().max(400).optional(),
+    signatureMoment: z.string().optional(),
+    /** Optional full Game Director Specification locked from Plan Mode or first-turn bootstrap. */
+    directorSpec: DirectorSpecSchema.optional(),
     experienceProbe: ExperienceProbeSchema.optional(),
     /** A source file records progress. Verification belongs to digest-bound playtest evidence. */
     productionStage: z.enum(["director", "art-bible", "assets", "runtime", "vertical-slice", "critic-verified"])

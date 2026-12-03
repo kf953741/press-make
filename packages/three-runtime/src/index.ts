@@ -37,11 +37,20 @@ export {
   PRESSMAKE_HUMANOID_BONES,
   createHumanoidPoseController,
   createStylizedArticulatedRig,
+  createWeaponTrailRibbon,
+  solveTwoBoneIk,
   type ActorContract,
   type HumanoidBoneName,
   type HumanoidPoseController,
   type PoseTelemetry,
   type RiderPoseInput,
+  type RigVec3Like,
+  type RigidEquipmentOffset,
+  type RigidEquipmentSlot,
+  type StrideLocomotionInput,
+  type TwoBoneIkSolution,
+  type WeaponTrailRibbonHandle,
+  type WeaponTrailRibbonOptions,
 } from "./rig-ik.js";
 
 export {
@@ -188,6 +197,7 @@ export {
   createSmoothOutlineMaterial,
   createStylizedCelMaterial,
   getCelLightingController,
+  type CelHalftoneShadowsOptions,
   type CelLightingController,
   type CelLightingOptions,
   type CelLightingUniforms,
@@ -210,8 +220,13 @@ export {
 } from "./planar-wet-road.js";
 
 export {
+  createComicOnomatopoeiaSystem,
   createMergedCelSmoke,
   createUnboundGraffitiVfx,
+  type ComicOnomatopoeiaHandle,
+  type ComicOnomatopoeiaOptions,
+  type ComicOnomatopoeiaPresetText,
+  type ComicOnomatopoeiaSpawnOptions,
   type MergedCelSmokeHandle,
   type MergedCelSmokeOptions,
   type MergedCelSmokeStyle,
@@ -319,3 +334,30 @@ export {
   type KartInputStateHandle,
   type KartKeyBindings,
 } from "./kart-drift-physics.js";
+
+export {
+  OKLAB_90_PALETTE_HEX,
+  createCutawayController,
+  createPixelDioramaPipeline,
+  findNearestOklabPaletteIndex,
+  rgbToOklab,
+  type CutawayControllerHandle,
+  type CutawayControllerOptions,
+  type CutawayEntryState,
+  type CutawayMode,
+  type CutawayRegisterOptions,
+  type OklabColor,
+  type PixelDioramaMutableOptions,
+  type PixelDioramaPipelineHandle,
+  type PixelDioramaPipelineOptions,
+  type PixelDioramaTelemetry,
+  type PixelDioramaVec3Like,
+} from "./pixel-diorama.js";
+
+export {
+  MAX_MIRROR_WATER_RIPPLES,
+  createMirrorWaterSurface,
+  type MirrorWaterRippleOptions,
+  type MirrorWaterSurfaceHandle,
+  type MirrorWaterSurfaceOptions,
+} from "./mirror-water.js";

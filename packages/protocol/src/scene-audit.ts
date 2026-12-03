@@ -126,12 +126,13 @@ export function evaluateSceneAuditFindings(
 
   const findings: SceneAuditFinding[] = [];
   const isCel = lookPreset === "stylized-cel";
+  const isPixelDiorama = lookPreset === "pixel-diorama-3d";
   const isUnboundNeon = lookPreset === "unbound-neon";
-  const isCraftPreset = isCel || isUnboundNeon || lookPreset === "standard-pbr";
+  const isCraftPreset = isCel || isPixelDiorama || isUnboundNeon || lookPreset === "standard-pbr";
   const openWater = policy?.setting === "open-water";
 
-  // 1. Real cast shadows required for sunlit stylized-cel scenes (unbound-neon allows contact/glowing lighting).
-  if (isCel && !openWater && policy?.lighting !== "nocturnal") {
+  // 1. Real cast shadows required for sunlit stylized-cel & pixel-diorama-3d scenes (unbound-neon allows contact/glowing lighting).
+  if ((isCel || isPixelDiorama) && !openWater && policy?.lighting !== "nocturnal") {
     const shadowProblems: string[] = [];
     if (!audit.shadowMapEnabled) shadowProblems.push("shadowMapEnabled=false");
     if (audit.activeShadowLightCount < 1) shadowProblems.push(`activeShadowLightCount=${audit.activeShadowLightCount}`);
@@ -177,18 +178,18 @@ export function evaluateSceneAuditFindings(
     });
   }
 
-  // 3. Ban repeated low-poly primitive dressing spam (e.g. 505 icosahedron bushes).
+  // 3. Ban repeated low-poly primitive dressing spam (e.g. 505 icosahedron bushes); warn in pixel-diorama-3d where merged voxel slabs are expected.
   if (audit.repeatedPrimitiveDressingInstances >= SCENE_AUDIT_THRESHOLDS.maxRepeatedPrimitiveDressingInstances) {
     findings.push({
       code: "PRIMITIVE_DRESSING_SPAM",
-      severity: "blocking",
+      severity: isPixelDiorama ? "warning" : "blocking",
       message: `Repeated low-poly primitive scenery spam detected (${audit.repeatedPrimitiveDressingInstances} instances >= ${SCENE_AUDIT_THRESHOLDS.maxRepeatedPrimitiveDressingInstances})`,
       metric: audit.repeatedPrimitiveDressingInstances,
     });
   }
 
-  // 4. Require textured lit world surfaces (blocking for wet-asphalt unbound-neon, warning for stylized-cel).
-  if (!openWater && audit.texturedWorldSurfaceCount === 0 && isCraftPreset) {
+  // 4. Require textured lit world surfaces (blocking for wet-asphalt unbound-neon, warning for stylized-cel; pixel-diorama-3d intentionally uses vertex-colored/quantized voxel palettes).
+  if (!openWater && !isPixelDiorama && audit.texturedWorldSurfaceCount === 0 && isCraftPreset) {
     findings.push({
       code: "UNTEXTURED_WORLD_SURFACES",
       severity: isUnboundNeon ? "blocking" : "warning",

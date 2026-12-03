@@ -3,7 +3,8 @@
 Usage (invoked by packages/core/src/actor-pipeline.ts):
   blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
     --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset> \
-    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N] [--max-texture-dimension N]
+    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N] [--max-texture-dimension N] \
+    [--rigid-attachments|--no-rigid-attachments] [--smooth-weights|--no-smooth-weights]
 """
 
 import json
@@ -39,6 +40,8 @@ def parse_args():
     sidecar_out = None
     max_triangles = None
     max_texture_dimension = None
+    rigid_attachments = None
+    smooth_weights = None
     i = 6
     while i < len(args):
         flag = args[i]
@@ -56,6 +59,18 @@ def parse_args():
             i += 1
         elif flag == "--bake-smooth-normals":
             bake_smooth_normals = True
+            i += 1
+        elif flag == "--rigid-attachments":
+            rigid_attachments = True
+            i += 1
+        elif flag == "--no-rigid-attachments":
+            rigid_attachments = False
+            i += 1
+        elif flag == "--smooth-weights":
+            smooth_weights = True
+            i += 1
+        elif flag == "--no-smooth-weights":
+            smooth_weights = False
             i += 1
         elif flag == "--max-triangles":
             if i + 1 >= len(args):
@@ -87,8 +102,26 @@ def parse_args():
     style_preset = "cel-stylized" if style_mode == "stylized-cel" else "pbr"
     if style_mode == "stylized-cel":
         bake_smooth_normals = True
+    if rigid_attachments is None:
+        rigid_attachments = role == "humanoid_actor" and auto_rig
+    if smooth_weights is None:
+        smooth_weights = role == "humanoid_actor" and auto_rig
 
-    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles, max_texture_dimension
+    return (
+        input_path,
+        output_path,
+        role,
+        target_height,
+        auto_rig,
+        style_preset,
+        style_mode,
+        bake_smooth_normals,
+        sidecar_out,
+        max_triangles,
+        max_texture_dimension,
+        rigid_attachments,
+        smooth_weights,
+    )
 
 
 def clear_scene():
@@ -188,33 +221,144 @@ def build_canonical_humanoid_armature(height):
     return arm_obj
 
 
-def assign_segment_weights(mesh_obj, arm_obj):
-    bones = [b for b in arm_obj.data.bones if b.name != "root"]
-    for b in bones:
-        if b.name not in mesh_obj.vertex_groups:
-            mesh_obj.vertex_groups.new(name=b.name)
+RIGID_SOCKET_BONES = frozenset({"board_socket", "backpack_socket", "hand_item_l", "hand_item_r"})
+WEAPON_TOKENS = frozenset({
+    "weapon", "sword", "blade", "katana", "saber", "sabre", "rapier",
+    "greatsword", "broadsword", "longsword", "shortsword",
+    "mace", "axe", "battleaxe", "broadaxe", "hatchet", "halberd",
+    "spear", "lance", "pike", "trident",
+    "staff", "stave", "quarterstaff", "wand",
+    "hammer", "warhammer", "mallet",
+    "dagger", "knife", "dirk",
+    "club", "flail", "scythe",
+    "gun", "pistol", "handgun", "shotgun", "rifle", "blaster", "carbine",
+    "bow", "longbow", "shortbow", "crossbow",
+})
+WEAPON_SUFFIXES = (
+    "weapon", "sword", "blade", "mace", "axe", "spear", "staff", "wand",
+    "hammer", "dagger", "club", "gun", "rifle", "bow",
+)
+WEAPON_EXCLUDE_TOKENS = frozenset({
+    "elbow", "eyebrow", "rainbow", "shogun", "combat", "acrobat",
+})
+SHIELD_TOKENS = frozenset({
+    "shield", "buckler", "aegis", "targe", "kiteshield", "towershield", "roundshield",
+})
+SHIELD_SUFFIXES = ("shield", "buckler", "aegis")
+BODY_EXCLUDE_TOKENS = frozenset({
+    "body", "torso", "character", "humanoid", "avatar", "skin",
+})
+CORE_BODY_BONES = frozenset({
+    "hips", "spine", "spine1", "spine2", "neck", "head",
+    "thigh_l", "thigh_r", "calf_l", "calf_r", "foot_l", "foot_r",
+})
 
+
+def _tokenize_attachment_name(name: str):
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name or "")
+    return [tok for tok in re.split(r"[^a-z0-9]+", spaced.lower()) if tok]
+
+
+def classify_rigid_attachment_bone(name: str, bone_names):
+    tokens = _tokenize_attachment_name(name)
+    if not tokens or any(tok in BODY_EXCLUDE_TOKENS for tok in tokens):
+        return None
+    for tok in tokens:
+        if tok in SHIELD_TOKENS or any(tok.endswith(sfx) and len(tok) > len(sfx) for sfx in SHIELD_SUFFIXES):
+            if "hand_item_l" in bone_names:
+                return "hand_item_l"
+            if "lowerarm_l" in bone_names:
+                return "lowerarm_l"
+            return "hand_l" if "hand_l" in bone_names else None
+    for tok in tokens:
+        if tok in WEAPON_EXCLUDE_TOKENS:
+            continue
+        if tok in WEAPON_TOKENS or any(tok.endswith(sfx) and len(tok) > len(sfx) for sfx in WEAPON_SUFFIXES):
+            if "hand_item_r" in bone_names:
+                return "hand_item_r"
+            return "hand_r" if "hand_r" in bone_names else None
+    return None
+
+
+def _point_segment_distance(point, a, b):
+    ab = b - a
+    denom = max(1e-6, ab.length_squared)
+    t = max(0.0, min(1.0, (point - a).dot(ab) / denom))
+    return (point - (a + ab * t)).length
+
+
+def _detect_hand_attachment_bone_for_points(points, arm_obj, height):
+    if len(points) < 3:
+        return None
+    s = height / 1.75
+    lo = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
+    hi = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
+    centroid = sum(points, Vector((0.0, 0.0, 0.0))) / len(points)
+    if (hi.z - lo.z) >= height * 0.82 and abs(centroid.x) < 0.25 * s:
+        return None
+    if abs(centroid.x) < 0.28 * s or centroid.z < height * 0.30:
+        return None
+
+    bones = {b.name: (b.head_local.copy(), b.tail_local.copy()) for b in arm_obj.data.bones}
+    right_bones = [name for name in ("hand_item_r", "hand_r") if name in bones]
+    left_hand_bones = [name for name in ("hand_item_l", "hand_l") if name in bones]
+    left_forearm_bones = [name for name in ("lowerarm_l",) if name in bones]
+    core_bones = [name for name in CORE_BODY_BONES if name in bones]
+    if not core_bones:
+        return None
+
+    def min_dist_to(names):
+        best = float("inf")
+        for name in names:
+            a, b = bones[name]
+            for pt in points:
+                d = _point_segment_distance(pt, a, b)
+                if d < best:
+                    best = d
+        return best
+
+    core_dist = min_dist_to(core_bones)
+    threshold = 0.26 * s
+    if centroid.x > 0 and right_bones:
+        right_dist = min_dist_to(right_bones)
+        if right_dist <= threshold and right_dist < core_dist:
+            return "hand_item_r" if "hand_item_r" in bones else "hand_r"
+    if centroid.x < 0 and (left_hand_bones or left_forearm_bones):
+        hand_dist = min_dist_to(left_hand_bones) if left_hand_bones else float("inf")
+        arm_dist = min_dist_to(left_forearm_bones) if left_forearm_bones else float("inf")
+        best_left = min(hand_dist, arm_dist)
+        if best_left <= threshold and best_left < core_dist:
+            if arm_dist < hand_dist and "lowerarm_l" in bones:
+                return "lowerarm_l"
+            return "hand_item_l" if "hand_item_l" in bones else "lowerarm_l"
+    return None
+
+
+def _find_connected_vertex_components(mesh_obj):
+    n = len(mesh_obj.data.vertices)
+    if n == 0:
+        return []
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for edge in mesh_obj.data.edges:
+        ra, rb = find(edge.vertices[0]), find(edge.vertices[1])
+        if ra != rb:
+            parent[rb] = ra
+
+    groups = {}
+    for idx in range(n):
+        groups.setdefault(find(idx), []).append(idx)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
+def _bake_mesh_to_armature(mesh_obj, arm_obj):
     inv_arm = arm_obj.matrix_world.inverted()
-    segs = [(b.name, b.head_local.copy(), b.tail_local.copy()) for b in bones]
-
-    for v in mesh_obj.data.vertices:
-        p = inv_arm @ (mesh_obj.matrix_world @ v.co)
-        scored = []
-        for bname, a, b in segs:
-            ab = b - a
-            denom = max(1e-6, ab.length_squared)
-            t = max(0.0, min(1.0, (p - a).dot(ab) / denom))
-            closest = a + ab * t
-            dist = (p - closest).length
-            scored.append((dist * dist, bname))
-        scored.sort()
-        nearest = scored[0][0]
-        top = [(math.exp(-(d - nearest) / 0.13**2), name) for d, name in scored[:4]]
-        total = sum(w for w, _ in top) or 1.0
-        for w, bname in top:
-            if w / total > 1e-4:
-                mesh_obj.vertex_groups[bname].add([v.index], w / total, "REPLACE")
-
     mod = mesh_obj.modifiers.new(name="Armature", type="ARMATURE")
     mod.object = arm_obj
     # glTF skinning uses joint-world * inverse-bind and ignores the mesh-node transform.
@@ -229,6 +373,114 @@ def assign_segment_weights(mesh_obj, arm_obj):
     bpy.context.view_layer.update()
     for child, world in child_worlds:
         child.matrix_world = world
+
+
+def assign_rigid_bone_weights(mesh_obj, arm_obj, bone_name):
+    mesh_obj.vertex_groups.clear()
+    vg = mesh_obj.vertex_groups.new(name=bone_name)
+    indices = [v.index for v in mesh_obj.data.vertices]
+    if indices:
+        vg.add(indices, 1.0, "REPLACE")
+    _bake_mesh_to_armature(mesh_obj, arm_obj)
+
+
+def smooth_vertex_weights(mesh_obj, vertex_weights, excluded_indices, iterations=2, factor=0.45):
+    n = len(mesh_obj.data.vertices)
+    if n == 0 or iterations <= 0:
+        return vertex_weights
+    neighbors = [[] for _ in range(n)]
+    for edge in mesh_obj.data.edges:
+        a, b = edge.vertices[0], edge.vertices[1]
+        if a in excluded_indices or b in excluded_indices:
+            continue
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+
+    current = vertex_weights
+    for _ in range(iterations):
+        updated = {}
+        for idx, cur_map in current.items():
+            if idx in excluded_indices or not neighbors[idx]:
+                updated[idx] = cur_map
+                continue
+            nbrs = neighbors[idx]
+            accum = {}
+            inv_n = 1.0 / len(nbrs)
+            for bname, weight in cur_map.items():
+                accum[bname] = weight * (1.0 - factor)
+            for n_idx in nbrs:
+                n_map = current.get(n_idx)
+                if not n_map:
+                    continue
+                for bname, weight in n_map.items():
+                    accum[bname] = accum.get(bname, 0.0) + weight * factor * inv_n
+            top = sorted(accum.items(), key=lambda kv: kv[1], reverse=True)[:4]
+            top = [(name, w) for name, w in top if w > 1e-4]
+            total = sum(w for _, w in top) or 1.0
+            updated[idx] = {name: w / total for name, w in top}
+        current = updated
+    return current
+
+
+def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid=False, smooth_weights=False):
+    deform_bones = [b for b in arm_obj.data.bones if b.name != "root" and b.name not in RIGID_SOCKET_BONES]
+    if not deform_bones:
+        deform_bones = [b for b in arm_obj.data.bones if b.name != "root"]
+
+    inv_arm = arm_obj.matrix_world.inverted()
+    arm_points = [inv_arm @ (mesh_obj.matrix_world @ v.co) for v in mesh_obj.data.vertices]
+    rigid_records = []
+    rigid_vertex_bone = {}
+
+    if detect_detached_rigid and len(arm_points) >= 8:
+        components = _find_connected_vertex_components(mesh_obj)
+        if len(components) > 1:
+            total_verts = len(arm_points)
+            for comp_idx, comp in enumerate(components[1:], start=1):
+                if len(comp) < 4 or len(comp) >= total_verts * 0.45:
+                    continue
+                comp_points = [arm_points[i] for i in comp]
+                target_bone = _detect_hand_attachment_bone_for_points(comp_points, arm_obj, height)
+                if target_bone:
+                    for v_idx in comp:
+                        rigid_vertex_bone[v_idx] = target_bone
+                    rigid_records.append({"meshName": f"{mesh_obj.name}#component_{comp_idx}", "bone": target_bone})
+
+    segs = [(b.name, b.head_local.copy(), b.tail_local.copy()) for b in deform_bones]
+    vertex_weights = {}
+    for idx, p in enumerate(arm_points):
+        if idx in rigid_vertex_bone:
+            vertex_weights[idx] = {rigid_vertex_bone[idx]: 1.0}
+            continue
+        scored = []
+        for bname, a, b in segs:
+            dist = _point_segment_distance(p, a, b)
+            scored.append((dist * dist, bname))
+        scored.sort()
+        nearest = scored[0][0]
+        top = [(math.exp(-(d - nearest) / 0.13**2), name) for d, name in scored[:4]]
+        total = sum(w for w, _ in top) or 1.0
+        vertex_weights[idx] = {bname: w / total for w, bname in top if w / total > 1e-4}
+
+    if smooth_weights:
+        vertex_weights = smooth_vertex_weights(
+            mesh_obj,
+            vertex_weights,
+            set(rigid_vertex_bone.keys()),
+            iterations=2,
+            factor=0.45,
+        )
+
+    mesh_obj.vertex_groups.clear()
+    used_bones = sorted({bname for wmap in vertex_weights.values() for bname in wmap.keys()})
+    for bname in used_bones:
+        mesh_obj.vertex_groups.new(name=bname)
+    for idx, wmap in vertex_weights.items():
+        for bname, weight in wmap.items():
+            mesh_obj.vertex_groups[bname].add([idx], weight, "REPLACE")
+
+    _bake_mesh_to_armature(mesh_obj, arm_obj)
+    return rigid_records
 
 
 WHEEL_EXCLUDE_TOKENS = ("steering", "wheel_well", "wheelwell", "wheel_arch", "wheelarch", "wheelhouse", "fender", "spoiler", "trim")
@@ -324,7 +576,7 @@ def detect_wheel_nodes(meshes, allow_geometric_fallback):
         return []
     return [quadrants[corner][3] for corner in range(4)]
 
-def analyze_actor_rig(meshes, armatures, role: str):
+def analyze_actor_rig(meshes, armatures, role: str, rigid_attachments=None):
     wheel_nodes = detect_wheel_nodes(meshes, role == "vehicle_prop")
     mesh_count = len(meshes)
     used_mats = {
@@ -348,12 +600,15 @@ def analyze_actor_rig(meshes, armatures, role: str):
         rig_status = "fused-single-mesh"
     else:
         rig_status = "static-prop"
-    return {
+    result = {
         "wheelNodes": wheel_nodes,
         "meshCount": mesh_count,
         "materialCount": material_count,
         "rigStatus": rig_status,
     }
+    if rigid_attachments:
+        result["rigidAttachments"] = list(rigid_attachments)
+    return result
 
 
 def _material_has_image_textures(mat, bsdf) -> bool:
@@ -714,13 +969,16 @@ def embed_actor_rig_extras(glb_path: str, rig_meta: dict) -> None:
     asset = doc.setdefault("asset", {"version": "2.0"})
     extras = asset.setdefault("extras", {})
     if isinstance(extras, dict):
-        extras["pressmake"] = {
+        pm_extras = {
             "wheelNodes": list(rig_meta["wheelNodes"]),
             "wheelNodeIndices": list(rig_meta["wheelNodeIndices"]),
             "meshCount": int(rig_meta["meshCount"]),
             "materialCount": int(rig_meta["materialCount"]),
             "rigStatus": str(rig_meta["rigStatus"]),
         }
+        if rig_meta.get("rigidAttachments"):
+            pm_extras["rigidAttachments"] = list(rig_meta["rigidAttachments"])
+        extras["pressmake"] = pm_extras
 
     json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
     json_pad = (-len(json_bytes)) % 4
@@ -747,6 +1005,8 @@ def update_actor_sidecar(sidecar_path: str, rig_meta: dict) -> None:
     existing["meshCount"] = int(rig_meta["meshCount"])
     existing["materialCount"] = int(rig_meta["materialCount"])
     existing["rigStatus"] = str(rig_meta["rigStatus"])
+    if rig_meta.get("rigidAttachments"):
+        existing["rigidAttachments"] = list(rig_meta["rigidAttachments"])
     with open(sidecar_path, "w", encoding="utf-8") as stream:
         json.dump(existing, stream, indent=2)
         stream.write("\n")
@@ -788,7 +1048,21 @@ def simplify_static_meshes(meshes, max_triangles):
 
 
 def main():
-    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles, max_texture_dimension = parse_args()
+    (
+        input_path,
+        output_path,
+        role,
+        target_height,
+        auto_rig,
+        style_preset,
+        style_mode,
+        bake_smooth_normals,
+        sidecar_out,
+        max_triangles,
+        max_texture_dimension,
+        rigid_attachments,
+        smooth_weights,
+    ) = parse_args()
     assert_embedded(input_path)
     clear_scene()
     import_actor_scene(input_path)
@@ -811,13 +1085,42 @@ def main():
             img.scale(max(1, round(w * ratio)), max(1, round(h * ratio)))
             img.pack()
     normalize_meshes(meshes, target_height)
+    rigid_attachment_records = []
     if not armatures and role == "humanoid_actor" and auto_rig:
         arm_obj = build_canonical_humanoid_armature(target_height)
+        bone_names = {b.name for b in arm_obj.data.bones}
+        inv_arm = arm_obj.matrix_world.inverted()
+        total_scene_verts = sum(len(m.data.vertices) for m in meshes)
         for m in meshes:
-            assign_segment_weights(m, arm_obj)
+            rigid_bone = None
+            if rigid_attachments and len(meshes) > 1:
+                pts = [inv_arm @ (m.matrix_world @ v.co) for v in m.data.vertices]
+                is_full_body = False
+                if pts:
+                    span_z = max(p.z for p in pts) - min(p.z for p in pts)
+                    if len(pts) >= total_scene_verts * 0.70 and span_z >= target_height * 0.80:
+                        is_full_body = True
+                if not is_full_body:
+                    rigid_bone = classify_rigid_attachment_bone(m.name, bone_names) or classify_rigid_attachment_bone(
+                        m.data.name, bone_names
+                    )
+                    if rigid_bone is None and 4 <= len(pts) < total_scene_verts * 0.45:
+                        rigid_bone = _detect_hand_attachment_bone_for_points(pts, arm_obj, target_height)
+            if rigid_bone:
+                assign_rigid_bone_weights(m, arm_obj, rigid_bone)
+                rigid_attachment_records.append({"meshName": m.name, "bone": rigid_bone})
+            else:
+                detached = assign_segment_weights(
+                    m,
+                    arm_obj,
+                    height=target_height,
+                    detect_detached_rigid=rigid_attachments,
+                    smooth_weights=smooth_weights,
+                )
+                rigid_attachment_records.extend(detached)
         armatures = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
 
-    rig_meta = analyze_actor_rig(meshes, armatures, role)
+    rig_meta = analyze_actor_rig(meshes, armatures, role, rigid_attachments=rigid_attachment_records)
     apply_material_styling(role, style_preset, style_mode)
 
     bpy.ops.export_scene.gltf(

@@ -436,10 +436,6 @@ export function resolveInvokedSkills(
     ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
     ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
     ...(engineId === "three-3d" || engineId === "godot-4" || engineId === "phaser-2d" ? { engineId: engineId as "three-3d" | "godot-4" | "phaser-2d" } : {}) });
-  const invoked = selection.skillSlugs.flatMap(slug => {
-    const skill = bySlug.get(slug);
-    return skill && (!skill.disableModelInvocation || explicitSkills.includes(slug)) ? [skill] : [];
-  });
   const route = selection.route;
   const archetypeBlock = findThreeRuntimeArchetype(route.archetypeId)
     ? `<pressmake-gameplay-archetype id="${route.archetypeId}">\n${route.directorHint}\n</pressmake-gameplay-archetype>`
@@ -471,7 +467,7 @@ export function resolveInvokedSkills(
             ...(project.sceneAuditPolicy
               ? { artMedium: project.sceneAuditPolicy.artMedium ?? null }
               : {}),
-            ...(project.lookPreset === "standard-pbr" && project.sceneAuditPolicy?.lighting
+            ...((project.lookPreset === "standard-pbr" || project.lookPreset === "pixel-diorama-3d") && project.sceneAuditPolicy?.lighting
               ? {
                   iblPreset: project.sceneAuditPolicy.lighting === "nocturnal"
                     ? "night-city"
@@ -483,6 +479,23 @@ export function resolveInvokedSkills(
           })
         : resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
     : undefined;
+  const effectiveSkillSlugs = [...selection.skillSlugs];
+  if (
+    project.engineId === "three-3d" &&
+    lookSpec?.presetId === "pixel-diorama-3d" &&
+    !effectiveSkillSlugs.includes("three-3d-creator")
+  ) {
+    const studioIdx = effectiveSkillSlugs.indexOf("game-studio");
+    if (studioIdx >= 0) {
+      effectiveSkillSlugs.splice(studioIdx + 1, 0, "three-3d-creator");
+    } else {
+      effectiveSkillSlugs.unshift("three-3d-creator");
+    }
+  }
+  const invoked = effectiveSkillSlugs.flatMap(slug => {
+    const skill = bySlug.get(slug);
+    return skill && (!skill.disableModelInvocation || explicitSkills.includes(slug)) ? [skill] : [];
+  });
   const lookSpecBlock = lookSpec ? formatLookSpecPromptBlock(lookSpec) : "";
   const fingerprints = invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]);
   if (archetypeBlock) fingerprints.push([archetypeBlock]);

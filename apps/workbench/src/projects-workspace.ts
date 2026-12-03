@@ -48,6 +48,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     newProjNameEdited: false,
     newProjUseCustomDir: false,
     newProjCustomDir: "",
+    newProjEnhancing: false,
+    newProjEnhanceSeq: 0,
+    newProjEnhanceUndoOriginal: null as string | null,
   };
 
   let managedProjectsRefreshSeq = 0;
@@ -739,12 +742,102 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.newProjCreateError.textContent = message ?? "";
   }
 
+  function autoResizeNewProjPrompt(): void {
+    const input = dom.inpNewProjPrompt;
+    input.style.height = "auto";
+    if (!input.value) {
+      input.style.height = "";
+      return;
+    }
+    const scrollH = input.scrollHeight;
+    if (scrollH > 0) {
+      input.style.height = `${Math.min(260, Math.max(72, scrollH))}px`;
+    }
+  }
+
+  function syncNewProjEnhanceUi(): void {
+    const t = context.settings.t;
+    const busy = localState.newProjEnhancing;
+    dom.btnNewProjEnhance.disabled = busy || newProjectCreatePending;
+    dom.btnNewProjEnhance.classList.toggle("is-busy", busy);
+    dom.btnNewProjEnhance.textContent = busy ? t("newProj.enhancing") : t("newProj.enhance");
+    const hasUndo = !busy && localState.newProjEnhanceUndoOriginal !== null;
+    dom.btnNewProjEnhanceUndo.classList.toggle("hidden", !hasUndo);
+    dom.btnNewProjEnhanceUndo.disabled = busy || newProjectCreatePending;
+  }
+
+  async function handleNewProjectEnhance(): Promise<void> {
+    if (localState.newProjEnhancing || newProjectCreatePending) return;
+    const t = context.settings.t;
+    const rawDraft = dom.inpNewProjPrompt.value;
+    const trimmed = rawDraft.trim();
+    if (!trimmed) {
+      shell.showToast(t("composer.enhanceEmpty"));
+      dom.inpNewProjPrompt.focus();
+      return;
+    }
+    if (!context.settings.isAiReady()) {
+      shell.showToast(t("composer.enhanceNeedAi"), 3600);
+      void context.settings.openAiSettingsModal("agent");
+      return;
+    }
+    if (typeof desktop.enhancePrompt !== "function") {
+      shell.showToast(t("composer.enhanceUnavailable"));
+      return;
+    }
+    const reqSeq = ++localState.newProjEnhanceSeq;
+    const modalReq = newProjectModalRequest;
+    localState.newProjEnhancing = true;
+    syncNewProjEnhanceUi();
+    try {
+      const projectName = dom.inpNewProjName.value.trim();
+      const res = await desktop.enhancePrompt({
+        prompt: trimmed,
+        engineId: localState.newProjEngineId,
+        ...(projectName ? { projectName } : {}),
+      });
+      if (reqSeq !== localState.newProjEnhanceSeq || modalReq !== newProjectModalRequest) return;
+      localState.newProjEnhanceUndoOriginal = rawDraft;
+      dom.inpNewProjPrompt.value = res.enhancedPrompt;
+      autoResizeNewProjPrompt();
+      renderNewProjectEngineCards();
+      dom.inpNewProjPrompt.focus();
+      dom.inpNewProjPrompt.setSelectionRange(res.enhancedPrompt.length, res.enhancedPrompt.length);
+      shell.showToast(t("composer.enhanceSuccess"), 3200);
+    } catch (err) {
+      if (reqSeq !== localState.newProjEnhanceSeq || modalReq !== newProjectModalRequest) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      shell.showToast(`扩写失败：${msg}`, 4200);
+    } finally {
+      if (reqSeq === localState.newProjEnhanceSeq) {
+        localState.newProjEnhancing = false;
+        syncNewProjEnhanceUi();
+      }
+    }
+  }
+
+  function handleNewProjectEnhanceUndo(): void {
+    if (localState.newProjEnhancing || newProjectCreatePending || localState.newProjEnhanceUndoOriginal === null) {
+      return;
+    }
+    const original = localState.newProjEnhanceUndoOriginal;
+    localState.newProjEnhanceUndoOriginal = null;
+    dom.inpNewProjPrompt.value = original;
+    autoResizeNewProjPrompt();
+    renderNewProjectEngineCards();
+    syncNewProjEnhanceUi();
+    dom.inpNewProjPrompt.focus();
+    dom.inpNewProjPrompt.setSelectionRange(original.length, original.length);
+    shell.showToast(context.settings.t("composer.enhanceUndone"));
+  }
+
   function setNewProjectCreatePending(pending: boolean): void {
     newProjectCreatePending = pending;
     dom.newProjModalBody.inert = pending;
     dom.btnCloseNewProjModal.disabled = pending;
     dom.btnCancelNewProj.disabled = pending;
     dom.btnConfirmNewProj.disabled = pending;
+    syncNewProjEnhanceUi();
     if (pending) {
       dom.btnConfirmNewProj.textContent = "正在创建…";
     } else {
@@ -775,6 +868,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     localState.newProjTemplateFilter = initialEngine ?? "all";
     localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
     dom.inpNewProjPrompt.value = "";
+    dom.inpNewProjPrompt.style.height = "";
+    localState.newProjEnhanceSeq += 1;
+    localState.newProjEnhancing = false;
+    localState.newProjEnhanceUndoOriginal = null;
+    syncNewProjEnhanceUi();
     localState.newProjNameEdited = false;
     localState.newProjUseCustomDir = false;
     localState.newProjCustomDir = "";
@@ -795,6 +893,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function closeNewProjectModal(): void {
     if (newProjectCreatePending) return;
     newProjectModalRequest += 1;
+    localState.newProjEnhanceSeq += 1;
+    localState.newProjEnhancing = false;
+    localState.newProjEnhanceUndoOriginal = null;
+    syncNewProjEnhanceUi();
     dom.newProjectModal.classList.remove("open");
     dom.newProjectModal.setAttribute("aria-hidden", "true");
   }
@@ -1379,7 +1481,10 @@ ${reason}`, 5400);
     dom.newProjectModal.addEventListener("click", (e) => {
       if (e.target === dom.newProjectModal) closeNewProjectModal();
     });
+    dom.btnNewProjEnhance.addEventListener("click", () => void handleNewProjectEnhance());
+    dom.btnNewProjEnhanceUndo.addEventListener("click", () => handleNewProjectEnhanceUndo());
     dom.inpNewProjPrompt.addEventListener("input", () => {
+      autoResizeNewProjPrompt();
       const prompt = dom.inpNewProjPrompt.value.trim();
       if (!prompt || localState.newProjTemplatePicked ||
           (localState.newProjStarterModeUserLocked && localState.newProjStarterMode === "template")) {
@@ -1459,6 +1564,8 @@ ${reason}`, 5400);
   return {
     bindEvents,
     closeNewProjectModal,
+    handleNewProjectEnhance,
+    handleNewProjectEnhanceUndo,
     closeProjectsHub,
     openNewProjectModal,
     openProjectByPath,
