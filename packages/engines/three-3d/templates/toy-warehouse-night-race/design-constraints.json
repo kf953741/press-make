@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "玩具仓库夜赛",
+  "engineId": "three-3d",
+  "creatorRequest": "做个 3D 卡丁车游戏，晚上在玩具仓库里和三个对手跑一圈。转弯时看得清路，漂移成功能加速，终点显示名次，输了能马上重来。电脑和手机都能玩。",
+  "coreFantasy": "做个 3D 卡丁车游戏，晚上在玩具仓库里和三个对手跑一圈。转弯时看得清路，漂移成功能加速，终点显示名次，输了能马上重来。电脑和手机都能玩。",
+  "coreLoop": "手动加速出发，与三辆对手车竞速。读路缘和箭头转向，入弯漂移并在出弯松开获得推进。按顺序通过三个路段检查点并冲线，以实际过线顺序结算名次，随时一键重开。",
+  "keyChoices": [
+    "平稳循迹保住速度，或入弯漂移并择机释放来争取出弯加速",
+    "选择加速带路线，或保留空间提前调整车头"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": [
+      "#192536",
+      "#ffcc58",
+      "#62efce",
+      "#e66a42",
+      "#fff0cc"
+    ],
+    "camera": "贴近车手的三分之四追逐镜头，预览下一段切线，手机略拉远。",
+    "readabilityHierarchy": [
+      "玩家卡丁车、车手轮廓与行进方向",
+      "暖白路缘、橙色弯道箭头与薄荷绿加速带",
+      "夜间吊灯、仓储货架和发条机器人"
+    ],
+    "uiSafeZones": "名次与圈数固定顶部，触控置于底角，保留中部道路与车手。",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "克制的车轮、短促加速和仓库回响",
+    "eventCues": [
+      "起跑",
+      "加速",
+      "擦碰",
+      "冲线"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  },
+  "playerVerb": "操控卡丁车转向、加速、刹车和漂移",
+  "consequence": "有效漂移释放后触发短促加速；漂移不足没有加速，撞墙会减速。完成有序检查点后冲线按真实完赛顺序排名。",
+  "signatureMoment": "从车轮滑痕和烟尘中摆正车头，松开漂移键穿过亮起箭头的仓库弯道。",
+  "hardestInteraction": "在夜间和手机宽度下同时读到卡丁车的转向、弯道出口与漂移时机。",
+  "productionMethod": "以同一闭合样条生成可见路缘、箭头、碰撞和赛段；追逐镜头用短距离切线预览来保留弯道出口。",
+  "experienceProbe": {
+    "action": "踩油门从发车格出发",
+    "expected": "玩家的卡丁车离开发车格，比赛开始计时",
+    "desktop": [
+      {
+        "type": "key",
+        "code": "ArrowUp",
+        "holdMs": 850
+      }
+    ],
+    "mobile": [
+      {
+        "type": "multiTap",
+        "points": [
+          {
+            "target": "move-forward"
+          }
+        ],
+        "holdMs": 850
+      }
+    ],
+    "metric": {
+      "name": "raceStarted",
+      "equals": true
+    },
+    "settleMs": 100
+  },
+  "archetypeId": "street-racer-3d",
+  "productionStage": "vertical-slice"
+}

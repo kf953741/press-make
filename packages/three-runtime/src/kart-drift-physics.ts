@@ -465,6 +465,17 @@ export class KartDriftController {
     };
   }
 
+  /** Canonical player snapshot metrics. Pass the race clock in seconds (not engine uptime). */
+  getRaceMetrics(raceTime: number, rank?: number, finished?: boolean) {
+    const { speedKmh, lapProgress, lap, checkpointIndex, checkpointCount, wallImpactCount, trackS } = this.state;
+    return {
+      raceTime, speedKmh, wallImpactCount, checkpointIndex, checkpointCount,
+      ...(this.track.closed ? { lapProgress, lap } : { progressMeters: trackS }),
+      ...(rank !== undefined ? { rank } : {}),
+      ...(finished !== undefined ? { raceFinished: finished } : {}),
+    };
+  }
+
   private normalizeTrackS(rawS: number): number {
     const len = this.track.totalLength;
     if (!Number.isFinite(rawS)) return 0;
@@ -1000,13 +1011,8 @@ export class KartDriftController {
         s.vx = road.tangentX * nextAlong - road.rightX * sign * bounceIn;
         s.vz = road.tangentZ * nextAlong - road.rightZ * sign * bounceIn;
 
-        // Gentle heading deflection only if nose points actively into the barrier
-        const noseIntoWall = (fwdX * road.rightX + fwdZ * road.rightZ) * sign;
-        if (noseIntoWall > 0.02) {
-          const wallDiff = angleDiff(road.heading, s.heading);
-          s.heading = wrapAngle(s.heading + wallDiff * clamp(impactRatio * 0.34, 0.04, 0.32));
-        }
-
+        // Resolve contact in velocity space, leaving the nose under the driver's control.
+        // Repeatedly pointing the nose down the road here turned the wall into auto-steer.
         const heavyImpact = vOut >= 9.0 || (impactRatio >= 0.55 && speedBefore >= 12.0);
         if (heavyImpact && s.driftPhase === "drifting") {
           s.driftPhase = "grip";

@@ -1560,7 +1560,7 @@ export class StudioHost {
       return { targetRevNum: null, artifact: this.prebuiltSampleArtifact, isPrebuiltSample: true };
     }
     // Instant M1 zero-wait first-run draft preview: compile current workspace once into an
-    // isolated staging dir (~300ms) so the creator plays immediately while v1 bootstraps.
+    // isolated staging dir so the creator can play without running verification.
     if (!ctx.draftPreview) {
       const draftOutDir = path.join(
         ctx.store.stagingDir,

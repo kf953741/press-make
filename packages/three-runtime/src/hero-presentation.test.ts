@@ -675,3 +675,24 @@ describe("Hero presentation, drift camera framing, and signature VFX", () => {
     runScenario("unbound-neon");
   });
 });
+
+
+it("preserves separate artist-authored paint colors for rigged fleet material kits", () => {
+  const scene = new THREE.Scene();
+  const materialOf = (paint: string) => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.5, 2.6),
+      new THREE.MeshStandardMaterial({ color: paint, roughness: 0.26 }));
+    mesh.name = "painted_chassis";
+    mesh.material.name = "body_paint";
+    const model = new THREE.Group();
+    model.add(mesh);
+    const racer = createHeroPresentation(scene, { model, assetKind: "vehicle", look: "stylized-cel",
+      preserveAuthoredMaterials: true, vehicleLights: false, outline: false, contactShadow: false });
+    const rgb = mesh.material.color.getHexString();
+    const roughness = mesh.material.roughness;
+    racer.dispose();
+    return { rgb, roughness };
+  };
+  expect(materialOf("#ff6b32")).toEqual({ rgb: "ff6b32", roughness: 0.26 });
+  expect(materialOf("#1bb9a3")).toEqual({ rgb: "1bb9a3", roughness: 0.26 });
+});

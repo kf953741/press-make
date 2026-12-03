@@ -146,6 +146,10 @@ export function createExportPopover(context: ExportPopoverContext) {
     const isGodot = projectState.snapshot?.project.engineId === "godot-4";
 
     dom.exportTargetLabel.textContent = target ? `导出目标：${target.label}` : "当前无法导出";
+    const snap = projectState.snapshot;
+    dom.btnExportVerifyTemplate.hidden = !target || canExportBuilt || !snap ||
+      snap.project.skeletonId === "blank" || snap.project.engineId === "godot-4" || snap.busyByOtherProcess ||
+      snap.pointers.previewRev !== null;
     dom.btnExportItchZip.disabled = !canExportBuilt;
     dom.btnExportSingleHtml.disabled = !canExportBuilt || isGodot;
     dom.exportSingleHtmlSub.textContent = isGodot
@@ -898,6 +902,12 @@ export function createExportPopover(context: ExportPopoverContext) {
       renderExportPopover();
       el<HTMLDetailsElement>("export-advanced-details").open = false;
       dom.exportPopover.classList.toggle("open");
+    });
+    dom.btnExportVerifyTemplate.addEventListener("click", () => {
+      const snap = projectState.snapshot;
+      if (!snap || dom.btnExportVerifyTemplate.hidden) return;
+      dom.exportPopover.classList.remove("open");
+      void context.projects.runBackgroundV1Bootstrap(snap);
     });
     dom.btnExportItchZip.addEventListener("click", () => {
       dom.exportPopover.classList.remove("open");

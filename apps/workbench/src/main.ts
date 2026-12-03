@@ -242,7 +242,9 @@ function startWorkbench(): void {
     const hasProject = Boolean(snap);
     const canCommit = Boolean(
       snap &&
-        snap.pointers.previewRev !== null &&
+        (snap.pointers.previewRev !== null || (snap.project.skeletonId !== "blank" && currentPreview)) &&
+        !snap.busyByOtherProcess &&
+        !projectState.projectSwitching &&
         !isAnyWriteRunning() &&
         !inAb &&
         !syncPending &&

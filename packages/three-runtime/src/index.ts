@@ -361,3 +361,5 @@ export {
   type MirrorWaterSurfaceHandle,
   type MirrorWaterSurfaceOptions,
 } from "./mirror-water.js";
+
+export { inspectKartFleetPair, loadKartFleetRacer, type KartFleetRacerOptions } from "./kart-fleet-art.js";

@@ -26,6 +26,7 @@ import {
   IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
   IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
+  inPageBootReady,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
   classifyRenderMode,
@@ -658,7 +659,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError) {
-        await waitForBootReady(ctrlHandle, params.profile.bootTimeoutMs, params.signal);
+        await waitForBootReady(ctrlHandle, params.profile.bootTimeoutMs, params.profile.requiresPressMakeHook, params.signal);
         await sleep(180, params.signal);
         tracePt(params.startMs, ctrlTag, `boot ready (paintSeq=${ctrlHandle.getPaintSeq()})`);
       }
@@ -892,7 +893,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           inputHandle.resetPaintCache();
           tracePt(params.startMs, inputTag, "load game url");
           await navigateWithTimeout(inputHandle, url, params.profile.bootTimeoutMs, params.signal);
-          await waitForBootReady(inputHandle, params.profile.bootTimeoutMs, params.signal);
+          await waitForBootReady(inputHandle, params.profile.bootTimeoutMs, params.profile.requiresPressMakeHook, params.signal);
           await sleep(160, params.signal);
           await evalVoid(inputHandle, inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)), params.signal);
 
@@ -1346,7 +1347,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             });
             try {
               await navigateWithTimeout(handle, url, timeout, retrySignal);
-              await waitForBootReady(handle, timeout, retrySignal);
+              await waitForBootReady(handle, timeout, params.profile.requiresPressMakeHook, retrySignal);
               await evalVoid(handle, inPageInstallRecorder(gameplayMode), retrySignal);
               await triggerRealStart(handle, vp, [], retrySignal);
               await sleep(80, retrySignal);
@@ -1515,6 +1516,7 @@ async function evalVoid(
 async function waitForBootReady(
   handle: ElectronPlaytestPageHandle,
   timeoutMs: number,
+  requireHook: boolean,
   signal?: AbortSignal,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -1523,7 +1525,7 @@ async function waitForBootReady(
     const remaining = Math.max(250, Math.min(3_000, deadline - Date.now()));
     const ready = await evalJson<boolean>(
       handle,
-      `(async () => { const h = window.__PRESSMAKE__; return h?.isReady ? !!(await h.isReady()) : !!(h || document.querySelector("canvas")); })()`,
+      inPageBootReady(requireHook),
       signal,
       remaining,
     ).catch((err) => {

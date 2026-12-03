@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { STUDIO_ENGINE_CATALOG } from "@pressmake/protocol";
 import type {
   AiSettings,
   FailedCandidateBaseline,
@@ -54,7 +55,8 @@ type Activity =
   | { kind: "turn"; request: TurnRequest }
   | { kind: "export"; format: ExportFormat; revision: number; ctaUrl?: string }
   | { kind: "draft"; expectedBaseRevision: number; expectedBaseCasVersion: number }
-  | { kind: "stop-draft" };
+  | { kind: "stop-draft" }
+  | { kind: "bootstrap" };
 
 const gameHtml = /* html */ `<!doctype html>
   <html lang="en">
@@ -265,6 +267,7 @@ async function installFixtureHost(page: Page, activity: Activity[], waitForBoots
           "02-mobile-before-input", "03-mobile-action"].map(name => ({ name: name + ".png", dataUrl: fixture.png })),
       }),
       ensureV1Bootstrapped: async () => {
+        await record({ kind: "bootstrap" });
         await (window as unknown as { waitForFixtureBootstrap(): Promise<void> }).waitForFixtureBootstrap();
         return commit("Template ready");
       },
@@ -422,26 +425,33 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(quickBounds!.y + quickBounds!.height).toBeLessThanOrEqual(
       Math.min(620, welcomeBounds!.y + welcomeBounds!.height),
     );
-    const gallery = welcome.getByRole("button", { name: "浏览全部 13 套可玩模板" });
-    expect(await gallery.isVisible()).toBe(true);
+    const templateCount = (id?: string) => STUDIO_ENGINE_CATALOG
+      .filter(engine => !id || engine.engineId === id).reduce((n, engine) => n + engine.templates.length, 0);
+    const gallery = welcome.getByRole("button", { name: `浏览全部 ${templateCount()} 套可玩模板` });
+    await gallery.waitFor();
     await gallery.click();
     const templates = page.locator("#new-proj-template-grid .template-card");
-    await expect.poll(() => templates.count()).toBe(13);
-    await page.getByRole("button", { name: "Godot 4 (3)", exact: true }).click();
-    await expect.poll(() => templates.count()).toBe(3);
+    await expect.poll(() => templates.count()).toBe(templateCount());
+    await page.getByRole("button", { name: `Godot 4 (${templateCount("godot-4")})`, exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(templateCount("godot-4"));
     await templates.filter({ hasText: "符文密室 3D" }).waitFor();
     await templates.filter({ hasText: "霓虹夜行 3D" }).waitFor();
-    await page.getByRole("button", { name: "Three.js 3D (5)", exact: true }).click();
-    await expect.poll(() => templates.count()).toBe(5);
-    await page.getByRole("button", { name: "Phaser 2D (5)", exact: true }).click();
-    await expect.poll(() => templates.count()).toBe(5);
+    await page.getByRole("button", { name: `Three.js 3D (${templateCount("three-3d")})`, exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(templateCount("three-3d"));
+    await page.getByRole("button", { name: `Phaser 2D (${templateCount("phaser-2d")})`, exact: true }).click();
+    await expect.poll(() => templates.count()).toBe(templateCount("phaser-2d"));
     await templates.filter({ hasText: "疗愈庭院" }).waitFor();
     await templates.filter({ hasText: "阳光海湾 · Sunlit Cove" }).click();
     await page.locator("#btn-confirm-new-proj").click();
     const stage = page.frameLocator("#stage-frame");
     const revisionLabel = page.locator("#verBtnLabel");
     const turnRate = page.locator('#quick-sliders input[data-quick-key="turnRate"]');
+    await expect.poll(() => stage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Draft");
+    expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(0);
+    await page.locator("#btn-export-zip").click();
+    await page.locator("#btn-export-verify-template").click();
     await expect.poll(() => stage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
+    expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(1);
     await expect.poll(() => turnRate.isEnabled()).toBe(true);
     expect(activity.find((call) => call.kind === "create")).toMatchObject({
       request: { name: "Sunlit Cove", engineId: "phaser-2d", skeletonId: "sunlit-cove", autoBootstrapV1: false },
@@ -705,7 +715,20 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     await composer.fill("");
     resolve();
     if (mode === "template") {
-      await expect.poll(() => activity.some(call => call.kind === "preview" && call.revision === 1)).toBe(true);
+      const stage = page.frameLocator("#stage-frame");
+      await expect.poll(() => stage.locator("#game-revision").textContent()).toBe("Draft");
+      await stage.getByRole("button", { name: "Play", exact: true }).press("Enter");
+      await stage.getByRole("button", { name: "Move", exact: true }).press("Enter");
+      await expect.poll(() => stage.locator("#game-run").textContent()).toBe("playing / moves: 1");
+      expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(0);
+      const slider = page.locator('#quick-sliders input[data-quick-key="turnRate"]');
+      const value = await dragSlider(page, slider, 0.8);
+      await page.getByRole("button", { name: "保存为 v1", exact: true }).click();
+      await expect.poll(() => stage.locator("#game-revision").textContent()).toBe("Revision 1");
+      expect(activity.find(call => call.kind === "tune")).toMatchObject({
+        expectedRevision: 0, expectedCasVersion: 0, tuningPatch: { turnRate: value },
+      });
+      expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(0);
     }
     expect(await composer.inputValue()).toBe("");
   } finally {

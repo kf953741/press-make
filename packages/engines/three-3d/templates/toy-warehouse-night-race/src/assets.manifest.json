@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "driver-ace",
+      "kind": "model3d",
+      "label": "王牌车手",
+      "adoptedHash": "4be137c4f3c7dd449579487c34dbd88ee715385f8dc4ff7d3519f87dbee61e3c",
+      "adoptedPath": "assets/art-kit/models/kart-fleet/driver_ace.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Blender"
+      }
+    },
+    {
+      "slotId": "driver-nova",
+      "kind": "model3d",
+      "label": "新星车手",
+      "adoptedHash": "ff3e79d54561ef71afa7521edae811b30b6c25f4accaadeeb9bce5fd761cdf7a",
+      "adoptedPath": "assets/art-kit/models/kart-fleet/driver_nova.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Blender"
+      }
+    },
+    {
+      "slotId": "kart-dart",
+      "kind": "model3d",
+      "label": "飞镖卡丁车",
+      "adoptedHash": "37c176c0fa6656f679ed40dbe2583f865ff75b926fe7fbb4690e9b88d6dfa7f3",
+      "adoptedPath": "assets/art-kit/models/kart-fleet/kart_dart.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Blender"
+      }
+    },
+    {
+      "slotId": "kart-manta",
+      "kind": "model3d",
+      "label": "蝠鲼卡丁车",
+      "adoptedHash": "5377a53a46396ec5cff462e848c75a5c30fab793f421bd103d848a90d0634aef",
+      "adoptedPath": "assets/art-kit/models/kart-fleet/kart_manta.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Blender"
+      }
+    }
+  ]
+}

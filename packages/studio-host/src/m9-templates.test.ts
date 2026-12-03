@@ -209,6 +209,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "reedlight-post",
       "alpine-drift",
       "sand-kite-rescue",
+      "toy-warehouse-night-race",
       "lantern-hopper",
       "puzzle-room-3d",
       "forward-plus-3d",
@@ -247,7 +248,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     const threeCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "three-3d");
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
     expect(phaserCatalog?.templates.length).toBe(5);
-    expect(threeCatalog?.templates.length).toBe(5);
+    expect(threeCatalog?.templates.length).toBe(6);
     expect(godotCatalog?.templates.map(template => template.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);
@@ -270,6 +271,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         { skeletonId: "reedlight-post", expectedEngine: "three-3d", expectedSceneId: "main" },
         { skeletonId: "alpine-drift", expectedEngine: "three-3d", expectedSceneId: "alpine-ridge" },
         { skeletonId: "sand-kite-rescue", expectedEngine: "three-3d", expectedSceneId: "dune-basin" },
+        { skeletonId: "toy-warehouse-night-race", expectedEngine: "three-3d", expectedSceneId: "main" },
       ])("scaffolds, validates, builds, playtests and exports $skeletonId", async (target) => {
       const playtest = new PlaywrightPlaytestRunner();
         const root = await makeTempDir(`pm-m9-${target.skeletonId}-`);

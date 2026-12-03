@@ -278,28 +278,52 @@ export async function recoverGenericControlCoverage(
   const maxTick = 120;
   const targetTick = Math.min(maxTick, delivery.tick + 24, active.points.at(-1)?.tick ?? -1);
   if (targetTick < delivery.tick) return result;
-  const retry = await collect(targetTick);
-  if (!retry?.start || retry.control.violations.length > 0) return result;
-
-  // Compare controls on every overlap, and require an overlap before input. This prevents
-  // selecting a different idle trajectory just because it makes the active run look responsive.
-  const original = new Map([[controlStart.tick, controlStart]]);
-  for (const point of control.points) original.set(point.tick, point.snapshot);
-  let confirmsEarlyBaseline = false;
-  for (const sample of [retry.start, ...retry.control.points.map(point => point.snapshot)]) {
-    const first = original.get(sample.tick);
-    if (!first) continue;
-    if (!sameInteractiveBaseline(first, sample)) {
-      return { ok: false, reason: "Independent idle replays disagreed at the same simulation tick" };
+  // Frame sampling can skip the same tick in one idle run. Merge only observed points from
+  // independent runs with a shared verified pre-input baseline, never neighboring guesses.
+  const controlsByTick = new Map(control.points.map(point => [point.tick, point]));
+  const observed = new Map([[controlStart.tick, controlStart]]);
+  for (const point of control.points) observed.set(point.tick, point.snapshot);
+  let latest = result;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const retry = await collect(targetTick);
+    if (!retry?.start || retry.control.violations.length > 0 || retry.start.phase !== "playing") continue;
+    const startPoint = parseDrainedTrajectory([retry.start], [], mode).points[0];
+    if (!startPoint) continue;
+    let confirmsEarlyBaseline = false;
+    for (const sample of [retry.start, ...retry.control.points.map(point => point.snapshot)]) {
+      const first = observed.get(sample.tick);
+      if (!first) continue;
+      if (!sameInteractiveBaseline(first, sample)) {
+        return { ok: false, reason: "Independent idle replays disagreed at the same simulation tick" };
+      }
+      if (sample.tick <= delivery.tick && sample.phase === "playing") confirmsEarlyBaseline = true;
     }
-    if (sample.tick <= delivery.tick && sample.phase === "playing") confirmsEarlyBaseline = true;
+    if (!confirmsEarlyBaseline) continue;
+    for (const point of retry.control.points) {
+      if (!observed.has(point.tick)) observed.set(point.tick, point.snapshot);
+      if (!controlsByTick.has(point.tick)) controlsByTick.set(point.tick, point);
+    }
+    // Start snapshots are themselves exact observations; a replay may capture the boundary
+    // as its first readable snapshot even if the RAF recorder skipped it.
+    if (!observed.has(retry.start.tick)) observed.set(retry.start.tick, retry.start);
+    if (!controlsByTick.has(retry.start.tick)) {
+      controlsByTick.set(retry.start.tick, startPoint);
+    }
+    const combined: DrainedTrajectory = {
+      points: [...controlsByTick.values()].sort((a, b) => a.tick - b.tick),
+      violations: [],
+    };
+    const recovered = evaluateSameTickDifferential(combined, active, controlStart, activeStart, delivery, mode);
+    if (recovered.ok) {
+      return { ok: true, reason: "Exact same-tick input evidence confirmed by independent idle replay", recoveredControl: combined };
+    }
+    // A demonstrated mismatch or zero movement is not a sampling gap; never retry it into a pass.
+    if (recovered.reason !== MISSING_BOUNDARY_CONTROL && recovered.reason !== MISSING_POST_INPUT_CONTROL) {
+      return { ...recovered, recoveredControl: combined };
+    }
+    latest = recovered;
   }
-  if (!confirmsEarlyBaseline) return result;
-
-  const recovered = evaluateSameTickDifferential(retry.control, active, retry.start, activeStart, delivery, mode);
-  return recovered.ok
-    ? { ok: true, reason: "Exact same-tick input evidence confirmed by an independent idle replay", recoveredControl: retry.control }
-    : { ...recovered, recoveredControl: retry.control };
+  return latest;
 }
 
 function evaluateInteractiveDifferential(
@@ -1352,6 +1376,16 @@ export async function withQualityGameplayInput(
   } finally {
     for (const key of keys) await send("Input.dispatchKeyEvent", { type: "keyUp", ...key }).catch(() => {});
   }
+}
+
+/** Construct a page expression: a HUD canvas is not a ready game when the profile requires a hook. */
+export function inPageBootReady(requireHook: boolean): string {
+  return `(async () => {
+    const h = window.__PRESSMAKE__;
+    if (typeof h?.isReady === "function" && !(await h.isReady())) return false;
+    if (typeof h?.getSnapshot === "function") return true;
+    return ${!requireHook} && !!document.querySelector("canvas");
+  })()`;
 }
 
 export const IN_PAGE_PROBE_RUNTIME_FN = `(() => {

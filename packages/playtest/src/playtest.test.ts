@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -12,7 +13,7 @@ import {
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { assessExperienceResult, replayExperience } from "./experience-replay.js";
 import { resolveChromiumBinary } from "./browser.js";
-import { IN_PAGE_DRAIN_RECORDER_FN } from "./core-assertions.js";
+import { IN_PAGE_DRAIN_RECORDER_FN, inPageInstallRecorder } from "./core-assertions.js";
 import {
   PlaywrightPlaytestRunner,
   evaluateRestartCleanliness,
@@ -1729,6 +1730,27 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(dirtyCheck.ok).toBe(false);
   });
 
+  it("records multiple simulation steps inside one rendered frame without guessing their ticks", () => {
+    let tick = 0;
+    const hooks = {
+      __PRESSMAKE__: { getSnapshot: () => ({
+        schemaVersion: 1, phase: "playing", sceneId: "test", seed: 7, tick,
+        metrics: { playerX: tick }, recentEvents: [], objects: [],
+      }) },
+      requestAnimationFrame: vi.fn(),
+      __pmSampleNow: undefined as (() => void) | undefined,
+    };
+    const vm = { window: hooks, structuredClone };
+    runInNewContext(inPageInstallRecorder("generic-interactive"), vm);
+    expect(hooks.requestAnimationFrame).toHaveBeenCalledTimes(1);
+    // The OS renderer never calls the queued RAF in this fixture.
+    for (tick = 1; tick <= 4; tick++) hooks.__pmSampleNow?.();
+    tick = 4;
+    const capture = runInNewContext(IN_PAGE_DRAIN_RECORDER_FN, vm);
+    expect(capture.samples.map((sample: { tick: number }) => sample.tick)).toEqual([1, 2, 3, 4]);
+    expect(capture.errors).toEqual([]);
+  });
+
   it("recovers a generic-interactive sampling gap only with an agreeing independent exact-tick control", async () => {
     const mode = "generic-interactive";
     const snap = (tick: number, moves = 0, phase: "playing" | "cleared" = "playing") => ({
@@ -1751,6 +1773,21 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     const stillSparse = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
       async () => ({ start, control: trajectory(start, snap(10), snap(12), snap(14), snap(17)) }));
     expect(stillSparse.ok).toBe(false);
+    let retryCount = 0;
+    const splitCoverage = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
+      async () => {
+        retryCount++;
+        if (retryCount === 1) return { start, control: trajectory(start, snap(10), snap(14)) };
+        // Boundary exists only in replay 2; original retains matching post-input tick.
+        return { start, control: trajectory(start, snap(10), snap(13)) };
+      });
+    expect(retryCount).toBe(2);
+    expect(splitCoverage).toMatchObject({ ok: true });
+    expect(splitCoverage.recoveredControl?.points.map(point => point.tick)).toContain(17);
+    const lateWithoutOverlap = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
+      async () => ({ start: snap(12), control: trajectory(snap(12), snap(13), snap(18)) }));
+    expect(lateWithoutOverlap.ok).toBe(false);
+
     const mismatched = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
       async () => ({ start, control: trajectory(start, snap(10, 9), snap(13), snap(17)) }));
     expect(mismatched.reason).toContain("Independent idle replays disagreed");

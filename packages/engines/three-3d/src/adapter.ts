@@ -49,6 +49,7 @@ const ALLOWED_SKELETONS = new Set([
   "reedlight-post",
   "alpine-drift",
   "sand-kite-rescue",
+  "toy-warehouse-night-race",
 ]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
@@ -57,6 +58,7 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "reedlight-post": "main",
   "alpine-drift": "alpine-ridge",
   "sand-kite-rescue": "dune-basin",
+  "toy-warehouse-night-race": "main",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
 const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);
@@ -87,6 +89,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/path-surface`,
   `${THREE_RUNTIME_PACKAGE}/facade-material`,
   `${THREE_RUNTIME_PACKAGE}/hero-presentation`,
+  `${THREE_RUNTIME_PACKAGE}/kart-fleet-art`,
   `${THREE_RUNTIME_PACKAGE}/kart-drift-physics`,
   `${THREE_RUNTIME_PACKAGE}/pixel-diorama`,
   `${THREE_RUNTIME_PACKAGE}/mirror-water`,
@@ -575,7 +578,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
       ],
       bootTimeoutMs: 14_000,
-      requiresWebGL: false,
+      requiresWebGL: project.skeletonId === "toy-warehouse-night-race",
       requiresPressMakeHook: true,
       allowSmokePromotion: false,
       mandatoryAssertions: [
@@ -586,7 +589,15 @@ export class Three3DEngineAdapter implements EngineAdapter {
         "restart_resets_state_cleanly",
         "no_horizontal_overflow",
       ],
-      ...(project.skeletonId === "blank" && project.archetypeId ? { gameplayMode: "generic-interactive" as const } : {}),
+      ...((project.skeletonId === "blank" && project.archetypeId) || project.skeletonId === "toy-warehouse-night-race" ? { gameplayMode: "generic-interactive" as const } : {}),
+      ...(project.skeletonId === "toy-warehouse-night-race" ? { experienceProbe: {
+        action: "踩油门从发车格出发",
+        expected: "玩家的卡丁车离开发车格，比赛开始计时",
+        desktop: [{ type: "key" as const, code: "ArrowUp", holdMs: 850 }],
+        mobile: [{ type: "multiTap" as const, points: [{ target: "move-forward" }], holdMs: 850 }],
+        metric: { name: "raceStarted", equals: true },
+        settleMs: 100,
+      } } : {}),
       defaultSeed: 42,
       defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "sky-archipelago",
     };

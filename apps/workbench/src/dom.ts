@@ -19,6 +19,7 @@ export function bindWorkbenchDom() {
     btnExportZip: el<HTMLButtonElement>("btn-export-zip"),
     exportPopover: el<HTMLDivElement>("exportPopover"),
     exportTargetLabel: el<HTMLDivElement>("export-target-label"),
+    btnExportVerifyTemplate: el<HTMLButtonElement>("btn-export-verify-template"),
     btnExportItchZip: el<HTMLButtonElement>("btn-export-itch-zip"),
     btnExportSingleHtml: el<HTMLButtonElement>("btn-export-single-html"),
     exportSingleHtmlSub: el<HTMLSpanElement>("export-single-html-sub"),

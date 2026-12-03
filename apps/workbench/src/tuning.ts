@@ -318,7 +318,8 @@ export function createTuningPanel(context: TuningPanelContext) {
     const snap = projectState.snapshot;
     if (
       !snap ||
-      snap.pointers.previewRev === null ||
+      (snap.pointers.previewRev === null && (snap.project.skeletonId === "blank" || !stage.getCurrentPreview())) ||
+      snap.needsRepair || snap.busyByOtherProcess || projectState.projectSwitching ||
       shell.isAnyWriteRunning() ||
       stageState.aiPreviewPending ||
       stage.getAbState()?.active ||
@@ -339,7 +340,7 @@ export function createTuningPanel(context: TuningPanelContext) {
       const res: TurnExecutionResult = await desktop.submitTuningSave({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
-        expectedRevision: snap.pointers.previewRev,
+        expectedRevision: snap.pointers.previewRev ?? 0,
         expectedCasVersion: snap.pointers.casVersion,
         tuningPatch: patch,
         turnToken: token,

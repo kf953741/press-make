@@ -1,0 +1,86 @@
+:root{color-scheme:dark;font-family:Inter,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:#fff3db;background:#111824;--gold:#ffcc58;--ink:#141c29;--edge:#ffefce33}
+*{box-sizing:border-box}
+body{margin:0;overflow:hidden}
+button{font:inherit;color:inherit;cursor:pointer;touch-action:none;-webkit-tap-highlight-color:transparent}
+button:focus-visible{outline:2px solid #9df7df;outline-offset:3px}
+[hidden]{display:none!important}
+.game-shell,.three-root{position:fixed;inset:0;overflow:hidden}
+.three-root canvas{display:block;width:100%;height:100%}
+.top{position:absolute;inset:max(15px,env(safe-area-inset-top)) max(17px,env(safe-area-inset-right)) auto max(17px,env(safe-area-inset-left));display:flex;align-items:flex-start;justify-content:space-between;gap:8px;pointer-events:none}
+.identity,.race-readout,.utility button,.map-frame,.speed{background:#131c2aeb;border:1px solid var(--edge);box-shadow:0 4px 18px #07101b35}
+.identity{height:46px;display:flex;align-items:center;gap:8px;padding:0 11px;font-weight:900;font-size:14px;letter-spacing:.05em;white-space:nowrap}
+.check-mark{font-size:24px;color:var(--gold)}
+.edition{color:var(--gold);padding-left:6px}
+.utility{display:flex;gap:5px;pointer-events:auto}
+.utility button{width:44px;height:44px;font-size:22px}
+.race-readout{display:flex;white-space:nowrap;align-items:center;padding:7px 5px}
+.race-readout>div{padding:0 15px;border-right:1px solid var(--edge);font-size:12px;color:#e7dcc3}
+.race-readout>div:last-child{border:0}
+.race-readout small{font-weight:700;margin-right:7px;color:#dfdbd0}
+.race-readout strong{font-size:22px;color:var(--gold);font-variant-numeric:tabular-nums}
+.progress{background:#152333d9;position:absolute;left:50%;top:max(65px,calc(env(safe-area-inset-top) + 51px));transform:translateX(-50%);height:3px;width:min(226px,42vw)}
+.progress i,.energy i{display:block;height:100%;width:0;background:var(--gold)}
+.panel{position:absolute;top:50%;left:clamp(24px,6vw,108px);transform:translateY(-50%);width:min(340px,calc(100% - 40px));padding:25px 24px;background:linear-gradient(130deg,#172333fa,#1a2437eb);border:1px solid #efce8c4f;border-top:3px solid var(--gold);box-shadow:0 20px 50px #080d1790}
+.eyebrow{color:var(--gold);font-weight:800;font-size:11px;letter-spacing:.17em;margin:0 0 15px}
+h1,h2{margin:0;font-size:clamp(44px,5vw,73px);font-weight:950;line-height:1.02;letter-spacing:-.055em}
+h1 em{font-style:normal;color:var(--gold)}
+.race-format{font-size:14px;color:#e9dcc3;margin:19px 0 22px;letter-spacing:.08em}
+.primary{width:100%;border:0;background:var(--gold);color:#211d19;display:flex;justify-content:space-between;align-items:center;padding:13px 15px;font-weight:900;font-size:16px;min-height:49px;box-shadow:inset 0 -3px #b16931}
+.primary:hover{background:#ffda81}
+.result h2{font-size:45px}
+.result ol{list-style:none;padding:0;margin:15px 0 21px}
+.result li{display:flex;gap:12px;padding:7px 6px;border-bottom:1px solid var(--edge);font-size:14px}
+.result li b{color:var(--gold)}
+.result li span:last-child{margin-left:auto;font-variant-numeric:tabular-nums}
+.race-bottom{position:absolute;inset:auto 20px max(19px,env(safe-area-inset-bottom));display:flex;justify-content:space-between;align-items:flex-end;pointer-events:none}
+.map-frame{padding:7px;line-height:0}
+.map-frame canvas{width:106px;height:80px}
+.speed{padding:7px 13px 10px;text-align:right;min-width:112px}
+.speed strong{font:italic 850 34px/1 system-ui;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
+.speed span{display:block;font-size:9px;font-weight:800;color:#eadbb7;letter-spacing:.16em;margin-top:4px}
+.energy{height:3px;background:#ffefd632;margin-top:5px}
+.race-message{position:absolute;pointer-events:none;left:50%;transform:translateX(-50%);bottom:max(24px,env(safe-area-inset-bottom));max-width:calc(100% - 30px);padding:7px 12px 8px;text-align:center;background:#152131ed;box-shadow:0 6px 20px #0b13296b;border-bottom:2px solid var(--gold);white-space:nowrap}
+#status{font-size:16px;color:var(--gold);font-weight:900}
+#status:empty{display:none}
+#hint{font-size:12px;color:#f4edda}
+#status:not(:empty)+#hint{margin-top:3px}
+.touch-controls{position:absolute;inset:auto max(12px,env(safe-area-inset-right)) max(14px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));display:flex;justify-content:space-between;pointer-events:none;user-select:none}
+.steering,.pedals{display:flex;position:relative;align-items:end;gap:6px}
+.touch-controls button{pointer-events:auto;height:55px;min-width:48px;padding:0 8px;background:#192538ec;border:1px solid #f6db976d;border-bottom:3px solid #655439;font-weight:850;font-size:13px}
+.steering button:not(.brake){font-size:34px;line-height:.8}
+.touch-controls .brake,.touch-controls #nitro{position:absolute;bottom:61px;height:42px}
+.touch-controls #nitro{right:0}
+.touch-controls .gas{background:var(--gold);color:#241f19;border-bottom-color:#bd7e39;height:67px;min-width:54px}
+.touch-controls .drift{border-color:#75c7bc;color:#b7ffed}
+.touch-controls button.held{background:#fff3d9;color:#131c2a}
+.game-shell[data-input=touch] .race-message{bottom:calc(max(14px,env(safe-area-inset-bottom)) + 111px)}
+.game-shell[data-input=touch] .race-bottom{bottom:calc(max(14px,env(safe-area-inset-bottom)) + 158px)}
+@media (max-width:620px){
+  .top{left:10px;right:10px}
+  .identity{height:39px;padding:0 7px;font-size:12px}
+  .utility button{width:41px;height:41px}
+  .race-readout{padding:5px 2px}
+  .race-readout>div{padding:0 6px}
+  .race-readout strong{font-size:17px}
+  .race-readout small{font-size:10px;margin-right:4px}
+  .game-shell[data-phase=playing] .identity{display:none}
+  .progress{left:10px;transform:none;top:max(59px,calc(env(safe-area-inset-top) + 45px))}
+  .panel{top:auto;bottom:max(26px,calc(env(safe-area-inset-bottom) + 16px));left:14px;transform:none;width:min(320px,calc(100% - 28px));padding:16px}
+  h1{font-size:44px} h1 br{display:none} h1 em{margin-left:.12em}
+  .race-format{margin:10px 0 14px}
+  .eyebrow{margin-bottom:8px}
+  .race-bottom{inset-inline:10px}
+  .map-frame{padding:4px}
+  .map-frame canvas{width:64px;height:48px}
+  .speed{min-width:70px;padding:5px 7px}
+  .speed strong{font-size:23px}
+  #hint{font-size:11px}
+}
+@media(max-height:450px) and (orientation:landscape){
+  .game-shell[data-input=touch] .race-bottom{bottom:88px}
+  .game-shell[data-input=touch] .race-message{bottom:12px}
+  .map-frame{display:none}
+  .panel{padding:12px 16px}
+  .panel h1,.result h2{font-size:32px}
+  .result ol{margin:6px 0}
+}

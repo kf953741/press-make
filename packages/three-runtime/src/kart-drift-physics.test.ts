@@ -71,6 +71,26 @@ function makeCurvedOpenTrack(roadHalfWidth = 12): SplineRoadTrack {
   });
 }
 
+it("publishes honest race metrics for both circuit and point-to-point snapshots", () => {
+  const circuit = new KartDriftController({ track: makeOvalCircuit(), bus: new ContactBus() });
+  const sprint = new KartDriftController({ track: makeStraightOpenTrack(), bus: new ContactBus() });
+  const throttle = { ...IDLE_INPUT, throttle: 1 };
+  for (let i = 0; i < 60; i++) {
+    circuit.step(throttle, 1 / 60);
+    sprint.step(throttle, 1 / 60);
+  }
+  const closed = circuit.getRaceMetrics(1, 3, false);
+  const point = sprint.getRaceMetrics(1);
+  expect(closed).toMatchObject({ raceTime: 1, rank: 3, raceFinished: false, speedKmh: circuit.state.speedKmh,
+    lap: circuit.state.lap, lapProgress: circuit.state.lapProgress, checkpointIndex: circuit.state.checkpointIndex,
+    wallImpactCount: circuit.state.wallImpactCount });
+  expect(closed).not.toHaveProperty("progressMeters");
+  expect(point).toMatchObject({ raceTime: 1, progressMeters: sprint.state.trackS });
+  expect(sprint.state.trackS).toBeGreaterThan(0);
+  expect(point).not.toHaveProperty("lap");
+  expect(point).not.toHaveProperty("rank");
+});
+
 function buildTexturedKartFixture(withSkinned = false) {
   const root = new THREE.Group();
   root.name = "KartAssetRoot";
@@ -454,6 +474,49 @@ describe("@pressmake/three-runtime — KartRider Drift Physics, Chibi Driver & C
     expect(wallEvents[0]!.objectId).toBe("player-kart");
   });
 
+  it("does not auto-steer around a wall under throttle alone and still lets the driver recover", () => {
+    // Tight curved circuit reproduced from a 3D game's throttle-only wall riding, reduced to
+    // the track and player. No opponents, renderer, gameplay logic, or boost pads required.
+    const track = new SplineRoadTrack({
+      closed: true,
+      roadHalfWidth: 7.9,
+      samplesPerSegment: 36,
+      points: [
+        [0, 42], [0, 24], [1, 1], [13, -21], [39, -33], [65, -27],
+        [84, -8], [87, 16], [71, 35], [64, 56], [44, 73], [17, 73], [-5, 62],
+      ].map(([x, z]) => ({ x: x!, y: 0.12, z: z! })),
+    });
+    const kart = new KartDriftController({
+      track, bus: new ContactBus(), finishLineS: 22, spawnS: 9, vehicleHalfWidth: 1.03,
+      tuning: { topSpeed: 0.83, accelRate: 1.17 },
+    });
+    const initialHeading = kart.state.heading;
+    const neutralThrottle = { ...IDLE_INPUT, throttle: 1 };
+    for (let i = 0; i < 480; i++) {
+      kart.step(neutralThrottle);
+      expect(Math.abs(kart.state.lateralOffset)).toBeLessThanOrEqual(6.87 + 1e-4);
+    }
+    // A throttle-only kart meets the outer wall at the first bend and may scrape,
+    // but cannot use contact to steer through checkpoints at race pace.
+    expect(kart.state.wallImpactCount).toBeGreaterThan(3);
+    expect(kart.state.speed).toBeLessThan(8);
+    expect(kart.state.lapProgress).toBeLessThan(0.2);
+    expect(kart.state.checkpointIndex).toBe(0);
+    expect(kart.state.heading).toBe(initialHeading);
+
+    // A player who steers back to the course is not pinned or permanently penalized.
+    for (let i = 0; i < 240; i++) {
+      const { x, z, trackS, speed, heading } = kart.state;
+      const ahead = track.sampleAtS(trackS + 9 + speed * 0.3, 0);
+      const target = Math.atan2(-(ahead.centerX - x), -(ahead.centerZ - z));
+      const error = Math.atan2(Math.sin(heading - target), Math.cos(heading - target));
+      kart.step({ ...neutralThrottle, steer: Math.max(-1, Math.min(1, 2.35 * error)) });
+    }
+    expect(kart.state.speed).toBeGreaterThan(16);
+    expect(Math.abs(kart.state.lateralOffset)).toBeLessThan(3);
+    expect(kart.state.checkpointIndex).toBeGreaterThanOrEqual(1);
+  });
+
   it("uses directional sequential checkpoints to block reverse/oscillation lap cheese while counting real forward laps", () => {
     const bus = new ContactBus();
     const track = makeOvalCircuit(14);
@@ -754,6 +817,8 @@ describe("@pressmake/three-runtime — KartRider Drift Physics, Chibi Driver & C
 
   it("clones hero assets for cohesive opponents preserving baked PBR textures and independent wheels/materials/skeletons", () => {
     const fixture = buildTexturedKartFixture(true);
+    // Mirror actor-loader's parser association marker on the imported chassis node.
+    fixture.root.getObjectByName("Kart_Chassis")!.userData.pressmakeGlbNodeIndex = 0;
     const rival = cloneHeroAssetForOpponent(fixture.root, {
       number: 2,
       accentColor: 0x2563eb,
@@ -844,6 +909,8 @@ describe("@pressmake/three-runtime — KartRider Drift Physics, Chibi Driver & C
     expect(rivalFromRoot.getObjectByName("PressMakeContactShadow")).toBeUndefined();
     expect(rivalFromRoot.getObjectByName("PressMakeHeadlightHaze")).toBeUndefined();
     expect(rivalFromRoot.getObjectByName("PressMakeTaillightGlow")).toBeUndefined();
+
+    expect(rivalFromRoot.userData.pressmakeAssetSource).toBe("shared-glb");
 
     // Cel MeshToonMaterial helmet & suit slots actually recolor on rivals without mutating hero!
     const rivalHelmet = rivalFromRoot.getObjectByName("ChibiDriver_Helmet") as THREE.Mesh;
