@@ -142,6 +142,33 @@ describe("deploy/audit", () => {
 });
 
 describe("deploy/cloudflare-pages", () => {
+  it("detects oversized web builds locally, before asking for any upload token", async () => {
+    const dir = await createFixtureArtifactDir();
+    let requests = 0;
+    const fetchImpl: typeof fetch = async () => {
+      requests++;
+      throw new Error("network reached");
+    };
+    const adapter = new CloudflarePagesDeployAdapter();
+    const config = { accountId: "test1234", projectName: "sunlit", apiToken: "test_token" };
+    try {
+      // The upload ceiling is on each raw file, not on the ZIP or total package.
+      await writeFile(path.join(dir, "game.wasm"), Buffer.alloc(25 * 1024 * 1024 + 1));
+      const audit = await auditPublishDirectory(dir);
+      expect(audit.warnings).toContainEqual(expect.stringMatching(/game\.wasm.*uncompressed.*not measured download size/));
+      await expect(adapter.deploy({ artifactDir: dir, fetchImpl }, config)).rejects.toThrow(
+        /game\.wasm.*26214401 bytes.*per-file limit is 25 MiB.*S3\/R2.*No upload was started/,
+      );
+      expect(requests).toBe(0);
+
+      await writeFile(path.join(dir, "game.wasm"), Buffer.alloc(25 * 1024 * 1024));
+      await expect(adapter.deploy({ artifactDir: dir, fetchImpl }, config)).rejects.toThrow(/network reached/);
+      expect(requests).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("executes the full 6-step Direct Upload REST flow, verifies live marker, and never leaks secrets", async () => {
     const dir = await createFixtureArtifactDir();
     try {

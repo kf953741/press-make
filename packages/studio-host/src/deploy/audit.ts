@@ -19,8 +19,9 @@ import {
   type PublishReleaseMarker,
 } from "./types.js";
 
-const CLOUDFLARE_SINGLE_FILE_LIMIT_BYTES = 25 * 1024 * 1024;
+export const CLOUDFLARE_SINGLE_FILE_LIMIT_BYTES = 25 * 1024 * 1024;
 const LARGE_BUNDLE_WARN_BYTES = 50 * 1024 * 1024;
+const LARGE_WASM_WARN_BYTES = 8 * 1024 * 1024;
 const DEFAULT_VERIFY_TIMEOUT_MS = 15_000;
 const HASHED_ASSET_RE = /(?:^|[._-])[a-f0-9]{8,}(?:\.[a-z0-9]+)+$/i;
 
@@ -247,6 +248,13 @@ export async function auditPublishDirectory(
         `File ${file.path} (${file.bytes} bytes) exceeds Cloudflare Pages 25 MiB per-file limit.`,
       );
     }
+  }
+  const largeWasm = files.filter((file) => file.path.toLowerCase().endsWith(".wasm") && file.bytes >= LARGE_WASM_WARN_BYTES);
+  if (largeWasm.length > 0) {
+    const heaviest = largeWasm.reduce((a, b) => b.bytes > a.bytes ? b : a);
+    warnings.push(
+      `Large WebAssembly file ${heaviest.path} (${(heaviest.bytes / (1024 * 1024)).toFixed(1)} MiB uncompressed). If required at startup, verify compression, caching, and cold start on a real phone. Archive size is not measured download size.`,
+    );
   }
   if (totalBytes > LARGE_BUNDLE_WARN_BYTES) {
     warnings.push(
