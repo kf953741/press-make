@@ -270,14 +270,14 @@ export async function recoverGenericControlCoverage(
   activeStart: GameSnapshot | null,
   delivery: InputDeliveryBoundary | null,
   collect: (targetTick: number) => Promise<{ control: DrainedTrajectory; start: GameSnapshot | null } | null>,
-): Promise<{ ok: boolean; reason?: string }> {
+): Promise<{ ok: boolean; reason?: string; recoveredControl?: DrainedTrajectory }> {
   if (mode !== "generic-interactive" || result.ok || !delivery || !controlStart || !activeStart ||
       (result.reason !== MISSING_BOUNDARY_CONTROL && result.reason !== MISSING_POST_INPUT_CONTROL)) return result;
 
   // Don't repeat a long session merely to obtain additional evidence.
   const maxTick = 120;
-  const targetTick = Math.min(maxTick, delivery.tick + 24, active.points.at(-1)?.tick ?? 0);
-  if (targetTick <= delivery.tick) return result;
+  const targetTick = Math.min(maxTick, delivery.tick + 24, active.points.at(-1)?.tick ?? -1);
+  if (targetTick < delivery.tick) return result;
   const retry = await collect(targetTick);
   if (!retry?.start || retry.control.violations.length > 0) return result;
 
@@ -297,7 +297,9 @@ export async function recoverGenericControlCoverage(
   if (!confirmsEarlyBaseline) return result;
 
   const recovered = evaluateSameTickDifferential(retry.control, active, retry.start, activeStart, delivery, mode);
-  return recovered.ok ? { ok: true, reason: "Exact same-tick input evidence confirmed by an independent idle replay" } : recovered;
+  return recovered.ok
+    ? { ok: true, reason: "Exact same-tick input evidence confirmed by an independent idle replay", recoveredControl: retry.control }
+    : { ...recovered, recoveredControl: retry.control };
 }
 
 function evaluateInteractiveDifferential(

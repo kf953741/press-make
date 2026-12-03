@@ -36,9 +36,10 @@ export function observeRepresentativeAudio(input: {
   const baseline = read(start), idleBaseline = idleStart && read(idleStart);
   if (!baseline || !idleBaseline || idleStart!.phase !== "playing" ||
       typeof idleStart!.metrics[name] !== typeof equals || idleStart!.metrics[name] === equals) return;
-  let matchedTicks = 0, cueExcess = 0, peakExcess = 0, actionObserved = false;
+  let matchedTicks = 0, cueExcess = 0, peakExcess = 0, actionObserved = false, terminalActionObserved = false;
   for (const point of input.active.points) {
-    if (point.tick <= start.tick) continue;
+    const isTerminalTransition = point.snapshot.phase === "cleared" || point.snapshot.phase === "failed";
+    if (point.tick < start.tick || (point.tick === start.tick && !isTerminalTransition)) continue;
     const control = idle.get(point.tick);
     if (!control || control.phase !== "playing" || typeof control.metrics[name] !== typeof equals ||
         control.metrics[name] === equals) continue;
@@ -48,12 +49,15 @@ export function observeRepresentativeAudio(input: {
     const cues = (a.cues - baseline.cues) - (b.cues - idleBaseline.cues);
     if (point.snapshot.metrics[name] === equals) {
       actionObserved = true;
+      if (isTerminalTransition) terminalActionObserved = true;
       cueExcess = Math.max(cueExcess, cues);
     }
     if (cues > 0) {
-      peakExcess = Math.max(peakExcess, (a.peak - baseline.peak) - Math.abs(b.peak - idleBaseline.peak));
+      const idleRise = Math.max(0, b.peak - idleBaseline.peak);
+      peakExcess = Math.max(peakExcess, (a.peak - baseline.peak) - idleRise);
     }
   }
-  if (!actionObserved || matchedTicks < 2 || cueExcess <= 0 || peakExcess <= 0) return;
+  const minMatchedTicks = terminalActionObserved ? 1 : 2;
+  if (!actionObserved || matchedTicks < minMatchedTicks || cueExcess <= 0 || peakExcess <= 0) return;
   return { audioCueCount: cueExcess, audioPeakDelta: peakExcess, matchedTicks };
 }

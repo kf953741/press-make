@@ -1,3 +1,4 @@
+import { RuntimeEnvironmentInfoSchema } from "@pressmake/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { armRepresentativeCadence, summarizeFrameCadence, summarizeRepresentativeCadence } from "./frame-cadence.js";
 describe("opt-in frame cadence diagnostic", () => {
@@ -19,6 +20,15 @@ describe("opt-in frame cadence diagnostic", () => {
   it("does not fabricate cadence from insufficient or invalid measurements", () => {
     expect(summarizeFrameCadence([0, 16, 32])).toBeUndefined();
     expect(summarizeFrameCadence([0, 16, 32, 48, 48, 64, 80, 96, 112, 128, 144])).toBeUndefined();
+    const subMs = Array.from({ length: 12 }, (_, i) => i * 0.001);
+    const frameCadence = summarizeFrameCadence(subMs);
+    const parsed = RuntimeEnvironmentInfoSchema.parse({
+      browserName: "chromium", browserVersion: "1", gpuBackend: "webgl2", renderMode: "hardware",
+      webgl2Available: true, viewportId: "desktop", viewportWidth: 1280, viewportHeight: 720,
+      frameCadence,
+    });
+    expect(parsed.frameCadence?.medianFrameIntervalMs).toBeGreaterThan(0);
+    expect(parsed.frameCadence?.measuredMs).toBeGreaterThan(0);
   });
 
   it.each(["verified", "untrusted", "hidden", "stalled", "different-scene"])(

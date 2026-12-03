@@ -344,11 +344,10 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         node.isSkinnedMesh === true ||
         /^(Mesh|InstancedMesh|SkinnedMesh)$/i.test(node.type || "")),
     );
-  const isObjectInCameraFrustum = (obj, localBox) => {
+  const isMatrixBoxInCameraFrustum = (mw, localBox) => {
     if (!camera || !localBox) return true;
     const proj = camera.projectionMatrix && camera.projectionMatrix.elements;
     const inv = camera.matrixWorldInverse && camera.matrixWorldInverse.elements;
-    const mw = obj.matrixWorld && obj.matrixWorld.elements;
     if (!proj || proj.length !== 16 || !inv || inv.length !== 16 || !mw || mw.length !== 16) return true;
     // getLocalBox normalizes Three.Box3, raw vertices, and primitives to flat extents.
     const bx = [localBox.minX, localBox.maxX];
@@ -386,6 +385,34 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     }
     if (!anyFront) return false;
     return maxNdcX >= -1.05 && minNdcX <= 1.05 && maxNdcY >= -1.05 && minNdcY <= 1.05;
+  };
+  const isObjectInCameraFrustum = (obj, localBox) =>
+    isMatrixBoxInCameraFrustum(obj && obj.matrixWorld && obj.matrixWorld.elements, localBox);
+  const combinedInstanceMatrix = new Array(16);
+  const countVisibleInstancesInCameraFrustum = (obj, localBox, isInstanced, instances) => {
+    const mw = obj.matrixWorld && obj.matrixWorld.elements;
+    if (!isInstanced) return isMatrixBoxInCameraFrustum(mw, localBox) ? 1 : 0;
+    const im = obj.instanceMatrix && obj.instanceMatrix.array;
+    if (!im || typeof im.length !== "number" || im.length < 16 || !mw || mw.length !== 16) {
+      return isMatrixBoxInCameraFrustum(mw, localBox) ? instances : 0;
+    }
+    const maxCount = Math.min(instances, Math.floor(im.length / 16));
+    let visible = 0;
+    for (let idx = 0; idx < maxCount; idx++) {
+      const off = idx * 16;
+      for (let col = 0; col < 4; col++) {
+        const b0 = im[off + col * 4];
+        const b1 = im[off + col * 4 + 1];
+        const b2 = im[off + col * 4 + 2];
+        const b3 = im[off + col * 4 + 3];
+        combinedInstanceMatrix[col * 4] = mw[0] * b0 + mw[4] * b1 + mw[8] * b2 + mw[12] * b3;
+        combinedInstanceMatrix[col * 4 + 1] = mw[1] * b0 + mw[5] * b1 + mw[9] * b2 + mw[13] * b3;
+        combinedInstanceMatrix[col * 4 + 2] = mw[2] * b0 + mw[6] * b1 + mw[10] * b2 + mw[14] * b3;
+        combinedInstanceMatrix[col * 4 + 3] = mw[3] * b0 + mw[7] * b1 + mw[11] * b2 + mw[15] * b3;
+      }
+      if (isMatrixBoxInCameraFrustum(combinedInstanceMatrix, localBox)) visible += 1;
+    }
+    return visible;
   };
   const hasCoastalKitAncestry = (obj, mats) => {
     if (Array.isArray(mats) && mats.some((m) => m && typeof m.name === "string" && COASTAL_KIT_MAT_RE.test(m.name))) {
@@ -556,8 +583,8 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
         for (const mat of mats) if (!isNonShadowMaterial(mat)) litMaterials.add(mat);
         const outline = isOutline(obj) || (mats.length > 0 && mats.every((m) => m.name === "PressMakeSmoothOutline"));
-        if (!outline && hasCoastalKitAncestry(obj, mats) && isObjectInCameraFrustum(obj, localBox)) {
-          detectedCoastalKitInstances += instances;
+        if (!outline && hasCoastalKitAncestry(obj, mats)) {
+          detectedCoastalKitInstances += countVisibleInstancesInCameraFrustum(obj, localBox, isInstanced, instances);
         }
 
         const isSkyOrCloud =

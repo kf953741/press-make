@@ -233,7 +233,7 @@ export function replayControlDuration(probe: ExperienceProbe, view: ViewportPres
         : input.type === "chord" || input.type === "multiTap"
           ? input.holdMs ?? 120
           : input.type === "drag"
-            ? 280
+            ? 280 + (input.holdMs ?? 0)
             : 0
     ), 0);
   return gestures + (probe.settleMs ?? 100) + outcomeWaitAllowance(probe) + 600;

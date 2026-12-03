@@ -1968,4 +1968,64 @@ describe("Phase 5 brief-fidelity observers & ExperienceProbe chord/multiTap repl
     expect(missingDefects.some((d) => d.code === "HERO_OR_FLEET_COHESION" && d.severity === "blocking")).toBe(true);
     expect(missingDefects.some((d) => d.code === "OFF_BRIEF_THEME_KIT" && d.severity === "blocking")).toBe(true);
   });
+
+  it("projects InstancedMesh.instanceMatrix for coastal_kit frustum detection and includes drag.holdMs in replayControlDuration", () => {
+    // Camera at (50, 0, 20) looking down -Z: world origin (0,0,0) is outside the frustum!
+    const baseCam = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 20);
+    const shiftedCam = {
+      projectionMatrix: baseCam.projectionMatrix,
+      matrixWorldInverse: {
+        elements: [
+          1, 0, 0, 0,
+          0, 1, 0, 0,
+          0, 0, 1, 0,
+          -50, 0, -20, 1,
+        ],
+      },
+    };
+    const instanceArray = new Float32Array([
+      ...makeIdentityMatrix4(50, 0, 5).elements,  // inside shifted camera frustum
+      ...makeIdentityMatrix4(50, 0, 60).elements, // behind shifted camera
+    ]);
+    const inst = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "Mediterranean_Villa",
+      visible: true,
+      count: 2,
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      instanceMatrix: { array: instanceArray },
+      geometry: {
+        boundingBox: { min: { x: -1, y: -2, z: -1 }, max: { x: 1, y: 2, z: 1 } },
+        attributes: { position: { count: 24 } },
+      },
+      material: { type: "MeshStandardMaterial", name: "CoastalVillaMat" },
+    };
+    const scene = { type: "Scene", visible: true, children: [inst] };
+    linkParents(scene);
+    const renderer = makeMockRenderer({ shadowMapEnabled: true, pixelColor: () => [120, 140, 160] });
+    const report = runInPageAudit({ renderer, scene, camera: shiftedCam }, "stylized-cel");
+    expect(report.detectedCoastalKitInstances).toBe(1);
+
+    // Camera looking directly at world origin (0,0,0), while all instances sit behind camera (+Z > 10).
+    const originCam = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 10);
+    inst.instanceMatrix.array = new Float32Array([
+      ...makeIdentityMatrix4(0, 0, 40).elements,
+      ...makeIdentityMatrix4(0, 0, 55).elements,
+    ]);
+    const offscreenReport = runInPageAudit({ renderer, scene, camera: originCam }, "stylized-cel");
+    expect(offscreenReport.detectedCoastalKitInstances).toBe(0);
+
+    const holdProbe = {
+      action: "Hold virtual stick",
+      expected: "Moves hero across courtyard",
+      desktop: [],
+      mobile: [
+        { type: "drag" as const, from: { x: 0.2, y: 0.8 }, to: { x: 0.35, y: 0.8 }, holdMs: 1500 },
+        { type: "drag" as const, from: { x: 0.2, y: 0.8 }, to: { x: 0.35, y: 0.8 }, holdMs: 1500 },
+      ],
+    };
+    const mobileBudget = replayControlDuration(holdProbe, { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true });
+    expect(mobileBudget).toBeGreaterThanOrEqual(4000);
+  });
 });

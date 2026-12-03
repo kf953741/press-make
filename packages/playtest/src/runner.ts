@@ -3,7 +3,7 @@ import {
   summarizeFrameCadence, summarizeRepresentativeCadence,
 } from "./frame-cadence.js";
 import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
-import { collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
+import { applyRepresentativeAudioFallback, collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
 import { observeRepresentativeAudio } from "./representative-audio.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -283,16 +283,18 @@ export class PlaywrightPlaytestRunner {
       const url = `${baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
       await page.waitForFunction(() => {
-        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
-        return Boolean(hook && (typeof hook.isReady !== "function" || hook.isReady()));
+        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: () => unknown } }).__PRESSMAKE__;
+        if (!hook) return false;
+        if (typeof hook.isReady === "function") return Boolean(hook.isReady());
+        return typeof hook.getSnapshot === "function" && hook.getSnapshot() !== null && hook.getSnapshot() !== undefined;
       }, undefined, { timeout: params.profile.bootTimeoutMs });
       const beforeStart = await readSnapshotSafe(page);
       if (!beforeStart.ok || beforeStart.snapshot.phase !== "playing") {
         await triggerRealStart(context, page, viewport, []);
       }
       await page.waitForFunction(() => {
-        const hook = (window as typeof window & { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } } }).__PRESSMAKE__;
-        return hook?.getSnapshot?.().phase === "playing";
+        const hook = (window as typeof window & { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } | null } }).__PRESSMAKE__;
+        return hook?.getSnapshot?.()?.phase === "playing";
       }, undefined, { timeout: 2500 });
       await page.waitForTimeout(350);
       const cadence = await page.evaluate(measurePlayingAnimationFrames, 1500);
@@ -1010,6 +1012,7 @@ export class PlaywrightPlaytestRunner {
       }
 
       // Assertion 5: real_input_moves_player (identical cold-start baseline + zero missing telemetry + exact same-tick!)
+      let experienceAssertionIndex = -1;
       if (params.profile.experienceProbe) {
         const outcome = await assessExperienceResult({
           probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
@@ -1022,6 +1025,7 @@ export class PlaywrightPlaytestRunner {
             metric: params.profile.experienceProbe.metric, delivery: inputDelivery, active: inputDrained, idle: ctrlDrained,
           });
         }
+        experienceAssertionIndex = assertions.length;
         assertions.push({
           id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
           mandatory: true, ...outcome,
@@ -1212,6 +1216,26 @@ export class PlaywrightPlaytestRunner {
         inputAssertion.passed = recoveredInput.ok;
         if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
         else delete inputAssertion.message;
+      }
+      if (recoveredInput.recoveredControl && params.profile.experienceProbe && experienceAssertionIndex >= 0) {
+        const expAssertion = assertions[experienceAssertionIndex]!;
+        if (!expAssertion.passed) {
+          const reOutcome = await assessExperienceResult({
+            probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
+            control: recoveredInput.recoveredControl, active: inputDrained, deliveryTick: inputDelivery?.tick,
+            before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
+          });
+          expAssertion.passed = reOutcome.passed;
+          expAssertion.message = reOutcome.message;
+          if (reOutcome.passed && actionCadence) env.actionFrameCadence = actionCadence;
+          if (reOutcome.passed && params.profile.engineId === "three-3d" && params.profile.experienceProbe.metric) {
+            const recoveredAudio = observeRepresentativeAudio({
+              metric: params.profile.experienceProbe.metric, delivery: inputDelivery, active: inputDrained,
+              idle: recoveredInput.recoveredControl,
+            });
+            applyRepresentativeAudioFallback(quality.runtime, recoveredAudio);
+          }
+        }
       }
       return {
         env, quality,

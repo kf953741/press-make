@@ -43,3 +43,19 @@ test("rejects unrelated audio and unique cues without an observed output rise", 
     metric, delivery, idle, active: timeline(snapshot(21, 2, .03, true), snapshot(22, 2, .04, true)),
   })).toBeUndefined();
 });
+
+test("does not penalize idle start-SFX decay and attributes immediate terminal completion cues", () => {
+  const decayDelivery = { tick: 20, snapshot: snapshot(20, 1, .25), recentEvents: [] };
+  const decayingIdle = timeline(snapshot(20, 1, .25), snapshot(21, 1, .05), snapshot(22, 1, 0));
+  const risingActive = timeline(snapshot(21, 2, .35, true), snapshot(22, 2, .45, true));
+  const decayResult = observeRepresentativeAudio({ metric, delivery: decayDelivery, active: risingActive, idle: decayingIdle });
+  expect(decayResult).toMatchObject({ audioCueCount: 1, matchedTicks: 2 });
+  expect(decayResult?.audioPeakDelta).toBeCloseTo(.2);
+
+  const clearedAtDelivery: GameSnapshot = { ...snapshot(20, 2, .4, true), phase: "cleared" };
+  const terminalResult = observeRepresentativeAudio({
+    metric, delivery, idle, active: timeline(clearedAtDelivery),
+  });
+  expect(terminalResult).toMatchObject({ audioCueCount: 1, matchedTicks: 1 });
+  expect(terminalResult?.audioPeakDelta).toBeCloseTo(.37);
+});

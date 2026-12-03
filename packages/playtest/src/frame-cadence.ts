@@ -5,7 +5,7 @@ export function summarizeFrameCadence(stamps: readonly number[]) {
   if (gaps.length < 10 || gaps.some(gap => !Number.isFinite(gap) || gap <= 0)) return undefined;
   const sorted = [...gaps].sort((a, b) => a - b);
   const nth = (fraction: number) => sorted[Math.ceil(sorted.length * fraction) - 1]!;
-  const ms = (value: number) => Math.round(value * 100) / 100;
+  const ms = (value: number) => Math.max(0.01, Math.round(value * 100) / 100);
   return {
     mode: "idle-playing-raf" as const,
     intervals: gaps.length,

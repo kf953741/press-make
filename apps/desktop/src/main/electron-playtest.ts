@@ -36,7 +36,8 @@ import {
   GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
   assessExperienceResult, replayControlDuration, replayExperience,
-  collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
+  observeRepresentativeAudio, type RepresentativeAudio,
+  applyRepresentativeAudioFallback, collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
   inPageInstallRecorder,
   inPageQualityInputTarget,
   missingRequiredMetrics,
@@ -1154,10 +1155,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       snapInputEnd =
         inputDrained.points.at(-1)?.snapshot ?? (fallbackEndRes?.ok ? fallbackEndRes.snapshot : null);
 
-      const reachedAction =
-        inputDelivery !== null &&
-        (snapInputEnd?.phase === "playing" ||
-          (gameplayMode === "generic-interactive" && snapInputEnd !== null));
+      const reachedAction = inputDelivery !== null && snapInputEnd !== null;
       inputHandle.resetPaintCache();
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
       const capturedAction = reachedAction && await capturePng(
@@ -1173,12 +1171,20 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         pageErrors.push(`[${vp.id}] Failed to capture valid action evidence screenshot (03-action)`);
       }
 
+      let representativeAudio: RepresentativeAudio | undefined;
+      let experienceAssertionIndex = -1;
       if (params.profile.experienceProbe) {
         const outcome = await assessExperienceResult({
           probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
           control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
           before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
         });
+        if (outcome.passed && params.profile.engineId === "three-3d" && params.profile.experienceProbe.metric) {
+          representativeAudio = observeRepresentativeAudio({
+            metric: params.profile.experienceProbe.metric, delivery: inputDelivery, active: inputDrained, idle: ctrlDrained,
+          });
+        }
+        experienceAssertionIndex = assertions.length;
         assertions.push({
           id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
           mandatory: true, ...outcome,
@@ -1303,6 +1309,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       const quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
+        representativeAudio,
         evaluate: script => evalJson(inputHandle, script, params.signal),
         startGameplay: () => triggerRealStart(inputHandle, vp, [], params.signal),
         capture: async label => {
@@ -1361,6 +1368,25 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         inputAssertion.passed = recoveredInput.ok;
         if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
         else delete inputAssertion.message;
+      }
+      if (recoveredInput.recoveredControl && params.profile.experienceProbe && experienceAssertionIndex >= 0) {
+        const expAssertion = assertions[experienceAssertionIndex]!;
+        if (!expAssertion.passed) {
+          const reOutcome = await assessExperienceResult({
+            probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
+            control: recoveredInput.recoveredControl, active: inputDrained, deliveryTick: inputDelivery?.tick,
+            before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
+          });
+          expAssertion.passed = reOutcome.passed;
+          expAssertion.message = reOutcome.message;
+          if (reOutcome.passed && params.profile.engineId === "three-3d" && params.profile.experienceProbe.metric) {
+            const recoveredAudio = observeRepresentativeAudio({
+              metric: params.profile.experienceProbe.metric, delivery: inputDelivery, active: inputDrained,
+              idle: recoveredInput.recoveredControl,
+            });
+            applyRepresentativeAudioFallback(quality.runtime, recoveredAudio);
+          }
+        }
       }
       return {
         env, quality,

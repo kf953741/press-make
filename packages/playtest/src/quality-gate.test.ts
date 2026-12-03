@@ -757,4 +757,105 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("evaluates motion across resized backing-buffer captures when a 3D render tier changes mid-play", () => {
+    const playingPng = makeRichScenePng(0);
+    const resizedActionPng = encodeSyntheticPng(36, 24, (x, y) => [
+      ((x * 13 + y * 5 + 90) % 255),
+      ((y * 17 + 140) % 255),
+      (((x + y) * 9 + 40) % 255),
+    ]);
+    const res = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "street-racer-3d",
+      frames: { ...pair, playingPng, actionPng: resizedActionPng },
+      runtime: BASE_RUNTIME,
+    });
+    expect(res.checks.find((c) => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+    expect(res.tier).toBe("deliverable");
+  });
+
+  it("captures step-driven WebGL audit frames via armed 1-tick stepping and enforces actionTick > playingTick", async () => {
+    let tick = 4;
+    let autoStep = true;
+    let drawSeq = 0;
+    let pendingResolver: ((value: unknown) => void) | null = null;
+    let pendingAuditFn: (() => unknown) | undefined;
+    const playingImg = "data:image/png;base64," + makeRichScenePng(0).toString("base64");
+    const actionImg = "data:image/png;base64," + makeRichScenePng(14).toString("base64");
+    const envObj: Record<string, unknown> = {
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      setTimeout,
+      __pmCaptureGameplayAuditFrame(runAudit?: () => unknown) {
+        return new Promise((resolve) => {
+          pendingResolver = resolve;
+          pendingAuditFn = runAudit;
+          if (autoStep) {
+            // Live-rAF playing capture advances tick ahead of baseline.tick.
+            tick = 6;
+            drawSeq += 1;
+            const r = pendingResolver;
+            pendingResolver = null;
+            r?.({ phase: "playing", tick, sceneId: "main", seed: 42, png: playingImg, audit: runAudit?.() });
+          }
+        });
+      },
+      __PRESSMAKE__: {
+        setAutomaticStep(flag: boolean) { autoStep = flag; },
+        step(ticks: number) {
+          tick += ticks;
+          drawSeq += 1;
+          if (pendingResolver) {
+            const r = pendingResolver;
+            const auditFn = pendingAuditFn;
+            pendingResolver = null;
+            pendingAuditFn = undefined;
+            r({
+              phase: "playing", tick, sceneId: "main", seed: 42,
+              png: drawSeq <= 1 ? playingImg : actionImg,
+              audit: auditFn ? {
+                probeDetected: true, shadowMapEnabled: true, activeShadowLightCount: 1,
+                visibleShadowCasterCount: 3, visibleShadowReceiverCount: 3,
+                unlitOpaqueWorldTriangleRatio: 0, texturedWorldSurfaceCount: 3,
+                repeatedPrimitiveDressingInstances: 0, heroVisible: true, heroScreenCoverage: 0.12,
+                heroClippedByViewport: false, worldLuminanceSpreadP95P10: 0.25,
+                worldColorBins: 30, worldNonBlackRatio: 0.8, worldSkyHorizonDelta: 0.15,
+                defects: [],
+              } : null,
+            });
+          }
+        },
+        getSnapshot: () => ({
+          schemaVersion: 1, phase: "playing", tick, seed: 42, sceneId: "main", recentEvents: [], objects: [],
+          metrics: {
+            audioContextState: "running", audioMuted: false, audioUnlocked: true,
+            audioOutputPeak: 0.2, audioPeakDelta: 0.15, audioCueCount: tick,
+            postProcessActive: true, iblLoaded: true, lookPreset: "stylized-cel",
+            renderCapabilityTier: "high-desktop", foregroundBoxCityRatio: 0.05, heroAssetKind: "glb",
+          },
+        }),
+      },
+    };
+    const collected = await collectViewportQuality({
+      viewport: "desktop",
+      profile: {
+        engineId: "three-3d", skeletonId: "blank", archetypeId: "custom-3d-runtime", lookPreset: "stylized-cel",
+        viewports: [], bootTimeoutMs: 5000, requiresWebGL: true, requiresPressMakeHook: true,
+        mandatoryAssertions: [], defaultSeed: 42, defaultSceneId: "main",
+      },
+      seed: 42,
+      evaluate: async (script) => new Function("window", "requestAnimationFrame", "cancelAnimationFrame", `return (${script});`)(
+        envObj,
+        envObj.requestAnimationFrame,
+        envObj.cancelAnimationFrame,
+      ),
+      capture: async () => makeRichScenePng(0),
+    });
+    expect(collected.runtime.degradedReason).toBeUndefined();
+    expect(collected.frames.playingTick).toBe(6);
+    expect(collected.frames.actionTick).toBeGreaterThan(6);
+    expect(collected.runtime.sceneAudit?.probeDetected).toBe(true);
+  });
 });

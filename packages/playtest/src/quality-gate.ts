@@ -173,6 +173,56 @@ export function computePngMotionDelta(pngA: Buffer, pngB: Buffer): number {
   return Number((count > 0 ? sumDiff / count : 0).toFixed(4));
 }
 
+/**
+ * Computes motion delta across two gameplay frames, tolerating backing-buffer resizes
+ * (e.g. adaptive 3D render-tier switches mid-play) via normalized grid sampling while
+ * keeping `computePngMotionDelta` strict for exact-dimension callers.
+ */
+function computeViewportFrameMotion(pngA: Buffer, pngB: Buffer): number {
+  const a = decodeStandardPngRgba(pngA);
+  const b = decodeStandardPngRgba(pngB);
+  if (a.width === b.width && a.height === b.height) return computePngMotionDelta(pngA, pngB);
+  const cols = Math.min(96, Math.max(1, Math.min(a.width, b.width)));
+  const rows = Math.min(54, Math.max(1, Math.min(a.height, b.height)));
+  let sumDiff = 0;
+  let count = 0;
+  for (let gy = 0; gy < rows; gy++) {
+    const ay = Math.min(a.height - 1, Math.floor(((gy + 0.5) * a.height) / rows));
+    const by = Math.min(b.height - 1, Math.floor(((gy + 0.5) * b.height) / rows));
+    for (let gx = 0; gx < cols; gx++) {
+      const ax = Math.min(a.width - 1, Math.floor(((gx + 0.5) * a.width) / cols));
+      const bx = Math.min(b.width - 1, Math.floor(((gx + 0.5) * b.width) / cols));
+      const ia = (ay * a.width + ax) * a.channels;
+      const ib = (by * b.width + bx) * b.channels;
+      const alphaA = a.channels === 4 ? a.pixels[ia + 3]! / 255 : 1;
+      const alphaB = b.channels === 4 ? b.pixels[ib + 3]! / 255 : 1;
+      for (let c = 0; c < 3; c++) sumDiff += Math.abs(a.pixels[ia + c]! * alphaA - b.pixels[ib + c]! * alphaB) / 765;
+      count += 1;
+    }
+  }
+  return Number((count > 0 ? sumDiff / count : 0).toFixed(4));
+}
+
+export function applyRepresentativeAudioFallback(
+  runtime: { -readonly [K in keyof RuntimeQualitySignal]: RuntimeQualitySignal[K] },
+  audio: import("./representative-audio.js").RepresentativeAudio | undefined,
+): void {
+  if (!audio) return;
+  if ((runtime.audioCueCount ?? 0) > 0 && (runtime.audioPeakDelta ?? 0) > 0 &&
+      runtime.audioUnlocked && runtime.audioMuted === false && runtime.audioContextState === "running") {
+    return;
+  }
+  const { audioCueCount, audioPeakDelta, matchedTicks } = audio;
+  Object.assign(runtime, {
+    audioCueCount,
+    audioPeakDelta,
+    audioRepresentativeMatchedTicks: matchedTicks,
+    audioUnlocked: true,
+    audioMuted: false,
+    audioContextState: "running",
+  });
+}
+
 interface ControlProbe {
   key: string; low: number | boolean; high: number | boolean; metric: string; threshold: number;
 }
@@ -258,7 +308,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   } else if (frames.playingPng && frames.actionPng && frames.playingViewport && frames.playingViewport === frames.actionViewport &&
       Number.isSafeInteger(frames.playingTick) && Number.isSafeInteger(frames.actionTick) && frames.actionTick! > frames.playingTick!) {
     try {
-      const motion = computePngMotionDelta(frames.playingPng, frames.actionPng);
+      const motion = computeViewportFrameMotion(frames.playingPng, frames.actionPng);
       const metrics = [frames.playingPng, frames.actionPng].map(analyzePngVisualMetrics);
       frameEvidence = true;
       visual = motion >= 0.012 && metrics.every(m => m.distinctColorBins >= 18 &&
@@ -403,7 +453,7 @@ function scoreVisualViewport(
       contrast = Math.min(playing.lumaStdDev, action.lumaStdDev);
       colors = Math.min(playing.distinctColorBins, action.distinctColorBins);
       coverage = Math.min(playing.nonBlackRatio, action.nonBlackRatio);
-      motion = computePngMotionDelta(playingPng, actionPng);
+      motion = computeViewportFrameMotion(playingPng, actionPng);
     } catch (err) {
       issues.push(String(err));
     }
@@ -773,10 +823,14 @@ export async function collectViewportQuality(options: {
   const step = (ticks: number, boost: boolean) => hook + ".step?.(" + ticks + "," + JSON.stringify({ ...inputs, boost }) + ")";
   const reset = hook + ".restart?.(" + seed + ",true);";
   const waitFrame = () => evaluate("new Promise(resolve => setTimeout(resolve, 16))");
-  const captureAuditFrame = async (includeAudit: boolean) => {
+  const captureAuditFrame = async (includeAudit: boolean, triggerStep?: string) => {
     if (profile.engineId !== "three-3d") return undefined;
-    const atom = await evaluate("window.__pmCaptureGameplayAuditFrame?.(" +
-      (includeAudit ? "() => " + IN_PAGE_RUN_SCENE_AUDIT_FN : "") + ") ?? null") as {
+    const captureCall = "window.__pmCaptureGameplayAuditFrame?.(" +
+      (includeAudit ? "() => " + IN_PAGE_RUN_SCENE_AUDIT_FN : "") + ") ?? null";
+    const script = triggerStep
+      ? "(() => { const p = " + captureCall + "; " + triggerStep + "; return (p && typeof p.then === 'function') ? p : (" + captureCall + "); })()"
+      : captureCall;
+    const atom = await evaluate(script) as {
       phase?: unknown; tick?: number; seed?: unknown; sceneId?: unknown; png?: string; audit?: unknown;
     } | null | undefined;
     if (atom?.phase !== "playing" || !Number.isSafeInteger(atom.tick) || typeof atom.png !== "string" ||
@@ -801,13 +855,20 @@ export async function collectViewportQuality(options: {
     }
     if (playing?.phase !== "playing") return { viewport, frames, runtime };
     const hasStep = isCustom3D && await evaluate("typeof " + hook + ".step === 'function'") === true;
+    const hasAuditCapturer = profile.engineId === "three-3d" &&
+      await evaluate("typeof window.__pmCaptureGameplayAuditFrame === 'function'") === true;
     let automaticStepDisabled = false;
+    // Capture playing frame before disabling automatic stepping so live-rAF games render naturally,
+    // and fall back to a 1-tick armed step for step-driven renderers that only draw inside step().
+    let canvasStart = hasAuditCapturer ? await captureAuditFrame(false) : undefined;
+    if (!canvasStart && hasAuditCapturer && (replay || hasStep)) {
+      canvasStart = await captureAuditFrame(false, step(1, false));
+    }
     if (hasStep) {
       automaticStepDisabled = await evaluate(
         "typeof " + hook + ".setAutomaticStep === 'function' && (" + hook + ".setAutomaticStep(false), true)",
       ) === true;
     }
-    const canvasStart = await captureAuditFrame(false);
     const canvasCapture = canvasStart?.seed === playing.seed && canvasStart?.sceneId === playing.sceneId &&
       canvasStart.tick >= playing.tick ? canvasStart : undefined;
     const first = canvasCapture?.png ?? await capture("playing");
@@ -818,21 +879,24 @@ export async function collectViewportQuality(options: {
     let bestMotion = -1;
     const samePlayingRun = (state: GameSnapshot | undefined): state is GameSnapshot =>
       state?.phase === "playing" && state.seed === baseline.seed && state.sceneId === baseline.sceneId && state.tick >= baseline.tick;
-    const observe = async (captureFrame: boolean, inputExercised = false) => {
+    type AtomicCapture = Awaited<ReturnType<typeof captureAuditFrame>>;
+    const observe = async (captureFrame: boolean, inputExercised = false, preArmedAtomic?: AtomicCapture) => {
       const action = await read();
       if (!samePlayingRun(action)) return false;
       lastPlaying = action;
       if (action.tick === baseline.tick) return true;
       samples.push(action);
       if (inputExercised) frames.inputExercised = true;
-      if (captureFrame) {
-        const atomic = canvasCapture ? await captureAuditFrame(true) : undefined;
-        if (canvasCapture && (!atomic || atomic.seed !== action.seed || atomic.sceneId !== action.sceneId || atomic.tick < action.tick)) return true;
+      const minActionTick = frames.playingTick ?? baseline.tick;
+      if (captureFrame && action.tick > minActionTick) {
+        const atomic = canvasCapture ? (preArmedAtomic !== undefined ? preArmedAtomic : await captureAuditFrame(true)) : undefined;
+        if (canvasCapture && (!atomic || atomic.seed !== action.seed || atomic.sceneId !== action.sceneId ||
+            atomic.tick < action.tick || atomic.tick <= minActionTick)) return true;
         const second = atomic?.png ?? await capture("action");
         const afterCapture = await read();
         if (!samePlayingRun(afterCapture)) return false;
         if (!second) return true;
-        const motion = first ? computePngMotionDelta(first, second) : 0;
+        const motion = first ? computeViewportFrameMotion(first, second) : 0;
         if (motion >= bestMotion) {
           delete runtime.sceneAudit;
           if (atomic) {
@@ -857,9 +921,17 @@ export async function collectViewportQuality(options: {
         const target = replay ? 34 : 28;
         while (stepped < target) {
           const ticks = Math.min(replay ? 6 : stepped === 0 ? 1 : 3, target - stepped);
-          await evaluate(step(ticks, true));
-          stepped += ticks;
-          if (!await observe((!replay && !frames.actionPng) || stepped === target, true)) break;
+          const wantCapture = (!replay && !frames.actionPng) || stepped + ticks === target;
+          if (wantCapture && canvasCapture) {
+            if (ticks > 1) await evaluate(step(ticks - 1, true));
+            const atomic = await captureAuditFrame(true, step(1, true));
+            stepped += ticks;
+            if (!await observe(true, true, atomic)) break;
+          } else {
+            await evaluate(step(ticks, true));
+            stepped += ticks;
+            if (!await observe(wantCapture, true)) break;
+          }
           await waitFrame();
         }
       }
@@ -882,12 +954,7 @@ export async function collectViewportQuality(options: {
       const observations = await evaluate("window.__pmStopQualityWindow?.() ?? []");
       if (Array.isArray(observations)) samples.push(...observations as QualitySample[]);
       Object.assign(runtime, summarizeQualityWindow(baseline, lastPlaying, samples, profile.lookPreset));
-      if (options.representativeAudio && !((runtime.audioCueCount ?? 0) > 0 && (runtime.audioPeakDelta ?? 0) > 0 &&
-          runtime.audioUnlocked && runtime.audioMuted === false && runtime.audioContextState === "running")) {
-        const { audioCueCount, audioPeakDelta, matchedTicks } = options.representativeAudio;
-        Object.assign(runtime, { audioCueCount, audioPeakDelta, audioRepresentativeMatchedTicks: matchedTicks,
-          audioUnlocked: true, audioMuted: false, audioContextState: "running" });
-      }
+      applyRepresentativeAudioFallback(runtime, options.representativeAudio);
     }
     if (replay) {
       runtime.tuningDeltas = {};

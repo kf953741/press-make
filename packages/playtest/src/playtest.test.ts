@@ -1731,8 +1731,8 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
 
   it("recovers a generic-interactive sampling gap only with an agreeing independent exact-tick control", async () => {
     const mode = "generic-interactive";
-    const snap = (tick: number, moves = 0) => ({
-      schemaVersion: 1 as const, phase: "playing" as const, sceneId: "test", seed: 42, tick,
+    const snap = (tick: number, moves = 0, phase: "playing" | "cleared" = "playing") => ({
+      schemaVersion: 1 as const, phase, sceneId: "test", seed: 42, tick,
       metrics: { moves }, objects: [{ sceneId: "test", objectId: "actor", label: "Actor", kind: "actor" }],
       recentEvents: [],
     });
@@ -1765,6 +1765,19 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     const noRetry = await recoverGenericControlCoverage(knownMismatch, mode, sparse, active, start, start, delivery,
       async () => { throw new Error("must not retry a demonstrated failure"); });
     expect(noRetry).toEqual(knownMismatch);
+
+    // Same-tick terminal phase transition (active ends on delivery.tick with phase="cleared") must still recover.
+    const terminalActive = trajectory(start, snap(10), snap(13, 1, "cleared"));
+    const terminalPrior = evaluateSameTickDifferential(sparse, terminalActive, start, start, delivery, mode);
+    const terminalRecovered = await recoverGenericControlCoverage(
+      terminalPrior, mode, sparse, terminalActive, start, start, delivery,
+      async target => {
+        expect(target).toBe(13);
+        return { start, control: trajectory(start, snap(10), snap(13)) };
+      },
+    );
+    expect(terminalRecovered.ok).toBe(true);
+    expect(terminalRecovered.recoveredControl?.points.some(p => p.tick === 13)).toBe(true);
   });
 
   it("verifies generic-interactive differential and restart cleanliness without boat/action metrics", () => {
