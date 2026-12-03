@@ -57,8 +57,11 @@ export {
   createFollowCamera3C,
   createHeroFramingDolly,
   createObjectiveScreenGuide,
+  createThirdPersonOrbitCamera,
+  createTopDownCamera,
   measureObjectiveGuideViewport,
   type Camera3CTelemetry,
+  type CameraFocusTarget,
   type CameraTargetState,
   type FollowCamera3C,
   type FollowCamera3CHandle,
@@ -69,6 +72,14 @@ export {
   type ObjectiveGuidePoint,
   type ObjectiveGuideLayout,
   type ObjectiveGuideViewport,
+  type ThirdPersonOrbitCamera,
+  type ThirdPersonOrbitCameraOptions,
+  type ThirdPersonOrbitCameraTelemetry,
+  type TopDownCamera,
+  type TopDownCameraBounds,
+  type TopDownCameraOptions,
+  type TopDownCameraTarget,
+  type TopDownCameraTelemetry,
 } from "./camera-3c.js";
 
 export {
@@ -110,13 +121,31 @@ export {
 } from "./ocean-surface.js";
 
 export {
+  createConfiguredGltfLoader,
   loadActorWithContract,
+  loadMeshoptDecoder,
   updateSeatedPilotOnVehicle,
   type ActorLoadStatus,
+  type ConfiguredGltfLoaderOptions,
   type LoadActorWithContractOptions,
   type LoadedGlbAsset,
   type SeatedPilotTelemetry,
 } from "./actor-loader.js";
+
+export {
+  ACTOR_ANIMATION_SLOTS,
+  createActorAnimationGraph,
+  scoreClipForSlot,
+  type ActorAnimationEvent,
+  type ActorAnimationFiredEvent,
+  type ActorAnimationGraph,
+  type ActorAnimationGraphOptions,
+  type ActorAnimationGraphTelemetry,
+  type ActorAnimationSlot,
+  type ActorAnimationState,
+  type ActorOneShotOptions,
+  type ActorTransitionOptions,
+} from "./animation-graph.js";
 
 export {
   blendAtmosphereStormMood,
@@ -172,6 +201,7 @@ export {
   type CinemaPostTelemetry,
   type RenderCapabilityTier,
   type RenderTierConfig,
+  type StandardPbrGradeOptions,
 } from "./render-pipeline.js";
 
 export {
@@ -363,3 +393,17 @@ export {
 } from "./mirror-water.js";
 
 export { inspectKartFleetPair, loadKartFleetRacer, type KartFleetRacerOptions } from "./kart-fleet-art.js";
+
+export {
+  createStagePicker,
+  createThreeGameShell,
+  markStageSelectable,
+  resolveStageSelectable,
+  type StagePickCoordinates,
+  type StagePickHit,
+  type StagePickOptions,
+  type StagePicker,
+  type StageSelectableMeta,
+  type ThreeGameShellHandle,
+  type ThreeGameShellOptions,
+} from "./game-shell.js";

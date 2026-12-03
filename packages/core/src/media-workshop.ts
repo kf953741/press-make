@@ -1737,9 +1737,28 @@ export function synthesizeProceduralWavBuffer(args: SynthesizeWavParams): {
   };
 }
 
+export interface RemoveBackgroundOptions {
+  tolerance?: number;
+  keyColor?: [number, number, number];
+  feather?: number;
+  /**
+   * Decontaminate the 1-2 px foreground rim that still carries the background colour
+   * (white fringes / green-screen halos): un-mix each rim pixel against the nearest
+   * solid interior colour and lower its alpha by the estimated coverage. Default false.
+   */
+  despill?: boolean;
+  /**
+   * Also clear background-coloured regions that are fully enclosed by the subject
+   * (the gap between legs, the inside of a handle). Default false.
+   */
+  removeInteriorHoles?: boolean;
+  /** Smallest enclosed hole (in pixels) that removeInteriorHoles clears, so 1-3 px eye highlights survive. Default 4. */
+  minHolePixels?: number;
+}
+
 export function removeBackgroundRgba(
   img: DecodedRgbaImage,
-  opts: { tolerance?: number; keyColor?: [number, number, number]; feather?: number } = {},
+  opts: RemoveBackgroundOptions = {},
 ): DecodedRgbaImage {
   const { width, height } = img;
   const out = new Uint8Array(img.rgba);
@@ -1803,6 +1822,45 @@ export function removeBackgroundRgba(
     if (y + 1 < height) pushIfBg(x, y + 1);
   }
 
+  if (opts.removeInteriorHoles) {
+    const total = width * height;
+    const minHole = Math.max(1, Math.min(total, Math.round(opts.minHolePixels ?? 4)));
+    const seen = new Uint8Array(total);
+    const comp = new Int32Array(total);
+    const isBgColor = (p: number): boolean => {
+      const idx = p * 4;
+      return out[idx + 3] === 0 || colorDist(out[idx]!, out[idx + 1]!, out[idx + 2]!) <= tol;
+    };
+    for (let start = 0; start < total; start++) {
+      if (visited[start] || seen[start] || !isBgColor(start)) continue;
+      let cHead = 0;
+      let cTail = 0;
+      comp[cTail++] = start;
+      seen[start] = 1;
+      while (cHead < cTail) {
+        const q = comp[cHead++]!;
+        const qx = q % width;
+        const qy = (q - qx) / width;
+        const visit = (n: number) => {
+          if (visited[n] || seen[n] || !isBgColor(n)) return;
+          seen[n] = 1;
+          comp[cTail++] = n;
+        };
+        if (qx > 0) visit(q - 1);
+        if (qx + 1 < width) visit(q + 1);
+        if (qy > 0) visit(q - width);
+        if (qy + 1 < height) visit(q + width);
+      }
+      // Every unvisited bg-coloured component is enclosed: the border flood already reached the rest.
+      if (cTail < minHole) continue;
+      for (let i = 0; i < cTail; i++) {
+        const p = comp[i]!;
+        visited[p] = 1;
+        out[p * 4 + 3] = 0;
+      }
+    }
+  }
+
   if (feather > 0) {
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -1823,7 +1881,131 @@ export function removeBackgroundRgba(
       }
     }
   }
+  if (opts.despill) despillEdgeRgba(out, width, height, visited, seeds);
   return { width, height, rgba: out };
+}
+
+const DESPILL_RING_PX = 2;
+const DESPILL_SEARCH_PX = DESPILL_RING_PX + 1;
+
+/** Un-mix the rim pixels that touch removed background (Chebyshev distance 1..2). */
+function despillEdgeRgba(
+  out: Uint8Array,
+  width: number,
+  height: number,
+  background: Uint8Array,
+  seeds: ReadonlyArray<readonly [number, number, number]>,
+): void {
+  const total = width * height;
+  const dist = new Uint8Array(total).fill(255);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+  for (let p = 0; p < total; p++) {
+    if (background[p]) {
+      dist[p] = 0;
+      queue[tail++] = p;
+    }
+  }
+  if (tail === 0 || tail === total) return;
+  while (head < tail) {
+    const p = queue[head++]!;
+    const d = dist[p]!;
+    if (d >= DESPILL_SEARCH_PX) continue;
+    const x = p % width;
+    const y = (p - x) / width;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= height) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if ((dx === 0 && dy === 0) || nx < 0 || nx >= width) continue;
+        const n = ny * width + nx;
+        if (dist[n]! <= d + 1) continue;
+        dist[n] = d + 1;
+        queue[tail++] = n;
+      }
+    }
+  }
+  const src = new Uint8Array(out);
+  for (let p = 0; p < total; p++) {
+    const d = dist[p]!;
+    if (d < 1 || d > DESPILL_RING_PX) continue;
+    const idx = p * 4;
+    if (src[idx + 3] === 0) continue;
+    const c0 = src[idx]!;
+    const c1 = src[idx + 1]!;
+    const c2 = src[idx + 2]!;
+    let bg = seeds[0]!;
+    let bestBg = Infinity;
+    for (const s of seeds) {
+      const sd = Math.max(Math.abs(c0 - s[0]), Math.abs(c1 - s[1]), Math.abs(c2 - s[2]));
+      if (sd < bestBg) {
+        bestBg = sd;
+        bg = s;
+      }
+    }
+    const x = p % width;
+    const y = (p - x) / width;
+    let f0 = 0;
+    let f1 = 0;
+    let f2 = 0;
+    let count = 0;
+    for (let dy = -DESPILL_SEARCH_PX; dy <= DESPILL_SEARCH_PX; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= height) continue;
+      for (let dx = -DESPILL_SEARCH_PX; dx <= DESPILL_SEARCH_PX; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= width) continue;
+        const n = ny * width + nx;
+        if (dist[n]! <= DESPILL_RING_PX || src[n * 4 + 3] === 0) continue;
+        f0 += src[n * 4]!;
+        f1 += src[n * 4 + 1]!;
+        f2 += src[n * 4 + 2]!;
+        count++;
+      }
+    }
+    if (count > 0) {
+      f0 /= count;
+      f1 /= count;
+      f2 /= count;
+      const v0 = f0 - bg[0];
+      const v1 = f1 - bg[1];
+      const v2 = f2 - bg[2];
+      const vv = v0 * v0 + v1 * v1 + v2 * v2;
+      if (vv < 64) continue;
+      const e0 = c0 - bg[0];
+      const e1 = c1 - bg[1];
+      const e2 = c2 - bg[2];
+      const coverage = Math.max(0, Math.min(1, (e0 * v0 + e1 * v1 + e2 * v2) / vv));
+      if (coverage >= 1) continue;
+      // Only treat pixels that really lie on the bg→subject blend line as spill (keeps outlines/details).
+      const residual = Math.max(
+        Math.abs(e0 - coverage * v0),
+        Math.abs(e1 - coverage * v1),
+        Math.abs(e2 - coverage * v2),
+      );
+      if (residual > 48) continue;
+      if (coverage < 0.04) {
+        out[idx + 3] = 0;
+        continue;
+      }
+      out[idx] = Math.max(0, Math.min(255, Math.round(bg[0] + e0 / coverage)));
+      out[idx + 1] = Math.max(0, Math.min(255, Math.round(bg[1] + e1 / coverage)));
+      out[idx + 2] = Math.max(0, Math.min(255, Math.round(bg[2] + e2 / coverage)));
+      out[idx + 3] = Math.round(src[idx + 3]! * coverage);
+    } else {
+      // Thin features without a solid interior: classic key-channel suppression for chromatic keys.
+      const maxKey = Math.max(bg[0], bg[1], bg[2]);
+      const minKey = Math.min(bg[0], bg[1], bg[2]);
+      if (maxKey - minKey < 40) continue;
+      const k = bg[0] === maxKey ? 0 : bg[1] === maxKey ? 1 : 2;
+      const channels = [c0, c1, c2];
+      const others = channels.filter((_, i) => i !== k);
+      const limit = Math.max(others[0]!, others[1]!);
+      if (channels[k]! > limit) out[idx + k] = limit;
+    }
+  }
 }
 
 export function cropRgba(img: DecodedRgbaImage, x: number, y: number, w: number, h: number): DecodedRgbaImage {
@@ -1924,7 +2106,403 @@ export function resizeRgba(
   return { width: w, height: h, rgba: out };
 }
 
+export type SpriteFrameAnchor = "bottom-center" | "center";
 
+export interface NormalizeSpriteFramesOptions {
+  cols: number;
+  rows: number;
+  /** Where each frame's subject is pinned on the shared canvas. Default "bottom-center" (feet on one baseline). */
+  anchor?: SpriteFrameAnchor;
+  /** Transparent margin added around the union box on every side. Default 1. */
+  padding?: number;
+  /** Pixels with alpha <= threshold are ignored when measuring a frame (filters AI haze). Default 8. */
+  alphaThreshold?: number;
+}
+
+export interface NormalizeSpriteFramesResult {
+  image: DecodedRgbaImage;
+  cols: number;
+  rows: number;
+  frameCount: number;
+  emptyFrameCount: number;
+  frameWidth: number;
+  frameHeight: number;
+  anchor: SpriteFrameAnchor;
+  /** Shared anchor pixel inside every output frame. */
+  anchorPx: { x: number; y: number };
+  /** Largest pairwise distance between per-frame anchors before / after normalization. */
+  maxAnchorDriftBeforePx: number;
+  maxAnchorDriftAfterPx: number;
+}
+
+interface FrameBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+function scanFrameBox(
+  img: DecodedRgbaImage, x0: number, y0: number, w: number, h: number, alphaThreshold: number,
+): FrameBox | undefined {
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    const row = (y0 + y) * img.width;
+    for (let x = 0; x < w; x++) {
+      if (img.rgba[(row + x0 + x) * 4 + 3]! > alphaThreshold) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  return maxX < 0 ? undefined : { minX, minY, maxX, maxY };
+}
+
+function frameAnchor(box: FrameBox, anchor: SpriteFrameAnchor): { x: number; y: number } {
+  const x = Math.floor((box.minX + box.maxX + 1) / 2);
+  const y = anchor === "bottom-center" ? box.maxY + 1 : Math.floor((box.minY + box.maxY + 1) / 2);
+  return { x, y };
+}
+
+function maxPairwiseDistance(points: ReadonlyArray<{ x: number; y: number }>): number {
+  let best = 0;
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      const d = Math.hypot(points[i]!.x - points[j]!.x, points[i]!.y - points[j]!.y);
+      if (d > best) best = d;
+    }
+  }
+  return Math.round(best * 1000) / 1000;
+}
+
+function assertGridDivides(img: DecodedRgbaImage, cols: number, rows: number): void {
+  if (![cols, rows].every((n) => Number.isInteger(n) && n >= 1 && n <= 32)) {
+    throw new Error("Grid rows and columns must be integers from 1 through 32");
+  }
+  if (img.width % cols !== 0 || img.height % rows !== 0) {
+    throw new Error(`Grid ${cols}x${rows} must evenly divide the ${img.width}x${img.height} image`);
+  }
+}
+
+/**
+ * Re-registers every cell of a sprite sheet onto one shared, equally sized frame canvas so the
+ * subject's anchor (feet or centre) no longer jitters between frames. Cell content is copied
+ * verbatim (no resampling), only translated by whole pixels.
+ */
+export function normalizeSpriteFramesRgba(
+  img: DecodedRgbaImage,
+  opts: NormalizeSpriteFramesOptions,
+): NormalizeSpriteFramesResult {
+  const { cols, rows } = opts;
+  assertGridDivides(img, cols, rows);
+  const anchor: SpriteFrameAnchor = opts.anchor ?? "bottom-center";
+  if (anchor !== "bottom-center" && anchor !== "center") {
+    throw new Error(`normalize_frames anchor must be "bottom-center" or "center" (got "${String(anchor)}")`);
+  }
+  const padding = Math.max(0, Math.min(64, Math.round(opts.padding ?? 1)));
+  const alphaThreshold = Math.max(0, Math.min(254, Math.round(opts.alphaThreshold ?? 8)));
+  const cellW = img.width / cols;
+  const cellH = img.height / rows;
+  const frames: Array<{ col: number; row: number; box?: FrameBox; anchor?: { x: number; y: number } }> = [];
+  let maxLeft = 0;
+  let maxRight = 0;
+  let maxUp = 0;
+  let maxDown = 0;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const box = scanFrameBox(img, c * cellW, r * cellH, cellW, cellH, alphaThreshold);
+      if (!box) {
+        frames.push({ col: c, row: r });
+        continue;
+      }
+      const a = frameAnchor(box, anchor);
+      maxLeft = Math.max(maxLeft, a.x - box.minX);
+      maxRight = Math.max(maxRight, box.maxX + 1 - a.x);
+      maxUp = Math.max(maxUp, a.y - box.minY);
+      maxDown = Math.max(maxDown, box.maxY + 1 - a.y);
+      frames.push({ col: c, row: r, box, anchor: a });
+    }
+  }
+  const measured = frames.filter((f) => f.anchor !== undefined);
+  if (measured.length === 0) {
+    throw new Error("normalize_frames found no visible pixels in any frame (is the sheet fully transparent?)");
+  }
+  const halfW = Math.max(maxLeft, maxRight, 1);
+  const frameWidth = 2 * halfW + 2 * padding;
+  let anchorY: number;
+  let frameHeight: number;
+  if (anchor === "bottom-center") {
+    anchorY = padding + Math.max(maxUp, 1);
+    frameHeight = anchorY + maxDown + padding;
+  } else {
+    const halfH = Math.max(maxUp, maxDown, 1);
+    anchorY = padding + halfH;
+    frameHeight = 2 * halfH + 2 * padding;
+  }
+  const anchorX = padding + halfW;
+  const outW = frameWidth * cols;
+  const outH = frameHeight * rows;
+  assertImageDimensions(outW, outH);
+  const out = new Uint8Array(outW * outH * 4);
+  for (const f of frames) {
+    if (!f.box || !f.anchor) continue;
+    const dx = anchorX - f.anchor.x;
+    const dy = anchorY - f.anchor.y;
+    // Copy the full cell (including faint haze below the alpha threshold), clipped to the new frame.
+    for (let y = 0; y < cellH; y++) {
+      const ty = y + dy;
+      if (ty < 0 || ty >= frameHeight) continue;
+      for (let x = 0; x < cellW; x++) {
+        const tx = x + dx;
+        if (tx < 0 || tx >= frameWidth) continue;
+        const s = ((f.row * cellH + y) * img.width + f.col * cellW + x) * 4;
+        if (img.rgba[s + 3] === 0) continue;
+        const d = ((f.row * frameHeight + ty) * outW + f.col * frameWidth + tx) * 4;
+        out[d] = img.rgba[s]!;
+        out[d + 1] = img.rgba[s + 1]!;
+        out[d + 2] = img.rgba[s + 2]!;
+        out[d + 3] = img.rgba[s + 3]!;
+      }
+    }
+  }
+  const image: DecodedRgbaImage = { width: outW, height: outH, rgba: out };
+  // Measure the result instead of trusting the arithmetic above.
+  const afterAnchors: Array<{ x: number; y: number }> = [];
+  for (const f of frames) {
+    if (!f.anchor) continue;
+    const box = scanFrameBox(image, f.col * frameWidth, f.row * frameHeight, frameWidth, frameHeight, alphaThreshold);
+    if (box) afterAnchors.push(frameAnchor(box, anchor));
+  }
+  return {
+    image,
+    cols,
+    rows,
+    frameCount: cols * rows,
+    emptyFrameCount: frames.length - measured.length,
+    frameWidth,
+    frameHeight,
+    anchor,
+    anchorPx: { x: anchorX, y: anchorY },
+    maxAnchorDriftBeforePx: maxPairwiseDistance(measured.map((f) => f.anchor!)),
+    maxAnchorDriftAfterPx: maxPairwiseDistance(afterAnchors),
+  };
+}
+
+/**
+ * Mean absolute RGB difference (0..255) across the wrap-around seams: right column vs left
+ * column plus bottom row vs top row. 0 means the tile repeats with no visible edge.
+ */
+export function measureTileSeamError(img: DecodedRgbaImage): number {
+  const { width: w, height: h, rgba } = img;
+  let sum = 0;
+  let count = 0;
+  for (let y = 0; y < h; y++) {
+    const a = (y * w + w - 1) * 4;
+    const b = y * w * 4;
+    for (let c = 0; c < 3; c++) sum += Math.abs(rgba[a + c]! - rgba[b + c]!);
+    count += 3;
+  }
+  for (let x = 0; x < w; x++) {
+    const a = ((h - 1) * w + x) * 4;
+    const b = x * 4;
+    for (let c = 0; c < 3; c++) sum += Math.abs(rgba[a + c]! - rgba[b + c]!);
+    count += 3;
+  }
+  return count === 0 ? 0 : Math.round((sum / count) * 1000) / 1000;
+}
+
+export interface MakeTileableOptions {
+  /** Fraction of each axis cross-faded across the seam. Default 0.15, clamped to 0.02..0.5. */
+  blendFraction?: number;
+}
+
+export interface MakeTileableResult {
+  image: DecodedRgbaImage;
+  blendFraction: number;
+  blendPixelsX: number;
+  blendPixelsY: number;
+  seamErrorBefore: number;
+  seamErrorAfter: number;
+}
+
+function crossfadeWrapAxis(img: DecodedRgbaImage, band: number, axis: "x" | "y"): DecodedRgbaImage {
+  const { width: w, height: h, rgba } = img;
+  const outW = axis === "x" ? w - band : w;
+  const outH = axis === "y" ? h - band : h;
+  const out = new Uint8Array(outW * outH * 4);
+  const len = axis === "x" ? w : h;
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const i = axis === "x" ? x : y;
+      const d = (y * outW + x) * 4;
+      const s = (y * w + x) * 4;
+      if (i >= band) {
+        out[d] = rgba[s]!;
+        out[d + 1] = rgba[s + 1]!;
+        out[d + 2] = rgba[s + 2]!;
+        out[d + 3] = rgba[s + 3]!;
+        continue;
+      }
+      // Fade from the content just past the far edge (len-band+i) into the near-edge content (i):
+      // the new last pixel (len-band-1) and new first pixel (len-band) were source neighbours.
+      const t0 = (i + 0.5) / band;
+      const t = t0 * t0 * (3 - 2 * t0);
+      const far = axis === "x" ? (y * w + (len - band + i)) * 4 : ((len - band + i) * w + x) * 4;
+      for (let c = 0; c < 4; c++) out[d + c] = Math.round(rgba[far + c]! * (1 - t) + rgba[s + c]! * t);
+    }
+  }
+  return { width: outW, height: outH, rgba: out };
+}
+
+function resizeWrapBilinear(img: DecodedRgbaImage, w: number, h: number): DecodedRgbaImage {
+  const out = new Uint8Array(w * h * 4);
+  const mod = (v: number, m: number) => ((v % m) + m) % m;
+  for (let y = 0; y < h; y++) {
+    const gy = ((y + 0.5) * img.height) / h - 0.5;
+    const fy0 = Math.floor(gy);
+    const fy = gy - fy0;
+    const y0 = mod(fy0, img.height);
+    const y1 = mod(fy0 + 1, img.height);
+    for (let x = 0; x < w; x++) {
+      const gx = ((x + 0.5) * img.width) / w - 0.5;
+      const fx0 = Math.floor(gx);
+      const fx = gx - fx0;
+      const x0 = mod(fx0, img.width);
+      const x1 = mod(fx0 + 1, img.width);
+      const i00 = (y0 * img.width + x0) * 4;
+      const i10 = (y0 * img.width + x1) * 4;
+      const i01 = (y1 * img.width + x0) * 4;
+      const i11 = (y1 * img.width + x1) * 4;
+      const d = (y * w + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        out[d + c] = Math.round(
+          img.rgba[i00 + c]! * (1 - fx) * (1 - fy) + img.rgba[i10 + c]! * fx * (1 - fy) +
+            img.rgba[i01 + c]! * (1 - fx) * fy + img.rgba[i11 + c]! * fx * fy,
+        );
+      }
+    }
+  }
+  return { width: w, height: h, rgba: out };
+}
+
+/**
+ * Turns a texture into a seamlessly repeating tile of the same size: cross-fades a band of
+ * `blendFraction` across each wrap seam, then resamples back with wrap-aware bilinear filtering.
+ */
+export function makeTileableRgba(img: DecodedRgbaImage, opts: MakeTileableOptions = {}): MakeTileableResult {
+  const { width, height } = img;
+  if (width < 4 || height < 4) throw new Error(`make_tileable needs at least a 4x4 image (got ${width}x${height})`);
+  const raw = opts.blendFraction ?? 0.15;
+  if (!Number.isFinite(raw)) throw new Error("make_tileable blendFraction must be a finite number");
+  const blendFraction = Math.max(0.02, Math.min(0.5, raw));
+  const bandX = Math.max(1, Math.min(Math.floor(width / 2), Math.round(width * blendFraction)));
+  const bandY = Math.max(1, Math.min(Math.floor(height / 2), Math.round(height * blendFraction)));
+  const blended = crossfadeWrapAxis(crossfadeWrapAxis(img, bandX, "x"), bandY, "y");
+  const image = resizeWrapBilinear(blended, width, height);
+  return {
+    image,
+    blendFraction,
+    blendPixelsX: bandX,
+    blendPixelsY: bandY,
+    seamErrorBefore: measureTileSeamError(img),
+    seamErrorAfter: measureTileSeamError(image),
+  };
+}
+
+export interface DerivePbrOptions {
+  /** Height-to-slope gain for the normal map. Default 2. */
+  normalStrength?: number;
+  /** Green-channel convention. "opengl" (Y+ up, Three.js/Godot/Blender) by default; "directx" flips green. */
+  normalConvention?: "opengl" | "directx";
+}
+
+export interface DerivePbrResult {
+  normal: DecodedRgbaImage;
+  roughness: DecodedRgbaImage;
+  normalStrength: number;
+  normalConvention: "opengl" | "directx";
+  meanRoughness: number;
+  /** Mean deviation of the encoded normals from flat (0 = perfectly flat surface, 1 = horizontal). */
+  meanNormalTilt: number;
+}
+
+/**
+ * Derives a tangent-space normal map and a roughness map from an albedo texture using a
+ * 3x3 Sobel operator on luminance height with wrap-around sampling, so tileable inputs stay tileable.
+ */
+export function derivePbrMapsRgba(img: DecodedRgbaImage, opts: DerivePbrOptions = {}): DerivePbrResult {
+  const { width: w, height: h, rgba } = img;
+  assertImageDimensions(w, h);
+  const strengthRaw = opts.normalStrength ?? 2;
+  if (!Number.isFinite(strengthRaw)) throw new Error("derive_pbr normalStrength must be a finite number");
+  const normalStrength = Math.max(0, Math.min(32, strengthRaw));
+  const normalConvention = opts.normalConvention ?? "opengl";
+  if (normalConvention !== "opengl" && normalConvention !== "directx") {
+    throw new Error(`derive_pbr normalConvention must be "opengl" or "directx" (got "${String(normalConvention)}")`);
+  }
+  const height = new Float32Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    height[p] = (0.2126 * rgba[p * 4]! + 0.7152 * rgba[p * 4 + 1]! + 0.0722 * rgba[p * 4 + 2]!) / 255;
+  }
+  const at = (x: number, y: number) => height[((y + h) % h) * w + ((x + w) % w)]!;
+  const normal = new Uint8Array(w * h * 4);
+  const rough = new Uint8Array(w * h * 4);
+  const greenSign = normalConvention === "opengl" ? 1 : -1;
+  let roughSum = 0;
+  let tiltSum = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = at(x - 1, y - 1);
+      const tc = at(x, y - 1);
+      const tr = at(x + 1, y - 1);
+      const ml = at(x - 1, y);
+      const mr = at(x + 1, y);
+      const bl = at(x - 1, y + 1);
+      const bc = at(x, y + 1);
+      const br = at(x + 1, y + 1);
+      const gx = tr + 2 * mr + br - (tl + 2 * ml + bl);
+      const gy = bl + 2 * bc + br - (tl + 2 * tc + tr);
+      // Image y grows downward; OpenGL tangent space has +Y up, so a height rising downward tilts +Y.
+      let nx = -gx * normalStrength;
+      let ny = greenSign * gy * normalStrength;
+      let nz = 1;
+      const len = Math.hypot(nx, ny, nz);
+      nx /= len;
+      ny /= len;
+      nz /= len;
+      const p = (y * w + x) * 4;
+      normal[p] = Math.round((nx * 0.5 + 0.5) * 255);
+      normal[p + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      normal[p + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normal[p + 3] = 255;
+      tiltSum += 1 - nz;
+      const lum = height[y * w + x]!;
+      const gradient = Math.min(1, Math.hypot(gx, gy) / (4 * Math.SQRT2));
+      // Dark crevices and high-frequency detail read rougher; bright smooth areas read glossier.
+      const r = Math.max(0.04, Math.min(1, 0.3 + 0.45 * (1 - lum) + 0.6 * gradient));
+      roughSum += r;
+      const rv = Math.round(r * 255);
+      rough[p] = rv;
+      rough[p + 1] = rv;
+      rough[p + 2] = rv;
+      rough[p + 3] = 255;
+    }
+  }
+  const n = w * h;
+  return {
+    normal: { width: w, height: h, rgba: normal },
+    roughness: { width: w, height: h, rgba: rough },
+    normalStrength,
+    normalConvention,
+    meanRoughness: Math.round((roughSum / n) * 1000) / 1000,
+    meanNormalTilt: Math.round((tiltSum / n) * 1000) / 1000,
+  };
+}
 
 export function downscalePngDataUrlForAi(dataUrl: string, maxLongEdge = 640): string {
   const m = /^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
@@ -1947,7 +2525,16 @@ export function downscalePngDataUrlForAi(dataUrl: string, maxLongEdge = 640): st
 }
 
 export interface ImageProcessArgs {
-  op: "bg_remove" | "trim" | "crop" | "resize" | "grid_split" | "fix_pixel_art";
+  op:
+    | "bg_remove"
+    | "trim"
+    | "crop"
+    | "resize"
+    | "grid_split"
+    | "fix_pixel_art"
+    | "normalize_frames"
+    | "make_tileable"
+    | "derive_pbr";
   inputPath: string;
   outputPath?: string;
   outputDir?: string;
@@ -1970,6 +2557,49 @@ export interface ImageProcessArgs {
   targetHeight?: number;
   mergeDistance?: number;
   preserveScale?: boolean;
+  /** bg_remove: un-mix background-coloured fringes on the subject rim. */
+  despill?: boolean;
+  /** bg_remove: also clear background-coloured holes enclosed by the subject. */
+  removeInteriorHoles?: boolean;
+  /** normalize_frames: shared anchor, default "bottom-center". */
+  anchor?: SpriteFrameAnchor;
+  /** normalize_frames: alpha threshold used to measure frame bounds (default 8). */
+  alphaThreshold?: number;
+  /** make_tileable: cross-fade band fraction (default 0.15). */
+  blendFraction?: number;
+  /** derive_pbr: output path of the tangent-space normal map (default `<input>_normal.png`). */
+  normalOutputPath?: string;
+  /** derive_pbr: output path of the roughness map (default `<input>_roughness.png`). */
+  roughnessOutputPath?: string;
+  /** derive_pbr: slope gain (default 2). */
+  normalStrength?: number;
+  /** derive_pbr: "opengl" (default) or "directx" green channel. */
+  normalConvention?: "opengl" | "directx";
+}
+
+function optionalImageNumber(args: ImageProcessArgs, key: keyof ImageProcessArgs): number | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Image processing ${String(key)} must be a finite number`);
+  }
+  return value;
+}
+
+function optionalImageBoolean(args: ImageProcessArgs, key: keyof ImageProcessArgs): boolean | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw new Error(`Image processing ${String(key)} must be a boolean`);
+  return value;
+}
+
+function resolvePngOutput(raw: string | undefined, fallback: string, key: string): string {
+  const trimmed = raw?.trim();
+  const resolved = assertTrackedSourcePath(trimmed ? trimmed : fallback);
+  if (!resolved.toLowerCase().endsWith(".png")) {
+    throw new Error(`Image processing ${key} must end with .png (got "${resolved}")`);
+  }
+  return resolved;
 }
 
 type ImageWorkspaceOps = MinimalWorkspaceOps & Partial<Pick<RestrictedWorkspaceOps, "statFile" | "updateJsonFile">>;
@@ -2023,7 +2653,50 @@ export async function processImageInWorkspace(
   const safeOutput = args.outputPath?.trim() ? assertTrackedSourcePath(args.outputPath.trim()) : undefined;
   const safeOutputDir = args.outputDir?.trim() ? assertTrackedSourcePath(args.outputDir.trim()) : undefined;
   const keyColor = args.keyColorHex === undefined ? undefined : parseRgbHexColor(args.keyColorHex);
+  const despill = optionalImageBoolean(args, "despill");
+  const removeInteriorHoles = optionalImageBoolean(args, "removeInteriorHoles");
+  const alphaThreshold = optionalImageNumber(args, "alphaThreshold");
+  const blendFraction = optionalImageNumber(args, "blendFraction");
+  const normalStrength = optionalImageNumber(args, "normalStrength");
   const decoded = decodeImageRgba(await ops.readBytes(safeInput, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) }));
+
+  if (args.op === "derive_pbr") {
+    const base = safeInput.replace(/\.(?:png|jpe?g|webp)$/i, "");
+    const normalPath = resolvePngOutput(args.normalOutputPath, `${base}_normal.png`, "normalOutputPath");
+    const roughnessPath = resolvePngOutput(args.roughnessOutputPath, `${base}_roughness.png`, "roughnessOutputPath");
+    if (normalPath.toLowerCase() === roughnessPath.toLowerCase()) {
+      throw new Error("derive_pbr normalOutputPath and roughnessOutputPath must differ");
+    }
+    const pbr = derivePbrMapsRgba(decoded, {
+      ...(normalStrength !== undefined ? { normalStrength } : {}),
+      ...(args.normalConvention !== undefined ? { normalConvention: args.normalConvention } : {}),
+    });
+    const normalPng = encodePngRgba(pbr.normal);
+    const roughnessPng = encodePngRgba(pbr.roughness);
+    signal?.throwIfAborted();
+    const written: string[] = [];
+    try {
+      await ops.writeBytes(normalPath, normalPng, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
+      written.push(normalPath);
+      await ops.writeBytes(roughnessPath, roughnessPng, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
+      written.push(roughnessPath);
+    } finally {
+      if (!signal?.aborted) await reconcileWrittenImages(ops, written, signal);
+    }
+    return {
+      op: "derive_pbr",
+      inputPath: safeInput,
+      normalOutputPath: normalPath,
+      roughnessOutputPath: roughnessPath,
+      width: decoded.width,
+      height: decoded.height,
+      normalStrength: pbr.normalStrength,
+      normalConvention: pbr.normalConvention,
+      meanRoughness: pbr.meanRoughness,
+      meanNormalTilt: pbr.meanNormalTilt,
+      bytes: normalPng.byteLength + roughnessPng.byteLength,
+    };
+  }
 
   if (args.op === "grid_split") {
     const cols = args.cols ?? 1;
@@ -2118,13 +2791,65 @@ export async function processImageInWorkspace(
   }
   let resultImg: DecodedRgbaImage;
   const extra: Record<string, unknown> = {};
+  let pendingAtlas: { path: string; json: SpriteAtlasJson } | undefined;
 
   if (args.op === "bg_remove") {
     resultImg = removeBackgroundRgba(decoded, {
       ...(args.tolerance !== undefined ? { tolerance: args.tolerance } : {}),
       ...(keyColor ? { keyColor } : {}),
       ...(args.feather !== undefined ? { feather: args.feather } : {}),
+      ...(despill !== undefined ? { despill } : {}),
+      ...(removeInteriorHoles !== undefined ? { removeInteriorHoles } : {}),
     });
+    if (despill) extra.despill = true;
+    if (removeInteriorHoles) extra.removeInteriorHoles = true;
+  } else if (args.op === "normalize_frames") {
+    const cols = args.cols ?? 1;
+    const rows = args.rows ?? 1;
+    const normalized = normalizeSpriteFramesRgba(decoded, {
+      cols,
+      rows,
+      ...(args.anchor !== undefined ? { anchor: args.anchor } : {}),
+      ...(args.padding !== undefined ? { padding: args.padding } : {}),
+      ...(alphaThreshold !== undefined ? { alphaThreshold } : {}),
+    });
+    resultImg = normalized.image;
+    extra.cols = normalized.cols;
+    extra.rows = normalized.rows;
+    extra.anchor = normalized.anchor;
+    extra.anchorPx = normalized.anchorPx;
+    extra.frameCount = normalized.frameCount;
+    extra.emptyFrameCount = normalized.emptyFrameCount;
+    extra.frameWidth = normalized.frameWidth;
+    extra.frameHeight = normalized.frameHeight;
+    extra.maxAnchorDriftBeforePx = normalized.maxAnchorDriftBeforePx;
+    extra.maxAnchorDriftAfterPx = normalized.maxAnchorDriftAfterPx;
+    if (args.emitAtlasJson) {
+      const prefix =
+        (args.prefix ?? path.posix.basename(outPath).replace(/\.png$/i, "")).replace(/[^a-zA-Z0-9_-]/g, "_") || "frame";
+      const atlasPath = assertTrackedSourcePath(args.atlasPath?.trim() || outPath.replace(/\.png$/i, ".atlas.json"));
+      if (!atlasPath.toLowerCase().endsWith(".json")) {
+        throw new Error(`Image processing atlasPath must end with .json (got "${atlasPath}")`);
+      }
+      const atlas = emitAtlasJson({
+        imagePath: outPath, atlasPath, imageWidth: resultImg.width, imageHeight: resultImg.height, cols, rows, prefix,
+      });
+      const pivot = {
+        x: normalized.anchorPx.x / normalized.frameWidth,
+        y: normalized.anchorPx.y / normalized.frameHeight,
+      };
+      for (const entry of Object.values(atlas.frames)) entry.pivot = pivot;
+      extra.atlasPath = atlasPath;
+      pendingAtlas = { path: atlasPath, json: atlas };
+    }
+  } else if (args.op === "make_tileable") {
+    const tiled = makeTileableRgba(decoded, blendFraction !== undefined ? { blendFraction } : {});
+    resultImg = tiled.image;
+    extra.blendFraction = tiled.blendFraction;
+    extra.blendPixelsX = tiled.blendPixelsX;
+    extra.blendPixelsY = tiled.blendPixelsY;
+    extra.seamErrorBefore = tiled.seamErrorBefore;
+    extra.seamErrorAfter = tiled.seamErrorAfter;
   } else if (args.op === "trim") {
     const trimmed = trimTransparentRgba(decoded, args.padding ?? 0);
     resultImg = trimmed.image;
@@ -2158,6 +2883,14 @@ export async function processImageInWorkspace(
   const encoded = encodePngRgba(resultImg);
   signal?.throwIfAborted();
   await ops.writeBytes(outPath, encoded, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
+  if (pendingAtlas) {
+    signal?.throwIfAborted();
+    await ops.writeBytes(
+      pendingAtlas.path,
+      Buffer.from(`${JSON.stringify(pendingAtlas.json, null, 2)}\n`, "utf8"),
+      { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) },
+    );
+  }
   await reconcileWrittenImages(ops, [outPath], signal);
   return {
     op: args.op,

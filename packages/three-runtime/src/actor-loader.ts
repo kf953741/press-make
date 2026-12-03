@@ -15,7 +15,105 @@ export interface LoadedGlbAsset {
   readonly boneCount: number;
   readonly poseController: HumanoidPoseController | null;
   readonly contract: ActorContract | null;
+  /**
+   * Skeletal/node animation clips authored in the GLB (`gltf.animations`). Empty for fallback roots
+   * unless the fallback builder supplies its own clips. Feed into `createActorAnimationGraph(root, animations)`.
+   */
+  readonly animations: readonly THREE.AnimationClip[];
   dispose(): void;
+}
+
+export interface ConfiguredGltfLoaderOptions {
+  /** Attach three's bundled `MeshoptDecoder` for `EXT_meshopt_compression` GLBs (default true). */
+  readonly meshopt?: boolean;
+  readonly manager?: THREE.LoadingManager;
+}
+
+interface MeshoptDecoderLike {
+  readonly supported?: boolean;
+  readonly ready?: Promise<void>;
+  decodeGltfBufferAsync?: (
+    count: number,
+    size: number,
+    source: Uint8Array,
+    mode: string,
+    filter?: string,
+  ) => Promise<Uint8Array>;
+  decodeGltfBuffer?: (
+    target: Uint8Array,
+    count: number,
+    size: number,
+    source: Uint8Array,
+    mode: string,
+    filter?: string,
+  ) => void;
+}
+
+let meshoptDecoderPromise: Promise<MeshoptDecoderLike | null> | null = null;
+let cachedMeshoptDecoder: MeshoptDecoderLike | null = null;
+
+/** Lazily resolve three's bundled meshopt WASM decoder. Resolves null when WebAssembly is unavailable. */
+export function loadMeshoptDecoder(): Promise<MeshoptDecoderLike | null> {
+  if (!meshoptDecoderPromise) {
+    meshoptDecoderPromise = (async () => {
+      try {
+        const mod = (await import("three/addons/libs/meshopt_decoder.module.js")) as unknown as {
+          readonly MeshoptDecoder?: MeshoptDecoderLike;
+        };
+        const decoder = mod.MeshoptDecoder;
+        if (!decoder || decoder.supported === false) return null;
+        if (decoder.ready) await decoder.ready;
+        cachedMeshoptDecoder = decoder;
+        return decoder;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return meshoptDecoderPromise;
+}
+
+function createLazyMeshoptAdapter(): MeshoptDecoderLike {
+  void loadMeshoptDecoder();
+  return {
+    supported: true,
+    get ready() {
+      return loadMeshoptDecoder().then((decoder) => decoder?.ready);
+    },
+    async decodeGltfBufferAsync(count, size, source, mode, filter) {
+      const decoder = await loadMeshoptDecoder();
+      if (!decoder || decoder.supported === false) {
+        throw new Error("MeshoptDecoder unavailable in this runtime");
+      }
+      if (decoder.decodeGltfBufferAsync) {
+        return decoder.decodeGltfBufferAsync(count, size, source, mode, filter);
+      }
+      if (decoder.decodeGltfBuffer) {
+        if (decoder.ready) await decoder.ready;
+        const out = new Uint8Array(count * size);
+        decoder.decodeGltfBuffer(out, count, size, source, mode, filter);
+        return out;
+      }
+      throw new Error("MeshoptDecoder missing decode implementation");
+    },
+  };
+}
+
+/**
+ * Synchronously create a `GLTFLoader` with PressMake's standard decoders attached. Meshopt-compressed
+ * assets decode lazily through three's bundled WASM decoder without delaying `loadAsync()`; when
+ * WebAssembly is unavailable, plain GLBs still load cleanly.
+ */
+export function createConfiguredGltfLoader(options: ConfiguredGltfLoaderOptions = {}): GLTFLoader {
+  const loader = new GLTFLoader(options.manager);
+  if (options.meshopt !== false) {
+    if (cachedMeshoptDecoder) {
+      loader.setMeshoptDecoder(cachedMeshoptDecoder as Parameters<GLTFLoader["setMeshoptDecoder"]>[0]);
+    } else if (typeof WebAssembly === "object") {
+      loader.setMeshoptDecoder(createLazyMeshoptAdapter() as Parameters<GLTFLoader["setMeshoptDecoder"]>[0]);
+    }
+  }
+  return loader;
 }
 
 export interface LoadActorWithContractOptions {
@@ -27,8 +125,11 @@ export interface LoadActorWithContractOptions {
     sockets?: Record<string, THREE.Object3D>;
     poseController?: HumanoidPoseController | null;
     boneCount?: number;
+    animations?: readonly THREE.AnimationClip[];
   };
   readonly castShadow?: boolean;
+  /** Attach the meshopt decoder to the GLTFLoader (default true). */
+  readonly meshopt?: boolean;
   readonly receiveShadow?: boolean;
   readonly bindHumanoidPose?: boolean;
   readonly onReady?: (asset: LoadedGlbAsset) => void;
@@ -157,6 +258,7 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
     boneCount: fallback?.boneCount ?? countSceneBones(fallbackRoot),
     poseController: fallback?.poseController ?? null,
     contract: suppliedContract,
+    animations: fallback?.animations ? [...fallback.animations] : [],
     dispose: disposeOnce([fallbackRoot]),
   };
 
@@ -177,7 +279,7 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
       }
 
       if (disposed) return activeState;
-      const loader = new GLTFLoader();
+      const loader = createConfiguredGltfLoader({ meshopt: opts.meshopt ?? true });
       const gltf = await loader.loadAsync(opts.glbUrl);
       preparedScenes = [...new Set([gltf.scene, ...gltf.scenes])];
       if (disposed) {
@@ -220,6 +322,7 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
         boneCount: poseController ? Math.max(boneCount, poseController.bones.size) : boneCount,
         poseController,
         contract,
+        animations: Array.isArray(gltf.animations) ? [...gltf.animations] : [],
         dispose: disposeOnce([root, ...preparedScenes]),
       };
       const previous = activeState;

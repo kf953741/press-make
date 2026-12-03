@@ -1,0 +1,39 @@
+---
+name: combat-and-telemetry
+description: Character combat & locomotion (animation graph, IK, hit-stop/flinch, weapon ribbons, trauma camera) plus the full truthful telemetry, picking and audio snapshot contract for Three.js games.
+triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, shooter, shoot, hit, character, humanoid, walk, run, jump, platformer, adventure, action, rpg, souls, 战斗, 格斗, 动作, 打击, 敌人, 角色, 冒险, 射击, telemetry, custom-3d-runtime]
+---
+
+# three-3d-creator reference — Combat, characters & telemetry
+
+## A. Character animation stack (bottom → top)
+1. **Clips**: load GLBs through `loadActorWithContract` / `createHeroPresentation`; the loader now keeps `gltf.animations` (`LoadedGlbAsset.animations`).
+2. **Animation graph**: `createActorAnimationGraph(root, clips, options?)` (root `@pressmake/three-runtime`) binds semantic slots (`idle`, `walk`, `run`, `jump`, `fall`, `attack`, `hit`, `die`, `interact`; fuzzy names like `mixamo.com|Run`, `Walk_Loop`).
+   - Locomotion: `graph.transitionTo("run", { fadeSec: 0.18, timeScale: speed / runRefSpeed })`.
+   - One-shots: `graph.playOneShot("attack", { fadeIn: 0.06, fadeOut: 0.12, events: [{ at: 0.42, name: "hit_frame" }], onComplete })`; emit the hit window onto `ContactBus` from the event, never from a timer guess.
+   - `graph.update(dt)` returns `{ activeState, activeClipName, clipCount, isOneShotActive }` → publish as metrics. Call `dispose()` on teardown.
+3. **Procedural layer** (after the mixer): `createHumanoidPoseController` → `updateLocomotion(input, dt)` (stride-locked gait, zero drift when stationary), `enforceFootLock(left, right)`, `triggerHitStop(sec)`, `triggerHitFlinch(dir, intensity, sec)`; `solveTwoBoneIk` for hands on props; `createWeaponTrailRibbon` for swings.
+4. Clip-less procedural heroes: `createStylizedArticulatedRig` + pose controller (never a static statue as the player).
+
+## B. Hit feel budget (3D)
+| Tier | Hit-stop | Camera trauma | Flinch | Particles |
+|---|---|---|---|---|
+| Light (pickups, chip) | 45–60 ms | 0.12–0.2 | 0.3 | 6–10 |
+| Medium (standard hit) | 70–90 ms | 0.3–0.45 | 0.6 | 12–16 |
+| Heavy (finisher, boss) | 100–120 ms | 0.6–0.75 | 1.0 | 20–24 |
+- Camera: `createFollowCamera3C(...).addTrauma(amount)` (squared falloff, exponential decay, respects `reducedMotion`). For on-foot games prefer `createThirdPersonOrbitCamera` (spring-arm occlusion pull-in) or `createTopDownCamera` (look-ahead + bounds clamp); both support `autoPortraitFraming` and `occluders`.
+- Freeze only combatants during hit-stop (not UI/camera); buffer inputs during the freeze and replay on resume.
+- Every hit drives anim event → ContactBus → VFX + audio + trauma from the same tick.
+
+## C. Enemy readability
+- Telegraph ≥ 250 ms (wind-up pose + emissive flash or ground decal) before any damaging attack; distinct silhouettes per enemy class.
+- Keep the hero unoccluded: register walls/props as camera `occluders`; use `createCutawayController` for interior/diorama shots.
+
+## D. Telemetry, picking & audio contract
+1. Tag clickable objects with `userData.pressmakeObjectId` + `userData.pressmakeLabel` (and `userData.pressmakeSelectable` for the shell picker) for Raycaster picking and `initDormantPreviewBridge`.
+2. Report truthful `rendererBackend`, `degraded`, `activeBoneCount`/`animatedBoneDelta`, `footSlipMeters` (`<= 0.14`m), `attachmentErrorMeters` (`<= 0.25`m), `surfaceTrailPoints`, `contactEventsCount`; omit unmeasured metrics.
+3. Visual craft metrics in `window.__PRESSMAKE__.getSnapshot().metrics`: `postProcessActive` (`true`), `iblLoaded` (`true`), `lookPreset`, `renderCapabilityTier` (`high-desktop` | `balanced-laptop` | `mobile-portrait`), `heroAssetKind` (`"glb"` | `"kitbash"` | `"procedural-hero"`), `foregroundBoxCityRatio` (`0..0.35`).
+4. Audio: publish `audioMuted`, `audioUnlocked`, `audioContextState`, `audioCueCount`, `audioPeakDelta`, `audioOutputPeak` from `createLayeredAudioEngine().getTelemetry()` — the host measures real output and flags self-reported audio that is silent.
+5. Flat primitive metrics only (`number | string | boolean`); terminal phases map to `"cleared"` / `"failed"`; slider labels domain-specific; subtle dark scrims behind white HUD text.
+6. Keep a graceful Canvas2D fallback when `rt.renderer === null` without spoofing hardware rendering.
+7. Optional `window.__PRESSMAKE__.runSelfTests()` (sync or Promise) returning pass/fail checks for rule invariants; the playtest runner records it as `game_self_tests`.

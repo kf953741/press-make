@@ -59,6 +59,11 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(prompt).toContain("createFollowCamera3C");
     expect(prompt).toContain("low-three-quarter-drift");
     expect(prompt).toContain("createSignatureEffects");
+    expect(prompt).toContain("createThreeGameShell");
+    expect(prompt).toContain("createActorAnimationGraph");
+    expect(prompt).toContain("createThirdPersonOrbitCamera");
+    expect(prompt).toContain("createTopDownCamera");
+    expect(prompt).not.toContain("Lock 30s core loop");
 
     // Exact offline art-kit IDs + Voxa3D hero-first & wheel articulation check
     expect(prompt).toContain("pressmake_materialize_art_kit");
@@ -111,7 +116,27 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
       expect(prompt).toContain("### $3d-asset-pipeline");
     } else {
       expect(prompt).not.toContain("3D asset production:");
+      expect(prompt).toContain("2D asset production:");
+      expect(prompt).toContain("pressmake_image_process");
+      expect(prompt).toContain("normalize_frames");
+      expect(prompt).toContain("make_tileable");
+      expect(prompt).toContain("derive_pbr");
+      expect(prompt).toContain("AudioDirector");
+      expect(prompt).toContain("Juice2D");
+      expect(prompt).toContain("createStageDirectEditBridge");
     }
+  });
+
+  it("injects 2D image workflow onto 2D Godot templates without leaking Three.js or browser SDK symbols", () => {
+    const prompt = buildSystemPrompt(
+      makeProject({ engineId: "godot-4", skeletonId: "lantern-hopper", archetypeId: "godot-action-2d", name: "Lantern Hopper" }),
+      "## Constraints",
+    );
+    expect(prompt).toContain("2D asset production:");
+    expect(prompt).toContain("normalize_frames");
+    expect(prompt).toContain("make_tileable");
+    expect(prompt).toContain("derive_pbr");
+    expect(prompt).not.toMatch(/@pressmake\/three-runtime|@pressmake\/game-sdk|AudioDirector|Juice2D|createStageDirectEditBridge/);
   });
 
   it("preserves template Three.js runtime guidance on non-blank Three.js skeletons without blankGuidance", () => {

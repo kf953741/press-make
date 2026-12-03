@@ -13,7 +13,8 @@ import {
   inPageQualityInputTarget, withQualityGameplayInput,
 } from "./core-assertions.js";
 import {
-  analyzePngVisualMetrics, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality, persistViewportQualityFrames,
+  IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
+  analyzePngVisualMetrics, applyHostAudioObservation, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality, persistViewportQualityFrames,
   type ViewportQuality,
 } from "./quality-gate.js";
 
@@ -857,5 +858,207 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
     expect(collected.frames.playingTick).toBe(6);
     expect(collected.frames.actionTick).toBeGreaterThan(6);
     expect(collected.runtime.sceneAudit?.probeDetected).toBe(true);
+  });
+
+  it("collects visual frames, host audio, and UI layout audit for custom 2D and Godot games without breaking silent stubs", async () => {
+    const buildMockPage = (engineId: "phaser-2d" | "godot-4", opts?: { silentFakedAudio?: boolean; hostPeak?: number }) => {
+      let tick = 5;
+      const raf = new Map<number, () => void>();
+      let rafId = 0;
+      const context = createContext({
+        __PRESSMAKE_HOST_AUDIO_PROBE__: opts?.hostPeak !== undefined || opts?.silentFakedAudio
+          ? {
+              read: () => ({
+                contextsCreated: 1,
+                contextStates: ["running"],
+                destinationConnections: 1,
+                runningSamples: 10,
+                renderedSeconds: 0.3,
+                peak: opts?.hostPeak ?? 0,
+                meanRms: (opts?.hostPeak ?? 0) * 0.5,
+                maxRms: (opts?.hostPeak ?? 0) * 0.7,
+                activeTriggers: (opts?.hostPeak ?? 0) >= 0.005 ? 2 : 0,
+              }),
+            }
+          : undefined,
+        __PRESSMAKE__: {
+          getSnapshot: (): GameSnapshot => ({
+            schemaVersion: 1, phase: "playing", tick, seed: 42, sceneId: "custom-scene", recentEvents: [], objects: [],
+            metrics: opts?.silentFakedAudio
+              ? { audioContextState: "running", audioMuted: false, audioUnlocked: true, audioCueCount: tick, audioPeakDelta: 0.25 }
+              : {},
+          }),
+        },
+        requestAnimationFrame(cb: () => void) { raf.set(++rafId, cb); return rafId; },
+        cancelAnimationFrame(id: number) { raf.delete(id); },
+        setTimeout(finish: () => void) {
+          tick += 2;
+          for (const cb of [...raf.values()]) cb();
+          raf.clear();
+          finish();
+        },
+      });
+      context.window = context;
+      return { engineId, context };
+    };
+
+    // Custom Phaser 2D with real host-measured audio -> collects frames and promotes to deliverable
+    const phaser = buildMockPage("phaser-2d", { hostPeak: 0.22 });
+    const custom2dProfile: PlaytestProfile = {
+      ...BLANK_PROFILE, engineId: "phaser-2d", skeletonId: "blank", archetypeId: "custom-2d-runtime",
+      defaultSceneId: "custom-scene", viewports: BLANK_PROFILE.viewports.slice(0, 1),
+    };
+    const phaserRun = await collectViewportQuality({
+      viewport: "desktop", profile: custom2dProfile, seed: 42,
+      evaluate: async (script) => runInContext(script, phaser.context) as unknown,
+      capture: async (label) => makeRichScenePng(label === "playing" ? 0 : 12),
+      withGameplayInput: async (observe) => { await observe(); },
+    });
+    expect(phaserRun.frames.playingPng).toBeDefined();
+    expect(phaserRun.frames.actionPng).toBeDefined();
+    expect(phaserRun.frames.inputExercised).toBe(true);
+    expect(phaserRun.runtime.hostAudioVerified).toBe(true);
+    expect(phaserRun.runtime.audioCueCount).toBe(2);
+    const assessed2d = assessViewportQuality(
+      DIGEST, "2.0.0", custom2dProfile,
+      [{ ...environments[0]!, gameplayCanvasBackend: "canvas2d", renderMode: "software" }],
+      [phaserRun], true,
+    );
+    expect(assessed2d.archetypeId).toBe("custom-2d-runtime");
+    expect(assessed2d.tier).toBe("deliverable");
+
+    // Custom Godot with silent faked audio -> captures frames and records hostAudioVerified=false discrepancy warning
+    const godot = buildMockPage("godot-4", { silentFakedAudio: true, hostPeak: 0 });
+    const customGodotProfile: PlaytestProfile = {
+      ...BLANK_PROFILE, engineId: "godot-4", skeletonId: "blank",
+      defaultSceneId: "custom-godot-scene", viewports: BLANK_PROFILE.viewports.slice(0, 1),
+    };
+    const godotRun = await collectViewportQuality({
+      viewport: "desktop", profile: customGodotProfile, seed: 42,
+      evaluate: async (script) => runInContext(script, godot.context) as unknown,
+      capture: async (label) => makeRichScenePng(label === "playing" ? 0 : 12),
+    });
+    expect(godotRun.frames.playingPng).toBeDefined();
+    expect(godotRun.frames.actionPng).toBeDefined();
+    expect(godotRun.runtime.hostAudioVerified).toBe(false);
+    expect(godotRun.runtime.hostAudioDiscrepancy).toMatch(/silent output/i);
+    const assessedGodot = assessViewportQuality(
+      DIGEST, "2.0.0", customGodotProfile,
+      [{ ...environments[0]!, gameplayCanvasBackend: "webgl2", renderMode: "hardware" }],
+      [godotRun], true,
+    );
+    expect(assessedGodot.checks.find(c => c.id === "audio_responsiveness")?.detail).toContain("hostAudioVerified=false");
+
+    // Minimal blank/flat 2D stub WITHOUT audio stays unverified (not graybox_rejected), preserving legacy stub compatibility
+    const stubQuality = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: makeFlatGrayboxPng(), actionPng: makeFlatGrayboxPng() },
+      runtime: { rendererBackend: "canvas2d", degraded: false },
+    });
+    expect(stubQuality.tier).toBe("unverified");
+
+    // Silent faked audio on a unit fixture without AudioContext does not trigger a false warning
+    const silentUnitRt: Parameters<typeof applyHostAudioObservation>[0] = {
+      rendererBackend: "canvas2d", degraded: false, audioCueCount: 2, audioPeakDelta: 0.2,
+    };
+    applyHostAudioObservation(silentUnitRt, {
+      contextsCreated: 0, contextStates: [], destinationConnections: 0, runningSamples: 0,
+      renderedSeconds: 0, peak: 0, meanRms: 0, maxRms: 0, activeTriggers: 0,
+    });
+    expect(silentUnitRt.hostAudioVerified).toBeUndefined();
+  });
+
+  it("audits DOM UI layout for horizontal overflow, undersized touch controls (<36px), clipped HUD text, and overlapping controls", () => {
+    const runAudit = (opts: {
+      clientWidth: number;
+      scrollWidth: number;
+      elements: Array<{
+        tagName: string;
+        id?: string;
+        className?: string;
+        text?: string;
+        rect: { left: number; top: number; width: number; height: number };
+        clientWidth?: number;
+        scrollWidth?: number;
+        style?: Record<string, string>;
+        attrs?: Record<string, string>;
+      }>;
+    }) => {
+      const domElements = opts.elements.map((spec) => ({
+        tagName: spec.tagName,
+        id: spec.id ?? "",
+        className: spec.className ?? "",
+        hidden: false,
+        parentElement: null,
+        children: [],
+        childNodes: spec.text ? [{ nodeType: 3, textContent: spec.text }] : [],
+        textContent: spec.text ?? "",
+        clientWidth: spec.clientWidth ?? spec.rect.width,
+        scrollWidth: spec.scrollWidth ?? spec.rect.width,
+        clientHeight: spec.rect.height,
+        scrollHeight: spec.rect.height,
+        getBoundingClientRect: () => spec.rect,
+        hasAttribute: (name: string) => Boolean(spec.attrs && name in spec.attrs),
+        getAttribute: (name: string) => spec.attrs?.[name] ?? null,
+        closest: () => null,
+        contains: () => false,
+        _style: {
+          display: "block", visibility: "visible", opacity: "1", overflowX: "visible", overflowY: "visible",
+          textOverflow: "clip", touchAction: "auto", ...(spec.style ?? {}),
+        },
+      }));
+      const ctx = createContext({
+        innerWidth: opts.clientWidth,
+        innerHeight: 844,
+        document: {
+          documentElement: { clientWidth: opts.clientWidth, clientHeight: 844, scrollWidth: opts.scrollWidth },
+          body: { scrollWidth: opts.scrollWidth },
+          querySelectorAll: () => domElements,
+        },
+        getComputedStyle: (el: { _style: Record<string, string> }) => el._style,
+      });
+      return runInContext(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN, ctx) as import("./quality-gate.js").UiLayoutAuditReport;
+    };
+
+    const clean = runAudit({
+      clientWidth: 390,
+      scrollWidth: 390,
+      elements: [
+        { tagName: "BUTTON", id: "btn-hud-restart", className: "hud-icon-btn", rect: { left: 340, top: 12, width: 30, height: 30 } },
+        { tagName: "BUTTON", id: "touch-right", className: "touch-btn", rect: { left: 24, top: 740, width: 54, height: 54 }, style: { touchAction: "none" } },
+        { tagName: "BUTTON", id: "touch-boost", className: "touch-btn", rect: { left: 300, top: 730, width: 64, height: 64 }, style: { touchAction: "none" } },
+        { tagName: "DIV", id: "hud-score", text: "Score 120", rect: { left: 16, top: 16, width: 120, height: 28 } },
+      ],
+    });
+    expect(clean.probeDetected).toBe(true);
+    expect(clean.passed).toBe(true);
+    expect(clean.issues).toEqual([]);
+
+    const broken = runAudit({
+      clientWidth: 390,
+      scrollWidth: 440,
+      elements: [
+        { tagName: "BUTTON", id: "touch-left", className: "touch-btn", rect: { left: 20, top: 750, width: 28, height: 28 }, style: { touchAction: "none" } },
+        { tagName: "BUTTON", id: "touch-jump", className: "touch-btn", rect: { left: 24, top: 752, width: 48, height: 48 }, style: { touchAction: "none" } },
+        {
+          tagName: "SPAN", id: "hud-label", text: "Very long overflowing score banner",
+          rect: { left: 16, top: 16, width: 80, height: 24 }, clientWidth: 80, scrollWidth: 210,
+          style: { overflowX: "hidden", textOverflow: "ellipsis" },
+        },
+      ],
+    });
+    expect(broken.passed).toBe(false);
+    expect(broken.horizontalOverflowPx).toBe(50);
+    expect(broken.undersizedTouchButtons).toHaveLength(1);
+    expect(broken.clippedHudElements).toHaveLength(1);
+    expect(broken.overlappingControls).toHaveLength(1);
+
+    const gateBlocked = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) },
+      runtime: { rendererBackend: "canvas2d", degraded: false, audioMuted: false, audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: 0.2, uiLayoutAudit: broken },
+    });
+    expect(gateBlocked.tier).toBe("graybox_rejected");
+    expect(gateBlocked.checks.find(c => c.id === "visual_scene_craft_audit")?.passed).toBe(false);
   });
 });

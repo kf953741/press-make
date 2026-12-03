@@ -5,14 +5,19 @@ import { describe, expect, it } from "vitest";
 import {
   AiSettingsSchema,
   ArtifactManifestSchema,
+  AssetPlanItemSchema,
+  CANONICAL_TEMPLATE_CATALOG,
   AssetCandidateSchema,
   AttemptRecordSchema,
   BuiltArtifactSchema,
   ChatHistoryItemSchema,
   DesignConstraintsSchema,
+  DirectorSpecSchema,
   GameConfigSchema,
+  GenreAnchorSchema,
   MediaReferenceImageSchema,
   PlaytestEvidenceSchema,
+  ProgressionArcSchema,
   RevisionCodeDiffSchema,
   RevisionRecordSchema,
   SessionSnapshotSchema,
@@ -24,8 +29,11 @@ import {
   classifyAiRequestError,
   decodeBase32Sha256,
   evaluatePromotionGate,
+  formatDirectorSpecPromptBlock,
   hexToBase32Digest,
   isValidBase32Digest,
+  normalizeDirectorSpecExtensions,
+  resolveArchetypeSkills,
   resolveEffectiveTurnEffort,
   scrubCredentialPatterns,
   type PlaytestEvidence,
@@ -946,5 +954,116 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
     // Pure-text mode (Prompt Enhancer) always uses balanced medium effort
     expect(resolveEffectiveTurnEffort("xhigh", { mode: "text", effortMode: "deep", isInitialCreate: true })).toBe("medium");
     expect(resolveEffectiveTurnEffort("low", { mode: "text", effortMode: "deep", isInitialCreate: true })).toBe("medium");
+  });
+
+  it("extends DirectorSpec & DesignConstraints with optional genreAnchor, progressionArc, assetPlan and regressionProbes while preserving legacy docs", () => {
+    // 1. Legacy constraints and directorSpec documents without any new fields remain 100% valid.
+    const legacy = DesignConstraintsSchema.parse({
+      schemaVersion: 1,
+      gameTitle: "Legacy Puzzle",
+      engineId: "phaser-2d",
+      coreFantasy: "Match runes under pressure",
+      coreLoop: "Swap tiles to clear rows",
+      keyChoices: ["Combo vs safe clear"],
+      lockedRules: [],
+      visualDirection: {
+        palette: ["#111827", "#38BDF8"],
+        camera: "Fixed top-down board",
+        readabilityHierarchy: ["Active runes", "Board frame"],
+        uiSafeZones: "Top bar",
+      },
+      audioDirection: {
+        mood: "Crisp chimes",
+        eventCues: ["clear"],
+      },
+      directorSpec: {
+        openingShot: "Board lit by lantern glow",
+      },
+    });
+    expect(legacy.genreAnchor).toBeUndefined();
+    expect(legacy.regressionProbes).toBeUndefined();
+    expect(DirectorSpecSchema.parse({}).genreAnchor).toBeUndefined();
+
+    // 2. Full genreAnchor / progressionArc / assetPlan / regressionProbes round-trip cleanly.
+    const anchor = GenreAnchorSchema.parse({
+      firstGlance: "An isometric clockwork deduction table with brass gears and suspect ledgers",
+      nativeFun: "Cross-reference contradictory alibis and rotate mechanism dials to expose a lie",
+      outcome: "Submit the sealed verdict to unlock the master vault",
+      rejectedCliche: "No generic timer-based match-3 or arcade vehicle chase",
+      signatureTwist: "Every gear turn shifts suspect timelines across two floor plans",
+      peakMoment: "Locking the final contradictory cog snaps open the secret ledger compartment",
+    });
+    const arc = ProgressionArcSchema.parse({
+      beats: ["onboarding", "escalation", "twist", "climax", "resolution"],
+      difficultyCurve: "Case 1 introduces 2 suspects/1 contradiction; Cases 2-3 add timeline shifts and forged stamps",
+      contentInventory: ["3 interconnected cases", "6 interactive clockwork props", "4 suspect dossiers"],
+      winLoseLoop: "3 false accusations trigger case lock; retrying preserves uncovered ledger clues",
+    });
+    const planItem = AssetPlanItemSchema.parse({
+      id: "hero-magnifier",
+      role: "Player inspection lens with brass rim",
+      kind: "sprite",
+      targetPath: "assets/sprites/magnifier.png",
+      fallback: "Procedural crisp vector lens reticle",
+    });
+    expect(() =>
+      AssetPlanItemSchema.parse({ id: "bad", role: "x", kind: "sprite", targetPath: "../escape.png" }),
+    ).toThrow(/relative/i);
+
+    const probe = {
+      action: "Tap suspect alibi card and rotate gear",
+      expected: "Contradiction badge highlights in gold",
+      metric: { name: "cluesFound", equals: 1 },
+      desktop: [{ type: "tap" as const, at: { x: 0.45, y: 0.55 } }],
+      mobile: [{ type: "tap" as const, at: { x: 0.45, y: 0.55 } }],
+    };
+
+    const extended = DesignConstraintsSchema.parse({
+      ...legacy,
+      genreAnchor: anchor,
+      progressionArc: arc,
+      assetPlan: [planItem],
+      regressionProbes: [probe],
+      directorSpec: {
+        openingShot: "Warm brass lamp sweeping across two suspect ledgers",
+        genreAnchor: anchor,
+        progressionArc: arc,
+        assetPlan: [planItem],
+      },
+    });
+    expect(extended.regressionProbes).toHaveLength(1);
+    const formatted = formatDirectorSpecPromptBlock(extended.directorSpec);
+    expect(formatted).toContain("Genre Anchor:");
+    expect(formatted).toContain("Progression Arc:");
+    expect(formatted).toContain("Asset Plan");
+    expect(formatted).toContain("No generic timer-based match-3");
+
+    // 3. Tolerant normalizer keeps valid fields and skips bad assetPlan paths.
+    const extracted = normalizeDirectorSpecExtensions({
+      genreAnchor: { firstGlance: "  Clockwork table  ", nativeFun: "   " },
+      assetPlan: [
+        { id: "ok", role: "Desk", kind: "background", targetPath: "assets/bg/desk.png" },
+        { id: "bad", role: "Bad", kind: "sprite", targetPath: "../../secret.png" },
+      ],
+    });
+    expect(extracted.genreAnchor?.firstGlance).toBe("Clockwork table");
+    expect(extracted.assetPlan?.map((item) => item.id)).toEqual(["ok"]);
+  });
+
+  it("injects phaser-2d and godot-4-creator across every matching template and blank engine route", () => {
+    for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
+      const expectedCore =
+        tpl.engineId === "phaser-2d"
+          ? "phaser-2d"
+          : tpl.engineId === "godot-4"
+            ? "godot-4-creator"
+            : "three-3d-creator";
+      expect(tpl.recommendedSkills, tpl.skeletonId).toContain(expectedCore);
+      const resolved = resolveArchetypeSkills({ engineId: tpl.engineId, skeletonId: tpl.skeletonId });
+      expect(resolved.skillSlugs, tpl.skeletonId).toContain(expectedCore);
+    }
+    expect(resolveArchetypeSkills({ engineId: "phaser-2d", prompt: "A cozy herbalist shop sim" }).skillSlugs).toContain("phaser-2d");
+    expect(resolveArchetypeSkills({ engineId: "godot-4", prompt: "A 2D clockwork puzzle room" }).skillSlugs).toContain("godot-4-creator");
+    expect(resolveArchetypeSkills({ engineId: "three-3d", prompt: "A 3D origami workshop" }).skillSlugs).toContain("three-3d-creator");
   });
 });

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,8 @@ import {
   type ExecutionPlanProposal,
   type ProjectMeta,
 } from "@pressmake/protocol";
-import { buildSystemPrompt, formatDesignConstraintsPromptBlock } from "./orchestrator.js";
+import { LockedRuleViolationError, buildSystemPrompt, formatDesignConstraintsPromptBlock, verifyDesignConstraintsPreserved } from "./orchestrator.js";
+import { LocalCasStore } from "./store.js";
 import { createRestrictedWorkspaceOps } from "./sandbox.js";
 import { listAvailableSkills, resolveInvokedSkills } from "./skills.js";
 
@@ -264,6 +265,123 @@ describe("Director Production Spec prompt wiring, pixel-diorama skills, and pres
       expect(emptyRes.details?.directorSpec).toBeUndefined();
     } finally {
       await rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("formats multi-genre depth fields and enforces append-only regressionProbes preservation", async () => {
+    const probe1 = {
+      action: "Solve rune dial pair",
+      expected: "Gate unlocks and chime sounds",
+      metric: { name: "doorsUnlocked", equals: 1 },
+      desktop: [{ type: "tap" as const, at: { x: 0.4, y: 0.6 } }],
+      mobile: [{ type: "tap" as const, at: { x: 0.4, y: 0.6 } }],
+    };
+    const probe2 = {
+      action: "Trigger undo after misstep",
+      expected: "Rune returns to prior slot",
+      metric: { name: "moves", equals: 0 },
+      desktop: [{ type: "key" as const, code: "KeyZ" }],
+      mobile: [{ type: "tap" as const, at: { target: "btn-undo" } }],
+    };
+
+    const baseConstraints = DesignConstraintsSchema.parse({
+      schemaVersion: 1,
+      gameTitle: "Clockwork Cipher",
+      engineId: "phaser-2d",
+      coreFantasy: "Decode mechanical ciphers in a cozy watchmaker study",
+      coreLoop: "Inspect clues, rotate concentric rings, verify harmonic lock",
+      keyChoices: ["Deduce pattern from notes vs test notch resonance"],
+      lockedRules: [],
+      visualDirection: {
+        palette: ["#1E293B", "#F59E0B", "#F8FAFC"],
+        camera: "Centered desk diorama",
+        readabilityHierarchy: ["Brass cipher rings", "Notebook clue cards"],
+        uiSafeZones: "Top case bar, bottom undo/submit",
+      },
+      audioDirection: {
+        mood: "Ticking escapements and warm chimes",
+        eventCues: ["dial_click", "vault_open"],
+      },
+      genreAnchor: {
+        firstGlance: "Brass cipher desk with clue notebook",
+        nativeFun: "Deduce wheel offsets without guessing",
+        outcome: "Unlock all 3 master timepieces",
+        rejectedCliche: "No countdown racing or generic 30s arcade timer",
+        signatureTwist: "Each notch chimes an interval hinting how close it is",
+        peakMoment: "All three rings align and chime a chord",
+      },
+      progressionArc: {
+        beats: ["onboarding", "escalation", "climax"],
+        difficultyCurve: "2-ring cipher -> 3-ring coupled cipher -> mirrored escapement",
+        contentInventory: ["3 handcrafted cases", "9 clue notes"],
+        winLoseLoop: "Mistakes jam one pin; undo restores ring cleanly",
+      },
+      assetPlan: [
+        { id: "cipher-wheel", role: "Concentric brass rings", kind: "sprite", targetPath: "assets/sprites/wheel.png" },
+      ],
+      regressionProbes: [probe1],
+    });
+
+    const promptBlock = formatDesignConstraintsPromptBlock(baseConstraints);
+    expect(promptBlock).toContain("Genre Anchor:");
+    expect(promptBlock).toContain("Progression Arc:");
+    expect(promptBlock).toContain("Asset Plan");
+    expect(promptBlock).toContain("Locked Regression Probes");
+    expect(promptBlock).toContain("Solve rune dial pair");
+
+    const sysPrompt = buildSystemPrompt(makeProject({ engineId: "three-3d", skeletonId: "sand-kite-rescue" }), promptBlock);
+    expect(sysPrompt).not.toContain("Lock 30s core loop");
+    expect(sysPrompt).toContain("genreAnchor");
+    expect(sysPrompt).toContain("progressionArc");
+    expect(sysPrompt).toContain("assetPlan");
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-reg-probes-"));
+    try {
+      const store = new LocalCasStore(path.join(root, "cas"));
+      await store.init();
+      const workDir = path.join(root, "work");
+      await mkdir(workDir, { recursive: true });
+
+      const writeConstraints = async (doc: unknown) => {
+        await writeFile(path.join(workDir, "design-constraints.json"), JSON.stringify(doc, null, 2), "utf8");
+        return (await store.snapshotSource(workDir)).sourceRev;
+      };
+
+      // Appending a second regression probe preserves the baseline lock cleanly.
+      const appendRev = await writeConstraints({ ...baseConstraints, regressionProbes: [probe1, probe2] });
+      const kept = await verifyDesignConstraintsPreserved({
+        store,
+        sourceRev: appendRev,
+        baseline: baseConstraints,
+        allowCustomInstructionsChange: false,
+        allowArtDirectionChange: false,
+      });
+      expect(kept?.regressionProbes).toHaveLength(2);
+
+      // Deleting baseline regressionProbes is rejected.
+      const deletedRev = await writeConstraints({ ...baseConstraints, regressionProbes: [] });
+      await expect(verifyDesignConstraintsPreserved({
+        store,
+        sourceRev: deletedRev,
+        baseline: baseConstraints,
+        allowCustomInstructionsChange: false,
+        allowArtDirectionChange: false,
+      })).rejects.toThrow(LockedRuleViolationError);
+
+      // Mutating a locked baseline regressionProbe in-place is rejected.
+      const mutatedRev = await writeConstraints({
+        ...baseConstraints,
+        regressionProbes: [{ ...probe1, expected: "Weakened expectation" }],
+      });
+      await expect(verifyDesignConstraintsPreserved({
+        store,
+        sourceRev: mutatedRev,
+        baseline: baseConstraints,
+        allowCustomInstructionsChange: false,
+        allowArtDirectionChange: false,
+      })).rejects.toThrow(/regressionProbes\[0\]/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

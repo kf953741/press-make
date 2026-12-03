@@ -707,11 +707,17 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
       type: "function",
       name: "pressmake_image_process",
       description:
-        "Process candidate PNG sprites/textures: bg_remove (alpha matting), trim, crop, resize, grid_split (slice sprite sheet into frames), or fix_pixel_art (auto-detect/snap uneven AI pixel grids, binarize alpha, merge near-color diffusion noise).",
+        "Process candidate PNG sprites/textures: bg_remove (alpha matting; despill=true removes white/green fringes, removeInteriorHoles=true clears enclosed gaps such as between legs), trim, crop, resize, grid_split (slice sprite sheet into frames), fix_pixel_art (auto-detect/snap uneven AI pixel grids, binarize alpha, merge near-color diffusion noise), normalize_frames (re-register every cols x rows sprite-sheet cell on one equal-size frame pinned to a bottom-center/center anchor; reports maxAnchorDriftBeforePx/AfterPx), make_tileable (cross-fade wrap seams, default blendFraction 0.15; reports seamErrorBefore/After), or derive_pbr (wrap-around Sobel normal map + roughness map from an albedo; writes normalOutputPath and roughnessOutputPath).",
       inputSchema: {
         type: "object",
         properties: {
-          op: { type: "string", enum: ["bg_remove", "trim", "crop", "resize", "grid_split", "fix_pixel_art"] },
+          op: {
+            type: "string",
+            enum: [
+              "bg_remove", "trim", "crop", "resize", "grid_split", "fix_pixel_art",
+              "normalize_frames", "make_tileable", "derive_pbr",
+            ],
+          },
           inputPath: { type: "string" },
           outputPath: { type: "string" },
           outputDir: { type: "string" },
@@ -734,6 +740,15 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           targetHeight: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
           mergeDistance: { type: "number" },
           preserveScale: { type: "boolean" },
+          despill: { type: "boolean", description: "op=bg_remove: un-mix background-coloured fringe pixels on the subject rim (default false)" },
+          removeInteriorHoles: { type: "boolean", description: "op=bg_remove: also clear background-coloured holes enclosed by the subject (default false)" },
+          anchor: { type: "string", enum: ["bottom-center", "center"], description: "op=normalize_frames: shared frame anchor (default bottom-center)" },
+          alphaThreshold: { type: "number", minimum: 0, maximum: 254, description: "op=normalize_frames: alpha <= threshold is ignored when measuring frame bounds (default 8)" },
+          blendFraction: { type: "number", minimum: 0.02, maximum: 0.5, description: "op=make_tileable: seam cross-fade band as a fraction of each axis (default 0.15)" },
+          normalOutputPath: { type: "string", description: "op=derive_pbr: normal map PNG path (default <input>_normal.png)" },
+          roughnessOutputPath: { type: "string", description: "op=derive_pbr: roughness map PNG path (default <input>_roughness.png)" },
+          normalStrength: { type: "number", minimum: 0, maximum: 32, description: "op=derive_pbr: normal slope gain (default 2)" },
+          normalConvention: { type: "string", enum: ["opengl", "directx"], description: "op=derive_pbr: green channel convention (default opengl)" },
         },
         required: ["op", "inputPath"],
       },

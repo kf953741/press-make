@@ -8,14 +8,17 @@ import {
   GameConfigSchema,
   GameplayModeSchema,
   TurnCommandSchema,
+  canonicalJson,
   evaluatePromotionGate,
   formatDirectorSpecPromptBlock,
+  formatGameplayDepthPromptLines,
   formatPlaytestFailureDiagnosisZh,
   type AiRepairFeedback,
   type BuiltArtifact,
   type CodingSkill,
   type CodingSession,
   type DesignConstraints,
+  type ExperienceProbe,
   type EngineAdapter,
   type FailedCandidateBaseline,
   type FailedPlaytestDiagnosis,
@@ -1010,7 +1013,12 @@ export class TurnOrchestrator {
             allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
           });
 
-          if (metadataEdit && priorRev && JSON.stringify(candidateDesign?.experienceProbe) === JSON.stringify(baselineConstraints?.experienceProbe)) {
+          if (
+            metadataEdit &&
+            priorRev &&
+            JSON.stringify(candidateDesign?.experienceProbe) === JSON.stringify(baselineConstraints?.experienceProbe) &&
+            JSON.stringify(candidateDesign?.regressionProbes ?? []) === JSON.stringify(baselineConstraints?.regressionProbes ?? [])
+          ) {
             const parentEvidence = this.deps.ledger.getEvidence(priorRev.evidenceId);
             if (parentEvidence && evaluatePromotionGate(parentEvidence, profile, {
               artifactDigestHex: priorRev.artifactDigestHex,
@@ -1582,7 +1590,7 @@ async function changesOnlyDesignConstraints(store: LocalCasStore, previous: stri
     });
 }
 
-async function verifyDesignConstraintsPreserved(params: {
+export async function verifyDesignConstraintsPreserved(params: {
   store: LocalCasStore;
   sourceRev: string;
   baseline: DesignConstraints | null;
@@ -1666,6 +1674,26 @@ async function verifyDesignConstraintsPreserved(params: {
     );
   }
 
+  const baseRegressionProbes = params.baseline.regressionProbes ?? [];
+  if (baseRegressionProbes.length > 0) {
+    const candidateRegressionProbes = candidate.regressionProbes ?? [];
+    if (candidateRegressionProbes.length < baseRegressionProbes.length) {
+      violatedIds.push("regressionProbes");
+      messages.push(
+        `Locked regressionProbes (${baseRegressionProbes.length}) cannot be deleted or reduced (found ${candidateRegressionProbes.length}); append new probes instead`,
+      );
+    } else {
+      for (let i = 0; i < baseRegressionProbes.length; i++) {
+        if (canonicalJson(candidateRegressionProbes[i]) !== canonicalJson(baseRegressionProbes[i])) {
+          violatedIds.push(`regressionProbes[${i}]`);
+          messages.push(
+            `Locked regressionProbes[${i}] ("${baseRegressionProbes[i]!.action}") was modified or removed; only appending new regressionProbes is allowed`,
+          );
+        }
+      }
+    }
+  }
+
   if (violatedIds.length > 0) {
     throw new LockedRuleViolationError(messages.join("; "), [...new Set(violatedIds)]);
   }
@@ -1694,6 +1722,16 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
         .join("\n")
     : "";
   const directorSpecBlock = formatDirectorSpecPromptBlock(parsed.directorSpec);
+  const topLevelDepthBlock = formatGameplayDepthPromptLines({
+    genreAnchor: parsed.genreAnchor,
+    progressionArc: parsed.progressionArc,
+    assetPlan: parsed.assetPlan,
+  }).join("\n");
+  const regressionBlock = parsed.regressionProbes?.length
+    ? `Locked Regression Probes (append new probes as mechanics land; never delete existing probes):\n${parsed.regressionProbes
+        .map((probe: ExperienceProbe, idx: number) => `- [${idx + 1}] ${probe.action} -> ${probe.expected}`)
+        .join("\n")}`
+    : "";
   return [
     `## Versioned Design Constraints (${parsed.gameTitle})`,
     parsed.creatorRequest ? `Original creator request (preserve this record; apply later requested changes): ${parsed.creatorRequest}` : "",
@@ -1706,7 +1744,9 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
     `Visual Hierarchy: ${parsed.visualDirection.readabilityHierarchy.join(" > ")}`,
     `UI Safe Zones: ${parsed.visualDirection.uiSafeZones}`,
     artBible,
+    topLevelDepthBlock,
     directorSpecBlock,
+    regressionBlock,
     locks ? `Locked Rules (MUST PRESERVE unless explicitly revoked by user):\n${locks}` : "",
     parsed.customInstructions?.trim()
       ? `Project Custom Instructions (MUST FOLLOW):\n${parsed.customInstructions.trim()}`
@@ -1725,17 +1765,33 @@ const MODEL_ASSET_WORKFLOW = [
   "- Verify the loaded model in a real candidate playtest, using pressmake_playtest_candidate when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.",
 ].join("\n");
 
+const IMAGE_ASSET_WORKFLOW = [
+  "2D asset production:",
+  "- When the requested work needs a new or upgraded hero sprite, character sheet, background, tileset, or UI icon, check the project and run `pressmake_library_search` (`sprite` / `spritesheet` / `background`) first, reusing fitting assets when they match the brief.",
+  "- When a required 2D asset is missing or needs original art, generate it with `pressmake_generate_image` (carrying over `artDirection` and palette; share a reference image across frames of the same character), and generate crisp audio cues/loops with `pressmake_generate_sfx` / `pressmake_generate_music` (or `pressmake_generate_audio`).",
+  "- Clean and align generated PNGs with `pressmake_image_process` before binding: run `op: \"bg_remove\"` (with `despill: true` to strip fringe halos and `removeInteriorHoles: true` to clear enclosed background pockets) + `op: \"trim\"`; use `op: \"fix_pixel_art\"` + `pressmake_check_pixel_art` for pixel art; use `op: \"normalize_frames\"` (union bounding box + `bottom-center` / `center` anchor alignment) so sprite sheets never jitter; use `op: \"make_tileable\"` for seamless repeating ground/sky tiles; and use `op: \"derive_pbr\"` for Phaser `Light2D` normal/roughness maps.",
+  "- Keep shipped media under `assets/` and register each slot's SHA-256, provenance, and license in `src/assets.manifest.json`. Verify every asset in `pressmake_playtest_candidate` on both desktop and 9:16 mobile viewports.",
+].join("\n");
+
+const TWO_D_CRAFT_GUIDANCE = [
+  "High-Craft 2D Runtime & Feel Pipeline (for Phaser 2D):",
+  "- Visual Layering & Silhouettes: separate sky/far parallax (`scrollFactor` 0.1-0.3), mid dressing (0.4-0.7), high-contrast playfield, readable actors (distinct hue + rim contrast), VFX, and HUD using explicit `setDepth` constants; anchor grounded characters at `(0.5, 1)`.",
+  "- Shared Mix & Loudness (`@pressmake/game-sdk`): route audio through `AudioDirector` (`createAudioDirector`) with `music` (-18 dBFS), `sfx` (-10 dBFS), `ui` (-12 dBFS), and `voice` (-6 dBFS) buses into a master compressor, `unlock()` on first user gesture, `duckMusic(...)` on heavy hits, `playSynthCue(...)` procedural fallback, and real telemetry via `getAudioMetrics()`.",
+  "- Tactile Feel (`@pressmake/game-sdk`): wire `Juice2D` (`createJuice2D` / `FEEL_PRESETS` light/medium/heavy, `HitStopController` selective combatant freeze with input buffering, `CameraShake2D` squared trauma decay respecting `reducedMotion`, `SquashStretchSpring`, `HitFlashTimer`, and `createParticleBurst`) driven by single-source gameplay events.",
+  "- Layout, Touch & Direct Editing: keep HUD clear of safe-area insets with zero horizontal overflow at `390x844` and `1280x720`, keep touch buttons >=44x44px with `data-pm-action` IDs, and register editable scene entities via `createStageDirectEditBridge` (`@pressmake/game-sdk`) for depth-sorted picking and live `src/config.json` / slot patching.",
+].join("\n");
+
 const THREE_RUNTIME_GUIDANCE = [
   "High-Craft 3D Runtime & Studio Production Pipeline (MANDATORY for Three.js 3D):",
   "- Import composable runtime kits from `@pressmake/three-runtime` instead of hand-coding flat WebGL boxes or naive physics:",
-  "  `createWorldPresentation`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createHeroPresentation`, `createSignatureEffects`, `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
-  "- Follow the 5-stage production flow inside your turn: (1) Lock 30s core loop + signatureMoment in `design-constraints.json`, (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D `.glb` through `pressmake_process_3d_actor` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters), (4) Wire single-source `ContactBus` events to animation, persistent ground trails, VFX, camera, and audio, plus ensure every `src/config.json` slider measurably affects gameplay, (5) Run `pressmake_playtest_candidate` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.",
+  "  `createThreeGameShell`, `createActorAnimationGraph`, `createWorldPresentation`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createHeroPresentation`, `createSignatureEffects`, `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createThirdPersonOrbitCamera`, `createTopDownCamera`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
+  "- Follow the 5-stage production flow inside your turn: (1) Lock the genre-native `coreLoop`, `genreAnchor`, `progressionArc`, `assetPlan`, and `signatureMoment` in `design-constraints.json` (tailor pacing, beats, and win/lose loop to the creator's genre — puzzle, rhythm, combat, deduction, builder, sim, platformer, or vehicle — never forcing a generic arcade timer or racing loop), (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D `.glb` through `pressmake_process_3d_actor` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters) and drive GLB clips with `createActorAnimationGraph`, (4) Wire single-source `ContactBus` events to animation, persistent ground trails, VFX, camera (`addTrauma` / `occluders` / `autoPortraitFraming`), and audio, plus ensure every `src/config.json` slider measurably affects gameplay, (5) Run `pressmake_playtest_candidate` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.",
 ].join("\n");
 
 const THREE_BLANK_WORLD_CRAFT_GUIDANCE = [
   "Three.js 3D World-Craft Runtime Kit (MANDATORY for original Three.js 3D games — compose your original layout, rules, and mechanics on top of these visual primitives):",
   "- The bound <pressmake-look-spec> and creator-owned direction decide which kits apply. The driving, cel and neon examples below are NOT defaults for original non-driving games. For standard-pbr preserve authored material response and use neutral ACES; register the visible scene and its actionable focal object for the live gameplay audit.",
-  "- Wire presentation, shadows, IBL, post-processing, and scene-graph probe via `@pressmake/three-runtime/world-presentation` (`createWorldPresentation` + `createCelSky`), lit stratified terrain/cliffs via `@pressmake/three-runtime/terrain-surface` (`createTerrainSurface`), PBR or stylized circuit roads/paths with kerbs/parapets/gantries/boost pads via `@pressmake/three-runtime/path-surface` (`createPathSurface`), sculpted architecture & foliage dressing via `@pressmake/three-runtime/scene-dressing` (`createKitbashDressing`) and `@pressmake/three-runtime/facade-material` (`createWindowFacadeMaterial`), hero grounding, seated driver, fleet cloning & wheel articulation via `@pressmake/three-runtime/hero-presentation` (`createHeroPresentation`, `mountSeatedDriver`, `cloneHeroAssetForOpponent`, `createSignatureEffects`), and dramatic framing via `createFollowCamera3C` (use `framing: \"low-three-quarter-drift\"` for driving/drift chase games).",
+  "- Start original 3D scenes with `createThreeGameShell` from `@pressmake/three-runtime` (auto-wires `WebGLRenderer`, `createWorldPresentation`, `registerSceneProbe`, and depth-sorted Raycaster stage picking for `userData.pressmakeSelectable` / `userData.pm`) or wire presentation, shadows, IBL, post-processing, and scene-graph probe via `@pressmake/three-runtime/world-presentation` (`createWorldPresentation` + `createCelSky`). Add lit stratified terrain/cliffs via `@pressmake/three-runtime/terrain-surface` (`createTerrainSurface`), PBR or stylized roads/paths via `@pressmake/three-runtime/path-surface` (`createPathSurface`), sculpted architecture & foliage dressing via `@pressmake/three-runtime/scene-dressing` (`createKitbashDressing`) and `@pressmake/three-runtime/facade-material` (`createWindowFacadeMaterial`), hero grounding, GLB animation clips (`createActorAnimationGraph` + `createHumanoidPoseController`), seated driver/fleet cloning (`createHeroPresentation`, `mountSeatedDriver`, `cloneHeroAssetForOpponent`, `createSignatureEffects`), and occlusion-aware 3C cameras (`createFollowCamera3C` with `framing: \"low-three-quarter-drift\"` for driving/drift chase games, `createThirdPersonOrbitCamera` for on-foot action, or `createTopDownCamera` for tactical/arena views — pass `occluders`, `autoPortraitFraming: true`, and `addTrauma(...)`).",
   "- Offline Art Kit (ONE call to `pressmake_materialize_art_kit` using ONLY the exact `One-Call Materialize IDs` listed in `<pressmake-look-spec>`): follow the theme-specific IDs in `<pressmake-look-spec>` verbatim — NEVER force `models/coastal_kit`, `hdri/golden-coast`, or dark cracked `pbr/asphalt/diff` (`pbr/asphalt/*`) onto cartoon circuits, alpine, or non-coastal worlds (reserve `models/coastal_kit` strictly for coastal themes, and `hdri/night-city` + `models/city_kit` for wet-night `unbound-neon` worlds).",
   "- Kart / Arcade-Drift Physics: for kart, KartRider (`跑跑卡丁车`), or arcade-drift games, use `KartDriftController` from `@pressmake/three-runtime/kart-drift-physics` (real free-plane drift, instant >=150ms tap-drift, counter-steer straightening, manual mini-turbo `小喷`, 2-slot N2O canisters, track boost pads, and dual PC keys `Arrows+Shift+Ctrl` & `WASD+Space+X`) — NEVER write rail-locked `(progress, lane)` auto-driving scripts.",
   "- Genre-Faithful Original Character & Fleet Cohesion: generate the creator's original hero character, vehicle, or landmark with `pressmake_generate_3d_model` first when available, process it with `pressmake_process_3d_actor` (preserving PBR textures and baking `_SMOOTH_NORMAL`), inspect `.actor.json` (`wheelNodes` / `rigStatus`), and mount it with `createHeroPresentation` so original textures/contrast are preserved and vehicle wheels visibly spin and steer instead of freezing as a washed-out static mesh. When the creator asks for a named game's character style (e.g., KartRider chibi racers), create an original design faithful to that human/chibi archetype (e.g., cute big-head anime human driver with racing helmet, goggles, and racing suit gripping the wheel) — NEVER randomly turn human racers into animals/ducks unless requested. Mount a visible driver (`driver: true` / `mountSeatedDriver`), keep menu framing hero- and driver-unobstructed (never buried under title scrim or overlapped by rivals), and clone the shared vehicle GLB with distinct livery/numbers (`cloneHeroAssetForOpponent`) so AI opponents NEVER fall back to untextured ellipsoid/primitive blobs.",
@@ -1748,9 +1804,11 @@ export function buildSystemPrompt(
 ): string {
   const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
   const isThree3d = project.engineId === "three-3d";
+  const isPhaser2d = project.engineId === "phaser-2d";
+  const is2dAssetCapable = isPhaser2d || (project.engineId === "godot-4" && !project.archetypeId?.includes("3d") && project.skeletonId !== "puzzle-room-3d" && project.skeletonId !== "forward-plus-3d" && project.lookPreset !== "godot-forward-plus");
   const blankGuidance = project.skeletonId === "blank"
     ? [
-        "Develop an original game around the creator's idea. Define the player's verb, decision, consequence and a complete playable loop in design-constraints.json. Use visualDirection for agent-authored art decisions; preserve creatorRequest, customInstructions and the creator-owned artDirection override.",
+        "Develop an original game around the creator's idea. Lock the genre-native player verb, decision, consequence, `genreAnchor` (`firstGlance`, `nativeFun`, `outcome`, `rejectedCliche`, `signatureTwist`, `peakMoment`), `progressionArc` (`beats`, `difficultyCurve`, `contentInventory`, `winLoseLoop`), and closed-loop `assetPlan` in design-constraints.json — never force a stock 30s arcade timer or racing loop onto puzzle, rhythm, deduction, sim, builder, or combat briefs. Use visualDirection for agent-authored art decisions; preserve creatorRequest, customInstructions and the creator-owned artDirection override.", 
         "First-2-seconds opening shot & live world menu: frame the opening shot intentionally (foreground hero, moving mid-ground landmark, and far horizon silhouette legible on both desktop and 9:16 mobile). Float a crisp lightweight title over a live moving attract-mode scene rather than burying a frozen model under a heavy dark scrim, while keeping post-Start gameplay strictly player-controlled with zero auto-driving.",
         "Camera-facing detail & distinct silhouettes: invest detail and secondary motion budget where the player's camera actually looks (such as third-person hero back, shoulders, tail, and scarf/cloak inertia) and give rivals or enemies distinct, readable silhouettes instead of generic blobs.",
         "Contract-first & single-table coupling: lock coordinate, state, and event conventions up front and drive physics response, surface dust/VFX particles, audio cues, and UI indicators from one shared surface/tuning parameter table.",
@@ -1759,9 +1817,9 @@ export function buildSystemPrompt(
         "If a failed action sends the player to a checkpoint, retain a short explanation of what failed, what progress was kept, and the next actual control until a deliberate retry starts. On browser games use createCheckpointRetryNotice(host) from @pressmake/game-sdk with a visible HUD status element. Reproduce the missed path, wait while doing nothing, then retry; never replace the explanation with a generic start hint on a timer.",
         "If the brief requests Undo in a discrete puzzle, use createGameUndoHistory from @pressmake/game-sdk. Save compact board/rule state before accepted moves only; illegal moves don't create history or consume moves. Restore derived HUD and world from the saved rule state with a visible Undo on both inputs. Reset clears history; do not rewind separate settings, overall records or unrelated time. Don't impose undo on action games or briefs that do not want it.",
         "Create the assets visible during play first. Share a visual reference across compatible assets where available; preserve intentional differences among scenery, interactive props and UI. Respect the requested scope and media budget.",
-        project.archetypeId ? "The trusted playtest mode is generic-interactive and the initial scene is main. Read seed and scene from the launch URL (?seed=0&scene=main); report scene as sceneId and start in menu. Provide a real #btn-start, a reachable #btn-hud-restart or #btn-restart on touch and desktop, and restart to the same initial state. window.__PRESSMAKE__.getSnapshot() returns {schemaVersion:1,phase,sceneId,tick,seed,metrics,recentEvents,objects}. Phases are menu, playing, paused, upgrade, cleared or failed. metrics is a flat map of numbers/strings/booleans; recentEvents contains strings; each object has sceneId,objectId,kind,label and optional normalized screenBounds {x,y,w,h}. Render the game on a canvas. Respect src/config.json.playtestMode." : "",
+        project.archetypeId ? "The trusted playtest mode is generic-interactive and the initial scene is main. Read seed and scene from the launch URL (?seed=0&scene=main); report scene as sceneId and start in menu. Provide a real #btn-start, a reachable #btn-hud-restart or #btn-restart on touch and desktop, and restart to the same initial state. window.__PRESSMAKE__.getSnapshot() returns {schemaVersion:1,phase,sceneId,tick,seed,metrics,recentEvents,objects}. Optional window.__PRESSMAKE__.runSelfTests() may return synchronous or async rule-invariant check results. Phases are menu, playing, paused, upgrade, cleared or failed. metrics is a flat map of numbers/strings/booleans; recentEvents contains strings; each object has sceneId,objectId,kind,label and optional normalized screenBounds {x,y,w,h}. Render the game on a canvas. Respect src/config.json.playtestMode." : "", 
         project.engineId === "godot-4" ? "The Godot export already provides the web hook and start/restart buttons. In GDScript, use JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__'), getInitialSeedStr(), consumePendingCommand() and publishSnapshot(JSON.stringify(snapshot)) per physics tick. Keep native callbacks and actual game state authoritative." : "",
-        "Write design-constraints.json.experienceProbe for a meaningful turn from a fresh playing state. Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Both arrays have 1..6 native inputs. Examples of input syntax: {type:'tap',at:{target:'select-item'}}, {type:'drag',from:{target:'steering-stick'},to:{x:0.32,y:0.78},holdMs:650}, {type:'key',code:'Space',holdMs:100} (desktop only). Coordinates are normalized to the viewport. DOM targets are visible elements with data-pm-action IDs. Optional drag holdMs (0..1500) keeps the final finger position down for a real virtual stick; omit for a simple swipe. Choose your game's real controls and a persistent, gameplay-relevant metric transition. Capture what actually changes on screen. Omit a metric only if the result genuinely needs visual inspection.",
+        "Write design-constraints.json.experienceProbe for a meaningful turn from a fresh playing state, and append verified mechanic probes to design-constraints.json.regressionProbes (later turns must preserve existing locked regressionProbes and only append new ones). Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Both arrays have 1..6 native inputs. Examples of input syntax: {type:'tap',at:{target:'select-item'}}, {type:'drag',from:{target:'steering-stick'},to:{x:0.32,y:0.78},holdMs:650}, {type:'key',code:'Space',holdMs:100} (desktop only). Coordinates are normalized to the viewport. DOM targets are visible elements with data-pm-action IDs. Optional drag holdMs (0..1500) keeps the final finger position down for a real virtual stick; omit for a simple swipe. Choose your game's real controls and a persistent, gameplay-relevant metric transition. Capture what actually changes on screen. Omit a metric only if the result genuinely needs visual inspection.", 
         "Record 5-8 game-specific failure-mode QA checks in design-constraints.json.directorSpec.verificationChecklist (honoring any approved Director Spec) and inspect every check on desktop and mobile frames during playtest.",
         "Call pressmake_playtest_candidate with both viewports after the core action works. Compare before/after frames to the creator's request. Identify the most damaging visible defect, correct it in the playable scene and verify that exact interaction again. Do not equate an engineering score or a poster with visual acceptance.",
         "Use stable object IDs, deterministic restart and a working start control. Preserve the engine's native entry point, the existing Press Make hook contract and src/config.json. Place shipped media under assets/.",
@@ -1774,11 +1832,14 @@ export function buildSystemPrompt(
       ? project.skeletonId === "blank"
         ? THREE_BLANK_WORLD_CRAFT_GUIDANCE
         : THREE_RUNTIME_GUIDANCE
-      : "",
+      : isPhaser2d
+        ? TWO_D_CRAFT_GUIDANCE
+        : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
-    "Preserve customInstructions, artDirection, and locked rules in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
+    "Preserve customInstructions, artDirection, locked rules, and locked regressionProbes in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
     is3d ? MODEL_ASSET_WORKFLOW : "",
+    is2dAssetCapable ? IMAGE_ASSET_WORKFLOW : "",
     project.sceneAuditPolicy ? [
       `The host requires a live scene audit on both viewports for the project's ${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting} look.`,
       "Register the renderer, scene and camera that draw the gameplay canvas. Keep the playable subject readable in the captured action frame.",

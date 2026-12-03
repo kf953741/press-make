@@ -2029,3 +2029,165 @@ describe("Phase 5 brief-fidelity observers & ExperienceProbe chord/multiTap repl
     expect(mobileBudget).toBeGreaterThanOrEqual(4000);
   });
 });
+
+describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
+  const camera = makePerspectiveCamera(60, 16 / 9, 0.5, 200, 10);
+  const makeHero = () => ({
+    type: "Mesh",
+    name: "Hero",
+    visible: true,
+    matrixWorld: makeIdentityMatrix4(0, 0, 0),
+    geometry: {
+      type: "BufferGeometry",
+      attributes: { position: { count: 2400 } },
+      index: { count: 7200 },
+      boundingBox: { min: { x: -2.2, y: -1, z: -1 }, max: { x: 2.2, y: 1, z: 1 } },
+    },
+    material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+  });
+  const makeBoxWall = (z: number, material: Record<string, unknown> = { type: "MeshStandardMaterial", map: { isTexture: true } }) => ({
+    type: "Mesh",
+    name: "StoneWall",
+    visible: true,
+    matrixWorld: makeIdentityMatrix4(0, 0, z),
+    geometry: {
+      type: "BoxGeometry",
+      attributes: { position: { count: 24 } },
+      index: { count: 36 },
+      boundingBox: { min: { x: -8, y: -5, z: -0.25 }, max: { x: 8, y: 5, z: 0.25 } },
+    },
+    material,
+  });
+  const makeTriangleMesh = (name: string, z: number, quads: Array<[number, number, number, number]>) => {
+    const positions: number[] = [];
+    const index: number[] = [];
+    for (const [x0, y0, x1, y1] of quads) {
+      const base = positions.length / 3;
+      positions.push(x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0);
+      index.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    const xs = quads.flatMap(([x0, , x1]) => [x0, x1]);
+    const ys = quads.flatMap(([, y0, , y1]) => [y0, y1]);
+    return {
+      type: "Mesh",
+      name,
+      visible: true,
+      matrixWorld: makeIdentityMatrix4(0, 0, z),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: positions.length / 3, itemSize: 3, array: new Float32Array(positions) } },
+        index: { count: index.length, array: new Uint16Array(index) },
+        boundingBox: { min: { x: Math.min(...xs), y: Math.min(...ys), z: 0 }, max: { x: Math.max(...xs), y: Math.max(...ys), z: 0 } },
+      },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+  };
+  const audit = (children: unknown[], hero: unknown) => {
+    const scene = { type: "Scene", visible: true, children };
+    linkParents(scene);
+    return runInPageAudit({ scene, camera, getHeroObject: () => hero }, "unbound-neon");
+  };
+
+  it("blocks a hero hidden behind an opaque wall and ignores walls behind the hero or made of glass", () => {
+    const hero = makeHero();
+    const walled = audit([hero, makeBoxWall(5)], hero);
+    expect(walled.heroOcclusionRatio).toBe(1);
+    expect(walled.defects).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "HERO_OCCLUDED", severity: "blocking", metric: 1 }),
+    ]));
+
+    const behind = audit([hero, makeBoxWall(-5)], hero);
+    expect(behind.heroOcclusionRatio).toBe(0);
+    expect(behind.defects.some(d => d.code === "HERO_OCCLUDED")).toBe(false);
+
+    const glass = audit([hero, makeBoxWall(5, { type: "MeshPhysicalMaterial", transparent: true, opacity: 0.3 })], hero);
+    expect(glass.heroOcclusionRatio).toBe(0);
+    expect(glass.defects).toEqual([]);
+  });
+
+  it("refines AABB hits with real triangles so an archway does not count as occlusion", () => {
+    const hero = makeHero();
+    const solidPanel = audit([hero, makeTriangleMesh("Billboard", 5, [[-8, -5, 8, 5]])], hero);
+    expect(solidPanel.heroOcclusionRatio).toBe(1);
+    // Two pillars whose AABB spans the hero, with an open gap in the middle.
+    const archway = audit([hero, makeTriangleMesh("Archway", 5, [[-8, -5, -4, 5], [4, -5, 8, 5]])], hero);
+    expect(archway.heroOcclusionRatio).toBe(0);
+    expect(archway.defects).toEqual([]);
+    // A low wall hides the bottom corners only: warning-level partial occlusion stays non-blocking.
+    const lowWall = audit([hero, makeTriangleMesh("LowWall", 5, [[-8, -5, 8, -0.1]])], hero);
+    expect(lowWall.heroOcclusionRatio).toBeGreaterThan(0);
+    expect(lowWall.heroOcclusionRatio).toBeLessThan(0.75);
+    expect(lowWall.defects.some(d => d.code === "HERO_OCCLUDED" && d.severity === "blocking")).toBe(false);
+  });
+
+  const runWithDom = (overlays: Array<{ rect: { left: number; top: number; width: number; height: number }; style?: Record<string, string>; tag?: string; text?: string }>) => {
+    const hero = makeHero();
+    const scene = { type: "Scene", visible: true, children: [hero] };
+    linkParents(scene);
+    const elements = overlays.map(o => ({
+      tagName: o.tag ?? "DIV",
+      childNodes: o.text ? [{ nodeType: 3, textContent: o.text }] : [],
+      getBoundingClientRect: () => o.rect,
+      contains: () => false,
+      style: o.style ?? {},
+    }));
+    const ctx = createContext({
+      __PRESSMAKE_SCENE_PROBE__: { scene, camera, getHeroObject: () => hero, createAuditRenderTarget: mockTarget },
+      __pmGetGameplayAuditContext: () => ({}),
+      innerWidth: 1280,
+      innerHeight: 720,
+      document: { querySelectorAll: () => elements },
+      getComputedStyle: (el: { style: Record<string, string> }) => ({
+        display: "block", visibility: "visible", opacity: "1", backgroundColor: "rgba(0, 0, 0, 0)", backgroundImage: "none",
+        borderTopWidth: "0px", borderTopColor: "rgba(0, 0, 0, 0)", ...el.style,
+      }),
+    });
+    ctx.window = ctx;
+    const parsed = parseSceneAuditViewportReport(runInContext(IN_PAGE_RUN_SCENE_AUDIT_FN, ctx), "mobile", "unbound-neon");
+    expect(parsed).toBeDefined();
+    return parsed!;
+  };
+
+  it("flags a HUD panel covering the hero and accepts corner HUD and transparent full-screen layers", () => {
+    const covered = runWithDom([
+      { rect: { left: 400, top: 200, width: 480, height: 320 }, style: { backgroundColor: "rgba(12, 12, 20, 0.72)" } },
+    ]);
+    expect(covered.heroSafeAreaClipped).toBe(true);
+    expect(covered.heroInSafeArea).toBe(false);
+    expect(covered.defects).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "HERO_SAFE_AREA_CLIPPED", severity: "blocking" }),
+    ]));
+
+    const safe = runWithDom([
+      { rect: { left: 16, top: 16, width: 220, height: 60 }, text: "Score 120" },
+      { rect: { left: 1100, top: 560, width: 140, height: 140 }, tag: "BUTTON" },
+      // Transparent full-screen HUD root and an unpainted wrapper over the hero are not occluders.
+      { rect: { left: 0, top: 0, width: 1280, height: 720 }, style: { backgroundColor: "rgba(0, 0, 0, 0.5)" } },
+      { rect: { left: 500, top: 250, width: 280, height: 220 } },
+    ]);
+    expect(safe.heroSafeAreaClipped).toBe(false);
+    expect(safe.heroInSafeArea).toBe(true);
+    expect(safe.defects).toEqual([]);
+
+    const noDom = runInPageAudit({ scene: { type: "Scene", visible: true, children: [] }, camera });
+    expect(noDom.heroSafeAreaClipped).toBeUndefined();
+    expect(noDom.heroOcclusionRatio).toBeUndefined();
+  });
+
+  it("grades occlusion severity deterministically and keeps legacy reports finding-free", () => {
+    const base = {
+      probeDetected: true, shadowMapEnabled: true, activeShadowLightCount: 1, visibleShadowCasterCount: 1,
+      visibleShadowReceiverCount: 1, unlitOpaqueWorldMeshRatio: 0, unlitOpaqueWorldTriangleRatio: 0,
+      repeatedPrimitiveDressingInstances: 0, texturedWorldSurfaceCount: 3,
+    };
+    const codes = (extra: Partial<SceneAuditViewportReport>) =>
+      evaluateSceneAuditFindings({ ...base, ...extra }).map(f => `${f.code}:${f.severity}`);
+    expect(codes({})).toEqual([]);
+    expect(codes({ heroOcclusionRatio: 0.3, heroInSafeArea: true, heroSafeAreaClipped: false })).toEqual([]);
+    expect(codes({ heroOcclusionRatio: 0.56 })).toEqual(["HERO_OCCLUDED:warning"]);
+    expect(codes({ heroOcclusionRatio: 0.78 })).toEqual(["HERO_OCCLUDED:blocking"]);
+    expect(codes({ heroSafeAreaClipped: true })).toEqual(["HERO_SAFE_AREA_CLIPPED:blocking"]);
+    const parsed = parseSceneAuditViewportReport({ ...base, heroOcclusionRatio: 7, heroSafeAreaClipped: false, heroInSafeArea: true }, "desktop");
+    expect(parsed).toMatchObject({ heroOcclusionRatio: 1, heroSafeAreaClipped: false, heroInSafeArea: true });
+  });
+});

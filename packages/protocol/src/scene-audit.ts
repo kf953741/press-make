@@ -12,6 +12,9 @@ export const SCENE_AUDIT_THRESHOLDS = Object.freeze({
   blockingMaxHeroViewportWidthRatio: 0.85,
   blockingMinWorldLuminanceSpread: 0.08,
   warningMinWorldLuminanceSpread: 0.14,
+  /** Camera→hero rays (center + 8 corners) blocked by opaque world geometry. */
+  blockingMinHeroOcclusionRatio: 0.75,
+  warningMinHeroOcclusionRatio: 0.5,
 });
 
 export const SceneAuditDefectCodeSchema = z.enum([
@@ -23,6 +26,8 @@ export const SceneAuditDefectCodeSchema = z.enum([
   "LOW_WORLD_CONTRAST",
   "OFF_BRIEF_THEME_KIT",
   "HERO_OR_FLEET_COHESION",
+  "HERO_OCCLUDED",
+  "HERO_SAFE_AREA_CLIPPED",
 ]);
 export type SceneAuditDefectCode = z.infer<typeof SceneAuditDefectCodeSchema>;
 
@@ -65,6 +70,12 @@ export const SceneAuditViewportReportSchema = z
     visibleDriverDetected: z.boolean().optional(),
     rivalPrimitiveBlobCount: z.number().int().min(0).optional(),
     rivalGlbCount: z.number().int().min(0).optional(),
+    /** Hero screen rect lies inside the canvas and outside visible HUD / touch overlays. */
+    heroInSafeArea: z.boolean().optional(),
+    /** A substantial part of the hero screen rect is covered by visible HUD / touch overlays. */
+    heroSafeAreaClipped: z.boolean().optional(),
+    /** Fraction (0..1) of camera→hero rays blocked by opaque world geometry. */
+    heroOcclusionRatio: z.number().finite().min(0).max(1).optional(),
     defects: z.array(SceneAuditFindingSchema).default([]),
   })
   .strict();
@@ -280,6 +291,27 @@ export function evaluateSceneAuditFindings(
       metric: 0,
     });
   }
+  // 9. Camera→hero line of sight: opaque world geometry must not hide the player character.
+  if (audit.heroOcclusionRatio !== undefined && audit.heroOcclusionRatio >= SCENE_AUDIT_THRESHOLDS.warningMinHeroOcclusionRatio) {
+    const ratio = roundMetric(audit.heroOcclusionRatio);
+    const blocking = ratio >= SCENE_AUDIT_THRESHOLDS.blockingMinHeroOcclusionRatio;
+    findings.push({
+      code: "HERO_OCCLUDED",
+      severity: blocking ? "blocking" : "warning",
+      message: `Hero is hidden behind opaque world geometry (camera→hero ray occlusion ratio=${ratio} >= ${blocking ? SCENE_AUDIT_THRESHOLDS.blockingMinHeroOcclusionRatio : SCENE_AUDIT_THRESHOLDS.warningMinHeroOcclusionRatio}); pull the camera in, raise it, or fade occluders`,
+      metric: ratio,
+    });
+  }
+  // 10. HUD / touch-control safe area must not cover the hero.
+  if (audit.heroSafeAreaClipped === true) {
+    findings.push({
+      code: "HERO_SAFE_AREA_CLIPPED",
+      severity: "blocking",
+      message: "Hero screen silhouette is covered by visible HUD or touch-control overlays; reframe the camera or move HUD into the safe area",
+      metric: 1,
+    });
+  }
+
   const rivalPrimitiveBlobs = audit.rivalPrimitiveBlobCount ?? 0;
   if (rivalPrimitiveBlobs > 0) {
     const blocking = Boolean(policy?.briefFidelity?.requiresCohesiveFleet);
@@ -341,6 +373,9 @@ export function normalizeSceneAuditViewportReport(
     ...(audit.rivalGlbCount !== undefined
       ? { rivalGlbCount: audit.rivalGlbCount }
       : {}),
+    ...(audit.heroInSafeArea !== undefined ? { heroInSafeArea: audit.heroInSafeArea } : {}),
+    ...(audit.heroSafeAreaClipped !== undefined ? { heroSafeAreaClipped: audit.heroSafeAreaClipped } : {}),
+    ...(audit.heroOcclusionRatio !== undefined ? { heroOcclusionRatio: audit.heroOcclusionRatio } : {}),
     defects,
   });
 }

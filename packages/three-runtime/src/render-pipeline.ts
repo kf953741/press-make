@@ -4,6 +4,7 @@ import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { FXAAShader } from "three/addons/shaders/FXAAShader.js";
 import { probeHalfFloatTargets } from "./half-float-targets.js";
 
 export type CinemaLookPreset = "stylized-cel" | "unbound-neon" | "standard-pbr" | "pixel-diorama-3d";
@@ -87,6 +88,19 @@ export interface CinemaPostTelemetry {
   readonly avgFrameTimeMs: number;
   readonly fallbackReason: string | null;
   readonly adaptiveQuality: "disabled" | "sampling" | "trial-lower-tier" | "paused-unchanged-cadence";
+  readonly msaaSamples?: number;
+  readonly aaFallback?: "none" | "fxaa";
+}
+
+export interface StandardPbrGradeOptions {
+  /** Subtle midtone tonal contrast around 0.18 linear grey (default 1.04, clamped 0.85..1.25). */
+  readonly contrast?: number;
+  /** Subtle color saturation multiplier (default 1.03, clamped 0.80..1.25). */
+  readonly saturation?: number;
+  /** Subtle cool-shadow / warm-highlight split toning weight in [0, 1] (default 0.25). */
+  readonly splitTone?: number;
+  /** Subtle optical perimeter vignette darkening in [0, 0.5] (default 0.14). */
+  readonly vignette?: number;
 }
 
 export interface CinemaPostPipelineOptions {
@@ -102,6 +116,16 @@ export interface CinemaPostPipelineOptions {
   readonly bloomStrength?: number;
   readonly bloomRadius?: number;
   readonly bloomThreshold?: number;
+  /**
+   * Optional restrained color-grade & vignette fine-tuning for `standard-pbr`.
+   * Off by default so `standard-pbr` stays neutral with `gradePass === null`.
+   */
+  readonly standardPbrGrade?: boolean | StandardPbrGradeOptions;
+  /**
+   * Enable post-tonemap FXAA fallback when active post-processing resolves `msaaSamples === 0`
+   * (default true for non-pixel presets).
+   */
+  readonly antialiasFallback?: boolean;
   readonly autoDowngrade?: boolean;
   readonly frameBudgetMs?: number;
   readonly downgradeWindowFrames?: number;
@@ -120,6 +144,7 @@ export interface CinemaPostPipelineHandle {
   readonly bloomPass: UnrealBloomPass | null;
   readonly gradePass: ShaderPass | null;
   readonly outputPass: OutputPass | null;
+  readonly aaPass: ShaderPass | null;
   resize(width: number, height: number, dpr?: number): void;
   setActionIntensity(intensity: number, detail?: ActionIntensityDetail): void;
   setReducedMotion(reduced: boolean): void;
@@ -255,6 +280,64 @@ function createStylizedCelGradePass(): ShaderPass {
         // Warm cinematic framing vignette
         float vig = smoothstep(0.48, 1.08, radial);
         col = mix(col, col * vec3(0.76, 0.70, 0.82), vig * 0.34);
+
+        gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+      }
+    `,
+  });
+}
+
+function createStandardPbrGradePass(opts?: StandardPbrGradeOptions): ShaderPass {
+  const clampNum = (v: number | undefined, fallback: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return new ShaderPass({
+    name: "PressMakeStandardPbrGrade",
+    uniforms: {
+      tDiffuse: { value: null },
+      uResolution: { value: new THREE.Vector2(1280, 720) },
+      uContrast: { value: clampNum(opts?.contrast, 1.04, 0.85, 1.25) },
+      uSaturation: { value: clampNum(opts?.saturation, 1.03, 0.8, 1.25) },
+      uSplitTone: { value: clampNum(opts?.splitTone, 0.25, 0, 1) },
+      uVignette: { value: clampNum(opts?.vignette, 0.14, 0, 0.5) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D tDiffuse;
+      uniform vec2 uResolution;
+      uniform float uContrast;
+      uniform float uSaturation;
+      uniform float uSplitTone;
+      uniform float uVignette;
+      varying vec2 vUv;
+
+      void main() {
+        vec3 col = max(texture2D(tDiffuse, vUv).rgb, vec3(0.0));
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col = max(mix(vec3(luma), col, uSaturation), vec3(0.0));
+
+        // Restrained tonal contrast pivoted at 0.18 linear mid-grey; fades out above 1.0 to preserve HDR speculars.
+        float pivot = 0.18;
+        vec3 contrasted = pivot * pow(max(col / pivot, 0.0001), vec3(uContrast));
+        col = mix(contrasted, col, clamp((luma - 1.0) * 0.5, 0.0, 1.0));
+
+        // Subtle filmic split-tone: cool shadows, gently warm highlights.
+        float shadowW = 1.0 - smoothstep(0.02, 0.35, luma);
+        float highW = smoothstep(0.30, 1.10, luma);
+        col += vec3(-0.004, 0.001, 0.008) * shadowW * uSplitTone;
+        col += vec3(0.012, 0.006, -0.005) * highW * uSplitTone;
+
+        // Restrained optical lens vignette scaled by aspect ratio.
+        vec2 centered = vUv - 0.5;
+        float aspect = uResolution.x / max(uResolution.y, 1.0);
+        float radial = length(vec2(centered.x * aspect, centered.y));
+        float vig = 1.0 - smoothstep(0.45, 1.05, radial) * uVignette;
+        col *= vig;
 
         gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
@@ -490,6 +573,8 @@ export function createCinemaPostPipeline(
   let bloomPass: UnrealBloomPass | null = null;
   let gradePass: ShaderPass | null = null;
   let outputPass: OutputPass | null = null;
+  let aaPass: ShaderPass | null = null;
+  let activeMsaaSamples = 0;
   let fallbackReason: string | null = caps.reason;
   let currentBloomStrength = 0;
 
@@ -556,7 +641,7 @@ export function createCinemaPostPipeline(
       if (u.uReducedMotion) u.uReducedMotion.value = reducedMotion ? 1.0 : 0.0;
       if (preset === "stylized-cel") {
         if (u.uActionIntensity) u.uActionIntensity.value = actionIntensity * motionGate;
-      } else {
+      } else if (preset === "unbound-neon") {
         if (u.uBoost) u.uBoost.value = boostAmount * motionGate;
         if (u.uSpeedNorm) u.uSpeedNorm.value = speedNormAmount * motionGate;
         if (u.uDrift) u.uDrift.value = driftAmount * motionGate;
@@ -613,6 +698,12 @@ export function createCinemaPostPipeline(
           uRes.value.set(scaledW * effDpr, scaledH * effDpr);
         }
       }
+      if (aaPass) {
+        const uAaRes = (aaPass.uniforms as Record<string, THREE.IUniform>).resolution;
+        if (uAaRes && uAaRes.value instanceof THREE.Vector2) {
+          uAaRes.value.set(1 / Math.max(1, scaledW * effDpr), 1 / Math.max(1, scaledH * effDpr));
+        }
+      }
       appliedPostSize = { width: scaledW, height: scaledH, dpr: effDpr, bloomScale: cfg.bloomScale };
     }
   };
@@ -649,6 +740,14 @@ export function createCinemaPostPipeline(
       }
       gradePass = null;
     }
+    if (aaPass) {
+      try {
+        aaPass.dispose();
+      } catch {
+        // Ignore mock cleanup errors
+      }
+      aaPass = null;
+    }
     if (outputPass) {
       try {
         outputPass.dispose();
@@ -657,6 +756,7 @@ export function createCinemaPostPipeline(
       }
       outputPass = null;
     }
+    activeMsaaSamples = 0;
     if (renderPass) {
       try {
         renderPass.dispose();
@@ -732,12 +832,26 @@ export function createCinemaPostPipeline(
       );
       composer.addPass(bloomPass);
 
-      if (preset !== "standard-pbr" && preset !== "pixel-diorama-3d") {
-        gradePass = preset === "unbound-neon" ? createUnboundNeonLensPass() : createStylizedCelGradePass();
+      if (preset === "stylized-cel") {
+        gradePass = createStylizedCelGradePass();
+        composer.addPass(gradePass);
+      } else if (preset === "unbound-neon") {
+        gradePass = createUnboundNeonLensPass();
+        composer.addPass(gradePass);
+      } else if (preset === "standard-pbr" && opts?.standardPbrGrade) {
+        gradePass = createStandardPbrGradePass(
+          typeof opts.standardPbrGrade === "object" ? opts.standardPbrGrade : undefined,
+        );
         composer.addPass(gradePass);
       }
       outputPass = new OutputPass();
       composer.addPass(outputPass);
+      activeMsaaSamples = samples;
+      const enableAaFallback = samples === 0 && (opts?.antialiasFallback ?? preset !== "pixel-diorama-3d");
+      if (enableAaFallback) {
+        aaPass = new ShaderPass(FXAAShader);
+        composer.addPass(aaPass);
+      }
       applySizes();
       fallbackReason = null;
     } catch (err) {
@@ -886,6 +1000,9 @@ export function createCinemaPostPipeline(
     get outputPass() {
       return outputPass;
     },
+    get aaPass() {
+      return aaPass;
+    },
     resize(width: number, height: number, dpr?: number): void {
       if (disposed || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
       const previousWidth = viewportWidth, previousHeight = viewportHeight, previousDpr = computeEffectiveDpr();
@@ -974,6 +1091,8 @@ export function createCinemaPostPipeline(
         fallbackReason,
         adaptiveQuality: !autoDowngrade ? "disabled" : adaptivePaused ? "paused-unchanged-cadence"
           : downgradeTrial ? "trial-lower-tier" : "sampling",
+        msaaSamples: postProcessActive ? activeMsaaSamples : 0,
+        aaFallback: postProcessActive && aaPass ? "fxaa" : "none",
       };
     },
     dispose(): void {

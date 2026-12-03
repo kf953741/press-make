@@ -43,13 +43,56 @@ import {
 
 export { MAX_SKILL_FILE_BYTES };
 export const MAX_DISCOVERED_SKILLS = 64;
-export const MAX_INVOKED_SKILLS_PROMPT_CHARS = 24_000;
+/** Total prompt budget for invoked skill bodies plus attached on-demand references. */
+export const MAX_INVOKED_SKILLS_PROMPT_CHARS = 48_000;
+/** Every invoked skill keeps at least this many body characters, even when many skills compete. */
+export const MIN_INVOKED_SKILL_SHARE_CHARS = 1_200;
+export const MAX_SKILL_REFERENCES = 8;
+export const MAX_ATTACHED_REFERENCES_PER_SKILL = 2;
+
+/** An on-demand topic reference stored next to a skill as `<slug>/references/<name>.md`. */
+export interface SkillReferenceEntry {
+  /** File stem, e.g. `driving-presets`. */
+  slug: string;
+  name: string;
+  description: string;
+  /** Lower-cased keywords that auto-attach this reference when they appear in the prompt or route. */
+  triggers: string[];
+  filePath: string;
+  body: string;
+  sha256Hex: string;
+}
 
 export interface LoadedSkillEntry extends ProjectSkillSummary, CodingSkill {
   filePath: string;
   content: string;
   body: string;
   sha256Hex: string;
+  references?: SkillReferenceEntry[];
+}
+
+export type SkillDiagnosticCode = "oversized" | "parse_error" | "unreadable" | "discovery_limit" | "reference_skipped";
+
+/** Structured warning for a skill (or skill reference) that could not be discovered. */
+export interface SkillDiagnostic {
+  code: SkillDiagnosticCode;
+  slug: string;
+  scope: ProjectSkillScope;
+  filePath: string;
+  message: string;
+}
+
+function describeSkillError(err: unknown): { code: SkillDiagnosticCode; message: string } {
+  const message = err instanceof Error ? err.message : String(err);
+  if (/exceeds read limit/i.test(message)) {
+    return { code: "oversized", message: `Skill file exceeds the ${MAX_SKILL_FILE_BYTES}-byte limit; split long topics into references/*.md` };
+  }
+  if (err instanceof SandboxViolationError) return { code: "unreadable", message };
+  return { code: "parse_error", message };
+}
+
+function isMissingFileError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 }
 
 function clipText(text: string, limit: number): string {
@@ -107,24 +150,90 @@ function loadSkill(
   };
 }
 
+function parseReferenceMarkdown(raw: string, slug: string) {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  let fields: Record<string, unknown> = {};
+  let body = lines.join("\n").trim();
+  if (lines[0] === "---") {
+    const closeIndex = lines.indexOf("---", 1);
+    if (closeIndex === -1) throw new Error("Reference frontmatter is missing its closing delimiter");
+    const doc = parseDocument(lines.slice(1, closeIndex).join("\n"), { schema: "core" });
+    if (doc.errors.length) throw doc.errors[0];
+    const parsed: unknown = doc.toJS({ maxAliasCount: 0 });
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) fields = parsed as Record<string, unknown>;
+    body = lines.slice(closeIndex + 1).join("\n").trim();
+  }
+  if (!body) throw new Error("Reference markdown cannot be empty");
+  const triggers = Array.isArray(fields.triggers)
+    ? fields.triggers.flatMap((t) => (typeof t === "string" || typeof t === "number") && String(t).trim()
+      ? [clipText(String(t).trim().toLowerCase(), 48)] : []).slice(0, 64)
+    : [];
+  return {
+    name: clipText(typeof fields.name === "string" && fields.name.trim() ? fields.name.trim() : slug, 80),
+    description: clipText(typeof fields.description === "string" ? fields.description.trim() : "", 300),
+    triggers: [...new Set([slug, ...triggers])],
+    body,
+  };
+}
+
+async function loadSkillReferences(
+  skillDir: string,
+  slug: string,
+  scope: ProjectSkillScope,
+  diagnostics?: SkillDiagnostic[],
+): Promise<SkillReferenceEntry[]> {
+  const refDir = path.join(skillDir, "references");
+  const entries = await assertNoSymlinkPath(refDir, { leaf: "directory" })
+    .then(() => readdir(refDir, { withFileTypes: true }))
+    .catch(() => []);
+  const out: SkillReferenceEntry[] = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isFile() || !/^[a-z0-9][a-z0-9-]{0,47}\.md$/.test(entry.name)) continue;
+    const filePath = path.join(refDir, entry.name);
+    if (out.length >= MAX_SKILL_REFERENCES) {
+      diagnostics?.push({ code: "reference_skipped", slug, scope, filePath, message: `More than ${MAX_SKILL_REFERENCES} references; extra files ignored` });
+      break;
+    }
+    try {
+      const bytes = await readRegularFileBounded(filePath, MAX_SKILL_FILE_BYTES);
+      if (bytes.includes(0)) throw new Error("Reference content cannot contain NUL characters");
+      const refSlug = entry.name.slice(0, -3);
+      const parsed = parseReferenceMarkdown(new TextDecoder("utf-8", { fatal: true }).decode(bytes), refSlug);
+      out.push({ slug: refSlug, filePath, sha256Hex: sha256Hex(bytes), ...parsed });
+    } catch (err) {
+      const { message } = describeSkillError(err);
+      diagnostics?.push({ code: "reference_skipped", slug, scope, filePath, message });
+    }
+  }
+  return out;
+}
+
 async function scanSkillsDirectory(
   rootDir: string,
   scope: ProjectSkillScope,
   engineId?: string,
+  diagnostics?: SkillDiagnostic[],
 ): Promise<LoadedSkillEntry[]> {
   const entries = await assertNoSymlinkPath(rootDir, { leaf: "directory" })
     .then(() => readdir(rootDir, { withFileTypes: true }))
     .catch(() => []);
   const out: LoadedSkillEntry[] = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (out.length >= MAX_DISCOVERED_SKILLS) break;
     if (!entry.isDirectory() || !SKILL_SLUG_PATTERN.test(entry.name)) continue;
     const filePath = path.resolve(rootDir, entry.name, "SKILL.md");
+    if (out.length >= MAX_DISCOVERED_SKILLS) {
+      diagnostics?.push({ code: "discovery_limit", slug: entry.name, scope, filePath, message: `Only the first ${MAX_DISCOVERED_SKILLS} skills per scope are discovered` });
+      break;
+    }
     try {
       const bytes = await readRegularFileBounded(filePath, MAX_SKILL_FILE_BYTES);
-      out.push(loadSkill(bytes, filePath, entry.name, scope, engineId));
-    } catch {
+      const skill = loadSkill(bytes, filePath, entry.name, scope, engineId);
+      const references = await loadSkillReferences(path.dirname(filePath), entry.name, scope, diagnostics);
+      out.push(references.length ? { ...skill, references } : skill);
+    } catch (err) {
       // A malformed, oversized or linked file cannot override a valid skill in another scope.
+      if (isMissingFileError(err)) continue;
+      diagnostics?.push({ slug: entry.name, scope, filePath, ...describeSkillError(err) });
     }
   }
   return out;
@@ -134,22 +243,36 @@ export function getProjectSkillsDir(workspaceDir: string): string {
   return path.join(workspaceDir, ".pressmake", "skills");
 }
 
-export async function listAvailableSkills(params: {
+export interface ListAvailableSkillsParams {
   studioSkillsDir?: string;
   engineSkillsDir?: string;
   engineId?: string;
   workspaceDir?: string;
-}): Promise<LoadedSkillEntry[]> {
+}
+
+/** Discovers skills and reports every skill or reference that was skipped (oversized, malformed, linked). */
+export async function listAvailableSkillsWithDiagnostics(params: ListAvailableSkillsParams): Promise<{
+  skills: LoadedSkillEntry[];
+  diagnostics: SkillDiagnostic[];
+}> {
+  const diagnostics: SkillDiagnostic[] = [];
   const [studio, engine, project] = await Promise.all([
-    params.studioSkillsDir ? scanSkillsDirectory(params.studioSkillsDir, "studio") : [],
-    params.engineSkillsDir ? scanSkillsDirectory(params.engineSkillsDir, "engine", params.engineId) : [],
-    params.workspaceDir ? scanSkillsDirectory(getProjectSkillsDir(params.workspaceDir), "project") : [],
+    params.studioSkillsDir ? scanSkillsDirectory(params.studioSkillsDir, "studio", undefined, diagnostics) : [],
+    params.engineSkillsDir ? scanSkillsDirectory(params.engineSkillsDir, "engine", params.engineId, diagnostics) : [],
+    params.workspaceDir ? scanSkillsDirectory(getProjectSkillsDir(params.workspaceDir), "project", undefined, diagnostics) : [],
   ]);
   const bySlug = new Map([...studio, ...engine, ...project].map((skill) => [skill.slug, skill]));
   const scopeRank: Record<ProjectSkillScope, number> = { project: 0, engine: 1, studio: 2 };
-  return [...bySlug.values()]
+  const skills = [...bySlug.values()]
     .sort((a, b) => scopeRank[a.scope] - scopeRank[b.scope] || a.slug.localeCompare(b.slug))
     .slice(0, MAX_DISCOVERED_SKILLS);
+  const scopeOrder: Record<ProjectSkillScope, number> = { studio: 0, engine: 1, project: 2 };
+  diagnostics.sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.slug.localeCompare(b.slug) || a.filePath.localeCompare(b.filePath));
+  return { skills, diagnostics };
+}
+
+export async function listAvailableSkills(params: ListAvailableSkillsParams): Promise<LoadedSkillEntry[]> {
+  return (await listAvailableSkillsWithDiagnostics(params)).skills;
 }
 
 function skillSlug(raw: string): string {
@@ -405,22 +528,251 @@ export async function deleteProjectCustomSkill(workspaceDir: string, rawSlug: st
   return { deleted: deleted ?? false, slug };
 }
 
-export function formatInvokedSkillsPromptBlock(skills: readonly LoadedSkillEntry[]): string {
-  if (skills.length === 0) return "";
+export interface InvokedSkillInclusionMeta {
+  slug: string;
+  scope: ProjectSkillScope;
+  includedChars: number;
+  fullChars: number;
+  truncated: boolean;
+  dropped: boolean;
+  attachedReferences: string[];
+}
+
+export interface FormattedInvokedSkillsPrompt {
+  block: string;
+  totalChars: number;
+  maxChars: number;
+  truncated: boolean;
+  droppedSlugs: string[];
+  truncatedSlugs: string[];
+  skills: InvokedSkillInclusionMeta[];
+  attachedReferences: Array<{ skillSlug: string; refSlug: string; sha256Hex: string; truncated: boolean }>;
+}
+
+export interface FormatInvokedSkillsOptions {
+  maxChars?: number;
+  matchText?: string;
+  maxReferencesPerSkill?: number;
+}
+
+function allocateFairQuotas(lengths: readonly number[], budget: number): number[] {
+  const n = lengths.length;
+  const quotas = new Array<number>(n).fill(0);
+  if (n === 0 || budget <= 0) return quotas;
+  const order = lengths.map((len, idx) => ({ len, idx })).sort((a, b) => a.len - b.len || a.idx - b.idx);
+  let remainingBudget = budget;
+  let remainingCount = n;
+  for (let i = 0; i < n; i++) {
+    const item = order[i]!;
+    const share = Math.floor(remainingBudget / remainingCount);
+    if (item.len <= share) {
+      quotas[item.idx] = item.len;
+      remainingBudget -= item.len;
+      remainingCount -= 1;
+    } else {
+      const rem = remainingBudget % remainingCount;
+      for (let j = i; j < n; j++) {
+        const rest = order[j]!;
+        quotas[rest.idx] = share + (j - i < rem ? 1 : 0);
+      }
+      break;
+    }
+  }
+  return quotas;
+}
+
+function renderAllocatedBody(fullBody: string, quota: number, slug: string): {
+  text: string;
+  truncated: boolean;
+  keptChars: number;
+} {
+  if (quota >= fullBody.length) {
+    return { text: fullBody, truncated: false, keptChars: fullBody.length };
+  }
+  const formatNotice = (kept: number) => `\n...(truncated: kept ${kept}/${fullBody.length} chars for $${slug})`;
+  const worstNoticeLen = formatNotice(quota).length;
+  if (quota <= worstNoticeLen + 16) {
+    if (quota >= 24) {
+      const kept = Math.max(1, quota - 15);
+      const clipped = clipText(fullBody, kept);
+      return { text: `${clipped}\n...(truncated)`, truncated: true, keptChars: clipped.length };
+    }
+    const clipped = clipText(fullBody, Math.max(0, quota));
+    return { text: clipped, truncated: true, keptChars: clipped.length };
+  }
+  const clipped = clipText(fullBody, Math.max(1, quota - worstNoticeLen));
+  return {
+    text: `${clipped}${formatNotice(clipped.length)}`,
+    truncated: true,
+    keptChars: clipped.length,
+  };
+}
+
+function matchesReferenceTrigger(matchText: string, trigger: string): boolean {
+  const normalized = trigger.trim().toLowerCase();
+  if (!normalized) return false;
+  if (/^[a-z0-9]+$/.test(normalized)) {
+    const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${escaped}\\b`, "i").test(matchText);
+  }
+  return matchText.includes(normalized);
+}
+
+function selectMatchingReferences(
+  skills: readonly LoadedSkillEntry[],
+  matchText: string,
+  maxPerSkill: number,
+): Array<{ skillIndex: number; skillSlug: string; ref: SkillReferenceEntry }> {
+  if (!matchText.trim() || maxPerSkill <= 0) return [];
+  const picked: Array<{ skillIndex: number; skillSlug: string; ref: SkillReferenceEntry }> = [];
+  for (let skillIndex = 0; skillIndex < skills.length; skillIndex++) {
+    const skill = skills[skillIndex]!;
+    if (!skill.references?.length) continue;
+    const scored = skill.references
+      .map((ref) => ({
+        ref,
+        score: ref.triggers.reduce((sum, trigger) => sum + (matchesReferenceTrigger(matchText, trigger) ? 1 : 0), 0),
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || a.ref.slug.localeCompare(b.ref.slug))
+      .slice(0, maxPerSkill);
+    for (const entry of scored) {
+      picked.push({ skillIndex, skillSlug: skill.slug, ref: entry.ref });
+    }
+  }
+  return picked;
+}
+
+/**
+ * Formats invoked skills using max-min fair quota allocation across all selected skills so long
+ * earlier skills can never starve or drop later skills. Optional matched `references/*.md` entries
+ * only consume leftover budget after every core SKILL.md body fits in full.
+ */
+export function formatInvokedSkillsPromptResult(
+  skills: readonly LoadedSkillEntry[],
+  options?: FormatInvokedSkillsOptions,
+): FormattedInvokedSkillsPrompt {
+  const maxChars = Math.max(0, options?.maxChars ?? MAX_INVOKED_SKILLS_PROMPT_CHARS);
+  if (skills.length === 0) {
+    return {
+      block: "",
+      totalChars: 0,
+      maxChars,
+      truncated: false,
+      droppedSlugs: [],
+      truncatedSlugs: [],
+      skills: [],
+      attachedReferences: [],
+    };
+  }
+
   const sections: string[] = [
     "## Project Craft Skills",
     "Apply the following skills selected for this project and creator request.",
   ];
-  let totalChars = sections.join("\n").length;
-  for (const skill of skills) {
-    const header = `\n### $${skill.slug} (${skill.name} · ${skill.scope})\n`;
-    const remaining = MAX_INVOKED_SKILLS_PROMPT_CHARS - totalChars - header.length;
-    if (remaining <= 120) break;
-    const body = skill.body.length > remaining ? `${clipText(skill.body, remaining - 24)}\n...(truncated)` : skill.body;
-    sections.push(header + body);
-    totalChars += header.length + body.length;
+  const preambleLen = sections.join("\n").length;
+  const headers = skills.map((skill) => `\n### $${skill.slug} (${skill.name} · ${skill.scope})\n`);
+  const fixedOverhead = preambleLen + headers.reduce((sum, header) => sum + 1 + header.length, 0);
+
+  const metaBySkill: InvokedSkillInclusionMeta[] = skills.map((skill) => ({
+    slug: skill.slug,
+    scope: skill.scope,
+    includedChars: 0,
+    fullChars: skill.body.length,
+    truncated: false,
+    dropped: false,
+    attachedReferences: [],
+  }));
+  const droppedSlugs: string[] = [];
+  const truncatedSlugs: string[] = [];
+  const attachedReferences: FormattedInvokedSkillsPrompt["attachedReferences"] = [];
+
+  if (fixedOverhead >= maxChars) {
+    let used = preambleLen;
+    for (let i = 0; i < skills.length; i++) {
+      const skill = skills[i]!;
+      const header = headers[i]!;
+      const remaining = maxChars - used - 1 - header.length;
+      if (remaining < 24) {
+        metaBySkill[i]!.dropped = true;
+        droppedSlugs.push(skill.slug);
+        continue;
+      }
+      const rendered = renderAllocatedBody(skill.body, remaining, skill.slug);
+      sections.push(header + rendered.text);
+      used += 1 + header.length + rendered.text.length;
+      metaBySkill[i]!.includedChars = rendered.keptChars;
+      metaBySkill[i]!.truncated = rendered.truncated;
+      if (rendered.truncated) truncatedSlugs.push(skill.slug);
+    }
+  } else {
+    const coreBudget = maxChars - fixedOverhead;
+    const quotas = allocateFairQuotas(skills.map((skill) => skill.body.length), coreBudget);
+    const refInsertions = new Map<number, string[]>();
+
+    const allCoreUntruncated = quotas.every((quota, idx) => quota >= skills[idx]!.body.length);
+    if (allCoreUntruncated && options?.matchText) {
+      const usedByCore = fixedOverhead + quotas.reduce((sum, quota) => sum + quota, 0);
+      const unusedBudget = maxChars - usedByCore;
+      const matched = selectMatchingReferences(
+        skills,
+        options.matchText,
+        options.maxReferencesPerSkill ?? MAX_ATTACHED_REFERENCES_PER_SKILL,
+      );
+      if (matched.length > 0 && unusedBudget > 240) {
+        const refHeaders = matched.map((m) => `\n#### Reference: $${m.skillSlug}/references/${m.ref.slug}.md (${m.ref.name})\n`);
+        const refFixed = refHeaders.reduce((sum, header) => sum + 1 + header.length, 0);
+        if (unusedBudget > refFixed + matched.length * 120) {
+          const refQuotas = allocateFairQuotas(matched.map((m) => m.ref.body.length), unusedBudget - refFixed);
+          for (let i = 0; i < matched.length; i++) {
+            const item = matched[i]!;
+            const quota = refQuotas[i]!;
+            if (quota < item.ref.body.length && quota < 120) continue;
+            const rendered = renderAllocatedBody(item.ref.body, quota, `${item.skillSlug}/${item.ref.slug}`);
+            const bucket = refInsertions.get(item.skillIndex) ?? [];
+            bucket.push(refHeaders[i]! + rendered.text);
+            refInsertions.set(item.skillIndex, bucket);
+            metaBySkill[item.skillIndex]!.attachedReferences.push(item.ref.slug);
+            attachedReferences.push({
+              skillSlug: item.skillSlug,
+              refSlug: item.ref.slug,
+              sha256Hex: item.ref.sha256Hex,
+              truncated: rendered.truncated,
+            });
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < skills.length; i++) {
+      const skill = skills[i]!;
+      const rendered = renderAllocatedBody(skill.body, quotas[i]!, skill.slug);
+      sections.push(headers[i]! + rendered.text);
+      for (const refSection of refInsertions.get(i) ?? []) sections.push(refSection);
+      metaBySkill[i]!.includedChars = rendered.keptChars;
+      metaBySkill[i]!.truncated = rendered.truncated;
+      if (rendered.truncated) truncatedSlugs.push(skill.slug);
+    }
   }
-  return sections.join("\n").trim();
+
+  const block = sections.join("\n").trim();
+  return {
+    block,
+    totalChars: block.length,
+    maxChars,
+    truncated: truncatedSlugs.length > 0 || droppedSlugs.length > 0,
+    droppedSlugs,
+    truncatedSlugs,
+    skills: metaBySkill,
+    attachedReferences,
+  };
+}
+
+export function formatInvokedSkillsPromptBlock(
+  skills: readonly LoadedSkillEntry[],
+  options?: FormatInvokedSkillsOptions,
+): string {
+  return formatInvokedSkillsPromptResult(skills, options).block;
 }
 
 export function resolveInvokedSkills(
@@ -497,11 +849,26 @@ export function resolveInvokedSkills(
     return skill && (!skill.disableModelInvocation || explicitSkills.includes(slug)) ? [skill] : [];
   });
   const lookSpecBlock = lookSpec ? formatLookSpecPromptBlock(lookSpec) : "";
+  const matchText = [
+    prompt,
+    project.archetypeId,
+    project.skeletonId,
+    project.lookPreset,
+    project.worldTheme,
+    route.archetypeId,
+    route.directorHint,
+    artDirectionHint,
+  ].filter(Boolean).join(" ").toLowerCase();
+  const formattedSkills = formatInvokedSkillsPromptResult(invoked, { matchText });
   const fingerprints = invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]);
+  for (const ref of formattedSkills.attachedReferences) {
+    fingerprints.push([`ref:${ref.skillSlug}/${ref.refSlug}`, ref.sha256Hex]);
+  }
   if (archetypeBlock) fingerprints.push([archetypeBlock]);
   if (lookSpecBlock) fingerprints.push([lookSpecBlock]);
   return {
-    block: [archetypeBlock, lookSpecBlock, formatInvokedSkillsPromptBlock(invoked)].filter(Boolean).join("\n\n"),
+    block: [archetypeBlock, lookSpecBlock, formattedSkills.block].filter(Boolean).join("\n\n"),
     fingerprint: sha256Hex(JSON.stringify(fingerprints)),
+    promptMeta: formattedSkills,
   };
 }

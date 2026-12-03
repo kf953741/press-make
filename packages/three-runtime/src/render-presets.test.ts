@@ -628,6 +628,101 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
       expect(cpuCapped.getTelemetry()).toMatchObject({ tier: "balanced-laptop", adaptiveQuality: "paused-unchanged-cadence" });
       cpuCapped.dispose();
     });
+
+    it("supports opt-in restrained standard-pbr color grading and vignette without altering default neutrality", () => {
+      const { renderer } = createMockWebGL2Renderer({ width: 1280, height: 720, dpr: 1 });
+      const graded = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "high-desktop",
+        width: 1280,
+        height: 720,
+        dpr: 1,
+        standardPbrGrade: { contrast: 1.06, saturation: 1.05, splitTone: 0.3, vignette: 0.16 },
+      });
+      expect(graded.gradePass).not.toBeNull();
+      expect(graded.gradePass!.material.name).toBe("PressMakeStandardPbrGrade");
+      expect(graded.composer?.passes.at(-1)?.constructor.name).toBe("OutputPass");
+      const u = graded.gradePass!.uniforms as Record<string, THREE.IUniform>;
+      expect(u.uContrast!.value).toBeCloseTo(1.06, 5);
+      expect(u.uSaturation!.value).toBeCloseTo(1.05, 5);
+      expect(u.uSplitTone!.value).toBeCloseTo(0.3, 5);
+      expect(u.uVignette!.value).toBeCloseTo(0.16, 5);
+      expect((u.uResolution!.value as THREE.Vector2).toArray()).toEqual([1280, 720]);
+
+      graded.resize(390, 844, 2);
+      expect((u.uResolution!.value as THREE.Vector2).toArray()).toEqual([780, 1688]);
+      graded.dispose();
+
+      // Extreme values are clamped to keep PBR assets restrained and faithful
+      const clamped = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "high-desktop",
+        standardPbrGrade: { contrast: 5, saturation: 0.1, splitTone: 9, vignette: 2 },
+      });
+      const cu = clamped.gradePass!.uniforms as Record<string, THREE.IUniform>;
+      expect(cu.uContrast!.value).toBe(1.25);
+      expect(cu.uSaturation!.value).toBe(0.8);
+      expect(cu.uSplitTone!.value).toBe(1);
+      expect(cu.uVignette!.value).toBe(0.5);
+      clamped.dispose();
+    });
+
+    it("attaches FXAAShader anti-aliasing fallback when msaa === 0 and syncs resolution uniform on resize", () => {
+      const { renderer } = createMockWebGL2Renderer({ maxSamples: 0, sampleCounts: [], width: 1000, height: 500, dpr: 1 });
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "stylized-cel",
+        tier: "balanced-laptop",
+        width: 1000,
+        height: 500,
+        dpr: 1,
+      });
+      expect(pipeline.getTelemetry()).toMatchObject({ postProcessActive: true, msaaSamples: 0, aaFallback: "fxaa" });
+      expect(pipeline.composer?.renderTarget1.samples).toBe(0);
+      expect(pipeline.aaPass).not.toBeNull();
+      expect(pipeline.composer?.passes.at(-2)).toBe(pipeline.outputPass);
+      expect(pipeline.composer?.passes.at(-1)).toBe(pipeline.aaPass);
+
+      // balanced-laptop renderScale=0.9 => 900x450 at dpr=1
+      const res = (pipeline.aaPass!.uniforms as Record<string, THREE.IUniform>).resolution!.value as THREE.Vector2;
+      expect(res.x).toBeCloseTo(1 / 900, 6);
+      expect(res.y).toBeCloseTo(1 / 450, 6);
+
+      // resize updates effective physical resolution (maxDpr for balanced-laptop is 1.5)
+      pipeline.resize(800, 600, 2);
+      const scaledW = Math.floor(800 * 0.9);
+      const scaledH = Math.floor(600 * 0.9);
+      expect(res.x).toBeCloseTo(1 / (scaledW * 1.5), 6);
+      expect(res.y).toBeCloseTo(1 / (scaledH * 1.5), 6);
+      pipeline.render(1 / 60);
+      pipeline.dispose();
+      expect(pipeline.aaPass).toBeNull();
+
+      // Tier transition from MSAA=4 to MSAA=0 automatically enables FXAA fallback
+      const fourOnly = createMockWebGL2Renderer({ maxSamples: 4, sampleCounts: [4], width: 1000, height: 500, dpr: 1 });
+      const switched = createCinemaPostPipeline(fourOnly.renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "high-desktop",
+        width: 1000,
+        height: 500,
+        dpr: 1,
+      });
+      expect(switched.aaPass).toBeNull();
+      expect(switched.getTelemetry()).toMatchObject({ msaaSamples: 4, aaFallback: "none" });
+      switched.setTier("balanced-laptop");
+      expect(switched.aaPass).not.toBeNull();
+      expect(switched.getTelemetry()).toMatchObject({ msaaSamples: 0, aaFallback: "fxaa" });
+      switched.dispose();
+
+      // Explicit opt-out disables FXAA even when msaa === 0
+      const optedOut = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "stylized-cel",
+        tier: "high-desktop",
+        antialiasFallback: false,
+      });
+      expect(optedOut.aaPass).toBeNull();
+      expect(optedOut.getTelemetry()).toMatchObject({ msaaSamples: 0, aaFallback: "none" });
+      optedOut.dispose();
+    });
   });
 
   describe("createStudioIblEnvironment", () => {

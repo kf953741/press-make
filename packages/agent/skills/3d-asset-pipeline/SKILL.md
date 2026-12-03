@@ -17,7 +17,7 @@ description: Normalize, rig, light and verify 3D actors and props using grounded
 - Release owned meshes, materials and textures when tearing down the scene.
 
 ## 3. Offline Manifest, Immutable Source Masters & Blender Export Rules
-- Keep high-poly, Draco-compressed, or 4K raw 3D source masters under `art-source/` (excluded from Three.js builds and Godot `--import`/`.pck` exports) and derive runtime GLBs into `assets/models/` via `pressmake_process_3d_actor` (`outputPath: "assets/models/..."`).
+- Keep high-poly, Draco-compressed, or 4K raw 3D source masters under `art-source/` (excluded from web engine builds and Godot `--import`/`.pck` exports) and derive runtime GLBs into `assets/models/` via `pressmake_process_3d_actor` (`outputPath: "assets/models/..."`).
 - Deriving from `art-source/` applies role budgets for triangles, the longest texture edge, and final GLB size. Hero gets 40k triangles, 1024 px, and 6 MiB. Humanoids get 25k, 1024 px, and 4 MiB. Vehicles get 20k, 1024 px, and 4 MiB. Environment props get 10k, 1024 px, and 3 MiB. The processor decodes compressed geometry with a compatible Blender importer and renormalizes resized normal-only maps. It tries `EXT_texture_webp` at quality 85 for color and emissive maps and lossless VP8L for data maps. It keeps the existing format if conversion increases image size or changes data channels.
 - Automatic simplification preserves skinning and morph targets. Set `preserveOriginalGeometry: true` to skip the automatic role budgets and texture re-encoding when retaining source detail. Explicit triangle and texture caps still apply.
 - Place all runtime `.glb`, `.actor.json`, textures, and audio under root `assets/` (served via `./assets/<path>`).

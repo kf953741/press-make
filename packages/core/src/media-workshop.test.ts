@@ -13,11 +13,15 @@ import {
   cropRgba,
   decodeImageRgba,
   decodePngRgba,
+  derivePbrMapsRgba,
   downscalePngDataUrlForAi,
   emitAtlasJson,
   encodePngRgba,
   fixPixelArtRgba,
   generateProceduralWavAudio,
+  makeTileableRgba,
+  measureTileSeamError,
+  normalizeSpriteFramesRgba,
   processImageInWorkspace,
   removeBackgroundRgba,
   resizeRgba,
@@ -695,4 +699,243 @@ it("writes the atlas texture path relative to the atlas directory", async () => 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+function solidImage(w: number, h: number, rgb: [number, number, number]): { width: number; height: number; rgba: Uint8Array } {
+  const rgba = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) rgba.set([rgb[0], rgb[1], rgb[2], 255], i * 4);
+  return { width: w, height: h, rgba };
+}
+
+function setPx(img: { width: number; rgba: Uint8Array }, x: number, y: number, rgba: [number, number, number, number]): void {
+  img.rgba.set(rgba, (y * img.width + x) * 4);
+}
+
+function px(img: { width: number; rgba: Uint8Array }, x: number, y: number): number[] {
+  const i = (y * img.width + x) * 4;
+  return Array.from(img.rgba.subarray(i, i + 4));
+}
+
+describe("media-workshop sprite & PBR asset upgrades", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
+  });
+
+  it("bg_remove despill un-mixes white fringes into subject colour with partial alpha and keeps outlines", () => {
+    const img = solidImage(20, 20, [255, 255, 255]);
+    for (let y = 5; y <= 14; y++) {
+      for (let x = 5; x <= 14; x++) {
+        const ring = x === 5 || x === 14 || y === 5 || y === 14;
+        setPx(img, x, y, ring ? [238, 148, 148, 255] : [220, 40, 40, 255]);
+      }
+    }
+    setPx(img, 5, 5, [0, 0, 0, 255]); // dark outline pixel on the rim must survive untouched
+
+    const plain = removeBackgroundRgba(img, { tolerance: 28, feather: 0 });
+    expect(px(plain, 5, 9)).toEqual([238, 148, 148, 255]);
+    expect(px(plain, 0, 0)[3]).toBe(0);
+
+    const clean = removeBackgroundRgba(img, { tolerance: 28, feather: 0, despill: true });
+    const fringe = px(clean, 5, 9);
+    expect(fringe[0]).toBeGreaterThan(200);
+    expect(fringe[1]).toBeLessThan(70);
+    expect(fringe[2]).toBeLessThan(70);
+    expect(fringe[3]).toBeGreaterThan(100);
+    expect(fringe[3]).toBeLessThan(156);
+    expect(px(clean, 5, 5)).toEqual([0, 0, 0, 255]);
+    expect(px(clean, 9, 9)).toEqual([220, 40, 40, 255]);
+    expect(px(clean, 7, 9)).toEqual([220, 40, 40, 255]);
+    expect(px(clean, 0, 0)[3]).toBe(0);
+  });
+
+  it("bg_remove despill suppresses green-screen spill on thin features without a solid interior", () => {
+    const img = solidImage(12, 12, [0, 255, 0]);
+    for (let y = 2; y <= 9; y++) setPx(img, 6, y, [120, 200, 110, 255]); // 1px green-tinted strand
+    const clean = removeBackgroundRgba(img, { tolerance: 28, feather: 0, despill: true });
+    const strand = px(clean, 6, 5);
+    expect(strand[3]).toBe(255);
+    expect(strand[1]).toBeLessThanOrEqual(Math.max(strand[0]!, strand[2]!));
+    expect(px(removeBackgroundRgba(img, { tolerance: 28, feather: 0 }), 6, 5)).toEqual([120, 200, 110, 255]);
+  });
+
+  it("bg_remove removeInteriorHoles clears enclosed gaps but keeps tiny highlights and stays opt-in", () => {
+    const img = solidImage(20, 20, [255, 255, 255]);
+    for (let y = 4; y <= 15; y++) {
+      for (let x = 4; x <= 15; x++) {
+        const hole = x >= 8 && x <= 11 && y >= 8 && y <= 11;
+        if (!hole) setPx(img, x, y, [30, 90, 200, 255]);
+      }
+    }
+    setPx(img, 5, 5, [255, 255, 255, 255]); // 1px eye highlight
+
+    const legacy = removeBackgroundRgba(img, { tolerance: 20, feather: 0 });
+    expect(px(legacy, 9, 9)[3]).toBe(255);
+
+    const holes = removeBackgroundRgba(img, { tolerance: 20, feather: 0, removeInteriorHoles: true });
+    for (const [x, y] of [[8, 8], [9, 9], [11, 11]] as const) expect(px(holes, x, y)[3]).toBe(0);
+    expect(px(holes, 5, 5)).toEqual([255, 255, 255, 255]);
+    expect(px(holes, 6, 6)).toEqual([30, 90, 200, 255]);
+    expect(px(holes, 0, 0)[3]).toBe(0);
+
+    const aggressive = removeBackgroundRgba(img, { tolerance: 20, feather: 0, removeInteriorHoles: true, minHolePixels: 1 });
+    expect(px(aggressive, 5, 5)[3]).toBe(0);
+  });
+
+  function driftingSheet(): { width: number; height: number; rgba: Uint8Array } {
+    const sheet = { width: 64, height: 16, rgba: new Uint8Array(64 * 16 * 4) };
+    for (let i = 0; i < 4; i++) {
+      const left = i * 16 + 2 + i * 3;
+      const top = 4 + (i % 2) * 3;
+      for (let y = top; y < top + 6; y++) {
+        for (let x = left; x < left + 4; x++) setPx(sheet, x, y, [40 + i * 50, 120, 200, 255]);
+      }
+    }
+    return sheet;
+  }
+
+  it("normalize_frames re-registers drifting frames on a bottom-center anchor with zero residual drift", () => {
+    const result = normalizeSpriteFramesRgba(driftingSheet(), { cols: 4, rows: 1 });
+    expect(result).toMatchObject({
+      cols: 4, rows: 1, frameCount: 4, emptyFrameCount: 0, frameWidth: 6, frameHeight: 8,
+      anchor: "bottom-center", anchorPx: { x: 3, y: 7 }, maxAnchorDriftAfterPx: 0,
+    });
+    expect(result.maxAnchorDriftBeforePx).toBeCloseTo(Math.hypot(9, 3), 2);
+    expect(result.image.width).toBe(24);
+    expect(result.image.height).toBe(8);
+    for (let i = 0; i < 4; i++) {
+      const box = trimTransparentRgba(cropRgba(result.image, i * 6, 0, 6, 8)).box;
+      expect(box).toEqual({ x: 1, y: 1, width: 4, height: 6 });
+      expect(px(result.image, i * 6 + 2, 3)[0]).toBe(40 + i * 50);
+    }
+
+    const centered = normalizeSpriteFramesRgba(driftingSheet(), { cols: 4, rows: 1, anchor: "center", padding: 0 });
+    expect(centered).toMatchObject({ frameWidth: 4, frameHeight: 6, anchorPx: { x: 2, y: 3 }, maxAnchorDriftAfterPx: 0 });
+    expect(() => normalizeSpriteFramesRgba(driftingSheet(), { cols: 3, rows: 1 })).toThrow(/evenly divide/);
+    expect(() => normalizeSpriteFramesRgba(driftingSheet(), { cols: 4, rows: 1, anchor: "top" as never })).toThrow(/anchor/);
+    expect(() => normalizeSpriteFramesRgba({ width: 8, height: 8, rgba: new Uint8Array(256) }, { cols: 2, rows: 2 }))
+      .toThrow(/no visible pixels/);
+  });
+
+  it("make_tileable removes the wrap seam of a ramp texture while preserving size", () => {
+    const w = 32;
+    const h = 32;
+    const ramp = { width: w, height: h, rgba: new Uint8Array(w * h * 4) };
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) setPx(ramp, x, y, [x * 8, y * 8, 128, 255]);
+    const result = makeTileableRgba(ramp);
+    expect(result.image.width).toBe(w);
+    expect(result.image.height).toBe(h);
+    expect(result.blendFraction).toBe(0.15);
+    expect(result.blendPixelsX).toBe(5);
+    expect(result.seamErrorBefore).toBeCloseTo(measureTileSeamError(ramp), 6);
+    expect(result.seamErrorBefore).toBeGreaterThan(80);
+    expect(result.seamErrorAfter).toBeLessThan(result.seamErrorBefore / 10);
+    expect(result.seamErrorAfter).toBe(measureTileSeamError(result.image));
+
+    const flat = makeTileableRgba(solidImage(16, 16, [90, 100, 110]), { blendFraction: 0.9 });
+    expect(flat.blendFraction).toBe(0.5);
+    expect(flat.seamErrorBefore).toBe(0);
+    expect(flat.seamErrorAfter).toBe(0);
+    expect(px(flat.image, 7, 7)).toEqual([90, 100, 110, 255]);
+    expect(() => makeTileableRgba(solidImage(3, 3, [0, 0, 0]))).toThrow(/at least a 4x4/);
+    expect(() => makeTileableRgba(ramp, { blendFraction: Number.NaN })).toThrow(/finite/);
+  });
+
+  it("derive_pbr produces flat normals for flat albedo and wrap-consistent slopes for periodic height", () => {
+    const flat = derivePbrMapsRgba(solidImage(8, 8, [128, 128, 128]));
+    expect(px(flat.normal, 3, 3)).toEqual([128, 128, 255, 255]);
+    expect(flat.meanNormalTilt).toBe(0);
+    const r = px(flat.roughness, 0, 0);
+    expect(r[0]).toBe(r[1]);
+    expect(r[3]).toBe(255);
+
+    const w = 32;
+    const waves = { width: w, height: w, rgba: new Uint8Array(w * w * 4) };
+    for (let y = 0; y < w; y++) {
+      for (let x = 0; x < w; x++) {
+        const v = Math.round(128 + 100 * Math.sin((2 * Math.PI * x) / w) + 20 * Math.sin((2 * Math.PI * y) / w));
+        setPx(waves, x, y, [v, v, v, 255]);
+      }
+    }
+    const gl = derivePbrMapsRgba(waves, { normalStrength: 2 });
+    const dx = derivePbrMapsRgba(waves, { normalStrength: 2, normalConvention: "directx" });
+    expect(px(gl.normal, 0, 5)[0]).toBeLessThan(110); // rising height → normal leans -X
+    expect(px(gl.normal, w / 2, 5)[0]).toBeGreaterThan(146); // falling height → +X
+    expect(px(gl.normal, 3, 0)[1]! + px(dx.normal, 3, 0)[1]!).toBeGreaterThanOrEqual(254);
+    expect(px(gl.normal, 3, 0)[1]! + px(dx.normal, 3, 0)[1]!).toBeLessThanOrEqual(256);
+    expect(px(gl.normal, 3, 0)[1]).not.toBe(128);
+    // Wrap-around Sobel keeps a tileable input tileable.
+    expect(measureTileSeamError(gl.normal)).toBeLessThan(12);
+    expect(gl.meanNormalTilt).toBeGreaterThan(0);
+    expect(gl.meanRoughness).toBeGreaterThan(0);
+    expect(gl.meanRoughness).toBeLessThanOrEqual(1);
+    expect(() => derivePbrMapsRgba(waves, { normalConvention: "metal" as never })).toThrow(/normalConvention/);
+  });
+
+  it("runs normalize_frames, make_tileable, derive_pbr and enhanced bg_remove through processImageInWorkspace", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-media-upgrades-"));
+    dirs.push(dir);
+    const ops = createRestrictedWorkspaceOps(dir);
+    await ops.writeBytes("assets/run.png", encodePngRgba(driftingSheet()));
+
+    const normalized = await processImageInWorkspace(ops, {
+      op: "normalize_frames", inputPath: "assets/run.png", outputPath: "assets/run_norm.png", cols: 4, rows: 1,
+      emitAtlasJson: true,
+    });
+    expect(normalized).toMatchObject({
+      op: "normalize_frames", outputPath: "assets/run_norm.png", frameCount: 4, frameWidth: 6, frameHeight: 8,
+      maxAnchorDriftAfterPx: 0, width: 24, height: 8, atlasPath: "assets/run_norm.atlas.json",
+    });
+    expect(Number(normalized.maxAnchorDriftBeforePx)).toBeGreaterThan(9);
+    expect(decodePngRgba(await ops.readBytes("assets/run_norm.png")).width).toBe(24);
+    const atlas = JSON.parse(await ops.readText("assets/run_norm.atlas.json")) as SpriteAtlasJson;
+    expect(Object.keys(atlas.frames)).toHaveLength(4);
+    expect(atlas.frames.run_norm_00).toMatchObject({ frame: { x: 0, y: 0, w: 6, h: 8 }, pivot: { x: 0.5, y: 7 / 8 } });
+    await expect(processImageInWorkspace(ops, {
+      op: "normalize_frames", inputPath: "assets/run.png", cols: 4, anchor: "feet" as never,
+    })).rejects.toThrow(/anchor/);
+
+    const ramp = { width: 32, height: 32, rgba: new Uint8Array(32 * 32 * 4) };
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) setPx(ramp, x, y, [x * 8, 60, y * 8, 255]);
+    await ops.writeBytes("assets/stone.png", encodePngRgba(ramp));
+    const tiled = await processImageInWorkspace(ops, {
+      op: "make_tileable", inputPath: "assets/stone.png", outputPath: "assets/stone_tile.png", blendFraction: 0.2,
+    });
+    expect(tiled).toMatchObject({ op: "make_tileable", width: 32, height: 32, blendFraction: 0.2 });
+    expect(Number(tiled.seamErrorAfter)).toBeLessThan(Number(tiled.seamErrorBefore) / 5);
+    await expect(processImageInWorkspace(ops, {
+      op: "make_tileable", inputPath: "assets/stone.png", blendFraction: "0.2" as never,
+    })).rejects.toThrow(/blendFraction must be a finite number/);
+
+    const pbr = await processImageInWorkspace(ops, { op: "derive_pbr", inputPath: "assets/stone_tile.png" });
+    expect(pbr).toMatchObject({
+      op: "derive_pbr", normalOutputPath: "assets/stone_tile_normal.png",
+      roughnessOutputPath: "assets/stone_tile_roughness.png", width: 32, height: 32, normalConvention: "opengl",
+    });
+    const normalMap = decodePngRgba(await ops.readBytes("assets/stone_tile_normal.png"));
+    const roughMap = decodePngRgba(await ops.readBytes("assets/stone_tile_roughness.png"));
+    expect([normalMap.width, normalMap.height, roughMap.width, roughMap.height]).toEqual([32, 32, 32, 32]);
+    expect(normalMap.rgba[2]).toBeGreaterThan(127);
+    await expect(processImageInWorkspace(ops, {
+      op: "derive_pbr", inputPath: "assets/stone.png", normalOutputPath: "assets/a.png", roughnessOutputPath: "assets/a.png",
+    })).rejects.toThrow(/must differ/);
+    await expect(processImageInWorkspace(ops, {
+      op: "derive_pbr", inputPath: "assets/stone.png", normalOutputPath: "assets/n.jpg",
+    })).rejects.toThrow(/normalOutputPath must end with \.png/);
+
+    const holed = solidImage(20, 20, [255, 255, 255]);
+    for (let y = 4; y <= 15; y++) for (let x = 4; x <= 15; x++) {
+      if (!(x >= 8 && x <= 11 && y >= 8 && y <= 11)) setPx(holed, x, y, [30, 90, 200, 255]);
+    }
+    await ops.writeBytes("assets/ring.png", encodePngRgba(holed));
+    const cut = await processImageInWorkspace(ops, {
+      op: "bg_remove", inputPath: "assets/ring.png", outputPath: "assets/ring_cut.png", feather: 0,
+      removeInteriorHoles: true, despill: true,
+    });
+    expect(cut).toMatchObject({ removeInteriorHoles: true, despill: true });
+    expect(px(decodePngRgba(await ops.readBytes("assets/ring_cut.png")), 9, 9)[3]).toBe(0);
+    await expect(processImageInWorkspace(ops, {
+      op: "bg_remove", inputPath: "assets/ring.png", despill: "yes" as never,
+    })).rejects.toThrow(/despill must be a boolean/);
+  });
 });

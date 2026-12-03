@@ -67,7 +67,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "新增一种可拾取的磁铁道具，自动吸附附近 220px 内的航标环积分",
     ],
     runtimePackages: ["phaser"],
-    recommendedSkills: ["game-studio", "game-juice-tuning", "visual-juice-vfx", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "phaser-2d", "game-juice-tuning", "visual-juice-vfx", "game-playtest-qa"],
     coreVerbs: ["sail", "steer", "boost", "collect"],
     cameraStyle: "top-down follow",
   },
@@ -89,7 +89,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "加入地面能量补给箱，击破后掉落全屏磁铁或限时狂暴射速",
     ],
     runtimePackages: ["phaser"],
-    recommendedSkills: ["game-studio", "roguelike-balance", "visual-juice-vfx", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "phaser-2d", "roguelike-balance", "visual-juice-vfx", "game-playtest-qa"],
     coreVerbs: ["dodge", "auto-fire", "pulse", "upgrade"],
     cameraStyle: "top-down arena",
   },
@@ -111,7 +111,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "把视觉主题改成赛博雨夜像素都市，加入雨滴粒子和霓虹招牌",
     ],
     runtimePackages: ["phaser"],
-    recommendedSkills: ["game-studio", "platformer-3c", "sprite-2d-pipeline", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "phaser-2d", "platformer-3c", "sprite-2d-pipeline", "game-playtest-qa"],
     coreVerbs: ["run", "jump", "air-dash", "platform"],
     cameraStyle: "side-scrolling parallax",
   },
@@ -133,7 +133,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "新增两段加速坡道与连胜倍率，适合打包成 2MB 内的单文件试玩广告",
     ],
     runtimePackages: ["phaser"],
-    recommendedSkills: ["game-studio", "playable-ad-9x16", "visual-juice-vfx", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "phaser-2d", "playable-ad-9x16", "visual-juice-vfx", "game-playtest-qa"],
     coreVerbs: ["swipe", "multiply", "charge", "boss-clash"],
     cameraStyle: "9:16 vertical runner",
   },
@@ -155,7 +155,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "增加石塔尖顶与藤蔓爬墙装饰笔刷，并支持一键拍照导出高清庭院明信片",
     ],
     runtimePackages: ["phaser"],
-    recommendedSkills: ["game-studio", "game-ui-frontend", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "phaser-2d", "game-ui-frontend", "game-playtest-qa"],
     coreVerbs: ["paint", "build", "decorate", "relax"],
     cameraStyle: "cozy isometric diorama",
   },
@@ -317,7 +317,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "加入夜空渐变背景与收集灯笼时的清脆风铃音阶递增",
     ],
     runtimePackages: ["godot-4"],
-    recommendedSkills: ["game-studio", "platformer-3c", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "godot-4-creator", "platformer-3c", "sprite-2d-pipeline", "game-playtest-qa"],
     coreVerbs: ["hop", "charge-jump", "collect"],
     cameraStyle: "2D follow",
   },
@@ -339,7 +339,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "加入撤销上一步（Z 键）按钮与 3D 视角旋转微调，让解谜观察更顺手",
     ],
     runtimePackages: ["godot-4"],
-    recommendedSkills: ["game-studio", "3d-asset-pipeline", "game-playtest-qa"],
+    recommendedSkills: ["game-studio", "godot-4-creator", "3d-asset-pipeline", "game-playtest-qa"],
     coreVerbs: ["push", "activate", "solve"],
     cameraStyle: "isometric 3D room",
   },
@@ -584,7 +584,11 @@ export function routePromptToArchetype(
       ...(is3d ? { lookPreset: resolveLookSpecForPrompt(text, engineId).presetId } : {}),
       confidence: 0, matchedCues: [],
       runtimePackages: engineId === "three-3d" ? ["three", "@pressmake/three-runtime"] : engineId === "phaser-2d" ? ["phaser"] : [],
-      recommendedSkills: ["game-studio", ...(engineId === "godot-4" ? ["godot-4-creator"] : []), is3d ? "3d-asset-pipeline" : "sprite-2d-pipeline", "game-playtest-qa"],
+      recommendedSkills: withEngineCoreSkill(engineId, [
+        "game-studio",
+        ...(is3d ? ["3d-asset-pipeline"] : ["sprite-2d-pipeline", "game-juice-tuning"]),
+        "game-playtest-qa",
+      ]),
       directorHint: "Derive the player interaction, camera, art and acceptance criteria from the creator’s brief.",
     };
   }
@@ -639,6 +643,23 @@ export function resolvePromptStart(prompt: string, preferredEngineId?: StudioEng
   return { engineId: route.engineId, skeletonId: "blank", archetypeId, ...(lookPreset ? { lookPreset } : {}) };
 }
 
+/** The engine-owned core skill every project on that engine must receive (template, blank or routed). */
+export const ENGINE_CORE_SKILL: Readonly<Record<StudioEngineId, string>> = {
+  "phaser-2d": "phaser-2d",
+  "three-3d": "three-3d-creator",
+  "godot-4": "godot-4-creator",
+};
+
+/** Returns `skills` with the engine core skill inserted right after `game-studio` (or first) when missing. */
+export function withEngineCoreSkill(engineId: string | undefined, skills: readonly string[]): readonly string[] {
+  const core = engineId ? ENGINE_CORE_SKILL[engineId as StudioEngineId] : undefined;
+  if (!core || skills.includes(core)) return skills;
+  const next = [...skills];
+  const studioIdx = next.indexOf("game-studio");
+  next.splice(studioIdx >= 0 ? studioIdx + 1 : 0, 0, core);
+  return next;
+}
+
 export interface SkillSelectionResult {
   readonly route: PromptRouteDecision;
   readonly skillSlugs: readonly string[];
@@ -667,7 +688,7 @@ export function resolveArchetypeSkills(params: {
   const is3dTemplate = matchedTemplate
     ? matchedTemplate.engineId === "three-3d" || (matchedTemplate.engineId === "godot-4" && matchedTemplate.archetypeId.endsWith("3d"))
     : false;
-  const route = runtimeArchetype
+  let route: PromptRouteDecision = runtimeArchetype
     ? makeRuntimeRoute(
         runtimeArchetype,
         [runtimeArchetype.archetypeId],
@@ -691,6 +712,9 @@ export function resolveArchetypeSkills(params: {
     : routePromptToArchetype(params.prompt ?? "", {
         ...(params.engineId ? { preferredEngineId: params.engineId } : {}),
       });
+
+  const recommendedSkills = withEngineCoreSkill(route.engineId, route.recommendedSkills);
+  if (recommendedSkills !== route.recommendedSkills) route = { ...route, recommendedSkills };
 
   const merged = new Set<string>();
   for (const slug of params.explicitSkills ?? []) {

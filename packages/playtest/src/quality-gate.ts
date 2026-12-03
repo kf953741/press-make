@@ -12,8 +12,27 @@ import {
   type QualityTier, type VisualAssessment, type VisualAssessmentSubscores, type VisualCraftTelemetry, type VisualViewportEvidence,
 } from "@pressmake/protocol";
 import { decodeStandardPngRgba } from "./png.js";
+import {
+  HOST_AUDIO_SILENCE_PEAK,
+  IN_PAGE_READ_HOST_AUDIO_PROBE_FN,
+  assessHostAudio,
+  parseHostAudioObservation,
+  type HostAudioObservation,
+} from "./representative-audio.js";
 import { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
 export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport };
+
+export interface UiLayoutAuditReport {
+  readonly probeDetected: boolean;
+  readonly clientWidth: number;
+  readonly scrollWidth: number;
+  readonly horizontalOverflowPx: number;
+  readonly undersizedTouchButtons: ReadonlyArray<{ label: string; width: number; height: number }>;
+  readonly clippedHudElements: ReadonlyArray<{ label: string; reason: string }>;
+  readonly overlappingControls: ReadonlyArray<{ a: string; b: string; overlapRatio: number }>;
+  readonly issues: readonly string[];
+  readonly passed: boolean;
+}
 
 export interface VisualFrameMetrics {
   readonly width: number;
@@ -57,6 +76,13 @@ export interface RuntimeQualitySignal {
   readonly heroAssetKind?: string;
   readonly renderCapabilityTier?: string;
   readonly sceneAudit?: SceneAuditViewportReport;
+  readonly hostAudio?: HostAudioObservation;
+  readonly hostAudioVerified?: boolean;
+  readonly hostAudioDiscrepancy?: string;
+  readonly hostAudioPeak?: number;
+  readonly hostAudioMaxRms?: number;
+  readonly hostAudioActiveTriggers?: number;
+  readonly uiLayoutAudit?: UiLayoutAuditReport;
 }
 
 interface GameplayFrames {
@@ -208,6 +234,21 @@ export function applyRepresentativeAudioFallback(
   audio: import("./representative-audio.js").RepresentativeAudio | undefined,
 ): void {
   if (!audio) return;
+  if (audio.hostAudioVerified !== undefined && runtime.hostAudioVerified === undefined) {
+    runtime.hostAudioVerified = audio.hostAudioVerified;
+  }
+  if (audio.hostAudioDiscrepancy && !runtime.hostAudioDiscrepancy) {
+    runtime.hostAudioDiscrepancy = audio.hostAudioDiscrepancy;
+  }
+  if (audio.hostAudioPeak !== undefined && runtime.hostAudioPeak === undefined) {
+    runtime.hostAudioPeak = audio.hostAudioPeak;
+  }
+  if (audio.hostAudioMaxRms !== undefined && runtime.hostAudioMaxRms === undefined) {
+    runtime.hostAudioMaxRms = audio.hostAudioMaxRms;
+  }
+  if (audio.hostAudioActiveTriggers !== undefined && runtime.hostAudioActiveTriggers === undefined) {
+    runtime.hostAudioActiveTriggers = audio.hostAudioActiveTriggers;
+  }
   if ((runtime.audioCueCount ?? 0) > 0 && (runtime.audioPeakDelta ?? 0) > 0 &&
       runtime.audioUnlocked && runtime.audioMuted === false && runtime.audioContextState === "running") {
     return;
@@ -221,6 +262,45 @@ export function applyRepresentativeAudioFallback(
     audioMuted: false,
     audioContextState: "running",
   });
+}
+
+/** Prefer host AnalyserNode waveform measurements when available, and flag silent self-reported audio. */
+export function applyHostAudioObservation(
+  runtime: { -readonly [K in keyof RuntimeQualitySignal]: RuntimeQualitySignal[K] },
+  host: HostAudioObservation | undefined,
+): void {
+  if (!host || host.contextsCreated === 0) return;
+  if (host.runningSamples < 4 || host.renderedSeconds < 0.1) return;
+  runtime.hostAudioPeak = host.peak;
+  runtime.hostAudioMaxRms = host.maxRms;
+  runtime.hostAudioActiveTriggers = host.activeTriggers;
+  if (host.peak >= HOST_AUDIO_SILENCE_PEAK) {
+    runtime.hostAudioVerified = true;
+    delete runtime.hostAudioDiscrepancy;
+    if (runtime.audioMuted !== true) {
+      runtime.audioMuted = false;
+      runtime.audioUnlocked = true;
+      if (host.contextStates.includes("running")) {
+        runtime.audioContextState = "running";
+      } else if (!runtime.audioContextState && host.contextStates[0]) {
+        runtime.audioContextState = host.contextStates[0];
+      }
+      if (host.activeTriggers > 0) {
+        runtime.audioCueCount = host.activeTriggers;
+      } else if (!finite(runtime.audioCueCount) || runtime.audioCueCount <= 0) {
+        runtime.audioCueCount = 1;
+      }
+      runtime.audioPeakDelta = Number(
+        Math.max(host.peak, finite(runtime.audioPeakDelta) ? runtime.audioPeakDelta : 0).toFixed(6),
+      );
+    }
+    return;
+  }
+  const verdict = assessHostAudio(runtime, host);
+  runtime.hostAudioVerified = false;
+  if (verdict.discrepancy) {
+    runtime.hostAudioDiscrepancy = verdict.discrepancy;
+  }
 }
 
 interface ControlProbe {
@@ -245,7 +325,8 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
   const template = runtimeArchetype ? undefined : CANONICAL_TEMPLATE_CATALOG.find(t => contract.skeletonId
     ? t.skeletonId === contract.skeletonId : t.archetypeId === contract.archetypeId);
   const isCustom3D = Boolean(runtimeArchetype) || (!template && contract.archetypeId === "custom-3d-runtime");
-  const trustedProfile = Boolean(template) || isCustom3D;
+  const isCustom2D = !template && !runtimeArchetype && contract.archetypeId === "custom-2d-runtime";
+  const trustedProfile = Boolean(template) || isCustom3D || isCustom2D;
   const slope = template?.archetypeId === "slope-glide-3d";
   const footObserved = observations.some(rt => rt.footSlipMeters != null);
   const attachmentObserved = observations.some(rt => rt.attachmentErrorMeters != null);
@@ -257,6 +338,7 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
     archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? contract.archetypeId,
     trustedProfile,
     isCustom3D,
+    isCustom2D,
     hardware: contract.requireHardwareBackend ??
       (template?.engineId === "three-3d" || template?.archetypeId === "godot-puzzle-3d" || isCustom3D),
     requiresAnimatedRig,
@@ -303,7 +385,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   }
 
   let visual = false, frameEvidence = false, visualDetail = "Two playing frames from the same viewport at distinct ticks are required";
-  if (isCustom3D && !frames.inputExercised) {
+  if ((isCustom3D || frames.inputExercised === false) && !frames.inputExercised) {
     visualDetail = "A gameplay input window is required";
   } else if (frames.playingPng && frames.actionPng && frames.playingViewport && frames.playingViewport === frames.actionViewport &&
       Number.isSafeInteger(frames.playingTick) && Number.isSafeInteger(frames.actionTick) && frames.actionTick! > frames.playingTick!) {
@@ -331,15 +413,21 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     : [];
   const sceneAuditBlocking = sceneAuditFindings.filter(f => f.severity === "blocking");
   const sceneAuditWarnings = sceneAuditFindings.filter(f => f.severity === "warning");
+  const uiLayout = rt.uiLayoutAudit;
+  const uiLayoutDetected = Boolean(uiLayout?.probeDetected);
+  const uiLayoutFailed = uiLayoutDetected && uiLayout?.passed === false;
+  const sceneAuditRequired = Boolean(input.sceneAuditPolicy) || sceneAuditDetected || uiLayoutFailed;
+  const sceneAuditAvailable = input.sceneAuditPolicy ? boundSceneAudit : sceneAuditDetected || uiLayoutDetected;
+  const sceneAuditPassed = sceneAuditBlocking.length === 0 && !uiLayoutFailed;
   check(
     "visual_scene_craft_audit",
     "Live scene-graph & pixel visual craft audit",
-    Boolean(input.sceneAuditPolicy) || sceneAuditDetected,
-    input.sceneAuditPolicy ? boundSceneAudit : sceneAuditDetected,
-    sceneAuditBlocking.length === 0,
+    sceneAuditRequired,
+    sceneAuditAvailable,
+    sceneAuditPassed,
     sceneAuditDetected && rawSceneAudit
-      ? sceneAuditBlocking.length > 0
-        ? sceneAuditBlocking.map(f => `${f.code}: ${f.message}`).join("; ")
+      ? sceneAuditBlocking.length > 0 || uiLayoutFailed
+        ? [...sceneAuditBlocking.map(f => `${f.code}: ${f.message}`), ...(uiLayoutFailed ? uiLayout!.issues : [])].join("; ")
         : [
             `shadows=${rawSceneAudit.shadowMapEnabled ? "on" : "off"}(lights=${rawSceneAudit.activeShadowLightCount},casters=${rawSceneAudit.visibleShadowCasterCount},receivers=${rawSceneAudit.visibleShadowReceiverCount}${rawSceneAudit.shadowReceiverDeltaRatio !== undefined ? `,delta=${rawSceneAudit.shadowReceiverDeltaRatio}` : ""})`,
             `unlitTris=${rawSceneAudit.unlitOpaqueWorldTriangleRatio}`,
@@ -351,8 +439,13 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
               ? [`rivals=${rawSceneAudit.rivalGlbCount ?? 0}glb/${rawSceneAudit.rivalPrimitiveBlobCount ?? 0}prim`]
               : []),
             ...(sceneAuditWarnings.length ? [`warnings=${sceneAuditWarnings.map(w => w.code).join(",")}`] : []),
+            ...(uiLayoutDetected ? [`uiLayout=${uiLayout!.passed ? "ok" : "failed"}`] : []),
           ].join(", ")
-      : input.sceneAuditPolicy ? "No scene audit bound to the gameplay frame" : "No live scene audit",
+      : uiLayoutDetected && uiLayout
+        ? uiLayout.passed
+          ? `uiLayout=ok (overflow=${uiLayout.horizontalOverflowPx}px)`
+          : `UI layout audit failed: ${uiLayout.issues.join("; ")}`
+        : input.sceneAuditPolicy ? "No scene audit bound to the gameplay frame" : "No live scene audit",
   );
   const backend = rt.rendererBackend ?? "unknown";
   const isGpu = /^(webgl2|webgpu)$/i.test(backend) && rt.renderMode === "hardware" && !rt.degraded &&
@@ -378,7 +471,10 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     typeof rt.audioMuted === "boolean" && typeof rt.audioUnlocked === "boolean" && !!rt.audioContextState && finite(rt.audioCueCount) && finite(rt.audioPeakDelta),
     rt.audioMuted === false && rt.audioUnlocked === true && rt.audioContextState === "running" && (rt.audioCueCount ?? 0) > 0 && (rt.audioPeakDelta ?? 0) > 0,
     "context=" + rt.audioContextState + ", muted=" + rt.audioMuted + ", new cues=" + rt.audioCueCount + ", peak change=" + rt.audioPeakDelta +
-      (rt.audioRepresentativeMatchedTicks ? " (verified action vs independent idle, " + rt.audioRepresentativeMatchedTicks + " matched ticks)" : ""));
+      (rt.audioRepresentativeMatchedTicks ? " (verified action vs independent idle, " + rt.audioRepresentativeMatchedTicks + " matched ticks)" : "") +
+      (rt.hostAudioVerified === true ? ", hostAudioVerified=true (peak=" + rt.hostAudioPeak + ", triggers=" + rt.hostAudioActiveTriggers + ")"
+        : rt.hostAudioVerified === false ? ", hostAudioVerified=false" + (rt.hostAudioDiscrepancy ? " [warning: " + rt.hostAudioDiscrepancy + "]" : "")
+        : ""));
   const { controls } = requirements;
   const tuning = rt.tuningDeltas ?? {};
   check("tuning_slider_sensitivity", "Per-control observable response", requirements.tuning,
@@ -561,6 +657,20 @@ function scoreVisualViewport(
         artCohesion = Math.max(0, artCohesion - 12);
       }
     }
+    const occlusionDefect = byCode.get("HERO_OCCLUDED");
+    if (occlusionDefect) {
+      if (occlusionDefect.severity === "blocking") {
+        heroSilhouette = Math.min(heroSilhouette, 20);
+        gameplayReadability = Math.min(gameplayReadability, 25);
+      } else {
+        heroSilhouette = Math.min(heroSilhouette, 55);
+        gameplayReadability = Math.max(0, gameplayReadability - 15);
+      }
+    }
+    if (byCode.has("HERO_SAFE_AREA_CLIPPED")) {
+      heroSilhouette = Math.min(heroSilhouette, 30);
+      gameplayReadability = Math.min(gameplayReadability, 30);
+    }
   }
 
   return { issues, scores: {
@@ -638,8 +748,16 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
   environments: RuntimeEnvironmentInfo[], runs: ViewportQuality[], gameplayVerified: boolean): QualityAssessment {
   const template = profileTemplate(profile);
   const runtimeArchetype = profile.engineId === "three-3d" ? findThreeRuntimeArchetype(profile.archetypeId) : undefined;
+  const customFallbackArchetype =
+    profile.engineId === "three-3d"
+      ? "custom-3d-runtime"
+      : profile.engineId === "phaser-2d" || profile.engineId === "godot-4"
+        ? profile.archetypeId === "custom-3d-runtime" || profile.archetypeId === "custom-2d-runtime"
+          ? profile.archetypeId
+          : "custom-2d-runtime"
+        : "unknown";
   const contract: QualityContract = {
-    archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? (profile.engineId === "three-3d" ? "custom-3d-runtime" : "unknown"),
+    archetypeId: runtimeArchetype?.archetypeId ?? template?.archetypeId ?? customFallbackArchetype,
     ...(template ? { skeletonId: template.skeletonId } : {}),
     ...(profile.lookPreset ? { lookPreset: profile.lookPreset } : {}),
     ...(profile.sceneAuditPolicy ? { sceneAuditPolicy: profile.sceneAuditPolicy } : {}),
@@ -814,7 +932,8 @@ export async function collectViewportQuality(options: {
   const runtime: { -readonly [K in keyof RuntimeQualitySignal]: RuntimeQualitySignal[K] } = { rendererBackend: "unknown", degraded: false };
   const template = profileTemplate(profile);
   const isCustom3D = !template && profile.engineId === "three-3d";
-  if (!template && !isCustom3D) return { viewport, frames, runtime };
+  const isCustom2DOrGodot = !template && (profile.engineId === "phaser-2d" || profile.engineId === "godot-4");
+  if (!template && !isCustom3D && !isCustom2DOrGodot) return { viewport, frames, runtime };
   const hook = "window.__PRESSMAKE__";
   const read = async () => GameSnapshotSchema.safeParse(await evaluate(hook + "?.getSnapshot?.()")).data;
   const replay = template?.archetypeId === "slope-glide-3d";
@@ -848,13 +967,16 @@ export async function collectViewportQuality(options: {
     if (isCustom3D && (!playing || playing.phase !== "playing" || playing.tick >= 16)) {
       await evaluate(hook + "?.restart?.(" + seed + ",true)");
       playing = await read();
+    } else if (isCustom2DOrGodot && (!playing || playing.phase !== "playing")) {
+      await evaluate(hook + "?.restart?.(" + seed + ",true)");
+      playing = await read();
     }
-    if (isCustom3D && playing?.phase === "menu" && options.startGameplay) {
+    if ((isCustom3D || isCustom2DOrGodot) && playing?.phase === "menu" && options.startGameplay) {
       await options.startGameplay();
       playing = await read();
     }
     if (playing?.phase !== "playing") return { viewport, frames, runtime };
-    const hasStep = isCustom3D && await evaluate("typeof " + hook + ".step === 'function'") === true;
+    const hasStep = (isCustom3D || isCustom2DOrGodot) && await evaluate("typeof " + hook + ".step === 'function'") === true;
     const hasAuditCapturer = profile.engineId === "three-3d" &&
       await evaluate("typeof window.__pmCaptureGameplayAuditFrame === 'function'") === true;
     let automaticStepDisabled = false;
@@ -935,7 +1057,7 @@ export async function collectViewportQuality(options: {
           await waitFrame();
         }
       }
-      if (isCustom3D && !frames.inputExercised && options.withGameplayInput) {
+      if ((isCustom3D || isCustom2DOrGodot) && !frames.inputExercised && options.withGameplayInput) {
         if (automaticStepDisabled) {
           await evaluate(hook + ".setAutomaticStep(true)");
           automaticStepDisabled = false;
@@ -946,7 +1068,7 @@ export async function collectViewportQuality(options: {
             await waitFrame();
           }
         });
-      } else if (!replay && !isCustom3D) {
+      } else if (!replay && !isCustom3D && !hasStep) {
         await evaluate("new Promise(resolve => setTimeout(resolve, 120))");
         await observe(true);
       }
@@ -955,6 +1077,17 @@ export async function collectViewportQuality(options: {
       if (Array.isArray(observations)) samples.push(...observations as QualitySample[]);
       Object.assign(runtime, summarizeQualityWindow(baseline, lastPlaying, samples, profile.lookPreset));
       applyRepresentativeAudioFallback(runtime, options.representativeAudio);
+      const rawHostAudio = await evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN).catch(() => null);
+      const hostAudio = parseHostAudioObservation(rawHostAudio);
+      if (hostAudio) {
+        runtime.hostAudio = hostAudio;
+        applyHostAudioObservation(runtime, hostAudio);
+      }
+      const rawUiAudit = await evaluate(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN).catch(() => null);
+      const uiLayoutAudit = parseUiLayoutAuditReport(rawUiAudit);
+      if (uiLayoutAudit?.probeDetected) {
+        runtime.uiLayoutAudit = uiLayoutAudit;
+      }
     }
     if (replay) {
       runtime.tuningDeltas = {};
@@ -982,3 +1115,232 @@ export async function collectViewportQuality(options: {
   }
   return { viewport, frames, runtime };
 }
+
+export function parseUiLayoutAuditReport(raw: unknown): UiLayoutAuditReport | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.probeDetected !== "boolean") return undefined;
+  const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0;
+  const undersizedTouchButtons = Array.isArray(r.undersizedTouchButtons)
+    ? r.undersizedTouchButtons.filter((x): x is { label: string; width: number; height: number } =>
+        Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).label === "string" &&
+          typeof (x as Record<string, unknown>).width === "number" && typeof (x as Record<string, unknown>).height === "number"))
+    : [];
+  const clippedHudElements = Array.isArray(r.clippedHudElements)
+    ? r.clippedHudElements.filter((x): x is { label: string; reason: string } =>
+        Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).label === "string" &&
+          typeof (x as Record<string, unknown>).reason === "string"))
+    : [];
+  const overlappingControls = Array.isArray(r.overlappingControls)
+    ? r.overlappingControls.filter((x): x is { a: string; b: string; overlapRatio: number } =>
+        Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).a === "string" &&
+          typeof (x as Record<string, unknown>).b === "string" && typeof (x as Record<string, unknown>).overlapRatio === "number"))
+    : [];
+  const issues = Array.isArray(r.issues)
+    ? r.issues.filter((x): x is string => typeof x === "string")
+    : [];
+  return {
+    probeDetected: r.probeDetected,
+    clientWidth: Math.round(num(r.clientWidth)),
+    scrollWidth: Math.round(num(r.scrollWidth)),
+    horizontalOverflowPx: Math.round(num(r.horizontalOverflowPx)),
+    undersizedTouchButtons,
+    clippedHudElements,
+    overlappingControls,
+    issues,
+    passed: typeof r.passed === "boolean" ? r.passed : issues.length === 0,
+  };
+}
+
+/**
+ * Browser-evaluated DOM layout audit for all viewports (2D/3D/Godot): detects horizontal
+ * overflow, visible touch controls smaller than 36px, clipped HUD text, and overlapping controls.
+ */
+export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
+  const empty = () => ({
+    probeDetected: false,
+    clientWidth: 0,
+    scrollWidth: 0,
+    horizontalOverflowPx: 0,
+    undersizedTouchButtons: [],
+    clippedHudElements: [],
+    overlappingControls: [],
+    issues: [],
+    passed: true,
+  });
+  try {
+    const doc = typeof document !== "undefined" ? document : null;
+    if (!doc || typeof doc.querySelectorAll !== "function") return empty();
+    const docEl = doc.documentElement;
+    const body = doc.body;
+    const clientWidth = Math.max(0, Math.round((docEl && docEl.clientWidth) || (typeof innerWidth === "number" ? innerWidth : 0)));
+    const clientHeight = Math.max(0, Math.round((docEl && docEl.clientHeight) || (typeof innerHeight === "number" ? innerHeight : 0)));
+    const scrollWidth = Math.max(
+      0,
+      Math.round(Math.max((docEl && docEl.scrollWidth) || 0, (body && body.scrollWidth) || 0)),
+    );
+    const horizontalOverflowPx = clientWidth > 0 ? Math.max(0, scrollWidth - clientWidth) : 0;
+    const issues = [];
+    if (clientWidth > 0 && horizontalOverflowPx > 1) {
+      issues.push("Horizontal viewport overflow: scrollWidth=" + scrollWidth + " > clientWidth=" + clientWidth);
+    }
+
+    const styleOf = typeof getComputedStyle === "function" ? getComputedStyle : null;
+    const isElementVisible = (el) => {
+      let cur = el;
+      while (cur && cur !== docEl) {
+        if (cur.hidden === true) return false;
+        const st = styleOf ? styleOf(cur) : null;
+        if (st && (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || Number(st.opacity) <= 0.05)) {
+          return false;
+        }
+        cur = cur.parentElement;
+      }
+      return true;
+    };
+    const labelOf = (el) => {
+      const id = el.id ? "#" + el.id : "";
+      const cls = typeof el.className === "string" && el.className.trim()
+        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
+        : "";
+      const tag = String(el.tagName || "el").toLowerCase();
+      return (tag + id + cls).slice(0, 64);
+    };
+    const isTouchControl = (el, st) => {
+      const tag = String(el.tagName || "").toUpperCase();
+      const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").toLowerCase() : "";
+      const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || role === "button";
+      if (!interactive) return false;
+      const id = String(el.id || "").toLowerCase();
+      const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
+      if (id === "btn-hud-restart" || id === "btn-mute" || id === "btn-pause" || cls.includes("hud-icon-btn")) return false;
+      const hasTouchAttr = typeof el.hasAttribute === "function" && (
+        el.hasAttribute("data-touch") || el.hasAttribute("data-control") || el.hasAttribute("data-pm-action") ||
+        el.hasAttribute("data-dir") || el.hasAttribute("data-direction")
+      );
+      if (id.startsWith("touch-") || hasTouchAttr || /\b(touch-btn|touch_btn|dpad|joystick|virtual-pad)\b/.test(cls)) {
+        return true;
+      }
+      if (typeof el.closest === "function" && el.closest(".touch-controls, .touch-pad, .dpad, .mobile-controls, [data-mobile-controls]")) {
+        return true;
+      }
+      if (st && st.touchAction === "none") return true;
+      return false;
+    };
+
+    const undersizedTouchButtons = [];
+    const clippedHudElements = [];
+    const overlappingControls = [];
+    const controlRects = [];
+    const hudRects = [];
+    const SKIP_TAGS = new Set(["HTML", "BODY", "CANVAS", "SCRIPT", "STYLE", "LINK", "META", "NOSCRIPT", "SVG", "PATH", "BR", "HR"]);
+    const nodes = doc.querySelectorAll("body *");
+    const limit = Math.min(nodes.length || 0, 1500);
+    const viewportArea = Math.max(1, clientWidth * clientHeight);
+
+    for (let i = 0; i < limit; i++) {
+      const el = nodes[i];
+      if (!el || typeof el.getBoundingClientRect !== "function") continue;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (SKIP_TAGS.has(tag)) continue;
+      if (!isElementVisible(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (!rect || !(rect.width >= 1) || !(rect.height >= 1)) continue;
+      const st = styleOf ? styleOf(el) : null;
+      const label = labelOf(el);
+      const touch = isTouchControl(el, st);
+
+      if (touch) {
+        if (rect.width < 35.5 || rect.height < 35.5) {
+          undersizedTouchButtons.push({
+            label,
+            width: Number(rect.width.toFixed(1)),
+            height: Number(rect.height.toFixed(1)),
+          });
+        }
+        controlRects.push({ el, rect, label, isTouch: true });
+      } else if (tag === "BUTTON" || (typeof el.getAttribute === "function" && el.getAttribute("role") === "button")) {
+        controlRects.push({ el, rect, label, isTouch: false });
+      }
+
+      const hasDirectText = Array.from(el.childNodes || []).some((n) => n && n.nodeType === 3 && String(n.textContent || "").trim().length > 0);
+      const isTextLeaf = (!el.children || el.children.length === 0) && String(el.textContent || "").trim().length > 0;
+      const hasText = hasDirectText || isTextLeaf;
+      if (hasText && rect.width >= 2 && rect.height >= 2) {
+        const right = rect.left + rect.width;
+        const bottom = rect.top + rect.height;
+        const intersectsViewport = right > 0 && rect.left < clientWidth && bottom > 0 && rect.top < clientHeight;
+        if (intersectsViewport) {
+          const clipX = Boolean(st && (st.overflowX === "hidden" || st.overflowX === "clip" || st.textOverflow === "ellipsis"));
+          const clipY = Boolean(st && (st.overflowY === "hidden" || st.overflowY === "clip"));
+          const cw = Number(el.clientWidth || 0), sw = Number(el.scrollWidth || 0);
+          const ch = Number(el.clientHeight || 0), sh = Number(el.scrollHeight || 0);
+          if (clipX && cw > 0 && sw > cw + 2) {
+            clippedHudElements.push({ label, reason: "horizontal text clip (" + sw + ">" + cw + ")" });
+          } else if (clipY && ch > 0 && sh > ch + 2) {
+            clippedHudElements.push({ label, reason: "vertical text clip (" + sh + ">" + ch + ")" });
+          } else if (
+            clientWidth > 0 && clientHeight > 0 &&
+            !(rect.width >= clientWidth * 0.9 && rect.height >= clientHeight * 0.9) &&
+            (rect.left < -1 || right > clientWidth + 1 || rect.top < -1 || bottom > clientHeight + 1)
+          ) {
+            clippedHudElements.push({ label, reason: "extends outside viewport" });
+          }
+        }
+        if (!touch && rect.width * rect.height < viewportArea * 0.45) {
+          hudRects.push({ el, rect, label, isTouch: false });
+        }
+      }
+    }
+
+    const candidates = [...controlRects];
+    for (const h of hudRects) {
+      if (!candidates.some((c) => c.el === h.el)) candidates.push(h);
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const a = candidates[i];
+      for (let j = i + 1; j < candidates.length; j++) {
+        const b = candidates[j];
+        if (!a.isTouch && !b.isTouch) continue;
+        if (typeof a.el.contains === "function" && (a.el.contains(b.el) || b.el.contains(a.el))) continue;
+        const ar = a.rect, br = b.rect;
+        const ix = Math.max(0, Math.min(ar.left + ar.width, br.left + br.width) - Math.max(ar.left, br.left));
+        const iy = Math.max(0, Math.min(ar.top + ar.height, br.top + br.height) - Math.max(ar.top, br.top));
+        if (ix < 4 || iy < 4) continue;
+        const area = ix * iy;
+        const minArea = Math.min(ar.width * ar.height, br.width * br.height);
+        if (minArea > 0 && area / minArea > 0.15) {
+          overlappingControls.push({
+            a: a.label,
+            b: b.label,
+            overlapRatio: Number((area / minArea).toFixed(3)),
+          });
+        }
+      }
+    }
+
+    if (undersizedTouchButtons.length > 0) {
+      issues.push("Undersized touch buttons (<36px): " + undersizedTouchButtons.map((b) => b.label + "(" + b.width + "x" + b.height + ")").join(", "));
+    }
+    if (clippedHudElements.length > 0) {
+      issues.push("Clipped HUD text: " + clippedHudElements.map((c) => c.label + ":" + c.reason).join(", "));
+    }
+    if (overlappingControls.length > 0) {
+      issues.push("Overlapping touch/HUD controls: " + overlappingControls.map((o) => o.a + "<->" + o.b).join(", "));
+    }
+
+    return {
+      probeDetected: true,
+      clientWidth,
+      scrollWidth,
+      horizontalOverflowPx,
+      undersizedTouchButtons,
+      clippedHudElements,
+      overlappingControls,
+      issues,
+      passed: issues.length === 0,
+    };
+  } catch {
+    return empty();
+  }
+})()`;

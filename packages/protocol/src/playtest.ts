@@ -186,12 +186,42 @@ export const SimulationSeedsSchema = z.array(z.number().int().refine(Number.isSa
   .max(10)
   .refine(seeds => new Set(seeds).size === seeds.length, "Simulation seeds must be unique");
 
+export const SimulationStrategySchema = z.enum(["reference", "weak", "idle"]);
+export type SimulationStrategy = z.infer<typeof SimulationStrategySchema>;
+
 export const SimulationScenarioSchema = z.object({
   seeds: SimulationSeedsSchema.optional(),
   sceneId: z.string().trim().min(1).max(128).optional(),
   durationMsPerSeed: z.number().int().min(200).max(15_000).optional(),
+  strategies: z
+    .array(SimulationStrategySchema)
+    .min(1)
+    .max(3)
+    .refine((list) => new Set(list).size === list.length, "Simulation strategies must be unique")
+    .optional(),
 }).strict();
 export type SimulationScenario = z.infer<typeof SimulationScenarioSchema>;
+
+export interface StrategySimulationResult {
+  strategy: SimulationStrategy;
+  finalTick: number;
+  finalPhase: string;
+  score: number | null;
+  numericMetrics: Record<string, number>;
+  firstFeedbackTick: number | null;
+  inputDiverged: boolean;
+  scenarioErrors: string[];
+  durationMs: number;
+}
+
+export interface SimulationBalanceDiagnostics {
+  firstFeedbackTick: number | null;
+  idleDegradedOrFailed: boolean;
+  referenceOutperformsIdle: boolean;
+  weakBelowReference?: boolean | undefined;
+  weakOutperformsIdle?: boolean | undefined;
+  strategiesEvaluated: SimulationStrategy[];
+}
 
 export interface SeedSimulationResult {
   seed: number;
@@ -211,6 +241,10 @@ export interface SeedSimulationResult {
   pageErrors: string[];
   consoleErrors: string[];
   durationMs: number;
+  firstFeedbackTick?: number | null | undefined;
+  idleDegradedOrFailed?: boolean | undefined;
+  referenceOutperformsIdle?: boolean | undefined;
+  strategies?: Partial<Record<SimulationStrategy, StrategySimulationResult>> | undefined;
 }
 
 export interface MultiSeedSimulationReport {
@@ -226,6 +260,10 @@ export interface MultiSeedSimulationReport {
   perSeed: SeedSimulationResult[];
   summary: string;
   durationMs: number;
+  firstFeedbackTick?: number | null | undefined;
+  idleDegradedOrFailed?: boolean | undefined;
+  referenceOutperformsIdle?: boolean | undefined;
+  balance?: SimulationBalanceDiagnostics | undefined;
 }
 
 const FrameCadenceStatsSchema = z.object({
@@ -762,7 +800,10 @@ function explainAssertionFailureZh(a: {
     case "no_console_errors":
       return `${vp}运行期出现控制台报错${detail}`;
     case "hud_within_safe_zone":
-      return `${vp}界面排版越界：HUD 或按钮超出屏幕安全区域${detail}`;
+    case "ui_layout_audit":
+      return `${vp}界面排版或触控区异常：存在横向溢出、HUD 裁断、触控按钮过小或重叠${detail}`;
+    case "game_self_tests":
+      return `${vp}游戏内置自检（runSelfTests）未通过${detail}`;
     default:
       return `${vp}断言「${a.name || a.id}」未通过${detail}`;
   }
@@ -781,6 +822,8 @@ function explainReasonZh(reason: string): string {
   if (/PRIMITIVE_DRESSING_SPAM/.test(reason)) return `场景存在大量重复低模几何体堆砌（PRIMITIVE_DRESSING_SPAM）：${reason}`;
   if (/UNTEXTURED_WORLD_SURFACES/.test(reason)) return `场景缺少带纹理的受光地表/建筑材质（UNTEXTURED_WORLD_SURFACES）：${reason}`;
   if (/HERO_FRAMING_OFF/.test(reason)) return `主角镜头构图异常或被裁切（HERO_FRAMING_OFF）：${reason}`;
+  if (/HERO_OCCLUDED/.test(reason)) return `主角被不透明世界几何体遮挡（HERO_OCCLUDED）：${reason}`;
+  if (/HERO_SAFE_AREA_CLIPPED/.test(reason)) return `主角画面被 HUD 或触控区遮挡（HERO_SAFE_AREA_CLIPPED）：${reason}`;
   if (/LOW_WORLD_CONTRAST/.test(reason)) return `3D 世界画布本身明暗层次过平（LOW_WORLD_CONTRAST）：${reason}`;
   if (/Visual assessment (?:verdict|score)/i.test(reason)) return `视觉美术评审未达发布门槛：${reason}`;
   return reason;

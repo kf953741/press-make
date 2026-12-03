@@ -2,10 +2,14 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import {
   GameSnapshotSchema,
   SimulationSeedsSchema,
+  SimulationStrategySchema,
   type BuiltArtifact,
   type GameSnapshot,
   type MultiSeedSimulationReport,
   type SeedSimulationResult,
+  type SimulationBalanceDiagnostics,
+  type SimulationStrategy,
+  type StrategySimulationResult,
 } from "@pressmake/protocol";
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
@@ -29,15 +33,30 @@ export interface MultiSeedSimulationParams {
   sceneId?: string;
   durationMsPerSeed?: number;
   gameplayMode?: GameplayVerificationMode;
+  strategies?: SimulationStrategy[];
   executablePath?: string;
   signal?: AbortSignal;
 }
 
-export type { MultiSeedSimulationReport, SeedSimulationResult } from "@pressmake/protocol";
+export type {
+  MultiSeedSimulationReport,
+  SeedSimulationResult,
+  SimulationBalanceDiagnostics,
+  SimulationStrategy,
+  StrategySimulationResult,
+} from "@pressmake/protocol";
 
 const DEFAULT_SEEDS = [1, 7, 42] as const;
+const DEFAULT_STRATEGIES: readonly SimulationStrategy[] = ["reference", "idle"];
 const DEFAULT_DURATION_MS_PER_SEED = 650;
 const SIM_VIEWPORT = { width: 1280, height: 720 } as const;
+const CLOCK_METRIC_RE = /^(?:tick|elapsed|elapsedSec|elapsedMs|time|dt|frame|fps)$/i;
+const VITALITY_METRICS = ["hull", "hp", "health", "lives", "shield", "integrity", "armor"] as const;
+const PROGRESS_METRICS = [
+  "score", "ringsPassed", "distance", "progress", "moves", "kills", "wave", "level", "collected", "clearedCount",
+  ...VITALITY_METRICS,
+] as const;
+const IDLE_DEGRADATION_EVENT_RE = /(?:^|[^a-z0-9])(?:damage|damaged|hurt|hit|crash|crashed|collide|collision|fail|failed|died|death|lost|game_over|gameover|defeat)(?:$|[^a-z0-9])/i;
 
 function roundMetric(val: number, decimals = 4): number {
   const factor = 10 ** decimals;
@@ -53,6 +72,154 @@ function extractNumericMetrics(snap: GameSnapshot | null): Record<string, number
     }
   }
   return out;
+}
+
+function eventsAdded(current: readonly string[], baseline: readonly string[]): boolean {
+  if (current.length > baseline.length) return true;
+  const counts = new Map<string, number>();
+  for (const ev of baseline) counts.set(ev, (counts.get(ev) ?? 0) + 1);
+  for (const ev of current) {
+    const left = counts.get(ev) ?? 0;
+    if (left <= 0) return true;
+    counts.set(ev, left - 1);
+  }
+  return false;
+}
+
+function objectsDiverged(a: GameSnapshot["objects"], b: GameSnapshot["objects"]): boolean {
+  if (a.length !== b.length) return true;
+  const byId = new Map(b.map((obj) => [obj.objectId, obj]));
+  for (const obj of a) {
+    const prev = byId.get(obj.objectId);
+    if (!prev) return true;
+    if (obj.screenBounds && prev.screenBounds) {
+      if (
+        Math.abs(obj.screenBounds.x - prev.screenBounds.x) >= 1e-3 ||
+        Math.abs(obj.screenBounds.y - prev.screenBounds.y) >= 1e-3 ||
+        Math.abs(obj.screenBounds.w - prev.screenBounds.w) >= 1e-3 ||
+        Math.abs(obj.screenBounds.h - prev.screenBounds.h) >= 1e-3
+      ) {
+        return true;
+      }
+    }
+    if (obj.label !== prev.label || obj.kind !== prev.kind) return true;
+  }
+  return false;
+}
+
+function snapshotsShowFeedback(active: GameSnapshot, baseline: GameSnapshot): boolean {
+  if (active.phase !== baseline.phase) return true;
+  if (eventsAdded(active.recentEvents, baseline.recentEvents)) return true;
+  const keys = new Set([...Object.keys(active.metrics), ...Object.keys(baseline.metrics)]);
+  for (const k of keys) {
+    if (CLOCK_METRIC_RE.test(k)) continue;
+    const va = active.metrics[k];
+    const vb = baseline.metrics[k];
+    if (typeof va === "number" && typeof vb === "number") {
+      if (Math.abs(va - vb) >= 1e-4) return true;
+    } else if (va !== vb) {
+      return true;
+    }
+  }
+  return objectsDiverged(active.objects, baseline.objects);
+}
+
+/**
+ * Earliest simulation tick at or after input delivery where gameplay state, events,
+ * numeric metrics, or object transforms diverged from the idle baseline.
+ */
+export function computeFirstFeedbackTick(
+  activePoints: ReadonlyArray<{ tick: number; snapshot: GameSnapshot }>,
+  idlePoints: ReadonlyArray<{ tick: number; snapshot: GameSnapshot }>,
+  startSnap: GameSnapshot | null,
+  deliveryTick?: number,
+  activeEnd?: GameSnapshot | null,
+  idleEnd?: GameSnapshot | null,
+): number | null {
+  const minTick = deliveryTick ?? (startSnap ? startSnap.tick + 1 : 0);
+  const idleByTick = new Map(idlePoints.map((pt) => [pt.tick, pt.snapshot]));
+  for (const pt of activePoints) {
+    const baseline = idleByTick.get(pt.tick) ?? startSnap;
+    if (!baseline) continue;
+    if (pt.tick < minTick && pt.snapshot.phase === baseline.phase) continue;
+    if (snapshotsShowFeedback(pt.snapshot, baseline)) return pt.tick;
+  }
+  if (activeEnd) {
+    const baseline = idleByTick.get(activeEnd.tick) ?? idleEnd ?? startSnap;
+    if (baseline && (activeEnd.tick >= minTick || activeEnd.phase !== baseline.phase) && snapshotsShowFeedback(activeEnd, baseline)) {
+      return activeEnd.tick;
+    }
+  }
+  return null;
+}
+
+/** Returns true if doing nothing (`idle`) caused failure, vitality loss, or damage events. */
+export function didIdleDegradeOrFail(
+  idleStart: GameSnapshot | null,
+  idleEnd: GameSnapshot | null,
+  idlePoints: ReadonlyArray<{ tick: number; snapshot: GameSnapshot }> = [],
+): boolean {
+  if (idleEnd?.phase === "failed" || idlePoints.some((pt) => pt.snapshot.phase === "failed")) {
+    return true;
+  }
+  if (idleStart) {
+    const timeline = [...idlePoints.map((pt) => pt.snapshot), ...(idleEnd ? [idleEnd] : [])];
+    for (const key of VITALITY_METRICS) {
+      const startVal = idleStart.metrics[key];
+      if (typeof startVal !== "number" || !Number.isFinite(startVal)) continue;
+      for (const snap of timeline) {
+        const cur = snap.metrics[key];
+        if (typeof cur === "number" && Number.isFinite(cur) && cur < startVal - 1e-6) {
+          return true;
+        }
+      }
+    }
+    const baseFailEvents = new Set(idleStart.recentEvents.filter((ev) => IDLE_DEGRADATION_EVENT_RE.test(ev)));
+    for (const snap of timeline) {
+      if (snap.recentEvents.some((ev) => IDLE_DEGRADATION_EVENT_RE.test(ev) && !baseFailEvents.has(ev))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface StrategyOutcomeSummary {
+  finalTick: number;
+  finalPhase: string;
+  score: number | null;
+  numericMetrics: Record<string, number>;
+}
+
+/** Evaluates whether `candidate` achieved a meaningfully better gameplay outcome than `baseline`. */
+export function doesStrategyOutperformBaseline(
+  candidate: StrategyOutcomeSummary,
+  baseline: StrategyOutcomeSummary,
+): boolean {
+  if (candidate.finalPhase === "failed" && baseline.finalPhase !== "failed") return false;
+  if (candidate.finalPhase === "cleared" && baseline.finalPhase !== "cleared") return true;
+  if (baseline.finalPhase === "failed" && candidate.finalPhase !== "failed") return true;
+  if (candidate.finalPhase === "failed" && baseline.finalPhase === "failed") {
+    if (candidate.score !== null && baseline.score !== null && Math.abs(candidate.score - baseline.score) > 1e-6) {
+      return candidate.score > baseline.score;
+    }
+    return candidate.finalTick > baseline.finalTick + 2;
+  }
+  if (candidate.score !== null && baseline.score !== null) {
+    if (candidate.score > baseline.score + 1e-6) return true;
+    if (candidate.score < baseline.score - 1e-6) return false;
+  } else if (candidate.score !== null && baseline.score === null && candidate.score > 0) {
+    return true;
+  }
+  for (const key of PROGRESS_METRICS) {
+    if (key === "score") continue;
+    const ca = candidate.numericMetrics[key];
+    const cb = baseline.numericMetrics[key];
+    if (typeof ca === "number" && typeof cb === "number" && ca > cb + 1e-6) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function createHardenedSimContext(params: {
@@ -232,6 +399,196 @@ function checkObservedScenario(
   }
 }
 
+async function performWeakAction(
+  page: Page,
+  gameplayMode: GameplayVerificationMode,
+  activeKeyMs: number,
+  activeTailMs: number,
+): Promise<void> {
+  // Weak strategy waits noticeably longer before reacting and only performs minimal brief input without boost/combos.
+  await page.waitForTimeout(Math.max(50, Math.round(activeKeyMs * 0.65)));
+  if (gameplayMode === "sandbox-pointer") {
+    const canvas = page.locator("canvas").first();
+    const box =
+      (await canvas.count().catch(() => 0)) > 0
+        ? await canvas.boundingBox({ timeout: 2_500 }).catch(() => null)
+        : null;
+    const cx = box ? Math.round(box.x + box.width * 0.35) : Math.round(SIM_VIEWPORT.width * 0.35);
+    const cy = box ? Math.round(box.y + box.height * 0.5) : Math.round(SIM_VIEWPORT.height * 0.5);
+    await page.mouse.click(cx, cy);
+    await page.waitForTimeout(Math.max(60, activeTailMs));
+    return;
+  }
+  const tapMs = Math.max(40, Math.round(activeKeyMs * 0.35));
+  await page.keyboard.down("ArrowRight");
+  try {
+    await page.waitForTimeout(tapMs);
+  } finally {
+    await page.keyboard.up("ArrowRight").catch(() => {});
+  }
+  await page.waitForTimeout(Math.max(60, activeTailMs));
+}
+
+async function runActiveStrategyPass(params: {
+  browser: Browser;
+  url: string;
+  allowedOrigin: string;
+  seedLabel: string;
+  strategy: "reference" | "weak";
+  gameplayMode: GameplayVerificationMode;
+  activeKeyMs: number;
+  activeTailMs: number;
+  expectedSeed: number;
+  expectedScene: string | undefined;
+  idleDrained: DrainedTrajectory;
+  snapIdleStart: GameSnapshot | null;
+  snapIdleEnd: GameSnapshot | null;
+  consoleErrors: string[];
+  pageErrors: string[];
+}): Promise<{
+  start: GameSnapshot | null;
+  end: GameSnapshot | null;
+  drained: DrainedTrajectory;
+  delivery: InputDeliveryBoundary | null;
+  interactionError: string | undefined;
+  result: StrategySimulationResult;
+}> {
+  const passStartMs = Date.now();
+  let start: GameSnapshot | null = null;
+  let end: GameSnapshot | null = null;
+  let drained: DrainedTrajectory = { points: [], violations: [] };
+  let delivery: InputDeliveryBoundary | null = null;
+  let interactionError: string | undefined;
+
+  const ctx = await createHardenedSimContext({
+    browser: params.browser,
+    allowedOrigin: params.allowedOrigin,
+    consoleErrors: params.consoleErrors,
+    seedLabel: `${params.seedLabel}:${params.strategy}`,
+  });
+  try {
+    const page = await openObservedSimPage({
+      context: ctx,
+      allowedOrigin: params.allowedOrigin,
+      consoleErrors: params.consoleErrors,
+      pageErrors: params.pageErrors,
+      seedLabel: `${params.seedLabel}:${params.strategy}`,
+    });
+
+    await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+    await page
+      .waitForFunction(
+        () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
+        undefined,
+        { timeout: 5_000 },
+      )
+      .catch(() => {});
+    await page.waitForTimeout(100);
+    await page.evaluate(inPageInstallRecorder(params.gameplayMode));
+
+    await triggerSimStart(page);
+    await page.waitForTimeout(60);
+
+    const startRes = await readSnapshotSafe(page);
+    start = startRes.ok ? startRes.snapshot : null;
+
+    await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
+    if (params.strategy === "weak") {
+      await performWeakAction(page, params.gameplayMode, params.activeKeyMs, params.activeTailMs);
+    } else if (params.gameplayMode === "sandbox-pointer") {
+      await performCanvasClickAndDrag(page);
+      await page.waitForTimeout(params.activeKeyMs + params.activeTailMs);
+    } else if (params.gameplayMode === "action") {
+      await page.keyboard.down("Space");
+      await page.keyboard.down("ArrowRight");
+      try {
+        await page.waitForTimeout(params.activeKeyMs + params.activeTailMs);
+      } finally {
+        await page.keyboard.up("ArrowRight").catch(() => {});
+        await page.keyboard.up("Space").catch(() => {});
+      }
+    } else {
+      await page.keyboard.down("Space");
+      await page.keyboard.down("ArrowRight");
+      await page.keyboard.down("KeyD");
+      try {
+        await page.waitForTimeout(params.activeKeyMs);
+      } finally {
+        await page.keyboard.up("KeyD").catch(() => {});
+        await page.keyboard.up("ArrowRight").catch(() => {});
+        await page.keyboard.up("Space").catch(() => {});
+      }
+      await performCanvasClickAndDrag(page);
+      await page.waitForTimeout(params.activeTailMs);
+    }
+
+    delivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
+    const rawDrained = await drainSimTrajectory(page, params.gameplayMode);
+    drained = {
+      points: rawDrained.points,
+      violations: [...drained.violations, ...rawDrained.violations],
+    };
+
+    const endRes = await readSnapshotSafe(page);
+    end = endRes.ok ? endRes.snapshot : null;
+  } catch (err) {
+    interactionError = err instanceof Error ? err.message : String(err);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+
+  const scenarioError = checkObservedScenario(
+    params.strategy === "reference" ? "Active pass" : "Weak pass",
+    params.expectedSeed,
+    params.expectedScene,
+    start,
+    end,
+    drained,
+  );
+  const scenarioErrors = scenarioError ? [scenarioError] : [];
+  let inputDiverged = false;
+  if (!interactionError && scenarioErrors.length === 0 && start?.phase === "playing") {
+    const diff = evaluateSameTickDifferential(
+      params.idleDrained,
+      drained,
+      params.snapIdleStart,
+      start,
+      delivery,
+      params.gameplayMode,
+    );
+    inputDiverged = diff.ok;
+  }
+  const metrics = extractNumericMetrics(scenarioErrors.length === 0 ? end ?? start : null);
+  const score = typeof metrics.score === "number" ? metrics.score : null;
+  const firstFeedbackTick = computeFirstFeedbackTick(
+    drained.points,
+    params.idleDrained.points,
+    start,
+    delivery?.tick,
+    end,
+    params.snapIdleEnd,
+  );
+
+  return {
+    start,
+    end,
+    drained,
+    delivery,
+    interactionError,
+    result: {
+      strategy: params.strategy,
+      finalTick: end?.tick ?? start?.tick ?? 0,
+      finalPhase: end?.phase ?? start?.phase ?? "unknown",
+      score,
+      numericMetrics: metrics,
+      firstFeedbackTick,
+      inputDiverged,
+      scenarioErrors,
+      durationMs: Math.max(0, Date.now() - passStartMs),
+    },
+  };
+}
+
 async function runSingleSeed(params: {
   browser: Browser;
   baseUrl: string;
@@ -240,6 +597,7 @@ async function runSingleSeed(params: {
   sceneId?: string;
   durationMsPerSeed: number;
   gameplayMode: GameplayVerificationMode;
+  strategies: readonly SimulationStrategy[];
   signal?: AbortSignal;
 }): Promise<SeedSimulationResult> {
   const seedStartMs = Date.now();
@@ -351,103 +709,105 @@ async function runSingleSeed(params: {
 
   params.signal?.throwIfAborted();
 
-  // Pass 2: Cold-start active input pass
+  const expectedScene = params.sceneId ?? snapIdleStart?.sceneId;
+  const idleScenarioError = checkObservedScenario(
+    "Idle pass",
+    params.seed,
+    expectedScene,
+    snapIdleStart,
+    snapIdleEnd,
+    idleDrained,
+  );
+  const idleMetrics = extractNumericMetrics(!idleScenarioError ? snapIdleEnd ?? snapIdleStart : null);
+  const idleSummary: StrategySimulationResult = {
+    strategy: "idle",
+    finalTick: snapIdleEnd?.tick ?? snapIdleStart?.tick ?? 0,
+    finalPhase: snapIdleEnd?.phase ?? snapIdleStart?.phase ?? "unknown",
+    score: typeof idleMetrics.score === "number" ? idleMetrics.score : null,
+    numericMetrics: idleMetrics,
+    firstFeedbackTick: null,
+    inputDiverged: false,
+    scenarioErrors: idleScenarioError ? [idleScenarioError] : [],
+    durationMs: Math.max(0, Date.now() - seedStartMs),
+  };
+
+  const wantReference = params.strategies.includes("reference");
+  const wantWeak = params.strategies.includes("weak");
+
+  // Pass 2: Cold-start reference active input pass (also executed when only weak/reference needed for differential)
   let snapActiveStart: GameSnapshot | null = null;
   let snapActiveEnd: GameSnapshot | null = null;
   let activeDrained: DrainedTrajectory = { points: [], violations: [] };
   let inputDelivery: InputDeliveryBoundary | null = null;
   let activeInteractionError: string | undefined;
+  let referenceResult: StrategySimulationResult | undefined;
+  let weakResult: StrategySimulationResult | undefined;
 
-  if (bootOk && hookDetected && startOk) {
-    const activeContext = await createHardenedSimContext({
+  if (bootOk && hookDetected && startOk && (wantReference || !wantWeak)) {
+    const refPass = await runActiveStrategyPass({
       browser: params.browser,
+      url,
       allowedOrigin: params.allowedOrigin,
+      seedLabel,
+      strategy: "reference",
+      gameplayMode: params.gameplayMode,
+      activeKeyMs,
+      activeTailMs,
+      expectedSeed: params.seed,
+      expectedScene,
+      idleDrained,
+      snapIdleStart,
+      snapIdleEnd,
       consoleErrors,
-      seedLabel: `${seedLabel}:active`,
+      pageErrors,
     });
-    try {
-      const page = await openObservedSimPage({
-        context: activeContext,
-        allowedOrigin: params.allowedOrigin,
-        consoleErrors,
-        pageErrors,
-        seedLabel: `${seedLabel}:active`,
-      });
+    snapActiveStart = refPass.start;
+    snapActiveEnd = refPass.end;
+    activeDrained = refPass.drained;
+    inputDelivery = refPass.delivery;
+    activeInteractionError = refPass.interactionError;
+    referenceResult = refPass.result;
+  }
 
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      await page
-        .waitForFunction(
-          () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
-          undefined,
-          { timeout: 5_000 },
-        )
-        .catch(() => {});
-      await page.waitForTimeout(100);
-      await page.evaluate(inPageInstallRecorder(params.gameplayMode));
-
-      await triggerSimStart(page);
-      await page.waitForTimeout(60);
-
-      const startRes = await readSnapshotSafe(page);
-      snapActiveStart = startRes.ok ? startRes.snapshot : null;
-
-      await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
-      if (params.gameplayMode === "sandbox-pointer") {
-        await performCanvasClickAndDrag(page);
-        await page.waitForTimeout(activeKeyMs + activeTailMs);
-      } else if (params.gameplayMode === "action") {
-        await page.keyboard.down("Space");
-        await page.keyboard.down("ArrowRight");
-        try {
-          await page.waitForTimeout(activeKeyMs + activeTailMs);
-        } finally {
-          await page.keyboard.up("ArrowRight").catch(() => {});
-          await page.keyboard.up("Space").catch(() => {});
-        }
-      } else {
-        await page.keyboard.down("Space");
-        await page.keyboard.down("ArrowRight");
-        await page.keyboard.down("KeyD");
-        try {
-          await page.waitForTimeout(activeKeyMs);
-        } finally {
-          await page.keyboard.up("KeyD").catch(() => {});
-          await page.keyboard.up("ArrowRight").catch(() => {});
-          await page.keyboard.up("Space").catch(() => {});
-        }
-        await performCanvasClickAndDrag(page);
-        await page.waitForTimeout(activeTailMs);
-      }
-
-      inputDelivery = await page.evaluate<InputDeliveryBoundary | null>(
-        IN_PAGE_READ_INPUT_DELIVERY_FN,
-      );
-      const drained = await drainSimTrajectory(page, params.gameplayMode);
-      activeDrained = {
-        points: drained.points,
-        violations: [...activeDrained.violations, ...drained.violations],
-      };
-
-      const endRes = await readSnapshotSafe(page);
-      snapActiveEnd = endRes.ok
-        ? endRes.snapshot
-        : null;
-    } catch (err) {
-      activeInteractionError = err instanceof Error ? err.message : String(err);
-    } finally {
-      await activeContext.close().catch(() => {});
+  if (bootOk && hookDetected && startOk && wantWeak) {
+    params.signal?.throwIfAborted();
+    const weakPass = await runActiveStrategyPass({
+      browser: params.browser,
+      url,
+      allowedOrigin: params.allowedOrigin,
+      seedLabel,
+      strategy: "weak",
+      gameplayMode: params.gameplayMode,
+      activeKeyMs,
+      activeTailMs,
+      expectedSeed: params.seed,
+      expectedScene,
+      idleDrained,
+      snapIdleStart,
+      snapIdleEnd,
+      consoleErrors,
+      pageErrors,
+    });
+    weakResult = weakPass.result;
+    if (!wantReference) {
+      snapActiveStart = weakPass.start;
+      snapActiveEnd = weakPass.end;
+      activeDrained = weakPass.drained;
+      inputDelivery = weakPass.delivery;
+      activeInteractionError = weakPass.interactionError;
     }
   }
 
-  // Re-check bootOk in case active pass triggered page/console errors
+  // Re-check bootOk in case active passes triggered page/console errors
   bootOk = bootOk && pageErrors.length === 0 && consoleErrors.length === 0;
 
-  const expectedScene = params.sceneId ?? snapIdleStart?.sceneId;
   const scenarioErrors = [
-    checkObservedScenario("Idle pass", params.seed, expectedScene, snapIdleStart, snapIdleEnd, idleDrained),
-    checkObservedScenario("Active pass", params.seed, expectedScene, snapActiveStart, snapActiveEnd, activeDrained),
+    idleScenarioError,
+    ...(referenceResult ? referenceResult.scenarioErrors : []),
+    ...(!referenceResult && weakResult ? weakResult.scenarioErrors : []),
   ].filter((error): error is string => error !== undefined);
-  startOk = startOk && snapActiveStart?.phase === "playing";
+  const primaryRunActive = wantReference || wantWeak;
+  startOk = startOk && (!primaryRunActive || snapActiveStart?.phase === "playing");
 
   let inputDiverged = false;
   let divergenceReason: string | undefined;
@@ -457,6 +817,8 @@ async function runSingleSeed(params: {
       : !startOk
         ? "Game did not transition to playing phase"
         : "Boot or runtime errors prevented active simulation";
+  } else if (!primaryRunActive) {
+    inputDiverged = false;
   } else if (activeInteractionError) {
     divergenceReason = `Active pass interaction failed: ${activeInteractionError}`;
   } else if (scenarioErrors.length > 0) {
@@ -480,6 +842,24 @@ async function runSingleSeed(params: {
   const numericMetrics = extractNumericMetrics(scenarioErrors.length === 0 ? finalSnap : null);
   const score = typeof numericMetrics.score === "number" ? numericMetrics.score : null;
   const resolvedSceneId = finalSnap?.sceneId ?? expectedScene ?? "";
+  const firstFeedbackTick = primaryRunActive
+    ? computeFirstFeedbackTick(activeDrained.points, idleDrained.points, snapActiveStart, inputDelivery?.tick, snapActiveEnd, snapIdleEnd)
+    : null;
+  const idleDegradedOrFailed = didIdleDegradeOrFail(snapIdleStart, snapIdleEnd, idleDrained.points);
+  const referenceOutcome: StrategyOutcomeSummary = referenceResult ?? {
+    finalTick: finalSnap?.tick ?? 0,
+    finalPhase: finalSnap?.phase ?? "unknown",
+    score,
+    numericMetrics,
+  };
+  const referenceOutperformsIdle = primaryRunActive
+    ? doesStrategyOutperformBaseline(referenceOutcome, idleSummary)
+    : false;
+  const strategies: Partial<Record<SimulationStrategy, StrategySimulationResult>> = {
+    ...(params.strategies.includes("idle") ? { idle: idleSummary } : {}),
+    ...(referenceResult ? { reference: referenceResult } : {}),
+    ...(weakResult ? { weak: weakResult } : {}),
+  };
 
   return {
     seed: params.seed,
@@ -499,6 +879,43 @@ async function runSingleSeed(params: {
     pageErrors,
     consoleErrors,
     durationMs: Math.max(0, Date.now() - seedStartMs),
+    firstFeedbackTick,
+    idleDegradedOrFailed,
+    referenceOutperformsIdle,
+    strategies,
+  };
+}
+
+export function evaluateMultiStrategyBalance(params: {
+  strategiesEvaluated: readonly SimulationStrategy[];
+  perSeed: readonly SeedSimulationResult[];
+}): SimulationBalanceDiagnostics {
+  const feedbackTicks = params.perSeed
+    .map((s) => s.firstFeedbackTick)
+    .filter((t): t is number => typeof t === "number" && Number.isFinite(t));
+  const firstFeedbackTick = feedbackTicks.length > 0 ? Math.min(...feedbackTicks) : null;
+  const idleDegradedOrFailed = params.perSeed.some((s) => s.idleDegradedOrFailed === true);
+  const validSeeds = params.perSeed.filter((s) => s.scenarioErrors.length === 0 && s.startOk);
+  const referenceOutperformsIdle = validSeeds.length > 0 && validSeeds.every((s) => s.referenceOutperformsIdle === true);
+
+  const hasWeak = params.strategiesEvaluated.includes("weak");
+  let weakBelowReference: boolean | undefined;
+  let weakOutperformsIdle: boolean | undefined;
+  if (hasWeak && validSeeds.length > 0) {
+    const weakSeeds = validSeeds.filter((s) => s.strategies?.weak && s.strategies?.reference);
+    if (weakSeeds.length > 0) {
+      weakBelowReference = weakSeeds.every((s) => doesStrategyOutperformBaseline(s.strategies!.reference!, s.strategies!.weak!));
+      weakOutperformsIdle = weakSeeds.every((s) =>
+        s.strategies?.idle ? doesStrategyOutperformBaseline(s.strategies!.weak!, s.strategies!.idle) : false);
+    }
+  }
+  return {
+    firstFeedbackTick,
+    idleDegradedOrFailed,
+    referenceOutperformsIdle,
+    ...(weakBelowReference !== undefined ? { weakBelowReference } : {}),
+    ...(weakOutperformsIdle !== undefined ? { weakOutperformsIdle } : {}),
+    strategiesEvaluated: [...params.strategiesEvaluated],
   };
 }
 
@@ -512,6 +929,9 @@ export async function runMultiSeedSimulation(
 ): Promise<MultiSeedSimulationReport> {
   const startMs = Date.now();
   const seeds = SimulationSeedsSchema.parse(params.seeds ?? [...DEFAULT_SEEDS]);
+  const strategies = params.strategies
+    ? SimulationStrategySchema.array().min(1).max(3).refine((list) => new Set(list).size === list.length, "Simulation strategies must be unique").parse(params.strategies)
+    : [...DEFAULT_STRATEGIES];
   const sceneId = params.sceneId?.trim();
   if (params.sceneId !== undefined && !sceneId) throw new Error("Simulation scene must be non-empty");
   const requiresWebGL = params.artifact.manifest.engineId !== "phaser-2d";
@@ -592,6 +1012,7 @@ export async function runMultiSeedSimulation(
         ...(sceneId ? { sceneId } : {}),
         durationMsPerSeed,
         gameplayMode,
+        strategies,
         ...(params.signal ? { signal: params.signal } : {}),
       });
       perSeed.push(res);
@@ -628,13 +1049,15 @@ export async function runMultiSeedSimulation(
       divergedCount === seedsRun &&
       perSeed.every((r) => r.pageErrors.length === 0 && r.consoleErrors.length === 0);
 
+    const balance = evaluateMultiStrategyBalance({ strategiesEvaluated: strategies, perSeed });
     const scoreSummary =
       meanScore !== null
         ? `, score=${minScore}..${maxScore} (mean ${meanScore})`
         : "";
     const unmatchedCount = seedsRun - matchedScenarios.length;
     const scenarioSummary = unmatchedCount > 0 ? `, scenario verification failed=${unmatchedCount}/${seedsRun}` : "";
-    const summary = `Multi-seed simulation (${seedsRun} seeds, mode=${gameplayMode}): boot=${bootPassed}/${seedsRun}, start=${startPassed}/${seedsRun}, divergence=${divergedCount}/${seedsRun}, meanTicks=${meanTicks}${scoreSummary}${scenarioSummary}`;
+    const balanceSummary = `, firstFeedbackTick=${balance.firstFeedbackTick ?? "none"}, idleDegraded=${balance.idleDegradedOrFailed}, refBeatsIdle=${balance.referenceOutperformsIdle}`;
+    const summary = `Multi-seed simulation (${seedsRun} seeds, mode=${gameplayMode}, strategies=${strategies.join("+")}): boot=${bootPassed}/${seedsRun}, start=${startPassed}/${seedsRun}, divergence=${divergedCount}/${seedsRun}, meanTicks=${meanTicks}${scoreSummary}${balanceSummary}${scenarioSummary}`;
 
     return {
       ok,
@@ -649,6 +1072,10 @@ export async function runMultiSeedSimulation(
       perSeed,
       summary,
       durationMs: Math.max(0, Date.now() - startMs),
+      firstFeedbackTick: balance.firstFeedbackTick,
+      idleDegradedOrFailed: balance.idleDegradedOrFailed,
+      referenceOutperformsIdle: balance.referenceOutperformsIdle,
+      balance,
     };
   } finally {
     params.signal?.removeEventListener("abort", onAbort);

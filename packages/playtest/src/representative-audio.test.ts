@@ -1,7 +1,15 @@
 import { expect, test } from "vitest";
 import type { GameSnapshot } from "@pressmake/protocol";
 import { parseDrainedTrajectory } from "./core-assertions.js";
-import { observeRepresentativeAudio } from "./representative-audio.js";
+import {
+  assessHostAudio,
+  HOST_AUDIO_SILENCE_PEAK,
+  IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
+  IN_PAGE_READ_HOST_AUDIO_PROBE_FN,
+  observeRepresentativeAudio,
+  parseHostAudioObservation,
+  type HostAudioObservation,
+} from "./representative-audio.js";
 
 const snapshot = (tick: number, cues: number, peak: number, done = false, muted = false): GameSnapshot => ({
   schemaVersion: 1, sceneId: "fixture", seed: 42, tick, phase: "playing", recentEvents: [], objects: [],
@@ -58,4 +66,75 @@ test("does not penalize idle start-SFX decay and attributes immediate terminal c
   });
   expect(terminalResult).toMatchObject({ audioCueCount: 1, matchedTicks: 1 });
   expect(terminalResult?.audioPeakDelta).toBeCloseTo(.37);
+});
+
+test("prefers host-measured AnalyserNode audio and flags silent self-reported audio", () => {
+  const realHostAudio: HostAudioObservation = {
+    contextsCreated: 1,
+    contextStates: ["running"],
+    destinationConnections: 2,
+    runningSamples: 12,
+    renderedSeconds: 0.45,
+    peak: 0.28,
+    meanRms: 0.08,
+    maxRms: 0.19,
+    activeTriggers: 2,
+  };
+  // Works even when the game omits audioCueCount/audioOutputPeak in snapshots if host observed real audio
+  const noGameAudioSnap = (tick: number, done = false): GameSnapshot => ({
+    schemaVersion: 1, sceneId: "fixture", seed: 42, tick, phase: "playing", recentEvents: [], objects: [],
+    metrics: { done },
+  });
+  const hostPreferred = observeRepresentativeAudio({
+    metric,
+    delivery: { tick: 20, snapshot: noGameAudioSnap(20, false), recentEvents: [] },
+    active: timeline(noGameAudioSnap(21, true), noGameAudioSnap(22, true)),
+    idle: timeline(noGameAudioSnap(20, false), noGameAudioSnap(21, false), noGameAudioSnap(22, false)),
+    hostAudio: realHostAudio,
+  });
+  expect(hostPreferred).toMatchObject({
+    audioCueCount: 2,
+    audioPeakDelta: 0.28,
+    matchedTicks: 2,
+    hostAudioVerified: true,
+    hostAudioPeak: 0.28,
+  });
+
+  // Silent running AudioContext while game reports audioCueCount > 0 && audioPeakDelta > 0.05 -> discrepancy warning
+  const silentHostAudio: HostAudioObservation = {
+    contextsCreated: 1,
+    contextStates: ["running"],
+    destinationConnections: 1,
+    runningSamples: 10,
+    renderedSeconds: 0.35,
+    peak: 0,
+    meanRms: 0,
+    maxRms: 0,
+    activeTriggers: 0,
+  };
+  const faked = observeRepresentativeAudio({
+    metric,
+    delivery,
+    active,
+    idle,
+    hostAudio: silentHostAudio,
+  });
+  expect(faked).toMatchObject({
+    audioCueCount: 1,
+    hostAudioVerified: false,
+    hostAudioPeak: 0,
+  });
+  expect(faked?.hostAudioDiscrepancy).toMatch(/silent output/i);
+
+  // No AudioContext created (silent unit test) -> no false-positive warning
+  expect(assessHostAudio({ audioCueCount: 3, audioPeakDelta: 0.4 }, undefined)).toEqual({});
+  expect(assessHostAudio({ audioCueCount: 3, audioPeakDelta: 0.4 }, { ...silentHostAudio, contextsCreated: 0 })).toEqual({});
+  expect(assessHostAudio({ audioCueCount: 3, audioPeakDelta: 0.4 }, { ...silentHostAudio, runningSamples: 1, renderedSeconds: 0.01 })).toEqual({});
+  expect(assessHostAudio({ audioCueCount: 3, audioPeakDelta: 0.4 }, { ...silentHostAudio, peak: HOST_AUDIO_SILENCE_PEAK })).toEqual({
+    hostAudioVerified: true,
+  });
+  expect(parseHostAudioObservation(null)).toBeUndefined();
+  expect(parseHostAudioObservation({ ...realHostAudio, contextStates: ["running", 123] })?.contextStates).toEqual(["running"]);
+  expect(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN).toContain("__PRESSMAKE_HOST_AUDIO_PROBE__");
+  expect(IN_PAGE_READ_HOST_AUDIO_PROBE_FN).toContain("__PRESSMAKE_HOST_AUDIO_PROBE__");
 });

@@ -1,0 +1,277 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  createStageDirectEditBridge,
+  pickStageObjectsAt,
+  type StageDirectEditObject,
+  type StageEditablePropValue,
+  type StageLivePatchEvent,
+  type StagePortLike,
+} from "./stage-bridge.js";
+
+function makeObjects(): StageDirectEditObject[] {
+  return [
+    {
+      objectId: "bg-sky",
+      sceneId: "main",
+      label: "Sky Backdrop",
+      kind: "prop",
+      zIndex: 0,
+      screenBounds: { x: 0, y: 0, w: 1, h: 1 },
+      assetSlotId: "sky-bg",
+    },
+    {
+      objectId: "hero",
+      sceneId: "main",
+      label: "Hero Fox",
+      kind: "player",
+      zIndex: 10,
+      depth: 10,
+      screenBounds: { x: 0.4, y: 0.4, w: 0.1, h: 0.1 },
+      tuningKeys: ["moveSpeed", "gravity"],
+      assetSlotId: "hero-fox",
+      editableProps: [
+        { key: "tint", label: "Tint", type: "color" },
+        { key: "scale", label: "Scale", type: "number", min: 0.5, max: 3, step: 0.25 },
+        { key: "invincible", type: "boolean" },
+        { key: "pose", type: "string", options: ["idle", "run", "jump"] },
+      ],
+      props: { tint: "#ffffff", scale: 1, invincible: false, pose: "idle" },
+    },
+    {
+      objectId: "foreground-gate",
+      sceneId: "main",
+      label: "Foreground Gate",
+      kind: "prop",
+      zIndex: 25,
+      screenBounds: { x: 0.35, y: 0.35, w: 0.3, h: 0.3 },
+      tuningKeys: ["gateWidth"],
+      assetSlotId: "gate-arch",
+    },
+    {
+      objectId: "hidden-boss",
+      sceneId: "main",
+      label: "Hidden Boss",
+      kind: "hazard",
+      zIndex: 50,
+      visible: false,
+      screenBounds: { x: 0.4, y: 0.4, w: 0.2, h: 0.2 },
+    },
+    {
+      objectId: "unpickable-hud",
+      sceneId: "main",
+      label: "HUD Frame",
+      kind: "prop",
+      zIndex: 100,
+      pickable: false,
+      screenBounds: { x: 0, y: 0, w: 1, h: 1 },
+    },
+  ];
+}
+
+function createPortPair() {
+  const clientMessages: unknown[] = [];
+  let hostPort!: StagePortLike;
+  const hostPortObj: StagePortLike = {
+    onmessage: null,
+    postMessage(msg) {
+      clientMessages.push(msg);
+    },
+  };
+  hostPort = hostPortObj;
+  return {
+    hostPort,
+    clientMessages,
+    sendToHost(msg: unknown) {
+      hostPort.onmessage?.({ data: msg });
+    },
+  };
+}
+
+describe("createStageDirectEditBridge", () => {
+  it("picks frontmost overlapping object by zIndex / depth order, skipping hidden and unpickable objects", () => {
+    const objects = makeObjects();
+    // At (0.45, 0.45), bg-sky (z=0), hero (z=10, smaller area), foreground-gate (z=25, larger area),
+    // hidden-boss (visible=false, z=50), unpickable-hud (pickable=false, z=100) all overlap.
+    // foreground-gate MUST win because zIndex 25 > 10 > 0, and invisible/unpickable are ignored.
+    const hits = pickStageObjectsAt(objects, 0.45, 0.45);
+    expect(hits.map((o) => o.objectId)).toEqual(["foreground-gate", "hero", "bg-sky"]);
+
+    // In camera-distance lower-first mode, lower zIndex/depth wins.
+    const nearFirst = pickStageObjectsAt(objects, 0.45, 0.45, { depthOrder: "lower-first" });
+    expect(nearFirst.map((o) => o.objectId)).toEqual(["bg-sky", "hero", "foreground-gate"]);
+
+    // Tie-breaking at identical zIndex prefers exact hit over padded hit, then smaller area.
+    const tied: StageDirectEditObject[] = [
+      { objectId: "panel", label: "Panel", kind: "prop", zIndex: 5, screenBounds: { x: 0.2, y: 0.2, w: 0.4, h: 0.4 } },
+      { objectId: "badge", label: "Badge", kind: "prop", zIndex: 5, screenBounds: { x: 0.25, y: 0.25, w: 0.1, h: 0.1 } },
+    ];
+    expect(pickStageObjectsAt(tied, 0.3, 0.3)[0]?.objectId).toBe("badge");
+    // Outside badge bounds (0.37 > 0.35, within 0.02 pad), inside panel exact bounds -> panel wins as exact hit!
+    expect(pickStageObjectsAt(tied, 0.36, 0.3)[0]?.objectId).toBe("panel");
+    // Out-of-bounds query returns [].
+    expect(pickStageObjectsAt(tied, 1.2, 0.5)).toEqual([]);
+  });
+
+  it("exposes explicit tuningKeys, assetSlotId, and editableProps metadata via inspectObject", () => {
+    const tuning = { moveSpeed: 240, gravity: 980, gateWidth: 120 };
+    const bridge = createStageDirectEditBridge({
+      getObjects: makeObjects,
+      getTuning: () => tuning,
+    });
+
+    const picked = bridge.pickAt(0.45, 0.45, { predicate: (o) => o.kind === "player" });
+    expect(picked?.objectId).toBe("hero");
+
+    const info = bridge.inspectObject("hero");
+    expect(info).not.toBeNull();
+    expect(info!.tuningKeys).toEqual(["moveSpeed", "gravity"]);
+    expect(info!.assetSlotId).toBe("hero-fox");
+    expect(info!.editableProps.map((p) => p.key)).toEqual(["tint", "scale", "invincible", "pose"]);
+    expect(info!.tuningValues).toEqual({ moveSpeed: 240, gravity: 980 });
+    expect(info!.propValues).toEqual({ tint: "#ffffff", scale: 1, invincible: false, pose: "idle" });
+    expect(bridge.inspectObject("missing")).toBeNull();
+  });
+
+  it("validates and applies live tuning patches and per-object editableProps patches with callbacks", () => {
+    const objects = makeObjects();
+    const tuning: Record<string, number | boolean> = { moveSpeed: 240, gravity: 980, gateWidth: 120 };
+    const events: StageLivePatchEvent[] = [];
+    const onLiveTuningPatch = vi.fn((patch: Record<string, number | boolean>) => {
+      Object.assign(tuning, patch);
+      return { ...tuning };
+    });
+    const onLiveObjectPatch = vi.fn((objectId: string, patch: Record<string, StageEditablePropValue>) => {
+      const target = objects.find((o) => o.objectId === objectId)!;
+      const next = { ...target.props, ...patch };
+      (target as { props?: Record<string, StageEditablePropValue> }).props = next;
+      return next;
+    });
+
+    const bridge = createStageDirectEditBridge({
+      getObjects: () => objects,
+      tuningSpecs: [
+        { key: "moveSpeed", type: "number", min: 100, max: 400, step: 10 },
+        { key: "gravity", type: "number", min: 200, max: 2000, step: 20 },
+        { key: "gateWidth", type: "number", min: 40, max: 200, step: 10 },
+      ],
+      getTuning: () => tuning,
+      onLiveTuningPatch,
+      onLiveObjectPatch,
+      onLivePatch: (e) => events.push(e),
+    });
+
+    bridge.selectObject("hero");
+
+    // Step snapping + bounds clamping + rejection of undeclared/prototype-polluting keys.
+    const tuneRes = bridge.applyTuningPatch(
+      { moveSpeed: 314, unknownKey: 99, gateWidth: 80, __proto__: { hacked: true } },
+      { scopeToObject: true },
+    );
+    expect(tuneRes.appliedKeys).toEqual(["moveSpeed"]);
+    expect(tuneRes.rejectedKeys).toContain("unknownKey");
+    expect(tuneRes.rejectedKeys).toContain("gateWidth"); // scoped to hero's tuningKeys!
+    expect(tuning.moveSpeed).toBe(310);
+    expect(onLiveTuningPatch).toHaveBeenCalledWith(
+      { moveSpeed: 310 },
+      { appliedKeys: ["moveSpeed"], objectId: "hero" },
+    );
+
+    // Live object editableProps patching (type/enum/color/range validation).
+    const badObj = bridge.applyObjectPatch("hero", {
+      tint: "not-a-hex",
+      pose: "flying",
+      undeclaredProp: 123,
+    });
+    expect(badObj.ok).toBe(false);
+    expect(badObj.appliedKeys).toEqual([]);
+    expect(badObj.rejectedKeys).toEqual(["tint", "pose", "undeclaredProp"]);
+
+    const okObj = bridge.applyObjectPatch("hero", {
+      tint: "#ff8800",
+      scale: 2.13, // snaps to step 0.25 -> 2.25
+      invincible: true,
+      pose: "run",
+    });
+    expect(okObj.ok).toBe(true);
+    expect(okObj.appliedKeys).toEqual(["tint", "scale", "invincible", "pose"]);
+    expect(okObj.props).toEqual({ tint: "#ff8800", scale: 2.25, invincible: true, pose: "run" });
+    expect(onLiveObjectPatch).toHaveBeenCalledOnce();
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({ target: "tuning", objectId: "hero", appliedKeys: ["moveSpeed"] });
+    expect(events[1]).toMatchObject({ target: "object", objectId: "hero", appliedKeys: ["tint", "scale", "invincible", "pose"] });
+  });
+
+  it("handles Workbench pm:bridge:* port messages cleanly in Node without DOM", () => {
+    const objects = makeObjects();
+    const tuning: Record<string, number | boolean> = { moveSpeed: 200 };
+    const onSelect = vi.fn();
+    const onRestart = vi.fn();
+    const bridge = createStageDirectEditBridge({
+      getObjects: () => objects,
+      tuningSpecs: [{ key: "moveSpeed", type: "number", min: 50, max: 500, step: 10 }],
+      getTuning: () => tuning,
+      onLiveTuningPatch: (p) => Object.assign(tuning, p),
+      onLiveObjectPatch: (id, p) => {
+        const obj = objects.find((o) => o.objectId === id)!;
+        const next = { ...obj.props, ...p };
+        (obj as { props?: Record<string, StageEditablePropValue> }).props = next;
+        return next;
+      },
+      onSelectObject: onSelect,
+      onRestart,
+      getStateSummary: () => ({ sceneId: "level-1", seed: 42, phase: "playing", tick: 120, score: 500 }),
+    });
+
+    const { hostPort, clientMessages, sendToHost } = createPortPair();
+    const detach = bridge.attachPort(hostPort);
+
+    sendToHost({ type: "pm:bridge:pick", reqId: "r1", normX: 0.45, normY: 0.45 });
+    expect(clientMessages[0]).toMatchObject({
+      type: "pm:bridge:picked",
+      reqId: "r1",
+      object: { objectId: "foreground-gate", assetSlotId: "gate-arch" },
+    });
+    expect(clientMessages[1]).toMatchObject({
+      type: "pm:bridge:projection",
+      selectedObjectId: "foreground-gate",
+    });
+
+    sendToHost({ type: "pm:bridge:select", reqId: "r2", objectId: "hero" });
+    expect(onSelect).toHaveBeenLastCalledWith("hero", expect.objectContaining({ objectId: "hero" }));
+    expect(clientMessages[2]).toMatchObject({
+      type: "pm:bridge:selected",
+      reqId: "r2",
+      selectedObjectId: "hero",
+      inspection: { assetSlotId: "hero-fox", tuningKeys: ["moveSpeed", "gravity"] },
+    });
+
+    sendToHost({ type: "pm:bridge:tune", reqId: "r3", patch: { moveSpeed: 325 } });
+    expect(clientMessages[4]).toMatchObject({
+      type: "pm:bridge:tuned",
+      reqId: "r3",
+      appliedKeys: ["moveSpeed"],
+      tuning: { moveSpeed: 330 },
+    });
+
+    sendToHost({ type: "pm:bridge:patch_object", reqId: "r4", objectId: "hero", patch: { pose: "jump" } });
+    expect(clientMessages[5]).toMatchObject({
+      type: "pm:bridge:object_patched",
+      reqId: "r4",
+      ok: true,
+      objectId: "hero",
+      appliedKeys: ["pose"],
+      props: expect.objectContaining({ pose: "jump" }),
+    });
+
+    sendToHost({ type: "pm:bridge:restart", reqId: "r5", seed: 7, autoPlay: true });
+    expect(onRestart).toHaveBeenCalledWith(7, true);
+    expect(clientMessages[7]).toMatchObject({ type: "pm:bridge:restarted", reqId: "r5", sceneId: "level-1" });
+
+    sendToHost({ type: "pm:bridge:teardown", reqId: "r6" });
+    expect(clientMessages.at(-1)).toMatchObject({ type: "pm:bridge:torn_down", reqId: "r6" });
+    detach();
+
+    // mountPreviewBridge is a safe no-op without browser window.
+    expect(() => bridge.mountPreviewBridge()()).not.toThrow();
+  });
+});

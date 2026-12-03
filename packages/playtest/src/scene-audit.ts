@@ -89,6 +89,11 @@ export function parseSceneAuditViewportReport(
     ...(typeof record.rivalGlbCount === "number" && Number.isFinite(record.rivalGlbCount)
       ? { rivalGlbCount: Math.max(0, Math.round(record.rivalGlbCount)) }
       : {}),
+    ...(typeof record.heroInSafeArea === "boolean" ? { heroInSafeArea: record.heroInSafeArea } : {}),
+    ...(typeof record.heroSafeAreaClipped === "boolean" ? { heroSafeAreaClipped: record.heroSafeAreaClipped } : {}),
+    ...(typeof record.heroOcclusionRatio === "number" && Number.isFinite(record.heroOcclusionRatio)
+      ? { heroOcclusionRatio: Math.max(0, Math.min(1, record.heroOcclusionRatio)) }
+      : {}),
     defects: [],
   });
   if (!parsed.success) return undefined;
@@ -809,6 +814,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   let heroViewportWidthRatio = undefined;
   let heroClipped = undefined;
   let heroRegion;
+  let heroWorldBox;
   if (heroObject && isAncestryVisible(heroObject) && camera) {
     try {
       if (typeof heroObject.updateWorldMatrix === "function") heroObject.updateWorldMatrix(true, true);
@@ -851,6 +857,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         };
         visitHero(heroObject);
         if (Number.isFinite(minX)) {
+          heroWorldBox = { minX, minY, minZ, maxX, maxY, maxZ };
           // Multiply column-major 4x4: vp = proj * inv
           const vp = new Float64Array(16);
           for (let c = 0; c < 4; c++) {
@@ -904,6 +911,256 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
       }
     } catch {}
   }
+
+  // Hero HUD safe area: visible DOM overlays (HUD panels, touch controls) covering the hero's
+  // projected screen rect. Skipped when no DOM is available (pure scene-graph mocks).
+  let heroInSafeArea = undefined;
+  let heroSafeAreaClipped = undefined;
+  try {
+    const doc = typeof document !== "undefined" ? document : undefined;
+    if (heroRegion && doc && typeof doc.querySelectorAll === "function") {
+      const canvasEl = renderer && renderer.domElement;
+      let cr = null;
+      if (canvasEl && typeof canvasEl.getBoundingClientRect === "function") cr = canvasEl.getBoundingClientRect();
+      else if (typeof innerWidth === "number" && typeof innerHeight === "number") cr = { left: 0, top: 0, width: innerWidth, height: innerHeight };
+      if (cr && cr.width > 0 && cr.height > 0) {
+        const vw = typeof innerWidth === "number" && innerWidth > 0 ? innerWidth : cr.left + cr.width;
+        const vh = typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : cr.top + cr.height;
+        const [nl, nb, nr, nt] = heroRegion;
+        const hx0 = cr.left + (nl + 1) * 0.5 * cr.width;
+        const hx1 = cr.left + (nr + 1) * 0.5 * cr.width;
+        const hy0 = cr.top + (1 - nt) * 0.5 * cr.height;
+        const hy1 = cr.top + (1 - nb) * 0.5 * cr.height;
+        const sx0 = Math.max(hx0, cr.left, 0), sx1 = Math.min(hx1, cr.left + cr.width, vw);
+        const sy0 = Math.max(hy0, cr.top, 0), sy1 = Math.min(hy1, cr.top + cr.height, vh);
+        if (sx1 - sx0 >= 1 && sy1 - sy0 >= 1) {
+          const canvasArea = cr.width * cr.height;
+          const styleOf = typeof getComputedStyle === "function" ? getComputedStyle : null;
+          const PAINTED_TAGS = new Set(["BUTTON", "IMG", "SVG", "INPUT", "SELECT", "TEXTAREA", "VIDEO", "PROGRESS", "METER", "PICTURE"]);
+          const transparentColor = (c) => !c || c === "transparent" || /rgba\([^)]*,\s*0(?:\.0+)?\s*\)$/i.test(String(c));
+          const overlays = [];
+          const nodes = doc.querySelectorAll("body *");
+          const limit = Math.min(nodes.length || 0, 1500);
+          for (let i = 0; i < limit; i++) {
+            const el = nodes[i];
+            if (!el || el === canvasEl || typeof el.getBoundingClientRect !== "function") continue;
+            const tag = String(el.tagName || "").toUpperCase();
+            if (tag === "CANVAS" || tag === "SCRIPT" || tag === "STYLE" || tag === "LINK" || tag === "META") continue;
+            if (canvasEl && typeof el.contains === "function" && el.contains(canvasEl)) continue;
+            const st = styleOf ? styleOf(el) : null;
+            if (st && (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || Number(st.opacity) <= 0.05)) continue;
+            const r = el.getBoundingClientRect();
+            if (!r || !(r.width >= 4) || !(r.height >= 4)) continue;
+            // Full-canvas transparent layers are containers, not occluding HUD.
+            if (r.width * r.height >= canvasArea * 0.5) continue;
+            const hasText = Array.from(el.childNodes || []).some((n) => n && n.nodeType === 3 && String(n.textContent || "").trim());
+            const painted = PAINTED_TAGS.has(tag) || hasText ||
+              (st && (!transparentColor(st.backgroundColor) || (st.backgroundImage && st.backgroundImage !== "none") ||
+                (parseFloat(st.borderTopWidth) > 0 && !transparentColor(st.borderTopColor))));
+            if (!painted) continue;
+            overlays.push(r);
+          }
+          const N = 10;
+          let covered = 0;
+          for (let gy = 0; gy < N; gy++) {
+            const py = sy0 + ((gy + 0.5) / N) * (sy1 - sy0);
+            for (let gx = 0; gx < N; gx++) {
+              const px = sx0 + ((gx + 0.5) / N) * (sx1 - sx0);
+              for (const r of overlays) {
+                if (px >= r.left && px <= r.left + r.width && py >= r.top && py <= r.top + r.height) { covered++; break; }
+              }
+            }
+          }
+          const coverage = covered / (N * N);
+          heroSafeAreaClipped = coverage >= 0.4;
+          heroInSafeArea = coverage <= 0.05 && heroClipped !== true;
+        }
+      }
+    }
+  } catch {}
+
+  // Camera→hero line of sight: pure-math ray vs local AABB (exact for boxes) refined by
+  // Möller–Trumbore triangles, against opaque world meshes (hero, VFX, sky, water, transparent skipped).
+  let heroOcclusionRatio = undefined;
+  try {
+    if (heroWorldBox && camera) {
+      const invertAffine = (m) => {
+        if (!m || m.length !== 16) return null;
+        const a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], k = m[10];
+        const A = e * k - f * h, B = -(d * k - f * g), C = d * h - e * g;
+        const det = a * A + b * B + c * C;
+        if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+        const id = 1 / det;
+        const r00 = A * id, r01 = -(b * k - c * h) * id, r02 = (b * f - c * e) * id;
+        const r10 = B * id, r11 = (a * k - c * g) * id, r12 = -(a * f - c * d) * id;
+        const r20 = C * id, r21 = -(a * h - b * g) * id, r22 = (a * e - b * d) * id;
+        const tx = m[12], ty = m[13], tz = m[14];
+        return [
+          r00, r10, r20, 0,
+          r01, r11, r21, 0,
+          r02, r12, r22, 0,
+          -(r00 * tx + r01 * ty + r02 * tz), -(r10 * tx + r11 * ty + r12 * tz), -(r20 * tx + r21 * ty + r22 * tz), 1,
+        ];
+      };
+      const xf = (m, x, y, z) => [
+        m[0] * x + m[4] * y + m[8] * z + m[12],
+        m[1] * x + m[5] * y + m[9] * z + m[13],
+        m[2] * x + m[6] * y + m[10] * z + m[14],
+      ];
+      const mul = (p, q) => {
+        const out = new Array(16);
+        for (let col = 0; col < 4; col++) {
+          for (let row = 0; row < 4; row++) {
+            out[col * 4 + row] = p[row] * q[col * 4] + p[4 + row] * q[col * 4 + 1] + p[8 + row] * q[col * 4 + 2] + p[12 + row] * q[col * 4 + 3];
+          }
+        }
+        return out;
+      };
+      let camPos = null;
+      const cmw = camera.matrixWorld && camera.matrixWorld.elements;
+      if (cmw && cmw.length === 16 && [cmw[12], cmw[13], cmw[14]].every(Number.isFinite)) camPos = [cmw[12], cmw[13], cmw[14]];
+      if (!camPos) {
+        const view = camera.matrixWorldInverse && camera.matrixWorldInverse.elements;
+        const world = invertAffine(view);
+        if (world) camPos = [world[12], world[13], world[14]];
+      }
+      if (camPos) {
+        const hb = heroWorldBox;
+        const cx = (hb.minX + hb.maxX) / 2, cy = (hb.minY + hb.maxY) / 2, cz = (hb.minZ + hb.maxZ) / 2;
+        const shrink = 0.85;
+        const targets = [[cx, cy, cz]];
+        for (const sxn of [-1, 1]) for (const syn of [-1, 1]) for (const szn of [-1, 1]) {
+          targets.push([
+            cx + sxn * shrink * (hb.maxX - hb.minX) / 2,
+            cy + syn * shrink * (hb.maxY - hb.minY) / 2,
+            cz + szn * shrink * (hb.maxZ - hb.minZ) / 2,
+          ]);
+        }
+        const WATER_RE = /\b(?:ocean|water|sea|lake|river|wave)s?\b/i;
+        const SKY_NAME_RE = /sky(?:dome|box|sphere|cloud)?|cel[_-]?sky|\bcloud(?:s|bank|puff)?\b/i;
+        const occluders = [];
+        const collect = (obj) => {
+          if (!obj || typeof obj !== "object" || occluders.length >= 4000) return;
+          if (!isVisible(obj) || isVfx(obj) || isOutline(obj) || heroNodes.has(obj)) return;
+          const role = getRoleTag(obj);
+          if (role === "hero") return;
+          if (isMeshNode(obj) && obj.geometry && obj.isSkinnedMesh !== true && obj.type !== "SkinnedMesh") {
+            const geom = obj.geometry;
+            const mats = (Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []).filter(Boolean);
+            const name = typeof obj.name === "string" ? obj.name : "";
+            const localBox = getLocalBox(geom);
+            const mw = obj.matrixWorld && obj.matrixWorld.elements;
+            const skip =
+              !localBox || !mw || mw.length !== 16 || mats.length === 0 ||
+              mats.every(isTransparentMaterial) || mats.every((m) => m.side === 1 || m.visible === false || m.colorWrite === false) ||
+              SKY_ROLE_SET.has(role) || role === "ocean" || role === "water" || SKY_NAME_RE.test(name) || WATER_RE.test(name) ||
+              getWorldRadius(obj, localBox) > 200;
+            if (!skip) {
+              const isInst = obj.isInstancedMesh === true || obj.type === "InstancedMesh";
+              const pos = geom.attributes && geom.attributes.position;
+              const doubleSided = mats.some((m) => m.side === 2);
+              const entryBase = { localBox, geom, pos, doubleSided, boxLike: KNOWN_PRIMITIVE_RE.test(String(geom.type || "")) || /^(Plane)(?:Buffer)?Geometry$/i.test(String(geom.type || "")) || (pos && typeof pos.count === "number" && pos.count <= 36) };
+              if (isInst) {
+                const instances = typeof obj.count === "number" ? Math.max(0, Math.floor(obj.count)) : 0;
+                const im = obj.instanceMatrix && obj.instanceMatrix.array;
+                if (im && im.length >= 16) {
+                  const maxCount = Math.min(instances, Math.floor(im.length / 16), 256);
+                  for (let idx = 0; idx < maxCount; idx++) {
+                    const combined = mul(mw, Array.prototype.slice.call(im, idx * 16, idx * 16 + 16));
+                    const inv = invertAffine(combined);
+                    if (inv) occluders.push({ ...entryBase, inv });
+                  }
+                }
+              } else {
+                const inv = invertAffine(mw);
+                if (inv) occluders.push({ ...entryBase, inv });
+              }
+            }
+          }
+          if (Array.isArray(obj.children)) for (const child of obj.children) collect(child);
+        };
+        collect(scene);
+
+        const segmentBox = (p0, p1, b) => {
+          let t0 = 0, t1 = 1;
+          const mins = [b.minX, b.minY, b.minZ], maxs = [b.maxX, b.maxY, b.maxZ];
+          for (let ax = 0; ax < 3; ax++) {
+            const d = p1[ax] - p0[ax];
+            if (Math.abs(d) < 1e-12) {
+              if (p0[ax] < mins[ax] || p0[ax] > maxs[ax]) return false;
+            } else {
+              let ta = (mins[ax] - p0[ax]) / d, tb = (maxs[ax] - p0[ax]) / d;
+              if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+              if (ta > t0) t0 = ta;
+              if (tb < t1) t1 = tb;
+              if (t0 > t1) return false;
+            }
+          }
+          return true;
+        };
+        const inside = (p, b) => p[0] > b.minX && p[0] < b.maxX && p[1] > b.minY && p[1] < b.maxY && p[2] > b.minZ && p[2] < b.maxZ;
+        let triBudget = 1500000;
+        const END_T = 0.985;
+        const segmentTriangles = (p0, p1, occ) => {
+          const arr = occ.pos && occ.pos.array;
+          if (!arr || arr.length < 9) return undefined;
+          const itemSize = occ.pos.itemSize || 3;
+          const idx = occ.geom.index && occ.geom.index.array;
+          const triCount = idx ? Math.floor(idx.length / 3) : Math.floor(arr.length / itemSize / 3);
+          if (triCount > 120000 || triCount > triBudget) return undefined;
+          triBudget -= triCount;
+          const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+          for (let t = 0; t < triCount; t++) {
+            const i0 = (idx ? idx[t * 3] : t * 3) * itemSize;
+            const i1 = (idx ? idx[t * 3 + 1] : t * 3 + 1) * itemSize;
+            const i2 = (idx ? idx[t * 3 + 2] : t * 3 + 2) * itemSize;
+            const ax = arr[i0], ay = arr[i0 + 1], az = arr[i0 + 2];
+            const e1x = arr[i1] - ax, e1y = arr[i1 + 1] - ay, e1z = arr[i1 + 2] - az;
+            const e2x = arr[i2] - ax, e2y = arr[i2 + 1] - ay, e2z = arr[i2 + 2] - az;
+            const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+            const det = e1x * px + e1y * py + e1z * pz;
+            if (occ.doubleSided ? Math.abs(det) < 1e-12 : det < 1e-12) continue;
+            const inv = 1 / det;
+            const sx = p0[0] - ax, sy = p0[1] - ay, sz = p0[2] - az;
+            const u = (sx * px + sy * py + sz * pz) * inv;
+            if (u < 0 || u > 1) continue;
+            const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+            const v = (dx * qx + dy * qy + dz * qz) * inv;
+            if (v < 0 || u + v > 1) continue;
+            const hitT = (e2x * qx + e2y * qy + e2z * qz) * inv;
+            if (hitT > 1e-4 && hitT < END_T) return true;
+          }
+          return false;
+        };
+        let tested = 0;
+        let blocked = 0;
+        for (const target of targets) {
+          const dist = Math.hypot(target[0] - camPos[0], target[1] - camPos[1], target[2] - camPos[2]);
+          if (!(dist > 1e-4)) continue;
+          tested++;
+          // Stop the segment just short of the hero so touching ground/props do not count.
+          const end = [
+            camPos[0] + (target[0] - camPos[0]) * END_T,
+            camPos[1] + (target[1] - camPos[1]) * END_T,
+            camPos[2] + (target[2] - camPos[2]) * END_T,
+          ];
+          let hit = false;
+          for (const occ of occluders) {
+            const p0 = xf(occ.inv, camPos[0], camPos[1], camPos[2]);
+            const p1 = xf(occ.inv, end[0], end[1], end[2]);
+            if (!segmentBox(p0, p1, occ.localBox)) continue;
+            const full = xf(occ.inv, target[0], target[1], target[2]);
+            const tri = segmentTriangles(p0, full, occ);
+            if (tri === true) { hit = true; break; }
+            if (tri === false) continue;
+            if (occ.boxLike && !inside(p0, occ.localBox) && !inside(full, occ.localBox)) { hit = true; break; }
+          }
+          if (hit) blocked++;
+        }
+        if (tested > 0) heroOcclusionRatio = round4(blocked / tested);
+      }
+    }
+  } catch {}
 
   // Use the gameplay camera and current shadow maps without rendering into the displayed framebuffer.
   let worldLuminanceSpreadP95P10;
@@ -1068,6 +1325,9 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     ...(visibleDriverDetected !== undefined ? { visibleDriverDetected } : {}),
     ...(rivalPrimitiveBlobCount !== undefined ? { rivalPrimitiveBlobCount } : {}),
     ...(rivalGlbCount !== undefined ? { rivalGlbCount } : {}),
+    ...(heroInSafeArea !== undefined ? { heroInSafeArea } : {}),
+    ...(heroSafeAreaClipped !== undefined ? { heroSafeAreaClipped } : {}),
+    ...(heroOcclusionRatio !== undefined ? { heroOcclusionRatio } : {}),
     defects: [],
   };
 })()`;

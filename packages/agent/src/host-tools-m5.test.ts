@@ -621,6 +621,84 @@ rl.on("line", (line) => {
     expect(fixed.details).toMatchObject({ outputPath: "assets/hero-fixed.png", width: 8, height: 8 });
   });
 
+  it("Wave1: pressmake_image_process exposes normalize_frames / make_tileable / derive_pbr / despill bg_remove (Execute only)", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const execCtx = { workspaceDir, ops, mode: "execute" as const };
+    const spec = buildCodexDynamicToolSpecs(execCtx).find((s) => s.name === "pressmake_image_process");
+    const schema = spec?.inputSchema as { properties: Record<string, { enum?: string[] }> } | undefined;
+    expect(schema?.properties.op?.enum).toEqual(expect.arrayContaining(["normalize_frames", "make_tileable", "derive_pbr"]));
+    for (const key of ["despill", "removeInteriorHoles", "anchor", "blendFraction", "normalOutputPath", "roughnessOutputPath"]) {
+      expect(schema?.properties).toHaveProperty(key);
+    }
+    expect(schema?.properties.anchor?.enum).toEqual(["bottom-center", "center"]);
+
+    // Sprite sheet: 4 cells of 16x16 whose 4x6 subject drifts horizontally and vertically.
+    const sheet = new Uint8Array(64 * 16 * 4);
+    for (let i = 0; i < 4; i++) {
+      const left = i * 16 + 2 + i * 3;
+      const top = 4 + (i % 2) * 3;
+      for (let y = top; y < top + 6; y++) {
+        for (let x = left; x < left + 4; x++) sheet.set([200, 80, 40, 255], (y * 64 + x) * 4);
+      }
+    }
+    await ops.writeBytes("assets/run.png", encodePngRgba({ width: 64, height: 16, rgba: sheet }));
+    const blocked = await executeUnifiedHostTool(
+      { ...execCtx, mode: "plan" as const }, "pressmake_image_process",
+      { op: "normalize_frames", inputPath: "assets/run.png", cols: 4 },
+    );
+    expect(blocked.ok).toBe(false);
+    expect(blocked.text).toContain("blocked in Plan Mode");
+
+    const normalized = await executeUnifiedHostTool(execCtx, "pressmake_image_process", {
+      op: "normalize_frames", inputPath: "assets/run.png", outputPath: "assets/run_norm.png", cols: 4, rows: 1,
+    });
+    expect(normalized.ok).toBe(true);
+    expect(normalized.details).toMatchObject({
+      frameCount: 4, frameWidth: 6, frameHeight: 8, maxAnchorDriftAfterPx: 0, anchor: "bottom-center",
+    });
+    expect(Number(normalized.details?.maxAnchorDriftBeforePx)).toBeGreaterThan(9);
+    expect(decodePngRgba(await readFile(path.join(workspaceDir, "assets/run_norm.png"))).width).toBe(24);
+
+    const tex = new Uint8Array(32 * 32 * 4);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) tex.set([x * 8, 90, y * 8, 255], (y * 32 + x) * 4);
+    await ops.writeBytes("assets/ground.png", encodePngRgba({ width: 32, height: 32, rgba: tex }));
+    const tiled = await executeUnifiedHostTool(execCtx, "pressmake_image_process", {
+      op: "make_tileable", inputPath: "assets/ground.png", outputPath: "assets/ground_tile.png",
+    });
+    expect(tiled.ok).toBe(true);
+    expect(tiled.details).toMatchObject({ blendFraction: 0.15, width: 32, height: 32 });
+    expect(Number(tiled.details?.seamErrorAfter)).toBeLessThan(Number(tiled.details?.seamErrorBefore) / 5);
+
+    const pbr = await executeUnifiedHostTool(execCtx, "pressmake_image_process", {
+      op: "derive_pbr", inputPath: "assets/ground_tile.png",
+      normalOutputPath: "assets/ground_n.png", roughnessOutputPath: "assets/ground_r.png", normalConvention: "directx",
+    });
+    expect(pbr.ok).toBe(true);
+    expect(pbr.details).toMatchObject({
+      normalOutputPath: "assets/ground_n.png", roughnessOutputPath: "assets/ground_r.png", normalConvention: "directx",
+    });
+    for (const rel of ["assets/ground_n.png", "assets/ground_r.png"]) {
+      const map = decodePngRgba(await readFile(path.join(workspaceDir, rel)));
+      expect([map.width, map.height]).toEqual([32, 32]);
+    }
+
+    await writeFile(path.join(workspaceDir, "assets/hero.png"), makeSpriteWithSolidBackground(16, 16));
+    const cut = await executeUnifiedHostTool(execCtx, "pressmake_image_process", {
+      op: "bg_remove", inputPath: "assets/hero.png", outputPath: "assets/hero_cut.png", despill: true, removeInteriorHoles: true,
+    });
+    expect(cut.ok).toBe(true);
+    expect(cut.details).toMatchObject({ despill: true, removeInteriorHoles: true });
+    const cutPng = decodePngRgba(await readFile(path.join(workspaceDir, "assets/hero_cut.png")));
+    expect(cutPng.rgba[3]).toBe(0);
+    expect(cutPng.rgba[(8 * 16 + 8) * 4 + 3]).toBe(255);
+
+    const badArgs = await executeUnifiedHostTool(execCtx, "pressmake_image_process", {
+      op: "make_tileable", inputPath: "assets/ground.png", blendFraction: "lots",
+    });
+    expect(badArgs.ok).toBe(false);
+    expect(badArgs.text).toContain("blendFraction");
+  });
+
   it("reconciles image-process slot hashes and dimensions using the file that was actually replaced", async () => {
     const ops = createRestrictedWorkspaceOps(workspaceDir);
     const ctx = { workspaceDir, ops, mode: "execute" as const };

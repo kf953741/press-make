@@ -359,6 +359,138 @@ export const ExperienceProbeSchema = z.object({
 }).strict();
 export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
 
+const optionalProse = z.string().trim().min(1).optional();
+const proseList = (max: number) => z.array(z.string().trim().min(1)).max(max);
+
+/**
+ * Genre anchor locked before implementation so an original game stays recognizable, delivers the
+ * genre's native fun, and avoids defaulting to a stock loop. Every field is optional (backward compatible).
+ */
+export const GenreAnchorSchema = z.object({
+  /** What a viewer recognizes within one second of seeing a frame. */
+  firstGlance: optionalProse,
+  /** The verb loop players of this genre come for. */
+  nativeFun: optionalProse,
+  /** The concrete win / finish / payoff state. */
+  outcome: optionalProse,
+  /** The stock or cliché version deliberately NOT being built. */
+  rejectedCliche: optionalProse,
+  /** One mechanic or presentation twist unique to this game. */
+  signatureTwist: optionalProse,
+  /** The peak, screenshot-worthy moment of a session. */
+  peakMoment: optionalProse,
+});
+export type GenreAnchor = z.infer<typeof GenreAnchorSchema>;
+
+/** Multi-genre progression arc (beats, difficulty, content inventory, win/lose loop). */
+export const ProgressionArcSchema = z.object({
+  /** Ordered beats such as onboarding → escalation → twist → climax → resolution. */
+  beats: proseList(24).optional(),
+  /** What scales over the session and by how much. */
+  difficultyCurve: optionalProse,
+  /** Real content counts (levels, rooms, enemies, cards, recipes...). */
+  contentInventory: proseList(48).optional(),
+  /** Fail state, retry cost, and what persists between attempts. */
+  winLoseLoop: optionalProse,
+});
+export type ProgressionArc = z.infer<typeof ProgressionArcSchema>;
+
+function isSafeAssetPlanPath(value: string): boolean {
+  try {
+    assertSafeRelativePosixPath(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** One planned visible asset that must be produced, reused, or explicitly replaced by its fallback. */
+export const AssetPlanItemSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  role: z.string().trim().min(1).max(400),
+  kind: z.string().trim().min(1).max(40),
+  targetPath: z.string().trim().min(1).max(260).refine(isSafeAssetPlanPath, "targetPath must be a safe workspace-relative POSIX path"),
+  fallback: z.string().trim().min(1).max(600).optional(),
+});
+export type AssetPlanItem = z.infer<typeof AssetPlanItemSchema>;
+
+export const MAX_ASSET_PLAN_ITEMS = 64;
+export const MAX_REGRESSION_PROBES = 12;
+
+export interface GameplayDepthFields {
+  genreAnchor?: GenreAnchor | undefined;
+  progressionArc?: ProgressionArc | undefined;
+  assetPlan?: readonly AssetPlanItem[] | undefined;
+}
+
+/** Formats genre anchor, progression arc and asset plan as prompt lines (empty string when nothing is set). */
+export function formatGameplayDepthPromptLines(fields: GameplayDepthFields): string[] {
+  const lines: string[] = [];
+  const anchor = fields.genreAnchor;
+  if (anchor) {
+    const parts = [
+      anchor.firstGlance ? `  - First glance: ${anchor.firstGlance}` : "",
+      anchor.nativeFun ? `  - Native fun: ${anchor.nativeFun}` : "",
+      anchor.outcome ? `  - Outcome: ${anchor.outcome}` : "",
+      anchor.rejectedCliche ? `  - Rejected cliché (do NOT build): ${anchor.rejectedCliche}` : "",
+      anchor.signatureTwist ? `  - Signature twist: ${anchor.signatureTwist}` : "",
+      anchor.peakMoment ? `  - Peak moment: ${anchor.peakMoment}` : "",
+    ].filter(Boolean);
+    if (parts.length > 0) lines.push(`- Genre Anchor:\n${parts.join("\n")}`);
+  }
+  const arc = fields.progressionArc;
+  if (arc) {
+    const parts = [
+      arc.beats?.length ? `  - Beats: ${arc.beats.join(" → ")}` : "",
+      arc.difficultyCurve ? `  - Difficulty curve: ${arc.difficultyCurve}` : "",
+      arc.contentInventory?.length ? `  - Content inventory: ${arc.contentInventory.join("; ")}` : "",
+      arc.winLoseLoop ? `  - Win/lose loop: ${arc.winLoseLoop}` : "",
+    ].filter(Boolean);
+    if (parts.length > 0) lines.push(`- Progression Arc:\n${parts.join("\n")}`);
+  }
+  if (fields.assetPlan?.length) {
+    lines.push(`- Asset Plan (close every item: produced, reused, or explicit fallback):\n${fields.assetPlan
+      .map((item) => `  - [${item.id}] ${item.kind} → ${item.targetPath}: ${item.role}${item.fallback ? ` (fallback: ${item.fallback})` : ""}`)
+      .join("\n")}`);
+  }
+  return lines;
+}
+
+/**
+ * Tolerantly extracts the optional gameplay-depth extensions (genreAnchor, progressionArc, assetPlan)
+ * from untrusted tool input. Invalid items are dropped instead of failing the whole plan.
+ */
+export function normalizeDirectorSpecExtensions(raw: unknown): GameplayDepthFields {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const rec = raw as Record<string, unknown>;
+  const out: { genreAnchor?: GenreAnchor; progressionArc?: ProgressionArc; assetPlan?: AssetPlanItem[] } = {};
+  const cleanRecord = (value: unknown): Record<string, unknown> | undefined => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const cleaned: Record<string, string | string[]> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof val === "string") {
+        if (val.trim()) cleaned[key] = val.trim();
+      } else if (Array.isArray(val)) {
+        const list = val.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter(Boolean);
+        if (list.length) cleaned[key] = list;
+      }
+    }
+    return Object.keys(cleaned).length ? cleaned : undefined;
+  };
+  const anchor = GenreAnchorSchema.safeParse(cleanRecord(rec.genreAnchor));
+  if (anchor.success && Object.values(anchor.data).some((v) => v !== undefined)) out.genreAnchor = anchor.data;
+  const arc = ProgressionArcSchema.safeParse(cleanRecord(rec.progressionArc));
+  if (arc.success && Object.values(arc.data).some((v) => v !== undefined)) out.progressionArc = arc.data;
+  if (Array.isArray(rec.assetPlan)) {
+    const items = rec.assetPlan.flatMap((item) => {
+      const parsed = AssetPlanItemSchema.safeParse(item);
+      return parsed.success ? [parsed.data] : [];
+    }).slice(0, MAX_ASSET_PLAN_ITEMS);
+    if (items.length) out.assetPlan = items;
+  }
+  return out;
+}
+
 /**
  * Structured Game Director Specification inspired by high-craft indie game specs.
  * Deliberately places NO artificial low character-count cap on prose fields so creators and
@@ -381,6 +513,12 @@ export const DirectorSpecSchema = z
     moduleContract: z.string().trim().min(1).optional(),
     /** Game-specific failure-mode QA checks to verify during candidate playtest. */
     verificationChecklist: z.array(z.string().trim().min(1)).default([]),
+    /** Optional genre anchor (first glance, native fun, outcome, rejected cliché, twist, peak moment). */
+    genreAnchor: GenreAnchorSchema.optional(),
+    /** Optional multi-genre progression arc. */
+    progressionArc: ProgressionArcSchema.optional(),
+    /** Optional closed-loop list of visible assets to produce or reuse. */
+    assetPlan: z.array(AssetPlanItemSchema).max(MAX_ASSET_PLAN_ITEMS).optional(),
   })
   .strict();
 export type DirectorSpec = z.infer<typeof DirectorSpecSchema>;
@@ -401,6 +539,7 @@ export function formatDirectorSpecPromptBlock(spec?: DirectorSpec | null): strin
   if (spec.verificationChecklist.length > 0) {
     lines.push(`- Game-Specific Verification Checklist:\n${spec.verificationChecklist.map((item) => `  - ${item}`).join("\n")}`);
   }
+  lines.push(...formatGameplayDepthPromptLines(spec));
   if (lines.length === 0) return "";
   return ["[Director Production Specification — MUST HONOR]", ...lines].join("\n");
 }
@@ -470,7 +609,10 @@ export function buildDirectorPromptEnhancerMessages(params: DirectorPromptEnhanc
     "   - **美术方向与光影配色 / ART DIRECTION, PALETTE & LIGHTING**: Concrete sky/key-light/shadow color triad, surface colors, shader/post-pass recipe (e.g. cel-shaded with ink outlines & subtle shadow halftone, 3D pixel diorama with OKLab 90-color Bayer dither & doll's-house cutaway, mirror-water planar reflections, or wet-night neon), and lighting mood.",
     "   - **世界地标与动态生机 / WORLD, TRACK / ARENA & LIVING DETAILS**: 3–6 unmistakable landmarks, spatial layout, and continuous background life (trains, crowds, flags, birds, windmills, waterfalls, drifting clouds) so the world feels inhabited and gives real speed/scale cues.",
     "   - **角色/载具轮廓与背面细节 / HERO, RIVALS & DISTINCT SILHOUETTES**: Concrete silhouette & livery descriptions for the player hero (prioritizing back/shoulder/tail details for 3rd-person camera!) and distinct rival/enemy classes — never generic blobs.",
-    "   - **核心玩法、物理手感与二级动态 / CORE LOOP, HANDLING, PHYSICS & SECONDARY MOTION**: Real concrete tuning numbers (speeds, durations, windows, charges, hit-stop, gravity/friction/drift slip), unified surface/physics/VFX/audio coupling, secondary inertia (body roll, scarf/cloak lag, FOV kick, recoil, comic onomatopoeia pop-ups), and AI behaviors.",
+    "   - **题材锚点 / GENRE ANCHOR**: What a viewer recognizes at first glance, the genre's native fun, the win/finish outcome, the stock cliché you reject, one signature twist, and the peak moment. Respect the creator's genre (puzzle, rhythm, deduction, sim, sports, builder, narrative...) — never default to racing or a generic 30-second arcade loop.",
+    "   - **核心玩法、物理手感与二级动态 / CORE LOOP, HANDLING, PHYSICS & SECONDARY MOTION**: Real concrete tuning numbers fitting THIS genre (speeds, durations, input windows, charges, hit-stop, gravity/friction, puzzle step counts, timing tolerances), unified physics/VFX/audio coupling, secondary inertia (body roll, scarf/cloak lag, FOV kick, recoil, comic onomatopoeia pop-ups), and AI behaviors.",
+    "   - **玩法推进与内容清单 / PROGRESSION ARC & CONTENT INVENTORY**: Ordered beats (onboarding → escalation → twist → climax → resolution), difficulty curve, real content counts, and the win/lose/retry loop.",
+    "   - **资产清单 / ASSET PLAN**: Each visible asset with id, role, kind, target path under assets/, and a fallback.",
     "   - **镜头、操作与双端适配 / CAMERA, CONTROLS & DESKTOP/MOBILE UX**: Exact keyboard/mouse bindings, responsive touch controls, camera modes/transitions, minimal high-contrast HUD, and `src/config.json` live tuning knobs.",
     "   - **合成/分层音效 / AUDIO DIRECTION**: Layered continuous ambience/engine/wind + event-driven gameplay transients (Web Audio / SFX) gated on first user interaction.",
     "   - **交付前专项自检清单 / GAME-SPECIFIC VERIFICATION CHECKLIST**: 5–8 concrete failure modes specific to THIS game to inspect on both desktop and mobile screenshots (e.g., helmet inside canopy, arch/tunnel clearance, lap counting after loop, foot grounding, rival silhouette readability, mobile portrait opening frame).",
@@ -539,6 +681,14 @@ export const DesignConstraintsSchema = z
     /** Optional full Game Director Specification locked from Plan Mode or first-turn bootstrap. */
     directorSpec: DirectorSpecSchema.optional(),
     experienceProbe: ExperienceProbeSchema.optional(),
+    /** Optional top-level genre anchor (mirrors directorSpec.genreAnchor for non-plan bootstraps). */
+    genreAnchor: GenreAnchorSchema.optional(),
+    /** Optional top-level progression arc. */
+    progressionArc: ProgressionArcSchema.optional(),
+    /** Optional top-level closed-loop asset plan. */
+    assetPlan: z.array(AssetPlanItemSchema).max(MAX_ASSET_PLAN_ITEMS).optional(),
+    /** Verified experience probes locked for regression replay. Later turns may append but never silently drop them. */
+    regressionProbes: z.array(ExperienceProbeSchema).max(MAX_REGRESSION_PROBES).optional(),
     /** A source file records progress. Verification belongs to digest-bound playtest evidence. */
     productionStage: z.enum(["director", "art-bible", "assets", "runtime", "vertical-slice", "critic-verified"])
       .transform(stage => stage === "critic-verified" ? "vertical-slice" : stage).optional(),

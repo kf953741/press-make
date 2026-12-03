@@ -1,6 +1,41 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { createHeroFramingDolly, createObjectiveScreenGuide, measureObjectiveGuideViewport } from "./camera-3c.js";
+import {
+  createFollowCamera3C,
+  createHeroFramingDolly,
+  createObjectiveScreenGuide,
+  createThirdPersonOrbitCamera,
+  createTopDownCamera,
+  measureObjectiveGuideViewport,
+  type CameraTargetState,
+} from "./camera-3c.js";
+import { ContactBus } from "./contact-bus.js";
+import type { TerrainSampler } from "./physics.js";
+
+const flatTerrain = {
+  heightAt: () => 0,
+  sample: () => ({ height: 0, normal: [0, 1, 0], slope: 0, surface: "stone" }),
+} as unknown as TerrainSampler;
+
+function wallAt(z: number, width = 30, height = 20): THREE.Mesh {
+  const wall = new THREE.Mesh(new THREE.BoxGeometry(width, height, 0.4), new THREE.MeshStandardMaterial());
+  wall.position.set(0, height / 2 - 1, z);
+  wall.updateMatrixWorld(true);
+  return wall;
+}
+
+function projectedCornersInside(camera: THREE.PerspectiveCamera, bounds: THREE.Box3, width: number, height: number): boolean {
+  camera.updateMatrixWorld();
+  for (let i = 0; i < 8; i++) {
+    const p = new THREE.Vector3(i & 1 ? bounds.max.x : bounds.min.x, i & 2 ? bounds.max.y : bounds.min.y,
+      i & 4 ? bounds.max.z : bounds.min.z).project(camera);
+    const px = (p.x + 1) * width / 2, py = (1 - p.y) * height / 2;
+    if (px < -1e-3 || px > width + 1e-3 || py < -1e-3 || py > height + 1e-3 || p.z > 1) return false;
+  }
+  return true;
+}
+
+const chaseTarget: CameraTargetState = { x: 0, y: 0, z: 0, heading: 0, speed: 0, carveAngle: 0, boosting: false };
 
 describe("3D objective position and direction", () => {
   const view = { width: 390, height: 844, insets: { left: 30, right: 46, top: 118, bottom: 210 } };
@@ -129,5 +164,223 @@ describe("opt-in hero framing for portrait pursuit cameras", () => {
     camera.far = 3.6;
     camera.updateProjectionMatrix();
     expect(estimate(bounds, viewport, 8)).toMatchObject({ distance: 0.5, fullyFits: false });
+  });
+});
+
+describe("follow camera wall occlusion, portrait framing and trauma (real Three.js raycasts)", () => {
+  it("keeps legacy behavior by default and snaps in front of a wall between hero and lens", () => {
+    const legacyCam = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 500);
+    const legacy = createFollowCamera3C(legacyCam, flatTerrain, new ContactBus());
+    legacy.reset(chaseTarget);
+    expect(legacyCam.position.z).toBeGreaterThan(7.5);
+    expect(legacy.getTelemetry()).not.toHaveProperty("wallOccluded");
+    expect(legacy.getTelemetry()).not.toHaveProperty("framingPullback");
+
+    const wall = wallAt(4);
+    const camera = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 500);
+    const cam3c = createFollowCamera3C(camera, flatTerrain, new ContactBus(), { occluders: [wall], occlusionMargin: 0.3 });
+    cam3c.reset(chaseTarget);
+    expect(camera.position.z).toBeLessThan(4 - 0.2 - 0.25);
+    expect(camera.position.z).toBeGreaterThan(0.5);
+    expect(cam3c.getTelemetry()).toMatchObject({ occluded: true, wallOccluded: true });
+    for (let i = 0; i < 30; i++) cam3c.update(chaseTarget, 1 / 60);
+    expect(camera.position.z).toBeLessThan(3.6);
+    expect(cam3c.getTelemetry()).toMatchObject({ occluded: true, wallOccluded: true });
+
+    // Hidden or camera-ignored scenery never pulls the lens in; recovery eases back out smoothly.
+    wall.visible = false;
+    cam3c.update(chaseTarget, 1 / 60);
+    const firstFrameZ = camera.position.z;
+    expect(firstFrameZ).toBeLessThan(5);
+    for (let i = 0; i < 120; i++) cam3c.update(chaseTarget, 1 / 60);
+    expect(camera.position.z).toBeGreaterThan(7.5);
+    expect(cam3c.getTelemetry()).toMatchObject({ occluded: false, wallOccluded: false });
+    cam3c.dispose();
+    legacy.dispose();
+  });
+
+  it("dollies back on portrait screens to fit the hero, but never through an occluder", () => {
+    const hero = new THREE.Box3(new THREE.Vector3(-2.4, 0, -2.4), new THREE.Vector3(2.4, 2.2, 2.4));
+    const viewport = { width: 390, height: 844 };
+    const make = (occluders?: THREE.Object3D[]) => {
+      const camera = new THREE.PerspectiveCamera(60, 390 / 844, 0.1, 500);
+      const cam3c = createFollowCamera3C(camera, flatTerrain, new ContactBus(), {
+        autoPortraitFraming: true, heroBoundsProvider: () => hero, safeViewportProvider: () => viewport,
+        maxFramingPullback: 12, ...(occluders ? { occluders } : {}),
+      });
+      return { camera, cam3c };
+    };
+    const plainCam = new THREE.PerspectiveCamera(60, 390 / 844, 0.1, 500);
+    createFollowCamera3C(plainCam, flatTerrain, new ContactBus()).reset(chaseTarget);
+
+    const framed = make();
+    framed.cam3c.reset(chaseTarget);
+    expect(framed.cam3c.getTelemetry().framingPullback).toBeGreaterThan(0.5);
+    expect(framed.camera.position.length()).toBeGreaterThan(plainCam.position.length() + 0.5);
+    expect(projectedCornersInside(framed.camera, hero, 390, 844)).toBe(true);
+    expect(projectedCornersInside(plainCam, hero, 390, 844)).toBe(false);
+    for (let i = 0; i < 60; i++) framed.cam3c.update(chaseTarget, 1 / 60);
+    expect(projectedCornersInside(framed.camera, hero, 390, 844)).toBe(true);
+
+    const walled = make([wallAt(9.5)]);
+    walled.cam3c.reset(chaseTarget);
+    for (let i = 0; i < 30; i++) walled.cam3c.update(chaseTarget, 1 / 60);
+    expect(walled.camera.position.z).toBeLessThan(9.5 - 0.2);
+    expect(walled.cam3c.getTelemetry()).toMatchObject({ wallOccluded: true });
+
+    framed.camera.aspect = 16 / 9;
+    framed.camera.updateProjectionMatrix();
+    for (let i = 0; i < 120; i++) framed.cam3c.update(chaseTarget, 1 / 60);
+    expect(framed.cam3c.getTelemetry().framingPullback).toBeLessThan(0.05);
+  });
+
+  it("applies squared trauma shake with exponential decay and honors reducedMotion", () => {
+    const steadyCam = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 500);
+    const shakyCam = new THREE.PerspectiveCamera(60, 16 / 9, 0.1, 500);
+    const steady = createFollowCamera3C(steadyCam, flatTerrain, new ContactBus());
+    const shaky = createFollowCamera3C(shakyCam, flatTerrain, new ContactBus());
+    steady.reset(chaseTarget);
+    shaky.reset(chaseTarget);
+    shaky.addTrauma(1);
+    steady.update(chaseTarget, 1 / 60);
+    shaky.update(chaseTarget, 1 / 60);
+    expect(shakyCam.quaternion.angleTo(steadyCam.quaternion)).toBeGreaterThan(0.001);
+    const trauma0 = shaky.getTelemetry().trauma!;
+    expect(trauma0).toBeGreaterThan(0.9);
+    for (let i = 0; i < 30; i++) {
+      steady.update(chaseTarget, 1 / 60);
+      shaky.update(chaseTarget, 1 / 60);
+    }
+    const trauma1 = shaky.getTelemetry().trauma!;
+    expect(trauma1).toBeLessThan(trauma0 * 0.5);
+    expect(trauma1).toBeGreaterThan(0);
+    for (let i = 0; i < 400; i++) {
+      steady.update(chaseTarget, 1 / 60);
+      shaky.update(chaseTarget, 1 / 60);
+    }
+    expect(shaky.getTelemetry().trauma).toBe(0);
+    expect(shakyCam.quaternion.angleTo(steadyCam.quaternion)).toBeLessThan(1e-6);
+
+    shaky.addTrauma(0.8);
+    shaky.setReducedMotion(true);
+    steady.setReducedMotion(true);
+    shaky.addTrauma(1);
+    steady.update(chaseTarget, 1 / 60);
+    shaky.update(chaseTarget, 1 / 60);
+    expect(shaky.getTelemetry().trauma).toBe(0);
+    expect(shakyCam.position.distanceTo(steadyCam.position)).toBeLessThan(1e-9);
+  });
+});
+
+describe("third-person orbit camera", () => {
+  it("orbits with drag input, pulls in on walls, and frames the hero on portrait screens", () => {
+    const camera = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 300);
+    const orbit = createThirdPersonOrbitCamera(camera);
+    const target = { x: 0, y: 0, z: 0 };
+    const tel = orbit.update(target, 1 / 60);
+    expect(tel).toMatchObject({ occluded: false, framingPullback: 0, trauma: 0 });
+    expect(camera.position.z).toBeGreaterThan(4);
+    expect(Math.abs(camera.position.x)).toBeLessThan(1e-6);
+    expect(orbit.getForward().toArray().map(v => Math.round(v * 1000) / 1000)).toEqual([-0, 0, -1]);
+
+    orbit.rotate(Math.PI / 2, 0);
+    for (let i = 0; i < 90; i++) orbit.update(target, 1 / 60);
+    expect(camera.position.x).toBeGreaterThan(4);
+    expect(orbit.getRight().z).toBeCloseTo(-1, 3);
+    orbit.setAngles(0, 0.3, true);
+    orbit.zoom(100);
+    for (let i = 0; i < 90; i++) orbit.update(target, 1 / 60);
+    expect(orbit.getTelemetry().desiredDistance).toBeCloseTo(14, 1);
+
+    orbit.setOccluders([wallAt(3)]);
+    orbit.update(target, 1 / 60);
+    expect(camera.position.z).toBeLessThan(3 - 0.2);
+    expect(orbit.getTelemetry().occluded).toBe(true);
+    expect(orbit.getTelemetry().distance).toBeLessThan(orbit.getTelemetry().desiredDistance);
+
+    const portrait = new THREE.PerspectiveCamera(55, 390 / 844, 0.1, 300);
+    const hero = new THREE.Box3(new THREE.Vector3(-2, 0, -2), new THREE.Vector3(2, 2.4, 2));
+    const framed = createThirdPersonOrbitCamera(portrait, { distance: 4, heroBoundsProvider: () => hero, maxFramingPullback: 10 });
+    framed.reset(target);
+    expect(framed.getTelemetry().framingPullback).toBeGreaterThan(0.5);
+    expect(projectedCornersInside(portrait, hero, 390, 844)).toBe(true);
+    orbit.dispose();
+    framed.dispose();
+  });
+
+  it("shakes with trauma only when motion is allowed", () => {
+    const a = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 300);
+    const b = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 300);
+    const steady = createThirdPersonOrbitCamera(a);
+    const shaky = createThirdPersonOrbitCamera(b);
+    const target = { x: 1, y: 0, z: -2 };
+    steady.reset(target);
+    shaky.reset(target);
+    shaky.addTrauma(0.9);
+    steady.update(target, 1 / 60);
+    expect(shaky.update(target, 1 / 60).trauma).toBeGreaterThan(0.5);
+    expect(b.quaternion.angleTo(a.quaternion)).toBeGreaterThan(1e-4);
+    shaky.setReducedMotion(true);
+    shaky.addTrauma(1);
+    steady.update(target, 1 / 60);
+    expect(shaky.update(target, 1 / 60).trauma).toBe(0);
+    expect(b.position.distanceTo(a.position)).toBeLessThan(1e-9);
+  });
+});
+
+describe("top-down / isometric camera", () => {
+  it("looks ahead along velocity, clamps to the playable area, and frames surroundings on portrait", () => {
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 400);
+    const top = createTopDownCamera(camera, { maxLookAhead: 3, bounds: { minX: -10, maxX: 10, minZ: -10, maxZ: 10 } });
+    top.reset({ x: 0, y: 0, z: 0 });
+    expect(camera.position.y).toBeGreaterThan(10);
+    expect(camera.position.z).toBeGreaterThan(5);
+    for (let i = 0; i < 120; i++) top.update({ x: 0, y: 0, z: 0, vx: 20, vz: 0 }, 1 / 60);
+    const tel = top.getTelemetry();
+    expect(tel.lookAheadX).toBeGreaterThan(2.5);
+    expect(tel.lookAheadX).toBeLessThanOrEqual(3 + 1e-6);
+    expect(tel.clamped).toBe(false);
+
+    // Estimated velocity from deltas + bounds clamp at the arena edge
+    let x = 9;
+    for (let i = 0; i < 120; i++) {
+      x += 0.15;
+      top.update({ x: Math.min(x, 10), y: 0, z: 0 }, 1 / 60);
+    }
+    expect(top.getTelemetry().clamped).toBe(true);
+    const dir = camera.getWorldDirection(new THREE.Vector3());
+    const t = -camera.position.y / dir.y;
+    const groundHit = camera.position.clone().addScaledVector(dir, t);
+    expect(groundHit.x).toBeLessThanOrEqual(10 + 1e-3);
+
+    const iso = createTopDownCamera(new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 400), { isometric: true });
+    iso.reset({ x: 0, y: 0, z: 0 });
+    const isoRight = iso.getRight();
+    expect(isoRight.x).toBeCloseTo(Math.SQRT1_2, 4);
+    expect(isoRight.z).toBeCloseTo(-Math.SQRT1_2, 4);
+
+    const portrait = new THREE.PerspectiveCamera(50, 390 / 844, 0.1, 400);
+    const framed = createTopDownCamera(portrait, { distance: 10, framingRadius: 6, maxFramingPullback: 30 });
+    framed.reset({ x: 0, y: 0, z: 0 });
+    expect(framed.getTelemetry().framingPullback).toBeGreaterThan(1);
+    const area = new THREE.Box3(new THREE.Vector3(-6, 0, -6), new THREE.Vector3(6, 2, 6));
+    expect(projectedCornersInside(portrait, area, 390, 844)).toBe(true);
+  });
+
+  it("pulls in under tall occluders and respects reducedMotion trauma", () => {
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 400);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(40, 0.5, 40), new THREE.MeshStandardMaterial());
+    roof.position.set(0, 8, 0);
+    roof.updateMatrixWorld(true);
+    const top = createTopDownCamera(camera, { occluders: [roof], reducedMotion: true });
+    top.reset({ x: 0, y: 0, z: 0 });
+    expect(top.getTelemetry().occluded).toBe(true);
+    expect(camera.position.y).toBeLessThan(8);
+    top.addTrauma(1);
+    expect(top.update({ x: 0, y: 0, z: 0 }, 1 / 60).trauma).toBe(0);
+    top.setReducedMotion(false);
+    top.addTrauma(0.5);
+    expect(top.update({ x: 0, y: 0, z: 0 }, 1 / 60).trauma).toBeGreaterThan(0.4);
+    top.dispose();
   });
 });

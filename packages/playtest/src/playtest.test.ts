@@ -18,6 +18,8 @@ import {
   PlaywrightPlaytestRunner,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  executeGameSelfTests,
+  parseGameSelfTestsResult,
   recoverGenericControlCoverage,
   missingRequiredMetrics,
   parseDrainedTrajectory,
@@ -2266,5 +2268,245 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       await rm(wrongActive.tmpDir, { recursive: true, force: true });
       await rm(immediate.tmpDir, { recursive: true, force: true });
     }
+  }, 60_000);
+
+  it("parses and runs sync/async/failing/timeout window.__PRESSMAKE__.runSelfTests() safely", async () => {
+    expect(parseGameSelfTestsResult(null)).toEqual({ present: false, passed: true });
+    expect(parseGameSelfTestsResult({ present: false })).toEqual({ present: false, passed: true });
+    expect(parseGameSelfTestsResult({ present: true, value: true })).toMatchObject({ present: true, passed: true });
+    expect(parseGameSelfTestsResult({ present: true, value: false })).toMatchObject({ present: true, passed: false });
+    expect(parseGameSelfTestsResult({
+      present: true,
+      value: [{ name: "collision", passed: true }, { name: "goal", passed: false, message: "missing trigger" }],
+    })).toMatchObject({ present: true, passed: false, message: expect.stringContaining("goal: missing trigger") });
+    expect(parseGameSelfTestsResult({ present: true, timedOut: true, timeoutMs: 250 })).toMatchObject({
+      present: true, passed: false, message: expect.stringContaining("timed out"),
+    });
+    expect(parseGameSelfTestsResult({ present: true, error: "boom" })).toMatchObject({
+      present: true, passed: false, message: expect.stringContaining("boom"),
+    });
+
+    expect(await executeGameSelfTests(async () => ({ present: false }), "desktop")).toBeUndefined();
+    expect(await executeGameSelfTests(async () => ({ present: false }), "desktop", { required: true })).toMatchObject({
+      id: "game_self_tests", mandatory: true, passed: false,
+    });
+    expect(await executeGameSelfTests(async () => ({ present: true, value: { ok: true, results: [{ name: "a", passed: true }] } }), "mobile")).toMatchObject({
+      id: "game_self_tests", viewportId: "mobile", mandatory: true, passed: true,
+    });
+
+    // Real Chromium integration: passing async runSelfTests promotes; failing runSelfTests blocks promotion
+    const makeSelfTestArtifact = async (dirName: string, mode: "async-pass" | "fail") => {
+      const html = makeMiniHtmlGame({ includeHook: true }).replace(
+        "recentEvents: [...state.recentEvents],",
+        `recentEvents: [...state.recentEvents],`,
+      ).replace(
+        "objects: [],\n              };\n            },",
+        `objects: [],\n              };\n            },\n            runSelfTests() {\n              return Promise.resolve(${
+          mode === "async-pass"
+            ? '{ ok: true, results: [{ name: "physics-bounds", passed: true }] }'
+            : '{ ok: false, message: "wall collision failed", results: [{ name: "wall-collision", passed: false }] }'
+        });\n            },`,
+      );
+      return buildArtifactFromHtml(path.join(tmpRoot, dirName), html);
+    };
+
+    const runner = new PlaywrightPlaytestRunner();
+    const passArt = await makeSelfTestArtifact("selftest-pass", "async-pass");
+    const passEv = await runner.run({
+      artifact: passArt, profile: DUAL_PROFILE, seed: 0, startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-selftest-pass"),
+    });
+    expect(passEv.assertions.filter((a) => a.id === "game_self_tests")).toEqual([
+      expect.objectContaining({ viewportId: "desktop", passed: true, mandatory: true }),
+      expect.objectContaining({ viewportId: "mobile", passed: true, mandatory: true }),
+    ]);
+    expect(passEv.promotable).toBe(true);
+
+    const failArt = await makeSelfTestArtifact("selftest-fail", "fail");
+    const failEv = await runner.run({
+      artifact: failArt, profile: DUAL_PROFILE, seed: 0, startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-selftest-fail"),
+    });
+    expect(failEv.assertions.filter((a) => a.id === "game_self_tests")).toEqual([
+      expect.objectContaining({ viewportId: "desktop", passed: false, message: expect.stringContaining("wall collision failed") }),
+      expect.objectContaining({ viewportId: "mobile", passed: false, message: expect.stringContaining("wall collision failed") }),
+    ]);
+    expect(failEv.promotable).toBe(false);
+    expect(failEv.verificationLevel).toBe("failed");
+  }, 60_000);
+
+  it("verifies host AnalyserNode audio, flags silent fake audio, and blocks undersized (<36px) touch controls on custom 2D games", async () => {
+    const buildRichCustom2d = async (dirName: string, opts: { audioMode: "real" | "silent-fake"; tinyTouchButton?: boolean }) => {
+      const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #102030; color: #fff; font-family: sans-serif; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #btn-start, #btn-hud-restart { position: fixed; z-index: 10; padding: 12px 18px; }
+    #btn-start { left: 20px; top: 20px; }
+    #btn-hud-restart { right: 20px; top: 20px; }
+    #touch-right {
+      position: fixed; z-index: 10; left: 20px; bottom: 20px; touch-action: none;
+      ${opts.tinyTouchButton ? "width: 24px; height: 24px; padding: 0; font-size: 10px;" : "width: 56px; height: 56px;"}
+    }
+    #touch-boost { position: fixed; z-index: 10; right: 20px; bottom: 20px; width: 64px; height: 64px; touch-action: none; }
+  </style>
+</head>
+<body>
+  <canvas id="c" width="640" height="360"></canvas>
+  <button id="btn-start">Start</button>
+  <button id="btn-hud-restart" hidden>Restart</button>
+  <button id="touch-right" hidden>R</button>
+  <button id="touch-boost" hidden>Boost</button>
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    const seed = Number.parseInt(qs.get("seed") ?? "42", 10);
+    const sceneId = qs.get("scene") || "custom-2d";
+    const state = {
+      phase: "menu", tick: 0, seed, sceneId,
+      score: 0, hull: 3, maxHull: 3, ringsPassed: 0, upgradeCount: 0, boostCharge: 1,
+      playerX: 160, playerY: 180, recentEvents: [], audioCueCount: 0, audioPeakDelta: 0,
+    };
+    const input = { right: false, boost: false };
+    let audioCtx = null;
+    let gainNode = null;
+    const ensureAudio = () => {
+      if (!audioCtx && typeof AudioContext !== "undefined") {
+        audioCtx = new AudioContext();
+        const osc = audioCtx.createOscillator();
+        osc.frequency.value = 330;
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = ${opts.audioMode === "real" ? "0.25" : "0"};
+        osc.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        osc.start();
+      }
+      if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    };
+    const triggerCue = () => {
+      ensureAudio();
+      state.audioCueCount += 1;
+      state.audioPeakDelta = 0.25;
+      if (gainNode && audioCtx) {
+        gainNode.gain.value = ${opts.audioMode === "real" ? "0.25" : "0"};
+      }
+    };
+    const btnStart = document.getElementById("btn-start");
+    const btnRestart = document.getElementById("btn-hud-restart");
+    const btnRight = document.getElementById("touch-right");
+    const btnBoost = document.getElementById("touch-boost");
+    btnStart.addEventListener("click", () => {
+      state.phase = "playing";
+      btnStart.hidden = true; btnRestart.hidden = false; btnRight.hidden = false; btnBoost.hidden = false;
+      ensureAudio();
+    });
+    btnRestart.addEventListener("click", () => {
+      state.phase = "playing"; state.tick = 0; state.score = 0; state.hull = 3;
+      state.ringsPassed = 0; state.upgradeCount = 0; state.boostCharge = 1;
+      state.playerX = 160; state.playerY = 180; state.recentEvents = ["game_restart"];
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "ArrowRight" || e.code === "KeyD") { input.right = true; triggerCue(); }
+      if (e.code === "Space") { input.boost = true; triggerCue(); }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "ArrowRight" || e.code === "KeyD") input.right = false;
+      if (e.code === "Space") input.boost = false;
+    });
+    btnRight.addEventListener("pointerdown", () => { input.right = true; triggerCue(); });
+    btnRight.addEventListener("pointerup", () => { input.right = false; });
+    btnBoost.addEventListener("pointerdown", () => { input.boost = true; triggerCue(); });
+    btnBoost.addEventListener("pointerup", () => { input.boost = false; });
+
+    const ctx = document.getElementById("c").getContext("2d");
+    function draw() {
+      const grad = ctx.createLinearGradient(0, 0, 0, 360);
+      grad.addColorStop(0, "#1d3557");
+      grad.addColorStop(0.55, "#457b9d");
+      grad.addColorStop(1, "#e9c46a");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 640, 360);
+      for (let i = 0; i < 8; i++) {
+        ctx.fillStyle = i % 2 === 0 ? "#2a9d8f" : "#264653";
+        ctx.fillRect(((i * 95 - state.tick * 3) % 720 + 720) % 720 - 80, 210 + (i % 3) * 25, 64, 48);
+      }
+      ctx.fillStyle = "#e76f51";
+      ctx.fillRect((state.playerX % 520), state.playerY - 30, 84, 56);
+    }
+    function loop() {
+      if (state.phase === "playing") {
+        state.tick += 1;
+        state.playerY -= input.boost ? 5 : 2;
+        if (input.right) { state.playerX += 6; state.score += 10; }
+        if (input.boost && state.boostCharge >= 0.4) { state.boostCharge = Math.max(0, state.boostCharge - 0.5); state.recentEvents.push("boost"); }
+        draw();
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+    window.__PRESSMAKE__ = {
+      schemaVersion: 1,
+      getSnapshot() {
+        return {
+          schemaVersion: 1, phase: state.phase, sceneId: state.sceneId, tick: state.tick, seed: state.seed,
+          metrics: {
+            score: state.score, hull: state.hull, maxHull: state.maxHull, ringsPassed: state.ringsPassed,
+            upgradeCount: state.upgradeCount, boostCharge: state.boostCharge,
+            playerX: Math.round(state.playerX * 10) / 10, playerY: Math.round(state.playerY * 10) / 10,
+            audioMuted: false, audioUnlocked: true, audioContextState: audioCtx ? audioCtx.state : "running",
+            audioCueCount: state.audioCueCount, audioPeakDelta: state.audioPeakDelta, audioOutputPeak: state.audioPeakDelta,
+          },
+          recentEvents: [...state.recentEvents], objects: [],
+        };
+      },
+    };
+  </script>
+</body>
+</html>`;
+      return buildArtifactFromHtml(path.join(tmpRoot, dirName), html);
+    };
+
+    const custom2dProfile: PlaytestProfile = {
+      ...DUAL_PROFILE,
+      skeletonId: "blank",
+      archetypeId: "custom-2d-runtime",
+      defaultSeed: 42,
+      defaultSceneId: "custom-2d",
+    };
+    const runner = new PlaywrightPlaytestRunner();
+
+    const realAudioArt = await buildRichCustom2d("custom-2d-real-audio", { audioMode: "real" });
+    const realEv = await runner.run({
+      artifact: realAudioArt, profile: custom2dProfile, seed: 42, startSceneId: "custom-2d",
+      evidenceOutputDir: path.join(tmpRoot, "ev-custom-2d-real"),
+    });
+    expect(realEv.promotable).toBe(true);
+    expect(realEv.qualityAssessment?.archetypeId).toBe("custom-2d-runtime");
+    expect(realEv.qualityAssessment?.tier).toBe("deliverable");
+    expect(realEv.qualityAssessment?.checks.find((c) => c.id === "audio_responsiveness")?.detail).toContain("hostAudioVerified=true");
+
+    const fakedAudioArt = await buildRichCustom2d("custom-2d-fake-audio", { audioMode: "silent-fake" });
+    const fakeEv = await runner.run({
+      artifact: fakedAudioArt, profile: custom2dProfile, seed: 42, startSceneId: "custom-2d",
+      evidenceOutputDir: path.join(tmpRoot, "ev-custom-2d-fake"),
+    });
+    const fakeAudioDetail = fakeEv.qualityAssessment?.checks.find((c) => c.id === "audio_responsiveness")?.detail ?? "";
+    expect(fakeAudioDetail).toContain("hostAudioVerified=false");
+    expect(fakeAudioDetail).toMatch(/silent output/i);
+
+    const tinyTouchArt = await buildRichCustom2d("custom-2d-tiny-touch", { audioMode: "real", tinyTouchButton: true });
+    const tinyEv = await runner.run({
+      artifact: tinyTouchArt, profile: custom2dProfile, seed: 42, startSceneId: "custom-2d",
+      evidenceOutputDir: path.join(tmpRoot, "ev-custom-2d-tiny"),
+    });
+    expect(tinyEv.qualityAssessment?.tier).toBe("graybox_rejected");
+    expect(tinyEv.qualityAssessment?.checks.find((c) => c.id === "visual_scene_craft_audit")).toMatchObject({
+      required: true, passed: false,
+    });
+    expect(tinyEv.promotable).toBe(false);
   }, 60_000);
 });

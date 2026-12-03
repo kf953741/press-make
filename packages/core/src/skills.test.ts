@@ -2,8 +2,22 @@ import { constants, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { deleteProjectCustomSkill, getProjectSkillsDir, listAvailableSkills, saveProjectCustomSkill } from "./skills.js";
+import { CANONICAL_TEMPLATE_CATALOG, resolveArchetypeSkills } from "@pressmake/protocol";
+import {
+  MAX_INVOKED_SKILLS_PROMPT_CHARS,
+  MAX_SKILL_FILE_BYTES,
+  deleteProjectCustomSkill,
+  formatInvokedSkillsPromptBlock,
+  formatInvokedSkillsPromptResult,
+  getProjectSkillsDir,
+  listAvailableSkills,
+  listAvailableSkillsWithDiagnostics,
+  resolveInvokedSkills,
+  saveProjectCustomSkill,
+  type LoadedSkillEntry,
+} from "./skills.js";
 
 const hooks = vi.hoisted(() => ({
   beforeOpen: undefined as ((file: string, flags: number) => void) | undefined,
@@ -144,5 +158,148 @@ describe("Project skill mutation and discovery", () => {
       { slug: "shared-slug", scope: "project", body: "skills" },
       { slug: "engine-wins", scope: "engine", body: "engine instructions", engineId: "fixture" },
     ]);
+  });
+
+  it("uses fair quota allocation so oversized earlier skills never starve later skills", () => {
+    const makeSkill = (slug: string, body: string): LoadedSkillEntry => ({
+      slug,
+      name: slug,
+      description: slug,
+      scope: "studio",
+      editable: false,
+      disableModelInvocation: false,
+      bodyPreview: body.slice(0, 80),
+      filePath: `/tmp/${slug}/SKILL.md`,
+      content: body,
+      body,
+      sha256Hex: "0".repeat(64),
+    });
+
+    const huge = makeSkill("giant-skill", "A".repeat(28_000));
+    const small1 = makeSkill("asset-pipeline", "B".repeat(1_800));
+    const small2 = makeSkill("vfx-juice", "C".repeat(1_600));
+    const small3 = makeSkill("playtest-qa", "D".repeat(1_400));
+
+    const formatted = formatInvokedSkillsPromptResult([huge, small1, small2, small3], { maxChars: 12_000 });
+    expect(formatted.totalChars).toBeLessThanOrEqual(12_000);
+    expect(formatted.droppedSlugs).toEqual([]);
+    expect(formatted.truncated).toBe(true);
+    expect(formatted.truncatedSlugs).toEqual(["giant-skill"]);
+    expect(formatted.block).toContain("### $giant-skill");
+    expect(formatted.block).toContain("### $asset-pipeline");
+    expect(formatted.block).toContain("### $vfx-juice");
+    expect(formatted.block).toContain("### $playtest-qa");
+    expect(formatted.block).toContain("B".repeat(1_800));
+    expect(formatted.block).toContain("C".repeat(1_600));
+    expect(formatted.block).toContain("D".repeat(1_400));
+    expect(formatted.skills.find((s) => s.slug === "playtest-qa")?.truncated).toBe(false);
+
+    // When all skills exceed average share, each receives a balanced quota instead of starvation.
+    const equalized = formatInvokedSkillsPromptResult(
+      [makeSkill("s1", "1".repeat(8_000)), makeSkill("s2", "2".repeat(8_000)), makeSkill("s3", "3".repeat(8_000))],
+      { maxChars: 9_000 },
+    );
+    expect(equalized.droppedSlugs).toEqual([]);
+    expect(equalized.truncatedSlugs).toEqual(["s1", "s2", "s3"]);
+    for (const meta of equalized.skills) {
+      expect(meta.includedChars).toBeGreaterThan(2_500);
+    }
+  });
+
+  it("reports structured diagnostics for oversized/malformed skills and loads topic references", async () => {
+    const studioSkillsDir = await tempWorkspace();
+    const projectDir = await tempWorkspace();
+    await writeSkill(studioSkillsDir, "valid-skill", "---\nname: Valid\n---\nFollow instructions.");
+    await writeSkill(studioSkillsDir, "huge-skill", "X".repeat(MAX_SKILL_FILE_BYTES + 64));
+    await writeSkill(getProjectSkillsDir(projectDir), "bad-yaml", "---\nname: [unterminated\n---\nBody");
+    const refDir = path.join(studioSkillsDir, "valid-skill", "references");
+    await mkdir(refDir, { recursive: true });
+    await writeFile(
+      path.join(refDir, "combat.md"),
+      "---\nname: Combat Ref\ntriggers: [sword, melee]\n---\nTelegraph enemy attacks for 250ms.",
+    );
+
+    const result = await listAvailableSkillsWithDiagnostics({ studioSkillsDir, workspaceDir: projectDir });
+    expect(result.skills.map((s) => s.slug)).toEqual(["valid-skill"]);
+    expect(result.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ slug: "huge-skill", scope: "studio", code: "oversized" }),
+      expect.objectContaining({ slug: "bad-yaml", scope: "project", code: "parse_error" }),
+    ]));
+    expect(result.skills[0]?.references?.map((r) => r.slug)).toEqual(["combat"]);
+
+    const invoked = resolveInvokedSkills("Build a melee sword duel $valid-skill", result.skills, {
+      projectId: "p1",
+      name: "Sword Duel",
+      engineId: "phaser-2d",
+      skeletonId: "blank",
+      archetypeId: "custom-2d-runtime",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-04T00:00:00.000Z",
+    });
+    expect(invoked.block).toContain("Telegraph enemy attacks for 250ms.");
+    expect(invoked.promptMeta.truncated).toBe(false);
+  });
+
+  it("keeps every core skill compact and includes 100% of recommended skills without truncation across all templates and blank engines", async () => {
+    const studioSkillsDir = fileURLToPath(new URL("../../agent/skills/", import.meta.url));
+    const engineSkillsDirs = {
+      "three-3d": fileURLToPath(new URL("../../engines/three-3d/skills/", import.meta.url)),
+      "phaser-2d": fileURLToPath(new URL("../../engines/phaser-2d/skills/", import.meta.url)),
+      "godot-4": fileURLToPath(new URL("../../engines/godot-4/skills/", import.meta.url)),
+    } as const;
+
+    const threeSkills = await listAvailableSkills({ studioSkillsDir, engineSkillsDir: engineSkillsDirs["three-3d"], engineId: "three-3d" });
+    const phaserSkills = await listAvailableSkills({ studioSkillsDir, engineSkillsDir: engineSkillsDirs["phaser-2d"], engineId: "phaser-2d" });
+    const godotSkills = await listAvailableSkills({ studioSkillsDir, engineSkillsDir: engineSkillsDirs["godot-4"], engineId: "godot-4" });
+    const byEngine = { "three-3d": threeSkills, "phaser-2d": phaserSkills, "godot-4": godotSkills } as const;
+
+    expect(threeSkills.find((s) => s.slug === "three-3d-creator")!.content.length).toBeLessThanOrEqual(7_500);
+    expect(threeSkills.find((s) => s.slug === "three-3d-creator")!.references?.map((r) => r.slug).sort()).toEqual([
+      "combat-and-telemetry",
+      "driving-presets",
+      "vib3-visual-kits",
+    ]);
+    expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);
+    expect(godotSkills.find((s) => s.slug === "godot-4-creator")!.content.length).toBeLessThanOrEqual(4_500);
+    for (const slug of ["game-studio", "game-juice-tuning", "sprite-2d-pipeline"]) {
+      expect(phaserSkills.find((s) => s.slug === slug)!.content.length, slug).toBeLessThanOrEqual(4_000);
+    }
+
+    for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
+      const available = byEngine[tpl.engineId];
+      const bySlug = new Map(available.map((s) => [s.slug, s]));
+      const selected = resolveArchetypeSkills({ engineId: tpl.engineId, skeletonId: tpl.skeletonId });
+      const invoked = selected.skillSlugs.map((slug) => bySlug.get(slug)!);
+      expect(invoked.every(Boolean), `missing skill for ${tpl.skeletonId}`).toBe(true);
+      const res = formatInvokedSkillsPromptResult(invoked);
+      expect(res.truncated, tpl.skeletonId).toBe(false);
+      expect(res.droppedSlugs, tpl.skeletonId).toEqual([]);
+      expect(res.truncatedSlugs, tpl.skeletonId).toEqual([]);
+      expect(res.totalChars, tpl.skeletonId).toBeLessThanOrEqual(MAX_INVOKED_SKILLS_PROMPT_CHARS);
+      expect(formatInvokedSkillsPromptBlock(invoked), tpl.skeletonId).not.toContain("...(truncated");
+      for (const slug of selected.skillSlugs) {
+        expect(res.block, `${tpl.skeletonId} missing $${slug}`).toContain(`### $${slug}`);
+      }
+    }
+
+    for (const [engineId, prompt, expectedEngineSkill] of [
+      ["three-3d", "Build an original 3D third-person sword adventure", "three-3d-creator"],
+      ["phaser-2d", "Build an original 2D pixel bakery management game", "phaser-2d"],
+      ["godot-4", "Build an original Godot 4 tactical puzzle dungeon", "godot-4-creator"],
+    ] as const) {
+      const available = byEngine[engineId];
+      const bySlug = new Map(available.map((s) => [s.slug, s]));
+      const selected = resolveArchetypeSkills({ engineId, prompt });
+      expect(selected.skillSlugs, engineId).toContain(expectedEngineSkill);
+      const invoked = selected.skillSlugs.map((slug) => bySlug.get(slug)!);
+      expect(invoked.every(Boolean), `missing blank skill for ${engineId}`).toBe(true);
+      const res = formatInvokedSkillsPromptResult(invoked);
+      expect(res.truncated, engineId).toBe(false);
+      expect(res.droppedSlugs, engineId).toEqual([]);
+      expect(res.truncatedSlugs, engineId).toEqual([]);
+      for (const slug of selected.skillSlugs) {
+        expect(res.block, `${engineId} blank missing $${slug}`).toContain(`### $${slug}`);
+      }
+    }
   });
 });
