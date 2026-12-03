@@ -5,7 +5,7 @@ import { resolveChromiumBinary } from "./browser.js";
 
 type Request = {
   projectId: string; projectSessionId: string; idempotencyKey?: string; operationId?: string;
-  durationSec?: number; query?: string; expectedRevision?: number; expectedCasVersion?: number; turnToken?: string;
+  durationSec?: number; query?: string; prompt?: string; expectedRevision?: number; expectedCasVersion?: number; turnToken?: string;
 };
 type Fixture = {
   projectId: string;
@@ -64,7 +64,7 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
       Object.assign(window, { fixture, pressmakeDesktop: {
         setWindowTheme: async () => ({}), onStudioEvent() {}, getDesktopInfo: async () => null,
         getAiSettings: async () => ({ activeEngine: "pi-byok", byok: {}, codex: {}, claudeCode: {} }),
-        getByokPresets: async () => [], listConfiguredProviders: async () => [], listEngineCatalog: async () => [],
+        getByokPresets: async () => [], listConfiguredProviders: async () => ["voxa3d", "tripo"], listEngineCatalog: async () => [],
         listManagedProjects: async () => [], getProjectStorageStats: async () => null,
         listProjectSkills: async () => [], getChatHistory: async () => ({ items: [] }),
         getProjectState: async () => snapshot(),
@@ -152,7 +152,17 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
     await button("library-search-input").fill("slow");
     await button("btn-library-refresh").click();
     await button("btn-ai-audio-generate").click();
-    await button("ai-3d-prompt-input").fill("prop A");
+    const meshPrompt = button("ai-3d-prompt-input");
+    const voxaChoice = button("ai-3d-model-select").locator("option:not([value=''])").filter({ hasText: /Voxa.*textured/i }).first();
+    await expect.poll(() => voxaChoice.count()).toBe(1);
+    await button("ai-3d-model-select").selectOption({label: (await voxaChoice.textContent())!});
+    await meshPrompt.fill("x".repeat(601));
+    expect(await button("ai-3d-prompt-limit").textContent()).toContain("601/600");
+    expect(await meshPrompt.getAttribute("aria-invalid")).toBe("true");
+    expect(await button("btn-ai-3d-generate").isDisabled()).toBe(true);
+    expect((await calls()).some((x) => x.kind === "model3d")).toBe(false);
+    await meshPrompt.fill("x".repeat(599) + "Z");
+    expect(await button("btn-ai-3d-generate").isEnabled()).toBe(true);
     await button("btn-ai-3d-generate").click();
     await button("blender-input-path").fill("assets/input.blend");
     await button("blender-output-path").fill("assets/output.glb");
@@ -161,6 +171,7 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
     const started = await calls();
     const musicCall = started.find((x) => x.kind === "music")!;
     const meshCall = started.find((x) => x.kind === "model3d")!;
+    expect(meshCall.request.prompt).toBe("x".repeat(599) + "Z");
     for (const call of [musicCall, meshCall]) {
       expect(call.request.projectSessionId).toBe("session-a");
       expect(call.request.idempotencyKey).toMatch(/^[\w-]{36}$/);

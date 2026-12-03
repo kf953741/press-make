@@ -1057,7 +1057,8 @@
                   <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> 启用 PBR 材质贴图</label>
                   <label class="field-label">
                     <span>3D 资产描述</span>
-                    <input id="ai-3d-prompt-input" class="text-field" type="text" placeholder="例如：卡通低多边形灯塔，红白条纹，温暖发光灯罩" />
+                    <input id="ai-3d-prompt-input" class="text-field" type="text" aria-describedby="ai-3d-prompt-limit" placeholder="例如：卡通低多边形灯塔，红白条纹，温暖发光灯罩" />
+                    <span class="agent-muted" id="ai-3d-prompt-limit" hidden></span>
                   </label>
                   <div class="tts-actions-row">
                     <span class="agent-muted" id="ai-3d-status-hint">支持 Voxa 3D MCP、Tripo V3 与 Meshy；生成后可直接在 WebGL PBR 预览台检查</span>

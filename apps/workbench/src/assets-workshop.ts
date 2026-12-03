@@ -1,5 +1,6 @@
 import {
   ART_DIRECTION_PRESETS,
+  MAX_VOXA_PROMPT_CHARS,
   MediaOperationIdSchema,
   isVoxaGenerationFeatureDisabled,
   type MediaOperationKind,
@@ -535,6 +536,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
     dom.ai3dModelSelect.replaceChildren(...model3dOpts);
     dom.ai3dModelSelect.value = localState.ai3dModelOverride;
+    syncAi3dPromptLimit();
     dom.ai3dModelSelect.disabled = model3dModels.length === 0 || localState.ai3dBusy;
 
     if (caps.model3dAvailable && resolved3d) {
@@ -2402,7 +2404,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     });
     dom.ai3dModelSelect.addEventListener("change", () => {
       localState.ai3dModelOverride = dom.ai3dModelSelect.value;
+      syncAi3dPromptLimit();
     });
+    dom.ai3dPromptInput.addEventListener("input", syncAi3dPromptLimit);
     dom.aiAudioKindSelect.addEventListener("change", syncAiAudioKind);
     dom.btnAiAudioGenerate.addEventListener("click", () => void handleAiAudio(false));
     dom.btnAiAudioResume.addEventListener("click", () => void handleAiAudio(true));
@@ -2661,11 +2665,30 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
   }
 
+  function syncAi3dPromptLimit(): boolean {
+    const caps = context.settings.getEffectiveMediaCapabilities();
+    const selection = decodeMediaModelRef(localState.ai3dModelOverride);
+    const selected = selection && caps.availableModels.model3d.find(
+      (option) => option.providerId === selection.providerId && option.modelId === selection.modelId);
+    const model = selected ?? caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
+    const isVoxa = model?.protocol === "voxa-3d-mcp";
+    const length = dom.ai3dPromptInput.value.trim().length;
+    const tooLong = isVoxa && length > MAX_VOXA_PROMPT_CHARS;
+    dom.ai3dPromptLimit.hidden = !isVoxa;
+    dom.ai3dPromptLimit.textContent = isVoxa
+      ? `Voxa 描述 ${length}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 超长，缩短后才能提交" : ""}`
+      : "";
+    if (tooLong) dom.ai3dPromptInput.setAttribute("aria-invalid", "true");
+    else dom.ai3dPromptInput.removeAttribute("aria-invalid");
+    dom.btnAi3dGenerate.disabled = localState.ai3dBusy || tooLong;
+    return tooLong;
+  }
+
   function setAi3dBusy(busy: boolean): void {
     localState.ai3dBusy = busy;
     dom.ai3dModelSelect.disabled = busy || dom.ai3dModelSelect.options.length <= 1;
     dom.ai3dOperationId.disabled = busy;
-    dom.btnAi3dGenerate.disabled = busy;
+    syncAi3dPromptLimit();
     dom.btnAi3dResume.disabled = busy;
   }
 
@@ -2683,6 +2706,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       shell.showToast("请先输入 3D 模型描述");
       return;
     }
+    if (!resume && syncAi3dPromptLimit()) return;
     const id = MediaOperationIdSchema.safeParse(resume ? dom.ai3dOperationId.value : crypto.randomUUID());
     if (!id.success) {
       shell.showToast("请输入有效的 3D 任务 ID");

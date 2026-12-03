@@ -2,6 +2,9 @@ import { z } from "zod";
 import { Model3dAdapterProtocolSchema } from "./agent.js";
 import { decodedBase64ByteLength, isValidSha256Hex } from "./codec.js";
 
+/** PressMake's text-to-3D Voxa submission budget. Image input is a separate route. */
+export const MAX_VOXA_PROMPT_CHARS = 600;
+
 const MAX_REFERENCE_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 
 export const MediaReferenceImageSchema = z

@@ -1,4 +1,5 @@
 import {
+  MAX_VOXA_PROMPT_CHARS,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
   type Model3dGenerationRequest,
@@ -27,7 +28,6 @@ const MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_HTTP_TIMEOUT_MS = 60_000;
 const DEFAULT_EXPORT_POLL_INTERVAL_MS = 2_500;
 const DEFAULT_EXPORT_MAX_POLLS = 24;
-const MAX_VOXA_PROMPT_CHARS = 600;
 
 let nextRpcId = 1;
 
@@ -611,19 +611,18 @@ export async function submitVoxaMcpModel3dJob(
     return { providerJobId: taskId, provider, model: mode };
   }
 
-  const rawPrompt = req.prompt.trim();
-  let trimmedPrompt = rawPrompt;
-  if (rawPrompt.length > MAX_VOXA_PROMPT_CHARS) {
-    const slice = rawPrompt.slice(0, MAX_VOXA_PROMPT_CHARS);
-    const boundary = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf(","), slice.lastIndexOf("，"), slice.lastIndexOf("。"));
-    const clean = boundary >= Math.floor(MAX_VOXA_PROMPT_CHARS * 0.7) ? slice.slice(0, boundary).trim() : slice.trim();
-    trimmedPrompt = clean.length > 0 ? clean : slice;
+  const prompt = req.prompt.trim();
+  if (prompt.length > MAX_VOXA_PROMPT_CHARS) {
+    throw new Model3dProviderError(
+      `Voxa3D text-to-3D prompt is ${prompt.length} characters (limit ${MAX_VOXA_PROMPT_CHARS}). Shorten it and keep essential pose, shape, and exclusions. No request was sent.`,
+      { category: "bad_request", confirmedNotExecuted: true, retryable: false },
+    );
   }
   const created = await callVoxaMcpTool(
     cfg,
     "text_to_3d",
     {
-      prompt: trimmedPrompt,
+      prompt,
       mode,
       idempotency_key: req.idempotencyKey,
       ...(faceCount !== undefined ? { face_count: faceCount } : {}),

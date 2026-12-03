@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_VOXA_PROMPT_CHARS } from "@pressmake/protocol";
 import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
 import {
   DEFAULT_VOXA_EXPORT_POLYCOUNT,
@@ -501,7 +502,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     expect(createCalls).toBe(1);
   });
 
-  it("accepts detailed 3D prompts longer than 1024 chars and clamps text_to_3d cleanly at word boundaries", async () => {
+  it("rejects a long text prompt before any RPC, and sends the entire exact-limit prompt", async () => {
     let sentPrompt = "";
     const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
       const rpc = JSON.parse(String(init?.body ?? "{}")) as {
@@ -521,24 +522,27 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       throw new Error(`Unexpected RPC method: ${rpc.method}`);
     });
 
-    const longPrompt = Array.from({ length: 40 }, (_, i) => `stylized kart detail segment_${i} with crisp cel paint`).join(", ");
-    expect(longPrompt.length).toBeGreaterThan(1500);
+    const essentialEnding = " seated, boots forward, no background";
+    const exact = "x".repeat(MAX_VOXA_PROMPT_CHARS - essentialEnding.length) + essentialEnding;
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_test_long_prompt", fetchImpl };
+    const req = {
+      idempotencyKey: "voxa-long-prompt-op-1",
+      providerAccountId: "voxa3d",
+      prompt: exact + "!",
+      mode: "text-to-3d" as const,
+      texture: true,
+      pbr: true,
+      rig: false,
+    };
+    await expect(submitVoxaMcpModel3dJob(cfg, req)).rejects.toMatchObject({
+      message: expect.stringContaining("No request was sent"),
+      confirmedNotExecuted: true,
+      retryable: false,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
 
-    const submitted = await submitVoxaMcpModel3dJob(
-      { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_test_long_prompt", fetchImpl },
-      {
-        idempotencyKey: "voxa-long-prompt-op-1",
-        providerAccountId: "voxa3d",
-        prompt: longPrompt,
-        mode: "text-to-3d",
-        texture: true,
-        pbr: true,
-        rig: false,
-      },
-    );
+    const submitted = await submitVoxaMcpModel3dJob(cfg, { ...req, prompt: `  ${exact}  ` });
     expect(submitted.providerJobId).toBe("task_long_prompt_1");
-    expect(sentPrompt.length).toBeGreaterThan(400);
-    expect(sentPrompt.length).toBeLessThanOrEqual(600);
-    expect(sentPrompt.endsWith(" ")).toBe(false);
+    expect(sentPrompt).toBe(exact);
   });
 });
