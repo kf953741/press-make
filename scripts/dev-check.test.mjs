@@ -10,6 +10,8 @@ const script = fileURLToPath(new URL("./dev-check.mjs", import.meta.url));
 const runner = "evals/generation/run.mjs";
 const comparator = "evals/generation/compare.mjs";
 const lockfile = "pnpm-lock.yaml";
+const providerAdapter = "packages/studio-host/src/deploy/cloudflare-pages.ts";
+const sharedAudit = "packages/studio-host/src/deploy/audit.ts";
 function makeRepo(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), "pressmake-dev-check-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -19,7 +21,9 @@ function makeRepo(t) {
     return proc.stdout.trim();
   };
   mkdirSync(path.join(root, "evals/generation"), { recursive: true });
-  for (const [f, contents] of [[runner, "// runner\n"], [comparator, "// comparator\n"], [lockfile, "LOCK\n"]]) {
+  mkdirSync(path.join(root, "packages/studio-host/src/deploy"), { recursive: true });
+  for (const [f, contents] of [[runner, "// runner\n"], [comparator, "// comparator\n"], [lockfile, "LOCK\n"],
+    [providerAdapter, "// provider-specific logic\n"], [sharedAudit, "// shared release audit\n"]]) {
     writeFileSync(path.join(root, f), contents);
   }
   git("init", "-q");
@@ -50,6 +54,16 @@ test("clean gets no plan; three change layers retain all focused checks through 
   assert.equal(result.commands.length, 3);
   assert.ok(result.commands.some((c) => c.join(" ") === "pnpm exec vitest run evals/generation/compare.test.ts"));
   assert.ok(result.commands.some((c) => c.join(" ") === "node --test evals/generation/run-measurement.test.mjs"));
+});
+
+test("direct provider edit gets real local tests; a simultaneous shared-audit edit upgrades to full", (t) => {
+  const { edit, plan } = makeRepo(t);
+  edit(providerAdapter);
+  const targeted = plan();
+  assert.equal(targeted.status, "focused");
+  assert.deepEqual(targeted.commands, [["pnpm", "exec", "vitest", "run", "packages/studio-host/src/deploy/deploy.test.ts"]]);
+  edit(sharedAudit);
+  assert.equal(plan().status, "full");
 });
 
 test("lockfile and unusual untracked path require full without auto-running it", (t) => {

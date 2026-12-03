@@ -9,8 +9,8 @@ const full = [
   ["pnpm", "typecheck"],
   ["pnpm", "test"],
 ];
-// This is a local preflight, NOT affected-test inference. Keep the list limited to
-// standalone evaluator/tooling files with a known check. All product code is full.
+// This is local feedback, NOT an affected-test proof or a release gate. Add only
+// exact paths with a named regression. Shared audit/runtime/config stays full.
 const lanes = new Map([
   ["evals/generation/run.mjs", "generation-run"],
   ["evals/generation/run-measurement.test.mjs", "generation-run"],
@@ -18,6 +18,8 @@ const lanes = new Map([
   ["evals/generation/compare.test.ts", "generation-compare"],
   ["scripts/dev-check.mjs", "dev-check"],
   ["scripts/dev-check.test.mjs", "dev-check"],
+  ["packages/studio-host/src/deploy/cloudflare-pages.ts", "cloudflare-adapter"],
+  ["packages/studio-host/src/deploy/deploy.test.ts", "cloudflare-adapter"],
 ]);
 const focused = new Map([
   ["generation-run", [
@@ -26,6 +28,9 @@ const focused = new Map([
   ]],
   ["generation-compare", [["pnpm", "exec", "vitest", "run", "evals/generation/compare.test.ts"]]],
   ["dev-check", [["node", "--test", "scripts/dev-check.test.mjs"]]],
+  ["cloudflare-adapter", [[
+    "pnpm", "exec", "vitest", "run", "packages/studio-host/src/deploy/deploy.test.ts",
+  ]]],
 ]);
 
 const splitNul = (text) => text ? text.replace(/\0$/, "").split("\0") : [];
