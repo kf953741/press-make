@@ -568,6 +568,7 @@ export function bindWorkbenchDom() {
     btnComposerEnhance: el<HTMLButtonElement>("btn-composer-enhance"),
     composerEnhanceLabel: el<HTMLSpanElement>("composer-enhance-label"),
     btnComposerAutoEnhance: el<HTMLButtonElement>("btn-composer-auto-enhance"),
+    btnComposerEffort: el<HTMLButtonElement>("btn-composer-effort"),
     btnComposerEnhanceUndo: el<HTMLButtonElement>("btn-composer-enhance-undo"),
     skillsStudioModal: el<HTMLDivElement>("skills-studio-modal"),
     btnCloseSkillsModal: el<HTMLButtonElement>("btn-close-skills-modal"),

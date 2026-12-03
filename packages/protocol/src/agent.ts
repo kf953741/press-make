@@ -1361,6 +1361,41 @@ export const SessionSnapshotSchema = z
   });
 export type SessionSnapshot = z.infer<typeof SessionSnapshotSchema>;
 
+export const TurnEffortModeSchema = z.enum(["auto", "fast", "deep"]);
+export type TurnEffortMode = z.infer<typeof TurnEffortModeSchema>;
+
+const HIGH_EFFORT_LEVELS = new Set(["high", "xhigh", "max", "ultra"]);
+
+/**
+ * Resolves the effective reasoning effort for a coding/text turn:
+ * - `mode === "text"`: always `"medium"` (balanced speed + quality for prompt expansion).
+ * - `effortMode === "fast"`: caps heavy coding tiers (`high`/`xhigh`/`max`) down to `"medium"`.
+ * - `effortMode === "auto"`: uses full configured effort for initial game creation (`create` / rev 0),
+ *   and caps heavy tiers to `"medium"` for incremental edits (v1+) to avoid 50+ rounds of `xhigh`.
+ * - `effortMode === "deep"` (or omitted for backwards compatibility): uses full configured effort.
+ */
+export function resolveEffectiveTurnEffort(
+  configuredEffort: string | undefined,
+  opts: {
+    mode?: "execute" | "plan" | "text";
+    effortMode?: TurnEffortMode;
+    isInitialCreate?: boolean;
+    fallback?: string;
+  },
+): string {
+  if (opts.mode === "text") return "medium";
+  const base = configuredEffort?.trim() || opts.fallback || "";
+  if (!base) return "";
+  const lower = base.toLowerCase();
+  if (opts.effortMode === "fast") {
+    return HIGH_EFFORT_LEVELS.has(lower) ? "medium" : base;
+  }
+  if (opts.effortMode === "auto" && !opts.isInitialCreate) {
+    return HIGH_EFFORT_LEVELS.has(lower) ? "medium" : base;
+  }
+  return base;
+}
+
 export interface CodingRunRequest {
   attemptId: string;
   command: TurnCommand;
@@ -1374,6 +1409,8 @@ export interface CodingRunRequest {
    * - `"text"`: strictly read-only pure-text generation (zero tools, zero MCP, zero Plan prompts, ephemeral)
    */
   mode?: "execute" | "plan" | "text";
+  /** Optional turn-level effort selector (`"auto"` = deep on initial create, medium on edits; `"fast"` = medium; `"deep"` = configured max). */
+  effortMode?: TurnEffortMode;
   /** Committed base revision & sealed sourceRev this turn starts from (binds Plan Mode & Codex thread/fork!). */
   baseRevision?: number;
   nextRevision?: number;
@@ -1420,6 +1457,8 @@ export interface CodingRunResult {
   finalText: string;
   inputTokens: number;
   cachedInputTokens?: number;
+  /** Peak/latest single-turn context window size in tokens (used for 200k context pressure warnings). */
+  contextInputTokens?: number;
   outputTokens: number;
   costUsd: number;
   provider: string;

@@ -28,6 +28,7 @@ import {
   type RuntimeEvent,
   type SessionSnapshot,
   type TurnCommand,
+  type TurnEffortMode,
   type UserPromptImageAttachment,
   type ViewportId,
   type WorkspaceEditConflict,
@@ -333,9 +334,12 @@ export interface TurnExecutionResult {
     modelId: string;
     inputTokens: number;
     cachedInputTokens?: number;
+    contextInputTokens?: number;
     outputTokens: number;
     costUsd: number;
   };
+  /** True when the final promotion gate reused a cryptographically matching in-turn candidate playtest bundle. */
+  reusedCandidatePlaytest?: boolean;
   /** Structured Chinese failure diagnosis + desktop/mobile screenshots + failed candidate CAS snapshot ref. */
   failedDiagnosis?: FailedPlaytestDiagnosis;
   workspaceConflict?: WorkspaceEditConflict;
@@ -396,6 +400,19 @@ export interface ExecuteTurnOptions {
   verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
   /** Trusted host edit of design-constraints.json only. The sealed source diff is checked before reuse. */
   metadataOnly?: boolean;
+  /** Optional per-turn effort mode (`auto` | `fast` | `deep`). */
+  effortMode?: TurnEffortMode;
+  /** Optional in-turn verified playtest evidence reuse hook (strictly bound to artifactDigestHex, profile, seed, sceneId & suiteVersion). */
+  tryReuseVerifiedEvidence?: (params: {
+    artifactDigestHex: string;
+    profile: PlaytestProfile;
+    seed: number;
+    startSceneId: string;
+    testSuiteVersion: string;
+    evidenceOutDir: string;
+    evidenceBaseDir: string;
+    signal?: AbortSignal;
+  }) => Promise<PlaytestEvidence | null>;
   /** Check operation-specific requirements on the verified, sealed build before playtesting it. */
   verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
 }
@@ -618,6 +635,7 @@ export class TurnOrchestrator {
     let committedSummary = `${command.kind} update`;
     let sqlCommitMs: number | undefined;
     let repairAttempts = 0;
+    let reusedCandidatePlaytest = false;
     let assistantMessage: string | undefined;
     const generatedImages: GeneratedTurnImage[] = [];
     let turnUsage: TurnExecutionResult["usage"] | undefined;
@@ -867,6 +885,7 @@ export class TurnOrchestrator {
                 workspaceDir: workDir,
                 privateTmpDir: attemptWork.privateTmpDir,
                 mode: "execute",
+                ...(options?.effortMode ? { effortMode: options.effortMode } : {}),
                 baseRevision: attempt.baseRevision,
                 nextRevision,
                 baseSourceRev: baselineSourceRev,
@@ -904,6 +923,10 @@ export class TurnOrchestrator {
               createdAt: new Date().toISOString(),
             });
 
+            const latestContextInputTokens =
+              typeof runResult.contextInputTokens === "number" && runResult.contextInputTokens > 0
+                ? runResult.contextInputTokens
+                : turnUsage?.contextInputTokens;
             turnUsage = {
               provider: runResult.provider,
               modelId: runResult.modelId,
@@ -911,6 +934,7 @@ export class TurnOrchestrator {
               ...(((turnUsage?.cachedInputTokens ?? 0) + (runResult.cachedInputTokens ?? 0)) > 0
                 ? { cachedInputTokens: (turnUsage?.cachedInputTokens ?? 0) + (runResult.cachedInputTokens ?? 0) }
                 : {}),
+              ...(latestContextInputTokens !== undefined ? { contextInputTokens: latestContextInputTokens } : {}),
               outputTokens: (turnUsage?.outputTokens ?? 0) + runResult.outputTokens,
               costUsd: Number(((turnUsage?.costUsd ?? 0) + runResult.costUsd).toFixed(6)),
             };
@@ -1190,15 +1214,32 @@ export class TurnOrchestrator {
           );
 
           const candidateProfile = candidateDesign?.experienceProbe ? { ...profile, experienceProbe: candidateDesign.experienceProbe } : profile;
-          evidence = await this.deps.playtest.run({
-            artifact: sealedArtifact,
-            profile: candidateProfile,
-            seed,
-            startSceneId,
-            evidenceOutputDir: evidenceOutDir,
-            evidenceBaseDir: this.deps.store.storeRoot,
-            ...(options?.signal ? { signal: options.signal } : {}),
-          });
+          const reusedEvidence = options?.tryReuseVerifiedEvidence
+            ? await options
+                .tryReuseVerifiedEvidence({
+                  artifactDigestHex: sealedArtifact.artifactDigestHex,
+                  profile: candidateProfile,
+                  seed,
+                  startSceneId,
+                  testSuiteVersion: policy.expectedSuiteVersion,
+                  evidenceOutDir,
+                  evidenceBaseDir: this.deps.store.storeRoot,
+                  ...(options?.signal ? { signal: options.signal } : {}),
+                })
+                .catch(() => null)
+            : null;
+          evidence =
+            reusedEvidence ??
+            (await this.deps.playtest.run({
+              artifact: sealedArtifact,
+              profile: candidateProfile,
+              seed,
+              startSceneId,
+              evidenceOutputDir: evidenceOutDir,
+              evidenceBaseDir: this.deps.store.storeRoot,
+              ...(options?.signal ? { signal: options.signal } : {}),
+            }));
+          reusedCandidatePlaytest = Boolean(reusedEvidence);
 
           const gate = evaluatePromotionGate(evidence, candidateProfile, {
             artifactDigestHex: sealedArtifact.artifactDigestHex,
@@ -1482,6 +1523,7 @@ export class TurnOrchestrator {
       ...(committedEvidence ? { evidence: committedEvidence } : {}),
       ...(sqlCommitMs !== undefined ? { sqlCommitMs } : {}),
       ...(repairAttempts > 0 ? { repairAttempts } : {}),
+      ...(reusedCandidatePlaytest ? { reusedCandidatePlaytest: true } : {}),
       ...(assistantMessage ? { assistantMessage } : {}),
       ...(generatedImages.length ? { generatedImages } : {}),
       ...(turnUsage ? { usage: turnUsage } : {}),

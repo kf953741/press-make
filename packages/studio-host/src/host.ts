@@ -1,5 +1,5 @@
 import { existsSync, renameSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,9 +17,11 @@ import {
   MAX_MODEL3D_FILE_BYTES,
   ExternalCliSnapshotSchema,
   PiSessionSnapshotSchema,
+  PlaytestEvidenceSchema,
   TtsGenerationResultSchema,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
+  canonicalJson,
   isDeployCredentialId,
   evaluatePromotionGate,
   buildDirectorPromptEnhancerMessages,
@@ -52,6 +54,7 @@ import {
   type MediaReferenceImage,
   type PixelArtCheckReport,
   type PlaytestEvidence,
+  type PlaytestProfile,
   type ProjectCostSummary,
   type ProjectMeta,
   type ProjectPointers,
@@ -65,6 +68,7 @@ import {
   type TtsGenerationRequest,
   type TtsGenerationResult,
   type TurnCommandKind,
+  type TurnEffortMode,
   type TurnQuestionnaire,
   type UserPromptImageAttachment,
   type WorldThemeId,
@@ -118,6 +122,7 @@ import {
   type AssetGenerationInput,
   type CasPruneResult,
   type CasStorageUsage,
+  type ExecuteTurnOptions,
   type GlbInspectionReport,
   type LoadedSkillEntry,
   type PlaytestExecutor,
@@ -462,6 +467,7 @@ export interface StudioPlanTurnResult {
     modelId: string;
     inputTokens: number;
     cachedInputTokens?: number;
+    contextInputTokens?: number;
     outputTokens: number;
     costUsd: number;
   };
@@ -3572,6 +3578,16 @@ export class StudioHost {
     approvedDirectorChecklist?: readonly string[];
     signal?: AbortSignal;
     playtestOverride?: PlaytestExecutor;
+    onVerifiedEvidence?: (verified: {
+      artifactDigestHex: string;
+      profile: PlaytestProfile;
+      seed: number;
+      startSceneId: string;
+      testSuiteVersion: string;
+      evidence: PlaytestEvidence;
+      evidenceDir: string;
+      evidenceBaseDir: string;
+    }) => Promise<void> | void;
   }): Promise<StudioCandidatePlaytestResult> {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
@@ -3634,6 +3650,29 @@ export class StudioHost {
       const pageErrors = evidence.pageErrors.slice(0, 10);
       const consoleErrors = evidence.consoleErrors.slice(0, 10);
       const promotable = evidence.promotable && gate.promotable;
+      const coveredAllBaseViewports =
+        profile.viewports.length === baseProfile.viewports.length &&
+        baseProfile.viewports.every((vp) => profile.viewports.some((selected) => selected.id === vp.id));
+      if (
+        promotable &&
+        coveredAllBaseViewports &&
+        runner.suiteVersion === policy.expectedSuiteVersion &&
+        evidence.artifactDigestHex === built.artifactDigestHex &&
+        params.onVerifiedEvidence
+      ) {
+        await Promise.resolve(
+          params.onVerifiedEvidence({
+            artifactDigestHex: built.artifactDigestHex,
+            profile,
+            seed: usedSeed,
+            startSceneId: usedSceneId,
+            testSuiteVersion: runner.suiteVersion,
+            evidence,
+            evidenceDir: evDir,
+            evidenceBaseDir: tmpBase,
+          }),
+        ).catch(() => {});
+      }
       const issueDetails = [
         ...failedAssertions,
         ...gate.reasons,
@@ -3993,6 +4032,7 @@ export class StudioHost {
           {
             attemptId,
             mode: "plan",
+            ...(req.effortMode ? { effortMode: req.effortMode } : {}),
             baseRevision,
             baseSourceRev,
             baselineArtDirection: constraints?.artDirection ?? null,
@@ -4097,6 +4137,7 @@ export class StudioHost {
           modelId: res.modelId,
           inputTokens: res.inputTokens,
           ...(res.cachedInputTokens ? { cachedInputTokens: res.cachedInputTokens } : {}),
+          ...(res.contextInputTokens ? { contextInputTokens: res.contextInputTokens } : {}),
           outputTokens: res.outputTokens,
           costUsd: res.costUsd,
         },
@@ -4179,134 +4220,186 @@ export class StudioHost {
           );
         }
       }
-      const session = await this.codingSessionFactory!({
-        project: ctx.project,
-        workspaceDir: ctx.canonicalWorkspaceDir,
-        ...(turnToken ? { turnToken } : {}),
-        ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
-        ...(this.simulateGame ? {
-          simulateGame: (opts: SimulateGameRequest) => this.simulateCandidateWorkspace({
-            ...opts,
-            signal: opts.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
-          }),
-        } : {}),
-        playtestCandidate: (opts) =>
-          this.playtestCandidateWorkspace({
-            candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
-            ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
-            ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
-            ...(opts?.viewports ? { viewports: opts.viewports } : {}),
-            ...(turnToken ? { turnToken } : {}),
-            trustedCreatorRequest: sealedConstraints?.creatorRequest ?? turnPrompt,
-            ...(initialApproved?.plan.directorSpec?.verificationChecklist?.length
-              ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
-              : {}),
-            signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
-          }),
-      });
-      if (initialApproved) {
-        skills = await this.listSkillsForProject(ctx);
-        const rechecked = resolveInvokedSkills(
-          turnPrompt,
-          skills,
-          ctx.project,
-          artDirectionHint ? { artDirectionHint } : undefined,
-        );
-        if (rechecked.fingerprint !== invoked.fingerprint) throw new PlanStaleError();
-        invoked = rechecked;
-      }
-      abortController.signal.throwIfAborted();
-      this.assertNotClosing(ctx);
-      const approved = req.approvedPlanId ? this.requireApprovedPlan(ctx, req) : undefined;
-      const selectedObject = approved ? approved.selectedObject : req.selectedObject;
-      const approvedPlanContext = approved
-        ? [
-            "Implement this creator-approved plan.",
-            approved.plan.title,
-            approved.plan.summary,
-            formatDirectorSpecPromptBlock(approved.plan.directorSpec),
-            ...approved.plan.steps.map((step, index) => `${index + 1}. ${step.title} — ${step.detail}`),
-            formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
-          ].filter(Boolean).join("\n")
-        : undefined;
-      const isInitialCreate = req.expectedRevision === 0;
-      const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
-      const res = await this.runOrchestratedTurn({
-        ctx,
-        kind: isInitialCreate ? "create" : "edit",
-        turnToken,
-        abortController,
-        sessionOverride: session,
-        recordVisibleChat: true,
-        ...(isInitialCreate && ctx.project.skeletonId === "blank" && ctx.project.archetypeId
-          ? { originalRequest: turnPrompt } : {}),
-        skills: toCodingSkills(skills),
-        ...(invoked.block ? { extraSystemPromptBlocks: [invoked.block] } : {}),
-        ...(approvedPlanContext ? { approvedPlanContext } : {}),
-        ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
-        ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
-        ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
-        ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
-        ...(req.resumeFromCandidateSourceRev
-          ? { resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev }
-          : {}),
-        ...(req.resumeCandidateBaseline ? { resumeCandidateBaseline: req.resumeCandidateBaseline } : {}),
-        ...(req.resumeFailureContext ? { resumeFailureContext: req.resumeFailureContext } : {}),
-        maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
-        command: isInitialCreate
-          ? {
-              commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
-              projectId: ctx.project.projectId,
-              expectedRevision: 0,
-              expectedCasVersion: req.expectedCasVersion,
-              workerEpoch,
-              kind: "create",
-              prompt: turnPrompt,
-              createdAt: new Date().toISOString(),
-              expiresAt: new Date(Date.now() + 120 * 60_000).toISOString(),
+      let inTurnVerifiedPlaytest: CachedVerifiedCandidatePlaytest | null = null;
+      let inTurnPlaytestCacheRoot: string | null = null;
+      try {
+        const session = await this.codingSessionFactory!({
+          project: ctx.project,
+          workspaceDir: ctx.canonicalWorkspaceDir,
+          ...(turnToken ? { turnToken } : {}),
+          ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+          ...(this.simulateGame ? {
+            simulateGame: (opts: SimulateGameRequest) => this.simulateCandidateWorkspace({
+              ...opts,
+              signal: opts.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+            }),
+          } : {}),
+          playtestCandidate: (opts) =>
+            this.playtestCandidateWorkspace({
+              candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
+              ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+              ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
+              ...(opts?.viewports ? { viewports: opts.viewports } : {}),
+              ...(turnToken ? { turnToken } : {}),
+              trustedCreatorRequest: sealedConstraints?.creatorRequest ?? turnPrompt,
+              ...(initialApproved?.plan.directorSpec?.verificationChecklist?.length
+                ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
+                : {}),
+              signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+              onVerifiedEvidence: async (verified) => {
+                const nextCacheRoot = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-cache-"));
+                const nextEvDir = path.join(nextCacheRoot, "evidence");
+                try {
+                  await cp(verified.evidenceDir, nextEvDir, { recursive: true });
+                  const prevRoot = inTurnPlaytestCacheRoot;
+                  inTurnPlaytestCacheRoot = nextCacheRoot;
+                  inTurnVerifiedPlaytest = {
+                    artifactDigestHex: verified.artifactDigestHex,
+                    seed: verified.seed,
+                    startSceneId: verified.startSceneId,
+                    testSuiteVersion: verified.testSuiteVersion,
+                    profileFingerprint: canonicalProfileFingerprint(verified.profile),
+                    evidenceDir: nextEvDir,
+                    evidenceBaseDir: nextCacheRoot,
+                    origEvidenceDir: verified.evidenceDir,
+                    evidence: structuredClone(verified.evidence),
+                  };
+                  if (prevRoot) {
+                    await rm(prevRoot, { recursive: true, force: true }).catch(() => {});
+                  }
+                } catch {
+                  await rm(nextCacheRoot, { recursive: true, force: true }).catch(() => {});
+                }
+              },
+            }),
+        });
+        if (initialApproved) {
+          skills = await this.listSkillsForProject(ctx);
+          const rechecked = resolveInvokedSkills(
+            turnPrompt,
+            skills,
+            ctx.project,
+            artDirectionHint ? { artDirectionHint } : undefined,
+          );
+          if (rechecked.fingerprint !== invoked.fingerprint) throw new PlanStaleError();
+          invoked = rechecked;
+        }
+        abortController.signal.throwIfAborted();
+        this.assertNotClosing(ctx);
+        const approved = req.approvedPlanId ? this.requireApprovedPlan(ctx, req) : undefined;
+        const selectedObject = approved ? approved.selectedObject : req.selectedObject;
+        const approvedPlanContext = approved
+          ? [
+              "Implement this creator-approved plan.",
+              approved.plan.title,
+              approved.plan.summary,
+              formatDirectorSpecPromptBlock(approved.plan.directorSpec),
+              ...approved.plan.steps.map((step, index) => `${index + 1}. ${step.title} — ${step.detail}`),
+              formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
+            ].filter(Boolean).join("\n")
+          : undefined;
+        const isInitialCreate = req.expectedRevision === 0;
+        const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
+        const res = await this.runOrchestratedTurn({
+          ctx,
+          kind: isInitialCreate ? "create" : "edit",
+          turnToken,
+          abortController,
+          sessionOverride: session,
+          recordVisibleChat: true,
+          ...(req.effortMode ? { effortMode: req.effortMode } : {}),
+          tryReuseVerifiedEvidence: async (reuseReq) => {
+            const cached = inTurnVerifiedPlaytest;
+            if (!cached) return null;
+            if (
+              cached.artifactDigestHex !== reuseReq.artifactDigestHex ||
+              cached.seed !== reuseReq.seed ||
+              cached.startSceneId !== reuseReq.startSceneId ||
+              cached.testSuiteVersion !== reuseReq.testSuiteVersion ||
+              cached.profileFingerprint !== canonicalProfileFingerprint(reuseReq.profile)
+            ) {
+              return null;
             }
-          : {
-              commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
-              projectId: ctx.project.projectId,
-              expectedRevision: req.expectedRevision,
-              expectedCasVersion: req.expectedCasVersion,
-              workerEpoch,
-              kind: "edit",
-              prompt: turnPrompt,
-              ...(selectedObject ? { selectedObject } : {}),
-              createdAt: new Date().toISOString(),
-              expiresAt: new Date(Date.now() + 120 * 60_000).toISOString(),
-            },
-      }).catch((err) => {
-        if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();
-        throw err;
-      });
-      if (res.generatedImages?.length) {
-        for (const img of res.generatedImages) {
-          const clean = img.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
-          const hash = sha256Hex(Buffer.from(clean, "base64"));
-          this.verifiedInlineImages.set(hash, {
-            provider:
-              img.source === "gemini-image"
-                ? "google"
-                : img.source === "codex-inline"
-                  ? "codex-cli"
-                  : "ai-inline",
-            model:
-              img.source === "gemini-image"
-                ? "gemini-image"
-                : img.source === "codex-inline"
-                  ? "codex-image"
-                  : "inline-image",
-            ...(img.prompt ? { prompt: img.prompt } : {}),
-          });
-          if (this.verifiedInlineImages.size > 64) {
-            const first = this.verifiedInlineImages.keys().next().value;
-            if (first) this.verifiedInlineImages.delete(first);
+            return relocateVerifiedPlaytestEvidence(
+              cached,
+              reuseReq.evidenceOutDir,
+              reuseReq.evidenceBaseDir,
+            );
+          },
+          ...(isInitialCreate && ctx.project.skeletonId === "blank" && ctx.project.archetypeId
+            ? { originalRequest: turnPrompt } : {}),
+          skills: toCodingSkills(skills),
+          ...(invoked.block ? { extraSystemPromptBlocks: [invoked.block] } : {}),
+          ...(approvedPlanContext ? { approvedPlanContext } : {}),
+          ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
+          ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
+          ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
+          ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
+          ...(req.resumeFromCandidateSourceRev
+            ? { resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev }
+            : {}),
+          ...(req.resumeCandidateBaseline ? { resumeCandidateBaseline: req.resumeCandidateBaseline } : {}),
+          ...(req.resumeFailureContext ? { resumeFailureContext: req.resumeFailureContext } : {}),
+          maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
+          command: isInitialCreate
+            ? {
+                commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+                projectId: ctx.project.projectId,
+                expectedRevision: 0,
+                expectedCasVersion: req.expectedCasVersion,
+                workerEpoch,
+                kind: "create",
+                prompt: turnPrompt,
+                createdAt: new Date().toISOString(),
+                expiresAt: new Date(Date.now() + 120 * 60_000).toISOString(),
+              }
+            : {
+                commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+                projectId: ctx.project.projectId,
+                expectedRevision: req.expectedRevision,
+                expectedCasVersion: req.expectedCasVersion,
+                workerEpoch,
+                kind: "edit",
+                prompt: turnPrompt,
+                ...(selectedObject ? { selectedObject } : {}),
+                createdAt: new Date().toISOString(),
+                expiresAt: new Date(Date.now() + 120 * 60_000).toISOString(),
+              },
+        }).catch((err) => {
+          if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();
+          throw err;
+        });
+        if (res.generatedImages?.length) {
+          for (const img of res.generatedImages) {
+            const clean = img.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
+            const hash = sha256Hex(Buffer.from(clean, "base64"));
+            this.verifiedInlineImages.set(hash, {
+              provider:
+                img.source === "gemini-image"
+                  ? "google"
+                  : img.source === "codex-inline"
+                    ? "codex-cli"
+                    : "ai-inline",
+              model:
+                img.source === "gemini-image"
+                  ? "gemini-image"
+                  : img.source === "codex-inline"
+                    ? "codex-image"
+                    : "inline-image",
+              ...(img.prompt ? { prompt: img.prompt } : {}),
+            });
+            if (this.verifiedInlineImages.size > 64) {
+              const first = this.verifiedInlineImages.keys().next().value;
+              if (first) this.verifiedInlineImages.delete(first);
+            }
           }
         }
+        return res;
+      } finally {
+        if (inTurnPlaytestCacheRoot) {
+          await rm(inTurnPlaytestCacheRoot, { recursive: true, force: true }).catch(() => {});
+        }
       }
-      return res;
     });
   }
 
@@ -6076,6 +6169,8 @@ export class StudioHost {
     resumeCandidateBaseline?: FailedCandidateBaseline;
     resumeFailureContext?: ResumeFailureContext;
     maxAiRepairRounds?: number;
+    effortMode?: TurnEffortMode;
+    tryReuseVerifiedEvidence?: ExecuteTurnOptions["tryReuseVerifiedEvidence"];
     approvedPlanContext?: string;
     consumePlanId?: string;
     command: Parameters<TurnOrchestrator["execute"]>[0];
@@ -6200,6 +6295,10 @@ export class StudioHost {
             : {}),
           ...(params.maxAiRepairRounds !== undefined
             ? { maxAiRepairRounds: params.maxAiRepairRounds }
+            : {}),
+          ...(params.effortMode ? { effortMode: params.effortMode } : {}),
+          ...(params.tryReuseVerifiedEvidence
+            ? { tryReuseVerifiedEvidence: params.tryReuseVerifiedEvidence }
             : {}),
         },
       )
@@ -6665,4 +6764,159 @@ function compactMockSessionSnapshot(
       estimatedTokensAfter: estimateTokensFromText(nextEntriesJson),
     },
   };
+}
+
+interface CachedVerifiedCandidatePlaytest {
+  artifactDigestHex: string;
+  seed: number;
+  startSceneId: string;
+  testSuiteVersion: string;
+  profileFingerprint: string;
+  evidenceDir: string;
+  evidenceBaseDir: string;
+  origEvidenceDir: string;
+  evidence: PlaytestEvidence;
+}
+
+function canonicalProfileFingerprint(profile: PlaytestProfile): string {
+  return canonicalJson(JSON.parse(JSON.stringify(profile)));
+}
+
+async function relocateVerifiedPlaytestEvidence(
+  cached: CachedVerifiedCandidatePlaytest,
+  targetEvidenceOutDir: string,
+  targetEvidenceBaseDir: string,
+): Promise<PlaytestEvidence | null> {
+  try {
+    const resolvedCacheEvDir = path.resolve(cached.evidenceDir);
+    const resolvedCacheBaseDir = path.resolve(cached.evidenceBaseDir);
+    const resolvedOrigEvDir = path.resolve(cached.origEvidenceDir);
+    const resolvedTargetOutDir = path.resolve(targetEvidenceOutDir);
+    const resolvedTargetBaseDir = path.resolve(targetEvidenceBaseDir);
+
+    await mkdir(resolvedTargetOutDir, { recursive: true });
+
+    const copiedPaths = new Map<string, string>();
+    const copiedHashes = new Map<string, string>();
+
+    const resolveCachedSource = (rawPath: string): { srcAbs: string; relInEvDir: string } | null => {
+      if (!rawPath || typeof rawPath !== "string") return null;
+      let relInEvDir: string;
+      if (path.isAbsolute(rawPath)) {
+        const fromOrig = path.relative(resolvedOrigEvDir, path.resolve(rawPath));
+        if (fromOrig && !fromOrig.startsWith("..") && !path.isAbsolute(fromOrig)) {
+          relInEvDir = fromOrig;
+        } else {
+          const fromCache = path.relative(resolvedCacheEvDir, path.resolve(rawPath));
+          if (!fromCache || fromCache.startsWith("..") || path.isAbsolute(fromCache)) return null;
+          relInEvDir = fromCache;
+        }
+      } else {
+        const abs = path.resolve(resolvedCacheBaseDir, rawPath);
+        const rel = path.relative(resolvedCacheEvDir, abs);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+        relInEvDir = rel;
+      }
+      const srcAbs = path.resolve(resolvedCacheEvDir, relInEvDir);
+      const verifyRel = path.relative(resolvedCacheEvDir, srcAbs);
+      if (!verifyRel || verifyRel.startsWith("..") || path.isAbsolute(verifyRel)) return null;
+      return { srcAbs, relInEvDir: verifyRel };
+    };
+
+    const relocateFile = async (
+      rawPath: string,
+      expectedSha256Hex?: string,
+    ): Promise<string | null> => {
+      const located = resolveCachedSource(rawPath);
+      if (!located) return null;
+      const existingStored = copiedPaths.get(located.srcAbs);
+      if (existingStored !== undefined) {
+        if (expectedSha256Hex && copiedHashes.get(located.srcAbs) !== expectedSha256Hex) {
+          return null;
+        }
+        return existingStored;
+      }
+      const destAbs = path.resolve(resolvedTargetOutDir, located.relInEvDir);
+      const destRelInOut = path.relative(resolvedTargetOutDir, destAbs);
+      if (!destRelInOut || destRelInOut.startsWith("..") || path.isAbsolute(destRelInOut)) {
+        return null;
+      }
+      const bytes = await readFile(located.srcAbs);
+      const actualHash = sha256Hex(bytes);
+      if (expectedSha256Hex && actualHash !== expectedSha256Hex) {
+        return null;
+      }
+      await mkdir(path.dirname(destAbs), { recursive: true });
+      await writeFile(destAbs, bytes);
+      const relToBase = path.relative(resolvedTargetBaseDir, destAbs);
+      if (!relToBase || relToBase.startsWith("..") || path.isAbsolute(relToBase)) {
+        return null;
+      }
+      const storedPosix = relToBase.split(path.sep).join("/");
+      copiedPaths.set(located.srcAbs, storedPosix);
+      copiedHashes.set(located.srcAbs, actualHash);
+      return storedPosix;
+    };
+
+    const ev = structuredClone(cached.evidence);
+    const nextContactSheets: string[] = [];
+    for (const p of ev.contactSheetPaths) {
+      const relocated = await relocateFile(p);
+      if (!relocated) return null;
+      nextContactSheets.push(relocated);
+    }
+
+    const nextAssertions = [];
+    for (const a of ev.assertions) {
+      if (a.screenshotPath) {
+        const relocated = await relocateFile(a.screenshotPath);
+        if (!relocated) return null;
+        nextAssertions.push({ ...a, screenshotPath: relocated });
+      } else {
+        nextAssertions.push(a);
+      }
+    }
+
+    let nextTracePath = ev.tracePath;
+    if (ev.tracePath) {
+      const relocated = await relocateFile(ev.tracePath);
+      if (!relocated) return null;
+      nextTracePath = relocated;
+    }
+
+    let nextVisualAssessment = ev.visualAssessment;
+    if (ev.visualAssessment?.viewportEvidence) {
+      const nextViewportEvidence = [];
+      for (const vp of ev.visualAssessment.viewportEvidence) {
+        const nextVp = { ...vp };
+        if (vp.playing) {
+          const relocated = await relocateFile(vp.playing.path, vp.playing.sha256Hex);
+          if (!relocated) return null;
+          nextVp.playing = { ...vp.playing, path: relocated };
+        }
+        if (vp.action) {
+          const relocated = await relocateFile(vp.action.path, vp.action.sha256Hex);
+          if (!relocated) return null;
+          nextVp.action = { ...vp.action, path: relocated };
+        }
+        nextViewportEvidence.push(nextVp);
+      }
+      nextVisualAssessment = {
+        ...ev.visualAssessment,
+        viewportEvidence: nextViewportEvidence,
+      };
+    }
+
+    const candidate = {
+      ...ev,
+      evidenceId: `ev-${randomUUID().slice(0, 12)}`,
+      assertions: nextAssertions,
+      contactSheetPaths: nextContactSheets,
+      ...(nextTracePath ? { tracePath: nextTracePath } : {}),
+      ...(nextVisualAssessment ? { visualAssessment: nextVisualAssessment } : {}),
+    };
+    return PlaytestEvidenceSchema.parse(candidate);
+  } catch {
+    return null;
+  }
 }

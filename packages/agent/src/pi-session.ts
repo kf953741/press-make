@@ -22,6 +22,7 @@ import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   PiSessionSnapshotSchema,
   formatQuestionnaireAnswers,
+  resolveEffectiveTurnEffort,
   type ByokApiProtocol,
   type ByokPresetId,
   type ByokThinkingLevel,
@@ -383,8 +384,17 @@ export class PiCodingSession implements CodingSession {
             });
       const customTools = [...filteredStage1Tools, ...dedupedExtra];
 
-      const effectiveThinkingLevel =
-        mode === "text" ? (this.options.thinkingLevel ? "medium" : undefined) : this.options.thinkingLevel;
+      const resolvedThinking = this.options.thinkingLevel
+        ? resolveEffectiveTurnEffort(this.options.thinkingLevel, {
+            mode,
+            ...(request.effortMode ? { effortMode: request.effortMode } : {}),
+            isInitialCreate:
+              request.command.kind === "create" ||
+              (request.baseRevision ?? request.command.expectedRevision) === 0,
+            fallback: this.options.thinkingLevel,
+          })
+        : undefined;
+      const effectiveThinkingLevel = resolvedThinking as ByokThinkingLevel | undefined;
       const created = await createAgentSession({
         cwd: request.workspaceDir,
         modelRuntime: runtime,

@@ -8,6 +8,7 @@ import {
   ExternalCliSnapshotSchema,
   TurnQuestionnaireSchema,
   formatQuestionnaireAnswers,
+  resolveEffectiveTurnEffort,
   type ClaudeCodeEffort,
   type ClaudeCodePermissionMode,
   type CodingRunRequest,
@@ -710,7 +711,14 @@ export class ClaudeCodeCodingSession implements CodingSession {
       if (this.options.modelId?.trim()) {
         cliArgs.push("--model", this.options.modelId.trim());
       }
-      const effectiveEffort = mode === "text" ? "medium" : this.options.effort;
+      const effectiveEffort = resolveEffectiveTurnEffort(this.options.effort, {
+        mode,
+        ...(request.effortMode ? { effortMode: request.effortMode } : {}),
+        isInitialCreate:
+          request.command.kind === "create" ||
+          (request.baseRevision ?? request.command.expectedRevision) === 0,
+        fallback: "",
+      });
       if (effectiveEffort) {
         cliArgs.push("--effort", effectiveEffort);
       }

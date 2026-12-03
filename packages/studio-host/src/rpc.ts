@@ -19,6 +19,7 @@ import {
   StableObjectRefSchema,
   TtsGenerationRequestSchema,
   TtsPreviewCandidateIdSchema,
+  TurnEffortModeSchema,
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
   type EngineId,
@@ -303,6 +304,7 @@ export const SubmitAgentTurnRequestSchema = z
     maxAiRepairRounds: z.number().int().min(0).max(2).optional(),
     approvedPlanId: z.string().min(1).max(128).optional(),
     expectedBaseSourceRev: z.string().min(1).max(128).optional(),
+    effortMode: TurnEffortModeSchema.optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
@@ -321,6 +323,7 @@ export const SubmitPlanTurnRequestSchema = z
       .record(z.string().min(1).max(64), z.union([z.string().max(500), z.array(z.string().max(500)).max(8)]))
       .optional(),
     questionnaireQuestions: z.record(z.string().min(1).max(64), z.string().min(1).max(240)).optional(),
+    effortMode: TurnEffortModeSchema.optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();

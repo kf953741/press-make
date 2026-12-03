@@ -18,6 +18,10 @@ const ZH_CN_DICTIONARY = {
   // Creation Stream & Composer
   "stream.title": "创作流",
   "stream.compact": "整理记忆",
+  "stream.compactPressure": "整理记忆 · {tokens}",
+  "stream.compactPressureTip":
+    "当前对话上下文已达约 {tokens} tokens，继续对话会明显变慢。建议先整理压缩早期记忆，保留当前游戏与关键决策。",
+  "stream.compactPressureAction": "立即整理记忆",
   "stream.newChat": "新对话",
   "stream.turnRunning": "正在准备更新，当前版本仍可继续试玩…",
   "stream.cancel": "取消",
@@ -29,6 +33,14 @@ const ZH_CN_DICTIONARY = {
     "📋 规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏",
   "composer.modeExecute": "执行",
   "composer.modePlan": "规划",
+  "composer.effortAuto": "⚡ 智能",
+  "composer.effortFast": "⚡ 快速",
+  "composer.effortDeep": "🧠 深度",
+  "composer.effortTitle":
+    "点击切换推理深度：智能（首版深度建游、后续微调提速） / 快速（极速迭代） / 深度（复杂重构与首版）",
+  "composer.effortSwitchedAuto": "已切换为「智能」模式：首次建游深度思考，后续微调自动提速",
+  "composer.effortSwitchedFast": "已切换为「快速」模式：降低推理延迟，适合小改与微调",
+  "composer.effortSwitchedDeep": "已切换为「深度」模式：完整推理深度，适合复杂玩法与大改",
   "composer.skills": "技能",
   "composer.enhance": "扩写",
   "composer.enhancing": "取消扩写",
@@ -374,6 +386,10 @@ const EN_US_DICTIONARY: Readonly<Record<I18nKey, string>> = {
   // Creation Stream & Composer
   "stream.title": "Creation Stream",
   "stream.compact": "Compact",
+  "stream.compactPressure": "Compact · {tokens}",
+  "stream.compactPressureTip":
+    "Conversation context reached ~{tokens} tokens, which slows down edits. Compact early memory to keep iterations fast while preserving key decisions.",
+  "stream.compactPressureAction": "Compact Memory",
   "stream.newChat": "New Chat",
   "stream.turnRunning": "Preparing update — you can keep playing the current version…",
   "stream.cancel": "Cancel",
@@ -385,6 +401,14 @@ const EN_US_DICTIONARY: Readonly<Record<I18nKey, string>> = {
     "📋 Plan Mode: AI will draft a plan for your approval before modifying the game",
   "composer.modeExecute": "Build",
   "composer.modePlan": "Plan",
+  "composer.effortAuto": "⚡ Auto",
+  "composer.effortFast": "⚡ Fast",
+  "composer.effortDeep": "🧠 Deep",
+  "composer.effortTitle":
+    "Click to cycle reasoning effort: Auto (Deep on v1 create, Fast on follow-up edits) / Fast (low latency) / Deep (full reasoning)",
+  "composer.effortSwitchedAuto": "Switched to Auto effort: Deep for v1 creation, Fast for follow-up edits",
+  "composer.effortSwitchedFast": "Switched to Fast effort: lower latency for quick tweaks",
+  "composer.effortSwitchedDeep": "Switched to Deep effort: full reasoning for complex changes",
   "composer.skills": "Skills",
   "composer.enhance": "Enhance",
   "composer.enhancing": "Cancel",

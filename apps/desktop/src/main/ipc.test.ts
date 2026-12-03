@@ -435,9 +435,15 @@ it("redacts desktop assistant deltas across interleaved tool events", async () =
       },
     }, (event) => events.push(event), new AbortController().signal);
 
-    expect(events.map((event) => event.type)).toEqual(["tool_started", "tool_finished", "assistant_delta"]);
-    expect(events[1]).toMatchObject({ errorMessage: "[REDACTED_SECRET]" });
-    expect(events[2]).toMatchObject({ text: "before [REDACTED_SECRET] after" });
+    // Safe prose ("before ") streams immediately with zero lag while the secret spanning tool events stays redacted.
+    expect(events.map((event) => event.type)).toEqual(["assistant_delta", "tool_started", "tool_finished", "assistant_delta"]);
+    expect(events[2]).toMatchObject({ errorMessage: "[REDACTED_SECRET]" });
+    const streamedText = events
+      .filter((event): event is Extract<RuntimeEvent, { type: "assistant_delta" }> => event.type === "assistant_delta")
+      .map((event) => event.text)
+      .join("");
+    expect(streamedText).toBe("before [REDACTED_SECRET] after");
+    expect(streamedText).not.toContain(secret);
     expect(result.finalText).toBe("before [REDACTED_SECRET] after");
   } finally {
     run.mockRestore();

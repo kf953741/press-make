@@ -26,6 +26,7 @@ import {
   evaluatePromotionGate,
   hexToBase32Digest,
   isValidBase32Digest,
+  resolveEffectiveTurnEffort,
   scrubCredentialPatterns,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -922,5 +923,28 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
     expect(diagnosis.diagnosticText).toContain("http://[REDACTED_SECRET]@proxy.local:8080/path?key=[REDACTED_SECRET]&seed=42");
     expect(diagnosis.diagnosticText).toContain("模型: mirror?api_key=[REDACTED_SECRET]");
     expect(scrubCredentialPatterns(diagnosis.diagnosticText)).toBe(diagnosis.diagnosticText);
+  });
+
+  it("resolves effective turn effort across auto/fast/deep and pure-text modes without regressing omitted effortMode", () => {
+    // Omitted effortMode preserves configured effort for backward compatibility
+    expect(resolveEffectiveTurnEffort("xhigh", { mode: "execute", isInitialCreate: false })).toBe("xhigh");
+    expect(resolveEffectiveTurnEffort("high", { mode: "plan", isInitialCreate: false })).toBe("high");
+
+    // Auto mode: deep on initial v1 create, capped to medium on follow-up edits
+    expect(resolveEffectiveTurnEffort("xhigh", { mode: "execute", effortMode: "auto", isInitialCreate: true })).toBe("xhigh");
+    expect(resolveEffectiveTurnEffort("xhigh", { mode: "execute", effortMode: "auto", isInitialCreate: false })).toBe("medium");
+    expect(resolveEffectiveTurnEffort("high", { mode: "execute", effortMode: "auto", isInitialCreate: false })).toBe("medium");
+    expect(resolveEffectiveTurnEffort("low", { mode: "execute", effortMode: "auto", isInitialCreate: false })).toBe("low");
+
+    // Fast mode caps even initial create to medium (never upgrading low/minimal)
+    expect(resolveEffectiveTurnEffort("xhigh", { mode: "execute", effortMode: "fast", isInitialCreate: true })).toBe("medium");
+    expect(resolveEffectiveTurnEffort("minimal", { mode: "execute", effortMode: "fast", isInitialCreate: true })).toBe("minimal");
+
+    // Deep mode preserves configured effort on follow-up edits
+    expect(resolveEffectiveTurnEffort("xhigh", { mode: "execute", effortMode: "deep", isInitialCreate: false })).toBe("xhigh");
+
+    // Pure-text mode (Prompt Enhancer) always uses balanced medium effort
+    expect(resolveEffectiveTurnEffort("xhigh", { mode: "text", effortMode: "deep", isInitialCreate: true })).toBe("medium");
+    expect(resolveEffectiveTurnEffort("low", { mode: "text", effortMode: "deep", isInitialCreate: true })).toBe("medium");
   });
 });

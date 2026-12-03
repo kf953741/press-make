@@ -5,6 +5,7 @@ import {
   type FailedCandidateBaseline,
   type FailedPlaytestDiagnosis,
   type StableObjectRef,
+  type TurnEffortMode,
   type UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
@@ -47,6 +48,8 @@ export function createTurnController(context: TurnControllerContext) {
   } = state;
 
   const AUTO_ENHANCE_STORAGE_KEY = "pressmake.autoEnhanceFirstTurn";
+  const EFFORT_MODE_STORAGE_KEY = "pressmake.composerEffortMode";
+  const CONTEXT_PRESSURE_WARN_TOKENS = 180_000;
   const readAutoEnhancePref = (): boolean => {
     try {
       const saved = globalThis.localStorage?.getItem(AUTO_ENHANCE_STORAGE_KEY);
@@ -63,12 +66,31 @@ export function createTurnController(context: TurnControllerContext) {
       // Ignore storage failures in restricted contexts.
     }
   };
+  const readEffortModePref = (): TurnEffortMode => {
+    try {
+      const saved = globalThis.localStorage?.getItem(EFFORT_MODE_STORAGE_KEY);
+      if (saved === "fast" || saved === "deep" || saved === "auto") return saved;
+      return "auto";
+    } catch {
+      return "auto";
+    }
+  };
+  const writeEffortModePref = (mode: TurnEffortMode): void => {
+    try {
+      globalThis.localStorage?.setItem(EFFORT_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  };
   const stripLeadingFence = (raw: string): string => raw.replace(/^```[a-zA-Z0-9_-]*\r?\n/, "");
 
   const localState = {
     composerAttachments: [] as UserPromptImageAttachment[],
     liveThinkingChars: 0,
     composerMode: "execute" as "execute" | "plan",
+    composerEffortMode: readEffortModePref(),
+    latestContextTokens: 0,
+    contextPressureNotified: false,
     enhancingPrompt: false,
     enhanceRequestSeq: 0,
     activeEnhanceRequestId: null as string | null,
@@ -355,6 +377,84 @@ export function createTurnController(context: TurnControllerContext) {
     }
     if (dom.chkNewProjAutoEnhance) {
       dom.chkNewProjAutoEnhance.checked = localState.autoEnhanceFirstTurn;
+    }
+  }
+
+  function syncComposerEffortUi(): void {
+    const btn = dom.btnComposerEffort;
+    if (!btn) return;
+    const t = context.settings.t;
+    const mode = localState.composerEffortMode;
+    btn.dataset.effortMode = mode;
+    btn.textContent =
+      mode === "fast"
+        ? t("composer.effortFast")
+        : mode === "deep"
+          ? t("composer.effortDeep")
+          : t("composer.effortAuto");
+    btn.title = t("composer.effortTitle");
+  }
+
+  function setComposerEffortMode(mode: TurnEffortMode, showFeedback = false): void {
+    localState.composerEffortMode = mode;
+    writeEffortModePref(mode);
+    syncComposerEffortUi();
+    if (showFeedback) {
+      const t = context.settings.t;
+      shell.showToast(
+        mode === "fast"
+          ? t("composer.effortSwitchedFast")
+          : mode === "deep"
+            ? t("composer.effortSwitchedDeep")
+            : t("composer.effortSwitchedAuto"),
+      );
+    }
+  }
+
+  function cycleComposerEffortMode(): void {
+    const next: TurnEffortMode =
+      localState.composerEffortMode === "auto"
+        ? "fast"
+        : localState.composerEffortMode === "fast"
+          ? "deep"
+          : "auto";
+    setComposerEffortMode(next, true);
+  }
+
+  function syncContextPressureUi(): void {
+    const btn = dom.btnChatCompact;
+    if (!btn) return;
+    const t = context.settings.t;
+    const high = localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS;
+    btn.classList.toggle("is-warning", high);
+    btn.textContent = high
+      ? t("stream.compactPressure", { tokens: formatCompactTokens(localState.latestContextTokens) })
+      : t("stream.compact");
+  }
+
+  function resetContextPressure(): void {
+    localState.latestContextTokens = 0;
+    localState.contextPressureNotified = false;
+    syncContextPressureUi();
+  }
+
+  function updateContextPressure(contextInputTokens?: number): void {
+    if (typeof contextInputTokens !== "number" || !Number.isFinite(contextInputTokens) || contextInputTokens <= 0) {
+      return;
+    }
+    localState.latestContextTokens = Math.round(contextInputTokens);
+    syncContextPressureUi();
+    if (localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS && !localState.contextPressureNotified) {
+      localState.contextPressureNotified = true;
+      const t = context.settings.t;
+      context.stream.addNote(
+        "agent",
+        t("stream.compactPressureTip", { tokens: formatCompactTokens(localState.latestContextTokens) }),
+        {
+          actionLabel: t("stream.compactPressureAction"),
+          onAction: () => void handleCompactChatSession(),
+        },
+      );
     }
   }
 
@@ -700,6 +800,7 @@ export function createTurnController(context: TurnControllerContext) {
       context.stream.addNote("divider", `上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条${tokenInfo}）`, {
         ...(res.summary ? { subtext: res.summary } : {}),
       });
+      resetContextPressure();
       shell.showToast(`对话上下文已压缩（${res.beforeEntries} → ${res.afterEntries} 条）`);
     });
   }
@@ -720,6 +821,7 @@ export function createTurnController(context: TurnControllerContext) {
       context.stream.clearNotes();
       context.stream.collapseSavedTimelines();
       context.stream.addNote("divider", "已开启新对话，当前游戏版本已保留");
+      resetContextPressure();
       shell.showToast("已开启新对话");
     });
   }
@@ -897,6 +999,7 @@ export function createTurnController(context: TurnControllerContext) {
         ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
         ...(opts?.questionnaireAnswers ? { questionnaireAnswers: opts.questionnaireAnswers } : {}),
         ...(opts?.questionnaireQuestions ? { questionnaireQuestions: opts.questionnaireQuestions } : {}),
+        effortMode: localState.composerEffortMode,
         turnToken,
       });
       if (projectState.snapshot?.projectSessionId !== origSessionId) return false;
@@ -958,6 +1061,7 @@ export function createTurnController(context: TurnControllerContext) {
           },
         });
       }
+      updateContextPressure(res.usage?.contextInputTokens);
       return true;
     } catch (err) {
       if (projectState.snapshot?.projectSessionId !== origSessionId) return false;
@@ -1090,6 +1194,7 @@ export function createTurnController(context: TurnControllerContext) {
         ...(opts?.resumeFailureContext ? { resumeFailureContext: opts.resumeFailureContext } : {}),
         ...(opts?.authorizedRuleChangeIds ? { authorizedRuleChangeIds: opts.authorizedRuleChangeIds } : {}),
         ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
+        effortMode: localState.composerEffortMode,
         maxAiRepairRounds: 2,
         turnToken,
       });
@@ -1158,9 +1263,12 @@ export function createTurnController(context: TurnControllerContext) {
         const cacheNote = res.usage?.cachedInputTokens
           ? `（缓存命中 ${formatCompactTokens(res.usage.cachedInputTokens)}）`
           : "";
+        const reuseNote = res.reusedCandidatePlaytest ? " · 复用已验证试玩" : "";
         const usageNote = res.usage
-          ? `消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${cacheNote}${res.usage.costUsd > 0 ? ` · $${res.usage.costUsd.toFixed(4)}` : ""}`
-          : undefined;
+          ? `消耗 ${formatCompactTokens(res.usage.inputTokens + res.usage.outputTokens)} tokens${cacheNote}${res.usage.costUsd > 0 ? ` · $${res.usage.costUsd.toFixed(4)}` : ""}${reuseNote}`
+          : res.reusedCandidatePlaytest
+            ? "复用已验证试玩"
+            : undefined;
         const details = [playing ? `v${revision} 已可试玩，当前这局正在继续。` : "", ...draftNotices, usageNote]
           .filter(Boolean).join(" ");
         context.stream.addNote(
@@ -1173,6 +1281,7 @@ export function createTurnController(context: TurnControllerContext) {
             ...(res.generatedImages?.length ? { images: res.generatedImages } : {}),
           },
         );
+        updateContextPressure(res.usage?.contextInputTokens);
         void desktop.notifyTurnFinished?.({
           title: `${latest.project.name} · v${revision} 已可试玩`,
           body: (res.assistantMessage || res.revision.summary).replace(/\s+/g, " ").slice(0, 140),
@@ -1610,8 +1719,11 @@ export function createTurnController(context: TurnControllerContext) {
     dom.btnComposerAutoEnhance?.addEventListener("click", () =>
       setAutoEnhanceFirstTurn(!localState.autoEnhanceFirstTurn, true),
     );
+    dom.btnComposerEffort?.addEventListener("click", () => cycleComposerEffortMode());
     dom.btnComposerEnhanceUndo.addEventListener("click", () => handleComposerEnhanceUndo());
     syncComposerEnhanceUi();
+    syncComposerEffortUi();
+    syncContextPressureUi();
     dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
     dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
     dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
@@ -2024,6 +2136,7 @@ export function createTurnController(context: TurnControllerContext) {
     localState.enhancingPrompt = false;
     localState.enhanceUndoOriginal = null;
     syncComposerEnhanceUi();
+    resetContextPressure();
     retryAfter.cancel(reason);
     promptQueue.clear();
     renderRetryAfterBanner(retryAfter.getState());
@@ -2050,6 +2163,8 @@ export function createTurnController(context: TurnControllerContext) {
     renderRetryAfterBanner(retryAfter.getState());
     setComposerMode(localState.composerMode);
     syncComposerEnhanceUi();
+    syncComposerEffortUi();
+    syncContextPressureUi();
   }
 
   function drainPromptQueueIfIdle(): void {
@@ -2074,6 +2189,8 @@ export function createTurnController(context: TurnControllerContext) {
     handleComposerSubmit,
     getAutoEnhanceFirstTurn: () => localState.autoEnhanceFirstTurn,
     setAutoEnhanceFirstTurn,
+    getComposerEffortMode: () => localState.composerEffortMode,
+    setComposerEffortMode,
     runAiAgentTurn,
     runAiPlanTurn,
     setComposerMode,

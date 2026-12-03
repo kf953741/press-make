@@ -2468,4 +2468,175 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     expect(renderedSpec!.textContent).toContain("交付前专项自检清单");
     expect(renderedSpec!.textContent).toContain("拱门净空 >= 3.2 倍车高");
   });
+
+  it("cycles #btn-composer-effort (auto/fast/deep), forwards effortMode, and flags #btn-chat-compact above 180k context tokens", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+    });
+    const dom = {
+      composerInput: makeEl("textarea", "composer-input"),
+      btnComposerEnhance: makeEl("button", "btn-composer-enhance"),
+      composerEnhanceLabel: makeEl("span", "composer-enhance-label"),
+      btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance", "is-active"),
+      btnComposerEffort: makeEl("button", "btn-composer-effort"),
+      btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
+      chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
+      btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
+      btnModePlan: makeEl("button", "btn-mode-plan"),
+      composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
+      composerAttachmentsRow: makeEl("div", "composer-attachments-row", "hidden"),
+      composerBox: makeEl("div", "composer-box"),
+      btnCancelTurn: makeEl("button", "btn-cancel-turn"),
+      btnComposerSend: makeEl("button", "btn-composer-send"),
+      btnComposerAttach: makeEl("button", "btn-composer-attach"),
+      inpComposerFile: makeEl("input", "inp-composer-file"),
+      composerQueueBar: makeEl("div", "composer-queue-bar", "hidden"),
+      composerQueueTitle: makeEl("span", "composer-queue-title"),
+      composerQueueList: makeEl("div", "composer-queue-list"),
+      btnClearPromptQueue: makeEl("button", "btn-clear-prompt-queue"),
+      composerRetryBanner: makeEl("div", "composer-retry-banner", "hidden"),
+      composerRetryText: makeEl("span", "composer-retry-text"),
+      btnCancelAutoRetry: makeEl("button", "btn-cancel-auto-retry"),
+      btnChatCompact: makeEl("button", "btn-chat-compact"),
+      btnChatNew: makeEl("button", "btn-chat-new"),
+    };
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      projectSessionId: "33333333-3333-4333-8333-333333333333",
+      project: {
+        projectId: "proj-speed",
+        name: "Speed Kart",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/speed-kart",
+      pointers: { projectId: "proj-speed", previewRev: 2, casVersion: 3, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      syncState: { projectId: "proj-speed", syncedCasVersion: 3, activeAttemptId: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      bootstrapState: "ready",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    vi.stubGlobal("window", { setInterval, clearInterval, setTimeout, clearTimeout });
+    const addNote = vi.fn();
+    const submitAgentTurn = vi.fn(async () => ({
+      attemptId: "att-1",
+      committed: true,
+      reusedCandidatePlaytest: true,
+      keptRevision: 3,
+      revision: { revision: 3, summary: "Boosted drift speed" },
+      assistantMessage: "漂移加速已调优",
+      usage: {
+        provider: "openai",
+        modelId: "gpt-6.2-sol",
+        inputTokens: 450_000,
+        cachedInputTokens: 420_000,
+        contextInputTokens: 215_000,
+        outputTokens: 3200,
+        costUsd: 0,
+      },
+    }));
+    const compactChatSession = vi.fn(async () => ({
+      ok: true,
+      adapterKind: "codex-cli",
+      beforeEntries: 14,
+      afterEntries: 2,
+      summary: "已压缩早期记忆",
+      estimatedTokensBefore: 215_000,
+      estimatedTokensAfter: 24_000,
+    }));
+
+    const turns = createTurnController({
+      dom: dom as never,
+      desktop: {
+        submitAgentTurn,
+        compactChatSession,
+        onStudioEvent: () => () => {},
+      } as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected", getLastProjection: () => null } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast: vi.fn(),
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+      skills: { closeSkillMentionPopover: vi.fn() } as never,
+      assets: { renderAssetsPanel: vi.fn() } as never,
+      preview: { hasUsableStageBox: () => false, mountPreviewRevision: vi.fn(async () => ({})) } as never,
+      projects: {
+        refreshSnapshot: vi.fn(async () => {
+          state.project.snapshot!.pointers.previewRev = 3;
+          return state.project.snapshot;
+        }),
+        refreshManagedProjects: vi.fn(async () => {}),
+        refreshStorageUsage: vi.fn(async () => {}),
+        renderBlankStageBanner: vi.fn(),
+      } as never,
+      revisions: { renderVersionPopover: vi.fn(), loadRevisionDiff: vi.fn(async () => {}), resetDiffComparison: vi.fn() } as never,
+      stream: {
+        addNote,
+        renderStream: vi.fn(),
+        renderLiveStream: vi.fn(),
+        expandLiveTimeline: vi.fn(),
+        refreshChatHistory: vi.fn(async () => {}),
+        getCurrentAiErrorContext: () => ({}),
+      } as never,
+      tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}) } as never,
+    });
+    turns.bindEvents();
+
+    // Default mode is "auto"
+    expect(turns.getComposerEffortMode()).toBe("auto");
+    expect(dom.btnComposerEffort.textContent).toBe("⚡ 智能");
+
+    // Cycle auto -> fast -> deep -> auto
+    dom.btnComposerEffort.click();
+    expect(turns.getComposerEffortMode()).toBe("fast");
+    expect(dom.btnComposerEffort.textContent).toBe("⚡ 快速");
+
+    dom.composerInput.value = "把漂移加速度调大 15%";
+    await turns.handleComposerSubmit();
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "把漂移加速度调大 15%", effortMode: "fast" }),
+    );
+    // 215k context tokens triggers warning badge + one-click compact tip
+    expect(dom.btnChatCompact.classList.contains("is-warning")).toBe(true);
+    expect(dom.btnChatCompact.textContent).toBe("整理记忆 · 215.0k");
+    expect(addNote).toHaveBeenCalledWith(
+      "agent",
+      expect.stringContaining("215.0k tokens"),
+      expect.objectContaining({ actionLabel: "立即整理记忆" }),
+    );
+    // Compacting memory clears the warning highlight
+    await turns.handleCompactChatSession();
+    expect(dom.btnChatCompact.classList.contains("is-warning")).toBe(false);
+    expect(dom.btnChatCompact.textContent).toBe("整理记忆");
+
+    dom.btnComposerEffort.click();
+    expect(turns.getComposerEffortMode()).toBe("deep");
+    expect(dom.btnComposerEffort.textContent).toBe("🧠 深度");
+    dom.btnComposerEffort.click();
+    expect(turns.getComposerEffortMode()).toBe("auto");
+  });
 });

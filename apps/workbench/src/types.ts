@@ -30,6 +30,7 @@ import type {
   ImageAdapterProtocol,
   InterruptedTurnSummary,
   LockedRule,
+  TurnEffortMode,
   MediaCapabilitiesStatus,
   MediaDefaults,
   MediaModelRef,
@@ -406,6 +407,7 @@ export interface TurnExecutionResult {
   sqlCommitMs?: number;
   violatedRuleIds?: string[];
   repairAttempts?: number;
+  reusedCandidatePlaytest?: boolean;
   assistantMessage?: string;
   generatedImages?: GeneratedTurnImage[];
   usage?: {
@@ -414,6 +416,7 @@ export interface TurnExecutionResult {
     inputTokens: number;
     outputTokens: number;
     cachedInputTokens?: number;
+    contextInputTokens?: number;
     costUsd: number;
   };
   failedDiagnosis?: FailedPlaytestDiagnosis;
@@ -442,6 +445,7 @@ export interface StudioPlanTurnResult {
     inputTokens: number;
     outputTokens: number;
     cachedInputTokens?: number;
+    contextInputTokens?: number;
     costUsd: number;
   };
   errorMessage?: string;
@@ -670,6 +674,7 @@ export interface PressMakeDesktopBridge {
     maxAiRepairRounds?: number;
     approvedPlanId?: string;
     expectedBaseSourceRev?: string;
+    effortMode?: TurnEffortMode;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
   submitPlanTurn(req: {
@@ -682,6 +687,7 @@ export interface PressMakeDesktopBridge {
     stageScreenshotDataUrl?: string;
     userAttachments?: UserPromptImageAttachment[];
     questionnaireAnswers?: Record<string, string | string[]>;
+    effortMode?: TurnEffortMode;
     turnToken?: string;
   }): Promise<StudioPlanTurnResult>;
   enhancePrompt?(req: EnhancePromptRequest): Promise<EnhancePromptResult>;

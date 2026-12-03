@@ -2143,4 +2143,189 @@ rl.on("line", (line) => {
       await pool.disposeAll();
     }
   }, 20_000);
+
+  it("adapts Codex turn effort for auto/deep modes, injects Execution Efficiency guidance, and reports contextInputTokens", async () => {
+    const serverScript = path.join(tempDir, "fake-codex-effort-mode.mjs");
+    await writeFile(
+      serverScript,
+      `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let lastDeveloperInstructions = "";
+let turnCount = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "fake-codex/0.116.0" } });
+    return;
+  }
+  if (msg.method === "account/read") {
+    send({ id: msg.id, result: { account: { type: "chatgpt" } } });
+    return;
+  }
+  if (msg.method === "config/read") {
+    send({ id: msg.id, result: { config: {} } });
+    return;
+  }
+  if (msg.method === "model/list") {
+    send({
+      id: msg.id,
+      result: {
+        data: [{
+          id: "gpt-6.2-sol",
+          model: "gpt-6.2-sol",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low" },
+            { reasoningEffort: "medium" },
+            { reasoningEffort: "high" },
+            { reasoningEffort: "xhigh" },
+          ],
+          defaultReasoningEffort: "xhigh",
+          isDefault: true,
+        }],
+      },
+    });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    lastDeveloperInstructions = msg.params?.developerInstructions ?? "";
+    const perms = msg.params?.permissions || "";
+    const profile = msg.params?.config?.permissions?.[perms];
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: "thr_eff_1" },
+        activePermissionProfile: { id: perms },
+        sandbox: {
+          type: "workspaceWrite",
+          writableRoots: Object.keys(profile?.filesystem ?? {}).filter((d) => profile.filesystem[d] === "write"),
+          networkAccess: false,
+          excludeTmpdirEnvVar: true,
+          excludeSlashTmp: true,
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    turnCount += 1;
+    const turnId = "turn_eff_" + turnCount;
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thr_eff_1",
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: 218400, cachedInputTokens: 195000, outputTokens: 920 },
+          total: { inputTokens: 640000, cachedInputTokens: 580000, outputTokens: 2800 },
+        },
+      },
+    });
+    send({
+      method: "item/agentMessage/delta",
+      params: {
+        threadId: "thr_eff_1",
+        turnId,
+        delta: JSON.stringify({
+          effort: msg.params?.effort,
+          hasEfficiencyRule: lastDeveloperInstructions.includes("[Execution Efficiency]"),
+          bansPolling: lastDeveloperInstructions.includes("yield_time_ms"),
+        }),
+      },
+    });
+    send({ method: "turn/completed", params: { threadId: "thr_eff_1", turn: { id: turnId, status: "completed" } } });
+    return;
+  }
+  if (msg.id !== undefined) {
+    send({ id: msg.id, result: {} });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const ws = path.join(tempDir, "effort-mode-ws");
+    const privTmp = path.join(tempDir, "effort-mode-tmp");
+    await mkdir(ws, { recursive: true });
+    await mkdir(privTmp, { recursive: true });
+    const pool = new CodexServerPool();
+    try {
+      const makeSession = () =>
+        new CodexCodingSession({
+          modelId: "gpt-6.2-sol",
+          reasoningEffort: "xhigh",
+          sandboxBaseDir: path.join(tempDir, "effort-mode-sandbox"),
+          serverPool: pool,
+          projectKey: "effort-mode-proj",
+          env: buildCodexChildEnv(),
+          spawnSpec: { command: process.execPath, args: [serverScript] },
+        });
+
+      const runOne = (kind: "create" | "edit", expectedRevision: number, effortMode: "auto" | "fast" | "deep") =>
+        makeSession().run({
+          attemptId: `att-${kind}-${effortMode}-${expectedRevision}`,
+          mode: "execute",
+          effortMode,
+          command:
+            kind === "create"
+              ? {
+                  commandId: `cmd-${kind}-${effortMode}`,
+                  projectId: "effort-mode-proj",
+                  expectedRevision: 0,
+                  expectedCasVersion: expectedRevision,
+                  workerEpoch: 1,
+                  kind: "create",
+                  prompt: "Tune kart speed",
+                  createdAt: "2026-12-04T01:00:00.000Z",
+                  expiresAt: "2099-01-01T00:00:00.000Z",
+                }
+              : {
+                  commandId: `cmd-${kind}-${effortMode}`,
+                  projectId: "effort-mode-proj",
+                  expectedRevision,
+                  expectedCasVersion: expectedRevision,
+                  workerEpoch: 1,
+                  kind: "edit",
+                  prompt: "Tune kart speed",
+                  createdAt: "2026-12-04T01:00:00.000Z",
+                  expiresAt: "2099-01-01T00:00:00.000Z",
+                },
+          workspaceDir: ws,
+          privateTmpDir: privTmp,
+          skills: [],
+          systemPrompt: "BASE_PROMPT",
+          userPrompt: "Tune kart speed",
+        });
+
+      const createAuto = await runOne("create", 0, "auto");
+      expect(createAuto.settled, createAuto.errorMessage).toBe(true);
+      expect(createAuto.contextInputTokens).toBe(218_400);
+      expect(JSON.parse(createAuto.finalText)).toEqual({
+        effort: "xhigh",
+        hasEfficiencyRule: true,
+        bansPolling: true,
+      });
+
+      const editAuto = await runOne("edit", 1, "auto");
+      expect(editAuto.settled, editAuto.errorMessage).toBe(true);
+      expect(JSON.parse(editAuto.finalText)).toEqual({
+        effort: "medium",
+        hasEfficiencyRule: true,
+        bansPolling: true,
+      });
+
+      const editDeep = await runOne("edit", 1, "deep");
+      expect(editDeep.settled, editDeep.errorMessage).toBe(true);
+      expect(JSON.parse(editDeep.finalText)).toEqual({
+        effort: "xhigh",
+        hasEfficiencyRule: true,
+        bansPolling: true,
+      });
+    } finally {
+      await pool.disposeAll();
+    }
+  }, 20_000);
 });

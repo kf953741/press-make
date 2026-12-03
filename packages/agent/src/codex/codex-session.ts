@@ -14,6 +14,7 @@ import {
 import {
   ExternalCliSnapshotSchema,
   formatQuestionnaireAnswers,
+  resolveEffectiveTurnEffort,
   type CodingRunRequest,
   type CodingRunResult,
   type CodingSession,
@@ -749,6 +750,7 @@ export class CodexCodingSession implements CodingSession {
       let lastThinkingEmitAt = 0;
       let inputTokens = 0;
       let cachedInputTokens = 0;
+      let contextInputTokens = 0;
       let lastUsageTotal: string | undefined;
       let turnStarting = false;
       let previousTurnId: string | null = null;
@@ -929,7 +931,10 @@ export class CodexCodingSession implements CodingSession {
               if (fingerprint === lastUsageTotal) return;
               lastUsageTotal = fingerprint;
             }
-            if (typeof last?.inputTokens === "number") inputTokens += last.inputTokens;
+            if (typeof last?.inputTokens === "number") {
+              inputTokens += last.inputTokens;
+              if (last.inputTokens > 0) contextInputTokens = last.inputTokens;
+            }
             if (typeof last?.outputTokens === "number") outputTokens += last.outputTokens;
             const cached = last?.cachedInputTokens ?? last?.cached_input_tokens;
             if (typeof cached === "number" && cached > 0) cachedInputTokens += cached;
@@ -1242,7 +1247,14 @@ export class CodexCodingSession implements CodingSession {
             "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot from the candidate shell or its scripts. This macOS workspace sandbox cannot initialize the required system services even with headless flags. If the host tool is unavailable or fails to launch, report which validation is blocked and continue with applicable source-level checks.",
           ].join("\n")
         : "";
-      const developerInstructions = [request.systemPrompt, untrustedSearchNote, planModeNote, macosRuntimeNote]
+      const codexEfficiencyNote = mode === "execute"
+        ? [
+            "[Execution Efficiency]",
+            "- Never poll long-running host tools (`pressmake_playtest_candidate`, `pressmake_simulate_game`, `pressmake_generate_3d_model`, `pressmake_blend_to_glb`, `pressmake_process_3d_actor`, or builds) with tiny `yield_time_ms` (such as `1` or `1000`). Await them directly or use `yield_time_ms >= 30000` (builds/playtests) or `>= 60000` (3D generation) so one tool finishes in a single turn instead of burning 10+ empty `wait` round-trips.",
+            "- For iterative debugging on an edit turn, run `pressmake_playtest_candidate({ viewports: [\"desktop\"] })` first (~2x faster, half the screenshot context); run ONE full dual-viewport `pressmake_playtest_candidate({ viewports: [\"desktop\", \"mobile\"] })` right before finishing and leave source files untouched afterward so PressMake's promotion gate reuses that verified evidence directly.",
+          ].join("\n")
+        : "";
+      const developerInstructions = [request.systemPrompt, untrustedSearchNote, planModeNote, macosRuntimeNote, codexEfficiencyNote]
         .filter(Boolean)
         .join("\n\n");
 
@@ -1382,7 +1394,14 @@ export class CodexCodingSession implements CodingSession {
         }
       }
 
-      const effectiveEffort = mode === "text" ? "medium" : (this.options.reasoningEffort?.trim() || "medium");
+      const effectiveEffort = resolveEffectiveTurnEffort(this.options.reasoningEffort, {
+        mode,
+        ...(request.effortMode ? { effortMode: request.effortMode } : {}),
+        isInitialCreate:
+          request.command.kind === "create" ||
+          (request.baseRevision ?? request.command.expectedRevision) === 0,
+        fallback: "medium",
+      });
       turnStarting = true;
       const turnStart = await server.request<{ turn?: { id?: string } }>(
         "turn/start",
@@ -1507,6 +1526,7 @@ export class CodexCodingSession implements CodingSession {
         finalText: resolvedFinalText,
         inputTokens,
         ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+        ...(contextInputTokens > 0 ? { contextInputTokens } : {}),
         outputTokens,
         costUsd: 0,
         provider: "codex-cli",
