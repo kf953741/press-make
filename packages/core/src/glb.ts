@@ -1,3 +1,4 @@
+import { probeImageBytes } from "./image-probe.js";
 import { createAccessorReader } from "./gltf-accessors.js";
 import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";
 
@@ -488,6 +489,34 @@ export function inspectGlbBuffer(raw: Uint8Array, opts?: GlbReadOptions): GlbIns
   const { jsonBytes, binBytes } = step.value;
   return parseGlbJsonChunk(buf.subarray(20, 20 + jsonBytes), buf.length, binBytes, signal,
     binBytes ? buf.subarray(28 + jsonBytes, 28 + jsonBytes + binBytes) : undefined);
+}
+
+/** Reads supported embedded texture sizes from validated self-contained GLB bytes. */
+export function inspectEmbeddedGlbTextures(bytes: Buffer): readonly { width: number; height: number }[] {
+  const layout = readGlbLayout(bytes.subarray(0, 12), bytes.length);
+  let chunk = layout.next();
+  while (!chunk.done) chunk = layout.next(bytes.subarray(chunk.value, chunk.value + 8));
+  const { jsonBytes, binBytes } = chunk.value;
+  const doc = parseDocument(bytes.subarray(20, 20 + jsonBytes));
+  const views = asArray(doc.bufferViews);
+  const binStart = 28 + jsonBytes;
+  return asArray(doc.images).map((value, i) => {
+    const img = asRecord(value);
+    const view = typeof img?.bufferView === "number" ? asRecord(views[img.bufferView]) : undefined;
+    const start = view?.byteOffset ?? 0;
+    const len = view?.byteLength;
+    if (img?.uri !== undefined || !view || view.buffer !== 0 || typeof start !== "number" ||
+        !Number.isSafeInteger(start) || start < 0 || typeof len !== "number" || !Number.isSafeInteger(len) ||
+        len <= 0 || !binBytes || start + len > binBytes) {
+      throw new Error(`Texture ${i + 1} must be an embedded GLB image before local resizing`);
+    }
+    try {
+      const { width, height } = probeImageBytes(bytes.subarray(binStart + start, binStart + start + len));
+      return { width, height };
+    } catch {
+      throw new Error(`Texture ${i + 1} must be a supported PNG, JPEG or WebP image before local resizing`);
+    }
+  });
 }
 
 /** Geometry-only inspections need only the chunk headers and bounded JSON metadata. */

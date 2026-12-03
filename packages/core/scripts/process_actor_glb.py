@@ -3,7 +3,7 @@
 Usage (invoked by packages/core/src/actor-pipeline.ts):
   blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
     --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset> \
-    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N]
+    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N] [--max-texture-dimension N]
 """
 
 import json
@@ -38,6 +38,7 @@ def parse_args():
     bake_smooth_normals = False
     sidecar_out = None
     max_triangles = None
+    max_texture_dimension = None
     i = 6
     while i < len(args):
         flag = args[i]
@@ -63,6 +64,13 @@ def parse_args():
             if not 100 <= max_triangles <= 300000:
                 raise RuntimeError("--max-triangles must be between 100 and 300000")
             i += 2
+        elif flag == "--max-texture-dimension":
+            if i + 1 >= len(args):
+                raise RuntimeError("Missing value for --max-texture-dimension")
+            max_texture_dimension = int(args[i + 1])
+            if not 256 <= max_texture_dimension <= 4096:
+                raise RuntimeError("--max-texture-dimension must be between 256 and 4096")
+            i += 2
         elif flag == "--sidecar-out":
             if i + 1 >= len(args):
                 raise RuntimeError("Missing value for --sidecar-out")
@@ -80,7 +88,7 @@ def parse_args():
     if style_mode == "stylized-cel":
         bake_smooth_normals = True
 
-    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles
+    return input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles, max_texture_dimension
 
 
 def clear_scene():
@@ -780,7 +788,7 @@ def simplify_static_meshes(meshes, max_triangles):
 
 
 def main():
-    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles = parse_args()
+    input_path, output_path, role, target_height, auto_rig, style_preset, style_mode, bake_smooth_normals, sidecar_out, max_triangles, max_texture_dimension = parse_args()
     assert_embedded(input_path)
     clear_scene()
     import_actor_scene(input_path)
@@ -792,6 +800,16 @@ def main():
 
     if max_triangles is not None:
         simplify_static_meshes(meshes, max_triangles)
+    if max_texture_dimension is not None:
+        for img in bpy.data.images:
+            w, h = img.size
+            if not img.users or max(w, h) <= max_texture_dimension:
+                continue
+            if img.source != "FILE":
+                raise RuntimeError("Texture resize is limited to imported file images")
+            ratio = max_texture_dimension / max(w, h)
+            img.scale(max(1, round(w * ratio)), max(1, round(h * ratio)))
+            img.pack()
     normalize_meshes(meshes, target_height)
     if not armatures and role == "humanoid_actor" and auto_rig:
         arm_obj = build_canonical_humanoid_armature(target_height)

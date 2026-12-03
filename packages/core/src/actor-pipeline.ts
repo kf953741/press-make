@@ -13,7 +13,7 @@ import {
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
 import {
-  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, transformGltfCoordinate,
+  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, inspectEmbeddedGlbTextures, transformGltfCoordinate,
   type GlbInspectionReport,
 } from "./glb.js";
 import { inspectGlbSmoothNormals } from "./kitbash-pipeline.js";
@@ -450,6 +450,7 @@ export interface ProcessActorGlbOptions {
   bakeSmoothNormals?: boolean;
   targetHeightMeters?: number;
   maxTriangles?: number;
+  maxTextureDimension?: number;
   autoRig?: boolean;
   configuredBlenderPath?: string;
   scriptPath?: string;
@@ -563,6 +564,13 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     throw new Error("Actor maxTriangles must be an integer from 100 to 300000");
   }
   const needsSimplify = maxTriangles !== undefined && inspection.triangleCount > maxTriangles;
+  const textureLimit = options.maxTextureDimension;
+  if (textureLimit !== undefined && (!Number.isSafeInteger(textureLimit) || textureLimit < 256 || textureLimit > 4096)) {
+    throw new Error("Actor maxTextureDimension must be an integer from 256 to 4096");
+  }
+  const sourceTextures = textureLimit === undefined ? [] : inspectEmbeddedGlbTextures(input);
+  const needsTextureResize = textureLimit !== undefined && sourceTextures.some(t => Math.max(t.width,t.height) > textureLimit);
+  if (needsTextureResize && outputPath === inputPath) throw new Error("Texture resizing requires a separate output path; original source is preserved");
   if (needsSimplify && outputPath === inputPath) throw new Error("Triangle reduction requires a separate output path; original source is preserved");
   if (needsSimplify && (inspection.skinCount > 0 || inspection.hasSkinningAttributes)) {
     throw new Error("Cannot simplify a skinned actor automatically without risking its bone weights");
@@ -576,7 +584,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     (wantsSmoothNormals && !hasSmoothNormals) ||
     styleMode !== "pbr",
   );
-  const needsBlender = needsSimplify || options.autoRig || !inspection.pivotGrounded ||
+  const needsBlender = needsTextureResize || needsSimplify || options.autoRig || !inspection.pivotGrounded ||
     Math.abs((inspection.heightMeters ?? 0) - targetHeight) > 0.002 ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
@@ -597,6 +605,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         const extraFlags = ["--style-mode", styleMode];
         if (options.bakeSmoothNormals) extraFlags.push("--bake-smooth-normals");
         if (needsSimplify) extraFlags.push("--max-triangles", String(maxTriangles));
+        if (needsTextureResize) extraFlags.push("--max-texture-dimension", String(textureLimit));
         const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
           cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
         });
@@ -612,12 +621,18 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         mode = "blender-normalized";
         blenderVersion = blender.version;
       } finally { await rm(temp, { recursive: true, force: true }); }
-    } else if (needsSimplify) throw new Error("Blender 4.0+ is required to reduce this actor below its triangle budget");
+    } else if (needsSimplify || needsTextureResize) throw new Error("Blender 4.0+ is required to meet this actor’s geometry/texture budget");
     else warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
   }
 
   if (maxTriangles !== undefined && (inspection.triangleCount < 1 || inspection.triangleCount > maxTriangles)) {
     throw new Error(`Processed actor did not meet its triangle budget: ${inspection.triangleCount} triangles, limit ${maxTriangles}`);
+  }
+  if (textureLimit !== undefined) {
+    const outputTextures = inspectEmbeddedGlbTextures(bytes);
+    if (outputTextures.length < sourceTextures.length || outputTextures.some(t => Math.max(t.width,t.height) > textureLimit)) {
+      throw new Error("Processed actor lost an embedded texture or did not meet its texture dimension budget");
+    }
   }
   const outputSha256 = sha256Hex(bytes);
   const rigMeta = inspectGlbRigMetadata(bytes, role, inspection);

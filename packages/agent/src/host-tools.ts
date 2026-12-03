@@ -738,6 +738,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           bakeSmoothNormals: { type: "boolean", description: "Bake position-averaged _SMOOTH_NORMAL vertex attribute for tear-free cel ink outlines" },
           targetHeightMeters: { type: "number", description: "Target metric height (default 1.75m for humanoid)" },
           maxTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "For an oversized static source, use local Blender to meet this hard geometry cap; requires a separate outputPath and does not rig fused wheels." },
+          maxTextureDimension: { type: "integer", minimum: 256, maximum: 4096, description: "Optional local Blender maximum on either texture edge; rechecks the embedded output and preserves the source file." },
           autoRig: { type: "boolean", description: "Synthesize canonical humanoid armature & skinning weights when Blender 4.0+ is available" },
         },
         required: ["inputPath"],
@@ -1665,6 +1666,7 @@ export async function executeUnifiedHostTool(
         ...(bakeSmoothNormals !== undefined ? { bakeSmoothNormals } : {}),
         ...(targetHeightMeters !== undefined ? { targetHeightMeters } : {}),
         ...(rawArgs.maxTriangles !== undefined ? { maxTriangles: typeof rawArgs.maxTriangles === "number" ? rawArgs.maxTriangles : NaN } : {}),
+        ...(rawArgs.maxTextureDimension !== undefined ? { maxTextureDimension: typeof rawArgs.maxTextureDimension === "number" ? rawArgs.maxTextureDimension : NaN } : {}),
         autoRig: rawArgs.autoRig === true,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
