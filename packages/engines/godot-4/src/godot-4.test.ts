@@ -28,6 +28,8 @@ import {
   scanGodotScriptsForUnsafeApis,
 } from "./index.js";
 
+import { GodotSandboxUnavailableError, versionFromGodotProbe } from "./runner.js";
+
 function buildTestZip(entries: Array<{ name: string; data: Buffer; deflate?: boolean; corruptCrc?: boolean }>): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
@@ -122,6 +124,14 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     expect(diagnoseGodotBuild(parseGodotVersion("4.4.stable.mono.official.12345"))).toBe("mono");
     expect(diagnoseGodotBuild(parseGodotVersion("4.4.stable.custom_build.12345"))).toBe("custom");
     expect(diagnoseGodotBuild(parseGodotVersion("not-godot"))).toBe("unknown");
+  });
+
+  it("distinguishes a failed sandbox probe and noise from an actual Godot version", () => {
+    const denied = "sandbox-exec: sandbox_apply: Operation not permitted";
+    expect(() => versionFromGodotProbe({ exitCode: 71, output: denied })).toThrow(GodotSandboxUnavailableError);
+    expect(versionFromGodotProbe({ exitCode: 126, output: "4.3.stable.official.12345" })).toBeNull();
+    expect(versionFromGodotProbe({ exitCode: 0, output: "unknown command output" })).toBeNull();
+    expect(versionFromGodotProbe({ exitCode: 0, output: "4.3.stable.official.12345\nwarning: locale unavailable" })).toBe("4.3.stable.official.12345");
   });
 
   it("discovers Godot across explicit path, GODOT_PATH, Windows release names (newest first, skipping _console), Scoop, WinGet & Steam VDF", async () => {

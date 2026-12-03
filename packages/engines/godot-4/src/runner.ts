@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { parseGodotVersion } from "./discovery.js";
 
 export class GodotSandboxUnavailableError extends Error {
   constructor(message: string) {
@@ -601,6 +602,22 @@ export async function runGodotProcess(
   }
 }
 
+export function versionFromGodotProbe(result: Pick<GodotProcessResult, "exitCode" | "output">): string | null {
+  const output = stripVTControlCharacters(result.output);
+  if (result.exitCode !== 0) {
+    if (/^\s*sandbox-exec:\s*sandbox_apply:/m.test(output)) {
+      throw new GodotSandboxUnavailableError("macOS could not apply the Godot sandbox for the version probe.");
+    }
+    return null;
+  }
+  const lines = output.trim().split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const version = parseGodotVersion(line);
+    if (version) return version.raw;
+  }
+  return null;
+}
+
 export async function readGodotExecutableVersion(
   executable: string,
   signal?: AbortSignal,
@@ -611,7 +628,7 @@ export async function readGodotExecutableVersion(
     sandbox: { writableDirs: [] },
     requireOsSandbox: false,
   });
-  return res.output.trim().split(/\r?\n/).pop()?.trim() || null;
+  return versionFromGodotProbe(res);
 }
 
 async function assertNoSymlinkSegments(projectDir: string, relPath: string): Promise<void> {

@@ -557,7 +557,7 @@ export function createPathSurface(
   const look: CinemaLookPreset = opts.look ?? "stylized-cel";
   const surfaceStyle: PathSurfaceStyle = opts.surfaceStyle ?? "pbr-asphalt";
   const isStylizedCircuit = surfaceStyle === "stylized-circuit";
-  const materialMode = opts.materialMode ?? (look === "unbound-neon" ? "pbr" : "cel");
+  const materialMode = opts.materialMode ?? (look === "stylized-cel" ? "cel" : "pbr");
   const lighting = opts.lighting ?? getCelLightingController(scene);
   const hw = curve.roadHalfWidth;
   const roadWidth = hw * 2;

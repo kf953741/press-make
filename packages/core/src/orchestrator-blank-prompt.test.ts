@@ -26,6 +26,15 @@ function makeProject(overrides: Partial<ProjectMeta>): ProjectMeta {
 }
 
 describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
+  it("keeps a project's requested 3D art medium and lighting on a non-visual edit", () => {
+    const result = resolveInvokedSkills("Adjust the interaction cooldown", [], makeProject({
+      lookPreset: "standard-pbr",
+      sceneAuditPolicy: { artMedium: "paper", lighting: "nocturnal", setting: "land" },
+    }));
+    expect(result.block).toContain('preset="standard-pbr" ibl="night-city"');
+    expect(result.block).toContain('artMedium="paper"');
+    expect(result.block).toContain("layered cut edges");
+  });
   it("injects Phase 4 Three.js world-craft guidance into fresh Three.js blank turns while preserving original blank & ExperienceProbe instructions", () => {
     const prompt = buildSystemPrompt(
       makeProject({ engineId: "three-3d", skeletonId: "blank", name: "Amalfi Sunset Drift" }),
@@ -161,6 +170,7 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
       resolveLookSpecForPrompt("3D clay pottery on a wheel", "three-3d"),
       neonSpec,
       getLookSpecForPreset("standard-pbr"),
+      resolveLookSpecForPrompt("3D cinematic realism service bay of concrete and weathered steel", "three-3d"),
       godotSpec,
       getLookSpecForPreset("godot-forward-plus", { iblPreset: "night-city" }),
     ]) {

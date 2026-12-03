@@ -813,8 +813,8 @@ export function createCodeDiff(context: CodeDiffContext) {
 
     dom.diffFilmstripMeta.textContent =
       targets.length === 2
-        ? `对比 v${fromRev} ↔ v${toRev} 实机验收帧 · 点击任意缩略图放大检视`
-        : `v${toRev} 实机验收帧 · 点击任意缩略图放大检视`;
+        ? `对比 v${fromRev} ↔ v${toRev} 自动试玩帧 · 点击任意缩略图放大检视`
+        : `v${toRev} 自动试玩帧 · 点击任意缩略图放大检视`;
     dom.diffFilmstripGrid.replaceChildren();
 
     for (const item of results) {
@@ -854,17 +854,19 @@ export function createCodeDiff(context: CodeDiffContext) {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "diff-filmstrip-thumb";
+          btn.setAttribute("aria-label", `放大 ${item.roleLabel} ${frame.label}`);
           const img = document.createElement("img");
           img.src = frame.dataUrl;
-          img.alt = `${item.roleLabel} ${frame.label}`;
+          img.alt = "";
           const cap = document.createElement("span");
           cap.textContent = frame.label;
           btn.append(img, cap);
           btn.addEventListener("click", () => {
-            context.assets.openAssetLightbox(
+            context.assets.openInspectionLightbox(
               `${item.roleLabel} · ${frame.label}`,
-              `双端实机验收关键帧`,
+              "自动试玩原图 · 手机为模拟触控",
               frame.dataUrl,
+              btn,
             );
           });
           thumbs.appendChild(btn);

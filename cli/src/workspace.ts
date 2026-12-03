@@ -200,7 +200,7 @@ export async function runCliCommand(
         "  pressmake init <dir> [--name <title>] [--prompt <idea>] [--skeleton ...]",
         "  pressmake status [dir]",
         "  pressmake build [dir]",
-        "  pressmake playtest [dir] [--seed 42] [--json] [--require-quality deliverable|playable_needs_polish]",
+        "  pressmake playtest [dir] [--seed 42] [--json] [--measure-frame-cadence] [--require-quality deliverable|playable_needs_polish]",
         "  pressmake commit [dir] [--message <summary>]",
         "  pressmake tune [dir] <key=value>...",
         "  pressmake rollback [dir] <targetRevision>",
@@ -323,7 +323,8 @@ export async function runCliCommand(
     }
 
     if (cmd === "playtest") {
-      const { dir, values, asJson } = parseProjectArgs(rest, ["--seed", "--require-quality"], true);
+      const { dir, values, asJson, enabledFlags } = parseProjectArgs(rest, ["--seed", "--require-quality"], true, ["--measure-frame-cadence"]);
+      const measureFrameCadence = enabledFlags.has("--measure-frame-cadence");
       const qualityFlag = values.get("--require-quality");
       const requireQuality = qualityFlag === undefined ? undefined : QualityTierSchema.safeParse(qualityFlag);
       if (requireQuality && !requireQuality.success) {
@@ -386,6 +387,7 @@ export async function runCliCommand(
           startSceneId: profile.defaultSceneId,
           evidenceOutputDir: evDir,
           evidenceBaseDir: ctx.store.storeRoot,
+          ...(measureFrameCadence ? { measureFrameCadence } : {}),
         });
         const passed = evidence.assertions.filter((a) => a.passed).length;
         const qa = evidence.qualityAssessment;
@@ -406,6 +408,12 @@ export async function runCliCommand(
                 qualityAssessment: qa ?? null,
                 experienceProbe: evidence.experienceProbe ?? null,
                 evidenceDir: evDir,
+                ...(measureFrameCadence ? { frameCadence: evidence.environments.map(e => ({
+                  viewport: e.viewportId, viewportWidth: e.viewportWidth, viewportHeight: e.viewportHeight,
+                  browserVersion: e.browserVersion, gpuBackend: e.gpuBackend, renderMode: e.renderMode,
+                  sample: e.frameCadence ?? null, actionSample: e.actionFrameCadence ?? null,
+                  gameplayCanvasSize: e.gameplayCanvasSize ?? null,
+                })) } : {}),
               },
               null,
               2,
@@ -420,6 +428,14 @@ export async function runCliCommand(
             `  artifactLabel: ${sealed.artifactDigestLabel}`,
             `  assertions:    ${passed}/${evidence.assertions.length}`,
             ...(qa ? [`  engineering:   ${qa.tier} (${qa.score0to10}/10, backend=${qa.renderBackend})`] : []),
+            ...(measureFrameCadence ? evidence.environments.map(e => {
+              const format = (f: typeof e.frameCadence | typeof e.actionFrameCadence) =>
+                f ? `rAF p50=${f.medianFrameIntervalMs}ms p95=${f.p95FrameIntervalMs}ms` +
+                  (f.worstFrameIntervalMs !== undefined ? `, worst=${f.worstFrameIntervalMs}ms` : "") +
+                  `; >33ms ${f.over33ms}/${f.intervals}` +
+                  (f.over50ms !== undefined ? `, >50ms ${f.over50ms}/${f.intervals}` : "") : "unavailable";
+              return `  cadence [${e.viewportId}]: idle-playing ${format(e.frameCadence)}; representative action ${format(e.actionFrameCadence)}`;
+            }) : []),
             `  frames:        ${evidence.contactSheetPaths.length} PNG(s) in ${evDir}/frames`,
             ...evidence.assertions
               .filter((a) => !a.passed)
@@ -810,10 +826,11 @@ export async function runCliCommand(
   }
 }
 
-function parseProjectArgs(args: readonly string[], valueFlags: readonly string[], allowJson = false) {
+function parseProjectArgs(args: readonly string[], valueFlags: readonly string[], allowJson = false, booleanFlags: readonly string[] = []) {
   const hasDir = args[0] !== undefined && !args[0].startsWith("-");
   const dir = hasDir ? args[0]! : ".";
   const values = new Map<string, string>();
+  const enabledFlags = new Set<string>();
   let asJson = false;
   for (let i = hasDir ? 1 : 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -827,6 +844,13 @@ function parseProjectArgs(args: readonly string[], valueFlags: readonly string[]
       asJson = true;
       continue;
     }
+    if (booleanFlags.includes(flag)) {
+      const next = args[i + 1];
+      if (eq !== -1 || (next !== undefined && !next.startsWith("-"))) throw new Error(`${flag} does not take a value`);
+      if (enabledFlags.has(flag)) throw new Error(`Duplicate option: ${flag}`);
+      enabledFlags.add(flag);
+      continue;
+    }
     if (!valueFlags.includes(flag)) throw new Error(`Unexpected argument: ${arg}`);
     if (values.has(flag)) throw new Error(`Duplicate option: ${flag}`);
     const rawValue = eq === -1 ? args[++i] : arg.slice(eq + 1);
@@ -836,7 +860,7 @@ function parseProjectArgs(args: readonly string[], valueFlags: readonly string[]
     }
     values.set(flag, value);
   }
-  return { dir, values, asJson };
+  return { dir, values, asJson, enabledFlags };
 }
 
 function readFlag(args: readonly string[], flag: string): string | undefined {

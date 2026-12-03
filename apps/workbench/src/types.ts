@@ -448,6 +448,7 @@ export interface RevisionEvidenceResponse {
   revision: RevisionRecord;
   evidence: PlaytestEvidence;
   frames: Array<{ name: string; dataUrl: string }>;
+  auditFrames?: Array<{ name: string; dataUrl: string; tick: number }>;
 }
 
 export interface RevisionDiffSummary {
@@ -881,7 +882,7 @@ export interface PressMakeDesktopBridge {
     targetPath: string;
     writeCredits?: true;
   }): Promise<WorkshopAssetWriteResult<{ assetId: string; targetPath: string; bytes: number; creditsUpdated: boolean }>>;
-  pickLocalAssetFile?(): Promise<{ canceled: boolean; path?: string }>;
+  pickLocalAssetFile?(kind?: "model3d"): Promise<{ canceled: boolean; path?: string }>;
   generateProcedural3DProp?(req: {
     projectId: string;
     projectSessionId: string;

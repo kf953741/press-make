@@ -51,6 +51,12 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       expect(invalid.stderr).toMatch(/--json does not take a value|Unexpected argument: foo/);
       expect(invalid.stdout).toBe("");
     }
+    for (const extra of [["--measure-frame-cadence=yes"], ["--measure-frame-cadence", "--measure-frame-cadence"]]) {
+      const invalid = runCli(["playtest", absent, ...extra]);
+      expect(invalid.status).toBe(1);
+      expect(invalid.stderr).toMatch(/--measure-frame-cadence/);
+      expect(invalid.stdout).toBe("");
+    }
     expect(await readdir(tmpDir)).toEqual([]);
   });
 

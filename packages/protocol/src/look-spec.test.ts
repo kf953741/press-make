@@ -26,6 +26,64 @@ import { sha256Hex } from "./node-hash.js";
 
 describe("LookSpec schema & deterministic art-direction routing", () => {
   it.each([
+    ["3D 写实的海上救援，电影级光照，不要卡通。", undefined, "standard-pbr", undefined],
+    ["3D AAA 密室逃脱，金属与混凝土，清晰易读", undefined, "standard-pbr", undefined],
+    ["3D cyberpunk origami city puzzler with cinematic lighting", undefined, "standard-pbr", "paper"],
+    ["3A 画面的 3D 黏土冒险，角色要留下脚印", undefined, "standard-pbr", "clay"],
+    ["A PS1-style 3D dungeon puzzler with readable touch controls", undefined, "standard-pbr", "low-poly"],
+    ["3D physics puzzle. No cel-shaded visuals, use photorealistic rendering.", undefined, "standard-pbr", undefined],
+    ["3D 光影解谜", "月光下的水墨风，不要海岸", "standard-pbr", "painterly"],
+    ["3D 卡通卡丁车，3A 画面", undefined, "stylized-cel", undefined],
+    ["3D NFS neon street racer with AAA polish", undefined, "unbound-neon", undefined],
+    ["3D rooftop platformer. Do not use papercraft. Keep the movement realistic.", undefined, "stylized-cel", undefined],
+  ] as const)("keeps cross-genre art intent for %s", (brief, hint, preset, medium) => {
+    const spec = resolveLookSpecForPrompt(brief, "three-3d", hint);
+    expect(spec.presetId).toBe(preset);
+    expect(spec.artMedium).toBe(medium);
+    if (preset === "standard-pbr") {
+      expect(spec.outlines).toBe("none");
+      expect(spec.postProcess.grade).toBe("aces-clean");
+      if (medium) expect(getRecommendedArtKitMaterializeIds(spec)).toEqual([`hdri/${spec.iblPreset}`]);
+      expect(formatLookSpecPromptBlock(spec)).not.toMatch(/createCelSky|createKitbashDressing|hero_coupe/);
+      if (medium) expect(formatLookSpecPromptBlock(spec)).toContain(`artMedium="${medium}"`);
+    }
+  });
+
+  it("requests matching offline map triples for positively named cinematic surfaces only", () => {
+    const spec = resolveLookSpecForPrompt(
+      "3D puzzle with cinematic realism. Use concrete and worn steel in a service bay.", "three-3d",
+    );
+    expect(spec.realisticSurfaceFamilies).toEqual(["concrete", "dark_metal"]);
+    expect(getRecommendedArtKitMaterializeIds(spec)).toEqual([
+      "hdri/alpine-day",
+      "pbr/concrete/diff", "pbr/concrete/nor", "pbr/concrete/rough",
+      "pbr/dark_metal/diff", "pbr/dark_metal/nor", "pbr/dark_metal/rough",
+    ]);
+    expect(spec.recommendedArtKit).toContain("pbr/dark_metal_nor.jpg");
+    expect(formatLookSpecPromptBlock(spec)).toContain("normal and roughness maps are linear");
+    const negated = resolveLookSpecForPrompt(
+      "3D 写实逃脱。不要混凝土，采用磨损钢和玻璃。", "three-3d",
+    );
+    expect(negated.realisticSurfaceFamilies).toEqual(["dark_metal"]);
+    const paper = resolveLookSpecForPrompt(
+      "3D papercraft model of a concrete and worn steel service bay.", "three-3d",
+    );
+    expect(paper).toMatchObject({ artMedium: "paper", presetId: "standard-pbr" });
+    expect(getRecommendedArtKitMaterializeIds(paper)).toEqual([`hdri/${paper.iblPreset}`]);
+    const unspecified = resolveLookSpecForPrompt("3D cinematic realism rope puzzle.", "three-3d");
+    expect(getRecommendedArtKitMaterializeIds(unspecified)).toEqual([`hdri/${unspecified.iblPreset}`]);
+  });
+
+  it("keeps the same affirmative lighting in the renderer and persisted audit", () => {
+    const prompt = "3D papercraft observatory. No cyberpunk, use moonlit windows and warm task lights.";
+    const spec = resolveLookSpecForPrompt(prompt, "three-3d");
+    expect(spec).toMatchObject({ presetId: "standard-pbr", artMedium: "paper", iblPreset: "night-city" });
+    expect(resolveProjectSceneAuditPolicy(prompt, spec.presetId)).toMatchObject({ artMedium: "paper", lighting: "nocturnal" });
+    const noNight = "3D paper sculpture puzzle. Avoid cyberpunk, neon, wet night.";
+    expect(resolveProjectSceneAuditPolicy(noNight, "standard-pbr").lighting).toBe("daylight");
+  });
+
+  it.each([
     ["A moonlit cabin in the snowy woods", undefined, "nocturnal", "land"],
     ["3D 月光下的木屋", undefined, "nocturnal", "land"],
     ["A sunlit skiff that races through sea arches", "ocean-skiff-3d", "daylight", "open-water"],
@@ -42,6 +100,11 @@ describe("LookSpec schema & deterministic art-direction routing", () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     const src = await readFile(path.join(dir, "look-spec.ts"), "utf8");
     expect(src).not.toMatch(/from\s+["']node:/);
+  });
+
+  it("does not treat an opponent in an original non-racing game as a rival vehicle", () => {
+    expect(resolveBriefFidelityPolicy("3D 跟对手比拼光束解谜，电影级写实", "standard-pbr").requiresCohesiveFleet).toBe(false);
+    expect(resolveBriefFidelityPolicy("3D 卡丁车，与对手比赛", "stylized-cel").requiresCohesiveFleet).toBe(true);
   });
 
   it("routes explicit Godot 3D briefs to godot-forward-plus", () => {

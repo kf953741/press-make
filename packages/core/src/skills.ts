@@ -468,6 +468,9 @@ export function resolveInvokedSkills(
             prompt,
             ...(worldTheme ? { worldTheme } : {}),
             ...(artDirectionHint ? { artDirectionHint } : {}),
+            ...(project.sceneAuditPolicy?.artMedium ? { artMedium: project.sceneAuditPolicy.artMedium } : {}),
+            ...(project.lookPreset === "standard-pbr" && project.sceneAuditPolicy?.lighting === "nocturnal"
+              ? { iblPreset: "night-city" } : {}),
           })
         : resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
     : undefined;

@@ -8,7 +8,7 @@ import {
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
-import { evidenceFrameLabel, selectPlayableEvidenceFrames } from "./evidence.js";
+import { auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
@@ -1004,7 +1004,8 @@ export function createStreamView(context: StreamViewContext) {
       vtag.className = "vtag";
       vtag.textContent = `v${rev.revision}`;
       const label = document.createElement("span");
-      const evidenceLabel = rev.artifactSourceRev ? "沿用试玩结果" : "已自动试玩通过";
+      const proof = summarizeRevisionEvidence(evidence?.evidence);
+      const evidenceLabel = rev.artifactSourceRev && evidence ? `沿用：${proof.label}` : proof.label;
       label.textContent = `${evidenceLabel} · 截图详情 ${isOpen ? "▾" : "›"}`;
       proofBtn.append(dot, vtag, label);
       proofBtn.addEventListener("click", () => {
@@ -1070,15 +1071,41 @@ export function createStreamView(context: StreamViewContext) {
           const displayed = playableFrames.length
             ? playableFrames.map(f => ({ label: evidenceFrameLabel(f.name), dataUrl: f.dataUrl }))
             : context.revisions.selectFourEvidenceFrames(cached.frames);
-          for (const frame of displayed) {
-            const box = document.createElement("div");
+          for (const frame of [...displayed, ...auditedActionEvidenceFrames(cached)]) {
+            const box = document.createElement("button");
+            box.type = "button";
             box.className = "pthumb";
+            box.setAttribute("aria-label", "放大 " + frame.label);
             const img = document.createElement("img");
             img.src = frame.dataUrl;
-            img.alt = frame.label;
+            img.alt = "";
             const cap = document.createElement("span");
             cap.textContent = frame.label;
             box.append(img, cap);
+            const draftFeedback = rev.revision !== snap.pointers.previewRev ? undefined : () => {
+              if (!shell.isCurrentWorkspaceRevision(snap)) {
+                shell.showToast("当前试玩版本已变更，请打开最新版本的试玩帧。");
+                return;
+              }
+              const attachment = context.turns.addComposerDataUrlAttachment(
+                frame.dataUrl, `v${rev.revision}-${frame.label}.png`,
+              );
+              if (!attachment.ok) {
+                shell.showToast(attachment.reason);
+                return;
+              }
+              context.assets.closeAssetLightbox();
+              if (dom.composerInput.value.trim()) dom.composerInput.focus();
+              else context.turns.setComposerPromptText(
+                `请看附件中 v${rev.revision} 的「${frame.label}」这帧。保留原有玩法；我实际遇到的问题是：`,
+              );
+            };
+            box.addEventListener("click", () => {
+              context.assets.openInspectionLightbox(
+                `v${rev.revision} · ${frame.label}`, "自动试玩原图 · 手机为模拟触控",
+                frame.dataUrl, box, draftFeedback,
+              );
+            });
             thumbs.appendChild(box);
           }
           drawer.appendChild(thumbs);
@@ -1088,8 +1115,14 @@ export function createStreamView(context: StreamViewContext) {
           const passed = cached.evidence.assertions.filter((a) => a.passed).length;
           const total = cached.evidence.assertions.length;
           const leftTxt = document.createElement("span");
-          leftTxt.textContent = `检查通过 ${passed}/${total} · ${cached.frames.length} 帧`;
+          leftTxt.textContent = `自动断言 ${passed}/${total} · ${cached.frames.length} 帧 · 点击看原图`;
           meta.append(leftTxt);
+          if (proof.qualityGaps.length) {
+            const gaps = document.createElement("p");
+            gaps.className = "agent-muted";
+            gaps.textContent = "待验证：" + proof.qualityGaps.join("、");
+            drawer.appendChild(gaps);
+          }
           const probe = cached.evidence.experienceProbe;
           if (probe) {
             const intent = document.createElement("p");
@@ -1106,11 +1139,7 @@ export function createStreamView(context: StreamViewContext) {
               const userAttachments = playableFrames.map((frame, index) => ({
                 id: "proof-v" + rev.revision + "-" + index, name: frame.name, mediaType: "image/png" as const, dataUrl: frame.dataUrl,
               }));
-              const prompt = [
-                "请按这款游戏自己的题意，打磨当前可玩场景。附件依次是 " + playableFrames.map(f => evidenceFrameLabel(f.name)).join("、") + "。",
-                probe ? "代表动作：" + probe.action + "。预期可见结果：" + probe.expected : "",
-                "从截图找出对构图、可读性或操作反馈影响最大的具体缺陷，改进实际游戏，在桌面和触屏复验。保留已有规则、素材授权和可玩进度。",
-              ].filter(Boolean).join("\n");
+              const prompt = buildPlaytestPolishPrompt(cached.evidence, playableFrames);
               void context.turns.runAiAgentTurn(prompt, {
                 userAttachments, onStarted: () => addNote("user", "用试玩画面打磨 v" + rev.revision, { userAttachments }),
               });

@@ -6,7 +6,7 @@ import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { probeHalfFloatTargets } from "./half-float-targets.js";
 
-export type CinemaLookPreset = "stylized-cel" | "unbound-neon";
+export type CinemaLookPreset = "stylized-cel" | "unbound-neon" | "standard-pbr";
 
 export type RenderCapabilityTier =
   | "high-desktop"
@@ -86,6 +86,7 @@ export interface CinemaPostTelemetry {
   readonly actionIntensity: number;
   readonly avgFrameTimeMs: number;
   readonly fallbackReason: string | null;
+  readonly adaptiveQuality: "disabled" | "sampling" | "trial-lower-tier" | "paused-unchanged-cadence";
 }
 
 export interface CinemaPostPipelineOptions {
@@ -94,6 +95,8 @@ export interface CinemaPostPipelineOptions {
   readonly width?: number;
   readonly height?: number;
   readonly dpr?: number;
+  /** Set false when another integration owns the renderer's output viewport or drawing buffer. */
+  readonly manageOutputSize?: boolean;
   readonly exposure?: number;
   readonly reducedMotion?: boolean;
   readonly bloomStrength?: number;
@@ -103,6 +106,7 @@ export interface CinemaPostPipelineOptions {
   readonly frameBudgetMs?: number;
   readonly downgradeWindowFrames?: number;
   readonly downgradeCooldownFrames?: number;
+  /** Fires when a lower tier is tried. The renderer can revert an ineffective trial. */
   readonly onTierDowngrade?: (
     nextTier: RenderCapabilityTier,
     prevTier: RenderCapabilityTier,
@@ -145,6 +149,12 @@ const PRESET_DEFAULTS: Readonly<Record<CinemaLookPreset, PresetBloomDefaults>> =
     bloomStrength: 0.30,
     bloomRadius: 0.36,
     bloomThreshold: 1.34,
+  },
+  "standard-pbr": {
+    exposure: 1.0,
+    bloomStrength: 0.12,
+    bloomRadius: 0.36,
+    bloomThreshold: 1.65,
   },
 };
 
@@ -392,7 +402,7 @@ function getNextLowerTier(tier: RenderCapabilityTier): RenderCapabilityTier | nu
 
 /**
  * Unified linear HDR post-processing pipeline:
- * RenderPass -> half-res UnrealBloomPass -> preset color-grade/lens ShaderPass -> single OutputPass (ACESFilmic).
+ * RenderPass -> half-res UnrealBloomPass -> optional color-grade/lens pass -> single OutputPass (ACESFilmic).
  * Probing WebGL2 float FBO & MSAA gracefully; falls back cleanly to direct renderer.render(scene, camera)
  * on headless/mock WebGL or low-capability devices, with automatic rolling frame-budget tier downgrade.
  */
@@ -448,6 +458,7 @@ export function createCinemaPostPipeline(
 
   let viewportWidth = initialSize.width;
   let viewportHeight = initialSize.height;
+  let outputSizeSpecified = opts?.width !== undefined && opts?.height !== undefined;
   let rawDpr = opts?.dpr ?? (() => {
     try {
       return typeof renderer.getPixelRatio === "function" ? renderer.getPixelRatio() || 1 : 1;
@@ -466,6 +477,8 @@ export function createCinemaPostPipeline(
   let contextLost = false;
 
   let composer: EffectComposer | null = null;
+  let composerDpr = 1;
+  let appliedPostSize: { width: number; height: number; dpr: number; bloomScale: number } | null = null;
   const composerTargets = new WeakSet<THREE.WebGLRenderTarget>();
   let renderPass: RenderPass | null = null;
   let bloomPass: UnrealBloomPass | null = null;
@@ -483,6 +496,9 @@ export function createCinemaPostPipeline(
   let frameRingCount = 0;
   let framesSinceDowngrade = cooldownFrames;
   let lastRenderWallMs: number | null = null;
+  let downgradeTrial: { previousTier: RenderCapabilityTier; avgBeforeMs: number } | null = null;
+  let adaptivePaused = false;
+  let recoveredFrameCount = 0;
 
   const getActiveConfig = (): RenderTierConfig => RENDER_TIER_CONFIGS[tier];
   const samplesForTier = () => caps.samples.find(count => count <= getActiveConfig().msaaSamples) ?? 0;
@@ -501,8 +517,10 @@ export function createCinemaPostPipeline(
     if (active && cfg.bloomEnabled) {
       if (preset === "unbound-neon") {
         targetBloom = (baseBloomStrength + boostAmount * 0.10 + driftAmount * 0.04) * cfg.bloomStrengthScale;
-      } else {
+      } else if (preset === "stylized-cel") {
         targetBloom = (baseBloomStrength + actionIntensity * 0.05) * cfg.bloomStrengthScale;
+      } else {
+        targetBloom = baseBloomStrength * cfg.bloomStrengthScale;
       }
     }
     currentBloomStrength = Number(targetBloom.toFixed(4));
@@ -533,15 +551,42 @@ export function createCinemaPostPipeline(
     }
   };
 
+  const outputSize = new THREE.Vector2();
+  const resizeOutput = (): void => {
+    if (!outputSizeSpecified || opts?.manageOutputSize === false || contextLost ||
+        typeof renderer.setDrawingBufferSize !== "function") return;
+    const cfg = getActiveConfig();
+    // The compositor's scene target is scaled independently. Keep its final canvas
+    // sharp; for direct rendering honor the tier's rendering budget on the canvas.
+    const scale = composer ? 1 : cfg.renderScale;
+    const width = Math.max(1, Math.floor(viewportWidth * scale));
+    const height = Math.max(1, Math.floor(viewportHeight * scale));
+    const dpr = computeEffectiveDpr();
+    renderer.getSize(outputSize);
+    if (outputSize.x === width && outputSize.y === height && renderer.getPixelRatio() === dpr) return;
+    // Unlike setPixelRatio/setSize with updateStyle=true, this does not write CSS dimensions.
+    renderer.setDrawingBufferSize(width, height, dpr);
+  };
+
   const applySizes = (): void => {
     const cfg = getActiveConfig();
     const effDpr = computeEffectiveDpr();
     const scaledW = Math.max(1, Math.floor(viewportWidth * cfg.renderScale));
     const scaledH = Math.max(1, Math.floor(viewportHeight * cfg.renderScale));
 
+    resizeOutput();
     if (composer) {
-      composer.setPixelRatio(effDpr);
-      composer.setSize(scaledW, scaledH);
+      const last = appliedPostSize;
+      if (last?.width === scaledW && last.height === scaledH && last.dpr === effDpr &&
+          last.bloomScale === cfg.bloomScale) return;
+      // EffectComposer.setPixelRatio internally calls setSize, so never call it
+      // for duplicate layout notifications or when only viewport dimensions changed.
+      const ratioChanged = composerDpr !== effDpr;
+      if (ratioChanged) {
+        composer.setPixelRatio(effDpr);
+        composerDpr = effDpr;
+      }
+      if (last?.width !== scaledW || last.height !== scaledH) composer.setSize(scaledW, scaledH);
       if (bloomPass) {
         const bloomW = Math.max(1, Math.floor(scaledW * effDpr * cfg.bloomScale));
         const bloomH = Math.max(1, Math.floor(scaledH * effDpr * cfg.bloomScale));
@@ -555,6 +600,7 @@ export function createCinemaPostPipeline(
           uRes.value.set(scaledW * effDpr, scaledH * effDpr);
         }
       }
+      appliedPostSize = { width: scaledW, height: scaledH, dpr: effDpr, bloomScale: cfg.bloomScale };
     }
   };
 
@@ -614,6 +660,7 @@ export function createCinemaPostPipeline(
       }
       composer = null;
     }
+    appliedPostSize = null;
     return screenRestored;
   };
 
@@ -652,6 +699,7 @@ export function createCinemaPostPipeline(
       );
 
       try {
+        composerDpr = renderer.getPixelRatio();
         composer = new EffectComposer(renderer, rt);
         composerTargets.add(composer.renderTarget1).add(composer.renderTarget2);
       } catch (error) {
@@ -671,8 +719,10 @@ export function createCinemaPostPipeline(
       );
       composer.addPass(bloomPass);
 
-      gradePass = preset === "unbound-neon" ? createUnboundNeonLensPass() : createStylizedCelGradePass();
-      composer.addPass(gradePass);
+      if (preset !== "standard-pbr") {
+        gradePass = preset === "unbound-neon" ? createUnboundNeonLensPass() : createStylizedCelGradePass();
+        composer.addPass(gradePass);
+      }
       outputPass = new OutputPass();
       composer.addPass(outputPass);
       applySizes();
@@ -692,12 +742,29 @@ export function createCinemaPostPipeline(
     return Number((sum / frameRingCount).toFixed(2));
   };
 
-  const setTier = (nextTier: RenderCapabilityTier): void => {
+  const applyTier = (nextTier: RenderCapabilityTier): void => {
     if (disposed) return;
     tier = nextTier;
     if (composer && composer.renderTarget1.samples !== samplesForTier()) disposeComposerInternal();
     buildComposerIfNeeded();
+    resizeOutput();
     syncUniformsAndBloom();
+  };
+
+  const resetPacingSamples = (): void => {
+    frameRingCount = 0;
+    frameRingCursor = 0;
+    framesSinceDowngrade = 0;
+  };
+  const resetAdaptiveQuality = (): void => {
+    resetPacingSamples();
+    downgradeTrial = null;
+    adaptivePaused = false;
+    recoveredFrameCount = 0;
+  };
+  const setTier = (nextTier: RenderCapabilityTier): void => {
+    resetAdaptiveQuality();
+    applyTier(nextTier);
   };
 
   const recordFrameTimeMs = (frameTimeMs: number): void => {
@@ -710,19 +777,39 @@ export function createCinemaPostPipeline(
     if (frameRingCount < windowFrames) frameRingCount += 1;
     framesSinceDowngrade += 1;
 
+    if (adaptivePaused) {
+      // A new full window of within-budget frames re-arms future trials.
+      // A display cap or continuing CPU stall cannot cause an endless cycle.
+      recoveredFrameCount = frameTimeMs <= frameBudgetMs ? recoveredFrameCount + 1 : 0;
+      if (recoveredFrameCount >= windowFrames) resetAdaptiveQuality();
+      return;
+    }
     if (!autoDowngrade || frameRingCount < windowFrames || framesSinceDowngrade < cooldownFrames) {
       return;
     }
 
     const avgMs = computeRollingAvgMs();
+    if (downgradeTrial) {
+      const trial = downgradeTrial;
+      downgradeTrial = null;
+      const meaningfulGainMs = Math.max(2, trial.avgBeforeMs * 0.08);
+      if (avgMs > frameBudgetMs && trial.avgBeforeMs - avgMs < meaningfulGainMs) {
+        // Interval is evidence of pacing, not of GPU load. If it did not
+        // respond to fewer pixels, restore authored quality instead of
+        // repeatedly degrading the picture.
+        applyTier(trial.previousTier);
+        adaptivePaused = true;
+        resetPacingSamples();
+        return;
+      }
+    }
     if (avgMs > frameBudgetMs) {
       const nextTier = getNextLowerTier(tier);
       if (nextTier) {
         const prevTier = tier;
-        frameRingCount = 0;
-        frameRingCursor = 0;
-        framesSinceDowngrade = 0;
-        setTier(nextTier);
+        downgradeTrial = { previousTier: prevTier, avgBeforeMs: avgMs };
+        resetPacingSamples();
+        applyTier(nextTier);
         opts?.onTierDowngrade?.(nextTier, prevTier, avgMs);
       }
     }
@@ -740,9 +827,9 @@ export function createCinemaPostPipeline(
     contextLost = false;
     caps = probePostCapabilities(renderer);
     lastRenderWallMs = null;
-    frameRingCount = 0;
-    frameRingCursor = 0;
+    resetAdaptiveQuality();
     buildComposerIfNeeded();
+    resizeOutput();
     syncUniformsAndBloom();
   };
   const canvas = renderer.domElement;
@@ -750,6 +837,7 @@ export function createCinemaPostPipeline(
   canvas?.addEventListener?.("webglcontextrestored", onContextRestored);
 
   buildComposerIfNeeded();
+  resizeOutput();
   syncUniformsAndBloom();
 
   return {
@@ -767,11 +855,16 @@ export function createCinemaPostPipeline(
       return outputPass;
     },
     resize(width: number, height: number, dpr?: number): void {
-      if (disposed) return;
+      if (disposed || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      const previousWidth = viewportWidth, previousHeight = viewportHeight, previousDpr = computeEffectiveDpr();
+      outputSizeSpecified = true;
       viewportWidth = Math.max(1, Math.floor(width));
       viewportHeight = Math.max(1, Math.floor(height));
       if (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) {
         rawDpr = dpr;
+      }
+      if (viewportWidth !== previousWidth || viewportHeight !== previousHeight || computeEffectiveDpr() !== previousDpr) {
+        resetAdaptiveQuality();
       }
       applySizes();
     },
@@ -815,6 +908,7 @@ export function createCinemaPostPipeline(
           // Graceful runtime fallback if composer pass fails mid-frame (e.g. context loss / incomplete mock)
           const screenRestored = disposeComposerInternal(originalAutoClear);
           fallbackReason = err instanceof Error ? err.message : "composer-render-failed";
+          resizeOutput();
           syncUniformsAndBloom();
           if (screenRestored && !contextLost) renderer.render(scene, camera);
         }
@@ -823,13 +917,12 @@ export function createCinemaPostPipeline(
         renderer.render(scene, camera);
       }
 
-      // Feed rolling unclamped frame-time budget tracker
+      // The simulation/shader dt may be fixed or clamped. Only an explicit
+      // un-clamped sample or the interval between actual renders describes pacing.
       const sampleMs =
         typeof unclampedFrameTimeMs === "number" && Number.isFinite(unclampedFrameTimeMs)
           ? unclampedFrameTimeMs
-          : typeof dt === "number" && Number.isFinite(dt) && dt > 0
-            ? dt * 1000
-            : wallDeltaMs;
+          : wallDeltaMs;
       if (sampleMs > 0) {
         recordFrameTimeMs(sampleMs);
       }
@@ -847,6 +940,8 @@ export function createCinemaPostPipeline(
         actionIntensity,
         avgFrameTimeMs: computeRollingAvgMs(),
         fallbackReason,
+        adaptiveQuality: !autoDowngrade ? "disabled" : adaptivePaused ? "paused-unchanged-cadence"
+          : downgradeTrial ? "trial-lower-tier" : "sampling",
       };
     },
     dispose(): void {

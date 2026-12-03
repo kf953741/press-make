@@ -76,6 +76,7 @@ export interface WorldPresentationOptions {
   readonly width?: number;
   readonly height?: number;
   readonly dpr?: number;
+  readonly manageOutputSize?: boolean;
   readonly exposure?: number;
   readonly reducedMotion?: boolean;
   readonly autoDowngrade?: boolean;
@@ -291,7 +292,7 @@ function resolveSkyMood(
     return preset;
   }
   if (preset === "golden-coast") return "golden-hour";
-  return look === "unbound-neon" ? "night-city" : "golden-hour";
+  return look === "unbound-neon" ? "night-city" : look === "standard-pbr" ? "alpine-day" : "golden-hour";
 }
 
 /**
@@ -724,6 +725,7 @@ export function createWorldPresentation(
     ...(opts.width !== undefined ? { width: opts.width } : {}),
     ...(opts.height !== undefined ? { height: opts.height } : {}),
     ...(opts.dpr !== undefined ? { dpr: opts.dpr } : {}),
+    ...(opts.manageOutputSize !== undefined ? { manageOutputSize: opts.manageOutputSize } : {}),
     ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
     ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
     ...(opts.autoDowngrade !== undefined ? { autoDowngrade: opts.autoDowngrade } : {}),
@@ -783,7 +785,7 @@ export function createWorldPresentation(
     const fogColor = new THREE.Color(opts.fogColor ?? pal.fogHex);
     scene.fog = new THREE.FogExp2(fogColor, opts.fogDensity ?? pal.fogDensity);
   }
-  if (!scene.background && look === "unbound-neon") {
+  if (!scene.background && look !== "stylized-cel") {
     scene.background = new THREE.Color(opts.fogColor ?? pal.fogHex);
   }
   const worldFog = scene.fog;

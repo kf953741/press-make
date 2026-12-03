@@ -1,25 +1,77 @@
 // Opt-in live evaluation. Run after pnpm build. Each invocation preserves one complete project.
 // node evals/generation/run.mjs --case evidence-desk --out /absolute/new-run-directory
+// node evals/generation/run.mjs --plan-only --case evidence-desk --expect-source-head HEAD
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { parseArgs } from "node:util";
-import { CodexCodingSession } from "@pressmake/agent";
-import { PlaywrightPlaytestRunner } from "@pressmake/playtest";
-import { StudioHost } from "@pressmake/studio-host";
 
 const { values } = parseArgs({ options: {
   case: { type: "string" }, out: { type: "string" }, model: { type: "string" },
   effort: { type: "string" }, direction: { type: "string" }, "timeout-minutes": { type: "string", default: "12" },
+  "cases-file": { type: "string" }, "expect-source-head": { type: "string" },
+  "plan-only": { type: "boolean" },
 } });
-const cases = JSON.parse(await readFile(new URL("./cases.json", import.meta.url), "utf8"));
-const item = cases.find(entry => entry.id === values.case);
+const cases = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
+const matches = Array.isArray(cases) ? cases.filter(entry => entry?.id === values.case) : [];
+const item = matches.length === 1 ? matches[0] : undefined;
 const minutes = Number(values["timeout-minutes"]);
-if (!values.out || !item || !Number.isFinite(minutes) || minutes <= 0 || minutes > 60) {
-  throw new Error("Pass --case <id from cases.json>, --out <new directory>, and optionally --timeout-minutes 1..60.");
+const planOnly = values["plan-only"] === true;
+const model = values.model ?? "gpt-6.2-sol";
+const effort = values.effort ?? "xhigh";
+if ((!planOnly && !values.out) || !item || ![item.id, item.prompt, item.watchFor].every(value => typeof value === "string" && value.trim()) ||
+    !Number.isFinite(minutes) || minutes <= 0 || minutes > 60) {
+  throw new Error("Pass --case <unique id from cases.json>, --out <new directory>, or --plan-only; optionally --timeout-minutes 1..60.");
 }
-const direction = values.direction ? (await readFile(values.direction, "utf8")).trim() : "";
+if (planOnly && !values["expect-source-head"]) {
+  throw new Error("--plan-only requires --expect-source-head <commit>.");
+}
+if (planOnly && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
+  throw new Error("--model must be a nonempty model ID without whitespace.");
+}
+if (planOnly && !["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)) {
+  throw new Error("--effort must be none, minimal, low, medium, high, xhigh, or max; provider-specific support is not checked offline.");
+}
+const git = (...args) => execFileSync("git", args, {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim();
+const sourceHead = git("rev-parse", "HEAD");
+const sourceDirty = Boolean(git("status", "--porcelain"));
+if (values["expect-source-head"]) {
+  const expected = git("rev-parse", "--verify", "--end-of-options", values["expect-source-head"] + "^{commit}");
+  if (expected !== sourceHead || sourceDirty) throw new Error("The benchmark requires a clean checkout of the expected source commit. Build each comparison side in its own worktree.");
+}
+const directionBytes = values.direction !== undefined ? await readFile(values.direction) : null;
+const direction = directionBytes === null ? "" : new TextDecoder("utf-8", { fatal: planOnly, ignoreBOM: true }).decode(directionBytes).trim();
+if (planOnly && directionBytes !== null && !direction) {
+  throw new Error("--direction must contain nonempty UTF-8 text.");
+}
+const prompt = direction ? item.prompt + "\n\n制作指导\n" + direction : item.prompt;
+const sha256 = (value) => createHash("sha256").update(value, "utf8").digest("hex");
+const canonicalJson = (value) => {
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (value !== null && typeof value === "object") {
+    return "{" + Object.keys(value).sort().map((key) => JSON.stringify(key) + ":" + canonicalJson(value[key])).join(",") + "}";
+  }
+  return JSON.stringify(value);
+};
+const identity = {
+  sourceHead, sourceDirty, model, effort, externalMedia: false, maxRepairRounds: 2, timeoutMinutes: minutes,
+  directionHash: direction ? sha256(direction) : null,
+  caseHash: sha256(canonicalJson(item)),
+  promptHash: sha256(prompt),
+};
+const inputHash = sha256(canonicalJson(identity));
+if (planOnly) {
+  console.log(JSON.stringify({
+    schemaVersion: 1, status: "plan-only", providerInvoked: false, case: item.id, ...identity, inputHash,
+  }, null, 2));
+  process.exit(0);
+}
+
+// Keep plan-only usable on an unbuilt checkout with no app or provider dependencies.
+const [{ CodexCodingSession }, { PlaywrightPlaytestRunner }, { StudioHost }] = await Promise.all([
+  import("@pressmake/agent"), import("@pressmake/playtest"), import("@pressmake/studio-host"),
+]);
 const root = path.resolve(values.out);
 await mkdir(path.dirname(root), { recursive: true });
 await mkdir(root);
@@ -31,7 +83,7 @@ const host = new StudioHost({
   playtest: runner,
   externalStagingBaseDir: staging,
   codingSessionFactory: async options => new CodexCodingSession({
-    modelId: values.model ?? "gpt-6.2-sol", reasoningEffort: values.effort ?? "xhigh",
+    modelId: model, reasoningEffort: effort,
     engineId: options.project.engineId, projectDir: options.workspaceDir,
     initialSnapshot: options.initialSnapshot, sandboxBaseDir: staging,
     webSearchMode: "disabled", imageGenerationEnabled: false,
@@ -40,18 +92,19 @@ const host = new StudioHost({
 });
 const started = Date.now();
 const report = {
-  case: item, model: values.model ?? "gpt-6.2-sol", effort: values.effort ?? "xhigh",
-  externalMedia: false, maxRepairRounds: 2, timeoutMinutes: minutes,
-  sourceHead: execFileSync("git", ["rev-parse", "HEAD"], {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim(),
-  sourceDirty: Boolean(execFileSync("git", ["status", "--porcelain"], {cwd: new URL("../../", import.meta.url), encoding: "utf8"}).trim()),
-  directionHash: direction ? createHash("sha256").update(direction).digest("hex") : null,
+  case: item, ...identity, inputHash,
   toolCalls: {},
   status: "running", milestones: [], humanVerdict: null,
+  phaseElapsedMs: {},
+  runtimePhaseDurations: [],
 };
 host.subscribe(({ event }) => {
   if (event.type === "tool_started") {
     report.toolCalls[event.toolName] = (report.toolCalls[event.toolName] ?? 0) + 1;
     console.log("tool", event.toolName, Math.round((Date.now() - started) / 1000));
+  }
+  if (["build_finished", "playtest_finished"].includes(event.type) && Number.isFinite(event.durationMs)) {
+    report.runtimePhaseDurations.push({ event: event.type, durationMs: event.durationMs });
   }
   if (["turn_started", "validation_finished", "build_finished", "playtest_finished",
     "ai_repair_started", "turn_failed", "turn_committed"].includes(event.type)) {
@@ -59,27 +112,36 @@ host.subscribe(({ event }) => {
     console.log("stage", event.type, Math.round((Date.now() - started) / 1000));
   }
 });
+const measure = async (phase, fn) => {
+  const start = performance.now();
+  try { return await fn(); }
+  finally { report.phaseElapsedMs[phase] = Math.round(performance.now() - start); }
+};
 let timer;
 let expired = false;
 try {
-  let state = await host.createProject({
+  let state = await measure("createProject", () => host.createProject({
     targetDir: path.join(root, "game"), name: item.id,
     initialPrompt: item.prompt, autoBootstrapV1: false,
-  });
-  report.start = { engine: state.project.engineId, skeleton: state.project.skeletonId };
+  }));
+  report.start = { engine: state.project.engineId, skeleton: state.project.skeletonId,
+    lookPreset: state.project.lookPreset ?? null, worldTheme: state.project.worldTheme ?? null,
+    sceneAuditPolicy: state.project.sceneAuditPolicy ?? null };
   if (state.project.skeletonId !== "blank") {
-    await host.ensureV1Bootstrapped({ projectId: state.project.projectId });
-    state = await host.getProjectState();
+    state = await measure("bootstrap", async () => {
+      await host.ensureV1Bootstrapped({ projectId: state.project.projectId });
+      return host.getProjectState();
+    });
   }
   timer = setTimeout(() => {
     expired = true;
     void host.cancelActiveTurn({ turnToken: token }).catch(() => {});
   }, Math.max(1, minutes * 60_000 - (Date.now() - started)));
-  const result = await host.submitAgentTurn({
+  const result = await measure("submitTurn", () => host.submitAgentTurn({
     projectId: state.project.projectId, projectSessionId: state.projectSessionId,
     expectedRevision: state.pointers.previewRev ?? 0, expectedCasVersion: state.pointers.casVersion,
-    prompt: direction ? item.prompt + "\n\n制作指导\n" + direction : item.prompt, turnToken: token, maxAiRepairRounds: 2,
-  });
+    prompt, turnToken: token, maxAiRepairRounds: 2,
+  }));
   report.status = result.committed ? "playable" : expired ? "timeout" : "failed";
   report.usage = result.usage;
   report.error = result.errorMessage;
@@ -91,7 +153,7 @@ try {
   report.error = String(error);
 } finally {
   clearTimeout(timer);
-  await host.closeProject();
+  await measure("closeProject", () => host.closeProject());
   report.elapsedMs = Date.now() - started;
   await writeFile(path.join(root, "report.json"), JSON.stringify(report, null, 2) + "\n");
 }

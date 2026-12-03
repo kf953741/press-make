@@ -810,7 +810,7 @@ export function registerDesktopIpc(params: {
       throw new Error("Asset file path was not authorized via native file picker");
     }
     currentSessionFor({ ...req, projectSessionId });
-    return params.worker.call("importAndAdoptLocalAsset", { ...req, projectSessionId });
+    return params.worker.call("importAndAdoptLocalAsset", { ...req, sourceFilePath: canonicalFile, projectSessionId });
   });
 
   handle(IPC_CHANNELS.submitAgentTurn, (_ev, rawReq) => {
@@ -1179,31 +1179,43 @@ export function registerDesktopIpc(params: {
       revision: unknown;
       evidence: unknown;
       resolvedFramePaths: string[];
+      auditedActionFrames?: { path: string; sha256Hex: string; tick: number }[];
     }>("getRevisionEvidence", { ...req, projectSessionId });
     const evidenceRoot = path.join(workspaceDir, ".pressmake", "cas", "evidence");
 
     // Convert verified regular non-symlink frame PNGs into bounded data URLs in Main
     // so Renderer never reads `file://` and Main never follows symlinks outside evidenceRoot!
-    const frames: Array<{ name: string; dataUrl: string }> = [];
-    for (const framePath of res.resolvedFramePaths.slice(0, 12)) {
+    async function readFrame(framePath: string, expectedHash?: string) {
       try {
         const safePath = await assertSafeRegularFileInsideRoot(framePath, evidenceRoot);
         const st = await lstat(safePath);
-        if (!st.isFile() || st.size > 4 * 1024 * 1024) continue;
+        if (!st.isFile() || st.size > 4 * 1024 * 1024) return;
         const buf = await readFile(safePath);
-        frames.push({
+        if (expectedHash && createHash("sha256").update(buf).digest("hex") !== expectedHash) return;
+        return {
           name: path.basename(safePath),
           dataUrl: `data:image/png;base64,${buf.toString("base64")}`,
-        });
+        };
       } catch {
         // skip unreadable or non-conforming frame
       }
+    }
+    const frames = [];
+    for (const file of res.resolvedFramePaths.slice(0, 12)) {
+      const frame = await readFrame(file);
+      if (frame) frames.push(frame);
+    }
+    const auditFrames = [];
+    for (const proof of res.auditedActionFrames?.slice(0, 2) ?? []) {
+      const frame = await readFrame(proof.path, proof.sha256Hex);
+      if (frame) auditFrames.push({ ...frame, tick: proof.tick });
     }
     currentSessionFor({ ...req, projectSessionId });
     return {
       revision: res.revision,
       evidence: res.evidence,
       frames,
+      auditFrames,
     };
   });
 
@@ -2265,11 +2277,12 @@ export function registerDesktopIpc(params: {
     return { canceled: false as const, path: chosen };
   });
 
-  handle(IPC_CHANNELS.pickLocalAssetFile, async () => {
+  handle(IPC_CHANNELS.pickLocalAssetFile, async (_ev, rawKind) => {
+    const modelOnly = z.literal("model3d").optional().parse(rawKind) === "model3d";
     const result = await dialog.showOpenDialog(params.mainWindow, {
-      title: "Import Asset to Cross-Project Library",
+      title: modelOnly ? "选择要替换的 GLB 模型" : "Import Asset to Cross-Project Library",
       properties: ["openFile"],
-      filters: [
+      filters: modelOnly ? [{ name: "GLB 3D 模型", extensions: ["glb"] }] : [
         { name: "Game Assets", extensions: ["png", "jpg", "jpeg", "webp", "wav", "mp3", "ogg", "glb"] },
       ],
     });

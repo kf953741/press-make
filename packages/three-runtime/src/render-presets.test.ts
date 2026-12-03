@@ -24,8 +24,8 @@ function createMockWebGL2Renderer(opts?: {
   sampleCounts?: number[];
   incompleteSamples?: number[];
 }) {
-  const width = opts?.width ?? 1280;
-  const height = opts?.height ?? 720;
+  let width = opts?.width ?? 1280;
+  let height = opts?.height ?? 720;
   let pixelRatio = opts?.dpr ?? 1;
   let currentRt: THREE.WebGLRenderTarget | null = null;
   const renderCalls = vi.fn();
@@ -67,6 +67,11 @@ function createMockWebGL2Renderer(opts?: {
     setPixelRatio: (v: number) => {
       pixelRatio = v;
     },
+    setDrawingBufferSize: vi.fn((w: number, h: number, dpr: number) => {
+      width = w;
+      height = h;
+      pixelRatio = dpr;
+    }),
     getSize: (target: THREE.Vector2) => target.set(width, height),
     getDrawingBufferSize: (target: THREE.Vector2) =>
       target.set(Math.floor(width * pixelRatio), Math.floor(height * pixelRatio)),
@@ -292,6 +297,95 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
   });
 
   describe("createCinemaPostPipeline", () => {
+    it("downshifts on slow rendering even when simulation uses a fixed 60 Hz step", () => {
+      const { renderer } = createMockWebGL2Renderer();
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        tier: "high-desktop", frameBudgetMs: 22, downgradeWindowFrames: 10, downgradeCooldownFrames: 10,
+      });
+      // Isolate the pacing estimator from GPU behavior, which is covered separately.
+      vi.spyOn(pipeline.composer!, "render").mockImplementation(() => {});
+      let now = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+      try {
+        for (let i = 0; i <= 10; i++) {
+          now += 40;
+          pipeline.render(1 / 60);
+        }
+        expect(pipeline.getTelemetry().tier).toBe("balanced-laptop");
+      } finally {
+        clock.mockRestore();
+        pipeline.dispose();
+      }
+    });
+
+    it("scales the visible canvas independently of the scene target and allows an integration to own its output size", () => {
+      const { renderer } = createMockWebGL2Renderer({ width: 300, height: 150 });
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera();
+      const pipeline = createCinemaPostPipeline(renderer, scene, camera, { tier: "mobile-portrait" });
+      const output = new THREE.Vector2();
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([300, 150]);
+      pipeline.resize(390, 560, 2);
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([585, 840]);
+      expect(pipeline.composer?.readBuffer).toMatchObject({ width: 537, height: 772.5 });
+      pipeline.resize(390, 560, 2);
+      expect(renderer.setDrawingBufferSize).toHaveBeenCalledTimes(1);
+      pipeline.setTier("low-capability");
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([273, 392]);
+      pipeline.dispose();
+
+      const managed = createCinemaPostPipeline(renderer, scene, camera, {
+        tier: "high-desktop", width: 1280, height: 720, manageOutputSize: false,
+      });
+      managed.resize(1280, 720, 2);
+      expect(renderer.getDrawingBufferSize(output).toArray()).toEqual([273, 392]);
+      managed.dispose();
+    });
+
+    it("does not churn HDR/bloom targets when a layout observer repeats the same effective viewport", () => {
+      const { renderer } = createMockWebGL2Renderer({ width: 300, height: 150 });
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr", tier: "mobile-portrait",
+      });
+      pipeline.resize(390, 560, 2);
+      const composer = pipeline.composer!;
+      const hdr = vi.spyOn(composer, "setSize");
+      const ratio = vi.spyOn(composer, "setPixelRatio");
+      const bloom = vi.spyOn(pipeline.bloomPass!, "setSize");
+      const backingBefore = composer.readBuffer.width;
+      for (let repeat = 0; repeat < 10; repeat++) pipeline.resize(390, 560, repeat % 2 ? 3 : 2);
+      expect(hdr).not.toHaveBeenCalled();
+      expect(ratio).not.toHaveBeenCalled();
+      expect(bloom).not.toHaveBeenCalled();
+
+      pipeline.resize(420, 560, 2);
+      expect(hdr).toHaveBeenCalledTimes(1);
+      expect(ratio).not.toHaveBeenCalled();
+      expect(composer.readBuffer.width).toBeGreaterThan(backingBefore);
+      const widthAfterResize = composer.readBuffer.width;
+      pipeline.resize(420, 560, 1);
+      expect(ratio).toHaveBeenCalledTimes(1);
+      expect(composer.readBuffer.width).toBeLessThan(widthAfterResize);
+      pipeline.dispose();
+    });
+
+    it("keeps standard PBR neutral with restrained bloom and no cel or neon grading pass", () => {
+      const { renderer } = createMockWebGL2Renderer();
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "high-desktop",
+      });
+      const initialBloom = pipeline.getTelemetry().bloomStrength;
+      expect(pipeline.getTelemetry().postProcessActive).toBe(true);
+      expect(initialBloom).toBeGreaterThan(0);
+      expect(initialBloom).toBeLessThan(0.2);
+      expect(pipeline.gradePass).toBeNull();
+      expect(pipeline.composer?.passes.at(-1)?.constructor.name).toBe("OutputPass");
+      pipeline.setActionIntensity(1);
+      expect(pipeline.getTelemetry().bloomStrength).toBe(initialBloom);
+      pipeline.dispose();
+    });
+
     it("falls back cleanly to direct renderer.render when WebGL2 float FBOs are unavailable", () => {
       const { renderer, renderCalls } = createMockWebGL2Renderer({ hasFloatFbo: false });
       const scene = new THREE.Scene();
@@ -461,6 +555,47 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
 
       pipeline.dispose();
       expect(pipeline.getTelemetry().postProcessActive).toBe(false);
+    });
+
+    it("restores authored tier on unchanged cadence instead of repeatedly shedding quality", () => {
+      const { renderer } = createMockWebGL2Renderer({ hasFloatFbo: true, maxSamples: 4, width: 800, height: 450, dpr: 2 });
+      const tried = vi.fn();
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr", tier: "high-desktop", width: 800, height: 450, dpr: 2,
+        frameBudgetMs: 24, downgradeWindowFrames: 10, downgradeCooldownFrames: 10, onTierDowngrade: tried,
+      });
+      const sample = (ms: number, count: number) => {
+        for (let i = 0; i < count; i++) pipeline.recordFrameTimeMs(ms);
+      };
+      sample(50, 10);
+      expect(pipeline.getTelemetry()).toMatchObject({ tier: "balanced-laptop", adaptiveQuality: "trial-lower-tier" });
+      sample(50, 10);
+      expect(pipeline.getTelemetry()).toMatchObject({
+        tier: "high-desktop", postProcessActive: true, adaptiveQuality: "paused-unchanged-cadence",
+      });
+      pipeline.resize(800, 450, 2); // repeat notification is not a new environment.
+      sample(50, 40);
+      expect(tried).toHaveBeenCalledTimes(1);
+      sample(16, 10);
+      expect(pipeline.getTelemetry().adaptiveQuality).toBe("sampling");
+      sample(50, 10);
+      expect(tried).toHaveBeenCalledTimes(2);
+      sample(21, 10);
+      expect(pipeline.getTelemetry()).toMatchObject({ tier: "balanced-laptop", adaptiveQuality: "sampling" });
+      pipeline.dispose();
+    });
+
+    it("can further lower after a measurable improvement while a workload remains over budget", () => {
+      const { renderer } = createMockWebGL2Renderer({ hasFloatFbo: true, maxSamples: 4, width: 800, height: 450, dpr: 1 });
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        tier: "high-desktop", width: 800, height: 450, dpr: 1,
+        frameBudgetMs: 24, downgradeWindowFrames: 10, downgradeCooldownFrames: 10,
+      });
+      for (const ms of [50, 37, 20]) for (let i = 0; i < 10; i++) pipeline.recordFrameTimeMs(ms);
+      expect(pipeline.getTelemetry()).toMatchObject({
+        tier: "mobile-portrait", postProcessActive: true, adaptiveQuality: "sampling",
+      });
+      pipeline.dispose();
     });
   });
 

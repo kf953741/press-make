@@ -10,6 +10,7 @@ import {
   summarizeSceneAudits,
   type AssertionResult,
   type GameSnapshot,
+  type InputTraceStep,
   type GameplayMode,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -61,6 +62,7 @@ export interface RuntimeProbeResult {
 
 export interface GameplayCanvasProbe {
   backend: NonNullable<RuntimeEnvironmentInfo["gameplayCanvasBackend"]>;
+  size?: RuntimeEnvironmentInfo["gameplayCanvasSize"];
   vendor?: string;
   renderer?: string;
   software?: boolean;
@@ -69,13 +71,15 @@ export interface GameplayCanvasProbe {
 export function withGameplayCanvasEnvironment(
   env: RuntimeEnvironmentInfo, probe: GameplayCanvasProbe | null,
 ): RuntimeEnvironmentInfo {
-  const { gpuVendor: _vendor, gpuRenderer: _renderer, gameplayCanvasBackend: _backend, ...base } = env;
+  const { gpuVendor: _vendor, gpuRenderer: _renderer, gameplayCanvasBackend: _backend,
+    gameplayCanvasSize: _size, ...base } = env;
   return {
     ...base,
     gpuBackend: probe?.renderer?.slice(0, 80) || probe?.backend || "unknown",
     renderMode: probe?.software ? "software" : classifyRenderMode(probe?.renderer),
     webgl2Available: base.webgl2Available || probe?.backend === "webgl2",
     ...(probe ? { gameplayCanvasBackend: probe.backend } : {}),
+    ...(probe?.size ? { gameplayCanvasSize: probe.size } : {}),
     ...(probe?.vendor ? { gpuVendor: probe.vendor } : {}),
     ...(probe?.renderer ? { gpuRenderer: probe.renderer } : {}),
   };
@@ -151,6 +155,29 @@ export interface InputDeliveryBoundary {
 // Real input can arrive several frames after the start snapshot when the browser is busy.
 export const ACTION_CONTROL_END_TICK = 90;
 
+// Keep the independent idle run alive beyond a native mobile drag and CDP scheduling.
+export const SANDBOX_CONTROL_END_TICK = 64;
+
+export interface CanvasTouchDrag {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+}
+
+export function canvasTouchDragTrace(tick: number, drag: CanvasTouchDrag, width: number, height: number): InputTraceStep {
+  const fraction = (value: number, size: number) => Math.max(0, Math.min(1, value / size));
+  return {
+    tick,
+    action: "pointer_drag",
+    xRatio: fraction(drag.startX, width),
+    yRatio: fraction(drag.startY, height),
+    toXRatio: fraction(drag.endX, width),
+    toYRatio: fraction(drag.endY, height),
+  };
+}
+
+
 export function actionRecordingEndTick(startTick: number, deliveryTick?: number): number {
   return Math.max(28, Math.max(startTick, deliveryTick ?? 0) + 18);
 }
@@ -213,12 +240,8 @@ function metricsDiffer(
   return false;
 }
 
-function sandboxSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  return objectsDiffer(a, b) || metricsDiffer(a, b);
-}
-
-function genericSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  if (a.phase !== b.phase || objectsDiffer(a, b)) return true;
+function interactiveSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  if (a.phase !== b.phase || a.sceneId !== b.sceneId || objectsDiffer(a, b)) return true;
   // Rendering clocks can disagree even at the same simulation tick.
   const clockMetric = /^(?:tick|fps|frames?|framecount|timestamp|(?:(?:elapsed|delta|wall|wallclock|game|sim|simulation|play|total)?time|elapsed|clock|deltatime)(?:ms|s|sec|seconds)?)$/i;
   const gameplayKeys = new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]
@@ -226,12 +249,64 @@ function genericSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
   return metricsDiffer(a, b, gameplayKeys);
 }
 
-function evaluateGenericDifferential(
+export const GENERIC_IDLE_REPLAY_BUDGET_MS = 4500;
+
+const MISSING_BOUNDARY_CONTROL = "No same-tick control observation at the trusted input boundary";
+const MISSING_POST_INPUT_CONTROL = "No same-tick control observations after trusted interactive input";
+
+function sameInteractiveBaseline(control: GameSnapshot, input: GameSnapshot): boolean {
+  return control.seed === input.seed && !interactiveSnapshotsDiffer(control, input) &&
+    control.recentEvents.length === input.recentEvents.length &&
+    control.recentEvents.every((event, index) => event === input.recentEvents[index]);
+}
+
+/** Recover sparse frame sampling without treating neighboring simulation ticks as evidence. */
+export async function recoverGenericControlCoverage(
+  result: { ok: boolean; reason?: string },
+  mode: GameplayVerificationMode,
+  control: DrainedTrajectory,
+  active: DrainedTrajectory,
+  controlStart: GameSnapshot | null,
+  activeStart: GameSnapshot | null,
+  delivery: InputDeliveryBoundary | null,
+  collect: (targetTick: number) => Promise<{ control: DrainedTrajectory; start: GameSnapshot | null } | null>,
+): Promise<{ ok: boolean; reason?: string }> {
+  if (mode !== "generic-interactive" || result.ok || !delivery || !controlStart || !activeStart ||
+      (result.reason !== MISSING_BOUNDARY_CONTROL && result.reason !== MISSING_POST_INPUT_CONTROL)) return result;
+
+  // Don't repeat a long session merely to obtain additional evidence.
+  const maxTick = 120;
+  const targetTick = Math.min(maxTick, delivery.tick + 24, active.points.at(-1)?.tick ?? 0);
+  if (targetTick <= delivery.tick) return result;
+  const retry = await collect(targetTick);
+  if (!retry?.start || retry.control.violations.length > 0) return result;
+
+  // Compare controls on every overlap, and require an overlap before input. This prevents
+  // selecting a different idle trajectory just because it makes the active run look responsive.
+  const original = new Map([[controlStart.tick, controlStart]]);
+  for (const point of control.points) original.set(point.tick, point.snapshot);
+  let confirmsEarlyBaseline = false;
+  for (const sample of [retry.start, ...retry.control.points.map(point => point.snapshot)]) {
+    const first = original.get(sample.tick);
+    if (!first) continue;
+    if (!sameInteractiveBaseline(first, sample)) {
+      return { ok: false, reason: "Independent idle replays disagreed at the same simulation tick" };
+    }
+    if (sample.tick <= delivery.tick && sample.phase === "playing") confirmsEarlyBaseline = true;
+  }
+  if (!confirmsEarlyBaseline) return result;
+
+  const recovered = evaluateSameTickDifferential(retry.control, active, retry.start, activeStart, delivery, mode);
+  return recovered.ok ? { ok: true, reason: "Exact same-tick input evidence confirmed by an independent idle replay" } : recovered;
+}
+
+function evaluateInteractiveDifferential(
   ctrlPoints: readonly TrajectoryPoint[],
   inputPoints: readonly TrajectoryPoint[],
   ctrlStart: GameSnapshot,
   inputStart: GameSnapshot,
   delivery: InputDeliveryBoundary,
+  mode: "sandbox-pointer" | "generic-interactive",
 ): { ok: boolean; reason?: string } {
   const controlByTick = new Map([[ctrlStart.tick, ctrlStart]]);
   for (const pt of ctrlPoints) controlByTick.set(pt.tick, pt.snapshot);
@@ -239,19 +314,10 @@ function evaluateGenericDifferential(
     ? GameSnapshotSchema.safeParse(delivery.snapshot).data
     : inputPoints.find(pt => pt.tick === delivery.tick && pt.snapshot.phase === "playing")?.snapshot ??
       (inputStart.tick === delivery.tick ? inputStart : undefined);
-  const sameBaseline = (control: GameSnapshot, input: GameSnapshot) =>
-    !genericSnapshotsDiffer(control, input) &&
-    control.recentEvents.length === input.recentEvents.length &&
-    control.recentEvents.every((event, index) => event === input.recentEvents[index]);
-
   if (!beforeInput || beforeInput.tick !== delivery.tick || beforeInput.phase !== "playing") {
     return { ok: false, reason: "Missing pre-input state from the trusted input boundary" };
   }
 
-  const controlBeforeInput = controlByTick.get(delivery.tick);
-  if (!controlBeforeInput) {
-    return { ok: false, reason: "No same-tick control observation at the trusted input boundary" };
-  }
   const baselineObservations = [
     inputStart,
     ...inputPoints.filter(pt => pt.tick < delivery.tick).map(pt => pt.snapshot),
@@ -259,12 +325,14 @@ function evaluateGenericDifferential(
   ];
   for (const input of baselineObservations) {
     const control = controlByTick.get(input.tick);
-    if (control && !sameBaseline(control, input)) {
+    if (control && !sameInteractiveBaseline(control, input)) {
       return { ok: false, reason: `Cold-start baseline state diverged before input at tick ${input.tick}` };
     }
   }
 
-  let matchedCount = 0;
+  if (!controlByTick.has(delivery.tick)) return { ok: false, reason: MISSING_BOUNDARY_CONTROL };
+
+  const matchedTicks = new Set<number>();
   let previousInputEvents = delivery.recentEvents;
   for (const { snapshot, tick, recentEvents } of inputPoints) {
     if (tick < delivery.tick || (tick === delivery.tick && snapshot.phase === "playing")) continue;
@@ -272,16 +340,16 @@ function evaluateGenericDifferential(
     if (!control) continue;
     const added = appendedEvents(previousInputEvents, recentEvents);
     previousInputEvents = recentEvents;
-    matchedCount++;
-    if (genericSnapshotsDiffer(snapshot, control) || added.some(event =>
+    matchedTicks.add(tick);
+    if (interactiveSnapshotsDiffer(snapshot, control) || added.some(event =>
       countOccurrences(recentEvents, event) > countOccurrences(control.recentEvents, event),
     )) return { ok: true };
   }
   return {
     ok: false,
-    reason: matchedCount === 0
-      ? "No same-tick control observations after trusted interactive input"
-      : `Real interactive input produced zero observable phase, object, metric, or event divergence across ${matchedCount} matched post-input snapshot(s)`,
+    reason: matchedTicks.size === 0
+      ? MISSING_POST_INPUT_CONTROL
+      : `Real ${mode === "sandbox-pointer" ? "pointer/touch" : "interactive"} input produced zero observable phase, scene, object, metric, or event divergence across ${matchedTicks.size} matched post-input tick(s)`,
   };
 }
 
@@ -381,51 +449,11 @@ export function evaluateSameTickDifferential(
     };
   }
 
-  if (gameplayMode === "sandbox-pointer") {
-    if (ctrl.points.length < 2 || input.points.length < 2) {
-      return {
-        ok: false,
-        reason: `Insufficient sandbox telemetry samples for differential check (ctrl=${ctrl.points.length}, input=${input.points.length})`,
-      };
-    }
-    const ctrlByTick = new Map<number, TrajectoryPoint>();
-    for (const pt of ctrl.points) {
-      if (!ctrlByTick.has(pt.tick)) ctrlByTick.set(pt.tick, pt);
-    }
-    let previousInputEvents = inputDelivery.recentEvents;
-    let matchedCount = 0;
-    let diverged = false;
-    for (const pt of input.points) {
-      if (pt.tick <= effectiveInputStartTick) {
-        if (pt.tick >= inputDelivery.tick) previousInputEvents = pt.recentEvents;
-        continue;
-      }
-      const added = appendedEvents(previousInputEvents, pt.recentEvents);
-      previousInputEvents = pt.recentEvents;
-      const baseline = ctrlByTick.get(pt.tick) ?? ctrl.points[ctrl.points.length - 1]!;
-      matchedCount++;
-      if (
-        sandboxSnapshotsDiffer(pt.snapshot, baseline.snapshot) ||
-        added.some((e) => !baseline.recentEvents.includes(e))
-      ) {
-        diverged = true;
-      }
-    }
-    if (matchedCount < 1) {
-      return {
-        ok: false,
-        reason: "No post-input sandbox snapshots recorded after trusted pointer/touch input",
-      };
-    }
-    if (diverged) return { ok: true };
-    return {
-      ok: false,
-      reason: `Real pointer/touch input produced zero observable scene, object, metric, or event divergence in sandbox-pointer mode across ${matchedCount} post-input snapshot(s)`,
-    };
-  }
-
-  if (gameplayMode === "generic-interactive") {
-    return evaluateGenericDifferential(ctrl.points, input.points, snapCtrlStart, snapInputStart, inputDelivery);
+  if (gameplayMode === "sandbox-pointer" || gameplayMode === "generic-interactive") {
+    // Pointer sandboxes have the same evidentiary requirements as any interactive game.
+    // Comparing a late active tick with the idle run's final (earlier) tick makes idle
+    // simulation progress look like controls work even if every input is ignored.
+    return evaluateInteractiveDifferential(ctrl.points, input.points, snapCtrlStart, snapInputStart, inputDelivery, gameplayMode);
   }
 
   const missingCtrlStart = missingRequiredMetrics(snapCtrlStart);
@@ -706,10 +734,19 @@ export function evaluateRestartCleanliness(
         };
       }
     }
-    const baselineEnd = ctrlPoints[ctrlPoints.length - 1]!.snapshot;
-    const postEnd = postRestartDrained.points[postRestartDrained.points.length - 1]!.snapshot;
-    if (objectsDiffer(baselineEnd, postEnd)) {
-      return { ok: false, reason: "Post-restart object identities or state diverged from clean baseline" };
+    const controlByTick = new Map(ctrlPoints.map(point => [point.tick, point.snapshot]));
+    let compared = 0;
+    for (const point of postRestartDrained.points) {
+      if (point.snapshot.phase !== "playing") continue;
+      const clean = controlByTick.get(point.tick);
+      if (!clean) continue;
+      compared++;
+      if (interactiveSnapshotsDiffer(clean, point.snapshot)) {
+        return { ok: false, reason: `Post-restart gameplay state diverged from clean baseline at tick ${point.tick}` };
+      }
+    }
+    if (!compared) {
+      return { ok: false, reason: "No same-tick control observations in playing phase after sandbox restart" };
     }
     return { ok: true };
   }
@@ -1040,6 +1077,20 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   const contexts = new WeakMap();
   const drawn = new WeakSet();
   const visibleDraws = new WeakSet();
+  const drawSequence = new WeakMap();
+  const pendingCaptures = new WeakMap();
+  const captureIdentity = () => {
+    const s = window.__PRESSMAKE__?.getSnapshot?.();
+    return s && { phase: s.phase, seed: s.seed, sceneId: s.sceneId, tick: s.tick };
+  };
+  const sameIdentity = (a, b) => Boolean(a && b &&
+    a.tick === b.tick && a.phase === b.phase && a.seed === b.seed && a.sceneId === b.sceneId);
+  const nativeRequestFrame = window.requestAnimationFrame.bind(window);
+  const nativeCancelFrame = window.cancelAnimationFrame.bind(window);
+  const nativeSetTimeout = window.setTimeout.bind(window);
+  const nativeClearTimeout = window.clearTimeout.bind(window);
+  const nativeToDataURL = HTMLCanvasElement.prototype.toDataURL;
+  const nativeApply = Reflect.apply;
   const framebuffers = new WeakMap();
   const adapters = new WeakMap();
   const configured = new WeakMap();
@@ -1068,7 +1119,17 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
     for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements"]) {
       wrap(proto, method, gl => {
         drawn.add(gl);
-        if (!framebuffers.get(gl)) visibleDraws.add(gl);
+        if (!framebuffers.get(gl)) {
+          visibleDraws.add(gl);
+          drawSequence.set(gl, (drawSequence.get(gl) ?? 0) + 1);
+          const pending = pendingCaptures.get(gl);
+          if (pending && !pending.observed) {
+            // Bind identity while the first fresh default-buffer draw is executed, not merely
+            // later during rAF; a game could otherwise advance its tick after painting.
+            pending.observed = true;
+            try { pending.identity = captureIdentity(); } catch {}
+          }
+        }
       });
     }
   }
@@ -1100,43 +1161,92 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
   };
   let capturedCanvas;
   let capturedProbe;
-  Object.defineProperty(window, "__pmMarkGameplayCanvas", {
-    value: () => {
-      capturedCanvas = selectGameplayCanvas();
-      capturedProbe = undefined;
-      try {
-        const raw = window.__PRESSMAKE_SCENE_PROBE__;
-        const entry = typeof raw === "function" ? raw() : raw?.scene ? raw : raw?.active;
-        if (entry) capturedProbe = { renderer: entry.renderer, scene: entry.scene, camera: entry.camera };
-      } catch {}
-    },
-  });
-  Object.defineProperty(window, "__pmGetGameplayAuditContext", {
-    value: entry => {
-      const canvas = selectGameplayCanvas();
-      const { renderer, scene, camera } = entry;
-      if (!canvas || canvas !== capturedCanvas || renderer?.domElement !== canvas) return null;
-      if (!capturedProbe || renderer !== capturedProbe.renderer ||
-          scene !== capturedProbe.scene || camera !== capturedProbe.camera) return null;
-      const active = contexts.get(canvas);
-      if (!active || !["webgl2", "webgl"].includes(active.backend)) return null;
-      const { context } = active;
-      if (context.canvas !== canvas || !visibleDraws.has(context) || context.isContextLost() ||
-          renderer.getContext?.() !== context) return null;
-      return context;
-    },
+  const resolveSceneProbe = () => {
+    try {
+      const raw = window.__PRESSMAKE_SCENE_PROBE__;
+      return typeof raw === "function" ? raw() : raw?.scene ? raw : raw?.active;
+    } catch { return null; }
+  };
+  const markGameplayCanvas = () => {
+    capturedCanvas = selectGameplayCanvas();
+    const entry = resolveSceneProbe();
+    capturedProbe = entry ? { renderer: entry.renderer, scene: entry.scene, camera: entry.camera } : undefined;
+  };
+  const getGameplayAuditContext = entry => {
+    const canvas = selectGameplayCanvas();
+    const { renderer, scene, camera } = entry;
+    if (!canvas || canvas !== capturedCanvas || renderer?.domElement !== canvas) return null;
+    if (!capturedProbe || renderer !== capturedProbe.renderer ||
+        scene !== capturedProbe.scene || camera !== capturedProbe.camera) return null;
+    const active = contexts.get(canvas);
+    if (!active || !["webgl2", "webgl"].includes(active.backend)) return null;
+    const { context } = active;
+    if (context.canvas !== canvas || !visibleDraws.has(context) || context.isContextLost() ||
+        renderer.getContext?.() !== context) return null;
+    return context;
+  };
+  Object.defineProperty(window, "__pmMarkGameplayCanvas", { value: markGameplayCanvas });
+  Object.defineProperty(window, "__pmGetGameplayAuditContext", { value: getGameplayAuditContext });
+  Object.defineProperty(window, "__pmCaptureGameplayAuditFrame", {
+    value: (runAudit) => new Promise(resolve => {
+      const active = contexts.get(selectGameplayCanvas());
+      if (!active || !["webgl", "webgl2"].includes(active.backend) || !resolveSceneProbe()) return resolve(null);
+      if (pendingCaptures.has(active.context)) return resolve(null);
+      const initialSequence = drawSequence.get(active.context) ?? 0;
+      const pending = { observed: false, identity: null };
+      pendingCaptures.set(active.context, pending);
+      let frameId = 0;
+      const finish = result => {
+        pendingCaptures.delete(active.context);
+        nativeClearTimeout(deadline);
+        resolve(result);
+      };
+      const deadline = nativeSetTimeout(() => { nativeCancelFrame(frameId); finish(null); }, 450);
+      const observe = () => {
+        try {
+          markGameplayCanvas();
+          const entry = resolveSceneProbe();
+          const context = entry && getGameplayAuditContext(entry);
+          if (!context || context !== active.context) return finish(null);
+          const sequence = drawSequence.get(context) ?? 0;
+          // Wait for real default-buffer drawing, never reuse an old frame or audit offscreen draw.
+          if (sequence <= initialSequence) { frameId = nativeRequestFrame(observe); return; }
+          const identity = captureIdentity();
+          if (identity?.phase !== "playing" || !Number.isSafeInteger(identity.tick) ||
+              !sameIdentity(identity, pending.identity)) return finish(null);
+          const png = nativeApply(nativeToDataURL, capturedCanvas, ["image/png"]);
+          const audit = typeof runAudit === "function" ? runAudit() : null;
+          const end = captureIdentity();
+          if (!sameIdentity(identity, end) ||
+              drawSequence.get(context) !== sequence || getGameplayAuditContext(resolveSceneProbe() ?? {}) !== context) {
+            return finish(null);
+          }
+          finish({ ...identity, png, audit });
+        } catch { finish(null); }
+      };
+      frameId = nativeRequestFrame(observe);
+    }),
   });
   Object.defineProperty(window, "__pmReadGameplayCanvas", {
     value: () => {
-      const active = contexts.get(selectGameplayCanvas());
+      const canvas = selectGameplayCanvas();
+      const active = contexts.get(canvas);
       if (!active) return null;
       const { backend, context } = active;
-      if (backend === "canvas2d") return { backend, software: true };
+      const css = canvas.getBoundingClientRect();
+      const size = {
+        widthPx: context.drawingBufferWidth ?? canvas.width,
+        heightPx: context.drawingBufferHeight ?? canvas.height,
+        cssWidth: css.width,
+        cssHeight: css.height,
+      };
+      if (backend === "canvas2d") return { backend, size, software: true };
       if (!drawn.has(context)) return null;
       if (backend === "webgpu") {
         const info = adapters.get(configured.get(context));
         return {
           backend,
+          size,
           vendor: info?.vendor,
           renderer: info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" ") : undefined,
           software: info?.isFallbackAdapter === true,
@@ -1146,6 +1256,7 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
       const dbg = context.getExtension("WEBGL_debug_renderer_info");
       return {
         backend,
+        size,
         vendor: String(context.getParameter(dbg?.UNMASKED_VENDOR_WEBGL ?? context.VENDOR) ?? ""),
         renderer: String(context.getParameter(dbg?.UNMASKED_RENDERER_WEBGL ?? context.RENDERER) ?? ""),
       };
@@ -1160,26 +1271,33 @@ interface QualityInputTarget {
   y: number;
   endX: number;
   endY: number;
+  heldMovement?: boolean;
 }
 
 export function inPageQualityInputTarget(hasTouch: boolean): string {
   return `(() => {
-    const targets = document.querySelectorAll(${JSON.stringify(hasTouch
-      ? "#touch-boost, #touch-right, #touch-forward, [data-control=boost], [data-control=right], canvas"
-      : "canvas")});
-    let result = null;
-    for (const el of targets) {
-      const r = el.getBoundingClientRect();
-      if (r.width < 2 || r.height < 2) continue;
-      const canvas = el instanceof HTMLCanvasElement;
-      const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
-      const y = Math.round(r.top + r.height * .55);
-      const hit = document.elementFromPoint(x, y);
-      if (!hit || !el.contains(hit)) continue;
-      if (!canvas) return { x, y, endX: x, endY: y };
-      result ??= { x, y, endX: Math.min(innerWidth - 1, x + Math.round(r.width * .15)), endY: y };
+    const groups = ${JSON.stringify(hasTouch
+      ? [
+          ["[data-pm-action=move-forward], [data-control=forward], [data-dir=up], #touch-forward", true],
+          ["[data-pm-action=move-right], [data-control=right], [data-dir=right], #touch-right", true],
+          ["#touch-boost, [data-control=boost]", false],
+          ["canvas", false],
+        ]
+      : [["canvas", false]])};
+    for (const [selector, heldMovement] of groups) {
+      for (const el of document.querySelectorAll(selector)) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) continue;
+        const canvas = el instanceof HTMLCanvasElement;
+        const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
+        const y = Math.round(r.top + r.height * .55);
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !el.contains(hit)) continue;
+        if (!canvas) return { x, y, endX: x, endY: y, heldMovement };
+        return { x, y, endX: Math.min(innerWidth - 1, x + Math.round(r.width * .15)), endY: y };
+      }
     }
-    return result;
+    return null;
   })()`;
 }
 
@@ -1192,7 +1310,8 @@ export async function withQualityGameplayInput(
   send: (...command: QualityInputCommand) => Promise<unknown>,
   target: QualityInputTarget | null, hasTouch: boolean, observe: () => Promise<void>,
 ): Promise<void> {
-  if (hasTouch && target) {
+  if (hasTouch) {
+    if (!target) return;
     const { x, y, endX, endY } = target;
     await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
     let release: Promise<unknown> | undefined;
@@ -1201,7 +1320,7 @@ export async function withQualityGameplayInput(
       if (x !== endX || y !== endY) {
         await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
       }
-      release = new Promise<void>(resolve => setTimeout(resolve, 100)).then(endTouch);
+      release = new Promise<void>(resolve => setTimeout(resolve, target.heldMovement ? 340 : 100)).then(endTouch);
       await observe();
     } finally {
       await (release ?? endTouch());

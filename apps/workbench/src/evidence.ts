@@ -1,11 +1,66 @@
 import type { RevisionEvidenceResponse } from "./types.js";
 
 const MAX_EVIDENCE_CACHE_BYTES = 32 * 1024 * 1024;
+const QUALITY_CHECK_LABELS: Record<NonNullable<RevisionEvidenceResponse["evidence"]["qualityAssessment"]>["checks"][number]["id"], string> = {
+  visual_non_graybox_variance: "实玩画面与动作",
+  visual_craft_pipeline: "3D 材质、灯光与后期",
+  visual_scene_craft_audit: "操作时的真实场景",
+  runtime_backend_verified: "硬件渲染",
+  actor_animation_and_contact: "角色动画与接触",
+  surface_feedback_and_trails: "地面痕迹与反馈",
+  audio_responsiveness: "交互音效",
+  tuning_slider_sensitivity: "手感参数的实际变化",
+};
+
+/** Boot checks, gameplay, and measured quality are different claims. */
+export function summarizeRevisionEvidence(evidence: RevisionEvidenceResponse["evidence"] | undefined): {
+  label: string;
+  qualityGaps: string[];
+} {
+  if (!evidence) return { label: "查看试玩记录", qualityGaps: [] };
+  if (evidence.verificationLevel === "boot_smoke_only") return { label: "只验证了能启动", qualityGaps: [] };
+  if (evidence.verificationLevel !== "gameplay_verified") return { label: "自动试玩未通过", qualityGaps: [] };
+  const quality = evidence.qualityAssessment?.artifactDigestHex === evidence.artifactDigestHex &&
+    evidence.qualityAssessment?.suiteVersion === evidence.testSuiteVersion
+    ? evidence.qualityAssessment : undefined;
+  if (quality?.tier === "deliverable") return { label: "玩法与自动质量检查通过", qualityGaps: [] };
+  const qualityGaps = quality?.checks.filter(c => c.required && !c.passed).slice(0, 3)
+    .map(c => QUALITY_CHECK_LABELS[c.id] ?? c.name) ?? [];
+  return {
+    label: quality?.tier === "graybox_rejected" ? "玩法通过 · 画面检查未通过"
+      : quality?.tier === "playable_needs_polish" ? "玩法通过 · 还需打磨" : "玩法通过 · 成品质量未验收",
+    qualityGaps,
+  };
+}
+
+/** Keep one-click polish tied to the exact viewed revision, actual input, and missing evidence. */
+export function buildPlaytestPolishPrompt(
+  evidence: RevisionEvidenceResponse["evidence"],
+  frames: RevisionEvidenceResponse["frames"],
+): string {
+  const probe = evidence.experienceProbe;
+  const { qualityGaps } = summarizeRevisionEvidence(evidence);
+  const sizes = (evidence.environments ?? []).flatMap(env => {
+    const size = env.gameplayCanvasSize;
+    if (!size) return [];
+    const target = env.viewportId === "desktop" ? "桌面" : "模拟触屏";
+    return [`${target}：实渲染 ${size.widthPx}×${size.heightPx}，画布显示 ${Math.round(size.cssWidth)}×${Math.round(size.cssHeight)} CSS 像素`];
+  });
+  return [
+    "请按这款游戏自己的题意，打磨当前可玩场景。附件依次是 " + frames.map(f => evidenceFrameLabel(f.name)).join("、") + "。",
+    probe ? "代表动作：" + probe.action + "。预期可见结果：" + probe.expected + "。复验时尽量重放同一动作。" : "",
+    qualityGaps.length
+      ? "自动试玩未确认：" + qualityGaps.join("、") + "。请先区分测试没采到证据，还是实际效果不达标；不要为过检查改报分数或伪造证据。"
+      : "",
+    sizes.length ? "本次试玩实际尺寸：" + sizes.join("；") + "。" : "",
+    "从实玩中找出对构图、可读性或操作反馈影响最大的具体缺陷，改进后在桌面和触屏复验。保留原有规则、作者的美术方向、素材授权和可玩进度。",
+  ].filter(Boolean).join("\n");
+}
 
 function estimateEvidenceBytes(payload: RevisionEvidenceResponse): number {
   // Budget up to two bytes per JS string character, including the base64 data URLs.
   let bytes = 256 + 2 * JSON.stringify([payload.revision, payload.evidence]).length;
-  for (const { name, dataUrl } of payload.frames) {
+  for (const { name, dataUrl } of [...payload.frames, ...(payload.auditFrames ?? [])]) {
     bytes += 64 + 2 * (name.length + dataUrl.length);
   }
   return bytes;
@@ -93,7 +148,7 @@ const FRAME_PHASE_LABELS: ReadonlyMap<string, string> = new Map([
 export function evidenceFrameLabel(name: string): string {
   const stem = name.replace(/\.[^.]+$/, "");
   const viewport = evidenceFrameViewport(stem);
-  const viewportLabel = viewport === "desktop" ? "桌面" : viewport === "mobile" ? "手机" : undefined;
+  const viewportLabel = viewport === "desktop" ? "桌面" : viewport === "mobile" ? "模拟触屏" : undefined;
   if (viewportLabel && stem.endsWith("-before-input")) return viewportLabel + " · 操作前";
   for (const token of stem.toLowerCase().split(/[^a-z0-9]+/)) {
     const phase = FRAME_PHASE_LABELS.get(token);
@@ -107,5 +162,14 @@ export function selectPlayableEvidenceFrames(frames: RevisionEvidenceResponse["f
   return (["desktop", "mobile"] as const).flatMap(viewport => {
     const pick = (phase: string) => frames.find(f => f.name.endsWith(viewport + "-" + phase + ".png"));
     return [pick("before-input") ?? pick("playing"), pick("action")].flatMap(f => f ? [f] : []);
+  });
+}
+
+/** Distinguish the exact image scored by the 3D scene audit from an ordinary gameplay screenshot. */
+export function auditedActionEvidenceFrames(evidence: RevisionEvidenceResponse) {
+  return (evidence.auditFrames ?? []).flatMap(({ name, tick, dataUrl }) => {
+    const viewport = evidenceFrameViewport(name);
+    if (!viewport || name !== `quality-${viewport}-action.png` || !Number.isSafeInteger(tick) || tick < 0) return [];
+    return [{ dataUrl, label: (viewport === "desktop" ? "桌面" : "模拟触屏") + " · 3D 画面检查（第 " + tick + " 帧）" }];
   });
 }

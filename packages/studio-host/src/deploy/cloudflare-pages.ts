@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { assertSafeRelativePosixPath } from "@pressmake/protocol";
 import {
+  CLOUDFLARE_SINGLE_FILE_LIMIT_BYTES,
   assertStrictHttpsUrl,
   auditPublishDirectory,
   buildReleaseMarker,
@@ -153,6 +154,14 @@ export class CloudflarePagesDeployAdapter
       entry,
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
+
+    const oversized = audit.largestFiles[0];
+    if (oversized && oversized.bytes > CLOUDFLARE_SINGLE_FILE_LIMIT_BYTES) {
+      const size = (oversized.bytes / (1024 * 1024)).toFixed(2);
+      throw new Error(
+        `Cloudflare Pages cannot publish this package: ${oversized.path} is ${size} MiB (${oversized.bytes} bytes; the per-file limit is 25 MiB). Reduce the file size, choose S3/R2 for the whole package, or export a deployment ZIP for a host that accepts it. No upload was started.`,
+      );
+    }
 
     const artifactDigestHex = input.artifactDigestHex ?? audit.contentFingerprint;
     const releaseMarker = buildReleaseMarker({

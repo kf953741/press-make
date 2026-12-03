@@ -17,6 +17,9 @@ import {
 import type { PlaytestExecutor } from "@pressmake/core";
 import {
   ACTION_CONTROL_END_TICK,
+  SANDBOX_CONTROL_END_TICK,
+  canvasTouchDragTrace,
+  type CanvasTouchDrag,
   actionRecordingEndTick,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
@@ -29,6 +32,8 @@ import {
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  recoverGenericControlCoverage,
+  GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
   assessExperienceResult, replayControlDuration, replayExperience,
   collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
@@ -803,7 +808,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if (params.profile.experienceProbe) {
           await sleep(replayControlDuration(params.profile.experienceProbe, vp), params.signal);
         }
-        const controlEnd = gameplayMode === "action" && !params.profile.experienceProbe ? ACTION_CONTROL_END_TICK : 36;
+        const controlEnd = params.profile.experienceProbe ? 36 :
+          gameplayMode === "action" ? ACTION_CONTROL_END_TICK :
+            gameplayMode === "sandbox-pointer" ? SANDBOX_CONTROL_END_TICK : 36;
         const reached = await waitForRecordedTick(ctrlHandle, controlEnd, 3500, params.signal);
         const drained = await drainRecordedTrajectory(ctrlHandle, params.signal, gameplayMode);
         tracePt(params.startMs, ctrlTag, `ctrl trajectory reachedTick=${reached} samples=${drained.points.length} paintSeq=${ctrlHandle.getPaintSeq()}`);
@@ -929,6 +936,20 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
+          } else if (vp.hasTouch && gameplayMode === "sandbox-pointer") {
+            const startTick = snapInputStart?.tick ?? 1;
+            const drag = await cdpTouchDragHoldUntilTick(
+              inputHandle, vp, Math.max(startTick + 16, 28), 2800, params.signal,
+            );
+            trace.push(canvasTouchDragTrace(startTick, drag, vp.width, vp.height));
+            const delivery = await evalJson<InputDeliveryBoundary | null>(inputHandle, IN_PAGE_READ_INPUT_DELIVERY_FN, params.signal);
+            const reachedIn = await waitForRecordedTick(inputHandle, actionRecordingEndTick(startTick, delivery?.tick), 3000, params.signal);
+            const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
+            tracePt(params.startMs, inputTag, `mobile sandbox drag reachedTick=${reachedIn} samples=${drained.points.length}`);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
           } else if (vp.hasTouch) {
             const startTick = snapInputStart?.tick ?? 1;
             let sentCanonicalTouch = false;
@@ -1169,6 +1190,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         ? { ok: false, reason: `Input interaction failed: ${inputInteractionError}` }
         : evaluateSameTickDifferential(ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery, gameplayMode);
 
+      const inputAssertionIndex = assertions.length;
       assertions.push({
         id: "real_input_moves_player",
         viewportId: vp.id,
@@ -1302,6 +1324,44 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         },
       });
       await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
+      const recoveredInput = await recoverGenericControlCoverage(
+        inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
+        async targetTick => {
+          await inputHandle.close();
+          const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
+          const retrySignal = params.signal ? AbortSignal.any([params.signal, budget]) : budget;
+          const timeout = Math.min(params.profile.bootTimeoutMs, GENERIC_IDLE_REPLAY_BUDGET_MS);
+          try {
+            const handle = await this.openIsolatedPage({
+              startMs: params.startMs, tag: vp.id + ":idle-retry", viewport: vp, allowedOrigin,
+              profile: params.profile, consoleErrors, waivedConsoleErrors, pageErrors, activeHandles: params.activeHandles,
+              signal: retrySignal,
+            });
+            try {
+              await navigateWithTimeout(handle, url, timeout, retrySignal);
+              await waitForBootReady(handle, timeout, retrySignal);
+              await evalVoid(handle, inPageInstallRecorder(gameplayMode), retrySignal);
+              await triggerRealStart(handle, vp, [], retrySignal);
+              await sleep(80, retrySignal);
+              const started = await readSnapshotSafe(handle, retrySignal);
+              if (!started.ok) return null;
+              await waitForRecordedTick(handle, targetTick, 2800, retrySignal);
+              return { start: started.snapshot, control: await drainRecordedTrajectory(handle, retrySignal, gameplayMode) };
+            } finally {
+              await handle.close();
+            }
+          } catch (err) {
+            if (params.signal?.aborted) throw err;
+            return null;
+          }
+        },
+      );
+      if (recoveredInput !== inputCheck) {
+        const inputAssertion = assertions[inputAssertionIndex]!;
+        inputAssertion.passed = recoveredInput.ok;
+        if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
+        else delete inputAssertion.message;
+      }
       return {
         env, quality,
         assertions,
@@ -1685,7 +1745,7 @@ async function cdpTouchDragHoldUntilTick(
   targetTick: number,
   maxMs: number,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<CanvasTouchDrag> {
   const canvasBox = await evalJson<{ x: number; y: number; width: number; height: number } | null>(
     handle,
     `(() => {
@@ -1744,6 +1804,7 @@ async function cdpTouchDragHoldUntilTick(
       signal,
     ).catch(() => {});
   }
+  return { startX, startY, endX, endY };
 }
 
 async function cdpKeyEvent(

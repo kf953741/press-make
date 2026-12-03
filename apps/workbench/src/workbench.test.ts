@@ -20,7 +20,7 @@ import {
   detectCodeLanguage,
   getCodeLanguageLabel,
 } from "./code-editor.js";
-import { RevisionEvidenceCache, evidenceFrameLabel } from "./evidence.js";
+import { RevisionEvidenceCache, auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, summarizeRevisionEvidence } from "./evidence.js";
 import { createGodotStatusRequestGate } from "./godot-status.js";
 import { decodeGlbDataUrl, parseGlbTrianglesForViewer } from "./glb-viewer.js";
 import { SpriteSheetPlayer, computeSpriteFrameRect, guessSpriteSheetGrid } from "./sprite-animator.js";
@@ -1570,7 +1570,55 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
   it("M11: labels evidence images from viewport and phase tokens in their filenames", () => {
     expect(["04-desktop-restarted.png", "02-mobile-playing.png", "01-desktop-menu.png",
       "03-desktop-action.png", "desktop-input.png", "mobile.png", "custom-proof.png"].map(evidenceFrameLabel))
-      .toEqual(["桌面 · 重开", "手机 · 游戏中", "桌面 · 菜单", "桌面 · 动作", "桌面 · 输入", "手机", "custom-proof"]);
+      .toEqual(["桌面 · 重开", "模拟触屏 · 游戏中", "桌面 · 菜单", "桌面 · 动作", "桌面 · 输入", "模拟触屏", "custom-proof"]);
+  });
+
+  it("distinguishes startup, gameplay, and quality evidence without trusting the wrong artifact", () => {
+    const evidence = { ...revisionEvidenceFixture(1, 1).evidence, artifactDigestHex: "f".repeat(64), testSuiteVersion: "test" };
+    expect(summarizeRevisionEvidence(undefined).label).toBe("查看试玩记录");
+    expect(summarizeRevisionEvidence({ ...evidence, verificationLevel: "boot_smoke_only" }).label).toBe("只验证了能启动");
+    const playable = { ...evidence, verificationLevel: "gameplay_verified" as const };
+    expect(summarizeRevisionEvidence(playable).label).toBe("玩法通过 · 成品质量未验收");
+    const quality = {
+      schemaVersion: 1 as const, artifactDigestHex: playable.artifactDigestHex, suiteVersion: playable.testSuiteVersion,
+      archetypeId: "custom-3d-runtime", renderBackend: "webgl2",
+      tier: "playable_needs_polish" as const, score0to10: 7, createdAt: "2026-12-02T00:00:00Z",
+      rejectionReasons: [], checks: [{ id: "audio_responsiveness" as const, name: "Audio", required: true, passed: false, score: 0, detail: "No cue" }],
+    };
+    expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: quality })).toEqual({
+      label: "玩法通过 · 还需打磨", qualityGaps: ["交互音效"],
+    });
+    const prompt = buildPlaytestPolishPrompt({ ...playable, qualityAssessment: quality }, revisionEvidenceFixture(1, 1).frames);
+    expect(prompt).toContain("桌面 · 动作");
+    expect(prompt).toContain("自动试玩未确认：交互音效");
+    expect(prompt).toContain("作者的美术方向");
+    expect(buildPlaytestPolishPrompt({ ...playable, qualityAssessment: { ...quality, artifactDigestHex: "0".repeat(64) } }, []))
+      .not.toContain("自动试玩未确认");
+    const passed = { ...quality, tier: "deliverable" as const, score0to10: 10,
+      checks: quality.checks.map(c => ({ ...c, passed: true, score: 1 })) };
+    expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: passed }).label).toBe("玩法与自动质量检查通过");
+    expect(summarizeRevisionEvidence({ ...playable, qualityAssessment: { ...passed, artifactDigestHex: "a".repeat(64) } }).label)
+      .toBe("玩法通过 · 成品质量未验收");
+  });
+
+  it("labels real 3D audit frames separately from ordinary replay frames", () => {
+    const ordinary = revisionEvidenceFixture(1, 1);
+    const { dataUrl } = ordinary.frames[0]!;
+    expect(auditedActionEvidenceFrames(ordinary)).toEqual([]);
+    expect(auditedActionEvidenceFrames({ ...ordinary, auditFrames: [
+      { name: "quality-mobile-action.png", dataUrl, tick: 66 },
+      { name: "quality-desktop-playing.png", dataUrl, tick: 12 },
+      { name: "quality-desktop-action.png", dataUrl, tick: -2 },
+    ] })).toEqual([{ dataUrl, label: "模拟触屏 · 3D 画面检查（第 66 帧）" }]);
+  });
+
+  it("budgets the real 3D audit frames in the evidence cache", async () => {
+    const cache = new RevisionEvidenceCache(vi.fn(), 4_000);
+    const ordinary = revisionEvidenceFixture(1, 1);
+    const payload = { ...ordinary,
+      auditFrames: [{ name: "quality-mobile-action.png", dataUrl: "A".repeat(4_001), tick: 66 }] };
+    expect(await cache.load("s", 1, async () => payload)).toBe(payload);
+    expect(cache.get("s", 1)).toBeUndefined();
   });
 
   it("M11: evicts the oldest evidence by bytes and returns oversized reads without retaining them", async () => {

@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { chromium } from "playwright-core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { chromium, type Page } from "playwright-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   evaluatePromotionGate,
   type BuiltArtifact,
@@ -12,10 +12,12 @@ import {
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { assessExperienceResult, replayExperience } from "./experience-replay.js";
 import { resolveChromiumBinary } from "./browser.js";
+import { IN_PAGE_DRAIN_RECORDER_FN } from "./core-assertions.js";
 import {
   PlaywrightPlaytestRunner,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  recoverGenericControlCoverage,
   missingRequiredMetrics,
   parseDrainedTrajectory,
   runMultiSeedSimulation,
@@ -313,6 +315,44 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(nativeEvents).toBe(4);
   });
 
+  it("holds the same native touch at the final drag position and always releases it", async () => {
+    const probe = {
+      action: "Hold a virtual stick", expected: "Sustained driving", metric: { name: "moving", equals: true },
+      desktop: [{ type: "key" as const, code: "KeyW" }],
+      mobile: [{ type: "drag" as const, from: { x: 0.20, y: 0.82 }, to: { x: 0.20, y: 0.70 }, holdMs: 600 }],
+    };
+    const mobile = DUAL_PROFILE.viewports.find((view) => view.id === "mobile")!;
+    const events: Array<{ type: string; points: unknown; elapsed: number }> = [];
+    let elapsed = 0;
+    let moving = false;
+    let interrupted = false;
+    const driver = {
+      send: async (_method: string, params: { type: string; touchPoints?: unknown }) => {
+        events.push({ type: params.type, points: params.touchPoints, elapsed });
+      },
+      evaluate: async () => null,
+      pause: async (ms: number) => {
+        if (ms === 600) {
+          expect(events.at(-1)).toMatchObject({type: "touchMove", points: [{ id: 1 }] });
+          if (interrupted) throw new Error("Gesture aborted while held");
+          moving = true;
+        }
+        elapsed += ms;
+      },
+      readSnapshot: async () => ({ schemaVersion: 1 as const, phase: "playing" as const, seed: 42,
+        sceneId: "main", tick: Math.floor(elapsed / 30), metrics: { moving }, objects: [], recentEvents: [] }),
+    };
+    await expect(replayExperience(probe, mobile, driver, [])).resolves.toContain("Observed moving");
+    expect(events.map((event) => event.type)).toEqual(["touchStart", ...Array(8).fill("touchMove"), "touchEnd"]);
+    expect(events.at(-1)?.elapsed).toBe(728);
+    events.length = 0;
+    elapsed = 0;
+    moving = false;
+    interrupted = true;
+    await expect(replayExperience(probe, mobile, driver, [])).rejects.toThrow("Gesture aborted while held");
+    expect(events.at(-1)).toMatchObject({ type: "touchEnd", points: [], elapsed: 128 });
+  });
+
   it("replays a game-specific keyboard and touch gesture with a visible result from the same run", async () => {
     const fixture = makeMiniHtmlGame({ includeHook: true, disconnectControls: true }).replace("</body>", `<script>
       let opened = false, startX = 0;
@@ -359,6 +399,91 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(await assessExperienceResult({ ...observation, probe: visualOnly })).toMatchObject({
       passed: false, message: expect.stringMatching(/no comparable change/),
     });
+  }, 45_000);
+
+  it("recovers skipped generic control evidence through a fresh Chromium idle replay", async () => {
+    const artifact = await buildArtifactFromHtml(path.join(tmpRoot, "coverage-fixture"), makeMiniHtmlGame({ includeHook: true }));
+    const profile: PlaytestProfile = { ...DUAL_PROFILE, viewports: [DUAL_PROFILE.viewports[0]!],
+      gameplayMode: "generic-interactive", experienceProbe: {
+        action: "Boost", expected: "Boost charge falls", desktop: [{ type: "key", code: "Space", holdMs: 160 }],
+        mobile: [{ type: "tap", at: { x: 0.6, y: 0.8 } }], settleMs: 100,
+      } };
+    const runner = new PlaywrightPlaytestRunner();
+    const inspectable = runner as unknown as { openObservedPage(params: unknown): Promise<Page> };
+    const open = inspectable.openObservedPage.bind(runner);
+    let pages = 0;
+    const hook = vi.spyOn(inspectable, "openObservedPage").mockImplementation(async params => {
+      const page = await open(params);
+      if (++pages === 1) {
+        // Drop control observations at the instrumentation seam, not in the game. Real browser
+        // input and game state remain untouched, and the fresh context must sample them itself.
+        const originalEvaluate = page.evaluate.bind(page);
+        page.evaluate = (async (script: string, argument?: unknown) => {
+          const value = await originalEvaluate(script, argument);
+          if (script !== IN_PAGE_DRAIN_RECORDER_FN) return value;
+          const result = value as { samples: unknown[]; errors: unknown[] };
+          return { ...result, samples: result.samples.slice(0, 1) };
+        }) as Page["evaluate"];
+      }
+      if (pages === 2) {
+        const screenshot = page.screenshot.bind(page);
+        page.screenshot = async options => {
+          if (String(options?.path).endsWith("before-input.png")) await page.waitForTimeout(200);
+          return screenshot(options);
+        };
+      }
+      return page;
+    });
+    try {
+      const evidence = await runner.run({ artifact, profile, seed: 42, startSceneId: "cove-main",
+        evidenceOutputDir: path.join(tmpRoot, "coverage-proof") });
+      const inputCheck = evidence.assertions.find(a => a.id === "real_input_moves_player");
+      expect(inputCheck).toMatchObject({ passed: true, message: expect.stringMatching(/independent idle replay/) });
+      expect(pages).toBe(3);
+    } finally {
+      hook.mockRestore();
+    }
+  }, 25_000);
+
+  it.each([
+    { mode: "working", movement: true, restart: true },
+    { mode: "disconnected", movement: false, restart: true },
+    { mode: "leaked-inventory", movement: true, restart: false },
+  ])("sandbox pointer gate measures real desktop/touch input and clean reset ($mode)", async ({ mode, movement, restart }) => {
+    const fixture = makeMiniHtmlGame({ includeHook: true, disconnectControls: true }).replace("</body>", `<script>
+      let tokens = 0, started = performance.now();
+      const canvas = document.querySelector("canvas");
+      canvas.style.touchAction = "none";
+      canvas.addEventListener("pointerdown", event => {
+        if (event.isTrusted && state.phase === "playing" && ${mode !== "disconnected"}) tokens++;
+      });
+      // The fixture intentionally keeps the secondary action buttons visible.
+      // Only a gesture delivered to the canvas can change the sandbox state.
+      btnStart.addEventListener("click", () => { started = performance.now(); });
+      btnRestart.addEventListener("click", () => {
+        if (${mode !== "leaked-inventory"}) tokens = 0;
+        started = performance.now();
+      });
+      const snapshot = window.__PRESSMAKE__.getSnapshot;
+      window.__PRESSMAKE__.getSnapshot = () => {
+        const s = snapshot();
+        return { ...s, metrics: { tokens, elapsedMs: performance.now() - started, ambientProgress: s.tick } };
+      };
+    </script></body>`);
+    const artifact = await buildArtifactFromHtml(path.join(tmpRoot, "sandbox"), fixture);
+    const profile: PlaytestProfile = { ...DUAL_PROFILE, gameplayMode: "sandbox-pointer" };
+    const runner = new PlaywrightPlaytestRunner();
+    const evidence = await runner.run({ artifact, profile, seed: 0, startSceneId: "cove-main", evidenceOutputDir: path.join(tmpRoot, "proof") });
+    expect(evidence.pageErrors).toEqual([]);
+    const inputChecks = evidence.assertions.filter(a => a.id === "real_input_moves_player");
+    const restartChecks = evidence.assertions.filter(a => a.id === "restart_resets_state_cleanly");
+    expect(inputChecks.map(a => a.passed), JSON.stringify(inputChecks)).toEqual([movement, movement]);
+    expect(restartChecks.map(a => a.passed), JSON.stringify(restartChecks)).toEqual([restart, restart]);
+    expect(evidence.promotable).toBe(movement && restart);
+    const { traceSteps } = JSON.parse(await readFile(path.join(tmpRoot, "proof", "trace.json"), "utf8"));
+    expect(traceSteps.find((visit: { viewportId: string }) => visit.viewportId === "mobile")?.steps).toEqual(
+      expect.arrayContaining([expect.objectContaining({ action: "pointer_drag" })]),
+    );
   }, 45_000);
 
   it("runs the desktop preview guard before game script despite comments, doctype, and decoy text", async () => {
@@ -1559,6 +1684,21 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     );
     expect(noDiff.ok).toBe(false);
 
+    const sandboxWithMetrics = (tick: number, elapsedMs: number) => ({
+      ...makeSandboxSnap(tick, 0), metrics: { wallCount: 0, ambientProgress: tick, elapsedMs },
+    });
+    const clockControl = parseDrainedTrajectory([sandboxWithMetrics(2, 32), sandboxWithMetrics(10, 160)], [], "sandbox-pointer");
+    const clockInput = parseDrainedTrajectory([sandboxWithMetrics(2, 35), sandboxWithMetrics(10, 175), sandboxWithMetrics(30, 520)], [], "sandbox-pointer");
+    expect(evaluateSameTickDifferential(
+      clockControl, clockInput, sandboxWithMetrics(1, 16), sandboxWithMetrics(1, 16),
+      { tick: 2, recentEvents: [], snapshot: sandboxWithMetrics(2, 35) }, "sandbox-pointer",
+    )).toMatchObject({ ok: false, reason: expect.stringContaining("zero observable") });
+    expect(evaluateSameTickDifferential(
+      clockControl, { ...clockInput, points: clockInput.points.filter(point => point.tick !== 10) },
+      sandboxWithMetrics(1, 16), sandboxWithMetrics(1, 16),
+      { tick: 2, recentEvents: [], snapshot: sandboxWithMetrics(2, 35) }, "sandbox-pointer",
+    )).toMatchObject({ ok: false, reason: expect.stringContaining("No same-tick control observations") });
+
     // Clean restart resets walls back to 0 -> PASS
     const cleanPostRestart = parseDrainedTrajectory([makeSandboxSnap(2, 0), makeSandboxSnap(8, 0)], [], "sandbox-pointer");
     expect(
@@ -1587,6 +1727,44 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       "sandbox-pointer",
     );
     expect(dirtyCheck.ok).toBe(false);
+  });
+
+  it("recovers a generic-interactive sampling gap only with an agreeing independent exact-tick control", async () => {
+    const mode = "generic-interactive";
+    const snap = (tick: number, moves = 0) => ({
+      schemaVersion: 1 as const, phase: "playing" as const, sceneId: "test", seed: 42, tick,
+      metrics: { moves }, objects: [{ sceneId: "test", objectId: "actor", label: "Actor", kind: "actor" }],
+      recentEvents: [],
+    });
+    const trajectory = (...samples: ReturnType<typeof snap>[]) => parseDrainedTrajectory(samples, [], mode);
+    const start = snap(1);
+    const delivery = { tick: 13, recentEvents: [], snapshot: snap(13) };
+    const sparse = trajectory(start, snap(10), snap(14), snap(17), snap(20));
+    const active = trajectory(start, snap(10), snap(13), snap(17, 1), snap(20, 2));
+    const previous = evaluateSameTickDifferential(sparse, active, start, start, delivery, mode);
+    expect(previous.reason).toContain("No same-tick control observation");
+    const recovered = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery, async target => {
+      expect(target).toBe(20);
+      return { start, control: trajectory(start, snap(10), snap(13), snap(17), snap(20)) };
+    });
+    expect(recovered).toMatchObject({ ok: true });
+    const stillSparse = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
+      async () => ({ start, control: trajectory(start, snap(10), snap(12), snap(14), snap(17)) }));
+    expect(stillSparse.ok).toBe(false);
+    const mismatched = await recoverGenericControlCoverage(previous, mode, sparse, active, start, start, delivery,
+      async () => ({ start, control: trajectory(start, snap(10, 9), snap(13), snap(17)) }));
+    expect(mismatched.reason).toContain("Independent idle replays disagreed");
+
+    const idleActive = trajectory(start, snap(10), snap(13), snap(17), snap(20));
+    const idlePrior = evaluateSameTickDifferential(sparse, idleActive, start, start, delivery, mode);
+    const disconnected = await recoverGenericControlCoverage(idlePrior, mode, sparse, idleActive, start, start, delivery,
+      async () => ({ start, control: trajectory(start, snap(10), snap(13), snap(17), snap(20)) }));
+    expect(disconnected.reason).toContain("zero observable");
+    const knownMismatch = evaluateSameTickDifferential(sparse, trajectory(start, snap(10, 9), snap(13), snap(17)), start, start, delivery, mode);
+    expect(knownMismatch.reason).toContain("diverged before input at tick 10");
+    const noRetry = await recoverGenericControlCoverage(knownMismatch, mode, sparse, active, start, start, delivery,
+      async () => { throw new Error("must not retry a demonstrated failure"); });
+    expect(noRetry).toEqual(knownMismatch);
   });
 
   it("verifies generic-interactive differential and restart cleanliness without boat/action metrics", () => {

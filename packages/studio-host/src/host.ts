@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { renderSVG } from "uqr";
+import { assertModelSlotFit } from "./model-slot-fit.js";
 import {
   AssetsManifestSchema,
   DesignConstraintsSchema,
@@ -93,6 +94,7 @@ import {
   processImageInWorkspace,
   pruneOrphanedExternalStaging,
   readDesignConstraintsFromSourceRev,
+  readRegularFileBounded,
   readPlaytestFailedFrames,
   renameWithWindowsRetry,
   resolveWorkspacePath,
@@ -2013,6 +2015,9 @@ export class StudioHost {
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
     }
+    if (/\.glb$/i.test(req.sourceFilePath)) {
+      return this.importLocalModelForSlot(req, req.turnToken ?? turnOpts?.turnToken);
+    }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
@@ -2065,6 +2070,49 @@ export class StudioHost {
     });
   }
 
+  private async importLocalModelForSlot(req: ImportLocalAssetRequest, turnToken?: string): Promise<TurnExecutionResult> {
+    return this.runVerifiedAssetWrite<{ targetPath: string; sha256: string }>({
+      ...req, projectSessionId: req.projectSessionId ?? this.requireProject().projectSessionId,
+      turnToken: turnToken ?? `local-model-${randomUUID()}`,
+    }, `替换 3D 模型槽位 ${req.slotId}`,
+      async (workspaceDir, signal) => {
+        const ops = createRestrictedWorkspaceOps(workspaceDir);
+        const manifestPath = "src/assets.manifest.json";
+        const manifest = AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath)));
+        const slot = manifest.slots.find(s => s.slotId === req.slotId && s.kind === "model3d");
+        if (!slot || !/^assets\/.+\.glb$/i.test(slot.adoptedPath)) {
+          throw new Error("请选择已经接入当前游戏的 GLB 模型槽位");
+        }
+        const targetPath = slot.adoptedPath;
+        if (manifest.slots.filter(s => s.adoptedPath.toLowerCase() === targetPath.toLowerCase()).length !== 1) {
+          throw new Error("此模型文件被多个素材槽位共用，不能从单个槽位替换");
+        }
+        const maxFileBytes = MAX_LOCAL_IMPORT_BYTES;
+        const bytes = await readRegularFileBounded(path.resolve(req.sourceFilePath), maxFileBytes, signal);
+        signal.throwIfAborted();
+        const old = await ops.readBytes(targetPath, { maxFileBytes, signal });
+        if (sha256Hex(old) !== slot.adoptedHash) throw new Error("原模型与槽位记录不一致，请先同步模型文件和素材清单");
+        assertModelSlotFit(inspectGlbBuffer(old, { maxFileBytes, signal }), inspectGlbBuffer(bytes, { maxFileBytes, signal }));
+        const sha256 = sha256Hex(bytes);
+        const license = "Unspecified; user-supplied model";
+        await ops.writeBytes(targetPath, bytes, { maxFileBytes, signal });
+        const slots = manifest.slots.map(s => s.slotId === req.slotId
+          ? { ...s, adoptedHash: sha256, provenance: { source: "user-upload" as const, license } } : s);
+        await ops.writeText(manifestPath, `${JSON.stringify({ ...manifest, slots }, null, 2)}\n`);
+        let credits: string | null = null;
+        try { credits = await ops.readText("CREDITS.md"); }
+        catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+        await ops.writeBytes("CREDITS.md", Buffer.from(upsertCreditsMarkdown(credits, {
+          targetPath, sourceId: `local-model:${sha256.slice(0, 12)}`, attribution: { license },
+        })), { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
+        return { targetPath, sha256 };
+      }, ({ targetPath, sha256 }, artifact) => {
+        if (artifact.manifest.files.find(f => f.path === targetPath)?.sha256Hex !== sha256) {
+          throw new Error(`构建结果没有包含新模型 ${targetPath}，原版本不变`);
+        }
+      });
+  }
+
   async cancelActiveTurn(rawReq?: CancelActiveTurnRequest): Promise<{
     outcome: "no_active_turn" | "cancelled" | "already_committed_syncing";
     attemptId?: string;
@@ -2109,6 +2157,7 @@ export class StudioHost {
     revision: RevisionRecord;
     evidence: PlaytestEvidence;
     resolvedFramePaths: string[];
+    auditedActionFrames: { path: string; sha256Hex: string; tick: number }[];
   }> {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
@@ -2145,8 +2194,7 @@ export class StudioHost {
       return real;
     };
 
-    const resolvedFramePaths: string[] = [];
-    for (const p of evidence.contactSheetPaths) {
+    const resolveFrame = async (p: string) => {
       const normalizedInput = p.replace(/\\/g, "/");
       let chosen: string | null = null;
       // Use shared path extraction convention consistent with `LocalLedger.collectCasRetentionRefs`!
@@ -2180,11 +2228,34 @@ export class StudioHost {
       if (!chosen) {
         throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
       }
-      resolvedFramePaths.push(await verifyNoSymlinksUnderEvidenceRoot(chosen));
+      return verifyNoSymlinksUnderEvidenceRoot(chosen);
+    };
+    const resolvedFramePaths: string[] = [];
+    for (const p of evidence.contactSheetPaths) resolvedFramePaths.push(await resolveFrame(p));
+    const auditedActionFrames: { path: string; sha256Hex: string; tick: number }[] = [];
+    const assessment = evidence.visualAssessment;
+    if (assessment?.artifactDigestHex === rev.artifactDigestHex &&
+        assessment.artifactDigestHex === evidence.artifactDigestHex) {
+      for (const sample of assessment.viewportEvidence ?? []) {
+        const action = sample.action;
+        const audit = sample.sceneAudit;
+        const proof = audit?.actionFrame;
+        if (!action || !audit?.probeDetected || audit.viewportId !== sample.viewportId ||
+            action.sha256Hex !== proof?.sha256Hex || action.tick !== proof?.tick ||
+            path.basename(action.path) !== `quality-${sample.viewportId}-action.png`) continue;
+        try {
+          const file = await resolveFrame(action.path);
+          if (!auditedActionFrames.some(frame => frame.path === file)) {
+            auditedActionFrames.push({ path: file, sha256Hex: action.sha256Hex, tick: action.tick });
+          }
+        } catch {
+          // A missing or invalid optional audit reference must not hide ordinary playtest evidence.
+        }
+      }
     }
 
     this.assertNotClosing(ctx);
-    return { revision: rev, evidence, resolvedFramePaths };
+    return { revision: rev, evidence, resolvedFramePaths, auditedActionFrames };
   }
 
   async getRevisionSummary(rawReq: GetRevisionSummaryRequest): Promise<RevisionDiffSummary> {
@@ -4631,17 +4702,30 @@ export class StudioHost {
     if (!kind || path.posix.extname(sourcePath).toLowerCase() !== path.posix.extname(targetPath).toLowerCase()) {
       throw new Error("Library adoption requires a media destination with the source file extension");
     }
-    return this.runVerifiedAssetWrite(req, `Adopt library asset at ${targetPath}`, (workspaceDir, signal) =>
-      useAssetFromLibrary(createRestrictedWorkspaceOps(workspaceDir), {
+    return this.runVerifiedAssetWrite(req, `Adopt library asset at ${targetPath}`, async (workspaceDir, signal) => {
+      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      if (kind === "model3d") {
+        try {
+          const modelSlots = AssetsManifestSchema.parse(JSON.parse(await ops.readText("src/assets.manifest.json"))).slots;
+          if (modelSlots.some(slot => slot.kind === "model3d" && slot.adoptedPath.toLowerCase() === targetPath.toLowerCase())) {
+            throw new Error("素材库导入不能覆盖已经接入游戏的模型，请使用该模型的替换入口");
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      return useAssetFromLibrary(ops, {
         assetId: req.assetId, targetPath, libraryRoots: this.libraryRoots,
         writeCredits: true, defaultAttribution: { license: "Unspecified" },
-      }, signal));
+      }, signal);
+    });
   }
 
   private async runVerifiedAssetWrite<T>(
     req: Pick<ConvertBlendToGlbRequest, "projectId" | "projectSessionId" | "expectedRevision" | "expectedCasVersion" | "turnToken">,
     summary: string,
     stage: (workspaceDir: string, signal: AbortSignal) => Promise<T>,
+    verifyArtifact?: (result: T, artifact: BuiltArtifact) => void,
   ): Promise<StudioAssetWriteResult<T>> {
     const ctx = this.requireProject();
     this.assertNotClosing(ctx);
@@ -4691,6 +4775,10 @@ export class StudioHost {
       const kind = req.expectedRevision === 0 ? "create" : "edit";
       const result = await this.runOrchestratedTurn({
         ctx, kind, turnToken: req.turnToken, abortController, sessionOverride, maxAiRepairRounds: 0,
+        ...(verifyArtifact ? { verifyCandidateArtifact: (artifact: BuiltArtifact) => {
+          if (assetResult === undefined) throw new Error("Missing staged asset evidence");
+          verifyArtifact(assetResult, artifact);
+        } } : {}),
         command: kind === "create" ? { ...command, kind, expectedRevision: 0 }
           : { ...command, kind, expectedRevision: req.expectedRevision },
       });

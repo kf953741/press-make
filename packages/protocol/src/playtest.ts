@@ -76,7 +76,8 @@ export const VISUAL_CRAFT_POLICY = Object.freeze({
 });
 
 export function requiresVisualCraft(profile: Pick<PlaytestProfile, "lookPreset">): boolean {
-  return profile.lookPreset === "stylized-cel" || profile.lookPreset === "unbound-neon";
+  return profile.lookPreset === "stylized-cel" || profile.lookPreset === "unbound-neon" ||
+    profile.lookPreset === "standard-pbr";
 }
 
 const VisualCraftTelemetrySchema = z.object({
@@ -223,6 +224,16 @@ export interface MultiSeedSimulationReport {
   durationMs: number;
 }
 
+const FrameCadenceStatsSchema = z.object({
+  intervals: z.number().int().min(10),
+  measuredMs: z.number().finite().positive(),
+  medianFrameIntervalMs: z.number().finite().positive(),
+  p95FrameIntervalMs: z.number().finite().positive(),
+  worstFrameIntervalMs: z.number().finite().positive().optional(),
+  over33ms: z.number().int().nonnegative(),
+  over50ms: z.number().int().nonnegative().optional(),
+});
+
 export const RuntimeEnvironmentInfoSchema = z.object({
   browserName: z.string().min(1),
   browserVersion: z.string().min(1),
@@ -231,10 +242,18 @@ export const RuntimeEnvironmentInfoSchema = z.object({
   gpuRenderer: z.string().optional(),
   renderMode: RenderModeSchema,
   gameplayCanvasBackend: z.enum(["webgl2", "webgpu", "webgl", "canvas2d"]).optional(),
+  gameplayCanvasSize: z.object({
+    widthPx: z.number().int().positive(),
+    heightPx: z.number().int().positive(),
+    cssWidth: z.number().finite().positive(),
+    cssHeight: z.number().finite().positive(),
+  }).optional(),
   webgl2Available: z.boolean(),
   viewportId: ViewportIdSchema,
   viewportWidth: z.number().int().positive(),
   viewportHeight: z.number().int().positive(),
+  frameCadence: FrameCadenceStatsSchema.extend({ mode: z.literal("idle-playing-raf") }).optional(),
+  actionFrameCadence: FrameCadenceStatsSchema.extend({ mode: z.literal("representative-action-raf") }).optional(),
 });
 export type RuntimeEnvironmentInfo = z.infer<typeof RuntimeEnvironmentInfoSchema>;
 

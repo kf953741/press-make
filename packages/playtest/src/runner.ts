@@ -1,5 +1,10 @@
+import {
+  armRepresentativeCadence, measurePlayingAnimationFrames,
+  summarizeFrameCadence, summarizeRepresentativeCadence,
+} from "./frame-cadence.js";
 import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
 import { collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
+import { observeRepresentativeAudio } from "./representative-audio.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -21,6 +26,9 @@ import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import {
   ACTION_CONTROL_END_TICK,
+  SANDBOX_CONTROL_END_TICK,
+  canvasTouchDragTrace,
+  type CanvasTouchDrag,
   actionRecordingEndTick,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_CLEAR_RECORDER_FN,
@@ -32,6 +40,8 @@ import {
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
   evaluateSameTickDifferential,
+  recoverGenericControlCoverage,
+  GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
   inPageInstallRecorder,
   inPageQualityInputTarget,
@@ -70,6 +80,7 @@ export interface PlaytestRunParams {
   evidenceOutputDir: string;
   /** Optional base directory (e.g. project `.pressmake`) to store portable relative POSIX evidence paths. */
   evidenceBaseDir?: string;
+  measureFrameCadence?: boolean;
   signal?: AbortSignal;
 }
 
@@ -183,10 +194,17 @@ export class PlaywrightPlaytestRunner {
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
+          ...(params.measureFrameCadence ? { measureActionCadence: true } : {}),
           ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
 
+        if (params.measureFrameCadence && vpResult.hookDetected && vpResult.assertions.some(
+          result => result.id === "start_transitions_to_playing" && result.passed,
+        )) {
+          const frameCadence = await this.measureViewportCadence(params, browser, vp, server.baseUrl);
+          if (frameCadence) vpResult.env.frameCadence = frameCadence;
+        }
         environments.push(vpResult.env);
         if (vpResult.quality) qualityRuns.push(vpResult.quality);
         assertions.push(...vpResult.assertions);
@@ -247,6 +265,43 @@ export class PlaywrightPlaytestRunner {
       params.signal?.removeEventListener("abort", onAbort);
       await browser?.close().catch(() => {});
       await server?.close().catch(() => {});
+    }
+  }
+
+  private async measureViewportCadence(
+    params: PlaytestRunParams, browser: Browser, viewport: ViewportPreset, baseUrl: string,
+  ) {
+    const allowedOrigin = new URL(baseUrl).origin;
+    const consoleErrors: string[] = [];
+    let context: BrowserContext | undefined;
+    try {
+      context = await this.createHardenedContext({ browser, viewport, allowedOrigin, consoleErrors });
+      const page = await this.openObservedPage({
+        context, viewport, allowedOrigin, profile: params.profile,
+        consoleErrors, waivedConsoleErrors: [], pageErrors: [],
+      });
+      const url = `${baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
+      await page.waitForFunction(() => {
+        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
+        return Boolean(hook && (typeof hook.isReady !== "function" || hook.isReady()));
+      }, undefined, { timeout: params.profile.bootTimeoutMs });
+      const beforeStart = await readSnapshotSafe(page);
+      if (!beforeStart.ok || beforeStart.snapshot.phase !== "playing") {
+        await triggerRealStart(context, page, viewport, []);
+      }
+      await page.waitForFunction(() => {
+        const hook = (window as typeof window & { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } } }).__PRESSMAKE__;
+        return hook?.getSnapshot?.().phase === "playing";
+      }, undefined, { timeout: 2500 });
+      await page.waitForTimeout(350);
+      const cadence = await page.evaluate(measurePlayingAnimationFrames, 1500);
+      return cadence ? summarizeFrameCadence(cadence) : undefined;
+    } catch (err) {
+      if (params.signal?.aborted) throw err;
+      return undefined;
+    } finally {
+      await context?.close().catch(() => {});
     }
   }
 
@@ -357,6 +412,7 @@ export class PlaywrightPlaytestRunner {
     startSceneId: string;
     framesDir: string;
     evidenceBaseDir?: string;
+    measureActionCadence?: boolean;
     signal?: AbortSignal;
   }): Promise<{
     env: RuntimeEnvironmentInfo;
@@ -623,7 +679,9 @@ export class PlaywrightPlaytestRunner {
         if (params.profile.experienceProbe) {
           await page.waitForTimeout(replayControlDuration(params.profile.experienceProbe, vp));
         }
-        const controlEnd = gameplayMode === "action" && !params.profile.experienceProbe ? ACTION_CONTROL_END_TICK : 36;
+        const controlEnd = params.profile.experienceProbe ? 36 :
+          gameplayMode === "action" ? ACTION_CONTROL_END_TICK :
+            gameplayMode === "sandbox-pointer" ? SANDBOX_CONTROL_END_TICK : 36;
         await waitForRecordedTick(page, controlEnd, 3500);
         const drained = await drainRecordedTrajectory(page, gameplayMode);
         ctrlDrained = {
@@ -692,6 +750,8 @@ export class PlaywrightPlaytestRunner {
       let inputInteractionError: string | undefined;
       let probeResult: string | undefined;
       let probeError: string | undefined;
+      let actionCadence: RuntimeEnvironmentInfo["actionFrameCadence"];
+      let representativeAudio: ReturnType<typeof observeRepresentativeAudio>;
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
@@ -750,6 +810,7 @@ export class PlaywrightPlaytestRunner {
             frames.push(before);
 
             const cdp = await inputContext.newCDPSession(page);
+            if (params.measureActionCadence) await page.evaluate(armRepresentativeCadence).catch(() => {});
             try {
               probeResult = await replayExperience(probe, vp, {
                 send: (method, args) => cdp.send(method, args),
@@ -761,11 +822,27 @@ export class PlaywrightPlaytestRunner {
               if (params.signal?.aborted) throw err;
               probeError = err instanceof Error ? err.message : String(err);
             } finally {
+              if (params.measureActionCadence) {
+                const stamps = await page.evaluate<number[] | null>("window.__pmTakeRepresentativeCadence?.() ?? null").catch(() => null);
+                actionCadence = summarizeRepresentativeCadence(stamps);
+              }
               await cdp.detach().catch(() => {});
             }
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
+          } else if (vp.hasTouch && gameplayMode === "sandbox-pointer") {
+            // Illustrative or secondary action buttons must not steal input from a pointer sandbox.
+            const startTick = snapInputStart?.tick ?? 1;
+            const drag = await nativeTouchDragHoldUntilTick(inputContext, page, Math.max(startTick + 16, 28), 2800);
+            trace.push(canvasTouchDragTrace(startTick, drag, vp.width, vp.height));
+            const delivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
+            await waitForRecordedTick(page, actionRecordingEndTick(startTick, delivery?.tick), 3000);
+            const drained = await drainRecordedTrajectory(page, gameplayMode);
+            inputDrained = {
+              points: drained.points,
+              violations: [...inputDrained.violations, ...drained.violations],
+            };
           } else if (vp.hasTouch) {
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
@@ -939,6 +1016,12 @@ export class PlaywrightPlaytestRunner {
           control: ctrlDrained, active: inputDrained, deliveryTick: inputDelivery?.tick,
           before: beforeInputFrame, after: capturedAction ? frameAction : undefined,
         });
+        if (outcome.passed && actionCadence) env.actionFrameCadence = actionCadence;
+        if (outcome.passed && params.profile.engineId === "three-3d" && params.profile.experienceProbe.metric) {
+          representativeAudio = observeRepresentativeAudio({
+            metric: params.profile.experienceProbe.metric, delivery: inputDelivery, active: inputDrained, idle: ctrlDrained,
+          });
+        }
         assertions.push({
           id: "representative_action_replayed", viewportId: vp.id, name: params.profile.experienceProbe.action,
           mandatory: true, ...outcome,
@@ -957,6 +1040,7 @@ export class PlaywrightPlaytestRunner {
             gameplayMode,
           );
 
+      const inputAssertionIndex = assertions.length;
       assertions.push({
         id: "real_input_moves_player",
         viewportId: vp.id,
@@ -1062,6 +1146,7 @@ export class PlaywrightPlaytestRunner {
 
       const quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
+        representativeAudio,
         evaluate: script => page.evaluate(script),
         capture: () => page.screenshot(),
         startGameplay: () => triggerRealStart(inputContext, page, vp, []),
@@ -1082,6 +1167,52 @@ export class PlaywrightPlaytestRunner {
         },
       });
       await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
+      const recoveredInput = await recoverGenericControlCoverage(
+        inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
+        async targetTick => {
+          await inputContext.close().catch(() => {});
+          const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
+          const timeout = Math.min(params.profile.bootTimeoutMs, GENERIC_IDLE_REPLAY_BUDGET_MS);
+          try {
+            const context = await this.createHardenedContext({ browser: params.browser, viewport: vp, allowedOrigin, consoleErrors });
+            const onTimeout = () => { void context.close().catch(() => {}); };
+            budget.addEventListener("abort", onTimeout, { once: true });
+            try {
+              budget.throwIfAborted();
+              const idlePage = await this.openObservedPage({
+                context, viewport: vp, allowedOrigin, profile: params.profile, consoleErrors, waivedConsoleErrors, pageErrors,
+              });
+              await idlePage.goto(url, { waitUntil: "domcontentloaded", timeout });
+              await idlePage.waitForFunction(
+                () => {
+                  const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean } }).__PRESSMAKE__;
+                  return typeof hook?.getSnapshot === "function" && (hook.isReady?.() ?? true);
+                },
+                undefined, { timeout },
+              );
+              await idlePage.evaluate(inPageInstallRecorder(gameplayMode));
+              await triggerRealStart(context, idlePage, vp, []);
+              await idlePage.waitForTimeout(80);
+              const started = await readSnapshotSafe(idlePage);
+              if (!started.ok) return null;
+              await waitForRecordedTick(idlePage, targetTick, 2800);
+              return { start: started.snapshot, control: await drainRecordedTrajectory(idlePage, gameplayMode) };
+            } finally {
+              budget.removeEventListener("abort", onTimeout);
+              await context.close().catch(() => {});
+            }
+          } catch (err) {
+            if (params.signal?.aborted) throw err;
+            return null;
+          }
+        },
+      );
+      if (recoveredInput !== inputCheck) {
+        const inputAssertion = assertions[inputAssertionIndex]!;
+        inputAssertion.passed = recoveredInput.ok;
+        if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
+        else delete inputAssertion.message;
+      }
       return {
         env, quality,
         assertions,
@@ -1200,7 +1331,7 @@ async function nativeTouchDragHoldUntilTick(
   page: Page,
   targetTick: number,
   maxMs: number,
-): Promise<void> {
+): Promise<CanvasTouchDrag> {
   const canvas = page.locator("canvas").first();
   const box = (await canvas.count().catch(() => 0)) > 0
     ? await canvas.boundingBox({ timeout: 4_000 }).catch(() => null)
@@ -1212,11 +1343,13 @@ async function nativeTouchDragHoldUntilTick(
   const endY = Math.max(40, startY - 26);
 
   const cdp = await context.newCDPSession(page);
+  let started = false;
   try {
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchStart",
       touchPoints: [{ x: startX, y: startY, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
     });
+    started = true;
     const steps = 6;
     for (let s = 1; s <= steps; s += 1) {
       const frac = s / steps;
@@ -1237,13 +1370,13 @@ async function nativeTouchDragHoldUntilTick(
       }
       await page.waitForTimeout(25);
     }
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchEnd",
-      touchPoints: [],
-    });
   } finally {
+    if (started) await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd", touchPoints: [],
+    }).catch(() => {});
     await cdp.detach().catch(() => {});
   }
+  return { startX, startY, endX, endY };
 }
 
 async function isLocatorUnobscured(locator: Locator): Promise<boolean> {

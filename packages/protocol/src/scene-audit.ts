@@ -127,7 +127,7 @@ export function evaluateSceneAuditFindings(
   const findings: SceneAuditFinding[] = [];
   const isCel = lookPreset === "stylized-cel";
   const isUnboundNeon = lookPreset === "unbound-neon";
-  const isCraftPreset = isCel || isUnboundNeon;
+  const isCraftPreset = isCel || isUnboundNeon || lookPreset === "standard-pbr";
   const openWater = policy?.setting === "open-water";
 
   // 1. Real cast shadows required for sunlit stylized-cel scenes (unbound-neon allows contact/glowing lighting).
@@ -188,7 +188,7 @@ export function evaluateSceneAuditFindings(
   }
 
   // 4. Require textured lit world surfaces (blocking for wet-asphalt unbound-neon, warning for stylized-cel).
-  if (!openWater && audit.texturedWorldSurfaceCount === 0 && (isCraftPreset || lookPreset === "standard-pbr")) {
+  if (!openWater && audit.texturedWorldSurfaceCount === 0 && isCraftPreset) {
     findings.push({
       code: "UNTEXTURED_WORLD_SURFACES",
       severity: isUnboundNeon ? "blocking" : "warning",

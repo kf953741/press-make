@@ -1558,6 +1558,15 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     await expect(invoke(IPC_CHANNELS.importAssetToUserLibrary, { ...workspaceImport, workspaceRelPath: "dist/tracked.png" }))
       .rejects.toThrow(/ignored/i);
     await invoke(IPC_CHANNELS.pickLocalAssetFile);
+    const modelFile = path.join(root, "chosen.glb");
+    await writeFile(modelFile, "native model selection");
+    showOpenDialogMock.mockResolvedValueOnce({ filePaths: [modelFile], canceled: false });
+    const localModel = { ...ids, ...fence, slotId: "hero-prop", sourceFilePath: modelFile };
+    await expect(invoke(IPC_CHANNELS.importAndAdoptLocalAsset, localModel)).rejects.toThrow(/native file picker/);
+    await expect(invoke(IPC_CHANNELS.pickLocalAssetFile, "model3d")).resolves.toMatchObject({ path: modelFile });
+    expect(showOpenDialogMock.mock.lastCall?.[1]).toMatchObject({ filters: [{ extensions: ["glb"] }] });
+    await invoke(IPC_CHANNELS.importAndAdoptLocalAsset, localModel);
+    expect(call).toHaveBeenCalledWith("importAndAdoptLocalAsset", { ...localModel, sourceFilePath: await realpath(modelFile) });
     const resume = { ...ids, kind: "sfx", operationId: "operation-1" };
     await expect(invoke(IPC_CHANNELS.resumeMediaOperation, resume)).resolves.toMatchObject({ kind: "sfx", operationId: "operation-1" });
     expect(resumeMediaOperation).toHaveBeenCalledWith(projectId, "sfx", "operation-1", expect.any(AbortSignal));
