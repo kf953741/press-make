@@ -50,6 +50,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     newProjCustomDir: "",
     newProjEnhancing: false,
     newProjEnhanceSeq: 0,
+    newProjEnhanceRequestId: null as string | null,
+    newProjEnhanceOriginalDraft: null as string | null,
+    newProjEnhanceStreamText: "",
+    newProjEnhanceChars: 0,
     newProjEnhanceUndoOriginal: null as string | null,
   };
 
@@ -758,16 +762,64 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function syncNewProjEnhanceUi(): void {
     const t = context.settings.t;
     const busy = localState.newProjEnhancing;
-    dom.btnNewProjEnhance.disabled = busy || newProjectCreatePending;
+    dom.btnNewProjEnhance.disabled = newProjectCreatePending;
     dom.btnNewProjEnhance.classList.toggle("is-busy", busy);
-    dom.btnNewProjEnhance.textContent = busy ? t("newProj.enhancing") : t("newProj.enhance");
+    dom.btnNewProjEnhance.textContent = busy
+      ? localState.newProjEnhanceChars > 0
+        ? t("newProj.enhanceStreaming", { chars: localState.newProjEnhanceChars })
+        : t("newProj.enhanceCancel")
+      : t("newProj.enhance");
     const hasUndo = !busy && localState.newProjEnhanceUndoOriginal !== null;
     dom.btnNewProjEnhanceUndo.classList.toggle("hidden", !hasUndo);
     dom.btnNewProjEnhanceUndo.disabled = busy || newProjectCreatePending;
+    if (dom.chkNewProjAutoEnhance) {
+      dom.chkNewProjAutoEnhance.checked = context.turns.getAutoEnhanceFirstTurn?.() ?? true;
+      dom.chkNewProjAutoEnhance.disabled = newProjectCreatePending;
+    }
+  }
+
+  function cancelNewProjectEnhance(showToastMessage = true): void {
+    if (!localState.newProjEnhancing) return;
+    const reqId = localState.newProjEnhanceRequestId;
+    const original = localState.newProjEnhanceOriginalDraft;
+    localState.newProjEnhanceSeq += 1;
+    localState.newProjEnhancing = false;
+    localState.newProjEnhanceRequestId = null;
+    localState.newProjEnhanceOriginalDraft = null;
+    localState.newProjEnhanceStreamText = "";
+    localState.newProjEnhanceChars = 0;
+    if (reqId) {
+      void desktop.cancelEnhancePrompt?.({ requestId: reqId }).catch(() => {});
+    }
+    if (original !== null) {
+      dom.inpNewProjPrompt.value = original;
+      autoResizeNewProjPrompt();
+      renderNewProjectEngineCards();
+    }
+    syncNewProjEnhanceUi();
+    if (showToastMessage) {
+      shell.showToast(context.settings.t("composer.enhanceCancelled"));
+    }
+  }
+
+  function handleNewProjectEnhanceDelta(requestId: string, delta: string, totalChars: number): void {
+    if (!localState.newProjEnhancing || requestId !== localState.newProjEnhanceRequestId) return;
+    localState.newProjEnhanceStreamText += delta;
+    localState.newProjEnhanceChars = Math.max(totalChars, localState.newProjEnhanceStreamText.length);
+    dom.inpNewProjPrompt.value = localState.newProjEnhanceStreamText.replace(/^```[a-zA-Z0-9_-]*\r?\n/, "");
+    autoResizeNewProjPrompt();
+    if (typeof dom.inpNewProjPrompt.scrollTop === "number" && typeof dom.inpNewProjPrompt.scrollHeight === "number") {
+      dom.inpNewProjPrompt.scrollTop = dom.inpNewProjPrompt.scrollHeight;
+    }
+    syncNewProjEnhanceUi();
   }
 
   async function handleNewProjectEnhance(): Promise<void> {
-    if (localState.newProjEnhancing || newProjectCreatePending) return;
+    if (newProjectCreatePending) return;
+    if (localState.newProjEnhancing) {
+      cancelNewProjectEnhance(true);
+      return;
+    }
     const t = context.settings.t;
     const rawDraft = dom.inpNewProjPrompt.value;
     const trimmed = rawDraft.trim();
@@ -787,12 +839,18 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
     const reqSeq = ++localState.newProjEnhanceSeq;
     const modalReq = newProjectModalRequest;
+    const requestId = `newproj-enh-${Date.now()}-${reqSeq}`;
     localState.newProjEnhancing = true;
+    localState.newProjEnhanceRequestId = requestId;
+    localState.newProjEnhanceOriginalDraft = rawDraft;
+    localState.newProjEnhanceStreamText = "";
+    localState.newProjEnhanceChars = 0;
     syncNewProjEnhanceUi();
     try {
       const projectName = dom.inpNewProjName.value.trim();
       const res = await desktop.enhancePrompt({
         prompt: trimmed,
+        requestId,
         engineId: localState.newProjEngineId,
         ...(projectName ? { projectName } : {}),
       });
@@ -806,11 +864,22 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       shell.showToast(t("composer.enhanceSuccess"), 3200);
     } catch (err) {
       if (reqSeq !== localState.newProjEnhanceSeq || modalReq !== newProjectModalRequest) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      shell.showToast(`扩写失败：${msg}`, 4200);
+      if (localState.newProjEnhanceOriginalDraft !== null) {
+        dom.inpNewProjPrompt.value = localState.newProjEnhanceOriginalDraft;
+        autoResizeNewProjPrompt();
+      }
+      const isAbort = err instanceof Error && (err.name === "AbortError" || /已取消/.test(err.message));
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        shell.showToast(`扩写失败：${msg}`, 4200);
+      }
     } finally {
       if (reqSeq === localState.newProjEnhanceSeq) {
         localState.newProjEnhancing = false;
+        localState.newProjEnhanceRequestId = null;
+        localState.newProjEnhanceOriginalDraft = null;
+        localState.newProjEnhanceStreamText = "";
+        localState.newProjEnhanceChars = 0;
         syncNewProjEnhanceUi();
       }
     }
@@ -893,6 +962,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function closeNewProjectModal(): void {
     if (newProjectCreatePending) return;
     newProjectModalRequest += 1;
+    cancelNewProjectEnhance(false);
     localState.newProjEnhanceSeq += 1;
     localState.newProjEnhancing = false;
     localState.newProjEnhanceUndoOriginal = null;
@@ -1473,6 +1543,9 @@ ${reason}`, 5400);
     });
     dom.btnNewProjEnhance.addEventListener("click", () => void handleNewProjectEnhance());
     dom.btnNewProjEnhanceUndo.addEventListener("click", () => handleNewProjectEnhanceUndo());
+    dom.chkNewProjAutoEnhance?.addEventListener("change", () => {
+      context.turns.setAutoEnhanceFirstTurn?.(Boolean(dom.chkNewProjAutoEnhance?.checked), false);
+    });
     dom.inpNewProjPrompt.addEventListener("input", () => {
       autoResizeNewProjPrompt();
       const prompt = dom.inpNewProjPrompt.value.trim();
@@ -1555,6 +1628,7 @@ ${reason}`, 5400);
     bindEvents,
     closeNewProjectModal,
     handleNewProjectEnhance,
+    handleNewProjectEnhanceDelta,
     handleNewProjectEnhanceUndo,
     closeProjectsHub,
     openNewProjectModal,

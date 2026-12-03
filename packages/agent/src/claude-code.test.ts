@@ -1195,6 +1195,7 @@ if (isPlan) {
       console.log(JSON.stringify({ type: "result", subtype: "success", result: JSON.stringify({ args }) }));
     `, "utf8");
     const session = new ClaudeCodeCodingSession({
+      effort: "max",
       spawnSpec: { command: process.execPath, argsPrefix: [script] },
       hostToolCallbacks: { onPlanProposed: vi.fn(), onQuestionnaire: vi.fn() },
     });
@@ -1212,6 +1213,9 @@ if (isPlan) {
     const toolsIdx = args.indexOf("--tools");
     expect(toolsIdx).toBeGreaterThanOrEqual(0);
     expect(args[toolsIdx + 1]).toBe("");
+    const effortIdx = args.indexOf("--effort");
+    expect(effortIdx).toBeGreaterThanOrEqual(0);
+    expect(args[effortIdx + 1]).toBe("low");
     expect(args).toContain("--permission-mode");
     expect(args).not.toContain("--mcp-config");
     expect(args).not.toContain("--resume");

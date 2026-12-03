@@ -416,6 +416,24 @@ export interface DirectorPromptEnhancerParams {
 }
 
 /**
+ * Heuristic deciding whether a creator's first-turn prompt on a blank project is a brief,
+ * unstructured idea that benefits from automatic Director-Prompt expansion.
+ * Skips prompts that are already detailed (>260 chars) or structured with headings/checklists.
+ */
+export function shouldAutoEnhancePrompt(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (!trimmed || trimmed.length > 260) return false;
+  if (/^\s*#{1,3}\s+/m.test(trimmed)) return false;
+  if (/(?:OPENING SHOT|ART DIRECTION|GAME-SPECIFIC VERIFICATION|首帧镜头|美术方向与光影|交付前专项自检)/i.test(trimmed)) {
+    return false;
+  }
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const bulletLines = nonEmptyLines.filter((line) => /^\s*(?:[-*•]|\d+[.)、])\s+/.test(line));
+  if (bulletLines.length >= 3 && nonEmptyLines.length >= 4) return false;
+  return true;
+}
+
+/**
  * Builds the system + user prompt pair used by PressMake's "Enhance Prompt (AI 扩写导演级 Prompt)"
  * action. Intentionally imposes NO arbitrary word/character limit so the expanded specification can
  * be as rich, concrete, and playable-game-complete as the creator's idea warrants.
@@ -439,7 +457,7 @@ export function buildDirectorPromptEnhancerMessages(params: DirectorPromptEnhanc
     "Your job is to expand a creator's brief idea into a rich, concrete, studio-grade Game Production Prompt that can be edited by the creator and directly executed inside PressMake to produce an unforgettable indie-quality playable game.",
     "",
     "CORE RULES:",
-    "1. NO ARTIFICIAL LENGTH LIMIT: Write as richly, concretely, and completely as the game warrants (do NOT artificially compress or summarize away concrete visual/physics/gameplay details). Every sentence must carry actionable creative or mechanical information — zero empty filler or buzzwords.",
+    "1. NO ARTIFICIAL LENGTH LIMIT, HIGH SIGNAL DENSITY: Write as richly, concretely, and completely as the game warrants (do NOT artificially cap length or omit concrete visual/physics/gameplay details). Prefer crisp, scannable bullet specs with concrete colors/numbers/names over repetitive essay prose — zero filler or buzzwords.",
     "2. MATCH CREATOR LANGUAGE: Write in the same primary language as the creator's prompt (" +
       (hasCjk
         ? "Simplified Chinese with clear English technical/UI terms where helpful"

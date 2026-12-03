@@ -2027,7 +2027,7 @@ rl.on("line", (line) => {
   }
   if (msg.method === "turn/start") {
     send({ id: msg.id, result: { turn: { id: "turn_text_1" } } });
-    send({ method: "item/agentMessage/delta", params: { threadId: "thr_text_1", turnId: "turn_text_1", delta: JSON.stringify(startCapture) } });
+    send({ method: "item/agentMessage/delta", params: { threadId: "thr_text_1", turnId: "turn_text_1", delta: JSON.stringify({ ...startCapture, turnEffort: msg.params?.effort }) } });
     send({ method: "turn/completed", params: { threadId: "thr_text_1", turn: { id: "turn_text_1", status: "completed" } } });
   }
 });
@@ -2043,6 +2043,7 @@ rl.on("line", (line) => {
     try {
       const session = new CodexCodingSession({
         modelId: "gpt-6.2-sol",
+        reasoningEffort: "xhigh",
         sandboxBaseDir: path.join(tempDir, "text-mode-sandbox"),
         serverPool: pool,
         projectKey: "enhance-ephemeral",
@@ -2079,12 +2080,14 @@ rl.on("line", (line) => {
         developerInstructions: string;
         webSearch: string;
         blenderEnabled: boolean;
+        turnEffort: string;
       };
       expect(captured.ephemeral).toBe(true);
       expect(captured.permissions).toBe("pressmake-plan-read-only");
       expect(captured.dynamicTools).toEqual([]);
       expect(captured.webSearch).toBe("disabled");
       expect(captured.blenderEnabled).toBe(false);
+      expect(captured.turnEffort).toBe("low");
       expect(captured.developerInstructions).toBe("DIRECTOR_ENHANCER_ONLY");
       expect(captured.developerInstructions).not.toContain("pressmake_submit_plan");
       expect(captured.developerInstructions).not.toContain("pressmake_ask_questionnaire");

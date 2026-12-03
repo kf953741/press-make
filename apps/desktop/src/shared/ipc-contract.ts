@@ -66,6 +66,7 @@ export const IPC_CHANNELS = {
   submitAgentTurn: "pressmake:submitAgentTurn",
   submitPlanTurn: "pressmake:submitPlanTurn",
   enhancePrompt: "pressmake:enhancePrompt",
+  cancelEnhancePrompt: "pressmake:cancelEnhancePrompt",
   resetChatSession: "pressmake:resetChatSession",
   compactChatSession: "pressmake:compactChatSession",
   getChatHistory: "pressmake:getChatHistory",

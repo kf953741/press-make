@@ -122,11 +122,23 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
       codingSessionFactory: ({ project, workspaceDir }) => {
         const session: CodingSession = {
           adapterKind: "mock",
-          async run(req) {
+          async run(req, onEvent) {
             capturedRuns.push({ project, workspaceDir, req });
             // Verify the isolated staging workspace exists during the call and uses isolated pure-text mode
             expect(existsSync(req.workspaceDir)).toBe(true);
             expect(req.mode).toBe("text");
+            onEvent?.({
+              type: "assistant_delta",
+              attemptId: req.attemptId,
+              text: "# 首帧镜头",
+              timestamp: new Date().toISOString(),
+            });
+            onEvent?.({
+              type: "assistant_delta",
+              attemptId: req.attemptId,
+              text: "\n像素微缩网球场",
+              timestamp: new Date().toISOString(),
+            });
             return {
               attemptId: req.attemptId,
               disposition: "settled",
@@ -153,12 +165,28 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     });
     hosts.push(host);
 
-    // 1. Pixel diorama 3D cue -> infers pixel-diorama-3d
+    // 1. Pixel diorama 3D cue -> infers pixel-diorama-3d AND emits enhance_prompt_delta streaming events
+    const streamedDeltas: Array<{ requestId: string; delta: string; totalChars: number }> = [];
+    const unsubscribe = host.subscribe((seqEv) => {
+      if (seqEv.event.type === "enhance_prompt_delta") {
+        streamedDeltas.push({
+          requestId: seqEv.event.requestId,
+          delta: seqEv.event.delta,
+          totalChars: seqEv.event.totalChars,
+        });
+      }
+    });
     const dioramaRes = await host.enhancePrompt({
       prompt: "做一个像素微缩 3D 网球竞技场，带娃娃屋切面看台",
+      requestId: "req-stream-1",
       engineId: "three-3d",
       projectName: "Pixel Court",
     });
+    unsubscribe();
+    expect(streamedDeltas).toEqual([
+      { requestId: "req-stream-1", delta: "# 首帧镜头", totalChars: 6 },
+      { requestId: "req-stream-1", delta: "\n像素微缩网球场", totalChars: 14 },
+    ]);
     expect(dioramaRes.originalPrompt).toBe("做一个像素微缩 3D 网球竞技场，带娃娃屋切面看台");
     expect(dioramaRes.enhancedPrompt).toBe(hugeEnhancedBody);
     expect(dioramaRes.enhancedPrompt.length).toBeGreaterThan(12_000);

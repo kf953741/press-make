@@ -685,6 +685,7 @@ export interface PressMakeDesktopBridge {
     turnToken?: string;
   }): Promise<StudioPlanTurnResult>;
   enhancePrompt?(req: EnhancePromptRequest): Promise<EnhancePromptResult>;
+  cancelEnhancePrompt?(req?: { requestId?: string }): Promise<{ cancelled: number }>;
   resetChatSession(req: {
     projectId: string;
     projectSessionId: string;

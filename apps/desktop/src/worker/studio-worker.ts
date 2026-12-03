@@ -466,14 +466,21 @@ export function attachStudioHost(
         );
       case "enhancePrompt": {
         const controller = new AbortController();
+        const enhanceParams = req.params as Parameters<StudioHost["enhancePrompt"]>[0];
+        const clientReqId =
+          enhanceParams && typeof enhanceParams === "object" && typeof enhanceParams.requestId === "string"
+            ? enhanceParams.requestId.trim() || undefined
+            : undefined;
         activeEnhancePrompts.set(req.id, controller);
+        if (clientReqId) activeEnhancePrompts.set(clientReqId, controller);
         try {
           return await host.enhancePrompt(
-            req.params as Parameters<StudioHost["enhancePrompt"]>[0],
+            enhanceParams,
             { signal: controller.signal, turnToken: req.id },
           );
         } finally {
           activeEnhancePrompts.delete(req.id);
+          if (clientReqId) activeEnhancePrompts.delete(clientReqId);
         }
       }
       case "resetChatSession":

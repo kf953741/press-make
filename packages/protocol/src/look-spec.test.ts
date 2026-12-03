@@ -24,6 +24,7 @@ import {
   resolveProjectSceneAuditPolicy,
   resolveSceneAuditPolicy,
   resolveWorldThemeForPrompt,
+  shouldAutoEnhancePrompt,
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "./index.js";
@@ -645,5 +646,18 @@ describe("Pixel Diorama 3D LookSpec routing & Director Production Specification"
     expect(enMsgs.systemPrompt).toContain("NO ARTIFICIAL LENGTH LIMIT");
     expect(enMsgs.systemPrompt).not.toMatch(/limit(?:ed)?\s+to\s+\d+\s+(?:words|chars)/i);
     expect(enMsgs.userPrompt).toContain("A poetic mirror-water glider adventure across lantern lagoons");
+  });
+
+  it("auto-enhance heuristic targets short unstructured prompts and skips long or structured specs", () => {
+    expect(shouldAutoEnhancePrompt("做一个 3D 卡通卡丁车漂移游戏")).toBe(true);
+    expect(shouldAutoEnhancePrompt("Make a cozy voxel bakery sim with rain outside")).toBe(true);
+    expect(shouldAutoEnhancePrompt("")).toBe(false);
+    expect(shouldAutoEnhancePrompt("   ")).toBe(false);
+    expect(shouldAutoEnhancePrompt("很长很详细的制作规格：".repeat(30))).toBe(false);
+    expect(shouldAutoEnhancePrompt("## 首帧镜头\n阳光海岸赛道")).toBe(false);
+    expect(shouldAutoEnhancePrompt("首帧镜头与活世界开场：镜头推近卡丁车")).toBe(false);
+    expect(
+      shouldAutoEnhancePrompt("详细需求：\n- 第一点\n- 第二点\n- 第三点\n- 第四点"),
+    ).toBe(false);
   });
 });

@@ -352,6 +352,12 @@ export interface SequencedStudioEvent {
         type: "turn_sync_pending";
         attemptId: string;
         committedRevision: number;
+      }
+    | {
+        type: "enhance_prompt_delta";
+        requestId: string;
+        delta: string;
+        totalChars: number;
       };
 }
 
@@ -3850,29 +3856,48 @@ export class StudioHost {
 
       const attemptId = `enhance-${randomUUID().slice(0, 8)}`;
       const commandId = `studio-enhance-${randomUUID().slice(0, 8)}`;
-      const res = await session.run({
-        attemptId,
-        mode: "text",
-        baseRevision: 0,
-        baselineArtDirection: artDirection,
-        skills: [],
-        workspaceDir: isolatedWorkspaceDir,
-        privateTmpDir: isolatedPrivateTmpDir,
-        systemPrompt,
-        userPrompt,
-        command: {
-          commandId,
-          projectId: sessionProject.projectId,
-          expectedRevision: 0,
-          expectedCasVersion: 0,
-          workerEpoch: 1,
-          kind: "edit",
-          prompt: req.prompt,
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      const enhanceRequestId = req.requestId?.trim() || opts?.turnToken || attemptId;
+      let streamedChars = 0;
+      const res = await session.run(
+        {
+          attemptId,
+          mode: "text",
+          baseRevision: 0,
+          baselineArtDirection: artDirection,
+          skills: [],
+          workspaceDir: isolatedWorkspaceDir,
+          privateTmpDir: isolatedPrivateTmpDir,
+          systemPrompt,
+          userPrompt,
+          command: {
+            commandId,
+            projectId: sessionProject.projectId,
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: 1,
+            kind: "edit",
+            prompt: req.prompt,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+          },
+          ...(opts?.signal ? { signal: opts.signal } : {}),
         },
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      });
+        (ev) => {
+          if (ev.type === "assistant_delta" && ev.text) {
+            streamedChars += ev.text.length;
+            this.emit(
+              {
+                type: "enhance_prompt_delta",
+                requestId: enhanceRequestId,
+                delta: ev.text,
+                totalChars: streamedChars,
+              },
+              attemptId,
+              enhanceRequestId,
+            );
+          }
+        },
+      );
       await session.awaitSettled(attemptId);
 
       if (opts?.signal?.aborted || res.cancelled) {

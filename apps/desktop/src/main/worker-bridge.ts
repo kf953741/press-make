@@ -53,6 +53,10 @@ export class StudioWorkerBridge {
     string,
     { ac: AbortController; turnToken?: string }
   >();
+  private readonly activeEnhanceRuns = new Map<
+    string,
+    { rpcId: string; requestId?: string; cancel: () => void }
+  >();
   private readonly eventListeners = new Set<(ev: SequencedStudioEvent) => void>();
 
   constructor(
@@ -67,6 +71,19 @@ export class StudioWorkerBridge {
       aiRuntime?: DesktopAiRuntime;
     },
   ) {}
+
+  cancelEnhancePrompt(requestId?: string): { cancelled: number } {
+    let cancelled = 0;
+    const targetId = requestId?.trim() || undefined;
+    for (const [rpcId, entry] of [...this.activeEnhanceRuns.entries()]) {
+      if (!targetId || entry.requestId === targetId || rpcId === targetId) {
+        this.activeEnhanceRuns.delete(rpcId);
+        entry.cancel();
+        cancelled += 1;
+      }
+    }
+    return { cancelled };
+  }
 
   onEvent(listener: (ev: SequencedStudioEvent) => void): () => void {
     this.eventListeners.add(listener);
@@ -134,6 +151,7 @@ export class StudioWorkerBridge {
         this.activeImageRuns.clear();
         for (const [, entry] of this.activeTtsRuns) entry.ac.abort();
         this.activeTtsRuns.clear();
+        this.activeEnhanceRuns.clear();
         this.child = null;
         this.port = null;
         reject(exitErr);
@@ -443,6 +461,14 @@ export class StudioWorkerBridge {
         : undefined;
     const effectiveTurnToken = isTurnMethod ? (suppliedTurnToken ?? id) : undefined;
     const enhanceToken = method === "enhancePrompt" ? id : undefined;
+    const enhanceClientRequestId =
+      method === "enhancePrompt" &&
+      params &&
+      typeof params === "object" &&
+      "requestId" in params &&
+      typeof (params as { requestId?: unknown }).requestId === "string"
+        ? (params as { requestId: string }).requestId.trim() || undefined
+        : undefined;
     const outboundParams =
       isTurnMethod && params && typeof params === "object" && !suppliedTurnToken
         ? { ...(params as Record<string, unknown>), turnToken: effectiveTurnToken }
@@ -453,6 +479,7 @@ export class StudioWorkerBridge {
         if (method === "playtestCandidateWorkspace") {
           this.safePost({ type: "cancel_candidate_playtest", playtestRunId: id });
         } else if (method === "enhancePrompt") {
+          this.activeEnhanceRuns.delete(id);
           this.safePost({ type: "cancel_enhance_prompt", enhanceRunId: id });
           this.opts.aiRuntime?.releaseTurnPin(id);
           for (const [, entry] of this.activeAgentRuns) {
@@ -460,6 +487,13 @@ export class StudioWorkerBridge {
           }
         }
       };
+      if (method === "enhancePrompt") {
+        this.activeEnhanceRuns.set(id, {
+          rpcId: id,
+          ...(enhanceClientRequestId ? { requestId: enhanceClientRequestId } : {}),
+          cancel: cancelCandidate,
+        });
+      }
       const timer = setTimeout(() => {
         this.pendingRpc.delete(id);
         signal?.removeEventListener("abort", cancelCandidate);
@@ -490,6 +524,7 @@ export class StudioWorkerBridge {
         resolve: (val) => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", cancelCandidate);
+          if (enhanceToken) this.activeEnhanceRuns.delete(id);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
           if (enhanceToken) this.opts.aiRuntime?.releaseTurnPin(enhanceToken);
           if (signal?.aborted) reject(signal.reason);
@@ -498,6 +533,7 @@ export class StudioWorkerBridge {
         reject: (err) => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", cancelCandidate);
+          if (enhanceToken) this.activeEnhanceRuns.delete(id);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
           if (enhanceToken) this.opts.aiRuntime?.releaseTurnPin(enhanceToken);
           reject(err);

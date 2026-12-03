@@ -383,11 +383,13 @@ export class PiCodingSession implements CodingSession {
             });
       const customTools = [...filteredStage1Tools, ...dedupedExtra];
 
+      const effectiveThinkingLevel =
+        mode === "text" ? (this.options.thinkingLevel ? "low" : undefined) : this.options.thinkingLevel;
       const created = await createAgentSession({
         cwd: request.workspaceDir,
         modelRuntime: runtime,
         model,
-        ...(this.options.thinkingLevel ? { thinkingLevel: this.options.thinkingLevel } : {}),
+        ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
         noTools: "builtin",
         customTools,
         resourceLoader,

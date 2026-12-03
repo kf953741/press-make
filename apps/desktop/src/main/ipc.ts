@@ -96,6 +96,7 @@ import {
   AiSettingsSchema,
   ByokApiProtocolSchema,
   ByokPresetIdSchema,
+  CancelEnhancePromptRequestSchema,
   EnhancePromptRequestSchema,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
@@ -859,6 +860,11 @@ export function registerDesktopIpc(params: {
     } catch (err) {
       throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets));
     }
+  });
+
+  handle(IPC_CHANNELS.cancelEnhancePrompt, async (_ev, rawReq) => {
+    const req = CancelEnhancePromptRequestSchema.parse(rawReq ?? {});
+    return params.worker.cancelEnhancePrompt(req.requestId);
   });
 
   handle(IPC_CHANNELS.resetChatSession, async (_ev, rawReq) => {

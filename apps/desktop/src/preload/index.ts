@@ -33,6 +33,7 @@ const api = {
   submitAgentTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitAgentTurn, req),
   submitPlanTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitPlanTurn, req),
   enhancePrompt: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.enhancePrompt, req),
+  cancelEnhancePrompt: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.cancelEnhancePrompt, req),
   resetChatSession: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.resetChatSession, req),
   compactChatSession: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.compactChatSession, req),
   getChatHistory: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getChatHistory, req),

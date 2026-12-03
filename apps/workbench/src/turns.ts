@@ -1,5 +1,6 @@
 import {
   classifyAiRequestError,
+  shouldAutoEnhancePrompt,
   WorkspaceEditConflictSchema,
   type FailedCandidateBaseline,
   type FailedPlaytestDiagnosis,
@@ -45,13 +46,37 @@ export function createTurnController(context: TurnControllerContext) {
     tuning: tuningState,
   } = state;
 
+  const AUTO_ENHANCE_STORAGE_KEY = "pressmake.autoEnhanceFirstTurn";
+  const readAutoEnhancePref = (): boolean => {
+    try {
+      const saved = globalThis.localStorage?.getItem(AUTO_ENHANCE_STORAGE_KEY);
+      if (saved === "0" || saved === "false") return false;
+      return true;
+    } catch {
+      return true;
+    }
+  };
+  const writeAutoEnhancePref = (enabled: boolean): void => {
+    try {
+      globalThis.localStorage?.setItem(AUTO_ENHANCE_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  };
+  const stripLeadingFence = (raw: string): string => raw.replace(/^```[a-zA-Z0-9_-]*\r?\n/, "");
+
   const localState = {
     composerAttachments: [] as UserPromptImageAttachment[],
     liveThinkingChars: 0,
     composerMode: "execute" as "execute" | "plan",
     enhancingPrompt: false,
     enhanceRequestSeq: 0,
+    activeEnhanceRequestId: null as string | null,
+    activeEnhanceOriginalDraft: null as string | null,
+    activeEnhanceStreamText: "",
+    activeEnhanceChars: 0,
     enhanceUndoOriginal: null as string | null,
+    autoEnhanceFirstTurn: readAutoEnhancePref(),
   };
 
   const MAX_AUTO_RETRY_ATTEMPTS = 3;
@@ -312,12 +337,36 @@ export function createTurnController(context: TurnControllerContext) {
   function syncComposerEnhanceUi(): void {
     const t = context.settings.t;
     const busy = localState.enhancingPrompt;
-    dom.btnComposerEnhance.disabled = busy;
+    // Keep button clickable while busy so the creator can cancel immediately!
+    dom.btnComposerEnhance.disabled = false;
     dom.btnComposerEnhance.classList.toggle("is-busy", busy);
-    dom.composerEnhanceLabel.textContent = busy ? t("composer.enhancing") : t("composer.enhance");
+    dom.composerEnhanceLabel.textContent = busy
+      ? localState.activeEnhanceChars > 0
+        ? t("composer.enhanceStreaming", { chars: localState.activeEnhanceChars })
+        : t("composer.enhanceCancel")
+      : t("composer.enhance");
     const hasUndo = !busy && localState.enhanceUndoOriginal !== null;
     dom.btnComposerEnhanceUndo.classList.toggle("hidden", !hasUndo);
     dom.btnComposerEnhanceUndo.disabled = busy;
+    if (dom.btnComposerAutoEnhance) {
+      dom.btnComposerAutoEnhance.classList.toggle("is-active", localState.autoEnhanceFirstTurn);
+      dom.btnComposerAutoEnhance.setAttribute("aria-pressed", String(localState.autoEnhanceFirstTurn));
+      dom.btnComposerAutoEnhance.textContent = t("composer.autoEnhance");
+    }
+    if (dom.chkNewProjAutoEnhance) {
+      dom.chkNewProjAutoEnhance.checked = localState.autoEnhanceFirstTurn;
+    }
+  }
+
+  function setAutoEnhanceFirstTurn(enabled: boolean, showFeedback = false): void {
+    localState.autoEnhanceFirstTurn = enabled;
+    writeAutoEnhancePref(enabled);
+    syncComposerEnhanceUi();
+    if (showFeedback) {
+      shell.showToast(
+        enabled ? context.settings.t("composer.autoEnhanceOn") : context.settings.t("composer.autoEnhanceOff"),
+      );
+    }
   }
 
   function clearComposerEnhanceUndo(): void {
@@ -326,8 +375,48 @@ export function createTurnController(context: TurnControllerContext) {
     syncComposerEnhanceUi();
   }
 
+  function cancelComposerEnhance(showToastMessage = true): void {
+    if (!localState.enhancingPrompt) return;
+    const reqId = localState.activeEnhanceRequestId;
+    const original = localState.activeEnhanceOriginalDraft;
+    localState.enhanceRequestSeq += 1;
+    localState.enhancingPrompt = false;
+    localState.activeEnhanceRequestId = null;
+    localState.activeEnhanceOriginalDraft = null;
+    localState.activeEnhanceStreamText = "";
+    localState.activeEnhanceChars = 0;
+    if (reqId) {
+      void desktop.cancelEnhancePrompt?.({ requestId: reqId }).catch(() => {});
+    }
+    if (original !== null) {
+      dom.composerInput.value = original;
+      autoResizeComposerInput();
+      dom.composerInput.focus();
+      dom.composerInput.setSelectionRange(original.length, original.length);
+    }
+    syncComposerEnhanceUi();
+    if (showToastMessage) {
+      shell.showToast(context.settings.t("composer.enhanceCancelled"));
+    }
+  }
+
+  function handleComposerEnhanceDelta(requestId: string, delta: string, totalChars: number): void {
+    if (!localState.enhancingPrompt || requestId !== localState.activeEnhanceRequestId) return;
+    localState.activeEnhanceStreamText += delta;
+    localState.activeEnhanceChars = Math.max(totalChars, localState.activeEnhanceStreamText.length);
+    dom.composerInput.value = stripLeadingFence(localState.activeEnhanceStreamText);
+    autoResizeComposerInput();
+    if (typeof dom.composerInput.scrollTop === "number" && typeof dom.composerInput.scrollHeight === "number") {
+      dom.composerInput.scrollTop = dom.composerInput.scrollHeight;
+    }
+    syncComposerEnhanceUi();
+  }
+
   async function handleComposerEnhance(): Promise<void> {
-    if (localState.enhancingPrompt) return;
+    if (localState.enhancingPrompt) {
+      cancelComposerEnhance(true);
+      return;
+    }
     const t = context.settings.t;
     const rawDraft = dom.composerInput.value;
     const trimmed = rawDraft.trim();
@@ -348,11 +437,17 @@ export function createTurnController(context: TurnControllerContext) {
     const snap = projectState.snapshot;
     const origSessionId = snap?.projectSessionId ?? null;
     const reqSeq = ++localState.enhanceRequestSeq;
+    const requestId = makeTurnToken("enh");
     localState.enhancingPrompt = true;
+    localState.activeEnhanceRequestId = requestId;
+    localState.activeEnhanceOriginalDraft = rawDraft;
+    localState.activeEnhanceStreamText = "";
+    localState.activeEnhanceChars = 0;
     syncComposerEnhanceUi();
     try {
       const res = await desktop.enhancePrompt({
         prompt: trimmed,
+        requestId,
         ...(snap
           ? {
               projectId: snap.project.projectId,
@@ -372,11 +467,22 @@ export function createTurnController(context: TurnControllerContext) {
       shell.showToast(t("composer.enhanceSuccess"), 3200);
     } catch (err) {
       if (reqSeq !== localState.enhanceRequestSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      shell.showToast(`扩写失败：${msg}`, 4200);
+      if (localState.activeEnhanceOriginalDraft !== null) {
+        dom.composerInput.value = localState.activeEnhanceOriginalDraft;
+        autoResizeComposerInput();
+      }
+      const isAbort = err instanceof Error && (err.name === "AbortError" || /已取消/.test(err.message));
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        shell.showToast(`扩写失败：${msg}`, 4200);
+      }
     } finally {
       if (reqSeq === localState.enhanceRequestSeq) {
         localState.enhancingPrompt = false;
+        localState.activeEnhanceRequestId = null;
+        localState.activeEnhanceOriginalDraft = null;
+        localState.activeEnhanceStreamText = "";
+        localState.activeEnhanceChars = 0;
         syncComposerEnhanceUi();
       }
     }
@@ -1265,11 +1371,80 @@ export function createTurnController(context: TurnControllerContext) {
     }
     const raw = rawInput || "请参考我附上的参考图片来调整当前游戏。";
     const selectedObj = stageState.selectedObject;
+
+    // First-Turn Short-Prompt Auto-Enhance: when enabled (default ON) on a blank project's very first
+    // turn with a brief unstructured idea, expand it live into a Director Prompt before starting the turn.
+    let promptToSend = raw;
+    const isBlankFirstTurn =
+      isBlankUninitializedProject(snap) ||
+      (snap.project.skeletonId === "blank" && (snap.pointers.previewRev ?? 0) === 0);
+    const shouldAutoEnhance =
+      localState.autoEnhanceFirstTurn &&
+      isBlankFirstTurn &&
+      context.settings.isAiReady() &&
+      typeof desktop.enhancePrompt === "function" &&
+      !localState.enhancingPrompt &&
+      localState.enhanceUndoOriginal === null &&
+      rawInput.length > 0 &&
+      shouldAutoEnhancePrompt(raw);
+    if (shouldAutoEnhance) {
+      const reqSeq = ++localState.enhanceRequestSeq;
+      const requestId = makeTurnToken("auto-enh");
+      localState.enhancingPrompt = true;
+      localState.activeEnhanceRequestId = requestId;
+      localState.activeEnhanceOriginalDraft = draft;
+      localState.activeEnhanceStreamText = "";
+      localState.activeEnhanceChars = 0;
+      syncComposerEnhanceUi();
+      shell.showToast(context.settings.t("composer.autoEnhanceRunning"), 3200);
+      let cancelledByUser = false;
+      try {
+        const res = await desktop.enhancePrompt!({
+          prompt: raw,
+          requestId,
+          projectId: snap.project.projectId,
+          projectSessionId: snap.projectSessionId,
+          engineId: snap.project.engineId,
+          projectName: snap.project.name,
+        });
+        if (reqSeq !== localState.enhanceRequestSeq || projectState.snapshot?.projectSessionId !== snap.projectSessionId) {
+          cancelledByUser = true;
+        } else {
+          promptToSend = res.enhancedPrompt;
+          dom.composerInput.value = res.enhancedPrompt;
+          autoResizeComposerInput();
+        }
+      } catch (err) {
+        const isAbort =
+          reqSeq !== localState.enhanceRequestSeq ||
+          (err instanceof Error && (err.name === "AbortError" || /已取消/.test(err.message)));
+        if (isAbort) {
+          cancelledByUser = true;
+        } else {
+          dom.composerInput.value = draft;
+          autoResizeComposerInput();
+          shell.showToast(context.settings.t("composer.autoEnhanceFallback"), 3200);
+        }
+      } finally {
+        if (reqSeq === localState.enhanceRequestSeq) {
+          localState.enhancingPrompt = false;
+          localState.activeEnhanceRequestId = null;
+          localState.activeEnhanceOriginalDraft = null;
+          localState.activeEnhanceStreamText = "";
+          localState.activeEnhanceChars = 0;
+          syncComposerEnhanceUi();
+        }
+      }
+      if (cancelledByUser || projectState.snapshot?.projectSessionId !== snap.projectSessionId) {
+        return;
+      }
+    }
+
     let accepted = false;
     const onStarted = () => {
       if (accepted || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
       accepted = true;
-      if (dom.composerInput.value === draft) {
+      if (dom.composerInput.value === draft || dom.composerInput.value === promptToSend) {
         dom.composerInput.value = "";
         autoResizeComposerInput();
         clearComposerEnhanceUndo();
@@ -1279,7 +1454,7 @@ export function createTurnController(context: TurnControllerContext) {
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
       const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
-      context.stream.addNote("user", `${ctxPrefix}${raw}`, {
+      context.stream.addNote("user", `${ctxPrefix}${promptToSend}`, {
         ...(attachments.length ? { userAttachments: attachments } : {}),
       });
     };
@@ -1293,9 +1468,9 @@ export function createTurnController(context: TurnControllerContext) {
         onStarted,
       };
       if (localState.composerMode === "plan") {
-        await runAiPlanTurn(raw, turnOpts);
+        await runAiPlanTurn(promptToSend, turnOpts);
       } else {
-        await runAiAgentTurn(raw, turnOpts);
+        await runAiAgentTurn(promptToSend, turnOpts);
       }
       return;
     }
@@ -1432,7 +1607,11 @@ export function createTurnController(context: TurnControllerContext) {
     });
     dom.composerInput.addEventListener("input", () => autoResizeComposerInput());
     dom.btnComposerEnhance.addEventListener("click", () => void handleComposerEnhance());
+    dom.btnComposerAutoEnhance?.addEventListener("click", () =>
+      setAutoEnhanceFirstTurn(!localState.autoEnhanceFirstTurn, true),
+    );
     dom.btnComposerEnhanceUndo.addEventListener("click", () => handleComposerEnhanceUndo());
+    syncComposerEnhanceUi();
     dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
     dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
     dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
@@ -1504,10 +1683,20 @@ export function createTurnController(context: TurnControllerContext) {
       }
     };
     desktop.onStudioEvent((seqEv) => {
-      const snap = projectState.snapshot;
-      if (!snap || projectState.projectSwitching || seqEv.projectSessionId !== snap.projectSessionId) return;
       const ev = seqEv.event;
       const type = String(ev.type ?? "");
+      if (
+        type === "enhance_prompt_delta" &&
+        typeof ev.requestId === "string" &&
+        typeof ev.delta === "string"
+      ) {
+        const totalChars = typeof ev.totalChars === "number" ? ev.totalChars : ev.delta.length;
+        handleComposerEnhanceDelta(ev.requestId, ev.delta, totalChars);
+        context.projects.handleNewProjectEnhanceDelta?.(ev.requestId, ev.delta, totalChars);
+        return;
+      }
+      const snap = projectState.snapshot;
+      if (!snap || projectState.projectSwitching || seqEv.projectSessionId !== snap.projectSessionId) return;
       const now = Date.now();
       if (turnState.isMutatingTurn) {
         turnState.lastActivityAtMs = now;
@@ -1830,6 +2019,7 @@ export function createTurnController(context: TurnControllerContext) {
   function clearPromptQueueAndRetry(reason = "workspace_reset"): void {
     dispatchingQueuedPrompt = null;
     pendingComposerTurn = null;
+    cancelComposerEnhance(false);
     localState.enhanceRequestSeq += 1;
     localState.enhancingPrompt = false;
     localState.enhanceUndoOriginal = null;
@@ -1882,6 +2072,8 @@ export function createTurnController(context: TurnControllerContext) {
     handleComposerEnhance,
     handleComposerEnhanceUndo,
     handleComposerSubmit,
+    getAutoEnhanceFirstTurn: () => localState.autoEnhanceFirstTurn,
+    setAutoEnhanceFirstTurn,
     runAiAgentTurn,
     runAiPlanTurn,
     setComposerMode,

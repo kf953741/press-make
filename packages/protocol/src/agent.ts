@@ -230,12 +230,18 @@ export type ExecutionPlanProposal = z.infer<typeof ExecutionPlanProposalSchema>;
 
 export const EnhancePromptRequestSchema = z.object({
   prompt: z.string().trim().min(1),
+  requestId: z.string().trim().min(1).max(128).optional(),
   projectId: z.string().min(1).optional(),
   projectSessionId: z.string().min(1).optional(),
   engineId: z.string().min(1).optional(),
   projectName: z.string().min(1).optional(),
 });
 export type EnhancePromptRequest = z.infer<typeof EnhancePromptRequestSchema>;
+
+export const CancelEnhancePromptRequestSchema = z.object({
+  requestId: z.string().trim().min(1).max(128).optional(),
+});
+export type CancelEnhancePromptRequest = z.infer<typeof CancelEnhancePromptRequestSchema>;
 
 export const EnhancePromptResultSchema = z.object({
   originalPrompt: z.string().min(1),

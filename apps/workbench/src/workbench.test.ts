@@ -2087,9 +2087,29 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     };
     const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
     const showToast = vi.fn();
+    vi.stubGlobal("window", { setInterval, clearInterval, setTimeout, clearTimeout });
+    let studioEventListeners: Array<(ev: any) => void> = [];
+    const cancelEnhancePrompt = vi.fn(async () => ({ cancelled: 1 }));
+    const submitAgentTurn = vi.fn(async () => ({
+      committed: false,
+      summary: "Done",
+      cancelled: false,
+    }));
     const turns = createTurnController({
-      dom: dom as never,
-      desktop: { enhancePrompt, onStudioEvent: vi.fn() } as never,
+      dom: {
+        ...dom,
+        btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance", "is-active"),
+        chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
+      } as never,
+      desktop: {
+        enhancePrompt,
+        cancelEnhancePrompt,
+        submitAgentTurn,
+        onStudioEvent: (cb: (ev: any) => void) => {
+          studioEventListeners.push(cb);
+          return () => {};
+        },
+      } as never,
       stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected" } as never,
       shell: {
         isAnyWriteRunning: () => false,
@@ -2104,33 +2124,62 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       state,
       settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
       skills: { closeSkillMentionPopover: vi.fn() } as never,
-      assets: {} as never,
-      preview: {} as never,
-      projects: {} as never,
-      revisions: {} as never,
-      stream: { addNote: vi.fn(), renderStream: vi.fn(), renderLiveStream: vi.fn() } as never,
-      tuning: {} as never,
+      assets: { renderAssetsPanel: vi.fn() } as never,
+      preview: { hasUsableStageBox: () => false, mountPreviewRevision: vi.fn(async () => {}) } as never,
+      projects: {
+        refreshSnapshot: vi.fn(async () => state.project.snapshot),
+        refreshManagedProjects: vi.fn(async () => {}),
+        refreshStorageUsage: vi.fn(async () => {}),
+        renderBlankStageBanner: vi.fn(),
+      } as never,
+      revisions: { renderVersionPopover: vi.fn(), loadRevisionDiff: vi.fn(async () => {}), resetDiffComparison: vi.fn() } as never,
+      stream: {
+        addNote: vi.fn(),
+        renderStream: vi.fn(),
+        renderLiveStream: vi.fn(),
+        expandLiveTimeline: vi.fn(),
+        refreshChatHistory: vi.fn(async () => {}),
+        getCurrentAiErrorContext: () => ({}),
+      } as never,
+      tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}) } as never,
     });
     turns.bindEvents();
 
     dom.composerInput.value = "做一个 3D 卡通卡丁车漂移游戏";
     dom.btnComposerEnhance.click();
-    // Busy state while request is in flight
-    expect(dom.btnComposerEnhance.disabled).toBe(true);
-    expect(dom.composerEnhanceLabel.textContent).toBe("扩写中…");
-    expect(enhancePrompt).toHaveBeenCalledWith({
-      prompt: "做一个 3D 卡通卡丁车漂移游戏",
-      projectId: "proj-kart",
-      projectSessionId: "11111111-1111-4111-8111-111111111111",
-      engineId: "three-3d",
-      projectName: "Sky Kart",
-    });
+    // Busy state keeps button clickable to cancel and shows streaming char count as deltas arrive
+    expect(dom.btnComposerEnhance.disabled).toBe(false);
+    expect(dom.btnComposerEnhance.classList.contains("is-busy")).toBe(true);
+    expect(dom.composerEnhanceLabel.textContent).toBe("取消扩写");
+    expect(enhancePrompt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: "做一个 3D 卡通卡丁车漂移游戏",
+        requestId: expect.any(String),
+        projectId: "proj-kart",
+        projectSessionId: "11111111-1111-4111-8111-111111111111",
+        engineId: "three-3d",
+        projectName: "Sky Kart",
+      }),
+    );
+    const reqId = (enhancePrompt.mock.calls[0] as unknown as [{ requestId: string }])[0].requestId;
+    for (const cb of studioEventListeners) {
+      cb({
+        seq: 1,
+        projectId: "proj-kart",
+        projectSessionId: "11111111-1111-4111-8111-111111111111",
+        timestamp: new Date().toISOString(),
+        event: { type: "enhance_prompt_delta", requestId: reqId, delta: "# 首帧镜头\n海岸赛道", totalChars: 11 },
+      });
+    }
+    expect(dom.composerInput.value).toBe("# 首帧镜头\n海岸赛道");
+    expect(dom.composerEnhanceLabel.textContent).toBe("取消扩写 · 11 字");
 
     resolveEnhance({ originalPrompt: "做一个 3D 卡通卡丁车漂移游戏", enhancedPrompt: expandedLong });
     await Promise.resolve();
     await Promise.resolve();
 
     expect(dom.btnComposerEnhance.disabled).toBe(false);
+    expect(dom.btnComposerEnhance.classList.contains("is-busy")).toBe(false);
     expect(dom.composerEnhanceLabel.textContent).toBe("扩写");
     expect(dom.composerInput.value).toBe(expandedLong);
     expect(dom.composerInput.value.length).toBeGreaterThan(10_000);
@@ -2141,6 +2190,46 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     dom.btnComposerEnhanceUndo.click();
     expect(dom.composerInput.value).toBe("做一个 3D 卡通卡丁车漂移游戏");
     expect(dom.btnComposerEnhanceUndo.classList.contains("hidden")).toBe(true);
+
+    // Clicking busy enhance button cancels immediately and restores original text
+    enhancePrompt.mockImplementationOnce(() => new Promise(() => {}));
+    dom.btnComposerEnhance.click();
+    expect(dom.btnComposerEnhance.classList.contains("is-busy")).toBe(true);
+    dom.btnComposerEnhance.click();
+    expect(cancelEnhancePrompt).toHaveBeenCalledTimes(1);
+    expect(dom.btnComposerEnhance.classList.contains("is-busy")).toBe(false);
+    expect(dom.composerInput.value).toBe("做一个 3D 卡通卡丁车漂移游戏");
+
+    // First-turn short-prompt auto-enhance (default ON) runs automatically on blank project submit
+    enhancePrompt.mockResolvedValueOnce({
+      originalPrompt: "做一个 3D 卡通卡丁车漂移游戏",
+      enhancedPrompt: expandedLong,
+    });
+    await turns.handleComposerSubmit();
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: expandedLong }),
+    );
+    // Subsequent turns after v1 (previewRev >= 1) skip auto-enhance even when toggle stays ON
+    enhancePrompt.mockClear();
+    submitAgentTurn.mockClear();
+    state.project.snapshot!.pointers.previewRev = 1;
+    dom.composerInput.value = "把车速调快 20%";
+    await turns.handleComposerSubmit();
+    expect(enhancePrompt).not.toHaveBeenCalled();
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "把车速调快 20%" }),
+    );
+    // Turning auto-enhance OFF skips expansion even on blank first turn
+    state.project.snapshot!.pointers.previewRev = null;
+    turns.setAutoEnhanceFirstTurn(false);
+    enhancePrompt.mockClear();
+    submitAgentTurn.mockClear();
+    dom.composerInput.value = "再做一个海盗船游戏";
+    await turns.handleComposerSubmit();
+    expect(enhancePrompt).not.toHaveBeenCalled();
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "再做一个海盗船游戏" }),
+    );
   });
 
   it("wires #btn-new-proj-enhance and #btn-new-proj-enhance-undo in New Project Modal without truncation", async () => {
@@ -2257,11 +2346,14 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     dom.inpNewProjPrompt.value = "像素微缩 3D 网球";
     await workspace.handleNewProjectEnhance();
 
-    expect(enhancePrompt).toHaveBeenCalledWith({
-      prompt: "像素微缩 3D 网球",
-      engineId: "three-3d",
-      projectName: "Pixel Tennis",
-    });
+    expect(enhancePrompt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: "像素微缩 3D 网球",
+        requestId: expect.any(String),
+        engineId: "three-3d",
+        projectName: "Pixel Tennis",
+      }),
+    );
     expect(dom.inpNewProjPrompt.value).toBe(expandedModalPrompt);
     expect(dom.btnNewProjEnhanceUndo.classList.contains("hidden")).toBe(false);
 

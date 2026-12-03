@@ -218,6 +218,17 @@
                       <span id="composer-enhance-label" data-i18n="composer.enhance">扩写</span>
                     </button>
                     <button
+                      class="quiet-btn composer-auto-enhance-btn is-active"
+                      id="btn-composer-auto-enhance"
+                      type="button"
+                      aria-pressed="true"
+                      title="开启后，在空白项目首轮发送简短想法时自动扩写为导演级 Prompt；后续微调或长 Prompt 自动跳过"
+                      data-i18n="composer.autoEnhance"
+                      data-i18n-title="composer.autoEnhanceTitle"
+                    >
+                      首轮自动扩写
+                    </button>
+                    <button
                       class="quiet-btn composer-enhance-undo-btn hidden"
                       id="btn-composer-enhance-undo"
                       type="button"
@@ -1419,6 +1430,14 @@
               <div class="new-proj-prompt-head">
                 <label for="inp-new-proj-prompt" data-i18n="newProj.ideaLabel">你的游戏创意（可选）</label>
                 <div class="new-proj-prompt-actions">
+                  <label
+                    class="new-proj-auto-enhance-toggle"
+                    title="开启后，在空白项目首轮发送简短想法时自动扩写为导演级 Prompt；后续微调或长 Prompt 自动跳过"
+                    data-i18n-title="composer.autoEnhanceTitle"
+                  >
+                    <input id="chk-new-proj-auto-enhance" type="checkbox" checked />
+                    <span data-i18n="newProj.autoEnhance">首轮短句自动扩写</span>
+                  </label>
                   <button
                     class="quiet-btn new-proj-enhance-btn"
                     id="btn-new-proj-enhance"

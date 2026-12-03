@@ -5,6 +5,7 @@ import {
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
   isDeployCredentialId,
   AudioPresetIdSchema,
+  CancelEnhancePromptRequestSchema,
   EnhancePromptRequestSchema,
   EnhancePromptResultSchema,
   FailedCandidateBaselineSchema,
@@ -21,13 +22,16 @@ import {
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
   type EngineId,
+  type CancelEnhancePromptRequest,
   type EnhancePromptRequest,
   type EnhancePromptResult,
 } from "@pressmake/protocol";
 
 export {
+  CancelEnhancePromptRequestSchema,
   EnhancePromptRequestSchema,
   EnhancePromptResultSchema,
+  type CancelEnhancePromptRequest,
   type EnhancePromptRequest,
   type EnhancePromptResult,
 };
