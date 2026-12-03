@@ -1981,4 +1981,119 @@ rl.on("line", (line) => {
       }
     }
   }, 30_000);
+
+  it("isolates mode='text' in Codex: read-only ephemeral sandbox, zero dynamicTools, disabled web_search, no Plan Mode instructions, and no pool leak", async () => {
+    const serverScript = path.join(tempDir, "fake-codex-text-mode.mjs");
+    await writeFile(
+      serverScript,
+      `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let startCapture = null;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { serverInfo: { name: "codex-text", version: "0.173.0" } } });
+    return;
+  }
+  if (msg.method === "config/read") {
+    send({ id: msg.id, result: { config: { mcp_servers: { blender_mcp: {} } } } });
+    return;
+  }
+  if (msg.method === "skills/extraRoots/set" || msg.method === "skills/list") {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    startCapture = {
+      ephemeral: msg.params?.ephemeral,
+      permissions: msg.params?.permissions,
+      dynamicTools: msg.params?.dynamicTools,
+      developerInstructions: msg.params?.developerInstructions,
+      webSearch: msg.params?.config?.web_search,
+      blenderEnabled: msg.params?.config?.["mcp_servers.blender_mcp.enabled"],
+    };
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: "thr_text_1" },
+        activePermissionProfile: { id: msg.params?.permissions },
+        sandbox: { type: "readOnly", networkAccess: false },
+      },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: "turn_text_1" } } });
+    send({ method: "item/agentMessage/delta", params: { threadId: "thr_text_1", turnId: "turn_text_1", delta: JSON.stringify(startCapture) } });
+    send({ method: "turn/completed", params: { threadId: "thr_text_1", turn: { id: "turn_text_1", status: "completed" } } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const ws = path.join(tempDir, "text-mode-ws");
+    const privTmp = path.join(tempDir, "text-mode-tmp");
+    await mkdir(ws, { recursive: true });
+    await mkdir(privTmp, { recursive: true });
+    const pool = new CodexServerPool();
+    try {
+      const session = new CodexCodingSession({
+        modelId: "gpt-6.2-sol",
+        sandboxBaseDir: path.join(tempDir, "text-mode-sandbox"),
+        serverPool: pool,
+        projectKey: "enhance-ephemeral",
+        webSearchMode: "cached",
+        allowedMcpServers: ["blender_mcp"],
+        env: buildCodexChildEnv(),
+        spawnSpec: { command: process.execPath, args: [serverScript] },
+      });
+      const res = await session.run({
+        attemptId: "att-text-1",
+        mode: "text",
+        command: {
+          commandId: "cmd-text-1",
+          projectId: "enhance-ephemeral",
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: 1,
+          kind: "edit",
+          prompt: "Make a cozy voxel bakery",
+          createdAt: "2026-12-03T15:00:00.000Z",
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        },
+        workspaceDir: ws,
+        privateTmpDir: privTmp,
+        skills: [],
+        systemPrompt: "DIRECTOR_ENHANCER_ONLY",
+        userPrompt: "Make a cozy voxel bakery",
+      });
+      expect(res.settled, res.errorMessage).toBe(true);
+      const captured = JSON.parse(res.finalText) as {
+        ephemeral: boolean;
+        permissions: string;
+        dynamicTools: unknown[];
+        developerInstructions: string;
+        webSearch: string;
+        blenderEnabled: boolean;
+      };
+      expect(captured.ephemeral).toBe(true);
+      expect(captured.permissions).toBe("pressmake-plan-read-only");
+      expect(captured.dynamicTools).toEqual([]);
+      expect(captured.webSearch).toBe("disabled");
+      expect(captured.blenderEnabled).toBe(false);
+      expect(captured.developerInstructions).toBe("DIRECTOR_ENHANCER_ONLY");
+      expect(captured.developerInstructions).not.toContain("pressmake_submit_plan");
+      expect(captured.developerInstructions).not.toContain("pressmake_ask_questionnaire");
+      expect(captured.developerInstructions).not.toContain("[Plan Mode");
+      // Pure-text ephemeral calls must NOT acquire/leak throwaway entries in CodexServerPool
+      expect(pool.getStats().misses).toBe(0);
+      expect(pool.getStats().warmCount).toBe(0);
+    } finally {
+      await pool.disposeAll();
+    }
+  }, 20_000);
 });

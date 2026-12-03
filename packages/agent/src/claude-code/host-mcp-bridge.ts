@@ -569,7 +569,12 @@ export class ClaudeHostMcpBridge {
         };
       }
       if (!this.advertisedTools.has(toolName)) {
-        const context = this.toolCtx.mode === "plan" ? "blocked in Plan Mode (read-only)" : "unavailable in this session";
+        const context =
+          this.toolCtx.mode === "text"
+            ? "disabled in pure-text mode"
+            : this.toolCtx.mode === "plan"
+              ? "blocked in Plan Mode (read-only)"
+              : "unavailable in this session";
         return { jsonrpc: "2.0", id, result: {
           isError: true, content: [{ type: "text", text: `Tool is ${context}` }],
         } };

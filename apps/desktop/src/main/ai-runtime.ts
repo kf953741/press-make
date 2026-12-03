@@ -1197,6 +1197,8 @@ export class DesktopAiRuntime {
         signal,
       };
 
+      const isExecuteMode = (params.request.mode ?? "execute") === "execute";
+      const effectiveHostToolCallbacks = params.request.mode === "text" ? undefined : hostToolCallbacks;
       let result: CodingRunResult;
       if (settings.activeEngine === "codex-cli") {
         if (!settings.codex.enabled) {
@@ -1205,7 +1207,7 @@ export class DesktopAiRuntime {
         const sandboxBaseDir = path.join(app.getPath("userData"), "codex-work");
         const allPermissions = settings.codex.projectPermissions;
         const permissions = CodexProjectPermissionsSchema.parse(
-          params.request.mode !== "plan" && Object.hasOwn(allPermissions, params.project.projectId)
+          isExecuteMode && Object.hasOwn(allPermissions, params.project.projectId)
             ? allPermissions[params.project.projectId]
             : {},
         );
@@ -1230,7 +1232,7 @@ export class DesktopAiRuntime {
           ...(params.workspaceDir ? { projectDir: params.workspaceDir } : {}),
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
-        if (params.request.mode !== "plan") {
+        if (isExecuteMode) {
           this.codexAttempts.delete(attemptKey);
           this.codexAttempts.set(attemptKey, { session: activeSession, ...(token ? { turnToken: token } : {}) });
           if (this.codexAttempts.size > 32) {
@@ -1238,7 +1240,7 @@ export class DesktopAiRuntime {
             if (oldest) this.codexAttempts.delete(oldest);
           }
         }
-        result = await activeSession.run(effectiveRequest, safeOnEvent, hostToolCallbacks);
+        result = await activeSession.run(effectiveRequest, safeOnEvent, effectiveHostToolCallbacks);
       } else if (settings.activeEngine === "claude-code") {
         const claudeCfg: NonNullable<AiSettings["claudeCode"]> = {
           ...DEFAULT_CLAUDE_CODE_SETTINGS,
@@ -1253,10 +1255,10 @@ export class DesktopAiRuntime {
           ...(claudeCfg.effort ? { effort: claudeCfg.effort } : {}),
           permissionMode: claudeCfg.permissionMode,
           engineId: params.project.engineId,
-          hostToolCallbacks,
+          ...(effectiveHostToolCallbacks ? { hostToolCallbacks: effectiveHostToolCallbacks } : {}),
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
-        result = await session.run(effectiveRequest, safeOnEvent, hostToolCallbacks);
+        result = await session.run(effectiveRequest, safeOnEvent, effectiveHostToolCallbacks);
       } else {
         const cachedMeta = this.findCachedByokModelMetadata(
           byokEffective!.presetId,
@@ -1278,7 +1280,7 @@ export class DesktopAiRuntime {
           ...(cachedMeta ? { modelMetadata: cachedMeta } : {}),
           ...(byokApiKey ? { apiKey: byokApiKey } : {}),
           engineId: params.project.engineId,
-          hostToolCallbacks,
+          ...(effectiveHostToolCallbacks ? { hostToolCallbacks: effectiveHostToolCallbacks } : {}),
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
         result = await session.run(effectiveRequest, safeOnEvent);

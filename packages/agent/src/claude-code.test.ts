@@ -1187,4 +1187,41 @@ if (isPlan) {
     expect(/[a-f0-9]{64}/.test(visible)).toBe(false);
   });
 
+  it("isolates mode='text' with --tools \"\", no MCP bridge, no Plan Mode instructions, and no session resume", async () => {
+    const script = path.join(tempRoot, "echo-text-mode.mjs");
+    await writeFile(script, `
+      const args = process.argv.slice(2);
+      console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "text-ephemeral-1" }));
+      console.log(JSON.stringify({ type: "result", subtype: "success", result: JSON.stringify({ args }) }));
+    `, "utf8");
+    const session = new ClaudeCodeCodingSession({
+      spawnSpec: { command: process.execPath, argsPrefix: [script] },
+      hostToolCallbacks: { onPlanProposed: vi.fn(), onQuestionnaire: vi.fn() },
+    });
+    const res = await session.run({
+      attemptId: "att-text-mode",
+      mode: "text",
+      command: makeCmd("cmd-text", "Expand prompt"),
+      workspaceDir,
+      privateTmpDir,
+      systemPrompt: "ONLY_OUTPUT_ENHANCED_PROMPT",
+      userPrompt: "Make a cozy voxel cafe",
+    });
+    expect(res.settled, res.errorMessage).toBe(true);
+    const { args } = JSON.parse(res.finalText) as { args: string[] };
+    const toolsIdx = args.indexOf("--tools");
+    expect(toolsIdx).toBeGreaterThanOrEqual(0);
+    expect(args[toolsIdx + 1]).toBe("");
+    expect(args).toContain("--permission-mode");
+    expect(args).not.toContain("--mcp-config");
+    expect(args).not.toContain("--resume");
+    const sysIdx = args.indexOf("--append-system-prompt");
+    expect(sysIdx).toBeGreaterThanOrEqual(0);
+    expect(args[sysIdx + 1]).toBe("ONLY_OUTPUT_ENHANCED_PROMPT");
+    expect(args[sysIdx + 1]).not.toContain("pressmake_submit_plan");
+    expect(args[sysIdx + 1]).not.toContain("pressmake_ask_questionnaire");
+    expect(res.plan).toBeUndefined();
+    expect(res.questionnaire).toBeUndefined();
+  });
+
 });

@@ -3852,7 +3852,7 @@ export class StudioHost {
       const commandId = `studio-enhance-${randomUUID().slice(0, 8)}`;
       const res = await session.run({
         attemptId,
-        mode: "plan",
+        mode: "text",
         baseRevision: 0,
         baselineArtDirection: artDirection,
         skills: [],

@@ -1361,8 +1361,13 @@ export interface CodingRunRequest {
   workspaceDir: string;
   /** Optional sibling private temp directory pre-created alongside an external candidate workspace. */
   privateTmpDir?: string;
-  /** Execution mode: `"plan"` enforces read-only at BOTH Codex permissions and host tool bridge! */
-  mode?: "execute" | "plan";
+  /**
+   * Execution mode:
+   * - `"execute"`: full workspace write + tool access
+   * - `"plan"`: read-only inspection + `pressmake_submit_plan` / `pressmake_ask_questionnaire`
+   * - `"text"`: strictly read-only pure-text generation (zero tools, zero MCP, zero Plan prompts, ephemeral)
+   */
+  mode?: "execute" | "plan" | "text";
   /** Committed base revision & sealed sourceRev this turn starts from (binds Plan Mode & Codex thread/fork!). */
   baseRevision?: number;
   nextRevision?: number;

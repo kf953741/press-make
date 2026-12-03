@@ -195,7 +195,7 @@ export interface UnifiedHostToolCallbacks {
 export interface UnifiedHostToolContext {
   workspaceDir: string;
   ops: RestrictedWorkspaceOps;
-  mode: "execute" | "plan";
+  mode: "execute" | "plan" | "text";
   engineId?: string;
   baseSourceRev?: string;
   baseRevision?: number;
@@ -443,6 +443,9 @@ async function finishMediaTool(
 type ToolAvailability = { mode: UnifiedHostToolContext["mode"]; callbacks?: Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & { godot?: { exportWeb?: unknown } } | undefined };
 
 export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): CodexDynamicToolSpec[] {
+  if (ctx.mode === "text") {
+    return [];
+  }
   const tools: CodexDynamicToolSpec[] = [
     {
       type: "function",
@@ -1100,6 +1103,12 @@ export async function executeUnifiedHostTool(
   toolName: string,
   rawArgs: Record<string, unknown>,
 ): Promise<UnifiedHostToolResult> {
+  if (ctx.mode === "text") {
+    return {
+      ok: false,
+      text: `Error: Tool "${toolName}" is disabled in pure-text mode.`,
+    };
+  }
   if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
     return {
       ok: false,

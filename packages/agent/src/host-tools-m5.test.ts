@@ -169,6 +169,17 @@ describe("M5 unified media host tools, userAttachments forwarding & enriched tim
     expect(blockedTts.ok).toBe(false);
     expect(blockedTts.text).toContain("blocked in Plan Mode");
 
+    // Pure-text mode exposes ZERO host/plan tools and blocks every tool invocation
+    expect(buildCodexDynamicToolSpecs({ ...baseCtx, mode: "text" })).toEqual([]);
+    expect(createUnifiedPiHostTools({ ...baseCtx, mode: "text" })).toEqual([]);
+    const blockedTextPlan = await executeUnifiedHostTool({ ...baseCtx, mode: "text" }, "pressmake_submit_plan", {
+      title: "Should fail",
+      summary: "Should fail",
+      steps: [{ id: "s1", title: "Step", detail: "Detail" }],
+    });
+    expect(blockedTextPlan.ok).toBe(false);
+    expect(blockedTextPlan.text).toContain("pure-text mode");
+
     // Execute pressmake_generate_image with transparentBackground=true -> applies bg_remove!
     const imgRes = await executeUnifiedHostTool({ ...baseCtx, mode: "execute" }, "pressmake_generate_image", {
       prompt: "red crystal gem sprite",

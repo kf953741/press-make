@@ -602,9 +602,9 @@ export class ClaudeCodeCodingSession implements CodingSession {
         request.baseRevision === undefined ||
         this.committedRevision === request.baseRevision;
       const resumeSessionId =
-        this.cliSessionId && revisionAligned ? this.cliSessionId : null;
+        mode !== "text" && this.cliSessionId && revisionAligned ? this.cliSessionId : null;
 
-      if (effectiveHostToolCallbacks && request.workspaceDir) {
+      if (mode !== "text" && effectiveHostToolCallbacks && request.workspaceDir) {
         const ops = createRestrictedWorkspaceOps(request.workspaceDir);
         mcpBridge = await ClaudeHostMcpBridge.start({
           workspaceDir: request.workspaceDir,
@@ -719,7 +719,9 @@ export class ClaudeCodeCodingSession implements CodingSession {
       if (resumeSessionId) {
         cliArgs.push("--resume", resumeSessionId);
       }
-      if (mode === "plan") {
+      if (mode === "text") {
+        cliArgs.push("--permission-mode", "plan", "--tools", "");
+      } else if (mode === "plan") {
         cliArgs.push("--permission-mode", "plan", "--tools", "Read,Glob,Grep");
       } else {
         const permMode: ClaudeCodePermissionMode = this.options.permissionMode ?? "acceptEdits";

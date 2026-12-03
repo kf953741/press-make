@@ -124,9 +124,9 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
           adapterKind: "mock",
           async run(req) {
             capturedRuns.push({ project, workspaceDir, req });
-            // Verify the isolated staging workspace exists during the call and is read-only plan mode
+            // Verify the isolated staging workspace exists during the call and uses isolated pure-text mode
             expect(existsSync(req.workspaceDir)).toBe(true);
-            expect(req.mode).toBe("plan");
+            expect(req.mode).toBe("text");
             return {
               attemptId: req.attemptId,
               disposition: "settled",

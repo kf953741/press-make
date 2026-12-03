@@ -324,14 +324,15 @@ export class PiCodingSession implements CodingSession {
       let proposedPlan: ExecutionPlanProposal | undefined;
       let requestedQuestionnaire: TurnQuestionnaire | undefined;
 
-      const stage1Tools = createStage1WorkspaceTools(request.workspaceDir, stagedSkills?.files);
+      const stage1Tools =
+        mode === "text" ? [] : createStage1WorkspaceTools(request.workspaceDir, stagedSkills?.files);
       const filteredStage1Tools =
         mode === "plan"
           ? stage1Tools.filter((t) => READ_ONLY_TOOLS.has(t.name))
           : stage1Tools;
 
       const unifiedPiTools =
-        this.options.hostToolCallbacks || mode === "plan"
+        mode !== "text" && (this.options.hostToolCallbacks || mode === "plan")
           ? createUnifiedPiHostTools({
               workspaceDir: request.workspaceDir,
               ops: createRestrictedWorkspaceOps(request.workspaceDir),
@@ -372,11 +373,14 @@ export class PiCodingSession implements CodingSession {
           : [];
 
       const existingNames = new Set(filteredStage1Tools.map((t) => t.name));
-      const dedupedExtra = [...unifiedPiTools, ...(this.options.extraTools ?? [])].filter((t) => {
-        if ((mode === "plan" && !READ_ONLY_TOOLS.has(t.name)) || existingNames.has(t.name)) return false;
-        existingNames.add(t.name);
-        return true;
-      });
+      const dedupedExtra =
+        mode === "text"
+          ? []
+          : [...unifiedPiTools, ...(this.options.extraTools ?? [])].filter((t) => {
+              if ((mode === "plan" && !READ_ONLY_TOOLS.has(t.name)) || existingNames.has(t.name)) return false;
+              existingNames.add(t.name);
+              return true;
+            });
       const customTools = [...filteredStage1Tools, ...dedupedExtra];
 
       const created = await createAgentSession({

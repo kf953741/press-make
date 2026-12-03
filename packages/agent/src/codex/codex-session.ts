@@ -348,7 +348,7 @@ function isSelfRecursiveMcpName(name: string): boolean {
 export function buildCodexPoolFingerprint(params: {
   executable: string;
   spawnSpec?: CodexSpawnSpec | null;
-  mode: "execute" | "plan";
+  mode: "execute" | "plan" | "text";
   webSearchMode?: "cached" | "live" | "disabled";
   shellNetworkMode?: "disabled" | "project-allowed";
   allowedMcpServers?: readonly string[];
@@ -613,6 +613,8 @@ export class CodexCodingSession implements CodingSession {
       this.options.sandboxBaseDir ?? path.join(os.homedir(), ".pressmake-runtime", "codex-work");
     const modelId = this.options.modelId?.trim() || "gpt-6.2-sol";
     const mode = request.mode ?? "execute";
+    const isReadOnlyMode = mode === "plan" || mode === "text";
+    const useServerPool = Boolean(this.options.serverPool) && mode !== "text";
     const onAbort = () => {
       void attempt.abort();
     };
@@ -679,7 +681,7 @@ export class CodexCodingSession implements CodingSession {
         realIsolatedWs = await realpath(isolatedWorkspace);
       }
 
-      if (!this.options.serverPool) {
+      if (!useServerPool) {
         const preferredTmpDir = attemptSandboxRoot
           ? path.join(attemptSandboxRoot, "tmp")
           : request.privateTmpDir;
@@ -1104,7 +1106,7 @@ export class CodexCodingSession implements CodingSession {
       };
 
       let server: CodexAppServer;
-      if (this.options.serverPool) {
+      if (useServerPool && this.options.serverPool) {
         const projectDir = await realpath(this.options.projectDir ?? request.workspaceDir);
         const projectKey = codexProjectPoolKey(this.options.projectKey ?? request.command.projectId, projectDir);
         const poolFingerprint = buildCodexPoolFingerprint({
@@ -1157,14 +1159,16 @@ export class CodexCodingSession implements CodingSession {
       );
 
       const webSearchMode =
-        mode === "plan"
-          ? this.options.webSearchMode === "disabled"
-            ? "disabled"
-            : "cached"
-          : (this.options.webSearchMode ?? "cached");
-      const networkEnabled = mode === "plan" ? false : this.options.shellNetworkMode === "project-allowed";
-      const allowedMcpSet = new Set(mode === "plan" ? [] : this.options.allowedMcpServers ?? []);
-      const profile = mode === "plan" ? "pressmake-plan-read-only" : "pressmake-workspace";
+        mode === "text"
+          ? "disabled"
+          : mode === "plan"
+            ? this.options.webSearchMode === "disabled"
+              ? "disabled"
+              : "cached"
+            : (this.options.webSearchMode ?? "cached");
+      const networkEnabled = isReadOnlyMode ? false : this.options.shellNetworkMode === "project-allowed";
+      const allowedMcpSet = new Set(isReadOnlyMode ? [] : this.options.allowedMcpServers ?? []);
+      const profile = isReadOnlyMode ? "pressmake-plan-read-only" : "pressmake-workspace";
       const fsPerm: Record<string, unknown> = { ":root": "read" };
       if (mode === "execute") {
         fsPerm[realIsolatedWs] = "write";
@@ -1202,7 +1206,7 @@ export class CodexCodingSession implements CodingSession {
         "features.plugins": false,
         "features.multi_agent": false,
         "features.code_mode": false,
-        ...(mode === "plan" ? {
+        ...(isReadOnlyMode ? {
           "features.hooks": false,
           "features.skill_mcp_dependency_install": false,
         } : {}),
@@ -1221,7 +1225,7 @@ export class CodexCodingSession implements CodingSession {
       }
 
       const effectiveServiceTier = this.options.serviceTier?.trim() || undefined;
-      const dynamicTools = buildCodexDynamicToolSpecs(toolCtx);
+      const dynamicTools = mode === "text" ? [] : buildCodexDynamicToolSpecs(toolCtx);
       const toolSignature = createHash("sha256").update(JSON.stringify(dynamicTools)).digest("hex");
       const untrustedSearchNote =
         webSearchMode !== "disabled"
@@ -1307,7 +1311,7 @@ export class CodexCodingSession implements CodingSession {
             "thread/start",
             {
               cwd: realIsolatedWs,
-              ephemeral: mode === "plan",
+              ephemeral: isReadOnlyMode,
               approvalPolicy: "never",
               permissions: profile,
               ...(this.options.modelId ? { model: this.options.modelId } : {}),
@@ -1323,7 +1327,7 @@ export class CodexCodingSession implements CodingSession {
         if (!started) {
           throw new Error("Codex app-server returned empty thread/start response");
         }
-        if (mode === "plan") {
+        if (isReadOnlyMode) {
           requireCodexReadOnlySandbox(started, profile);
         } else {
           requireCodexIsolatedWorkspaceSandbox(started, profile, {
