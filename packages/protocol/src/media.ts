@@ -371,6 +371,29 @@ export const Model3dJobPollResultSchema = z
   .strict();
 export type Model3dJobPollResult = z.infer<typeof Model3dJobPollResultSchema>;
 
+export const GLB_RUNTIME_PROFILES = ["static", "animated-humanoid", "articulated-vehicle"] as const;
+export type GlbRuntimeProfile = typeof GLB_RUNTIME_PROFILES[number];
+
+export interface GlbRuntimeIntake {
+  readonly profile: GlbRuntimeProfile;
+  readonly status: "eligible-for-scene-review" | "source-only";
+  readonly issues: readonly ("not-self-contained" | "no-drawable-geometry" | "triangle-budget" | "byte-budget" |
+    "missing-humanoid-rig" | "missing-independent-wheels")[];
+  readonly actual: {
+    readonly triangles: number;
+    readonly bytes: number;
+    readonly textures: number;
+    readonly mappedHumanoidCoverage: number;
+    readonly jointCount: number;
+    readonly animationClips: number;
+    readonly wheelNodes: number;
+    readonly hasUsableHumanoidRig: boolean;
+  };
+  readonly budget: { readonly triangles: number; readonly bytes: number };
+  /** Import checks do not establish pose, animation quality, camera readability, or achieved FPS. */
+  readonly sceneReviewRequired: true;
+}
+
 export type Model3dGenerationOutcome =
   | {
       outcome: "completed";

@@ -170,3 +170,34 @@ it("reports provider-disabled separately and keeps a resumable operation without
     await expect(readFile(path.join(workspaceDir,args.outputPath))).rejects.toMatchObject({code:"ENOENT"});
   } finally {await rm(workspaceDir,{recursive:true,force:true});}
 });
+
+it("rejects a role mismatch before adopting a small model, and salvages the exact receipt without paying again", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-model-role-"));
+  try {
+    const { glbBuffer } = generateProceduralGlbBuffer({ preset: "crate" });
+    const payload = {
+      outcome: "completed", provider:"tripo", model:"fixture", mediaType:"model/gltf-binary",
+      providerJobId:"unrigged-source", bytes:glbBuffer,
+    } as const;
+    const generateModel3d = vi.fn(async () => payload);
+    const resumeMediaOperation = vi.fn(async (_kind: string, operationId: string) => ({
+      kind: "model3d", operationId, result: payload,
+    } as const));
+    const ctx = { workspaceDir:root, ops:createRestrictedWorkspaceOps(root), mode:"execute" as const,
+      callbacks: { generateModel3d, resumeMediaOperation } };
+    const args = { operationId:"fixture-role", outputPath:"assets/hero.glb", assetProfile:"animated-humanoid" };
+    expect(await executeUnifiedHostTool(ctx,"pressmake_generate_3d_model",{...args,prompt:"portrait"}))
+      .toMatchObject({ok:false,details:{outcome:"game_asset_role_rejected",readiness:{issues:["missing-humanoid-rig"]}}});
+    await expect(readFile(path.join(root,args.outputPath))).rejects.toMatchObject({ code:"ENOENT" });
+    expect(await executeUnifiedHostTool(ctx,"pressmake_resume_media_operation",{...args,kind:"model3d"}))
+      .toMatchObject({ok:false,details:{outcome:"game_asset_role_rejected"}});
+    const source = "art-source/hero.glb";
+    expect(await executeUnifiedHostTool(ctx,"pressmake_resume_media_operation",{
+      ...args,kind:"model3d",assetUsage:"source",outputPath:source,
+    })).toMatchObject({ok:true,details:{readiness:{status:"source-only"}}});
+    expect(await readFile(path.join(root,source))).toEqual(glbBuffer);
+    expect(await executeUnifiedHostTool(ctx,"pressmake_inspect_glb",{path:source,assetProfile:"static"}))
+      .toMatchObject({ok:true,details:{readiness:{status:"eligible-for-scene-review",sceneReviewRequired:true}}});
+    expect(generateModel3d).toHaveBeenCalledTimes(1);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});

@@ -5,7 +5,7 @@ import { resolveChromiumBinary } from "./browser.js";
 
 type Request = {
   projectId: string; projectSessionId: string; idempotencyKey?: string; operationId?: string;
-  durationSec?: number; query?: string; prompt?: string; expectedRevision?: number; expectedCasVersion?: number; turnToken?: string;
+  durationSec?: number; query?: string; prompt?: string; expectedRevision?: number; expectedCasVersion?: number; turnToken?: string; assetProfile?: string;
 };
 type Fixture = {
   projectId: string;
@@ -80,7 +80,8 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
           const savedId = localStorage.getItem(`pressmake.media-operation.${request.projectId}.model3d`);
           fixture.calls.push({ kind: "model3d", request, savedId });
           await wait("model3d");
-          return { outcome: "completed", provider: "stale-3d", model: "fixture", bytes: 24, glbBase64: "AQIDBA==" };
+          return { outcome: "completed", provider: "stale-3d", model: "fixture", bytes: 24, glbBase64: "AQIDBA==",
+            readiness: { status: "source-only", profile: request.assetProfile, issues: ["missing-humanoid-rig"], actual: { triangles: 240, bytes: 24 } } };
         },
         resumeMediaOperation: async (request: Request) => {
           fixture.calls.push({ kind: "resume", request });
@@ -217,6 +218,13 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
     expect((await calls()).find((x) => x.kind === "resume")?.request).toMatchObject({
       projectId: "project-a", projectSessionId: "reopened-a", operationId: musicCall.request.idempotencyKey,
     });
+    await button("ai-3d-profile-select").selectOption("animated-humanoid");
+    await button("ai-3d-prompt-input").fill("animated hero material");
+    await button("btn-ai-3d-generate").click();
+    await expect.poll(waits).toContain("model3d");
+    await release("model3d");
+    await expect.poll(() => button("ai-3d-status-hint").textContent()).toContain("仅作源模型（未检测到可用人体骨骼）");
+    expect((await calls()).filter(x => x.kind === "model3d").at(-1)?.request.assetProfile).toBe("animated-humanoid");
   } finally {
     await browser.close();
   }

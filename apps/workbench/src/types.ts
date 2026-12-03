@@ -8,6 +8,8 @@ import type {
   AudioAssetGenerationOutcome,
   MediaOperationKind,
   Model3dGenerationOutcome,
+  GlbRuntimeIntake,
+  GlbRuntimeProfile,
   BuiltinProviderOverride,
   ByokApiProtocol,
   ByokPresetId,
@@ -554,7 +556,7 @@ export type WorkbenchAudioAssetOutcome = AudioAssetGenerationOutcome & {
   budget?: { bytes: number; kb: number; bitrateKbps: number; budgetStatus: string; recommendation?: string };
 };
 export type WorkbenchModel3dOutcome =
-  | (Omit<Extract<Model3dGenerationOutcome, { outcome: "completed" }>, "bytes"> & { bytes: number; glbBase64: string })
+  | (Omit<Extract<Model3dGenerationOutcome, { outcome: "completed" }>, "bytes"> & { bytes: number; glbBase64: string; readiness?: GlbRuntimeIntake; readinessUnavailable?: boolean })
   | Exclude<Model3dGenerationOutcome, { outcome: "completed" }>;
 
 export interface WorkshopProjectSession {
@@ -824,11 +826,12 @@ export interface PressMakeDesktopBridge {
     modelId?: string;
     mode?: "text-to-3d" | "image-to-3d";
     targetPolycount?: number;
+    assetProfile?: GlbRuntimeProfile;
     texture?: boolean;
     pbr?: boolean;
     idempotencyKey: string;
   }): Promise<WorkbenchModel3dOutcome>;
-  resumeMediaOperation?(req: WorkshopProjectSession & { kind: MediaOperationKind; operationId: string }): Promise<
+  resumeMediaOperation?(req: WorkshopProjectSession & { kind: MediaOperationKind; operationId: string; assetProfile?: GlbRuntimeProfile }): Promise<
     | { kind: "sfx" | "music"; operationId: string; result: WorkbenchAudioAssetOutcome }
     | { kind: "model3d"; operationId: string; result: WorkbenchModel3dOutcome }
   >;

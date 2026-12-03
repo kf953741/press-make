@@ -6,6 +6,7 @@ import { Notification, app, clipboard, dialog, ipcMain, shell, type BrowserWindo
 import { z } from "zod";
 import { findGodotExecutable, pinGodotExecutable } from "@pressmake/engine-godot-4";
 import {
+  assessGlbRuntimeIntake,
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
@@ -98,6 +99,8 @@ import {
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   MediaOperationIdSchema,
+  GLB_RUNTIME_PROFILES,
+  type GlbRuntimeProfile,
   MediaOperationKindSchema,
   MusicGenerationRequestSchema,
   SfxGenerationRequestSchema,
@@ -976,6 +979,7 @@ export function registerDesktopIpc(params: {
     providerId: z.string().trim().min(1).max(64).optional(),
     modelId: z.string().trim().min(1).max(160).optional(),
     mode: z.enum(["text-to-3d", "image-to-3d"]).optional(),
+    assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
     targetPolycount: z.number().int().min(100).max(300_000).optional(),
     texture: z.boolean().optional(),
     pbr: z.boolean().optional(),
@@ -985,10 +989,17 @@ export function registerDesktopIpc(params: {
     if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
     return params.aiRuntime;
   };
-  const serializeModel3d = (outcome: Model3dGenerationOutcome) => {
+  const serializeModel3d = (outcome: Model3dGenerationOutcome, profile?: GlbRuntimeProfile) => {
     if (outcome.outcome !== "completed") return outcome;
     const { bytes, ...metadata } = outcome;
-    return { ...metadata, bytes: bytes.byteLength, glbBase64: Buffer.from(bytes).toString("base64") };
+    const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const payload = { ...metadata, bytes: bytes.byteLength, glbBase64: buffer.toString("base64") };
+    try {
+      return { ...payload, readiness: assessGlbRuntimeIntake(buffer, profile ? { profile } : {}) };
+    } catch {
+      // Keep a completed provider receipt recoverable even if local GLB inspection fails.
+      return { ...payload, readinessUnavailable: true };
+    }
   };
 
   handle(IPC_CHANNELS.generateSfxAsset, (_ev, rawReq) => {
@@ -1004,19 +1015,20 @@ export function registerDesktopIpc(params: {
   });
 
   handle(IPC_CHANNELS.generateModel3dAsset, async (_ev, rawReq) => {
-    const { projectSessionId, ...req } = model3dRequestSchema.parse(rawReq);
+    const { projectSessionId, assetProfile, ...req } = model3dRequestSchema.parse(rawReq);
     const result = await withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
       requireAiRuntime().generateModel3d(req, new AbortController().signal));
-    return serializeModel3d(result);
+    return serializeModel3d(result, assetProfile);
   });
 
   handle(IPC_CHANNELS.resumeMediaOperation, async (_ev, rawReq) => {
     const req = z.object({
       ...assetSessionFields, kind: MediaOperationKindSchema, operationId: MediaOperationIdSchema,
+      assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
     }).strict().parse(rawReq);
     const result = await withActiveSession(req, () =>
       requireAiRuntime().resumeMediaOperation(req.projectId, req.kind, req.operationId, new AbortController().signal));
-    return result.kind === "model3d" ? { ...result, result: serializeModel3d(result.result) } : result;
+    return result.kind === "model3d" ? { ...result, result: serializeModel3d(result.result, req.assetProfile) } : result;
   });
 
   handle(IPC_CHANNELS.probeBlenderStatus, () => discoverBlenderCli());

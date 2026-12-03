@@ -1,6 +1,7 @@
 import {
   ART_DIRECTION_PRESETS,
   MAX_VOXA_PROMPT_CHARS,
+  type GlbRuntimeProfile,
   MediaOperationIdSchema,
   isVoxaGenerationFeatureDisabled,
   type MediaOperationKind,
@@ -2508,6 +2509,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       localState.requestSeq[scope]++;
     }
     syncAiAudioKind();
+    dom.ai3dProfileSelect.value = "static";
     setAi3dBusy(false);
     setBlenderBusy(false);
     const projectId = projectState.snapshot?.project.projectId;
@@ -2688,6 +2690,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     localState.ai3dBusy = busy;
     dom.ai3dModelSelect.disabled = busy || dom.ai3dModelSelect.options.length <= 1;
     dom.ai3dOperationId.disabled = busy;
+    dom.ai3dProfileSelect.disabled = busy;
     syncAi3dPromptLimit();
     dom.btnAi3dResume.disabled = busy;
   }
@@ -2722,14 +2725,15 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.ai3dStatusHint.textContent = resume ? "正在读取 3D 任务结果…" : "正在生成 3D 模型…";
     try {
       const session = { projectId, projectSessionId };
-      const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId }) : undefined;
+      const assetProfile = dom.ai3dProfileSelect.value as GlbRuntimeProfile;
+      const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId, assetProfile }) : undefined;
       const selected3dRef = localState.ai3dModelOverride
         ? decodeMediaModelRef(localState.ai3dModelOverride)
         : null;
       const res = recovered
         ? (recovered.kind === "model3d" ? recovered.result : null)
         : await generate!({
-            ...session, idempotencyKey: operationId, prompt,
+            ...session, idempotencyKey: operationId, prompt, assetProfile,
             ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
             targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
             texture: true, pbr: dom.ai3dPbrCheck.checked,
@@ -2740,7 +2744,23 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         return;
       }
       const meta = `${res.provider} · ${res.model} · ${formatBytes(res.bytes)}`;
-      dom.ai3dStatusHint.textContent = `3D 模型已就绪（${meta}）`;
+      const r = res.readiness;
+      if (r) {
+        const reasons: Record<(typeof r.issues)[number], string> = {
+          "not-self-contained": "依赖外部资源或 GLB 无效",
+          "no-drawable-geometry": "无可渲染几何",
+          "triangle-budget": "超过实时面数预算",
+          "byte-budget": "超过实时体积预算",
+          "missing-humanoid-rig": "未检测到可用人体骨骼",
+          "missing-independent-wheels": "没有四个独立车轮",
+        };
+        const stats = `${r.actual.triangles.toLocaleString("zh-CN")} 三角面 · ${formatBytes(r.actual.bytes)}`;
+        dom.ai3dStatusHint.textContent = r.status === "source-only"
+          ? `已生成 · 仅作源模型（${r.issues.map(issue => reasons[issue]).join("、")}） · ${stats}`
+          : `已生成 · 通过导入检查，仍需在游戏里验收 · ${stats}`;
+      } else {
+        dom.ai3dStatusHint.textContent = `3D 模型已生成（${meta}）${res.readinessUnavailable ? " · 无法确认导入条件" : ""}`;
+      }
       openGlbLightbox(resume ? "AI 3D" : `AI 3D · ${prompt.slice(0, 28)}`, meta, `data:model/gltf-binary;base64,${res.glbBase64}`);
     } catch (err) {
       if (isCurrent()) dom.ai3dStatusHint.textContent = `3D 任务失败：${err instanceof Error ? err.message : String(err)}`;

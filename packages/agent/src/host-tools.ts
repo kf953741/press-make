@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   KITBASH_RECIPES,
+  assessGlbRuntimeIntake,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
@@ -22,6 +23,8 @@ import {
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   GameConfigSchema,
+  GLB_RUNTIME_PROFILES,
+  type GlbRuntimeProfile,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MediaOperationIdSchema,
   MediaOperationKindSchema,
@@ -266,8 +269,17 @@ function mediaToolOutputPath(value: unknown, kind: MediaOperationKind): string {
   return outputPath;
 }
 
-const VOXA_REALTIME_ASSET_MAX_BYTES = 12 * 1024 * 1024;
-const VOXA_REALTIME_DEFAULT_TRIANGLES = 60_000;
+const assetProfileProperty = {
+  type: "string", enum: [...GLB_RUNTIME_PROFILES],
+  description: "Choose the intended runtime capability: static visual, skinned humanoid, or vehicle with four independent wheels.",
+};
+function modelAssetProfile(value: unknown): GlbRuntimeProfile {
+  if (value === undefined) return "static";
+  if (typeof value !== "string" || !GLB_RUNTIME_PROFILES.includes(value as GlbRuntimeProfile)) {
+    throw new Error("assetProfile must be static, animated-humanoid, or articulated-vehicle");
+  }
+  return value as GlbRuntimeProfile;
+}
 
 function modelIntakeOptions(args: Record<string, unknown>, outputPath: string) {
   if (args.assetUsage !== undefined && args.assetUsage !== "realtime" && args.assetUsage !== "source") {
@@ -281,7 +293,7 @@ function modelIntakeOptions(args: Record<string, unknown>, outputPath: string) {
   if (usage === "source" && !outputPath.startsWith("art-source/")) {
     throw new Error("Offline GLB source outputs must be in art-source/, outside the packaged assets/ tree");
   }
-  return { usage, ...(typeof n === "number" ? { maxTriangles: n } : {}) };
+  return { usage, profile: modelAssetProfile(args.assetProfile), ...(typeof n === "number" ? { maxTriangles: n } : {}) };
 }
 
 async function finishMediaTool(
@@ -320,19 +332,24 @@ async function finishMediaTool(
     }
     const isVoxa = result.kind === "model3d" && generated.provider.trim().toLowerCase() === "voxa3d";
     if (report && report.triangleCount < 1) throw new Error("Generated GLB has no drawable triangles");
-    if (report && modelIntake?.usage === "realtime" && (isVoxa || modelIntake.maxTriangles !== undefined)) {
-      const maxTriangles = modelIntake.maxTriangles ?? (modelIntake.requestedPolycount && isVoxa
-        ? Math.ceil(snapVoxaExportPolycount(modelIntake.requestedPolycount) * 1.2) : VOXA_REALTIME_DEFAULT_TRIANGLES);
-      if (report.triangleCount > maxTriangles || bytes.byteLength > VOXA_REALTIME_ASSET_MAX_BYTES) {
-        const summary = {
-          operationId, outcome: "game_asset_budget_rejected",
-          provider: redactMediaProviderText(generated.provider),
-          providerResultRetained: true, workspaceFileWritten: false,
-          triangles: report.triangleCount, maxTriangles, bytes: bytes.byteLength, maxBytes: VOXA_REALTIME_ASSET_MAX_BYTES,
-          nextStep: "The generator completed but returned an oversized asset for live gameplay. Do not resubmit the paid generation or wire these bytes into a scene. If local cleanup is needed, recover the same operation with assetUsage=source under art-source/ and optimize it before adoption.",
-        };
-        return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
-      }
+    const maxTriangles = modelIntake?.maxTriangles ?? (isVoxa && modelIntake?.requestedPolycount
+      ? Math.ceil(snapVoxaExportPolycount(modelIntake.requestedPolycount) * 1.2) : undefined);
+    const readiness = report ? assessGlbRuntimeIntake(bytes, {
+      inspection: report,
+      ...(modelIntake ? { profile: modelIntake.profile } : {}),
+      ...(maxTriangles === undefined ? {} : { maxTriangles }),
+    }) : undefined;
+    if (readiness?.status === "source-only" && modelIntake?.usage === "realtime") {
+      const budget = readiness.issues.includes("triangle-budget") || readiness.issues.includes("byte-budget");
+      const summary = {
+        operationId, outcome: budget ? "game_asset_budget_rejected" : "game_asset_role_rejected",
+        provider: redactMediaProviderText(generated.provider),
+        providerResultRetained: true, workspaceFileWritten: false,
+        triangles: readiness.actual.triangles, maxTriangles: readiness.budget.triangles,
+        bytes: bytes.byteLength, maxBytes: readiness.budget.bytes, readiness,
+        nextStep: "Generation completed, but this GLB does not meet the requested runtime contract. Do not resubmit the paid generation. Recover the same operation with assetUsage=source under art-source/. Optimize excess geometry/bytes, rig the character, or use a separate articulated wheel donor as applicable. Reinspect before adopting; verify pose/visibility/animation and frame time in the real scene.",
+      };
+      return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
     }
     ctx.signal?.throwIfAborted();
     const maxFileBytes = result.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
@@ -345,6 +362,7 @@ async function finishMediaTool(
       provider: redactMediaProviderText(generated.provider),
       model: redactMediaProviderText(generated.model),
       ...(modelIntake ? { assetUsage: modelIntake.usage, runtimeVisualReviewRequired: true } : {}),
+      ...(readiness ? { readiness } : {}),
       ...("providerJobId" in generated ? {
         providerJobId: redactMediaProviderText(generated.providerJobId),
         sha256: sha256Hex(bytes),
@@ -421,6 +439,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
         type: "object",
         properties: {
           path: { type: "string", description: "Workspace-relative path to the .glb file" },
+          assetProfile: assetProfileProperty,
+          maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000 },
         },
         required: ["path"],
       },
@@ -917,6 +937,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           mode: { type: "string", enum: ["text-to-3d", "image-to-3d"] },
           referencePath: { type: "string", description: "Optional workspace-relative reference image path for image-to-3d" },
           targetPolycount: { type: "integer", minimum: 100, maximum: 300000 },
+          assetProfile: assetProfileProperty,
           maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "Maximum actual GLB triangles for a game-ready asset. Checked after download." },
           assetUsage: { type: "string", enum: ["realtime", "source"], description: "Default realtime checks the actual game asset. Source writes under art-source/ for offline cleanup, not into packaged assets." },
           texture: { type: "boolean" },
@@ -937,6 +958,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
         properties: {
           operationId: { type: "string" },
           kind: { type: "string", enum: MediaOperationKindSchema.options },
+          assetProfile: assetProfileProperty,
           assetUsage: { type: "string", enum: ["realtime", "source"], description: "For model3d only. Source recovers raw bytes for offline cleanup; do not attach them to a game." },
           maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "For model3d only. Maximum actual drawable triangles." },
           outputPath: { type: "string", description: "Workspace-relative path matching the media format" },
@@ -1517,6 +1539,17 @@ export async function executeUnifiedHostTool(
     if (toolName === "pressmake_inspect_glb") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
+      const intake = modelIntakeOptions(rawArgs, relPath);
+      if (rawArgs.assetProfile !== undefined || rawArgs.maxGameTriangles !== undefined) {
+        const bytes = await ctx.ops.readBytes(relPath, { maxFileBytes: MAX_MODEL3D_FILE_BYTES });
+        const report = inspectGlbBuffer(bytes);
+        const readiness = assessGlbRuntimeIntake(bytes, {
+          inspection: report, profile: intake.profile,
+          ...(intake.maxTriangles === undefined ? {} : { maxTriangles: intake.maxTriangles }),
+        });
+        const details = { path: relPath, ...report, readiness };
+        return { ok: true, text: JSON.stringify(details, null, 2), details };
+      }
       const report = await inspectGlbInWorkspace(ctx.workspaceDir, relPath, ctx.signal ? { signal: ctx.signal } : undefined);
       return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
     }
