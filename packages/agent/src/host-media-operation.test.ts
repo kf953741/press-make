@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
+import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer, inspectGlbBuffer } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { buildCodexDynamicToolSpecs, executeUnifiedHostTool, type UnifiedHostToolCallbacks } from "./host-tools.js";
 
@@ -95,4 +95,57 @@ it("shares the Asset Library manifest lock across Agent and Core imports", async
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it("separates provider completion from realtime intake and recovers oversized raw bytes outside shipped assets", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-model-intake-"));
+  try {
+    const { glbBuffer } = generateProceduralGlbBuffer({ preset: "crate" });
+    const probe = inspectGlbBuffer(glbBuffer);
+    // This simulates the byte cap of a provider returning a source model without requiring a paid call.
+    const jsonSize = glbBuffer.readUInt32LE(12);
+    const originalBinOffset = 28 + jsonSize;
+    const bin = Buffer.alloc(13 * 1024 * 1024);
+    glbBuffer.copy(bin, 0, originalBinOffset);
+    const doc = JSON.parse(glbBuffer.subarray(20, 20 + jsonSize).toString("utf8"));
+    doc.buffers[0].byteLength = bin.length;
+    const json = Buffer.from(JSON.stringify(doc));
+    const padded = Buffer.alloc((json.length + 3) & ~3, 0x20);
+    json.copy(padded);
+    const header = Buffer.alloc(20), binHeader = Buffer.alloc(8);
+    glbBuffer.copy(header, 0, 0, 20);
+    header.writeUInt32LE(28 + padded.length + bin.length, 8);
+    header.writeUInt32LE(padded.length, 12);
+    binHeader.writeUInt32LE(bin.length, 0);
+    binHeader.writeUInt32LE(0x004e4942, 4);
+    const filled = Buffer.concat([header, padded, binHeader, bin]);
+    expect(inspectGlbBuffer(filled)).toMatchObject({
+      valid: true, selfContained: true, triangleCount: probe.triangleCount,
+    });
+    const providerResult = {
+      outcome: "completed", provider: "voxa3d", model: "textured",
+      mediaType: "model/gltf-binary", providerJobId: "raw-source-job", bytes: filled,
+    } as const;
+    const generateModel3d = vi.fn(async () => providerResult);
+    const resumeMediaOperation = vi.fn(async (_kind: string, operationId: string) => ({
+      kind: "model3d", operationId, result: providerResult,
+    } as const));
+    const ctx = { workspaceDir: root, ops: createRestrictedWorkspaceOps(root), mode:"execute" as const,
+      callbacks: { generateModel3d, resumeMediaOperation } };
+    const args = {prompt:"A kart",outputPath:"assets/kart.glb", targetPolycount:10000, operationId:"fixture-oversized"};
+    const rejected = await executeUnifiedHostTool(ctx,"pressmake_generate_3d_model",args);
+    expect(rejected).toMatchObject({ok:false,details:{operationId:"fixture-oversized",outcome:"game_asset_budget_rejected",
+      providerResultRetained:true,workspaceFileWritten:false,bytes:filled.length}});
+    await expect(readFile(path.join(root,"assets/kart.glb"))).rejects.toMatchObject({ code:"ENOENT" });
+    const resume = { operationId:args.operationId, kind:"model3d", outputPath:args.outputPath };
+    expect(await executeUnifiedHostTool(ctx,"pressmake_resume_media_operation",resume)).toMatchObject({
+      ok:false,details:{outcome:"game_asset_budget_rejected"},
+    });
+    expect(await executeUnifiedHostTool(ctx,"pressmake_resume_media_operation",{...resume,assetUsage:"source"}))
+      .toMatchObject({ok:false,text:expect.stringContaining("art-source/")});
+    expect(await executeUnifiedHostTool(ctx,"pressmake_resume_media_operation",{...resume,assetUsage:"source",outputPath:"art-source/kart.glb"}))
+      .toMatchObject({ok:true,details:{assetUsage:"source",runtimeVisualReviewRequired:true}});
+    expect(sha256Hex(await readFile(path.join(root,"art-source/kart.glb")))).toBe(sha256Hex(filled));
+    expect(generateModel3d).toHaveBeenCalledTimes(1);
+  } finally { await rm(root,{recursive:true,force:true}); }
 });

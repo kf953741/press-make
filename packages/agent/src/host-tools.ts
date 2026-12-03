@@ -53,6 +53,7 @@ import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import { redactMediaProviderText } from "./media-network.js";
+import { snapVoxaExportPolycount } from "./voxa-mcp.js";
 import {
   AUDIO_PRESETS,
   checkPixelArtInWorkspace,
@@ -264,11 +265,30 @@ function mediaToolOutputPath(value: unknown, kind: MediaOperationKind): string {
   return outputPath;
 }
 
+const VOXA_REALTIME_ASSET_MAX_BYTES = 12 * 1024 * 1024;
+const VOXA_REALTIME_DEFAULT_TRIANGLES = 60_000;
+
+function modelIntakeOptions(args: Record<string, unknown>, outputPath: string) {
+  if (args.assetUsage !== undefined && args.assetUsage !== "realtime" && args.assetUsage !== "source") {
+    throw new Error("assetUsage must be realtime or source");
+  }
+  const n = args.maxGameTriangles;
+  if (n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 100 || n > 300_000)) {
+    throw new Error("maxGameTriangles must be an integer from 100 through 300000");
+  }
+  const usage: "realtime" | "source" = args.assetUsage === "source" ? "source" : "realtime";
+  if (usage === "source" && !outputPath.startsWith("art-source/")) {
+    throw new Error("Offline GLB source outputs must be in art-source/, outside the packaged assets/ tree");
+  }
+  return { usage, ...(typeof n === "number" ? { maxTriangles: n } : {}) };
+}
+
 async function finishMediaTool(
   ctx: UnifiedHostToolContext,
   outputPath: string,
   operationId: string,
   run: () => Promise<MediaAssetOperationResult>,
+  modelIntake?: ReturnType<typeof modelIntakeOptions> & { requestedPolycount?: number },
 ): Promise<UnifiedHostToolResult> {
   try {
     const result = await run();
@@ -292,6 +312,22 @@ async function finishMediaTool(
     if (report && (!report.valid || !report.selfContained)) {
       throw new Error("Generated model must be a valid, self-contained GLB");
     }
+    const isVoxa = result.kind === "model3d" && generated.provider.trim().toLowerCase() === "voxa3d";
+    if (report && report.triangleCount < 1) throw new Error("Generated GLB has no drawable triangles");
+    if (report && modelIntake?.usage === "realtime" && (isVoxa || modelIntake.maxTriangles !== undefined)) {
+      const maxTriangles = modelIntake.maxTriangles ?? (modelIntake.requestedPolycount && isVoxa
+        ? Math.ceil(snapVoxaExportPolycount(modelIntake.requestedPolycount) * 1.2) : VOXA_REALTIME_DEFAULT_TRIANGLES);
+      if (report.triangleCount > maxTriangles || bytes.byteLength > VOXA_REALTIME_ASSET_MAX_BYTES) {
+        const summary = {
+          operationId, outcome: "game_asset_budget_rejected",
+          provider: redactMediaProviderText(generated.provider),
+          providerResultRetained: true, workspaceFileWritten: false,
+          triangles: report.triangleCount, maxTriangles, bytes: bytes.byteLength, maxBytes: VOXA_REALTIME_ASSET_MAX_BYTES,
+          nextStep: "The generator completed but returned an oversized asset for live gameplay. Do not resubmit the paid generation or wire these bytes into a scene. If local cleanup is needed, recover the same operation with assetUsage=source under art-source/ and optimize it before adoption.",
+        };
+        return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
+      }
+    }
     ctx.signal?.throwIfAborted();
     const maxFileBytes = result.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
     await ctx.ops.writeBytes(outputPath, bytes, {
@@ -302,6 +338,7 @@ async function finishMediaTool(
       operationId, outputPath, mediaType, bytes: bytes.byteLength,
       provider: redactMediaProviderText(generated.provider),
       model: redactMediaProviderText(generated.model),
+      ...(modelIntake ? { assetUsage: modelIntake.usage, runtimeVisualReviewRequired: true } : {}),
       ...("providerJobId" in generated ? {
         providerJobId: redactMediaProviderText(generated.providerJobId),
         sha256: sha256Hex(bytes),
@@ -873,6 +910,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           mode: { type: "string", enum: ["text-to-3d", "image-to-3d"] },
           referencePath: { type: "string", description: "Optional workspace-relative reference image path for image-to-3d" },
           targetPolycount: { type: "integer", minimum: 100, maximum: 300000 },
+          maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "Maximum actual GLB triangles for a game-ready asset. Checked after download." },
+          assetUsage: { type: "string", enum: ["realtime", "source"], description: "Default realtime checks the actual game asset. Source writes under art-source/ for offline cleanup, not into packaged assets." },
           texture: { type: "boolean" },
           pbr: { type: "boolean" },
         },
@@ -891,6 +930,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
         properties: {
           operationId: { type: "string" },
           kind: { type: "string", enum: MediaOperationKindSchema.options },
+          assetUsage: { type: "string", enum: ["realtime", "source"], description: "For model3d only. Source recovers raw bytes for offline cleanup; do not attach them to a game." },
+          maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "For model3d only. Maximum actual drawable triangles." },
           outputPath: { type: "string", description: "Workspace-relative path matching the media format" },
         },
         required: ["operationId", "kind", "outputPath"],
@@ -1314,7 +1355,8 @@ export async function executeUnifiedHostTool(
       const kind = MediaOperationKindSchema.parse(rawArgs.kind);
       const operationId = MediaOperationIdSchema.parse(rawArgs.operationId);
       const outputPath = mediaToolOutputPath(rawArgs.outputPath, kind);
-      return finishMediaTool(ctx, outputPath, operationId, () => resume(kind, operationId, ctx.signal));
+      return finishMediaTool(ctx, outputPath, operationId, () => resume(kind, operationId, ctx.signal),
+        kind === "model3d" ? modelIntakeOptions(rawArgs, outputPath) : undefined);
     }
 
     if (toolName === "pressmake_generate_sfx" || toolName === "pressmake_generate_music") {
@@ -1351,6 +1393,11 @@ export async function executeUnifiedHostTool(
       if (!prompt) throw new Error("prompt is required");
       const outputPath = mediaToolOutputPath(rawArgs.outputPath, "model3d");
       const operationId = mediaOperationId(ctx, "model3d", outputPath, rawArgs.operationId);
+      const intake = modelIntakeOptions(rawArgs, outputPath);
+      const requested = rawArgs.targetPolycount;
+      if (requested !== undefined && (typeof requested !== "number" || !Number.isSafeInteger(requested) ||
+          requested < 100 || requested > 300_000)) throw new Error("targetPolycount must be between 100 and 300000");
+      const requestedPolycount = typeof requested === "number" ? requested : intake.maxTriangles;
       let referenceImage: UnifiedHostGenerateModel3dArgs["referenceImage"];
       if (typeof rawArgs.referencePath === "string" && rawArgs.referencePath.trim()) {
         const safeRef = assertSafeRelativePosixPath(rawArgs.referencePath.trim());
@@ -1367,12 +1414,12 @@ export async function executeUnifiedHostTool(
           ...(typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? { modelId: rawArgs.modelId.trim() } : {}),
           mode: rawArgs.mode === "image-to-3d" || referenceImage ? "image-to-3d" : "text-to-3d",
           ...(referenceImage ? { referenceImage } : {}),
-          ...(typeof rawArgs.targetPolycount === "number" ? { targetPolycount: rawArgs.targetPolycount } : {}),
+          ...(requestedPolycount !== undefined ? { targetPolycount: requestedPolycount } : {}),
           ...(typeof rawArgs.texture === "boolean" ? { texture: rawArgs.texture } : {}),
           ...(typeof rawArgs.pbr === "boolean" ? { pbr: rawArgs.pbr } : {}),
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         }),
-      }));
+      }), { ...intake, ...(requestedPolycount !== undefined ? { requestedPolycount } : {}) });
     }
 
     if (toolName === "pressmake_generate_3d_prop") {

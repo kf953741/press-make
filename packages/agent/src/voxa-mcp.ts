@@ -682,6 +682,7 @@ async function resolveOptimizedVoxaExportUrl(
     }
     return undefined;
   } catch {
+    opts?.signal?.throwIfAborted();
     return undefined;
   }
 }
