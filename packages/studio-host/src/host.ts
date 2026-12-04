@@ -138,11 +138,11 @@ import {
   type GodotExecutablePin,
 } from "@pressmake/engine-godot-4";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
-import {
+import type {
   PlaytestSessionManager,
-  DEFAULT_PLAY_SESSION_MAX_CONCURRENT,
-  type PlaySessionAction,
+  PlaySessionAction,
 } from "@pressmake/playtest";
+const DEFAULT_PLAY_SESSION_MAX_CONCURRENT = 2;
 import {
   startSealedArtifactServer,
   type SealedArtifactServer,
@@ -854,6 +854,7 @@ const MAX_IMAGE_PREVIEW_CANDIDATES = 16;
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
   private playSessionManager?: PlaytestSessionManager;
+  private playSessionManagerPromise: Promise<PlaytestSessionManager> | undefined;
   private playSessionBuildsInFlight = 0;
   private readonly playSessionTmpDirs = new Map<string, string>();
   private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
@@ -3818,15 +3819,36 @@ export class StudioHost {
     }
   }
 
-  private getOrCreatePlaySessionManager(): PlaytestSessionManager {
-    if (!this.playSessionManager) {
-      this.playSessionManager = new PlaytestSessionManager({
-        onSessionClosed: (sessionId) => {
-          this.schedulePlaySessionTmpCleanup(sessionId);
-        },
+  private async getOrCreatePlaySessionManager(): Promise<PlaytestSessionManager> {
+    if (this.playSessionManager) return this.playSessionManager;
+    if (!this.playSessionManagerPromise) {
+      this.playSessionManagerPromise = (async () => {
+        // Keep @pressmake/playtest (playwright-core) out of the packaged Electron studio-worker bundle.
+        const pkgSpecifier = "@pressmake/" + "playtest";
+        let mod: { PlaytestSessionManager?: new (opts: { onSessionClosed: (sessionId: string) => void }) => PlaytestSessionManager };
+        try {
+          mod = (await import(pkgSpecifier)) as typeof mod;
+        } catch (err) {
+          throw new Error(
+            `Interactive Playwright play_session is unavailable in this runtime (${err instanceof Error ? err.message : String(err)}); use pressmake_playtest_candidate instead.`,
+          );
+        }
+        if (typeof mod.PlaytestSessionManager !== "function") {
+          throw new Error("Interactive Playwright play_session is unavailable in this runtime; use pressmake_playtest_candidate instead.");
+        }
+        const created = new mod.PlaytestSessionManager({
+          onSessionClosed: (sessionId: string) => {
+            this.schedulePlaySessionTmpCleanup(sessionId);
+          },
+        });
+        this.playSessionManager = created;
+        return created;
+      })().catch((err) => {
+        this.playSessionManagerPromise = undefined;
+        throw err;
       });
     }
-    return this.playSessionManager;
+    return this.playSessionManagerPromise;
   }
 
   private schedulePlaySessionTmpCleanup(sessionId: string): void {
@@ -3872,7 +3894,7 @@ export class StudioHost {
       : (params.signal ?? turnContext?.signal);
     try {
       signal?.throwIfAborted();
-      const manager = this.getOrCreatePlaySessionManager();
+      const manager = await this.getOrCreatePlaySessionManager();
 
       if (params.action === "open") {
         const candidateWorkspaceDir = params.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir;
